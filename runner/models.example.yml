@@ -5,7 +5,7 @@
 #
 # run-cycle.sh writes the file, with CTX_MODEL_BASE_URL in place of baseUrl's placeholder, to
 # <HOME>/.omp/agent/models.yml as root before every session. omp takes a provider's baseUrl as it
-# is written (packages/coding-agent/src/config/model-registry.ts:1806-1828 at the release
+# is written (packages/coding-agent/src/config/model-registry.ts:2380-2402 at the release
 # runner/omp.lock pins); only apiKey and header values can name a command or an environment
 # variable (config/resolve-config-value.ts:111-115). So the address is written into the file,
 # and the session's user can rewrite neither it nor anything else in HOME. Past its comment
@@ -16,13 +16,13 @@
 # `anthropic/example-model`, and omp sends the id listed here, `example-model`, as the request's
 # model. CTX_MODEL_BASE_URL may name any service that speaks Anthropic's Messages API. The
 # address also replaces Anthropic's own on every model omp bundles for this provider, because
-# all of them use `anthropic-messages` (config/model-registry.ts:1796-1805, model-patch.ts:49-51),
+# all of them use `anthropic-messages` (config/model-registry.ts:2370-2379, model-patch.ts:49-51),
 # so no request that carries this key keeps Anthropic's own address.
 #
 # auth: apiKey makes the model a plain API-key call. Before it sends a Messages request, omp
 # discovers models with `GET <baseUrl>/v1/models`, resolves apiKey for that request, and sends it
 # as `X-Api-Key: <key>`. Its Messages request then carries `Authorization: Bearer <key>` and no
-# X-Api-Key (providers/anthropic.ts:502-514, 4291-4303).
+# X-Api-Key (providers/anthropic-headers.ts:246-258, providers/anthropic.ts:4276-4288).
 #
 # apiKey must be the command below: run-cycle.sh writes the key from ANTHROPIC_API_KEY into that
 # file, readable only by the session's user, and removes ANTHROPIC_API_KEY from the environment

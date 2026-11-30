@@ -46,7 +46,7 @@ fn allowed_patterns(policy: &Value) -> Result<Vec<String>> {
 
 /// Whether omp's bash `allow` rule `pattern` admits `command`, decided the way omp decides
 /// it at the release `runner/omp.lock` pins
-/// (`packages/coding-agent/src/tools/bash.ts:239-275,301-305`): a run of whitespace counts
+/// (`packages/coding-agent/src/tools/bash.ts:254-290,316-320`): a run of whitespace counts
 /// as one space in both, `*` matches any run of characters, and the pattern has to cover
 /// the whole command. omp also refuses an allow to a command that holds a shell control
 /// character; no command checked here holds one.
@@ -318,8 +318,8 @@ fn an_external_subcommand_name_cannot_name_a_path() -> Result<()> {
 
 /// At the pinned omp, `read` and `grep` fetch any `https://` path at the read tier, which
 /// `approvalMode: write` approves; `fetch.enabled` is the one switch that refuses it
-/// (`tools/read.ts:1720-1724`, `tools/fetch.ts:1736-1739`, default `true` at
-/// `tools/settings.ts:728-731`).
+/// (`tools/read.ts:1954-1958`, `tools/fetch.ts:1843-1846`, default `true` at
+/// `tools/settings.ts:759-762`).
 #[test]
 fn the_session_reads_no_url() -> Result<()> {
     assert_eq!(

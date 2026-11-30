@@ -48,13 +48,13 @@ fetch:
   enabled: false
 # The bash tool's service mode hands commands to a launch broker, which keeps the program each
 # service runs in daemon records under omp's state directory, where the session can write
-# (launch/paths.ts, launch/broker.ts:893,918 at the pinned release). The cycle runs no service,
+# (launch/paths.ts, launch/broker.ts:1207,1233 at the pinned release). The cycle runs no service,
 # so the mode is off: the tool offers no service fields and starts no broker.
 launch:
   enabled: false
 # omp starts every MCP server a configuration file it discovers names, before the session's first
 # turn: an .mcp.json (or mcp.json, .omp/mcp.json, …) in its working directory, and the user's own
-# under HOME. This switch drops the project files (mcp/settings.ts, sdk.ts:2621 at the pinned
+# under HOME. This switch drops the project files (mcp/settings.ts, sdk.ts:3048 at the pinned
 # release); omp has none for the user's, which the image keeps out of the session's reach by
 # making HOME root's. The cycle uses no MCP server.
 mcp:

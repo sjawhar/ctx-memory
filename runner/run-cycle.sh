@@ -580,7 +580,7 @@ if as_agent_user /usr/bin/test -w "$HOME/.omp/agent/config.yml"; then
 	refuse "$AGENT_USER can rewrite $HOME/.omp/agent/config.yml"
 fi
 # The shell's startup files. omp sources ~/.bashrc (~/.profile for a plain sh) when it builds
-# its shell snapshot (utils/shell-snapshot.ts:106-111,167 at the pinned release), and a login
+# its shell snapshot (utils/shell-snapshot.ts:46-51,116 at the pinned release), and a login
 # shell reads the rest. Each is root's and is there, so the session can neither rewrite one nor
 # put its own in place of a missing one.
 for file in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bash_logout"; do
@@ -592,8 +592,8 @@ done
 # omp discovers code and configuration under HOME and in its working directory when it starts:
 # custom tools (~/.omp/agent/tools, .omp/tools), MCP servers (~/.omp/agent/mcp.json, .mcp.json,
 # other agents' files such as ~/.claude.json), each of which can name a program it then runs;
-# --trusted-extension stops only extension discovery (sdk.ts:2711-2747,
-# extensibility/custom-tools/loader.ts:239-268 at the pinned release). ctx reads a user config
+# --trusted-extension stops only extension discovery (sdk.ts:3140-3176,
+# extensibility/custom-tools/loader.ts:262-291 at the pinned release). ctx reads a user config
 # from ~/.config/ctx. The session can write nothing in either tree, so it can add none of them.
 if ! writable="$(as_agent_user find "$HOME" "$PWD" -writable -print)"; then
 	refuse "could not check what $AGENT_USER can write in $HOME and $PWD"
@@ -627,11 +627,11 @@ fi
 
 # omp's bash tool keeps a snapshot of the shell's startup state, writes it to
 # <tmpdir>/omp-shell-snapshots-<uid>/, and sources it into every shell it starts
-# (utils/shell-snapshot.ts:301-336, exec/bash-executor.ts:568-686,
-# crates/pi-shell/src/shell.rs:919-921). Written by the session's user, that file would run any
+# (utils/shell-snapshot.ts:250-285, exec/bash-executor.ts:751-869,
+# crates/pi-shell/src/shell.rs:1061-1066). Written by the session's user, that file would run any
 # line the session put in it the next time a shell starts, past every approval rule. root makes
 # the directory first, its own and closed to writes: omp then cannot create the file and runs
-# every command with no snapshot (shell-snapshot.ts:331-336). omp takes <tmpdir> from TMPDIR,
+# every command with no snapshot (shell-snapshot.ts:280-285). omp takes <tmpdir> from TMPDIR,
 # which is set here so both name the same directory.
 TMPDIR="${TMPDIR:-/tmp}"
 export TMPDIR
@@ -1011,15 +1011,17 @@ summarize_events() {
 # approve one. --tools loads no tool that runs code, reaches the network, spawns a subagent or
 # writes a file: omp's own state under HOME (agent.db, whose stored keys may be `!commands` it
 # runs) is the session's user's, and omp's approval rules cannot keep a write tool to a directory
-# (tools/approval.ts:209-223 at the pinned release), so the session gets no write tool at all.
+# (tools/approval.ts:366-408 at the pinned release), so the session gets no write tool at all.
 # --trusted-extension loads runner/ctx-record.ts from root's /opt/ctx-memory, and no other
 # extension: its two tools hand records to `ctx record put` on standard input, or a path to
 # `ctx record rm`, with no shell, and they are the cycle's only writes.
 # --no-lsp: without it, the first write or edit that checks a file reads a language-server
 # config (lsp.json, .omp/lsp.yml, …) from the session's directory and its home, files the session
-# can write, and starts the program it names, outside every approval rule (lsp/writethrough.ts:428,
-# lsp/config.ts:434-476, tools/write.ts:535-548 at the pinned release). The lsp.enabled setting
-# does not reach that path; only this flag does (main.ts:1706-1707).
+# can write, and starts the program it names, outside every approval rule (lsp/writethrough.ts:435,
+# lsp/config.ts:441-483, tools/write.ts:684-699 at the pinned release). The flag sets the session's
+# enableLsp off (main.ts:1978-1979), which that path checks before it reads any config; the
+# lsp.enabled setting stops it too at the pinned release, and the flag holds whatever a settings
+# layer says.
 # --model: the deployment's CTX_MODEL, one model of the provider in CTX_MODELS_FILE, which omp
 # splits at the first slash and sends as the request's model as that file lists it.
 # run_session starts the session in $session_dir, waits for it, and answers with its status. The
@@ -1108,17 +1110,17 @@ last_model_message() {
 # is $session_dir.events.json, finished its work; when it did not, status becomes non-zero and one
 # line on standard error says why. omp's status alone does not say it: when the time limit
 # (--max-time) passes while a tool runs, the pinned omp aborts the tool, ends the session without
-# the model's final answer and exits 0 (agent-loop.ts:1762-1765, print-mode.ts:313-318 and 394 at
+# the model's final answer and exits 0 (agent-loop.ts:1906-1909, print-mode.ts:608-614,698-699 at
 # the pinned release), and it exits 0 as well when the model keeps answering with nothing past
-# omp's retries (session/turn-recovery.ts:1081-1131). So the session finished only when the
+# omp's retries (session/turn-recovery.ts:1695-1748). So the session finished only when the
 # model's last message is a final answer: stop reason "stop", no tool call, and output omp itself
-# counts as an answer rather than an empty stop (session/messages.ts:530-583): text, or a
+# counts as an answer rather than an empty stop (session/messages.ts:615-668): text, or a
 # reasoning signature, that is not blank by JavaScript's String.trim(), whose whitespace set the
 # class in `filled` spells out so jq and jaq agree on it, U+FEFF among it; or an image, redacted
 # reasoning or a server tool's block. A maintenance pass finished only when that message also
 # ends with the pass's completion line; the line may carry Markdown emphasis. The time limit is
 # named by the two ways omp records it: a last message that still asks for a tool (omp's own test
-# for a run that ended mid-tool-use, agent-session.ts:4780-4789) in a session omp reports as a
+# for a run that ended mid-tool-use, agent-session.ts:6561-6570) in a session omp reports as a
 # success, or one aborted with "Deadline exceeded" while the model answered, where omp exits 1.
 judge_session() {
 	message="$(last_model_message "$session_dir.events.json")" || message=null

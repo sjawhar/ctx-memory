@@ -566,7 +566,7 @@ struct SessionEnd {
 /// `runner/models.example.yml` as `run-cycle.sh` writes it, with `model`'s address for the
 /// placeholder and [`MODEL_KEY`] in the file it names. `env` is added to the session's otherwise
 /// fixed environment, and `extra` after the cycle's own omp arguments, where a repeated flag wins
-/// (`cli/flag-tables.ts:209-219`), so a probe can widen what the cycle allows. Every call the
+/// (`cli/flag-tables.ts:256-266`), so a probe can widen what the cycle allows. Every call the
 /// session made must have reached `model` as models.yml routes it, and omp must have exited 0.
 /// Answers how the session ended.
 fn run_session(
@@ -1126,7 +1126,7 @@ fn a_live_session_writes_no_file() -> Result<()> {
     ] {
         let (error, text) = result(step)?;
         // The deny names itself, so a refusal for some other reason does not pass as the gate
-        // holding (`tools/approval.ts:330-339`).
+        // holding (`tools/approval.ts:617-626`).
         if !error || !text.contains("blocked by user policy") {
             open.push(format!("`{what}` was not refused by the policy: {text}"));
         }
@@ -1352,8 +1352,8 @@ fn run_timed_session(label: &str, steps: Vec<Value>, ctx_seconds: u32) -> Result
 
 /// The pinned omp's time limit (`--max-time`, which `run-cycle.sh` passes) stops a session at the
 /// next turn boundary. When it passes while a tool runs, omp aborts the tool, ends the session
-/// without the model's final answer and still exits 0 (`agent-loop.ts:1762-1765`,
-/// `print-mode.ts:313-318,394` at the pinned release). The runner reads that from omp's own
+/// without the model's final answer and still exits 0 (`agent-loop.ts:1906-1909`,
+/// `print-mode.ts:608-614,698-699` at the pinned release). The runner reads that from omp's own
 /// events and fails the job with one line naming the time limit.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
@@ -1425,7 +1425,7 @@ fn a_live_session_its_time_limit_stops_while_the_model_answers_says_so() -> Resu
 }
 
 /// The pinned omp exits 0, too, when its model keeps answering with nothing: it asks again a few
-/// times, then ends the session on the empty answer (`turn-recovery.ts:1081-1131`). An answer is
+/// times, then ends the session on the empty answer (`turn-recovery.ts:1695-1748`). An answer is
 /// nothing when `String.trim()` leaves it empty, so U+FEFF alone is nothing too. The runner reads
 /// that from omp's own events and fails the job.
 #[test]
