@@ -647,8 +647,8 @@ fn ensure_failed_saying(verdict: &Verdict, reason: &str, what: &str) -> Result<(
 }
 
 /// The pinned omp exits 0 when its time limit stops a session after a tool call
-/// (`agent-loop.ts:1762-1765`, `print-mode.ts:313-318,394`): the last turn asked for a tool and
-/// the session ends without the model's final answer. The runner reads that from omp's events
+/// (`agent-loop.ts:1906-1909`, `print-mode.ts:608-614,698-699`): the last turn asked for a tool
+/// and the session ends without the model's final answer. The runner reads that from omp's events
 /// and fails the cycle, with one line naming the time limit, rather than report a cut-short cycle
 /// as done. A provider that ends a turn that calls a tool with stop reason "stop" ends the same
 /// way: omp runs that turn's tools too, so its last message still asks for one.
@@ -713,7 +713,7 @@ fn a_cycle_its_time_limit_stopped_while_the_model_answered_says_so() -> Result<(
 /// A session that ended on its model's final answer is a finished cycle, and exits 0, even when
 /// a window it read quotes the events of another session, finished or cut short: those reach
 /// omp's stdout as text inside a tool result, not as events of their own. A last message that
-/// holds only signed reasoning is an answer too, as omp counts one (`messages.ts:545-583`).
+/// holds only signed reasoning is an answer too, as omp counts one (`messages.ts:630-668`).
 #[test]
 fn a_cycle_that_finished_exits_0() -> Result<()> {
     let plain = finished("Handled 2 windows.");
@@ -781,8 +781,8 @@ fn a_window_quoting_a_finished_session_does_not_hide_the_time_limit() -> Result<
 /// omp exiting 0 is not enough: a session whose events hold no final answer from its model did
 /// not finish, and the runner fails it rather than read silence as success. That covers no
 /// message at all, no event at all, and an empty last message: the pinned omp exits 0 when the
-/// model keeps answering with nothing past its retries (`turn-recovery.ts:1081-1131`). Blank is
-/// blank by JavaScript's `String.trim()`, as omp reads it (`messages.ts:530-583`): Unicode
+/// model keeps answering with nothing past its retries (`turn-recovery.ts:1695-1748`). Blank is
+/// blank by JavaScript's `String.trim()`, as omp reads it (`messages.ts:615-668`): Unicode
 /// whitespace and U+FEFF are no answer, in text or as a reasoning signature, and neither is
 /// unsigned reasoning. A character `trim()` keeps, such as U+200B, is one.
 #[test]

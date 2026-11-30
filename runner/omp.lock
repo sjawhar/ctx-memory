@@ -12,5 +12,5 @@
 #
 # One KEY=VALUE per line, no quotes and no spaces, so a shell can read a value with
 # `sed -n 's/^KEY=//p'` and a Dockerfile can source the file.
-OMP_RELEASE=v18.12.2-sami.20261026-135627
-OMP_SHA256_LINUX_X64=b513556d000f4b98be33dfb42b0fa88879455c388bb6c8fdcbeb5e032f73fdfa
+OMP_RELEASE=v18.18.6-sami.20261129-202707
+OMP_SHA256_LINUX_X64=50d223de769bedddfa1e59438b37f5de7cf1ab6f7d1c2566f2b353190693ca92
