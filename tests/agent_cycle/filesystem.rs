@@ -216,6 +216,16 @@ impl CycleRig {
     /// directory, as the deployment guarantees, and the key file goes to the scratch directory,
     /// since the test is not root.
     fn run_through_the_session(&self, ctx: &str, omp: &str) -> Result<std::process::Output> {
+        self.run_through_the_session_with(ctx, omp, &[])
+    }
+
+    /// [`Self::run_through_the_session`], with `env` added to the job's environment.
+    fn run_through_the_session_with(
+        &self,
+        ctx: &str,
+        omp: &str,
+        env: &[(&str, &str)],
+    ) -> Result<std::process::Output> {
         write_executable(
             &self.bin.join("setpriv"),
             "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\n\
@@ -224,12 +234,22 @@ impl CycleRig {
              find) exit 0 ;;\n\
              esac\nexec \"$@\"\n",
         )?;
-        self.run_with_stand_ins(ctx, omp)
+        self.run_with_stand_ins_and(ctx, omp, env)
     }
 
     /// Runs the whole runner with `ctx` and `omp` the stand-in programs given, and its key file
     /// in the scratch directory, which the provider file then names; nothing else stands in.
     fn run_with_stand_ins(&self, ctx: &str, omp: &str) -> Result<std::process::Output> {
+        self.run_with_stand_ins_and(ctx, omp, &[])
+    }
+
+    /// [`Self::run_with_stand_ins`], with `env` added to the job's environment.
+    fn run_with_stand_ins_and(
+        &self,
+        ctx: &str,
+        omp: &str,
+        env: &[(&str, &str)],
+    ) -> Result<std::process::Output> {
         write_ctx(&self.bin, ctx)?;
         write_executable(&self.bin.join("omp"), omp)?;
         let key_file = self.root.join("run/model-key");
@@ -245,6 +265,7 @@ impl CycleRig {
                 .replace("/run/ctx-agent/model-key", &key_file.display().to_string()),
         )?;
         self.command_for(&copy)?
+            .envs(env.iter().copied())
             .output()
             .context("running run-cycle.sh")
     }
@@ -1354,6 +1375,40 @@ fn the_cycle_refuses_to_start_without_omps_run_time_directories() -> Result<()> 
     let missing = assert_refused(&rig, &output, &format!("{} is missing", natives.display()));
     rig.remove()?;
     unset.and(missing)
+}
+
+/// omp loads its native module from the directory `PI_NATIVES_DIR` names, and with it unset the
+/// pinned omp would use `$XDG_CACHE_HOME/omp/natives`, which no check of the runner closes; a
+/// handoff in `__PI_NATIVES_DIR_HANDOFF` that omp accepts would win over both
+/// (`packages/natives/native/natives-dir.js`, `getNativesDir`). So the session's omp gets
+/// `$XDG_DATA_HOME/omp/natives`, the directory the runner checks, and no handoff, whatever the
+/// job's environment names.
+#[test]
+fn the_session_loads_omps_native_module_from_the_directory_the_cycle_checks() -> Result<()> {
+    let rig = CycleRig::new("natives-dir")?;
+    rig.pretend_root()?;
+    let seen = rig.root.join("natives-dir-seen");
+    let output = rig.run_through_the_session_with(
+        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}'\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"${{PI_NATIVES_DIR-unset}}\" \"${{__PI_NATIVES_DIR_HANDOFF-unset}}\" >> '{}'\n",
+            seen.display()
+        ),
+        &[
+            ("PI_NATIVES_DIR", "/elsewhere/natives"),
+            ("__PI_NATIVES_DIR_HANDOFF", "forged"),
+        ],
+    )?;
+    let recorded = std::fs::read_to_string(&seen).unwrap_or_default();
+    let want = format!("{} unset", rig.xdg("data").join("omp/natives").display());
+    rig.remove()?;
+    ensure!(
+        !recorded.is_empty() && recorded.lines().all(|line| line == want),
+        "the session's omp was not given the checked PI_NATIVES_DIR and no handoff: \
+         {recorded:?}, want {want:?}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 /// omp sources `~/.bashrc` when it builds its shell snapshot, so a startup file the session's

@@ -624,6 +624,15 @@ fi
 if [ -n "$writable" ]; then
 	refuse "$AGENT_USER can write $(printf '%s\n' "$writable" | sort -u | tr '\n' ' ')from which omp loads code"
 fi
+# omp loads its native module from the directory PI_NATIVES_DIR names. Unset, the pinned omp
+# would use $XDG_CACHE_HOME/omp/natives (packages/natives/native/natives-dir.js,
+# resolveNativesDir at the pinned release), which the checks above do not close; and a handoff in
+# __PI_NATIVES_DIR_HANDOFF that omp accepts names a directory that wins over both (getNativesDir).
+# So the session gets the directory they check and no handoff, whatever the job's environment
+# names; omp makes its own handoffs for its threads and children.
+PI_NATIVES_DIR="$XDG_DATA_HOME/omp/natives"
+export PI_NATIVES_DIR
+unset __PI_NATIVES_DIR_HANDOFF
 
 # omp's bash tool keeps a snapshot of the shell's startup state, writes it to
 # <tmpdir>/omp-shell-snapshots-<uid>/, and sources it into every shell it starts
