@@ -624,6 +624,12 @@ fi
 if [ -n "$writable" ]; then
 	refuse "$AGENT_USER can write $(printf '%s\n' "$writable" | sort -u | tr '\n' ' ')from which omp loads code"
 fi
+# omp loads its native module from the directory PI_NATIVES_DIR names. Unset, the pinned omp
+# would use $XDG_CACHE_HOME/omp/natives (packages/natives/native/natives-dir.js,
+# resolveNativesDir at the pinned release), which the checks above do not close. So the session
+# gets the directory they check, whatever the job's environment names.
+PI_NATIVES_DIR="$XDG_DATA_HOME/omp/natives"
+export PI_NATIVES_DIR
 
 # omp's bash tool keeps a snapshot of the shell's startup state, writes it to
 # <tmpdir>/omp-shell-snapshots-<uid>/, and sources it into every shell it starts

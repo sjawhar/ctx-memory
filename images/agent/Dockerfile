@@ -120,11 +120,14 @@ COPY --from=release /out/opt/ /opt/ctx-memory/
 # directory moves itself to a temporary one; it is root's for the same reason.
 ENV HOME=/home/ctx-agent
 WORKDIR /workspace
-# What omp writes at run time (agent.db, logs, run-time sockets, the native module it extracts
-# from its own binary) goes to the XDG directories instead of HOME, while its configuration and
-# every place it discovers tools from stay in HOME. The cycle's sessions go to the share
-# (run-cycle.sh --session-dir).
-ENV XDG_DATA_HOME=/var/lib/omp/data XDG_STATE_HOME=/var/lib/omp/state XDG_CACHE_HOME=/var/lib/omp/cache
+# What omp writes at run time (agent.db, logs, run-time sockets) goes to the XDG directories
+# instead of HOME, while its configuration and every place it discovers tools from stay in HOME.
+# The native module it extracts from its own binary goes where PI_NATIVES_DIR names, the
+# directory run-cycle.sh checks and names to the session too: without it the pinned omp would
+# extract to $XDG_CACHE_HOME/omp/natives (packages/natives/native/natives-dir.js,
+# resolveNativesDir). The cycle's sessions go to the share (run-cycle.sh --session-dir).
+ENV XDG_DATA_HOME=/var/lib/omp/data XDG_STATE_HOME=/var/lib/omp/state XDG_CACHE_HOME=/var/lib/omp/cache \
+    PI_NATIVES_DIR=/var/lib/omp/data/omp/natives
 # The release's two skills, and no others: a cycle's omp session reads
 # skill://ctx-memory-ingest for the procedure and skill://ctx-memory for quotes and tiers.
 COPY <<'EOF' /home/ctx-agent/.omp/agent/config.yml
