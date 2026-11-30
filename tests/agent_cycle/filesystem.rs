@@ -1356,6 +1356,36 @@ fn the_cycle_refuses_to_start_without_omps_run_time_directories() -> Result<()> 
     unset.and(missing)
 }
 
+/// omp loads its native module from the directory `PI_NATIVES_DIR` names, and with it unset the
+/// pinned omp would use `$XDG_CACHE_HOME/omp/natives`, which no check of the runner closes. So
+/// the session's omp gets `$XDG_DATA_HOME/omp/natives`, the directory the runner checks.
+#[test]
+fn the_session_loads_omps_native_module_from_the_directory_the_cycle_checks() -> Result<()> {
+    let rig = CycleRig::new("natives-dir")?;
+    rig.pretend_root()?;
+    let seen = rig.root.join("natives-dir-seen");
+    let output = rig.run_through_the_session(
+        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}'\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{PI_NATIVES_DIR-unset}}\" >> '{}'\n",
+            seen.display()
+        ),
+    )?;
+    let recorded = std::fs::read_to_string(&seen).unwrap_or_default();
+    let want = rig.xdg("data").join("omp/natives");
+    rig.remove()?;
+    ensure!(
+        !recorded.is_empty()
+            && recorded
+                .lines()
+                .all(|line| line == want.display().to_string()),
+        "the session's omp was not given PI_NATIVES_DIR={}: {recorded:?}; stderr: {}",
+        want.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 /// omp sources `~/.bashrc` when it builds its shell snapshot, so a startup file the session's
 /// user can rewrite is a program it can name.
 #[test]
