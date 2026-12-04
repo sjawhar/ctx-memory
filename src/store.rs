@@ -934,8 +934,11 @@ fn usable(path: &Path) -> Result<bool> {
 /// write-ahead log and shared-memory file with the new one, which SQLite does not survive.
 /// Where there is no store, or only the empty file a failed copy leaves with nothing beside it,
 /// the replay's own file becomes the store instead, by a hard link ([`move_into_place`]). That
-/// empty file is the one file the link takes the place of, and no connection can be on a file
-/// with no write-ahead log or rollback journal beside it that holds no page.
+/// empty file is the one file the link takes the place of. Inside one process, a rebuild runs
+/// through [`Store::load`], which lets one run at a time ([`REBUILDING`]), and any other
+/// connection on that file only reads its schema version and closes ([`usable`]). Another
+/// process that opens that file in the moment before it is removed, as its own copy does, is
+/// left on a file no path names.
 ///
 /// The copy does not switch the store's journal mode itself: page one carries the replay's
 /// write-ahead-log header, so a store this call creates is in that mode once the copy commits.
