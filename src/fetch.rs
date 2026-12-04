@@ -138,10 +138,12 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
 }
 
 /// What the fetch job's disk holds once its index is open, as one line: the bytes of the
-/// clone's files, the bytes of the store with the write-ahead log files beside it, and the most
-/// bytes the store's file system had in use while this start rebuilt the index, of the bytes it
-/// holds. When the index needed no rebuild, the last figure is what is in use now. A figure that
-/// cannot be read is written as unknown and stops nothing.
+/// clone's files, the bytes of the store with the write-ahead log files beside it, and the
+/// largest of the rebuild's samples of the bytes in use on the store's file system
+/// ([`crate::store::Rebuilt`]), of the bytes it holds. A copy into an existing store is sampled
+/// only before and after it, not while it runs. When the index needed no rebuild, the last
+/// figure is what is in use now. A figure that cannot be read is written as unknown and stops
+/// nothing.
 fn index_disk(clone: &Path, state: &StateDir, store: &Store) -> String {
     let (peak, rebuilt) = match store.rebuilt() {
         Some(rebuilt) => (rebuilt.peak, ""),

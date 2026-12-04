@@ -85,9 +85,12 @@ pub struct DiskUse {
     pub total: u64,
 }
 
-/// What a rebuild saw of the file system that holds the store.
+/// What a rebuild did, and what it saw of the file system that holds the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rebuilt {
+    /// Whether the replay's own file became the store ([`move_into_place`]), rather than being
+    /// copied into the store's file ([`publish`]).
+    pub linked: bool,
     /// The sample with the most bytes in use. The rebuild samples the file system after each
     /// window of both passes of the replay, once the replay is complete, after the checkpoint
     /// of a replay that becomes the store while its write-ahead log is still beside it, and
@@ -252,7 +255,7 @@ impl Store {
         )));
         remove_database(staging.path())?;
         let mut peak = None;
-        {
+        let linked = {
             let store = Self::open(staging.path(), &data.sources(), &state.resolved())?;
             // The replay reads the windows twice, in two orders, because the two tables it
             // writes read back in two orders. `deliver` writes the delivered table, where the
@@ -314,18 +317,20 @@ impl Store {
                 store.mark_indexed(SERVED, &through)?;
             }
             sample(&mut peak, state.root());
-            if missing_or_empty(&path)? {
+            let linked = if missing_or_empty(&path)? {
                 store.checkpoint(staging.path())?;
                 sample(&mut peak, state.root());
                 store.close(staging.path())?;
-                move_into_place(staging.path(), &path)?;
+                move_into_place(staging.path(), &path)?
             } else {
                 publish(&store.conn, &path)?;
-            }
+                false
+            };
             sample(&mut peak, state.root());
-        }
+            linked
+        };
         let mut store = Self::open(&path, &data.sources(), &state.resolved())?;
-        store.rebuilt = Some(Rebuilt { peak });
+        store.rebuilt = Some(Rebuilt { linked, peak });
         Ok(store)
     }
 
@@ -927,8 +932,10 @@ fn usable(path: &Path) -> Result<bool> {
 /// dies part way leaves the old one. A store's file is never swapped for another. Renaming a
 /// new file over it would leave every open connection on a file no path names, sharing its
 /// write-ahead log and shared-memory file with the new one, which SQLite does not survive.
-/// Where there is no store, the replay's own file becomes the store instead, by a hard link
-/// that never replaces a file ([`move_into_place`]), so no connection is on a replaced file.
+/// Where there is no store, or only the empty file a failed copy leaves with nothing beside it,
+/// the replay's own file becomes the store instead, by a hard link ([`move_into_place`]). That
+/// empty file is the one file the link takes the place of, and no connection can be on a file
+/// with no write-ahead log or rollback journal beside it that holds no page.
 ///
 /// The copy does not switch the store's journal mode itself: page one carries the replay's
 /// write-ahead-log header, so a store this call creates is in that mode once the copy commits.
@@ -961,27 +968,26 @@ fn publish(replay: &Connection, path: &Path) -> Result<()> {
 }
 
 /// Makes the closed, complete replay at `staging` the store at `path`, where the rebuild found
-/// no store.
+/// no store, and reports whether it did.
 ///
 /// A hard link gives the store the replay's own file, so the disk holds the index once rather
-/// than twice, and it never replaces a file. When another process made the store meanwhile,
-/// the link is not made, or fails, and [`publish`] copies the replay into that store's file
-/// instead. The staging name of a linked replay is removed here; that of a copied one is left
-/// to the caller.
-fn move_into_place(staging: &Path, path: &Path) -> Result<()> {
+/// than twice. It replaces no file: the empty file a failed copy leaves is removed first, and a
+/// file that appears after that makes the link fail. When the link is not made, because the
+/// path names a store again or because the link fails, as on a file system with no hard links,
+/// [`publish`] copies the replay into the store at `path` instead. The staging name of a linked
+/// replay is removed here; that of a copied one is left to the caller.
+fn move_into_place(staging: &Path, path: &Path) -> Result<bool> {
     if missing_or_empty(path)? {
         remove_file(path)?;
-        match fs::hard_link(staging, path) {
-            Ok(()) => return remove_file(staging),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("linking {}", path.display()));
-            }
+        if fs::hard_link(staging, path).is_ok() {
+            remove_file(staging)?;
+            return Ok(true);
         }
     }
     let replay = Connection::open(staging)
         .with_context(|| format!("opening the replay at {}", staging.display()))?;
-    publish(&replay, path)
+    publish(&replay, path)?;
+    Ok(false)
 }
 
 /// Reports whether `path` names no store a connection can be on: no file, or an empty one, as a
@@ -2069,7 +2075,7 @@ mod tests {
         let log = companion(&staging, "-wal").exists() || companion(&staging, "-shm").exists();
         let replayed = inode(&staging)?;
 
-        move_into_place(&staging, &path)?;
+        let moved = move_into_place(&staging, &path)?;
         let linked = inode(&path)?;
         let left_behind = staging.exists();
         let store = Store::open(&path, &sources, &resolved)?;
@@ -2077,6 +2083,7 @@ mod tests {
         drop(store);
         remove_scratch(&root)?;
 
+        assert!(moved, "the replay was copied instead of linked");
         assert!(
             !log,
             "a closed replay leaves no write-ahead log or shared-memory file beside it"
@@ -2113,12 +2120,17 @@ mod tests {
 
         let store = Store::rebuild(&data, &state)?;
         let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
-        let peak = store.rebuilt().and_then(|rebuilt| rebuilt.peak);
+        let rebuilt = store.rebuilt();
         let staging_files = staging_files(&state)?;
         let (held, index) = state_bytes(&state)?;
         drop(store);
         remove_scratch(&root)?;
 
+        assert_eq!(
+            rebuilt.map(|rebuilt| rebuilt.linked),
+            Some(true),
+            "the rebuild copied its replay instead of linking it"
+        );
         assert_eq!(
             found.map(|record| record.text),
             Some("the window text".to_owned())
@@ -2128,6 +2140,7 @@ mod tests {
             held <= index,
             "the state directory holds {held} bytes, more than its one index of {index}"
         );
+        let peak = rebuilt.and_then(|rebuilt| rebuilt.peak);
         assert!(
             peak.is_some_and(|peak| peak.used > 0 && peak.used <= peak.total),
             "the rebuild sampled its file system: {peak:?}"
@@ -2135,8 +2148,8 @@ mod tests {
         Ok(())
     }
 
-    /// A rebuild over a store that exists copies the replay into that store's own file, so a
-    /// connection already open on the store reads the new index.
+    /// A rebuild over a store that exists copies the replay into that store's own file rather
+    /// than putting another file in its place.
     #[cfg(unix)]
     #[test]
     fn a_rebuild_over_an_existing_store_copies_into_its_file() -> Result<()> {
@@ -2158,11 +2171,17 @@ mod tests {
 
         let store = Store::rebuild(&data, &state)?;
         let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
+        let published = store.rebuilt().map(|rebuilt| rebuilt.linked);
         let rebuilt = inode(&state.store())?;
         let staging_files = staging_files(&state)?;
         drop(store);
         remove_scratch(&root)?;
 
+        assert_eq!(
+            published,
+            Some(false),
+            "the rebuild linked its replay over a store that exists"
+        );
         assert_eq!(
             rebuilt, existing,
             "the rebuild replaced the store's file instead of copying into it"
@@ -2195,7 +2214,7 @@ mod tests {
         )?;
         let existing = inode(&path)?;
 
-        move_into_place(staging.path(), &path)?;
+        let moved = move_into_place(staging.path(), &path)?;
         let copied = inode(&path)?;
         let replayed = other.get(&pointer("slack:C0EXAMPLE01/1")?)?;
         let overwritten = other.get(&pointer("slack:C0EXAMPLE01/2")?)?;
@@ -2205,6 +2224,7 @@ mod tests {
         drop(other);
         remove_scratch(&root)?;
 
+        assert!(!moved, "the replay was linked over a store that exists");
         assert_eq!(
             copied, existing,
             "the replay replaced a store another process made instead of copying into it"
@@ -2276,11 +2296,17 @@ mod tests {
 
         let store = Store::rebuild(&data, &state)?;
         let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
+        let published = store.rebuilt().map(|rebuilt| rebuilt.linked);
         let rebuilt = inode(&state.store())?;
         let (held, index) = state_bytes(&state)?;
         drop(store);
         remove_scratch(&root)?;
 
+        assert_eq!(
+            published,
+            Some(true),
+            "the rebuild copied into the empty file instead of linking its replay"
+        );
         assert_ne!(
             rebuilt, empty,
             "the rebuild copied into the empty file instead of linking its replay there"
