@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -24,7 +24,7 @@ use crate::source::{
     self, FetchRequest, Request as SourceRequest, Session, SourceOutcome, SourceRef, StreamResult,
     StreamStatus,
 };
-use crate::store::Store;
+use crate::store::{database_bytes, disk_use, Store};
 use crate::windows::{
     self, Manifest, SourceManifest, SourcedRecord, Status, StreamManifest, Window,
 };
@@ -68,6 +68,8 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     // What the windows this store has not indexed yet delivered — another machine's fetches, or
     // a window whose indexing failed after it was published — counts as delivered too.
     store.catch_up(data)?;
+    let disk = index_disk(&context.tree.root, state, &store);
+    eprintln!("ctx fetch: index disk: {disk}");
     let writer = Publisher {
         context,
         data,
@@ -133,6 +135,53 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         errored,
         cursors,
     })
+}
+
+/// What the fetch job's disk holds once its index is open, as one line: the bytes of the
+/// clone's files, the bytes of the store with the write-ahead log files beside it, and the
+/// largest of the rebuild's samples of the bytes in use on the store's file system
+/// ([`crate::store::Rebuilt`]), of the bytes it holds. A copy into an existing store is sampled
+/// only before and after it, not while it runs. When the index needed no rebuild, the last
+/// figure is what is in use now. A figure that cannot be read is written as unknown and stops
+/// nothing.
+fn index_disk(clone: &Path, state: &StateDir, store: &Store) -> String {
+    let (peak, rebuilt) = match store.rebuilt() {
+        Some(rebuilt) => (rebuilt.peak, ""),
+        None => (disk_use(state.root()), " (no rebuild)"),
+    };
+    let peak = match peak {
+        Some(peak) => format!("{} of {} bytes", peak.used, peak.total),
+        None => "unknown".to_owned(),
+    };
+    let clone = byte_count(file_bytes(clone).ok());
+    let index = byte_count(database_bytes(&state.store()).ok());
+    format!("clone {clone}, store {index}, peak used {peak}{rebuilt}")
+}
+
+/// A count of bytes as the fetch writes it, or `unknown`.
+fn byte_count(count: Option<u64>) -> String {
+    match count {
+        Some(count) => format!("{count} bytes"),
+        None => "unknown".to_owned(),
+    }
+}
+
+/// The bytes of the regular files under `directory`. No symbolic link is followed.
+fn file_bytes(directory: &Path) -> std::io::Result<u64> {
+    let mut total = 0;
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                total += entry.metadata()?.len();
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// A window this process published: its manifest and its delta.

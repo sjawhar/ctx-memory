@@ -50,8 +50,9 @@ const SERVED: &str = "served-windows";
 /// The file belongs to the call that made it: its name carries this process's id and a counter,
 /// so no other run can name it, and no other run may remove it — the process that made one may
 /// still be writing it. That leaves this call as the only one able to collect the file a failed
-/// replay wrote, and nothing else in the tree ever does. A successful rebuild has copied the
-/// file into the store by then, so it is removed the same way.
+/// replay wrote, and nothing else in the tree ever does. A successful rebuild has by then either
+/// copied the file into the store, and it is removed the same way, or made it the store's own
+/// file under the store's name and removed the staging name itself.
 struct Staging(PathBuf);
 
 impl Staging {
@@ -74,6 +75,27 @@ pub struct Store {
     conn: Connection,
     sources: PathBuf,
     resolved: PathBuf,
+    rebuilt: Option<Rebuilt>,
+}
+
+/// The bytes in use on a file system, and the bytes it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskUse {
+    pub used: u64,
+    pub total: u64,
+}
+
+/// What a rebuild did, and what it saw of the file system that holds the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rebuilt {
+    /// Whether the replay's own file became the store ([`move_into_place`]), rather than being
+    /// copied into the store's file ([`publish`]).
+    pub linked: bool,
+    /// The sample with the most bytes in use. The rebuild samples the file system after each
+    /// window of both passes of the replay, once the replay is complete, after the checkpoint
+    /// of a replay that becomes the store while its write-ahead log is still beside it, and
+    /// once the store holds the replay. `None` when the file system answered none of them.
+    pub peak: Option<DiskUse>,
 }
 
 /// Each source's verbatim declaration, kept with the windows so a rebuild restores it.
@@ -136,8 +158,8 @@ impl Store {
     /// declared after this machine built its index is not treated as one nothing has declared.
     /// A source the file does not name keeps what the store learned, which is what a live
     /// resolve wrote. This call writes the schema version straight away, so a caller that
-    /// wants the store at `path` to hold a complete replay builds it elsewhere and copies it
-    /// in, as [`Store::rebuild`] does.
+    /// wants the store at `path` to hold a complete replay builds it elsewhere and links or
+    /// copies it in, as [`Store::rebuild`] does.
     ///
     /// # Errors
     ///
@@ -191,6 +213,7 @@ impl Store {
             conn,
             sources: sources.to_path_buf(),
             resolved: resolved.to_path_buf(),
+            rebuilt: None,
         };
         store.take_declarations()?;
         Ok(store)
@@ -200,22 +223,26 @@ impl Store {
     ///
     /// Those files are the completed windows in the data directory and the records live
     /// resolution kept in the state directory; the store is an index of them and carries
-    /// nothing they do not. The replay runs in a staging file and is copied into the store's
-    /// own file, in one SQLite transaction, only once it is complete: an interrupted rebuild
-    /// leaves the old index and is retried rather than answering from half the history, and a
-    /// connection that already holds the store open reads the old index or the new one in that
-    /// same file. Opening the replay takes the share's verbatim declarations, so what a live
-    /// resolve learned here survives only for a source the share does not declare.
+    /// nothing they do not. The replay runs in a staging file and is published only once it is
+    /// complete, so an interrupted rebuild leaves the old index and is retried rather than
+    /// answering from half the history. A store that holds an index gets the replay copied into
+    /// its own file in one SQLite transaction, so a connection that already holds it open reads
+    /// the old index or the new one in that same file. Where there is no store, or only an empty
+    /// file a failed copy left, the replay's own file becomes the store, so the disk holds the
+    /// index once rather than twice ([`missing_or_empty`]). Opening the replay takes the
+    /// share's verbatim declarations, so what a live resolve learned here survives only for a
+    /// source the share does not declare.
     ///
     /// The replay holds the records of one window at a time. What it holds therefore does not
     /// grow with the number of windows on the share, and `tests/rebuild_bounded.rs` pins that
     /// bound. The records live resolution kept are the one exception, and the comment beside
-    /// them gives the reason.
+    /// them gives the reason. The store returned says, in [`Store::rebuilt`], the most of its
+    /// file system the rebuild had in use.
     ///
     /// # Errors
     ///
     /// Returns an error when a window or resolved file cannot be read, or the replay cannot be
-    /// written or copied into place.
+    /// written, linked or copied into place.
     pub fn rebuild(data: &DataDir, state: &StateDir) -> Result<Self> {
         let path = state.store();
         // One rebuild per caller: no lock covers a read command, and two of them racing must
@@ -227,7 +254,8 @@ impl Store {
             NEXT_REBUILD.fetch_add(1, Ordering::Relaxed)
         )));
         remove_database(staging.path())?;
-        {
+        let mut peak = None;
+        let linked = {
             let store = Self::open(staging.path(), &data.sources(), &state.resolved())?;
             // The replay reads the windows twice, in two orders, because the two tables it
             // writes read back in two orders. `deliver` writes the delivered table, where the
@@ -247,6 +275,7 @@ impl Store {
                 // The records of this window end here. One fetch time and one identifier stay
                 // for each window, and no number of records makes that pair larger.
                 order.push((fetched_at, window));
+                sample(&mut peak, state.root());
             }
             order.sort_by(|left, right| {
                 left.0
@@ -276,6 +305,7 @@ impl Store {
                 for (source, records) in by_source {
                     store.put_all(&source, &records, fetched_at)?;
                 }
+                sample(&mut peak, state.root());
             }
             for entry in resolved {
                 store.put_all(&entry.source, &[entry.record], entry.fetched_at)?;
@@ -286,9 +316,29 @@ impl Store {
                 store.mark_indexed(FETCHED, &through)?;
                 store.mark_indexed(SERVED, &through)?;
             }
-            publish(&store.conn, &path)?;
-        }
-        Self::open(&path, &data.sources(), &state.resolved())
+            sample(&mut peak, state.root());
+            let linked = if missing_or_empty(&path)? {
+                store.checkpoint(staging.path())?;
+                sample(&mut peak, state.root());
+                store.close(staging.path())?;
+                move_into_place(staging.path(), &path)?
+            } else {
+                publish(&store.conn, &path)?;
+                false
+            };
+            sample(&mut peak, state.root());
+            linked
+        };
+        let mut store = Self::open(&path, &data.sources(), &state.resolved())?;
+        store.rebuilt = Some(Rebuilt { linked, peak });
+        Ok(store)
+    }
+
+    /// What the rebuild that made this store saw of the file system that holds it, or `None`
+    /// for a store opened as it was.
+    #[must_use]
+    pub fn rebuilt(&self) -> Option<Rebuilt> {
+        self.rebuilt
     }
 
     /// Inserts the versions of `records` the store does not hold yet, and notes that this fetch
@@ -513,6 +563,36 @@ impl Store {
             )
             .with_context(|| format!("noting window {window} as indexed"))?;
         Ok(())
+    }
+
+    /// Copies every page the store's write-ahead log holds into the database file, while the
+    /// log stays beside it until [`Store::close`]. SQLite checkpoints on close as well, but when
+    /// that checkpoint cannot finish, as on a full disk, it leaves the log beside the file and
+    /// reports nothing.
+    fn checkpoint(&self, path: &Path) -> Result<()> {
+        let (busy, log, checkpointed): (i64, i64, i64) = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(FULL)", params![], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .with_context(|| format!("checkpointing {}", path.display()))?;
+        if busy != 0 || log != checkpointed {
+            bail!(
+                "{} kept frames of its write-ahead log that a checkpoint did not copy",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Closes a store whose log [`Store::checkpoint`] copied in full and removes the files
+    /// SQLite keeps beside it, so the database file can take another name.
+    fn close(self, path: &Path) -> Result<()> {
+        self.conn
+            .close()
+            .map_err(|(_, error)| error)
+            .with_context(|| format!("closing {}", path.display()))?;
+        remove_companions(path)
     }
 
     /// Keeps the records one live resolution obtained, so a rebuilt index still holds them.
@@ -832,8 +912,8 @@ fn authored_query(schemes: usize, order: &str) -> String {
 ///
 /// It reads the schema version, which every store carries from the moment it is created. What
 /// keeps a half-replayed store from being read is [`Store::rebuild`]: it replays into a staging
-/// file of its own and copies that into `path` in one transaction only once the replay is
-/// complete.
+/// file of its own and, only once the replay is complete, links that file as `path` or copies
+/// it into `path` in one transaction.
 fn usable(path: &Path) -> Result<bool> {
     if !path.is_file() {
         return Ok(false);
@@ -849,9 +929,16 @@ fn usable(path: &Path) -> Result<bool> {
 ///
 /// SQLite's backup copies every page under the store's own write lock, in one transaction:
 /// a connection that holds the store open reads the old index or the new one, and a copy that
-/// dies part way leaves the old one. The file is never swapped for another. Renaming a new file
-/// over it would leave every open connection on a file no path names, sharing its write-ahead
-/// log and shared-memory file with the new one, which SQLite does not survive.
+/// dies part way leaves the old one. A store's file is never swapped for another. Renaming a
+/// new file over it would leave every open connection on a file no path names, sharing its
+/// write-ahead log and shared-memory file with the new one, which SQLite does not survive.
+/// Where there is no store, or only the empty file a failed copy leaves with nothing beside it,
+/// the replay's own file becomes the store instead, by a hard link ([`move_into_place`]). That
+/// empty file is the one file the link takes the place of. Inside one process, a rebuild runs
+/// through [`Store::load`], which lets one run at a time ([`REBUILDING`]), and any other
+/// connection on that file only reads its schema version and closes ([`usable`]). Another
+/// process that opens that file in the moment before it is removed, as its own copy does, is
+/// left on a file no path names.
 ///
 /// The copy does not switch the store's journal mode itself: page one carries the replay's
 /// write-ahead-log header, so a store this call creates is in that mode once the copy commits.
@@ -883,15 +970,123 @@ fn publish(replay: &Connection, path: &Path) -> Result<()> {
     }
 }
 
+/// Makes the closed, complete replay at `staging` the store at `path`, where the rebuild found
+/// no store, and reports whether it did.
+///
+/// A hard link gives the store the replay's own file, so the disk holds the index once rather
+/// than twice. It replaces no file: the empty file a failed copy leaves is removed first, and a
+/// file that appears after that makes the link fail. When the link is not made, because the
+/// path names a store again or because the link fails, as on a file system with no hard links,
+/// [`publish`] copies the replay into the store at `path` instead. The staging name of a linked
+/// replay is removed here; that of a copied one is left to the caller.
+fn move_into_place(staging: &Path, path: &Path) -> Result<bool> {
+    if missing_or_empty(path)? {
+        remove_file(path)?;
+        if fs::hard_link(staging, path).is_ok() {
+            remove_file(staging)?;
+            return Ok(true);
+        }
+    }
+    let replay = Connection::open(staging)
+        .with_context(|| format!("opening the replay at {}", staging.display()))?;
+    publish(&replay, path)?;
+    Ok(false)
+}
+
+/// Reports whether `path` names no store a connection can be on: no file, or an empty one, as a
+/// copy into a new store that failed part way leaves, with no write-ahead log, shared-memory
+/// file or rollback journal beside it. Such a file can be removed and the replay linked in its
+/// place. Beside any other file, or beside a log or a journal that SQLite would read into the
+/// file at `path`, the replay is copied.
+fn missing_or_empty(path: &Path) -> Result<bool> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if companion(path, suffix).exists() {
+            return Ok(false);
+        }
+    }
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len() == 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 /// Removes a SQLite database and the write-ahead log files beside it.
 fn remove_database(path: &Path) -> Result<()> {
     remove_file(path)?;
+    remove_companions(path)
+}
+
+/// Removes the write-ahead log files beside a SQLite database.
+fn remove_companions(path: &Path) -> Result<()> {
     for suffix in ["-wal", "-shm"] {
-        let mut companion = path.as_os_str().to_os_string();
-        companion.push(suffix);
-        remove_file(&PathBuf::from(companion))?;
+        remove_file(&companion(path, suffix))?;
     }
     Ok(())
+}
+
+/// The file SQLite keeps beside the database at `path` under `suffix`.
+fn companion(path: &Path, suffix: &str) -> PathBuf {
+    let mut companion = path.as_os_str().to_os_string();
+    companion.push(suffix);
+    PathBuf::from(companion)
+}
+
+/// The bytes of the SQLite database at `path` and of the write-ahead log files beside it.
+///
+/// # Errors
+///
+/// Returns an error when a file that is there cannot be read.
+pub fn database_bytes(path: &Path) -> std::io::Result<u64> {
+    let mut total = 0;
+    for suffix in ["", "-wal", "-shm"] {
+        match fs::metadata(companion(path, suffix)) {
+            Ok(metadata) => total += metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
+}
+
+/// The bytes in use on the file system that holds `path`, and the bytes it holds, or `None`
+/// when that file system does not say.
+#[cfg(unix)]
+#[must_use]
+pub fn disk_use(path: &Path) -> Option<DiskUse> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // A zeroed `statvfs` is a valid value: every field is a number.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // `path` is a NUL-terminated string and `stat` a valid `statvfs` that this call fills.
+    if unsafe { libc::statvfs(path.as_ptr(), &raw mut stat) } != 0 {
+        return None;
+    }
+    let block = u128::from(stat.f_frsize);
+    let used = u128::from(stat.f_blocks.saturating_sub(stat.f_bfree)) * block;
+    let total = u128::from(stat.f_blocks) * block;
+    Some(DiskUse {
+        used: u64::try_from(used).ok()?,
+        total: u64::try_from(total).ok()?,
+    })
+}
+
+/// A file system outside Unix is not sampled.
+#[cfg(not(unix))]
+#[must_use]
+pub fn disk_use(_path: &Path) -> Option<DiskUse> {
+    None
+}
+
+/// Keeps in `peak` whichever of it and a sample of the file system that holds `directory` has
+/// more bytes in use.
+fn sample(peak: &mut Option<DiskUse>, directory: &Path) {
+    *peak = peak
+        .take()
+        .into_iter()
+        .chain(disk_use(directory))
+        .max_by_key(|disk| disk.used);
 }
 
 fn remove_file(path: &Path) -> Result<()> {
@@ -1017,7 +1212,10 @@ mod tests {
     use anyhow::{Context as _, Result};
     use chrono::{DateTime, TimeZone as _, Utc};
 
-    use super::{authored_query, publish, Store};
+    use super::{
+        authored_query, companion, database_bytes, missing_or_empty, move_into_place, publish,
+        Staging, Store,
+    };
     use crate::config::{DataDir, StateDir};
     use crate::pointer::Pointer;
     use crate::record::Record;
@@ -1057,6 +1255,44 @@ mod tests {
         }
         found.sort();
         Ok(found)
+    }
+
+    /// The inode of the file at `path`.
+    #[cfg(unix)]
+    fn inode(path: &Path) -> Result<u64> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        Ok(std::fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .ino())
+    }
+
+    /// The bytes of the regular files in a state directory, and the bytes of its store with the
+    /// write-ahead log files beside it.
+    #[cfg(unix)]
+    fn state_bytes(state: &StateDir) -> Result<(u64, u64)> {
+        let mut held = 0;
+        for entry in std::fs::read_dir(state.root())? {
+            let metadata = entry?.metadata()?;
+            if metadata.is_file() {
+                held += metadata.len();
+            }
+        }
+        Ok((held, database_bytes(&state.store())?))
+    }
+
+    /// A complete replay at `staging` that holds one record, closed as a rebuild closes a
+    /// replay before it links it.
+    #[cfg(unix)]
+    fn closed_replay(staging: &Path, sources: &Path, resolved: &Path) -> Result<()> {
+        let replay = Store::open(staging, sources, resolved)?;
+        replay.put_all(
+            "slack",
+            &[record("slack:C0EXAMPLE01/1", "the window text")],
+            at(12),
+        )?;
+        replay.checkpoint(staging)?;
+        replay.close(staging)
     }
 
     fn at(hour: u32) -> DateTime<Utc> {
@@ -1825,6 +2061,311 @@ mod tests {
             plan.iter()
                 .any(|step| step.contains("USING INDEX record_author")),
             "the lookup reads the author index: {plan:?}"
+        );
+        Ok(())
+    }
+
+    /// Where there is no store, the replay becomes the store's own file, not a copy of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_store_gets_the_replays_own_file() -> Result<()> {
+        let root = scratch("link-replay")?;
+        let sources = root.join("sources.json");
+        let resolved = root.join("resolved");
+        let staging = root.join("store.rebuilding-0-0");
+        let path = root.join("store.sqlite3");
+        closed_replay(&staging, &sources, &resolved)?;
+        let log = companion(&staging, "-wal").exists() || companion(&staging, "-shm").exists();
+        let replayed = inode(&staging)?;
+
+        let moved = move_into_place(&staging, &path)?;
+        let linked = inode(&path)?;
+        let left_behind = staging.exists();
+        let store = Store::open(&path, &sources, &resolved)?;
+        let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
+        drop(store);
+        remove_scratch(&root)?;
+
+        assert!(moved, "the replay was copied instead of linked");
+        assert!(
+            !log,
+            "a closed replay leaves no write-ahead log or shared-memory file beside it"
+        );
+        assert_eq!(
+            linked, replayed,
+            "the store is the replay's own file, not a copy of it"
+        );
+        assert!(
+            !left_behind,
+            "the staging name is removed once the store holds the replay's file"
+        );
+        assert_eq!(
+            found.map(|record| record.text),
+            Some("the window text".to_owned())
+        );
+        Ok(())
+    }
+
+    /// A rebuild where there is no store leaves one index in the state directory and no staging
+    /// file, answers from the windows, and says how much of its file system it had in use.
+    #[cfg(unix)]
+    #[test]
+    fn a_cold_rebuild_leaves_one_copy_of_the_index() -> Result<()> {
+        let root = scratch("cold-rebuild")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        window(
+            &data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[record("slack:C0EXAMPLE01/1", "the window text")],
+        )?;
+
+        let store = Store::rebuild(&data, &state)?;
+        let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
+        let rebuilt = store.rebuilt();
+        let staging_files = staging_files(&state)?;
+        let (held, index) = state_bytes(&state)?;
+        drop(store);
+        remove_scratch(&root)?;
+
+        assert_eq!(
+            rebuilt.map(|rebuilt| rebuilt.linked),
+            Some(true),
+            "the rebuild copied its replay instead of linking it"
+        );
+        assert_eq!(
+            found.map(|record| record.text),
+            Some("the window text".to_owned())
+        );
+        assert_eq!(staging_files, Vec::<String>::new());
+        assert!(
+            held <= index,
+            "the state directory holds {held} bytes, more than its one index of {index}"
+        );
+        let peak = rebuilt.and_then(|rebuilt| rebuilt.peak);
+        assert!(
+            peak.is_some_and(|peak| peak.used > 0 && peak.used <= peak.total),
+            "the rebuild sampled its file system: {peak:?}"
+        );
+        Ok(())
+    }
+
+    /// A rebuild over a store that exists copies the replay into that store's own file rather
+    /// than putting another file in its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_rebuild_over_an_existing_store_copies_into_its_file() -> Result<()> {
+        let root = scratch("warm-rebuild")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        window(
+            &data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[record("slack:C0EXAMPLE01/1", "the window text")],
+        )?;
+        drop(Store::open(
+            &state.store(),
+            &data.sources(),
+            &state.resolved(),
+        )?);
+        let existing = inode(&state.store())?;
+
+        let store = Store::rebuild(&data, &state)?;
+        let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
+        let published = store.rebuilt().map(|rebuilt| rebuilt.linked);
+        let rebuilt = inode(&state.store())?;
+        let staging_files = staging_files(&state)?;
+        drop(store);
+        remove_scratch(&root)?;
+
+        assert_eq!(
+            published,
+            Some(false),
+            "the rebuild linked its replay over a store that exists"
+        );
+        assert_eq!(
+            rebuilt, existing,
+            "the rebuild replaced the store's file instead of copying into it"
+        );
+        assert_eq!(
+            found.map(|record| record.text),
+            Some("the window text".to_owned())
+        );
+        assert_eq!(staging_files, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// A store another process made while the replay ran is not replaced: the replay is copied
+    /// into that store's file, which a connection already open on it then reads, and the
+    /// staging file is left to the caller's guard.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_made_during_the_replay_gets_the_replay_copied_in() -> Result<()> {
+        let root = scratch("link-race")?;
+        let sources = root.join("sources.json");
+        let resolved = root.join("resolved");
+        let staging = Staging(root.join("store.rebuilding-0-0"));
+        let path = root.join("store.sqlite3");
+        closed_replay(staging.path(), &sources, &resolved)?;
+        let other = Store::open(&path, &sources, &resolved)?;
+        other.put_all(
+            "slack",
+            &[record("slack:C0EXAMPLE01/2", "only in the other store")],
+            at(12),
+        )?;
+        let existing = inode(&path)?;
+
+        let moved = move_into_place(staging.path(), &path)?;
+        let copied = inode(&path)?;
+        let replayed = other.get(&pointer("slack:C0EXAMPLE01/1")?)?;
+        let overwritten = other.get(&pointer("slack:C0EXAMPLE01/2")?)?;
+        let left = staging.path().exists();
+        drop(staging);
+        let collected = !root.join("store.rebuilding-0-0").exists();
+        drop(other);
+        remove_scratch(&root)?;
+
+        assert!(!moved, "the replay was linked over a store that exists");
+        assert_eq!(
+            copied, existing,
+            "the replay replaced a store another process made instead of copying into it"
+        );
+        assert_eq!(
+            replayed.map(|record| record.text),
+            Some("the window text".to_owned())
+        );
+        assert_eq!(
+            overwritten.map(|record| record.text),
+            None,
+            "the copy replaces what the store held"
+        );
+        assert!(
+            left,
+            "the staging file of a copied replay is left for the caller to remove"
+        );
+        assert!(
+            collected,
+            "the caller's guard removes the staging file of a copied replay"
+        );
+        Ok(())
+    }
+
+    /// Only a missing file, or an empty one with no write-ahead log, shared-memory file or
+    /// rollback journal beside it, is no store: an empty file beside a log or a journal is one
+    /// SQLite may still read, and a file that holds anything is a store.
+    #[test]
+    fn only_a_missing_or_empty_file_with_nothing_beside_it_is_no_store() -> Result<()> {
+        let root = scratch("missing-or-empty")?;
+        let path = root.join("store.sqlite3");
+        let missing = missing_or_empty(&path)?;
+        std::fs::write(&path, b"")?;
+        let empty = missing_or_empty(&path)?;
+        std::fs::write(companion(&path, "-wal"), b"")?;
+        let beside_a_log = missing_or_empty(&path)?;
+        std::fs::remove_file(companion(&path, "-wal"))?;
+        std::fs::write(companion(&path, "-journal"), b"")?;
+        let beside_a_journal = missing_or_empty(&path)?;
+        std::fs::remove_file(companion(&path, "-journal"))?;
+        std::fs::write(&path, b"SQLite format 3\0")?;
+        let written = missing_or_empty(&path)?;
+        remove_scratch(&root)?;
+
+        assert_eq!(
+            [missing, empty, beside_a_log, beside_a_journal, written],
+            [true, true, false, false, false]
+        );
+        Ok(())
+    }
+
+    /// A rebuild over the empty file a failed copy leaves links its replay in that file's place
+    /// rather than copying into it, so the disk holds one index.
+    #[cfg(unix)]
+    #[test]
+    fn a_rebuild_over_an_empty_store_file_links_its_replay_in_place() -> Result<()> {
+        let root = scratch("empty-store")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        window(
+            &data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[record("slack:C0EXAMPLE01/1", "the window text")],
+        )?;
+        std::fs::create_dir_all(state.root())?;
+        std::fs::write(state.store(), b"")?;
+        let empty = inode(&state.store())?;
+
+        let store = Store::rebuild(&data, &state)?;
+        let found = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
+        let published = store.rebuilt().map(|rebuilt| rebuilt.linked);
+        let rebuilt = inode(&state.store())?;
+        let (held, index) = state_bytes(&state)?;
+        drop(store);
+        remove_scratch(&root)?;
+
+        assert_eq!(
+            published,
+            Some(true),
+            "the rebuild copied into the empty file instead of linking its replay"
+        );
+        assert_ne!(
+            rebuilt, empty,
+            "the rebuild copied into the empty file instead of linking its replay there"
+        );
+        assert_eq!(
+            found.map(|record| record.text),
+            Some("the window text".to_owned())
+        );
+        assert!(
+            held <= index,
+            "the state directory holds {held} bytes, more than its one index of {index}"
+        );
+        Ok(())
+    }
+
+    /// A write-ahead log left without its database is not read into the store a rebuild makes:
+    /// the replay is copied into a store SQLite creates empty, which discards the log, rather
+    /// than linked into a place where SQLite would read the log into it.
+    #[test]
+    fn a_rebuild_beside_a_stray_write_ahead_log_does_not_read_it() -> Result<()> {
+        let root = scratch("stray-log")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        window(
+            &data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[record("slack:C0EXAMPLE01/1", "the window text")],
+        )?;
+        let log = companion(&state.store(), "-wal");
+        let kept = root.join("kept-wal");
+        let crashed = Store::open(&state.store(), &data.sources(), &state.resolved())?;
+        crashed.put_all(
+            "slack",
+            &[record("slack:C0EXAMPLE01/2", "a record of another index")],
+            at(12),
+        )?;
+        std::fs::copy(&log, &kept)?;
+        drop(crashed);
+        std::fs::remove_file(state.store())?;
+        std::fs::rename(&kept, &log)?;
+
+        let store = Store::rebuild(&data, &state)?;
+        let window_record = store.get(&pointer("slack:C0EXAMPLE01/1")?)?;
+        let stray = store.get(&pointer("slack:C0EXAMPLE01/2")?)?;
+        drop(store);
+        remove_scratch(&root)?;
+
+        assert_eq!(
+            window_record.map(|record| record.text),
+            Some("the window text".to_owned())
+        );
+        assert_eq!(
+            stray.map(|record| record.text),
+            None,
+            "a record of the stray log's own index was read into the rebuilt one"
         );
         Ok(())
     }
