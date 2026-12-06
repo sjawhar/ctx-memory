@@ -20,8 +20,9 @@ use crate::marker;
 use crate::output::{self, Outcome, Sink};
 use crate::protocol::{
     self, Captured, CommandRequest, Committed, DeleteRequest, Draft, MarkerRequest, MarkerResponse,
-    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, COMMAND_ROUTE,
-    DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
+    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, Stale,
+    COMMAND_ROUTE, DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
+    STALE_RECORD,
 };
 use crate::redact;
 use crate::session_id;
@@ -206,30 +207,50 @@ impl Client {
         serde_json::from_value(value).context("decoding the server's answer")
     }
 
-    /// Writes one record through the server.
+    /// Writes one record through the server. With `expect_sha256`, the hash of the record the
+    /// writer read or [`protocol::ABSENT`], the server refuses the write as [`Written::Stale`]
+    /// when the record no longer is that; it is sent only to a server that checks it.
     ///
     /// # Errors
     ///
     /// Returns an error when the server cannot be reached or the write fails for a reason
-    /// other than a check finding.
-    pub fn put(&self, path: &str, content: &str, session: &str) -> Result<Written> {
+    /// other than a check finding or a stale record.
+    pub fn put(
+        &self,
+        path: &str,
+        content: &str,
+        expect_sha256: Option<&str>,
+        session: &str,
+    ) -> Result<Written> {
+        if expect_sha256.is_some() {
+            if let Some(refused) = self.unguarded()? {
+                return Ok(refused);
+            }
+        }
         self.write(
             PUT_ROUTE,
             &PutRequest {
                 path: path.to_owned(),
                 content: content.to_owned(),
+                expect_sha256: expect_sha256.map(str::to_owned),
                 session: Some(session.to_owned()),
             },
         )
     }
 
-    /// Writes several records through the server in one commit, or none of them.
+    /// Writes several records through the server in one commit, or none of them. A record
+    /// that names `expect_sha256` is guarded as [`Client::put`] guards one.
     ///
     /// # Errors
     ///
     /// Returns an error when the server cannot be reached or the write fails for a reason
-    /// other than a check finding.
+    /// other than a check finding or a stale record.
     pub fn put_batch(&self, records: Vec<RecordFile>, session: &str) -> Result<Written> {
+        if records.iter().any(|record| record.expect_sha256.is_some()) {
+            if let Some(refused) = self.unguarded()? {
+                return Ok(refused);
+            }
+        }
         self.write(
             PUT_BATCH_ROUTE,
             &PutBatchRequest {
@@ -237,6 +258,14 @@ impl Client {
                 session: Some(session.to_owned()),
             },
         )
+    }
+
+    /// [`Written::ServerTooOld`] when the server speaks a protocol older than
+    /// [`protocol::GUARDED_SINCE`]: it would take `expect_sha256` for a field it does not know
+    /// and write the record unchecked. `None` when it checks it.
+    fn unguarded(&self) -> Result<Option<Written>> {
+        let server = self.protocol()?;
+        Ok((server < protocol::GUARDED_SINCE).then_some(Written::ServerTooOld(server)))
     }
 
     /// Removes one record through the server.
@@ -352,6 +381,14 @@ impl Client {
                 )
             })?;
             return Ok(Written::Refused(refused));
+        }
+        if status == reqwest::StatusCode::CONFLICT
+            && value.get("code").and_then(Value::as_str) == Some(STALE_RECORD)
+        {
+            let stale = Stale::deserialize(&value).with_context(|| {
+                format!("the server answered {status} {STALE_RECORD} to {path} without its paths: {value}")
+            })?;
+            return Ok(Written::Stale(stale));
         }
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
@@ -487,6 +524,36 @@ fn read_answer(
 pub enum Written {
     Committed(String),
     Refused(Refused),
+    /// A record the write guards changed since its writer read it, so nothing was written.
+    Stale(Stale),
+    /// The write guards a record and the server speaks this protocol, older than
+    /// [`protocol::GUARDED_SINCE`], so it was not sent.
+    ServerTooOld(u32),
+}
+
+/// Why a guarded write was not sent to a server of protocol `server`.
+fn too_old(server: u32) -> String {
+    format!(
+        "server too old for expect_sha256: it speaks protocol {server}, the guard needs {}; \
+         nothing was written",
+        protocol::GUARDED_SINCE
+    )
+}
+
+/// Prints why a guarded write was not made and fails the command: the JSON error envelope, or
+/// the reason alone as text, on standard output, where a refusal is printed too.
+fn report_unwritten(
+    reason: String,
+    json: bool,
+    command: &str,
+    sink: &mut Sink<'_>,
+) -> Result<Outcome> {
+    if json {
+        output::emit_error(&mut *sink.out, command, reason)?;
+    } else {
+        writeln!(sink.out, "{}", output::printable(&reason))?;
+    }
+    Ok(Outcome::StructuralDefects)
 }
 
 fn error_text(status: reqwest::StatusCode, value: &Value) -> String {
@@ -564,9 +631,13 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
     let session = id.map_or_else(session_id::user, str::to_owned);
     match route {
         Remote::Local => Ok(None),
-        Remote::Put { path, source } => {
+        Remote::Put {
+            path,
+            source,
+            expect_sha256,
+        } => {
             let content = record_content(source)?;
-            let written = client()?.put(path, &content, &session)?;
+            let written = client()?.put(path, &content, expect_sha256, &session)?;
             report_write(&written, cli.json, "record put", path, sink).map(Some)
         }
         Remote::PutBatch { source } => {
@@ -743,8 +814,8 @@ fn record_content(source: &str) -> Result<String> {
     Ok(content)
 }
 
-/// Reads the records of a batch, a JSON list of `{"path": …, "content": …}` objects, from the
-/// named file, or from standard input for `-`.
+/// Reads the records of a batch, a JSON list of `{"path": …, "content": …}` objects, each with
+/// an optional `"expect_sha256"`, from the named file, or from standard input for `-`.
 ///
 /// serde's own error quotes the value it could not read, and that value is the caller's text:
 /// a record, or a credential pasted in by mistake. So the error says where the batch went
@@ -759,7 +830,8 @@ fn batch_records(source: &str) -> Result<Vec<RecordFile>> {
         };
         anyhow!(
             "reading the batch from {from} failed at line {}, column {}: a batch is a JSON list \
-             of {{\"path\": …, \"content\": …}} objects",
+             of {{\"path\": …, \"content\": …}} objects, each with an optional \
+             \"expect_sha256\"",
             error.line(),
             error.column()
         )
@@ -770,7 +842,8 @@ fn batch_records(source: &str) -> Result<Vec<RecordFile>> {
     Ok(records)
 }
 
-/// Prints what a write did, and fails the command when the server refused it.
+/// Prints what a write did, and fails the command when the server refused it or did not
+/// write it.
 fn report_write(
     written: &Written,
     json: bool,
@@ -811,11 +884,13 @@ fn report_write(
             })?;
             Ok(Outcome::StructuralDefects)
         }
+        Written::Stale(stale) => report_unwritten(stale.error.clone(), json, command, sink),
+        Written::ServerTooOld(server) => report_unwritten(too_old(*server), json, command, sink),
     }
 }
 
-/// Prints what a batch write did, and fails the command when the server refused it. Each
-/// finding names the record it is about, since a batch has several.
+/// Prints what a batch write did, and fails the command when the server refused it or did not
+/// write it. Each finding names the record it is about, since a batch has several.
 fn report_batch(
     written: &Written,
     json: bool,
@@ -857,6 +932,10 @@ fn report_batch(
                 Ok(())
             })?;
             Ok(Outcome::StructuralDefects)
+        }
+        Written::Stale(stale) => report_unwritten(stale.error.clone(), json, "record put", sink),
+        Written::ServerTooOld(server) => {
+            report_unwritten(too_old(*server), json, "record put", sink)
         }
     }
 }

@@ -94,6 +94,7 @@ fn put_at(path: &str, content: &str) -> Change {
     Change::Put(vec![RecordFile {
         path: path.to_owned(),
         content: content.to_owned(),
+        expect_sha256: None,
     }])
 }
 
@@ -111,10 +112,12 @@ fn a_credential_in_any_record_of_a_batch_is_refused_by_that_record_s_path() -> R
         RecordFile {
             path: "decisions/plain.md".to_owned(),
             content: plain,
+            expect_sha256: None,
         },
         RecordFile {
             path: "decisions/leak.md".to_owned(),
             content: holding(&format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8")),
+            expect_sha256: None,
         },
     ]);
     let findings = credential_findings(&batch, "session")?;

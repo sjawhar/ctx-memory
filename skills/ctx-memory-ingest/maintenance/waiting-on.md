@@ -11,7 +11,7 @@ The pass reads no window, mints no record and never moves the marker.
 
 1. Run `ctx rules`, then `ctx open --json`. Each item is one open record to check.
 2. For each item:
-   1. Run `ctx record show <path>`.
+   1. Run `ctx record show <path> --json`: `data.text` is the record, `data.sha256` its hash.
    2. Read each source the record cites, in `source`, `sources` and every `quotes` entry,
       with `ctx resolve <pointer>`; add `--thread` (`ctx resolve --thread <pointer>`) so
       you read the message with the replies after it.
@@ -26,9 +26,11 @@ The pass reads no window, mints no record and never moves the marker.
       or who usually decides. A source that names nobody gives no name.
    5. When the list you decided differs from the record's, write the whole record back
       with `ctx_record_put`: the text `ctx record show` printed with only `waiting_on`
-      changed, and the field left out when the list is empty. Change nothing else: not the
-      status, the owner, the dates, the quotes, the body or `tracked_by`. When the list is
-      the same, write nothing.
+      changed, and the field left out when the list is empty, with its `data.sha256` as
+      `expect_sha256`. Change nothing else: not the status, the owner, the dates, the
+      quotes, the body or `tracked_by`. When the list is the same, write nothing. A write
+      that fails with `stale_record` changed nothing: the record changed since you read it,
+      so check it again from step 2.1.
 3. Run `ctx sweep` once every write is done. Fix a finding one of your writes caused with
    another write; report any other.
 4. Report how many open records you checked and how many you changed, and for each change

@@ -5,6 +5,7 @@
 //! route has always carried; `tests/protocol.rs` pins every one.
 
 use serde::{Deserialize, Serialize, Serializer};
+use sha2::{Digest as _, Sha256};
 
 use crate::marker;
 
@@ -25,7 +26,10 @@ use crate::marker;
 /// - 1: the v0.3 protocol. A window larger than one page is worked a page at a time:
 ///   [`PAGE_ROUTE`] records a page, and [`MARKER_ROUTE`] refuses to pass a window whose last
 ///   page no answer has listed.
-pub const VERSION: u32 = 1;
+/// - 2: a record put may name the hash of the record its writer read ([`PutRequest`]'s and
+///   [`RecordFile`]'s `expect_sha256`), and a put whose record changed since is answered `409`
+///   with a [`Stale`] body.
+pub const VERSION: u32 = 2;
 
 /// The header that carries the protocol version, in a request the client's and in an answer
 /// the server's. A request without it is from a client of protocol 0.
@@ -35,6 +39,25 @@ pub const VERSION_HEADER: &str = "X-Ctx-Protocol";
 /// `409` on [`PAGE_ROUTE`], and on a move of the marker ([`MARKER_ROUTE`]) that would pass a
 /// window with pages left: by that move it means to pass the whole window.
 pub const PAGED_SINCE: u32 = 1;
+
+/// The oldest server protocol that checks a put's `expect_sha256`. An older server reads the
+/// field as one it does not know and writes the record unchecked, so a client sends a guarded
+/// put only to a server of this protocol or later.
+pub const GUARDED_SINCE: u32 = 2;
+
+/// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
+/// stale if a record is there.
+pub const ABSENT: &str = "absent";
+
+/// The `code` of a [`Stale`] answer, by which a client tells it apart from any other `409`.
+pub const STALE_RECORD: &str = "stale_record";
+
+/// The hash a guarded put names, `record show` and `open` print, and the server checks: the
+/// SHA-256 of the record's bytes, in lowercase hexadecimal.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 /// The route that answers how the server is and which protocol version it speaks.
 pub const HEALTH_ROUTE: &str = "/healthz";
@@ -100,6 +123,11 @@ pub struct Captured {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PutRequest {
     pub content: String,
+    /// The [`sha256_hex`] of the record the writer read, or [`ABSENT`] when it found none; the
+    /// server refuses the put as [`Stale`] when the record no longer is that. A put without it
+    /// is written whatever the record holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_sha256: Option<String>,
     pub path: String,
     #[serde(default)]
     pub session: Option<String>,
@@ -114,10 +142,13 @@ pub struct PutBatchRequest {
     pub session: Option<String>,
 }
 
-/// One record a batch writes: its tree path and its whole text, frontmatter and body.
+/// One record a batch writes: its tree path and its whole text, frontmatter and body, and the
+/// hash of the record its writer read, as [`PutRequest`] carries it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RecordFile {
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_sha256: Option<String>,
     pub path: String,
 }
 
@@ -165,6 +196,15 @@ pub struct Committed {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Refused {
     pub findings: Vec<Finding>,
+}
+
+/// The answer to a guarded put whose records changed since the writer read them, `409`: nothing
+/// was written, and each path in `paths` is to be read again and written again.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Stale {
+    pub code: String,
+    pub error: String,
+    pub paths: Vec<String>,
 }
 
 /// The answer to a marker advance.

@@ -878,13 +878,16 @@ fn calls_received(calls: &Path) -> Vec<(Vec<String>, Option<String>)> {
 }
 
 /// The session writes no file, so a record reaches the server through `ctx_record_put`, the
-/// tool runner/ctx-record.ts adds: one record goes to `ctx record put -- <path> -` on standard
-/// input, several go to `ctx record put --batch -` as one JSON list, and no shell runs, so no
-/// text in a record is refused or read as shell, nested bullets, ` - ` and `reboot` among them.
-/// A stand-in `ctx` keeps the arguments and standard input of each call; it refuses a record
-/// that holds `REFUSE`, as the server refuses one, with the report the CLI prints for a refused
-/// write (tests/server.rs pins its form). The job log run-cycle.sh makes of omp's events holds
-/// one line for each call and none of the records' text. No model is called.
+/// tool runner/ctx-record.ts adds: one record goes to
+/// `ctx record put --expect-sha256 <hash> -- <path> -` on standard input, several go to
+/// `ctx record put --batch -` as one JSON list, each with its `expect_sha256`, and no shell runs,
+/// so no text in a record is refused or read as shell, nested bullets, ` - ` and `reboot` among
+/// them. A record that names no `expect_sha256` is refused by the tool itself, and no `ctx`
+/// runs for it. A stand-in `ctx` keeps the arguments and standard input of each call; it
+/// refuses a record that holds `REFUSE`, as the server refuses one, with the report the CLI
+/// prints for a refused write (tests/server.rs pins its form). The job log run-cycle.sh makes
+/// of omp's events holds one line for each call and none of the records' text. No model is
+/// called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
@@ -898,7 +901,7 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
     write_executable(
         &bin.join("ctx"),
         &format!(
-            "#!/bin/sh\ncall='{dir}'/$(ls '{dir}' | wc -l)\nmkdir \"$call\"\ni=0\nfor arg in \"$@\"; do\n  printf '%s' \"$arg\" > \"$call/$i\"\n  i=$((i + 1))\ndone\n[ \"$2\" = rm ] || cat > \"$call/stdin\"\nif grep -q REFUSE \"$call/stdin\" 2>/dev/null; then printf 'refused %s\\n  quote — the record holds REFUSE\\n' \"$4\"; exit 1; fi\necho stored\n",
+            "#!/bin/sh\ncall='{dir}'/$(ls '{dir}' | wc -l)\nmkdir \"$call\"\ni=0\nfor arg in \"$@\"; do\n  printf '%s' \"$arg\" > \"$call/$i\"\n  i=$((i + 1))\ndone\n[ \"$2\" = rm ] || cat > \"$call/stdin\"\nif grep -q REFUSE \"$call/stdin\" 2>/dev/null; then printf 'refused %s\\n  quote — the record holds REFUSE\\n' \"$6\"; exit 1; fi\necho stored\n",
             dir = calls.display()
         ),
     )?;
@@ -907,14 +910,16 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
         - a top-level bullet\n  - one nested bullet\n* a starred bullet\n\
         Ada - CEO said we had to reboot the host; see -e and -c.\n\
         It's \"quoted\" and 'single-quoted'.\n";
+    let read = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let pair = json!([
-        {"path": "decisions/left.md", "content": "Left, see [[decisions/right]].\n"},
-        {"path": "decisions/right.md", "content": "Right, see [[decisions/left]].\n"},
+        {"path": "decisions/left.md", "content": "Left, see [[decisions/right]].\n", "expect_sha256": "absent"},
+        {"path": "decisions/right.md", "content": "Right, see [[decisions/left]].\n", "expect_sha256": read},
     ]);
     let model = FakeModel::start(vec![
-        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/probe.md", "content": record}]}}),
-        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "--help", "content": "REFUSE this one"}]}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/probe.md", "content": record, "expect_sha256": "absent"}]}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "--help", "content": "REFUSE this one", "expect_sha256": "absent"}]}}),
         json!({"tool": "ctx_record_put", "input": {"records": pair}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/unread.md", "content": "Written without reading it.\n"}]}}),
         json!({"tool": "ctx_record_rm", "input": {"path": "decisions/probe.md"}}),
     ])?;
     let path = std::env::var("PATH").unwrap_or_default();
@@ -931,29 +936,25 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
     let end = outcome?;
 
     let results = model.tool_results()?;
-    let result = |step: usize| -> Result<(bool, String)> {
-        results
-            .iter()
-            .find(|(id, _, _)| *id == format!("toolu_{step}"))
-            .map(|(_, error, text)| (*error, text.clone()))
-            .with_context(|| {
-                format!("the session sent back no result for step {step}: {results:?}")
-            })
-    };
     let words = |list: &[&str]| {
         list.iter()
             .map(|word| (*word).to_owned())
             .collect::<Vec<_>>()
     };
+    let new_record = |path: &str| {
+        words(&[
+            "record",
+            "put",
+            "--expect-sha256",
+            "absent",
+            "--",
+            path,
+            "-",
+        ])
+    };
     let expected = vec![
-        (
-            words(&["record", "put", "--", "decisions/probe.md", "-"]),
-            Some(record.to_owned()),
-        ),
-        (
-            words(&["record", "put", "--", "--help", "-"]),
-            Some("REFUSE this one".to_owned()),
-        ),
+        (new_record("decisions/probe.md"), Some(record.to_owned())),
+        (new_record("--help"), Some("REFUSE this one".to_owned())),
         (
             words(&["record", "put", "--batch", "-"]),
             Some(pair.to_string()),
@@ -964,20 +965,23 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
         received == expected,
         "ctx did not receive each call byte for byte: {received:?}"
     );
-    let (error, text) = result(0)?;
-    ensure!(!error && text.contains("stored"), "the put failed: {text}");
-    let (error, text) = result(1)?;
-    ensure!(
-        error && text.contains("quote — the record holds REFUSE"),
-        "a refused put did not fail with ctx's findings: {text}"
-    );
-    let (error, text) = result(2)?;
-    ensure!(
-        !error && text.contains("stored"),
-        "the batch put failed: {text}"
-    );
-    let (error, text) = result(3)?;
-    ensure!(!error && text.contains("stored"), "the rm failed: {text}");
+    // Each step's result: an error or not, and what it says. The put, the batch and the rm are
+    // stored; the refused put fails with ctx's findings; the record that names no
+    // expect_sha256 fails in the tool, and no ctx ran for it.
+    for (step, error, says) in [
+        (0, false, "stored"),
+        (1, true, "quote — the record holds REFUSE"),
+        (2, false, "stored"),
+        (3, true, "expect_sha256"),
+        (4, false, "stored"),
+    ] {
+        let id = format!("toolu_{step}");
+        let answered = results.iter().find(|(call, _, _)| *call == id);
+        ensure!(
+            answered.is_some_and(|(_, failed, text)| *failed == error && text.contains(says)),
+            "step {step} did not end with error {error} saying {says:?}: {results:?}"
+        );
+    }
     // run-cycle.sh counts the writes the server accepted from omp's own events, to tell a cycle
     // that wrote records from one that moved the marker past its windows without writing any:
     // the two puts and the removal, not the refused put. A tree whose rules page names
@@ -996,11 +1000,19 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
 
 /// The job log run-cycle.sh makes of the live record session's events: one line for each record
 /// tool call, naming its record paths and how the stand-in server answered, the refusal by the
-/// kind of its finding, and none of the records' text.
+/// kind of its finding, the call the tool refused for naming no `expect_sha256` as an error, and
+/// none of the records' text.
 fn the_record_tool_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
     let log = summarized(events)?;
     let text = serde_json::to_string(&log)?;
-    for secret in ["reboot", "Heading", "REFUSE", "Left, see", "quoted"] {
+    for secret in [
+        "reboot",
+        "Heading",
+        "REFUSE",
+        "Left, see",
+        "quoted",
+        "without reading",
+    ] {
         ensure!(
             !text.contains(secret),
             "the job log holds the records' text ({secret}): {text}"
@@ -1018,6 +1030,7 @@ fn the_record_tool_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
             "INFO",
             &put(&["decisions/left.md", "decisions/right.md"], "ok"),
         ),
+        tool_line("WARNING", &put(&["decisions/unread.md"], "error")),
         tool_line(
             "INFO",
             &json!({"tool": "ctx_record_rm", "command": "record rm", "paths": ["decisions/probe.md"], "result": "ok"}),

@@ -250,9 +250,15 @@ pub enum RecordCommand {
         /// `-` reads the record from standard input; anything else names a file.
         #[arg(default_value = "-")]
         source: String,
+        /// The `sha256` `ctx record show --json` gave for the record this write changes, or
+        /// `absent` for a new one. The server refuses the write as `stale_record` when the
+        /// record no longer is what was read; read it again and write it again.
+        #[arg(long, value_name = "HEX|absent", conflicts_with = "batch")]
+        expect_sha256: Option<String>,
         /// Write several records in one commit, each checked against the tree with all of them
         /// in it, so new records may link each other. `-` reads them from standard input,
-        /// anything else names a file: a JSON list of `{"path": …, "content": …}` objects.
+        /// anything else names a file: a JSON list of `{"path": …, "content": …}` objects, each
+        /// with an optional `"expect_sha256"`.
         #[arg(long, value_name = "SOURCE", conflicts_with_all = ["path", "source"])]
         batch: Option<String>,
     },
@@ -425,12 +431,14 @@ impl Command {
                     RecordCommand::Put {
                         path,
                         source,
+                        expect_sha256,
                         batch: None,
                     },
             } => Remote::Put {
                 // clap requires a path whenever `--batch` is absent.
                 path: path.as_deref().unwrap_or_default(),
                 source,
+                expect_sha256: expect_sha256.as_deref(),
             },
             Self::Record {
                 command: RecordCommand::Rm { path },
@@ -488,8 +496,12 @@ pub enum Remote<'a> {
     /// A read the server runs through `/v1/command`, answering with what it printed.
     Forward,
     /// `record put`: the record goes to `/v1/records/put`, read from `source` (`-` is
-    /// standard input).
-    Put { path: &'a str, source: &'a str },
+    /// standard input), with the hash of the record its writer read when it names one.
+    Put {
+        path: &'a str,
+        source: &'a str,
+        expect_sha256: Option<&'a str>,
+    },
     /// `record put --batch`: the records go to `/v1/records/put-batch` together, read as a
     /// JSON list from `source` (`-` is standard input).
     PutBatch { source: &'a str },
@@ -537,6 +549,9 @@ struct RulesPayload<'a> {
 #[derive(Serialize)]
 struct RecordShowPayload<'a> {
     path: String,
+    /// The hash a write of this record names as the text it read (`ctx record put
+    /// --expect-sha256`).
+    sha256: String,
     text: &'a str,
 }
 
@@ -1277,6 +1292,7 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
     let document = run.context.tree.record(path)?;
     let payload = RecordShowPayload {
         path: document.rel.to_string_lossy().into_owned(),
+        sha256: crate::protocol::sha256_hex(document.raw.as_bytes()),
         text: &document.raw,
     };
     // The record is the tree's text, printed whole without its control characters.

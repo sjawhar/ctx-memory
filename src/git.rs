@@ -574,6 +574,36 @@ impl Repo {
             .is_ok()
     }
 
+    /// Which of `paths` hold other bytes at commit `to` than at commit `from`, a file added or
+    /// removed included, in the order `paths` names them. Empty when `paths` is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git cannot compare the two commits.
+    pub fn changed_between(&self, from: &str, to: &str, paths: &[String]) -> Result<Vec<String>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut arguments = vec![
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--relative",
+            from,
+            to,
+            "--",
+        ];
+        arguments.extend(paths.iter().map(String::as_str));
+        let changed = self.run(&arguments)?;
+        let changed: Vec<&str> = changed.split('\0').collect();
+        Ok(paths
+            .iter()
+            .filter(|path| changed.contains(&path.as_str()))
+            .cloned()
+            .collect())
+    }
+
     /// Fast-forwards the current branch from `remote`, doing nothing when there is no remote.
     ///
     /// `--no-rebase` keeps a machine whose git config sets `pull.rebase` from turning this
@@ -713,6 +743,16 @@ impl Repo {
                 Err(stopped) => (stopped, false),
             };
         self.settle(&branch, failed, remote_side)
+    }
+
+    /// The remote's copy of the branch this clone is on, `origin/<branch>`, as the last fetch
+    /// left it. It names the branch, so it still holds while a rebase has `HEAD` detached.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when git cannot name the branch.
+    pub fn remote_branch(&self) -> Result<String> {
+        Ok(format!("origin/{}", self.branch()?))
     }
 
     /// What a push that did not end cleanly did, as the remote now says. `remote_side` is

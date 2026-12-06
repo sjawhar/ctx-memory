@@ -1,8 +1,10 @@
 //! HTTP failure answers and their stable operational log line.
 
 use axum::http::{HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 
+use crate::protocol::{Stale, STALE_RECORD};
 use crate::redact::one_line;
 
 use super::Shared;
@@ -46,6 +48,24 @@ pub(super) fn unheld(shared: &Shared, route: &str, message: &str) -> Response {
 
 pub(super) fn failed(shared: &Shared, route: &str, message: &str) -> Response {
     not_written(shared, route, StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+/// The answer to a guarded put whose records changed since the writer read them: `409` with a
+/// [`Stale`] body naming each, logged as [`log_failure`] says.
+pub(super) fn stale(shared: &Shared, route: &str, paths: Vec<String>) -> Response {
+    let it = if paths.len() == 1 { "it" } else { "them" };
+    let error = format!(
+        "{STALE_RECORD}: {} changed since the writer read {it}; read {it} again with ctx record \
+         show and write {it} again",
+        paths.join(", ")
+    );
+    log_failure(route, StatusCode::CONFLICT, &error);
+    let body = Stale {
+        code: STALE_RECORD.to_owned(),
+        error: shared.hide_paths(&error),
+        paths,
+    };
+    (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
 /// The answer to a write that did not happen, with why, logged as [`log_failure`] says. The
