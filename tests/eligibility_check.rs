@@ -441,11 +441,14 @@ fn the_negative_seed_writes_only_the_listed_items() -> Result<()> {
     let log = fixture.path("calls.log");
     let aside = fixture.path("watch-aside.json");
     let watch = fixture.path("work/data/sources/github/watch.json");
+    // The first fetch runs the real `ctx fetch`, which seeds the watch list before it reads
+    // the GitHub source (and fails there, with no credentials), and keeps a copy of the list.
     let ctx = fake_ctx(
         &fixture.root,
         &log,
         &format!(
-            "  if [ \"$n\" -eq 1 ]; then cat '{}' > '{}'; echo '{REQUEST_LINE}' >&2; fi",
+            "  if [ \"$n\" -eq 1 ]; then env -u CTX_CREDENTIAL_GITHUB_APP -u CTX_CREDENTIAL_GITHUB_APP_FILE -u CTX_SECRET_GITHUB_APP -u CTX_SECRET_GITHUB_TOKENS '{}' \"$@\" >/dev/null 2>&1; cat '{}' > '{}'; echo '{REQUEST_LINE}' >&2; fi",
+            env!("CARGO_BIN_EXE_ctx"),
             watch.display(),
             aside.display()
         ),
@@ -464,7 +467,13 @@ fn the_negative_seed_writes_only_the_listed_items() -> Result<()> {
         .iter()
         .find(|call| call.contains(" fetch "))
         .context("a fetch ran")?;
-    assert!(first.ends_with("fetch --source github"), "{calls:?}");
+    assert!(
+        first.ends_with(&format!(
+            "fetch --source github --watch-items {}",
+            seed.display()
+        )),
+        "{calls:?}"
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
     Ok(())
 }

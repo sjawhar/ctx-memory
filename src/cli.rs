@@ -228,6 +228,11 @@ pub struct FetchArgs {
     /// review requests and assignments.
     #[arg(long, conflicts_with = "replay")]
     watch_waiting: bool,
+    /// Before reading the sources, add the issues and pull requests a file names, one
+    /// `github:<owner>/<repo>#<number>` a line, to the GitHub source's watch list, so this
+    /// fetch and the next read their review requests and assignments.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["replay", "watch_waiting"])]
+    watch_items: Option<PathBuf>,
     /// Deliver again, as new messages in new windows, the messages a cohort file lists, one line
     /// each: the window that first delivered it, a tab, and its pointer, sorted by window, then
     /// pointer. Each run takes the next whole windows of the file, writes one window for each
@@ -1087,6 +1092,7 @@ fn run_fetch_command(run: &mut Run<'_, '_>, arguments: &FetchArgs) -> Result<Out
                 window_end: arguments.window_end.unwrap_or_else(Utc::now),
                 only: arguments.source.clone(),
                 watch_waiting: arguments.watch_waiting,
+                watch_items: arguments.watch_items.clone(),
             },
         ),
     }

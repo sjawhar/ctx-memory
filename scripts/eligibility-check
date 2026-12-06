@@ -5,7 +5,7 @@
 #
 # It never writes --share and copies no window: each window of the copy is a real directory of
 # symbolic links to the share's files, and every file a fetch writes is the copy's own. It needs
-# bash, env, cp, ln, mkdir, du, cat and sort, and the `ctx` that CTX_BIN names (default `ctx`).
+# bash, env, cp, ln, mkdir, du and cat, and the `ctx` that CTX_BIN names (default `ctx`).
 #
 # Usage: eligibility-check --share <data dir> --from <window id> --tree <tree dir>
 #          --config <ctx.toml> --work <local dir> --out <dir> [--github-source <id>]
@@ -134,39 +134,19 @@ phase fill started
 if [ "$fill" -eq 1 ]; then
 	requests="$out/requests.jsonl"
 	: >"$requests"
-	watch_waiting=(--watch-waiting)
-	if [ -n "$seed" ]; then
-		declare -A numbers=()
-		while IFS= read -r item || [ -n "$item" ]; do
-			[ -n "$item" ] || continue
-			stream="${item%%#*}"
-			number="${item##*#}"
-			[[ "$stream" == github:*/* && "$number" =~ ^[0-9]+$ ]] || usage "$seed: $item is not github:<owner>/<repo>#<n>"
-			numbers[$stream]+="$number"$'\n'
-		done <"$seed"
-		items=""
-		while IFS= read -r stream; do
-			[ -n "$stream" ] || continue
-			listed=""
-			while IFS= read -r number; do
-				[ -n "$number" ] || continue
-				listed="${listed:+$listed,}$number"
-			done < <(printf '%s' "${numbers[$stream]}" | sort -nu)
-			items="${items:+$items,}\"$stream\":[$listed]"
-		done < <(printf '%s\n' "${!numbers[@]}" | sort)
-		mkdir -p "$work/data/sources/$source_id"
-		printf '{"version":1,"items":{%s}}\n' "$items" >"$work/data/sources/$source_id/watch.json"
-		watch_waiting=()
-	fi
+	# The first fetch seeds the watch list: from the windows after the marker, or with the
+	# items --seed names, which `ctx fetch --watch-items` reads.
+	seeding=(--watch-waiting)
+	[ -z "$seed" ] || seeding=(--watch-items "$seed")
 	run=1
 	while :; do
 		log="$out/fill-$run.log"
 		fetch_failed=0
-		if ! ctx fetch --source "$source_id" "${watch_waiting[@]}" >"$out/fill-$run.json" 2>"$log"; then
+		if ! ctx fetch --source "$source_id" "${seeding[@]}" >"$out/fill-$run.json" 2>"$log"; then
 			printf 'eligibility-check: fill fetch %s failed; its standard error is %s\n' "$run" "$log" >&2
 			fetch_failed=1
 		fi
-		watch_waiting=()
+		seeding=()
 		while IFS= read -r line; do
 			if [[ "$line" == '{'* && "$line" == *'"event":"review-request"'* ]]; then
 				printf '%s\n' "$line" >>"$requests"
