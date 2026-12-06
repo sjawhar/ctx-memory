@@ -485,6 +485,38 @@ fn a_thread_round_moves_the_marker_only_past_finished_windows() -> Result<()> {
 }
 
 #[test]
+fn a_thread_round_keeps_the_marker_before_a_window_with_one_thread_not_done() -> Result<()> {
+    let h = Harness::new("thread-round-half-done")?;
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None), ("w2", None)],
+            &[
+                thread("A", 1, &["w1"]),
+                thread("B", 1, &["w1"]),
+                thread("C", 1, &["w2"]),
+            ],
+        ),
+    )?;
+    h.put("answers", &json!([{}, {"stop":"error"}, {}]))?;
+    let out = h.run("CTX_THREADS_PER_SESSION=1; run_thread_round 1; save_thread_state")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    ensure!(
+        state.pointer("/failed/B/count") == Some(&json!(1))
+            && state.pointer("/handled/A").is_some(),
+        "{state}"
+    );
+    let calls = h.calls();
+    assert!(!calls.contains("marker advance"), "{calls}");
+    Ok(())
+}
+
+#[test]
 fn a_thread_that_fails_twice_is_blocked_across_runs_and_its_session_mates_finish() -> Result<()> {
     let h = Harness::new("thread-blocked")?;
     stage_round(&h)?;
