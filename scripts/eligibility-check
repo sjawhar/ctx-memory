@@ -143,7 +143,7 @@ if [ "$fill" -eq 1 ]; then
 				printf '%s\n' "$line" >>"$requests"
 			fi
 		done <"$log"
-		text="$(<"$log")"
+		text="$(<"$out/fill-$run.json")"$'\n'"$(<"$log")"
 		if [[ "$text" == *"did not answer the facts"* ]]; then
 			phase fill finished
 			printf 'UNKNOWN: GitHub did not answer the facts of some items, so the fill is incomplete\n' >"$out/report.txt"

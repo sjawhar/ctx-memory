@@ -4,6 +4,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -152,6 +153,12 @@ impl Fixture {
     /// `scripts/eligibility-check` on the share, with `CTX_BIN` and `arguments` after the
     /// required ones, and `path` as `PATH` when given.
     fn driver(&self, ctx_bin: &Path, arguments: &[&str], path: Option<&Path>) -> Result<Output> {
+        self.driver_command(ctx_bin, arguments, path)
+            .output()
+            .context("running scripts/eligibility-check")
+    }
+
+    fn driver_command(&self, ctx_bin: &Path, arguments: &[&str], path: Option<&Path>) -> Command {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/eligibility-check");
         let mut command = Command::new(script);
         command
@@ -173,8 +180,6 @@ impl Fixture {
             command.env("PATH", path);
         }
         command
-            .output()
-            .context("running scripts/eligibility-check")
     }
 }
 
@@ -631,5 +636,155 @@ fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> R
             .len(),
         4
     );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum FillFacts {
+    Complete,
+    Budget,
+    Unanswered,
+}
+
+fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
+    let fixture = Fixture::new("real-github-fill", true)?;
+    let budget = if matches!(facts, FillFacts::Unanswered) {
+        60
+    } else {
+        1
+    };
+    fixture.write(
+        "tree/ctx.toml",
+        &format!(
+            "{}installations = [1000002]\nfacts_query_budget = {budget}\n",
+            config()
+        ),
+    )?;
+    let api = support::fake_http::FakeHttp::start()?;
+    api.json(
+        "/app/installations/1000002/access_tokens",
+        201,
+        &json!({
+            "token": "ghs_fixture",
+            "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        })
+        .to_string(),
+    )?;
+    api.json("/installation/repositories", 200, &json!({
+        "total_count": 1,
+        "repositories": [{"id": 1001, "full_name": "example-org/tasks", "default_branch": "main"}],
+    }).to_string())?;
+    api.json("/repos/example-org/tasks/issues", 200, "[]")?;
+    let at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let reviewer = json!({"__typename": "User", "login": "example-person"});
+    let mut aliases = serde_json::Map::new();
+    for index in 0..10 {
+        aliases.insert(format!("i{index}"), json!({
+            "__typename": "PullRequest", "number": index + 1, "state": "OPEN",
+            "isDraft": false, "title": "Review the change",
+            "url": format!("https://github.com/example-org/tasks/pull/{}", index + 1),
+            "headRefOid": "1111111111111111111111111111111111111111",
+            "baseRefName": "main", "baseRef": null, "reviewDecision": "REVIEW_REQUIRED",
+            "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": []},
+            "reviewRequests": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
+                "asCodeOwner": false, "requestedReviewer": reviewer,
+            }]},
+            "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
+                "__typename": "ReviewRequestedEvent", "createdAt": at,
+                "actor": {"__typename": "User", "login": "ada"}, "requestedReviewer": reviewer,
+            }]},
+        }));
+    }
+    api.json(
+        "/graphql",
+        200,
+        &json!({"data": {"repository": aliases}}).to_string(),
+    )?;
+    if matches!(facts, FillFacts::Unanswered) {
+        api.then_json(
+            "/graphql",
+            200,
+            &json!({
+                "data": null, "errors": [{"type": "FORBIDDEN", "message": "facts unavailable"}],
+            })
+            .to_string(),
+        )?;
+    }
+    let end = if matches!(facts, FillFacts::Complete) {
+        10
+    } else {
+        11
+    };
+    let mut seed = String::new();
+    for number in 1..=end {
+        writeln!(seed, "github:example-org/tasks#{number}")?;
+    }
+    let seed = fixture.write("seed.txt", &seed)?;
+    let output = fixture
+        .driver_command(
+            Path::new(env!("CARGO_BIN_EXE_ctx")),
+            &["--fill-runs", "1", "--seed", &seed.display().to_string()],
+            None,
+        )
+        .env("CTX_GITHUB_API", api.url(""))
+        .env(
+            "CTX_CREDENTIAL_GITHUB_APP",
+            support::fake_github::FakeGithub::app_credential(),
+        )
+        .env_remove("CTX_SECRET_GITHUB_APP")
+        .env_remove("CTX_CREDENTIAL_GITHUB_APP_FILE")
+        .env_remove("CTX_SECRET_GITHUB_TOKENS")
+        .output()?;
+    assert_eq!(api.hits("/app/installations/1000002/access_tokens")?, 1);
+    assert_eq!(
+        api.hits("/graphql")?,
+        if matches!(facts, FillFacts::Unanswered) {
+            2
+        } else {
+            1
+        }
+    );
+    Ok((fixture, output))
+}
+
+#[test]
+fn the_real_cli_fact_budget_warning_makes_the_driver_unknown() -> Result<()> {
+    let (fixture, output) = real_github_fill(FillFacts::Budget)?;
+    let fill = std::fs::read_to_string(fixture.path("out/fill-1.json"))?;
+    assert!(fill.contains("GraphQL fact budget ran out"), "{fill}");
+    assert!(!std::fs::read_to_string(fixture.path("out/fill-1.log"))?
+        .contains("GraphQL fact budget ran out"));
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stdout(&output).contains("UNKNOWN:"), "{}", stdout(&output));
+    assert!(std::fs::read_to_string(fixture.path("out/report.txt"))?.starts_with("UNKNOWN:"));
+    assert!(!fixture.path("out/rows.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_unanswered_fact_warning_makes_the_driver_unknown() -> Result<()> {
+    let (fixture, output) = real_github_fill(FillFacts::Unanswered)?;
+    let fill = std::fs::read_to_string(fixture.path("out/fill-1.json"))?;
+    assert!(fill.contains("did not answer the facts"), "{fill}");
+    assert!(!std::fs::read_to_string(fixture.path("out/fill-1.log"))?
+        .contains("did not answer the facts"));
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stdout(&output).contains("UNKNOWN:"), "{}", stdout(&output));
+    assert!(std::fs::read_to_string(fixture.path("out/report.txt"))?.starts_with("UNKNOWN:"));
+    assert!(!fixture.path("out/rows.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_complete_fact_fill_passes_the_driver() -> Result<()> {
+    let (_, output) = real_github_fill(FillFacts::Complete)?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stdout(&output).contains("UNKNOWN:"), "{}", stdout(&output));
     Ok(())
 }
