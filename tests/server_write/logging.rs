@@ -1,5 +1,5 @@
-//! The server's log lines: `write failed:`, the follow heartbeat, a failed follow pass, and the
-//! request log.
+//! The server's log lines: `write failed:`, `write stale:`, the follow heartbeat, a failed
+//! follow pass, and the request log.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -251,6 +251,43 @@ fn every_write_that_fails_says_so_in_one_line_an_alert_matches() -> Result<()> {
     );
     assert!(
         !logged.contains("Keep the echo cadence"),
+        "the log repeats a record's text: {logged}"
+    );
+    Ok(())
+}
+
+/// A guarded put whose record changed since its writer read it is no failure: the writer reads
+/// the record again and writes again, as writers that share records do all the time. So it says
+/// `write stale: <route> 409 <paths>`, naming the paths and nothing the write carried, and no
+/// `write failed:` line, which an alert matches.
+#[test]
+fn a_stale_put_says_write_stale_and_not_write_failed() -> Result<()> {
+    let tree = fixture_clone("log-write-stale")?;
+    fetch_window(&tree)?;
+    let root = tree.parent().context("the fixture has a root")?;
+    let log = root.join("serve.log");
+    let user = Some("ada@example.com");
+    let guarded = |content: &str| json!({ "path": "decisions/stale.md", "content": content, "expect_sha256": "absent", "session": "s" });
+    let server = Logged::start(&tree, &["--pull-interval", "3600"], &log)?;
+    let created = server.post(user, "/v1/records/put", &guarded(&good_record()))?;
+    let rewritten = good_record().replace("Keep the echo cadence", "Zeppelin cadence");
+    let stale = server.post(user, "/v1/records/put", &guarded(&rewritten))?;
+    drop(server);
+    let logged = std::fs::read_to_string(&log)?;
+    remove_fixture(&tree)?;
+
+    assert_eq!((created, stale), (200, 409), "unexpected answers: {logged}");
+    let writes: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.starts_with("write "))
+        .collect();
+    assert_eq!(
+        writes,
+        ["write stale: /v1/records/put 409 decisions/stale.md"],
+        "{logged}"
+    );
+    assert!(
+        !logged.contains("Zeppelin"),
         "the log repeats a record's text: {logged}"
     );
     Ok(())
