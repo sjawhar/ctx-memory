@@ -8,9 +8,11 @@
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
+use crate::filesystem::{assert_refused, share_ledger_lines, CycleRig};
+use crate::fixtures::write_executable;
 use crate::outcome::{
     answer, ended_on_a_model_error, events, listed_pointer, paged_answer, pending_answer, prompt,
-    verdict, Around, Attempt, Verdict, FIRST_PENDING,
+    verdict, wrote, Around, Attempt, Verdict, FIRST_PENDING,
 };
 
 const W1: &str = FIRST_PENDING;
@@ -584,5 +586,193 @@ fn only_complete_dispositions_for_the_ledgers_window_count() -> Result<()> {
             verdict.stderr
         );
     }
+    Ok(())
+}
+
+/// The disposition ledger is the runner's record of what came of each message, and the marker
+/// moves only past what it covers: a session that could write a line in it could pass a window
+/// it never read. So a ledger directory the session's user can write starts no session, and one
+/// it cannot write lets the session start. The session user's answer for the ledger is the
+/// stand-in `setpriv`'s, as the kernel's is in the as-root test.
+#[test]
+fn a_ledger_directory_the_session_could_write_starts_no_session() -> Result<()> {
+    let run = |label: &str, writable: bool| -> Result<(std::process::Output, bool)> {
+        let rig = CycleRig::new(label)?;
+        rig.pretend_root()?;
+        write_executable(
+            &rig.bin.join("setpriv"),
+            &format!(
+                "#!/bin/sh\nwhile [ \"${{1#--}}\" != \"$1\" ]; do shift; done\n\
+                 case \"$1\" in\n\
+                 /usr/bin/test) if [ \"$2\" = -w ]; then case \"$3\" in \
+                 */agent-sessions/ctx-agent-test-1) exit 0 ;; */dispositions) exit {} ;; *) exit 1 ;; esac; fi ;;\n\
+                 find) exit 0 ;;\n\
+                 esac\nexec \"$@\"\n",
+                u8::from(!writable)
+            ),
+        )?;
+        let output = rig.run_with_stand_ins(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}' ;;\n\
+             *) printf '%s\\n' '{\"ok\":true}' ;;\nesac\n",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                rig.omp_log.display()
+            ),
+        )?;
+        let started = rig.omp_started();
+        let refused = assert_refused(&rig, &output, "the disposition ledger");
+        rig.remove()?;
+        if writable {
+            refused?;
+        }
+        Ok((output, started))
+    };
+    let (_, started) = run("ledger-writable", true)?;
+    ensure!(!started, "a session started beside a ledger it could write");
+    let (closed, started) = run("ledger-closed", false)?;
+    ensure!(
+        started,
+        "a ledger the session cannot write stopped the session: {}",
+        String::from_utf8_lossy(&closed.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pending_window_without_a_pointer_array_starts_no_session() -> Result<()> {
+    let window = "20261102T080000Z-0001";
+    for pointers in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!({})),
+        Some(serde_json::json!("pointer")),
+    ] {
+        let rig = CycleRig::new("pending-pointer-array")?;
+        rig.pretend_root()?;
+        let mut pending: serde_json::Value = serde_json::from_str(&pending_answer(&[(window, 1)]))?;
+        let entry = pending
+            .pointer_mut("/data/windows/0")
+            .and_then(serde_json::Value::as_object_mut)
+            .context("the pending fixture has no window")?;
+        match pointers {
+            Some(value) => {
+                entry.insert("listed_pointers".to_owned(), value);
+            }
+            None => {
+                entry.remove("listed_pointers");
+            }
+        }
+        std::fs::write(rig.root.join("pending"), pending.to_string())?;
+        let marker = rig.root.join("marker-moved");
+        let output = rig.run_through_the_session(
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n*pending*) cat '{}/pending' ;;\n*marker*advance* | *marker*page*) touch '{}' ;;\n*marker*) printf '%s\\n' '{{\"data\":{{\"marker\":null}}}}' ;;\n*context*) printf '%s\\n' '{{\"data\":{{\"subjects\":[],\"items\":[]}}}}' ;;\nesac\n",
+                rig.root.display(), marker.display()
+            ),
+            &format!("#!/bin/sh\ntouch '{}'\nprintf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"Done.\"}}]}}}}'\n", rig.omp_log.display()),
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.code() == Some(1) && !rig.omp_started() && !marker.exists()
+                && stderr.contains(window) && stderr.contains("listed_pointers"),
+            "a malformed pointer list did not stop before the session and marker ({}, started {}, moved {}): {stderr}",
+            output.status, rig.omp_started(), marker.exists()
+        );
+        rig.remove()?;
+    }
+    Ok(())
+}
+
+/// The whole runner, through a stand-in session that ends on its final answer, whose last line
+/// reports a disposition for messages of the one pending window. The runner writes one ledger
+/// line for each, and moves the marker past the window only when every message the answer listed
+/// of it has one: a session that left one out fails the cycle with one line naming the window,
+/// and leaves the marker before it. A session that moved the marker itself fails the cycle too,
+/// whatever it reported.
+#[test]
+fn a_whole_cycle_passes_only_the_windows_its_ledger_covers() -> Result<()> {
+    let window = "20261102T080000Z-0001";
+    let pointers: Vec<String> = (1..=3).map(|n| format!("echo:C0EXAMPLE01/{n}")).collect();
+    let run = |label: &str, reported: &[String], moves_itself: bool| {
+        let rig = CycleRig::new(label)?;
+        rig.pretend_root()?;
+        let marker = rig.root.join("marker");
+        let session = rig.root.join("session-events");
+        let result = serde_json::json!({"windows": [{"window": window, "dispositions": [
+            {"reason": "nothing-new", "pointers": reported}
+        ]}]});
+        std::fs::write(
+            &session,
+            wrote(
+                &[("ctx_record_put", true)],
+                answer(&format!("Handled 1 window.\n\nwindow-result {result}")),
+            ),
+        )?;
+        let pending = serde_json::json!({"version": 1, "command": "pending", "data": {
+            "marker": null, "later_windows": 0, "windows": [{
+                "window": window, "dir": format!("windows/{window}"), "new_messages": 3,
+                "listed_messages": 3, "listed_pointers": pointers
+            }]
+        }});
+        let output = rig.run_through_the_session(
+            &format!(
+                "#!/bin/sh\n[ \"$1\" != --json ] || shift\ncase \"$*\" in\n\
+                 *pending*) printf '%s\\n' '{pending}' ;;\n\
+                 'marker advance '*) printf '%s' \"$3\" > '{marker}'; printf '%s\\n' '{{\"version\":1,\"command\":\"marker advance\"}}' ;;\n\
+                 *marker*) if [ -f '{marker}' ]; then printf '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":{{\"version\":1,\"window\":\"%s\"}}}}}}\\n' \"$(cat '{marker}')\"; else printf '%s\\n' '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":null}}}}'; fi ;;\n\
+                 *context*) printf '%s\\n' '{{\"version\":1,\"command\":\"context\",\"data\":{{\"window\":\"{window}\",\"subjects\":[],\"items\":[]}}}}' ;;\n\
+                 *) printf '%s\\n' '{{\"version\":1}}' ;;\nesac\n",
+                marker = marker.display()
+            ),
+            &format!(
+                "#!/bin/sh\n{}cat '{}'\n",
+                if moves_itself {
+                    format!("ctx marker advance {window} >/dev/null\n")
+                } else {
+                    String::new()
+                },
+                session.display()
+            ),
+        )?;
+        let moved = std::fs::read_to_string(&marker).unwrap_or_default();
+        let lines = share_ledger_lines(&rig, window);
+        rig.remove()?;
+        Ok::<_, anyhow::Error>((output, moved, lines))
+    };
+
+    let (covered, moved, lines) = run("ledger-covered", &pointers, false)?;
+    ensure!(
+        covered.status.success() && moved == window && lines.len() == 3,
+        "the cycle whose session gave each message a disposition did not pass the window with \
+         three ledger lines ({}, marker {moved:?}, {lines:?}): {}",
+        covered.status,
+        String::from_utf8_lossy(&covered.stderr)
+    );
+
+    let (short, moved, lines) = run("ledger-short", pointers.get(..2).unwrap_or_default(), false)?;
+    let stderr = String::from_utf8_lossy(&short.stderr);
+    let waiting = format!(
+        "run-cycle: window {window}: 1 of its 3 listed messages have no disposition; the marker waits before it"
+    );
+    ensure!(
+        !short.status.success()
+            && moved.is_empty()
+            && lines.len() == 2
+            && stderr.lines().filter(|line| *line == waiting).count() == 1,
+        "the cycle whose session left a message out passed the window, or did not say so once \
+         ({}, marker {moved:?}, {lines:?}): {stderr}",
+        short.status
+    );
+
+    let (moved_itself, _, lines) = run("ledger-session-moved", &pointers, true)?;
+    let stderr = String::from_utf8_lossy(&moved_itself.stderr);
+    ensure!(
+        !moved_itself.status.success()
+            && lines.is_empty()
+            && stderr.contains("the session moved the marker, which only the runner moves"),
+        "a session that moved the marker itself did not fail the cycle ({}, {lines:?}): {stderr}",
+        moved_itself.status
+    );
     Ok(())
 }
