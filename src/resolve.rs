@@ -13,6 +13,7 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 
 use crate::context::Context;
+use crate::eligibility::Eligibility;
 use crate::output::printable;
 use crate::pointer::Pointer;
 use crate::source;
@@ -20,7 +21,7 @@ use crate::source::slack::{slack_schemes, Mentions};
 use crate::store::Store;
 use crate::tree::{Doc, Tree};
 
-use lookup::{resolve_with_live, Lookup, ResolutionMode};
+use lookup::{resolve_with_live, Lookup, Reach, ResolutionMode};
 use provenance::verify_pointers;
 use quotes::{quote_claims, refresh_quote_sources, verify_quotes};
 
@@ -31,6 +32,8 @@ pub struct Resolved {
     pub pointer: Option<String>,
     pub text: Option<String>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted_messages: Option<usize>,
     #[serde(skip)]
     pub source_error: bool,
 }
@@ -71,28 +74,40 @@ pub struct Verification {
 ///
 /// Returns an error when the context has no state directory, a configured source cannot run, or
 /// the local store cannot be opened, updated, or read.
-pub fn resolve(context: &Context, pointers: &[String], thread: bool) -> Result<Vec<Resolved>> {
+pub fn resolve(
+    context: &Context,
+    pointers: &[String],
+    thread: bool,
+    newest: Option<usize>,
+) -> Result<Vec<Resolved>> {
     let schemes = source::configured_schemes(&context.config.sources)?;
     let store = Store::load(context.data()?, context.state()?)?;
     let mentions = Mentions::new(&store, slack_schemes(&context.config.sources)?);
+    let eligibility = Eligibility::configured(&context.config)?;
     let lookup = Lookup {
         context,
         store: &store,
         schemes: &schemes,
         mentions: &mentions,
+        eligibility: &eligibility,
     };
     pointers
         .iter()
         .map(|input| match schemes.parse(input) {
             Some(pointer) => {
-                let resolved =
-                    resolve_with_live(lookup, &pointer, thread, ResolutionMode::Resolve)?;
+                let reach = if thread {
+                    Reach::Thread { newest }
+                } else {
+                    Reach::One
+                };
+                let resolved = resolve_with_live(lookup, &pointer, reach, ResolutionMode::Resolve)?;
                 let source_error = resolved.source_error;
                 Ok(Resolved {
                     input: input.clone(),
                     pointer: Some(pointer.to_string()),
                     text: resolved.text,
                     error: source_error.clone(),
+                    omitted_messages: resolved.omitted_messages,
                     source_error: source_error.is_some(),
                 })
             }
@@ -102,6 +117,7 @@ pub fn resolve(context: &Context, pointers: &[String], thread: bool) -> Result<V
                 text: None,
                 error: Some("invalid or unregistered pointer".to_owned()),
                 source_error: false,
+                omitted_messages: None,
             }),
         })
         .collect()
@@ -156,11 +172,13 @@ pub fn verify_documents(context: &Context, documents: &[&Doc], live: bool) -> Re
     let store = Store::load(context.data()?, context.state()?)?;
     let mentions = Mentions::new(&store, slack_schemes(&context.config.sources)?);
     let mut verification = Verification::default();
+    let eligibility = Eligibility::off();
     let lookup = Lookup {
         context,
         store: &store,
         schemes: &schemes,
         mentions: &mentions,
+        eligibility: &eligibility,
     };
     for document in documents {
         verify_document(lookup, document, live, &mut verification)?;
@@ -254,6 +272,12 @@ pub fn print_resolved(results: &[Resolved], out: &mut dyn Write) -> std::io::Res
     // its control characters.
     for result in results {
         writeln!(out, "{}", printable(&result.input))?;
+        if let Some(omitted) = result.omitted_messages {
+            writeln!(
+                out,
+                "({omitted} older messages of this thread are not shown)"
+            )?;
+        }
         if let Some(error) = result.error.as_deref() {
             writeln!(out, "  error: {}", printable(error))?;
         } else if let Some(text) = result.text.as_deref() {

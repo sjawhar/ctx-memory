@@ -170,6 +170,8 @@ pub enum Command {
     Resolve {
         #[arg(long)]
         thread: bool,
+        #[arg(long, requires = "thread", value_name = "N")]
+        newest: Option<usize>,
         pointers: Vec<String>,
     },
     /// Verify citations in tree documents.
@@ -874,7 +876,11 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             crate::context_source::Limits::capped(*max_subjects, *seconds),
         ),
         Command::Marker { command } => run_marker(run, command),
-        Command::Resolve { thread, pointers } => run_resolve(run, pointers, *thread),
+        Command::Resolve {
+            thread,
+            newest,
+            pointers,
+        } => run_resolve(run, pointers, *thread, *newest),
         Command::Cite {
             command: CiteCommand::Verify { live, files },
         } => run_verify(run, files, *live),
@@ -1395,9 +1401,14 @@ fn run_dossier(run: &mut Run<'_, '_>, entity: &str) -> Result<Outcome> {
     Ok(Outcome::Pass)
 }
 
-fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], thread: bool) -> Result<Outcome> {
+fn run_resolve(
+    run: &mut Run<'_, '_>,
+    pointers: &[String],
+    thread: bool,
+    newest: Option<usize>,
+) -> Result<Outcome> {
     let payload = ResolvePayload {
-        results: resolve::resolve(run.context, pointers, thread)?,
+        results: resolve::resolve(run.context, pointers, thread, newest)?,
     };
     let source_errors = payload.results.iter().any(|result| result.source_error);
     let unresolvable = payload

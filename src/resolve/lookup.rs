@@ -5,6 +5,7 @@ use chrono::Utc;
 
 use crate::config::SourceConfig;
 use crate::context::Context;
+use crate::eligibility::Eligibility;
 use crate::pointer::{Pointer, Schemes};
 use crate::record::render;
 use crate::source::slack::Mentions;
@@ -15,6 +16,7 @@ pub(super) struct ResolvedText {
     pub(super) text: Option<String>,
     pub(super) verbatim: bool,
     pub(super) source_error: Option<String>,
+    pub(super) omitted_messages: Option<usize>,
 }
 
 /// What every lookup reads: the run's context, the local store, the configured schemes, and
@@ -25,6 +27,14 @@ pub(super) struct Lookup<'a> {
     pub(super) store: &'a Store,
     pub(super) schemes: &'a Schemes,
     pub(super) mentions: &'a Mentions<'a>,
+    pub(super) eligibility: &'a Eligibility,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Reach {
+    One,
+    Replies,
+    Thread { newest: Option<usize> },
 }
 
 #[derive(Clone, Copy)]
@@ -117,7 +127,7 @@ pub(super) fn source_verbatim_unknown(
 pub(super) fn resolve_with_live(
     lookup: Lookup<'_>,
     pointer: &Pointer,
-    thread: bool,
+    reach: Reach,
     mode: ResolutionMode,
 ) -> Result<ResolvedText> {
     let Lookup {
@@ -125,8 +135,10 @@ pub(super) fn resolve_with_live(
         store,
         schemes,
         mentions,
+        eligibility,
     } = lookup;
-    let text = resolve_local(store, schemes, mentions, pointer, thread)?;
+    let (text, omitted_messages) =
+        resolve_local(store, schemes, mentions, eligibility, pointer, reach)?;
     let live = mode.live();
     let needs_verbatim = mode.needs_verbatim();
     let force_live = mode.force_live();
@@ -153,6 +165,7 @@ pub(super) fn resolve_with_live(
             text,
             verbatim: source_verbatim.unwrap_or(default_verbatim),
             source_error: None,
+            omitted_messages,
         });
     }
     let Some(source) = source else {
@@ -160,6 +173,7 @@ pub(super) fn resolve_with_live(
             text: None,
             verbatim: default_verbatim,
             source_error: None,
+            omitted_messages: None,
         });
     };
     let outcome = resolve_from_source(context, source, &pointer.scheme, pointer, schemes)?;
@@ -168,16 +182,20 @@ pub(super) fn resolve_with_live(
             text: None,
             verbatim: source_verbatim.unwrap_or(default_verbatim),
             source_error: Some(format!("source {} resolve failed: {error}", source.id)),
+            omitted_messages: None,
         });
     }
     let verbatim = outcome.verbatim.unwrap_or(default_verbatim);
     // A read keeps its evidence on this machine: the shared data directory has one writer, the
     // fetch job, and a rebuild of this machine's index replays what is kept here.
     store.put_resolved(&source.id, Some(verbatim), &outcome.records, Utc::now())?;
+    let (text, omitted_messages) =
+        resolve_local(store, schemes, mentions, eligibility, pointer, reach)?;
     Ok(ResolvedText {
-        text: resolve_local(store, schemes, mentions, pointer, thread)?,
+        text,
         verbatim,
         source_error: None,
+        omitted_messages,
     })
 }
 
@@ -214,32 +232,48 @@ pub(super) fn resolve_local(
     store: &Store,
     schemes: &Schemes,
     mentions: &Mentions<'_>,
+    eligibility: &Eligibility,
     pointer: &Pointer,
-    thread: bool,
-) -> Result<Option<String>> {
-    let mut records = local_records(store, schemes, pointer, thread)?;
-    if records.is_empty() {
-        return Ok(None);
+    reach: Reach,
+) -> Result<(Option<String>, Option<usize>)> {
+    let (mut records, omitted) = local_records(store, schemes, eligibility, pointer, reach)?;
+    if records.is_empty() && omitted.is_none() {
+        return Ok((None, omitted));
     }
     for record in &mut records {
         mentions.serve(record)?;
     }
-    Ok(Some(
-        records.iter().map(render).collect::<Vec<_>>().join("\n\n"),
+    Ok((
+        Some(records.iter().map(render).collect::<Vec<_>>().join("\n\n")),
+        omitted,
     ))
 }
 
 pub(super) fn local_records(
     store: &Store,
     schemes: &Schemes,
+    eligibility: &Eligibility,
     pointer: &Pointer,
-    thread: bool,
-) -> Result<Vec<crate::record::Record>> {
+    reach: Reach,
+) -> Result<(Vec<crate::record::Record>, Option<usize>)> {
+    if let Reach::Thread { newest } = reach {
+        let pointer = pointer.to_string();
+        let key = store
+            .thread_key_of(&pointer)?
+            .unwrap_or_else(|| crate::thread::key(&pointer, None));
+        let mut records = store.thread_records(&key)?;
+        records.retain(|record| eligibility.admits(record));
+        let omitted = newest.map_or(0, |limit| records.len().saturating_sub(limit));
+        if omitted > 0 {
+            records.drain(..omitted);
+        }
+        return Ok((records, (omitted > 0).then_some(omitted)));
+    }
     let is_gmail_thread = pointer.scheme == "gmail" && pointer.locator.starts_with("thread/");
-    if !thread && !is_gmail_thread {
+    if matches!(reach, Reach::One) && !is_gmail_thread {
         return store
             .get(pointer)
-            .map(|record| record.into_iter().collect());
+            .map(|record| (record.into_iter().collect(), None));
     }
     let mut records = store.thread(pointer)?;
     let pointer_text = pointer.to_string();
@@ -254,5 +288,5 @@ pub(super) fn local_records(
         })?;
         records = store.thread(&thread_pointer)?;
     }
-    Ok(records)
+    Ok((records, None))
 }
