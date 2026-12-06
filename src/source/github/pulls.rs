@@ -43,7 +43,8 @@ const ITEM_FIELDS: &str = "__typename \
         ... on AssignedEvent { createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } }";
 
 const CHECK_FIELDS: &str = "pageInfo { hasNextPage hasPreviousPage endCursor } nodes { __typename \
-    ... on CheckRun { name status conclusion completedAt isRequired(pullRequestNumber: $i0) } }";
+    ... on CheckRun { name status conclusion completedAt isRequired(pullRequestNumber: $i0) } \
+    ... on StatusContext { context state createdAt isRequired(pullRequestNumber: $i0) } }";
 
 /// A login as REST spells it, and GitHub's kind of account (`User`, `Bot`, …).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +117,7 @@ pub(super) struct ItemFacts {
     pub(super) head: Option<String>,
     pub(super) base: Option<String>,
     pub(super) rules: Option<BranchRules>,
+    pub(super) classic_protection: ClassicProtection,
     pub(super) completeness: Completeness,
     pub(super) read_head: Option<HeadFacts>,
     pub(super) review_decision: Option<String>,
@@ -138,6 +140,15 @@ pub(super) struct BranchRules {
     pub(super) contexts: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum ClassicProtection {
+    NotApplicable,
+    Absent,
+    Present,
+    Unreadable,
+}
+
 /// A reviewer's latest opinion of a pull request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HeadReview {
@@ -147,7 +158,7 @@ pub(super) struct HeadReview {
     pub(super) at: Option<DateTime<Utc>>,
 }
 
-/// A check run the head's branch protection requires.
+/// A check run or legacy commit status GitHub requires for this pull request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RequiredCheck {
     pub(super) name: String,
@@ -347,9 +358,28 @@ pub(super) fn parse_items(answer: &Value, numbers: &[u64]) -> Result<Vec<Option<
     aliased_nodes(answer, numbers)?
         .into_iter()
         .zip(numbers)
-        .map(|(node, number)| {
-            node.map(|node| item_facts(node).with_context(|| format!("reading item {number}")))
-                .transpose()
+        .enumerate()
+        .map(|(index, (node, number))| {
+            node.map(|node| -> Result<ItemFacts> {
+                let mut item =
+                    item_facts(node).with_context(|| format!("reading item {number}"))?;
+                if item.is_pull
+                    && answer
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .is_some_and(|errors| {
+                            let alias = format!("i{index}");
+                            errors.iter().any(|error| {
+                                classic_permission_error(error) == Some(alias.as_str())
+                            })
+                        })
+                {
+                    item.classic_protection = ClassicProtection::Unreadable;
+                    item.rules = None;
+                }
+                Ok(item)
+            })
+            .transpose()
         })
         .collect()
 }
@@ -383,16 +413,7 @@ fn aliased_nodes<'a>(answer: &'a Value, numbers: &[u64]) -> Result<Vec<Option<&'
     {
         if !errors.iter().all(|error| {
             error.get("type").and_then(Value::as_str) == Some("NOT_FOUND")
-                || (error.get("type").and_then(Value::as_str) == Some("FORBIDDEN")
-                    && error
-                        .get("path")
-                        .and_then(Value::as_array)
-                        .is_some_and(|path| {
-                            matches!(path.as_slice(), [repository, _, base, rule]
-                                if repository.as_str() == Some("repository")
-                                    && base.as_str() == Some("baseRef")
-                                    && rule.as_str() == Some("branchProtectionRule"))
-                        }))
+                || classic_permission_error(error).is_some()
         }) {
             let text: String = Value::Array(errors.clone())
                 .to_string()
@@ -414,6 +435,24 @@ fn aliased_nodes<'a>(answer: &'a Value, numbers: &[u64]) -> Result<Vec<Option<&'
                 .filter(|node| node.is_object())
         })
         .collect())
+}
+
+fn classic_permission_error(error: &Value) -> Option<&str> {
+    if error.get("type").and_then(Value::as_str) != Some("FORBIDDEN") {
+        return None;
+    }
+    let path = error.get("path")?.as_array()?;
+    let [repository, alias, base, rule] = path.as_slice() else {
+        return None;
+    };
+    if repository.as_str() == Some("repository")
+        && base.as_str() == Some("baseRef")
+        && rule.as_str() == Some("branchProtectionRule")
+    {
+        alias.as_str()
+    } else {
+        None
+    }
 }
 
 fn item_facts(node: &Value) -> Result<ItemFacts> {
@@ -443,6 +482,20 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
             });
         }
     }
+    let rules = classic_rules(node)?;
+    let classic_protection = if !is_pull {
+        ClassicProtection::NotApplicable
+    } else if rules.is_some() {
+        ClassicProtection::Present
+    } else if node.get("baseRef").is_some_and(Value::is_null)
+        || node
+            .pointer("/baseRef/branchProtectionRule")
+            .is_some_and(Value::is_null)
+    {
+        ClassicProtection::Absent
+    } else {
+        ClassicProtection::Unreadable
+    };
     Ok(ItemFacts {
         number,
         is_pull,
@@ -458,7 +511,8 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
         url: text(node, "url")?.to_owned(),
         head: optional_text(node, "headRefOid"),
         base: optional_text(node, "baseRefName"),
-        rules: classic_rules(node)?,
+        rules,
+        classic_protection,
         completeness: if complete(node, "timelineItems")
             && complete(node, "assignees")
             && (!is_pull
@@ -551,14 +605,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
     let required: Vec<RequiredCheck> = contexts
         .iter()
         .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
-        .filter_map(|context| {
-            Some(RequiredCheck {
-                name: context.get("name").and_then(Value::as_str)?.to_owned(),
-                status: context.get("status").and_then(Value::as_str)?.to_owned(),
-                conclusion: optional_text(context, "conclusion"),
-                completed: time(context, "completedAt").ok(),
-            })
-        })
+        .filter_map(|context| required_check(context))
         .collect();
     let complete = complete(node, "latestOpinionatedReviews")
         && reviews.len() == nodes(node, "latestOpinionatedReviews").count()
@@ -574,13 +621,12 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         && commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid")
         && rollup.is_some_and(|rollup| complete(rollup, "contexts"))
         && !contexts.is_empty()
-        && contexts.iter().all(
-            |context| match context.get("__typename").and_then(Value::as_str) {
-                Some("CheckRun") => context.get("isRequired").is_some_and(Value::is_boolean),
-                Some("StatusContext") => true,
-                _ => false,
-            },
-        );
+        && contexts.iter().all(|context| {
+            matches!(
+                context.get("__typename").and_then(Value::as_str),
+                Some("CheckRun" | "StatusContext")
+            ) && context.get("isRequired").is_some_and(Value::is_boolean)
+        });
     Ok(HeadFacts {
         head: text(node, "headRefOid")?.to_owned(),
         reviews,
@@ -588,6 +634,33 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         complete,
         unread: None,
     })
+}
+
+fn required_check(context: &Value) -> Option<RequiredCheck> {
+    match context.get("__typename").and_then(Value::as_str)? {
+        "CheckRun" => Some(RequiredCheck {
+            name: context.get("name")?.as_str()?.to_owned(),
+            status: context.get("status")?.as_str()?.to_owned(),
+            conclusion: optional_text(context, "conclusion"),
+            completed: time(context, "completedAt").ok(),
+        }),
+        "StatusContext" => {
+            let state = context.get("state")?.as_str()?;
+            if !matches!(
+                state,
+                "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED"
+            ) {
+                return None;
+            }
+            Some(RequiredCheck {
+                name: context.get("context")?.as_str()?.to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: Some(state.to_owned()),
+                completed: time(context, "createdAt").ok(),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// A GraphQL actor or author as REST spells it: a bot's login ends in `[bot]`.

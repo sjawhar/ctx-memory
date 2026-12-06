@@ -341,6 +341,7 @@ fn a_persons_request_by_name_becomes_a_record_at_once() -> Result<()> {
             "as_code_owner": false,
             "head": HEAD,
             "code_owner_required": true,
+            "classic_protection": "present",
             "review_requests": [{"reviewer": PERSON, "team": false, "as_code_owner": false}],
             "reviews": null,
         })
@@ -549,6 +550,7 @@ fn facts_merge_into_the_pull_request_records_raw() -> Result<()> {
             "draft": false,
             "head": HEAD,
             "review_decision": "REVIEW_REQUIRED",
+            "classic_protection": "present",
             "review_requests": [
                 {"reviewer": PERSON, "team": false, "as_code_owner": true},
                 {"reviewer": "research", "team": true, "as_code_owner": true},

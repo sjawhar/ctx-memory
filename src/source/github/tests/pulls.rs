@@ -423,7 +423,17 @@ fn heads_query_asks_whether_each_check_is_required_for_its_own_pull_request() ->
         query.contains("isRequired(pullRequestNumber: $i9)"),
         "{query}"
     );
-    assert!(!query.contains("StatusContext"), "{query}");
+    assert!(
+        query.contains(
+            "... on StatusContext { context state createdAt isRequired(pullRequestNumber: $i9) }"
+        ),
+        "{query}"
+    );
+    assert_eq!(
+        query.matches("isRequired(pullRequestNumber: $i9)").count(),
+        2,
+        "{query}"
+    );
     assert!(query.contains("endCursor"), "{query}");
     assert_eq!(request.pointer("/variables/i9"), Some(&json!(10)));
     Ok(())
@@ -778,4 +788,70 @@ fn only_the_exact_optional_classic_rule_path_can_ignore_a_permission_error() {
             "errors":[{"type":"FORBIDDEN", "path":path}]});
         assert_eq!(parse_items(&answer, &[58]).is_ok(), allowed, "{answer}");
     }
+}
+
+#[test]
+fn required_legacy_contexts_obey_the_per_pull_requirement_and_state() -> Result<()> {
+    for (required, state, expected) in [
+        (json!(true), "FAILURE", Some(Wait::Checks)),
+        (json!(true), "ERROR", Some(Wait::Checks)),
+        (json!(true), "PENDING", Some(Wait::Checks)),
+        (json!(true), "EXPECTED", Some(Wait::Checks)),
+        (json!(true), "SUCCESS", None),
+        (json!(false), "FAILURE", None),
+        (Value::Null, "SUCCESS", Some(Wait::IncompleteFacts)),
+    ] {
+        let mut facts = ready_head();
+        facts
+            .pointer_mut("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes")
+            .and_then(Value::as_array_mut)
+            .context("contexts")?
+            .push(json!({
+                "__typename":"StatusContext", "context":"legacy-ci", "state":state,
+                "isRequired":required, "createdAt":"2026-10-25T11:00:00Z"}));
+        let (found, _) = judged(&ready_pull(), Some(&facts))?;
+        assert_eq!(why(&found), expected, "{state} {required}: {found:?}");
+        if expected.is_none() {
+            assert!(matches!(found, Kind::Ready { .. }), "{found:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn review_records_distinguish_absent_and_unreadable_classic_protection() -> Result<()> {
+    let person_request = pull(
+        &actor("User", "ada"),
+        vec![user(PERSON, false)],
+        vec![asked(&actor("User", "ada"), REQUESTED)],
+    );
+    for (denied, expected) in [(false, "absent"), (true, "unreadable")] {
+        let mut node = person_request.clone();
+        *node
+            .pointer_mut("/baseRef/branchProtectionRule")
+            .context("classic rule")? = Value::Null;
+        let mut response = answer(&node);
+        if denied {
+            response.as_object_mut().context("answer")?.insert("errors".into(), json!([{
+                "type":"FORBIDDEN", "path":["repository", "i0", "baseRef", "branchProtectionRule"]}]));
+        }
+        let item = parse_items(&response, &[58])?
+            .into_iter()
+            .next()
+            .flatten()
+            .context("item")?;
+        let verdict = kind(&item, None, &people()?);
+        let record = super::super::records::review_request_built(
+            &item,
+            &verdict,
+            &repo("example-org", "tasks"),
+            PERSON,
+            at("2026-10-26T00:00:00Z")?,
+        );
+        let super::super::records::Built::Record(record) = record else {
+            return Err(anyhow!("expected a direct request"));
+        };
+        assert_eq!(record.raw.get("classic_protection"), Some(&json!(expected)));
+    }
+    Ok(())
 }

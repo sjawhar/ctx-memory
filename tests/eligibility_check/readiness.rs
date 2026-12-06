@@ -11,7 +11,10 @@ enum Readiness {
     StatusSuccess,
     StatusDenied,
     NoOwnerRule,
-    ClassicDenied,
+    LegacySuccess,
+    LegacyFailure,
+    LegacyRequiredUnread,
+    ClassicLegacyFailure,
     NeitherRuleReadable,
     MintGranted,
     MintFallback,
@@ -66,33 +69,7 @@ fn readiness_fill(case: Readiness) -> Result<(Fixture, Output, support::fake_htt
     mint_readiness(&api, case)?;
     api.json("/repos/example-org/tasks/issues", 200, "[]")?;
     let at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-    let mut item = fill_item(1, &at, true);
-    *item
-        .pointer_mut("/timelineItems/nodes/0/actor")
-        .context("request actor")? = json!({"__typename": "Bot", "login": "example-implementer"});
-    let mut answer = json!({"data": {"repository": {"i0": item}}});
-    if matches!(case, Readiness::ClassicOnly) {
-        *answer
-            .pointer_mut("/data/repository/i0/baseRef")
-            .context("classic rule")? = json!({"branchProtectionRule": {"requiresCodeOwnerReviews": true,
-                "requiredStatusCheckContexts": ["ci-ok", "pr-title"]}});
-    }
-    if matches!(case, Readiness::NoOwnerRule) {
-        *answer
-            .pointer_mut("/data/repository/i0/reviewDecision")
-            .context("decision")? = Value::Null;
-    }
-    if matches!(
-        case,
-        Readiness::ClassicDenied | Readiness::NeitherRuleReadable
-    ) {
-        answer.as_object_mut().context("answer")?.insert(
-            "errors".into(),
-            json!([{
-            "type": "FORBIDDEN", "path": ["repository", "i0", "baseRef", "branchProtectionRule"],
-            "message": "Resource not accessible by integration"}]),
-        );
-    }
+    let answer = readiness_item(case, &at)?;
     api.json("/graphql", 200, &answer.to_string())?;
     let rules_path = "/repos/example-org/tasks/rules/branches/main";
     if matches!(case, Readiness::NeitherRuleReadable) {
@@ -107,6 +84,14 @@ fn readiness_fill(case: Readiness) -> Result<(Fixture, Output, support::fake_htt
             200,
             &if matches!(case, Readiness::NoOwnerRule | Readiness::ClassicOnly) {
                 json!([])
+            } else if matches!(
+                case,
+                Readiness::LegacySuccess
+                    | Readiness::LegacyFailure
+                    | Readiness::LegacyRequiredUnread
+                    | Readiness::ClassicLegacyFailure
+            ) {
+                json!([{"type":"pull_request", "parameters":{"require_code_owner_review":true}}])
             } else {
                 rules()
             }
@@ -133,6 +118,46 @@ fn readiness_fill(case: Readiness) -> Result<(Fixture, Output, support::fake_htt
         .env_remove("CTX_SECRET_GITHUB_TOKENS")
         .output()?;
     Ok((fixture, output, api))
+}
+
+fn readiness_item(case: Readiness, at: &str) -> Result<Value> {
+    let mut item = fill_item(1, at, true);
+    *item
+        .pointer_mut("/timelineItems/nodes/0/actor")
+        .context("request actor")? = json!({"__typename": "Bot", "login": "example-implementer"});
+    let mut answer = json!({"data": {"repository": {"i0": item}}});
+    if matches!(case, Readiness::ClassicOnly) {
+        *answer
+            .pointer_mut("/data/repository/i0/baseRef")
+            .context("classic rule")? = json!({"branchProtectionRule": {"requiresCodeOwnerReviews": true,
+                "requiredStatusCheckContexts": ["ci-ok", "pr-title"]}});
+    }
+    if matches!(case, Readiness::ClassicLegacyFailure) {
+        *answer
+            .pointer_mut("/data/repository/i0/baseRef")
+            .context("classic rule")? = json!({"branchProtectionRule": {"requiresCodeOwnerReviews": true,
+                "requiredStatusCheckContexts": ["legacy-ci"]}});
+    }
+    if matches!(case, Readiness::NoOwnerRule) {
+        *answer
+            .pointer_mut("/data/repository/i0/reviewDecision")
+            .context("decision")? = Value::Null;
+    }
+    if matches!(
+        case,
+        Readiness::LegacySuccess
+            | Readiness::LegacyFailure
+            | Readiness::LegacyRequiredUnread
+            | Readiness::NeitherRuleReadable
+    ) {
+        answer.as_object_mut().context("answer")?.insert(
+            "errors".into(),
+            json!([{
+            "type": "FORBIDDEN", "path": ["repository", "i0", "baseRef", "branchProtectionRule"],
+            "message": "Resource not accessible by integration"}]),
+        );
+    }
+    Ok(answer)
 }
 
 fn person_line(fixture: &Fixture) -> Result<Value> {
@@ -225,10 +250,46 @@ fn the_real_cli_null_decision_on_an_unprotected_base_is_a_known_wait() -> Result
 }
 
 #[test]
-fn the_real_cli_readable_rules_do_not_require_classic_protection_access() -> Result<()> {
-    let (fixture, output, _) = readiness_fill(Readiness::ClassicDenied)?;
+fn the_real_cli_unread_classic_and_passing_required_legacy_status_is_ready() -> Result<()> {
+    let (fixture, output, api) = readiness_fill(Readiness::LegacySuccess)?;
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
     assert_eq!(person_line(&fixture)?.get("verdict"), Some(&json!("ready")));
+    assert_eq!(
+        api.hits(&format!("/repos/example-org/tasks/commits/{HEAD}/status"))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_unread_classic_and_failing_required_legacy_status_is_waiting() -> Result<()> {
+    let (fixture, output, _) = readiness_fill(Readiness::LegacyFailure)?;
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let line = person_line(&fixture)?;
+    assert_eq!(line.get("verdict"), Some(&json!("waiting")));
+    assert_eq!(line.get("why"), Some(&json!("checks")));
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_an_unread_legacy_requirement_is_unknown_never_ready() -> Result<()> {
+    let (fixture, output, _) = readiness_fill(Readiness::LegacyRequiredUnread)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(std::fs::read_to_string(fixture.path("out/report.txt"))?.contains("incomplete-facts"));
+    assert_eq!(
+        person_line(&fixture)?.get("verdict"),
+        Some(&json!("waiting"))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_readable_failing_classic_requirement_is_waiting() -> Result<()> {
+    let (fixture, output, _) = readiness_fill(Readiness::ClassicLegacyFailure)?;
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let line = person_line(&fixture)?;
+    assert_eq!(line.get("verdict"), Some(&json!("waiting")));
+    assert_eq!(line.get("why"), Some(&json!("checks")));
     Ok(())
 }
 
@@ -392,7 +453,10 @@ fn readiness_heads(api: &support::fake_http::FakeHttp, case: Readiness, at: &str
             "nodes": (0..100).map(|n| check_run(&format!("check-{n}"), false, at)).collect::<Vec<_>>()});
     } else if matches!(
         case,
-        Readiness::ClassicDenied
+        Readiness::LegacySuccess
+            | Readiness::LegacyFailure
+            | Readiness::LegacyRequiredUnread
+            | Readiness::ClassicLegacyFailure
             | Readiness::NeitherRuleReadable
             | Readiness::MintGranted
             | Readiness::MintFallback
@@ -406,12 +470,7 @@ fn readiness_heads(api: &support::fake_http::FakeHttp, case: Readiness, at: &str
             check_run("pr-title", true, at)
         ]);
     }
-    if matches!(case, Readiness::StatusContexts) {
-        *first
-            .pointer_mut(&format!("{CONTEXTS}/nodes"))
-            .context("status contexts")? =
-            json!([{"__typename": "StatusContext"}, {"__typename":"StatusContext"}]);
-    }
+    add_legacy_contexts(&mut first, case, at)?;
     api.then_json(
         "/graphql",
         200,
@@ -456,6 +515,9 @@ fn readiness_heads(api: &support::fake_http::FakeHttp, case: Readiness, at: &str
         json!({"state": state, "total_count": 2, "statuses": [
             {"context": "ci-ok", "state": state, "updated_at": at},
             {"context": "pr-title", "state": "success", "updated_at": at}]})
+    } else if matches!(case, Readiness::ClassicLegacyFailure) {
+        json!({"state":"failure", "total_count":1,
+            "statuses":[{"context":"legacy-ci", "state":"failure", "updated_at":at}]})
     } else {
         json!({"state": "pending", "total_count": 0, "statuses": []})
     };
@@ -490,10 +552,14 @@ fn the_real_cli_readable_pending_and_failed_statuses_are_known_waits() -> Result
 }
 
 #[test]
-fn the_real_cli_status_contexts_use_readable_rest_statuses() -> Result<()> {
-    let (fixture, output, _) = readiness_fill(Readiness::StatusContexts)?;
+fn the_real_cli_reads_required_status_contexts_from_the_rollup() -> Result<()> {
+    let (fixture, output, api) = readiness_fill(Readiness::StatusContexts)?;
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
     assert_eq!(person_line(&fixture)?.get("verdict"), Some(&json!("ready")));
+    assert_eq!(
+        api.hits(&format!("/repos/example-org/tasks/commits/{HEAD}/status"))?,
+        0
+    );
     Ok(())
 }
 
@@ -570,5 +636,40 @@ fn the_real_cli_reports_missing_optional_permissions_from_grants_not_error_text(
     );
     assert!(log.contains("\"checks\":\"read\""), "{log}");
     assert!(!log.contains("ghs_fixture"), "{log}");
+    Ok(())
+}
+
+fn add_legacy_contexts(first: &mut Value, case: Readiness, at: &str) -> Result<()> {
+    let legacy = |name: &str, state: &str| {
+        json!({
+        "__typename":"StatusContext", "context":name, "state":state,
+        "isRequired":true, "createdAt":at})
+    };
+    let checks = first
+        .pointer_mut(&format!("{CONTEXTS}/nodes"))
+        .and_then(Value::as_array_mut)
+        .context("contexts")?;
+    if matches!(case, Readiness::StatusContexts) {
+        *checks = vec![legacy("ci-ok", "SUCCESS"), legacy("pr-title", "SUCCESS")];
+    } else if matches!(
+        case,
+        Readiness::LegacySuccess
+            | Readiness::LegacyFailure
+            | Readiness::LegacyRequiredUnread
+            | Readiness::ClassicLegacyFailure
+    ) {
+        let state = if matches!(case, Readiness::LegacySuccess) {
+            "SUCCESS"
+        } else {
+            "FAILURE"
+        };
+        let mut node = legacy("legacy-ci", state);
+        if matches!(case, Readiness::LegacyRequiredUnread) {
+            node.as_object_mut()
+                .context("legacy context")?
+                .remove("isRequired");
+        }
+        checks.push(node);
+    }
     Ok(())
 }

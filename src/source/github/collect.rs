@@ -705,6 +705,10 @@ fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemF
         fields.insert("draft".to_owned(), Value::Bool(item.draft));
         fields.insert("head".to_owned(), json!(item.head));
         fields.insert("review_decision".to_owned(), json!(item.review_decision));
+        fields.insert(
+            "classic_protection".to_owned(),
+            json!(item.classic_protection),
+        );
         fields.insert("review_requests".to_owned(), Value::Array(requests));
     }
 }
