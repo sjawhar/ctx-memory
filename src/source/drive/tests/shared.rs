@@ -844,3 +844,53 @@ fn after_window_context_does_not_replace_a_stored_in_window_revision() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn a_withheld_shared_drive_revision_is_exported_and_logged_once() -> Result<()> {
+    for excluded in [true, false] {
+        let file = document_in("doc-secret", "Quarterly plan", DRIVE);
+        let api = FakeDriveApi {
+            start_page_token: "shared-start".to_owned(),
+            drive_files: vec![(
+                DRIVE.to_owned(),
+                "modifiedTime >".to_owned(),
+                vec![file.clone()],
+            )],
+            changes: Changes {
+                files: vec![file],
+                next_page_token: "user-next".to_owned(),
+                more: false,
+            },
+            exports: BTreeMap::from([(
+                "doc-secret".to_owned(),
+                ("the rollout of SYNTH-12".to_owned(), false),
+            )]),
+            ..FakeDriveApi::default()
+        };
+        let config = if excluded {
+            json!({"meet": false, "shared_drives": [DRIVE], "exclude_keys": ["SYNTH"]})
+        } else {
+            json!({"meet": false, "shared_drives": [DRIVE]})
+        };
+        let request = request(config, Some((STREAM_CHANGES, "user-old")))?;
+        crate::source::content_net::tests::take_logged();
+        let messages = run_fetch(&api, &request)?;
+        let logged = crate::source::content_net::tests::take_logged();
+        let exports = api
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.starts_with("export doc-secret"))
+            .count();
+        if excluded {
+            assert!(pointers(&messages).is_empty(), "{:?}", pointers(&messages));
+            assert_eq!(exports, 1, "exported twice: {:?}", api.calls.borrow());
+            assert_eq!(logged.len(), 1, "withheld twice: {logged:?}");
+        } else {
+            assert_eq!(pointers(&messages), ["drive:doc-secret"], "control");
+            assert_eq!(exports, 1, "control exported: {:?}", api.calls.borrow());
+            assert!(logged.is_empty(), "control: {logged:?}");
+        }
+    }
+    Ok(())
+}

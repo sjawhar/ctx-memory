@@ -1,7 +1,7 @@
 //! Drive feed and backfill fetching.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -84,6 +84,7 @@ pub(super) fn emit_resolve_hello(
 #[derive(Default)]
 struct Collected {
     records: Vec<Record>,
+    withheld_revisions: BTreeSet<(String, String)>,
     warnings: Vec<String>,
     cursor: String,
     /// The addresses holding a permission on each shared drive this stream asked about, or
@@ -96,13 +97,20 @@ struct Collected {
 const PEOPLE_FIELDS: [&str; 4] = ["owners", "lastModifyingUser", "sharingUser", "permissions"];
 
 impl Collected {
-    /// The files and revisions this stream stored for the window. A context record does not
-    /// cover a change: a feed that names it must still hold its cursor.
-    fn stored_files(&self) -> impl Iterator<Item = (&str, &Record)> {
+    /// The revisions this stream stored or withheld for the window, excluding context.
+    fn handled_revisions(&self) -> impl Iterator<Item = (&str, &str)> {
         self.records
             .iter()
             .filter(|record| !record.context)
-            .filter_map(|record| record.pointer.split_once(':').map(|(_, id)| (id, record)))
+            .filter_map(|record| {
+                let (_, id) = record.pointer.split_once(':')?;
+                Some((id, record.raw.get("modifiedTime")?.as_str()?))
+            })
+            .chain(
+                self.withheld_revisions
+                    .iter()
+                    .map(|(id, modified)| (id.as_str(), modified.as_str())),
+            )
     }
 
     /// Reads `file` into a record of `stream` and keeps it, with the warnings reading it raised,
@@ -136,7 +144,7 @@ impl Collected {
             None => self.address_hit(file, api, config)?,
         };
         if let Some(hit) = hit {
-            content_net::withheld(&hit, &pointer());
+            self.withhold(file, bounds, &hit, &pointer());
             return Ok(());
         }
         let mut warnings = Vec::new();
@@ -153,17 +161,33 @@ impl Collected {
         let record = match read {
             Read::Kept(record) => record,
             Read::Withheld(hit) => {
-                content_net::withheld(&hit, &pointer());
+                self.withhold(file, bounds, &hit, &pointer());
                 return Ok(());
             }
         };
         if let Some(hit) = net.hit_in_record(&record) {
-            content_net::withheld(&hit, &record.pointer);
+            self.withhold(file, bounds, &hit, &record.pointer);
             return Ok(());
         }
         self.records.push(*record);
         self.warnings.extend(warnings);
         Ok(())
+    }
+
+    fn withhold(&mut self, file: &Value, bounds: Bounds, hit: &Hit, pointer: &str) {
+        content_net::withheld(hit, pointer);
+        if let Some((id, modified)) = file
+            .get("id")
+            .and_then(Value::as_str)
+            .zip(file.get("modifiedTime").and_then(Value::as_str))
+        {
+            if file_timestamp(file, "modifiedTime")
+                .is_ok_and(|modified| bounds.place(modified) != Place::After)
+            {
+                self.withheld_revisions
+                    .insert((id.to_owned(), modified.to_owned()));
+            }
+        }
     }
 
     /// Why the net withholds `file` by who takes part in it, while it names an address: one is
@@ -262,8 +286,8 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     let mut covered = meet
         .iter()
         .filter_map(|collected| collected.as_ref().ok())
-        .flat_map(Collected::stored_files)
-        .collect::<BTreeMap<_, _>>();
+        .flat_map(Collected::handled_revisions)
+        .collect::<BTreeSet<_>>();
     let mut shared = config
         .shared_drives
         .iter()
@@ -277,7 +301,7 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
         shared
             .iter()
             .filter_map(|(_, collected)| collected.as_ref().ok())
-            .flat_map(Collected::stored_files),
+            .flat_map(Collected::handled_revisions),
     );
     let mut user = config
         .changes
@@ -370,11 +394,11 @@ impl<'a> Feed<'a> {
     }
 }
 
-fn is_covered(file: &Value, covered: &BTreeMap<&str, &Record>) -> bool {
+fn is_covered(file: &Value, covered: &BTreeSet<(&str, &str)>) -> bool {
     file.get("id")
         .and_then(Value::as_str)
-        .and_then(|id| covered.get(id))
-        .is_some_and(|record| record.raw.get("modifiedTime") == file.get("modifiedTime"))
+        .zip(file.get("modifiedTime").and_then(Value::as_str))
+        .is_some_and(|revision| covered.contains(&revision))
 }
 
 /// Follows the feed's changes when its cursor is a changes token, or lists by time when it
@@ -383,7 +407,7 @@ fn collect_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeMap<&str, &Record>,
+    covered: &BTreeSet<(&str, &str)>,
     feed: &Feed<'_>,
 ) -> Result<Collected> {
     let Some(cursor) = request.cursors.get(&*feed.stream).map(String::as_str) else {
@@ -448,7 +472,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeMap<&str, &Record>,
+    covered: &BTreeSet<(&str, &str)>,
     feed: &Feed<'_>,
     token: &str,
     stored_through: Option<DateTime<Utc>>,
@@ -529,7 +553,7 @@ fn list_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeMap<&str, &Record>,
+    covered: &BTreeSet<(&str, &str)>,
     feed: &Feed<'_>,
     start: DateTime<Utc>,
     carried: Option<&str>,
