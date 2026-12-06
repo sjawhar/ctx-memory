@@ -572,6 +572,34 @@ fn failed_cross_sessions_count_against_origins_and_termination_does_not() -> Res
     Ok(())
 }
 
+/// A successful worker does not erase the count a failed cross-thread step set for its thread's
+/// unacknowledged notes. Only a round the runner's own termination stops skips the recount at the
+/// round's end, so a terminated cross-thread step after a successful worker leaves the count the
+/// worker kept.
+#[test]
+fn a_successful_worker_keeps_a_cross_failure_count_through_a_terminated_cross_step() -> Result<()> {
+    let h = fixture("notes-cross-count-kept")?;
+    let w = worker(
+        json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+        &[note("decisions/x.md", true)],
+    );
+    h.put("answers", &json!([w, {"text":"required write exhausted"}]))?;
+    let first = h.run("run_thread_round 1 || :")?;
+    ensure!(first.status.success());
+    ensure!(state_count(&h)? == Some(1), "{:?}", state_count(&h)?);
+    h.put("starts", &json!(0))?;
+    h.put("answers", &json!([w, {"terminated":true,"exit":143}]))?;
+    let second = h.run("run_thread_round 2 || :")?;
+    ensure!(second.status.success());
+    assert_eq!(
+        state_count(&h)?,
+        Some(1),
+        "{}",
+        h.get("data/agent-sessions/thread-state.json")?
+    );
+    Ok(())
+}
+
 #[test]
 fn a_failed_record_tool_result_does_not_acknowledge_a_note_but_success_does() -> Result<()> {
     for failed in [true, false] {
