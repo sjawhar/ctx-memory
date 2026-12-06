@@ -21,6 +21,7 @@
 mod collect;
 mod cursor_state;
 mod events;
+mod facts;
 mod pulls;
 mod records;
 mod states;
@@ -39,12 +40,10 @@ use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
-use collect::{
-    collect_repo, follow_items, Collected, Facts, FactsBudget, FactsRun, Followed, Governor,
-    Reader, Stop,
-};
+use collect::{collect_repo, Collected, Governor, Reader, Stop};
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
+use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
 pub use pulls::Wait;
 use records::stream_id;
 use watch::Watch;
@@ -530,16 +529,9 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     let mut reading = None;
     for (installation, repo) in repos.iter().cycle().skip(start).take(repos.len()) {
         let stream = stream_id(repo);
+        let mut reader = Reader::new(api, *installation, &mut governor);
         if let Some(head) = unchanged.get(&stream) {
-            let collected = unchanged_stream(
-                *installation,
-                head.clone(),
-                request,
-                facts.run(),
-                repo,
-                &mut governor,
-                api,
-            );
+            let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
             state.settle(&stream, &collected.cursor);
             super::emit_stream(&stream, Ok(reported(collected, log)), sink)?;
             continue;
@@ -550,17 +542,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             api.read_tokens_again()
                 .inspect(|()| reading = Some(*installation))
         };
-        let collected = fresh.and_then(|()| {
-            collect_repo(
-                *installation,
-                repo,
-                request,
-                &exclusion,
-                &mut facts,
-                &mut governor,
-                api,
-            )
-        });
+        let collected =
+            fresh.and_then(|()| collect_repo(repo, request, &exclusion, &mut facts, &mut reader));
         match &collected {
             Ok(collected)
                 if collected.stop.is_none()
@@ -635,13 +618,11 @@ fn starting_repository(
 /// still. Under the eligibility rule its watched items are read all the same, since a check
 /// result moves no pull request's `updatedAt`.
 fn unchanged_stream<C: GithubApi + ?Sized>(
-    installation: u64,
     head: Option<String>,
     request: &FetchRequest,
     facts: Option<&mut FactsRun<'_>>,
     repo: &Repo,
-    governor: &mut Governor,
-    api: &C,
+    reader: &mut Reader<'_, C>,
 ) -> Collected {
     let cursor = Position {
         resume: request.window_end,
@@ -652,22 +633,14 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
     }
     .cursor();
     let followed = facts.map_or_else(Followed::default, |facts| {
-        follow_items(
-            repo,
-            &[],
-            facts,
-            request.window_end,
-            &mut Reader::new(api, installation, governor),
-        )
+        follow_items(repo, &[], facts, request.window_end, reader)
     });
     Collected {
         records: followed.records,
         warnings: followed.warnings,
         unread: followed.unread,
         requests: followed.requests,
-        held: 0,
-        cursor,
-        stop: None,
+        ..Collected::new(cursor)
     }
 }
 
