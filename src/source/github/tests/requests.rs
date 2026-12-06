@@ -1042,12 +1042,76 @@ fn a_persons_direct_request_keeps_hidden_code_owner_facts() -> Result<()> {
     Ok(())
 }
 
+/// `value` with the field at `path` replaced.
+fn changed(mut value: Value, path: &str, replacement: Value) -> Result<Value> {
+    *value.pointer_mut(path).context("fixture field")? = replacement;
+    Ok(value)
+}
+
+#[test]
+fn a_head_with_no_checks_is_ready_when_the_rules_require_none() -> Result<()> {
+    let no_contexts = |item: Value| {
+        changed(
+            item,
+            "/baseRef/branchProtectionRule/requiredStatusCheckContexts",
+            json!([]),
+        )
+    };
+    let rollup = "/commits/nodes/0/commit/statusCheckRollup";
+    let approved = || fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
+    let null_rollup = changed(approved(), rollup, Value::Null)?;
+    let empty_rollup = changed(approved(), &format!("{rollup}/contexts/nodes"), json!([]))?;
+    // Control: classic protection GitHub would not show, so a ruleset alone names the rules,
+    // and a check the classic rule requires could still be missing from the head.
+    let unreadable_classic = changed(owner_pull(58), "/baseRef", json!({}))?;
+    let ruleset = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    let cases = [
+        (no_contexts(owner_pull(58))?, null_rollup.clone(), false, 1),
+        (no_contexts(owner_pull(58))?, empty_rollup, false, 1),
+        (unreadable_classic, null_rollup.clone(), true, 0),
+        // Control: the rules name a check, which the head does not report yet.
+        (owner_pull(58), null_rollup, false, 0),
+    ];
+    for (index, (item, head, with_ruleset, expected)) in cases.into_iter().enumerate() {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        knows(&fake, 58, item, Some(head));
+        if with_ruleset {
+            fake.page(
+                &ruleset,
+                page(vec![json!({
+                    "type": "pull_request",
+                    "parameters": {"require_code_owner_review": true},
+                })]),
+            );
+        }
+        let first = first_request()?;
+        let outcome = run(&fake, &first, &ruled(60))?;
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            expected,
+            "case {index}: {:?}",
+            outcome.warnings
+        );
+        if expected == 0 {
+            assert!(
+                stream_warnings(&outcome)
+                    .iter()
+                    .any(|warning| warning.contains("1 item(s); reason=incomplete-facts")),
+                "case {index}: {:?}",
+                outcome.warnings
+            );
+            assert_eq!(watched_numbers(&first)?, vec![58], "case {index}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn unread_item_rules_and_head_facts_are_counted_without_counting_ready_items() -> Result<()> {
-    let changed = |mut value: Value, path: &str, replacement: Value| -> Result<Value> {
-        *value.pointer_mut(path).context("fixture field")? = replacement;
-        Ok(value)
-    };
     let head = || fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
     let cases = [
         (

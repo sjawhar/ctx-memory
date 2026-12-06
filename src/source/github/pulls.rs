@@ -174,6 +174,10 @@ pub(super) struct HeadFacts {
     pub(super) reviews: Vec<HeadReview>,
     pub(super) required: Vec<RequiredCheck>,
     pub(super) complete: bool,
+    /// GitHub reports no check and no status on the head (`statusCheckRollup` null or with no
+    /// context), and every other fact of the head is read: the head has no required check
+    /// when the branch's rules, read in full, name none.
+    pub(super) no_checks: bool,
     pub(super) unread: Option<Wait>,
 }
 
@@ -607,9 +611,15 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
         .filter_map(|context| required_check(context))
         .collect();
-    let complete = complete(node, "latestOpinionatedReviews")
+    let reviews_read = complete(node, "latestOpinionatedReviews")
         && reviews.len() == nodes(node, "latestOpinionatedReviews").count()
-        && reviews.iter().all(|review| review.at.is_some())
+        && reviews.iter().all(|review| review.at.is_some());
+    let on_head = commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid");
+    let no_checks = reviews_read
+        && on_head
+        && contexts.is_empty()
+        && rollup.is_some_and(|rollup| rollup.is_null() || complete(rollup, "contexts"));
+    let complete = reviews_read
         && required.len()
             == contexts
                 .iter()
@@ -618,7 +628,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         && required
             .iter()
             .all(|check| check.completed.is_some() || check.status != "COMPLETED")
-        && commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid")
+        && on_head
         && rollup.is_some_and(|rollup| complete(rollup, "contexts"))
         && !contexts.is_empty()
         && contexts.iter().all(|context| {
@@ -632,6 +642,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         reviews,
         required,
         complete,
+        no_checks,
         unread: None,
     })
 }
@@ -841,7 +852,11 @@ fn code_owner_kind(
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
         return waiting(Wait::NoHeadFacts);
     };
-    if !head.complete {
+    // A head GitHub reports no check on is complete when the branch's rules, all of them read,
+    // require none: classic protection GitHub would not show could require one still missing.
+    let rules_read = item.classic_protection != ClassicProtection::Unreadable;
+    let requires_none = head.no_checks && rules_read && rules.contexts.is_empty();
+    if !(head.complete || requires_none) {
         return waiting(Wait::IncompleteFacts);
     }
     if let Some(reason) = head.unread {

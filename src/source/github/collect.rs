@@ -308,8 +308,12 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             warn_hidden_reviewers(&mut followed, &stream, &item);
             item.read_head = heads.remove(number);
             if let (Some(head), Some(rules)) = (&mut item.read_head, &item.rules) {
-                if head.complete && head.unread.is_none() {
-                    head.unread = read_required_statuses(repo, head, rules, reader).err();
+                if (head.complete || head.no_checks) && head.unread.is_none() {
+                    if head.complete {
+                        head.unread = read_required_statuses(repo, head, rules, reader).err();
+                    }
+                    // A token without the check permissions cannot see a check, so it cannot
+                    // tell a head with no check either.
                     if reader.api.readiness_limited(reader.installation) {
                         head.unread.get_or_insert(Wait::RequiredStatuses);
                     }
