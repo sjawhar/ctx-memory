@@ -31,8 +31,8 @@ mod normalize;
 #[cfg(test)]
 pub(super) mod tests;
 
-pub(super) use normalize::decode_hex_escapes;
 use normalize::normalized;
+pub(super) use normalize::{decode_hex_escapes, decode_percents};
 
 /// The environment variable that adds keys, one per comma, to a source's `exclude_keys`.
 pub(super) const EXCLUDE_KEYS_ENV: &str = "CTX_EXCLUDE_KEYS";

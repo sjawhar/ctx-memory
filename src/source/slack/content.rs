@@ -1,12 +1,13 @@
 //! Slack payload interpretation and content-net checks.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::api::slack::html_unescape;
 use crate::record::Record;
-use crate::source::content_net::{ContentNet, Hit};
+use crate::source::content_net::{decode_percents, ContentNet, Hit};
 
 use super::records::{mentions, Mention};
 
@@ -28,8 +29,13 @@ pub(super) fn net_hit(
 }
 
 fn names_prose_address(net: &ContentNet, text: &str) -> bool {
-    let decoded = text.contains("%40").then(|| text.replace("%40", "@"));
-    let text = decoded.as_deref().unwrap_or(text);
+    match decode_percents(text) {
+        Cow::Borrowed(text) => names_address_spans(net, text),
+        Cow::Owned(decoded) => names_address_spans(net, &decoded) || names_address_spans(net, text),
+    }
+}
+
+fn names_address_spans(net: &ContentNet, text: &str) -> bool {
     text.match_indices('@').any(|(at, _)| {
         let (before, after) = text.split_at(at);
         let start = before

@@ -57,7 +57,7 @@ fn join_hyphenated_lines(text: String) -> String {
 
 /// `text` with its percent-escapes (`%2D`) decoded, the bytes they name read as UTF-8, lossily.
 /// A `%` that two hexadecimal digits do not follow is kept.
-fn decode_percents(text: &str) -> Cow<'_, str> {
+pub(in crate::source) fn decode_percents(text: &str) -> Cow<'_, str> {
     if !text.contains('%') {
         return Cow::Borrowed(text);
     }

@@ -829,3 +829,33 @@ fn query_space_plus_separates_addresses_but_plain_plus_stays_local() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn percent_encoded_boundaries_do_not_hide_addresses() -> Result<()> {
+    let excluded = json!({"exclude_emails": ["partner@outside.example"]});
+    for text in [
+        "A message holding %41 and no address",
+        "?q=mail%2520partner@outside.example",
+    ] {
+        assert_payload_filter(&json!({"text": text}), &json!({}), false)?;
+        assert_payload_filter(&json!({"text": text}), &excluded, false)?;
+    }
+    let literal = json!({"text": "Contact p%41rtner@outside.example"});
+    assert_payload_filter(&literal, &json!({}), false)?;
+    assert_payload_filter(
+        &literal,
+        &json!({"exclude_emails": ["p%41rtner@outside.example"]}),
+        true,
+    )?;
+    for text in [
+        "?q=mail%20partner@outside.example",
+        "?u=mailto%3Apartner@outside.example",
+        "?next=%2Fu%2Fpartner@outside.example",
+        "?u=mailto%3apartner@outside.example",
+    ] {
+        let payload = json!({"text": text});
+        assert_payload_filter(&payload, &json!({}), false)?;
+        assert_payload_filter(&payload, &excluded, true)?;
+    }
+    Ok(())
+}
