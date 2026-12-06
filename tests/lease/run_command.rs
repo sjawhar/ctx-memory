@@ -417,6 +417,137 @@ fn lease_run_stops_the_program_when_the_lease_is_lost() -> Result<()> {
 }
 
 #[test]
+fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::support::fake_http::{self, Response};
+
+    let cloud = Cloud::start()?;
+    let dir = scratch("lease-run-slow-ownership")?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let observed_reads = Arc::clone(&reads);
+    let storage = cloud.storage.url();
+    let client = reqwest::blocking::Client::new();
+    let endpoint = fake_http::serve("slow lease storage", move |request, _| {
+        if request.method == "GET" && observed_reads.fetch_add(1, Ordering::SeqCst) > 0 {
+            std::thread::sleep(Wait::from_secs(18));
+        }
+        if request.method == "POST" && writes.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Response::json(503, r#"{"error":"renewal unavailable"}"#));
+        }
+        let response = client
+            .request(
+                request.method.parse()?,
+                format!("{storage}{}", request.target),
+            )
+            .header("Authorization", "Bearer test")
+            .body(request.body.clone())
+            .send()?;
+        Ok(Response::json(response.status().as_u16(), response.text()?))
+    })?;
+    let mut environment = cloud.environment();
+    environment.retain(|(key, _)| key != "CTX_STORAGE_URL");
+    environment.push(("CTX_STORAGE_URL".to_owned(), format!("http://{endpoint}")));
+    let child = lease_run(
+        &dir,
+        &[
+            "ingest",
+            "--",
+            "sh",
+            "-c",
+            "trap 'exit 0' TERM; echo $$ > pid; while :; do sleep 0.1; done",
+        ],
+        &environment,
+    )
+    .spawn()?;
+    wait_for(&dir.join("pid"), 30)?;
+    let started = Instant::now();
+    let control_started = Instant::now();
+    let control = reqwest::blocking::Client::new()
+        .get(format!("http://{endpoint}/storage/v1/b/{BUCKET}/o/ingest"))
+        .send()?;
+    assert!(control.status().is_success());
+    assert!(
+        control_started.elapsed() >= Wait::from_secs(18),
+        "the slow-read control did not block"
+    );
+    let output = finish(child, 74, &dir);
+    let elapsed = started.elapsed();
+    remove(&dir)?;
+    let output = output?;
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(
+        elapsed < Wait::from_secs(92),
+        "the local stop deadline moved behind an ownership read: {elapsed:?}"
+    );
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "the supervisor waited on ownership reads instead of its local renewal deadline"
+    );
+    Ok(())
+}
+
+#[test]
+fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
+    let cloud = Cloud::start()?;
+    let dir = scratch("lease-run-force-kill")?;
+    let child = lease_run(
+        &dir,
+        &["ingest", "--", "sh", "-c",
+            "trap 'echo term > term' TERM; sh -c 'trap \"\" TERM; echo $$ > descendant; while :; do echo alive >> activity; sleep 0.05; done' & echo $$ > pid; while :; do wait; sleep 0.1; done"],
+        &cloud.environment(),
+    ).spawn()?;
+    wait_for(&dir.join("descendant"), 30)?;
+    wait_for(&dir.join("activity"), 30)?;
+    let pid = std::fs::read_to_string(dir.join("pid"))?;
+    let descendant = std::fs::read_to_string(dir.join("descendant"))?;
+    let activity = std::fs::metadata(dir.join("activity"))?.len();
+    std::thread::sleep(Wait::from_millis(200));
+    assert!(
+        std::fs::metadata(dir.join("activity"))?.len() > activity,
+        "the descendant control never did observable work"
+    );
+    let takeover = Lease::acquire_with(
+        BUCKET,
+        "ingest",
+        "ingest@takeover",
+        frozen(Utc::now() + Duration::seconds(121)),
+    )?;
+    let terminated = wait_for(&dir.join("term"), 35);
+    let started = Instant::now();
+    let output = finish(child, if terminated.is_ok() { 32 } else { 0 }, &dir)?;
+    terminated?;
+    let elapsed = started.elapsed();
+    std::thread::sleep(Wait::from_millis(100));
+    let parent_running = process_state(&pid)?.is_some_and(|state| state != 'Z');
+    let descendant_running = process_state(&descendant)?.is_some_and(|state| state != 'Z');
+    let activity = std::fs::metadata(dir.join("activity"))?.len();
+    std::thread::sleep(Wait::from_millis(200));
+    let stopped_activity = std::fs::metadata(dir.join("activity"))?.len();
+    takeover.check()?;
+    if parent_running || descendant_running {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", pid.trim())])
+            .status();
+    }
+    remove(&dir)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert!(
+        elapsed < Wait::from_secs(32),
+        "the program outlived its shutdown grace: {elapsed:?}"
+    );
+    assert!(!parent_running && !descendant_running, "forced shutdown left processes running: parent {parent_running}, descendant {descendant_running}");
+    assert_eq!(
+        activity, stopped_activity,
+        "the descendant kept working after forced shutdown"
+    );
+    Ok(())
+}
+
+#[test]
 fn lease_run_without_a_bucket_runs_the_program_unleased() -> Result<()> {
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-unleased")?;
