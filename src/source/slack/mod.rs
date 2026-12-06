@@ -76,14 +76,31 @@ impl Source for SlackSource {
     }
 }
 
+/// Which private channels a fetch reads: the ones `channels` lists, or every one the
+/// signed-in user is in.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum PrivateChannels {
+    #[default]
+    Listed,
+    Member,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SlackConfig {
     workspace: String,
     /// Private channels to fetch. Public channels the signed-in user is in are discovered from
-    /// the API; a private channel is fetched only when it is listed here.
+    /// the API; a private channel is fetched only when it is listed here or
+    /// `private_channels` is `member`. A direct or group message is fetched only when
+    /// `direct_messages` is set.
     #[serde(default)]
     channels: Vec<String>,
+    /// Fetch the direct messages and group direct messages the signed-in user is in.
+    #[serde(default)]
+    direct_messages: bool,
+    #[serde(default)]
+    private_channels: PrivateChannels,
     #[serde(default = "default_thread_poll_days")]
     thread_poll_days: u32,
 }

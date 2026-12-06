@@ -21,14 +21,16 @@ pub(super) use super::super::super::{
 };
 pub(super) use super::super::auth::Authenticator;
 pub(super) use super::super::fetch::{
-    discover_streams, fetch_with_api, flag, is_channel, read_thread_index, resolve_with_api,
-    update_thread_activity, write_thread_index, SlackApi, ThreadIndex, THREAD_INDEX_FILE,
+    discover_streams, fetch_with_api, flag, is_conversation_id, read_thread_index,
+    resolve_with_api, update_thread_activity, write_thread_index, SlackApi, ThreadIndex,
+    THREAD_INDEX_FILE,
 };
 pub(super) use super::super::records::{
     message_timestamp, record_from_message, served_text, slack_timestamp,
 };
 pub(super) use super::super::{
-    emit_resolve_hello, parse_config, run_fetch, Message, Request, SlackConfig, SlackSource, Source,
+    emit_resolve_hello, parse_config, run_fetch, Message, PrivateChannels, Request, SlackSource,
+    Source,
 };
 
 pub(super) type RecordingApi = (String, Arc<Mutex<Vec<String>>>, JoinHandle<Result<()>>);
@@ -87,7 +89,10 @@ pub(super) struct FakeSlackApi {
     pub(super) channel_calls: RefCell<Vec<String>>,
     pub(super) reply_calls: RefCell<Vec<(String, String)>>,
     pub(super) conversations: Vec<Value>,
-    pub(super) list_calls: std::cell::Cell<usize>,
+    /// The `types` each `conversations.list` call asked for, in order.
+    pub(super) list_types: RefCell<Vec<String>>,
+    /// When set, `conversations.list` fails with this Slack error.
+    pub(super) list_error: Option<String>,
     /// When set, `history` overwrites this file with text that is not JSON, as a damaged
     /// file or another writer would leave it for the thread index's merge read.
     pub(super) corrupt_index: Option<std::path::PathBuf>,
@@ -155,14 +160,33 @@ impl SlackApi for FakeSlackApi {
         Ok(self.users.get(user).cloned().flatten())
     }
 
-    fn list_conversations(&self, _types: &str, exclude_archived: bool) -> Result<Vec<Value>> {
-        self.list_calls.set(self.list_calls.get() + 1);
+    fn list_conversations(&self, types: &str, exclude_archived: bool) -> Result<Vec<Value>> {
+        self.list_types.borrow_mut().push(types.to_owned());
+        if let Some(error) = &self.list_error {
+            bail!("slack conversations.list: {error:?}");
+        }
+        let wanted: Vec<&str> = types.split(',').collect();
         Ok(self
             .conversations
             .iter()
+            .filter(|conversation| wanted.contains(&conversation_type(conversation)))
             .filter(|conversation| !(exclude_archived && flag(conversation, "is_archived")))
             .cloned()
             .collect())
+    }
+}
+
+/// Which `conversations.list` type a conversation is, as Slack's `types` filter names them:
+/// Slack answers with a conversation only when the call asks for its type.
+fn conversation_type(conversation: &Value) -> &'static str {
+    if flag(conversation, "is_im") {
+        "im"
+    } else if flag(conversation, "is_mpim") {
+        "mpim"
+    } else if flag(conversation, "is_private") {
+        "private_channel"
+    } else {
+        "public_channel"
     }
 }
 

@@ -102,19 +102,14 @@ fn discovers_public_channels_and_listed_private_only() -> Result<()> {
             json!({"id": "C0PUBLICOUT", "is_private": false, "is_member": false}),
             json!({"id": "G0PRIVLIST0", "is_private": true, "is_member": true}),
             json!({"id": "G0PRIVUNLST", "is_private": true, "is_member": true}),
-            json!({"id": "C0GROUPDM01", "is_mpim": true}),
+            json!({"id": "G0GROUPDM01", "is_private": true, "is_mpim": true, "is_member": true}),
         ],
         ..Default::default()
     };
-    let config = SlackConfig {
-        workspace: "acme".to_owned(),
-        channels: vec![
-            "G0PRIVLIST0".to_owned(),
-            "C0GROUPDM01".to_owned(),
-            "D0DIRECT001".to_owned(),
-        ],
-        thread_poll_days: 30,
-    };
+    let config = parse_config(&json!({
+        "workspace": "acme",
+        "channels": ["G0PRIVLIST0", "G0GROUPDM01", "D0DIRECT001"],
+    }))?;
 
     let (streams, warnings) = discover_streams(&api, &config, false)?;
 
@@ -124,12 +119,210 @@ fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     );
     assert!(!streams.iter().any(|stream| stream == "C0PUBLICOUT"));
     assert!(!streams.iter().any(|stream| stream == "G0PRIVUNLST"));
+    // Slack lists a group message only for a call that asks for it, so one the configuration
+    // names is not read while direct messages are off.
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("C0GROUPDM01") && warning.contains("group message")));
+        .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("skipping")));
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("D0DIRECT001")));
+        .any(|warning| warning.contains("D0DIRECT001") && warning.contains("direct_messages")));
+    Ok(())
+}
+
+/// The conversations Slack lists for a person in one public channel, one private channel they
+/// are in, one private channel they are not, one direct message and one group direct message.
+fn conversations() -> Vec<Value> {
+    vec![
+        json!({"id": "C0PUBLIC01", "is_private": false, "is_member": true}),
+        json!({"id": "G0PRIVATE1", "is_private": true, "is_member": true}),
+        json!({"id": "G0PRIVOUT1", "is_private": true, "is_member": false}),
+        json!({"id": "D0DIRECT01", "is_im": true, "user": "U0ADA00001"}),
+        json!({"id": "G0GROUPDM1", "is_private": true, "is_mpim": true, "is_member": true}),
+    ]
+}
+
+#[test]
+fn discovers_direct_and_group_messages_only_when_configured() -> Result<()> {
+    let api = FakeSlackApi {
+        conversations: conversations(),
+        ..Default::default()
+    };
+
+    let listed = parse_config(&json!({"workspace": "acme"}))?;
+    let (streams, _warnings) = discover_streams(&api, &listed, false)?;
+    assert_eq!(streams, vec!["C0PUBLIC01".to_owned()]);
+
+    let direct = parse_config(&json!({"workspace": "acme", "direct_messages": true}))?;
+    let (streams, _warnings) = discover_streams(&api, &direct, false)?;
+    assert_eq!(
+        streams,
+        vec![
+            "C0PUBLIC01".to_owned(),
+            "D0DIRECT01".to_owned(),
+            "G0GROUPDM1".to_owned()
+        ]
+    );
+
+    assert_eq!(
+        api.list_types.borrow().as_slice(),
+        [
+            "public_channel,private_channel".to_owned(),
+            "public_channel,private_channel,mpim,im".to_owned()
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_every_private_channel_the_user_is_in_with_private_channels_member() -> Result<()> {
+    let api = FakeSlackApi {
+        conversations: conversations(),
+        ..Default::default()
+    };
+    let config = parse_config(&json!({"workspace": "acme", "private_channels": "member"}))?;
+
+    let (streams, warnings) = discover_streams(&api, &config, false)?;
+
+    assert_eq!(
+        streams,
+        vec!["C0PUBLIC01".to_owned(), "G0PRIVATE1".to_owned()]
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    Ok(())
+}
+
+#[test]
+fn private_channels_takes_listed_or_member() -> Result<()> {
+    assert_eq!(
+        parse_config(&json!({"workspace": "acme"}))?.private_channels,
+        PrivateChannels::Listed
+    );
+    assert_eq!(
+        parse_config(&json!({"workspace": "acme", "private_channels": "member"}))?.private_channels,
+        PrivateChannels::Member
+    );
+    let error = parse_config(&json!({"workspace": "acme", "private_channels": "everything"}))
+        .err()
+        .context("a private_channels that is neither must be refused")?;
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("listed") && error.contains("member"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// A Slack with one direct message from Ada, whose conversation Slack answers for as an IM.
+fn direct_message_api(sent: &str) -> FakeSlackApi {
+    FakeSlackApi {
+        conversations: conversations(),
+        channels: BTreeMap::from([(
+            "D0DIRECT01".to_owned(),
+            json!({"id": "D0DIRECT01", "is_im": true, "user": "U0ADA00001"}),
+        )]),
+        histories: BTreeMap::from([(
+            "D0DIRECT01".to_owned(),
+            vec![json!({"ts": sent, "user": "U0ADA00001", "text": "the engine is ready"})],
+        )]),
+        users: BTreeMap::from([(
+            "U0ADA00001".to_owned(),
+            Some(json!({"profile": {"display_name": "Ada Lovelace"}})),
+        )]),
+        ..Default::default()
+    }
+}
+
+/// Turns direct messages on in a fetch request's configuration.
+fn with_direct_messages(request: &mut FetchRequest) -> Result<()> {
+    request
+        .config
+        .as_object_mut()
+        .context("the fetch request's configuration is an object")?
+        .insert("direct_messages".to_owned(), json!(true));
+    Ok(())
+}
+
+#[test]
+fn a_direct_message_is_read_and_resolved_when_direct_messages_are_configured() -> Result<()> {
+    let root = scratch("direct-message")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let api = direct_message_api(&sent);
+    let mut request = fetch_request(&root, end, Vec::new(), Vec::new());
+    with_direct_messages(&mut request)?;
+    let config = parse_config(&request.config)?;
+
+    let (streams, _warnings) = discover_streams(&api, &config, false)?;
+    let mut messages = Vec::new();
+    fetch_with_api(&request, &config, &streams, &api, &mut |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+
+    let fetched = records(&messages);
+    assert_eq!(
+        fetched
+            .iter()
+            .map(|record| record.pointer.as_str())
+            .collect::<Vec<_>>(),
+        vec![format!("slack:D0DIRECT01/{sent}")]
+    );
+
+    let (result, resolved) = resolve_with_config(
+        &api,
+        json!({"workspace": "acme", "direct_messages": true}),
+        &format!("slack:D0DIRECT01/{sent}"),
+    )?;
+    result?;
+    let answered = records(&resolved);
+    let [record] = answered.as_slice() else {
+        anyhow::bail!("resolved {} records, want 1", answered.len());
+    };
+    assert_eq!(record.text, "the engine is ready");
+    Ok(())
+}
+
+#[test]
+fn a_direct_message_is_labelled_with_the_other_persons_name() -> Result<()> {
+    let root = scratch("direct-message-label")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let api = direct_message_api(&sent);
+    let mut request = fetch_request(&root, end, vec!["D0DIRECT01".to_owned()], Vec::new());
+    with_direct_messages(&mut request)?;
+
+    let messages = fetch_messages(&request, &api)?;
+
+    let fetched = records(&messages);
+    let [record] = fetched.as_slice() else {
+        anyhow::bail!("fetched {} records, want 1", fetched.len());
+    };
+    assert_eq!(record.label.as_deref(), Some("@Ada Lovelace"));
+    Ok(())
+}
+
+#[test]
+fn a_missing_scope_answer_names_the_scopes_and_the_login() -> Result<()> {
+    let api = FakeSlackApi {
+        list_error: Some("missing_scope".to_owned()),
+        ..Default::default()
+    };
+    let config = parse_config(&json!({"workspace": "acme", "direct_messages": true}))?;
+
+    let error = discover_streams(&api, &config, false)
+        .err()
+        .context("a refusal for lack of a scope must fail the fetch")?;
+
+    let error = format!("{error:#}");
+    for named in [
+        "im:read and mpim:read",
+        "groups:read",
+        "ctx slack login",
+        "missing_scope",
+    ] {
+        assert!(error.contains(named), "{named}: {error}");
+    }
     Ok(())
 }
 #[test]
@@ -684,9 +877,10 @@ fn a_long_gap_in_a_channel_is_read_one_slice_at_a_time() -> Result<()> {
 
 #[test]
 fn a_channel_pointer_names_only_a_conversation_a_fetch_can_read() {
-    assert!(is_channel("C0EXAMPLE01"));
-    assert!(is_channel("G0PRIVATE01"));
-    assert!(!is_channel("D0DIRECT001"));
+    assert!(is_conversation_id("C0EXAMPLE01", false));
+    assert!(is_conversation_id("G0PRIVATE01", false));
+    assert!(!is_conversation_id("D0DIRECT001", false));
+    assert!(is_conversation_id("D0DIRECT001", true));
 }
 
 /// A fake API that answers a thread in every conversation below, so only the scope check
@@ -724,6 +918,18 @@ fn resolve_one(
     listed: &[&str],
     pointer: &str,
 ) -> Result<(Result<()>, Vec<Message>)> {
+    resolve_with_config(
+        api,
+        json!({"workspace": "acme", "channels": listed}),
+        pointer,
+    )
+}
+
+fn resolve_with_config(
+    api: &FakeSlackApi,
+    config: Value,
+    pointer: &str,
+) -> Result<(Result<()>, Vec<Message>)> {
     let request = ResolveRequest {
         protocol: PROTOCOL_VERSION,
         source: SourceRef {
@@ -731,7 +937,7 @@ fn resolve_one(
             kind: "slack".to_owned(),
             scheme: "slack".to_owned(),
         },
-        config: json!({"workspace": "acme", "channels": listed}),
+        config,
         pointers: vec![pointer.to_owned()],
         state_dir: std::env::temp_dir(),
     };
@@ -776,7 +982,10 @@ fn a_direct_message_pointer_is_refused_before_any_slack_call() -> Result<()> {
 
     let error = result.err().context("a direct message must be refused")?;
     assert!(format!("{error:#}").contains("direct or group message"));
-    assert_eq!(api.list_calls.get(), 0, "the refusal called Slack");
+    assert!(
+        api.list_types.borrow().is_empty(),
+        "the refusal called Slack"
+    );
     Ok(())
 }
 
