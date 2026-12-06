@@ -29,6 +29,7 @@ use super::{PrivateChannels, SlackConfig};
 /// neither is the rest of that thread.
 const FIRST_REPLY_HOURS: i64 = 48;
 pub(super) const THREAD_INDEX_FILE: &str = "threads.json";
+const INLINE_OBJECT_REPLACEMENT: char = '\u{fffc}';
 
 pub(super) trait SlackApi {
     fn history(
@@ -86,7 +87,6 @@ fn is_absent_user(error: &anyhow::Error) -> bool {
     )
 }
 
-/// Whether Slack refused `conversations.list` because the token lacks a scope its `types` need.
 fn is_missing_scope(error: &anyhow::Error) -> bool {
     error.to_string() == r#"slack conversations.list: "missing_scope""#
 }
@@ -148,11 +148,6 @@ pub(super) fn emit_resolve_hello(
     })
 }
 
-/// Discovers the streams to fetch: the public channels the signed-in user is in; the private
-/// channels the configuration lists, or every one the user is in with `private_channels =
-/// "member"`; and, with `direct_messages`, every direct and group direct message the user is
-/// in. A configured conversation Slack does not list for this configuration is warned and
-/// skipped.
 /// A fetch leaves out archived channels, which take no new messages; a resolve keeps them
 /// (`include_archived`), since what a fetch read there before is still in scope.
 pub(super) fn discover_streams<C: SlackApi + ?Sized>(
@@ -186,9 +181,6 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
     }
     for channel in &config.channels {
         let conversation = listed.get(channel.as_str());
-        // A listed conversation is checked by what it is, not by the `types` the call asked
-        // for, as `discovered` checks one: a group message in any listing stays out without
-        // `direct_messages`.
         let direct =
             conversation.map_or_else(|| channel.starts_with('D'), |found| is_direct(found));
         if direct && !config.direct_messages {
@@ -211,9 +203,6 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
     Ok((streams.into_iter().collect(), warnings))
 }
 
-/// Whether a listed conversation is one the configuration reads without naming it: a public
-/// channel the user is in; with `private_channels = "member"`, a private channel they are in;
-/// and, with `direct_messages`, a direct or group direct message.
 fn discovered(conversation: &Value, config: &SlackConfig) -> bool {
     let member = flag(conversation, "is_member");
     if is_direct(conversation) {
@@ -225,14 +214,10 @@ fn discovered(conversation: &Value, config: &SlackConfig) -> bool {
     member
 }
 
-/// Whether a listed conversation is a direct or group direct message, which a fetch reads only
-/// with `direct_messages`.
 fn is_direct(conversation: &Value) -> bool {
     flag(conversation, "is_im") || flag(conversation, "is_mpim")
 }
 
-/// The conversation types a fetch lists: channels always, and direct and group direct messages
-/// with `direct_messages` (<https://docs.slack.dev/reference/methods/conversations.list>).
 pub(super) fn conversation_types(config: &SlackConfig) -> &'static str {
     if config.direct_messages {
         "public_channel,private_channel,mpim,im"
@@ -642,10 +627,9 @@ fn visible_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>
         Value::String(text) => decoded_text_hit(net, text, false, names),
         Value::Array(items) => items.iter().find_map(|item| visible_hit(net, item, names)),
         Value::Object(fields) => match fields.get("type").and_then(Value::as_str) {
-            Some("plain_text" | "text" | "link") => fields.values().find_map(|value| match value {
-                Value::String(text) => decoded_text_hit(net, text, false, names),
-                _ => visible_hit(net, value, names),
-            }),
+            Some("plain_text" | "text" | "link") => fields
+                .values()
+                .find_map(|value| visible_hit(net, value, names)),
             Some("rich_text_section" | "rich_text_quote" | "rich_text_preformatted") => {
                 let mut visible = String::new();
                 if let Some(elements) = fields.get("elements").and_then(Value::as_array) {
@@ -673,17 +657,15 @@ fn visible_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>
     }
 }
 
-/// Whether a payload string is display text or literal metadata. Attachment field values
-/// are text only beneath an attachment's `fields`, not arbitrary application metadata.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum PayloadField {
+enum PayloadTextContext {
     Literal,
     Text,
     Attachment,
     AttachmentFields,
 }
 
-impl PayloadField {
+impl PayloadTextContext {
     fn child(self, name: &str) -> Self {
         match name {
             "text" | "pretext" | "fallback" | "title" | "alt_text" | "footer" => Self::Text,
@@ -702,7 +684,7 @@ fn payload_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>
         net,
         value,
         names,
-        PayloadField::Literal,
+        PayloadTextContext::Literal,
         &mut strings,
         &mut text,
     )
@@ -712,7 +694,7 @@ fn payload_hit_in<'a>(
     net: &ContentNet,
     value: &'a Value,
     names: &BTreeMap<String, String>,
-    field: PayloadField,
+    field: PayloadTextContext,
     strings: &mut Vec<&'a str>,
     text: &mut Vec<&'a str>,
 ) -> Option<Hit> {
@@ -721,7 +703,7 @@ fn payload_hit_in<'a>(
     match value {
         Value::String(string) => {
             strings.push(string);
-            if field == PayloadField::Text {
+            if field == PayloadTextContext::Text {
                 text.push(string);
             }
             return None;
@@ -749,6 +731,12 @@ fn payload_hit_in<'a>(
         (text.split_at(text_start).1, true),
     ] {
         if parts.is_empty() {
+            continue;
+        }
+        if let [part] = parts {
+            if let Some(hit) = decoded_text_hit(net, part, mrkdwn, names) {
+                return Some(hit);
+            }
             continue;
         }
         for separator in ["\n", ""] {
@@ -792,14 +780,17 @@ fn append_rich_element(element: &Value, names: &BTreeMap<String, String>, visibl
         visible.push(sigil);
         visible.push_str(name);
     } else {
-        // An unknown inline object is content, not whitespace between text runs.
-        visible.push('\u{fffc}');
+        visible.push(INLINE_OBJECT_REPLACEMENT);
     }
 }
 
-fn visit_mentions<'a>(value: &'a Value, field: PayloadField, visit: &mut impl FnMut(Mention<'a>)) {
+fn visit_mentions<'a>(
+    value: &'a Value,
+    field: PayloadTextContext,
+    visit: &mut impl FnMut(Mention<'a>),
+) {
     match value {
-        Value::String(text) if field == PayloadField::Text => mentions(text).for_each(visit),
+        Value::String(text) if field == PayloadTextContext::Text => mentions(text).for_each(visit),
         Value::Array(items) => {
             for item in items {
                 visit_mentions(item, field, visit);
@@ -945,11 +936,8 @@ struct Names<'r> {
     unnamed: BTreeSet<String>,
     /// Each id whose lookup failed, with the error.
     failed: BTreeMap<String, String>,
-    /// Failed mentions retained in records this run sends.
-    kept: BTreeSet<String>,
-    /// The other person in each direct message this run read, as `conversations.info` gives
-    /// them: a direct message is labelled by that person, not by a channel name.
-    counterpart: BTreeMap<String, String>,
+    failed_mentions_in_sent_records: BTreeSet<String>,
+    direct_message_users: BTreeMap<String, String>,
 }
 
 impl<'r> Names<'r> {
@@ -959,8 +947,8 @@ impl<'r> Names<'r> {
             named: BTreeMap::new(),
             unnamed: BTreeSet::new(),
             failed: BTreeMap::new(),
-            kept: BTreeSet::new(),
-            counterpart: BTreeMap::new(),
+            failed_mentions_in_sent_records: BTreeSet::new(),
+            direct_message_users: BTreeMap::new(),
         }
     }
 
@@ -973,15 +961,13 @@ impl<'r> Names<'r> {
         self.named.contains_key(id) || self.unnamed.contains(id) || self.failed.contains_key(id)
     }
 
-    /// The label of a conversation this run reads: `@` and the other person's name for a
-    /// direct message, else `#` and the channel's name, or its id when Slack gives no name.
     fn channel_label<C: SlackApi + ?Sized>(&mut self, api: &C, channel: &str) -> Result<String> {
         self.look_up_channel(api, channel);
         if let Some(error) = self.failed.get(channel) {
             return Err(anyhow::anyhow!(error.clone()))
                 .with_context(|| format!("reading Slack channel {channel}"));
         }
-        if let Some(person) = self.counterpart.get(channel).cloned() {
+        if let Some(person) = self.direct_message_users.get(channel).cloned() {
             self.look_up_user(api, &person);
             if let Some(error) = self.failed.get(&person) {
                 bail!("reading Slack user {person}: {error}");
@@ -1016,7 +1002,7 @@ impl<'r> Names<'r> {
             }
             visit_mentions(
                 message,
-                PayloadField::Literal,
+                PayloadTextContext::Literal,
                 &mut |mention| match mention {
                     Mention::User { id, .. } => self.look_up_user(api, id),
                     Mention::Channel { id, label: None } => self.look_up_channel(api, id),
@@ -1028,17 +1014,19 @@ impl<'r> Names<'r> {
     }
 
     fn sent(&mut self, record: &Record) {
-        visit_mentions(&record.raw, PayloadField::Literal, &mut |mention| {
-            let id = match mention {
-                Mention::User { id, .. } | Mention::Channel { id, label: None } => id,
-                Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => return,
+        if self.failed.is_empty() {
+            return;
+        }
+        visit_mentions(&record.raw, PayloadTextContext::Literal, &mut |mention| {
+            let Some((_, id)) = mention.named() else {
+                return;
             };
             if self
                 .failed
                 .get(id)
                 .is_some_and(|error| !is_absent_channel(error))
             {
-                self.kept.insert(id.to_owned());
+                self.failed_mentions_in_sent_records.insert(id.to_owned());
             }
         });
     }
@@ -1073,7 +1061,8 @@ impl<'r> Names<'r> {
             Ok(info) => {
                 if flag(&info, "is_im") {
                     if let Some(person) = info.get("user").and_then(Value::as_str) {
-                        self.counterpart.insert(id.to_owned(), person.to_owned());
+                        self.direct_message_users
+                            .insert(id.to_owned(), person.to_owned());
                     }
                 }
                 let shown =
@@ -1095,18 +1084,18 @@ impl<'r> Names<'r> {
 
     /// The warning for the mentions that kept their id because a lookup failed, if any did.
     fn warning(&self) -> Option<String> {
-        if self.kept.is_empty() {
+        if self.failed_mentions_in_sent_records.is_empty() {
             return None;
         }
         let failures = self
-            .kept
+            .failed_mentions_in_sent_records
             .iter()
             .filter_map(|id| self.failed.get(id).map(|error| format!("{id} ({error})")))
             .collect::<Vec<_>>()
             .join("; ");
         Some(format!(
             "Slack could not name {} mentioned id(s), which keep their id: {failures}",
-            self.kept.len()
+            self.failed_mentions_in_sent_records.len()
         ))
     }
 }

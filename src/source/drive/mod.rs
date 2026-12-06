@@ -91,7 +91,6 @@ struct DriveConfig {
     /// Follow Meet transcripts and notes.
     #[serde(default = "enabled")]
     meet: bool,
-    /// Shared drives to follow, each once through its own changes feed.
     #[serde(default)]
     shared_drives: BTreeSet<String>,
     #[serde(default = "default_meet_folder")]

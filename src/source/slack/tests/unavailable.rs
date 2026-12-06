@@ -1,5 +1,3 @@
-//! Discovery and fetch behavior for conversations Slack no longer serves.
-
 use super::super::super::{Session, SourceOutcome};
 use super::fixtures::*;
 

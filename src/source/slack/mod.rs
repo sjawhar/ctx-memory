@@ -88,8 +88,6 @@ impl Source for SlackSource {
     }
 }
 
-/// Which private channels a fetch reads: the ones `channels` lists, or every one the
-/// signed-in user is in.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum PrivateChannels {
@@ -102,33 +100,22 @@ pub(super) enum PrivateChannels {
 #[serde(deny_unknown_fields)]
 struct SlackConfig {
     workspace: String,
-    /// Private channels to fetch. Public channels the signed-in user is in are discovered from
-    /// the API; a private channel is fetched only when it is listed here or
-    /// `private_channels` is `member`. A direct or group message is fetched only when
-    /// `direct_messages` is set.
     #[serde(default)]
     channels: Vec<String>,
-    /// Fetch the direct messages and group direct messages the signed-in user is in.
     #[serde(default)]
     direct_messages: bool,
     #[serde(default)]
     private_channels: PrivateChannels,
-    /// Keys of the content net: a message whose text names one is never stored.
     #[serde(default)]
     exclude_keys: Vec<String>,
-    /// Terms of the content net: a message whose text names one whole is never stored.
     #[serde(default)]
     exclude_terms: Vec<String>,
-    /// Repositories of the content net, `owner/name`: a message whose text names one is never
-    /// stored.
     #[serde(default)]
     exclude_repositories: Vec<String>,
     /// Addresses of the content net: a message whose text names one is never stored. A Slack
     /// message carries no address of its own, so the text is where one shows.
     #[serde(default)]
     exclude_emails: Vec<String>,
-    /// The net these lists and their variables make, built by the process that runs the
-    /// fetch or the resolve, after the configuration is read.
     #[serde(skip)]
     net: ContentNet,
     #[serde(default = "default_thread_poll_days")]

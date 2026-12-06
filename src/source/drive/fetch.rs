@@ -31,7 +31,6 @@ const REFERENCE_MIMES: [&str; 2] = [
 /// several runs, a page at a time: the cursor names the page the next run starts at.
 pub(super) const MAX_CHANGED_FILES: usize = 500;
 
-/// The stream one shared drive is read on, so each drive keeps its own changes cursor.
 fn shared_stream(drive: &str) -> String {
     format!("shared-drive:{drive}")
 }
@@ -97,8 +96,7 @@ struct Collected {
 const PEOPLE_FIELDS: [&str; 4] = ["owners", "lastModifyingUser", "sharingUser", "permissions"];
 
 impl Collected {
-    /// The revisions this stream stored or withheld for the window, excluding context.
-    fn handled_revisions(&self) -> impl Iterator<Item = (&str, &str)> {
+    fn handled_in_window_revisions(&self) -> impl Iterator<Item = (&str, &str)> {
         self.records
             .iter()
             .filter(|record| !record.context)
@@ -286,7 +284,7 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     let mut covered = meet
         .iter()
         .filter_map(|collected| collected.as_ref().ok())
-        .flat_map(Collected::handled_revisions)
+        .flat_map(Collected::handled_in_window_revisions)
         .collect::<BTreeSet<_>>();
     let mut shared = config
         .shared_drives
@@ -301,12 +299,12 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
         shared
             .iter()
             .filter_map(|(_, collected)| collected.as_ref().ok())
-            .flat_map(Collected::handled_revisions),
+            .flat_map(Collected::handled_in_window_revisions),
     );
     let mut user = config
         .changes
         .then(|| collect_changes(request, config, api, &covered, &Feed::user()));
-    keep_latest_revisions(
+    keep_in_window_then_newest_revisions(
         meet.iter_mut()
             .chain(shared.iter_mut().map(|(_, collected)| collected))
             .chain(user.iter_mut())
@@ -336,8 +334,7 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     Ok(())
 }
 
-/// Keeps one revision per file, preferring in-window content to context, then newer dates.
-fn keep_latest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected>) {
+fn keep_in_window_then_newest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected>) {
     let mut collections = collections.collect::<Vec<_>>();
     let mut keep = Vec::new();
     {
@@ -367,17 +364,12 @@ fn keep_latest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected
     }
 }
 
-/// Which body of files one changes stream reads, and the stream it is read on: the user's own
-/// corpus on [`STREAM_CHANGES`] ([`Feed::user`]), or one shared drive on the stream
-/// [`shared_stream`] names for it ([`Feed::shared`]). Each constructor derives the stream from
-/// the corpus, so no drive is read on another's stream, whose cursor would open its feed.
 struct Feed<'a> {
     corpus: Corpus<'a>,
     stream: Cow<'a, str>,
 }
 
 impl<'a> Feed<'a> {
-    /// Everything the credential can see, read on [`STREAM_CHANGES`].
     const fn user() -> Self {
         Self {
             corpus: Corpus::User,
@@ -385,7 +377,6 @@ impl<'a> Feed<'a> {
         }
     }
 
-    /// One shared drive, read on its own stream, so it keeps a cursor of its own.
     fn shared(drive: &'a str) -> Self {
         Self {
             corpus: Corpus::Drive(drive),
@@ -401,8 +392,6 @@ fn is_covered(file: &Value, covered: &BTreeSet<(&str, &str)>) -> bool {
         .is_some_and(|revision| covered.contains(&revision))
 }
 
-/// Follows the feed's changes when its cursor is a changes token, or lists by time when it
-/// names a time or this is the feed's first fetch.
 fn collect_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,

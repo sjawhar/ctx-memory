@@ -33,19 +33,13 @@ pub(super) enum Permissions {
     Refused,
 }
 
-/// Which body of files a call reads: the credential's user corpus, or one shared drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Corpus<'a> {
-    /// Files visible to the credential: no `driveId`, and a listing of `corpora=user`.
     User,
-    /// The shared drive whose id this is: a call with that `driveId`, and a listing of
-    /// `corpora=drive`.
     Drive(&'a str),
 }
 
 impl Corpus<'_> {
-    /// The `driveId` parameter a call on one shared drive carries; a call on the user's corpus
-    /// carries none.
     fn drive_id(self) -> Option<(&'static str, String)> {
         match self {
             Corpus::User => None,
@@ -53,8 +47,6 @@ impl Corpus<'_> {
         }
     }
 
-    /// The body of files a listing searches, `corpora`: everything the credential can see, or
-    /// the one shared drive [`Corpus::drive_id`] names.
     const fn corpora(self) -> &'static str {
         match self {
             Corpus::User => "user",
@@ -64,12 +56,8 @@ impl Corpus<'_> {
 }
 
 pub(super) trait DriveApi {
-    /// The changes token a first fetch of `corpus` starts from.
     fn start_page_token(&self, corpus: Corpus<'_>) -> Result<String>;
-    /// The page of `corpus`'s changes `page_token` opens, and where the feed continues after
-    /// it, or `None` when Drive refuses the token.
     fn changes(&self, corpus: Corpus<'_>, page_token: &str) -> Result<Option<Changes>>;
-    /// Files of `corpus` matching a Drive query.
     fn files(&self, corpus: Corpus<'_>, query: &str) -> Result<Vec<Value>>;
     /// The text export of one file, or Drive's refusal to make it.
     fn export(&self, id: &str, mime: &str, limit: usize) -> Result<Text>;

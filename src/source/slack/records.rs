@@ -512,7 +512,7 @@ impl<'a> Mention<'a> {
     /// The sigil and id of a mention whose name depends on what a renderer could learn: a
     /// person, or a channel Slack left unnamed. `None` for every other mention, which each
     /// rendering writes alike.
-    fn named(self) -> Option<(char, &'a str)> {
+    pub(super) fn named(self) -> Option<(char, &'a str)> {
         match self {
             Self::User { id, .. } => Some(('@', id)),
             Self::Channel { id, label: None } => Some(('#', id)),
