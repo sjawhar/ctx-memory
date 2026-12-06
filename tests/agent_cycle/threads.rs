@@ -144,9 +144,9 @@ start_session() {
     if printf '%s' "$answer" | jq -e 'has("elapsed")' >/dev/null; then
         printf '%s' "$answer" | jq -r '.elapsed+100' > "$TEST_ROOT/clock"
     fi
-    printf '%s' "$answer" | jq -c '.written[]? | . as $path |
+    printf '%s' "$answer" | jq -c '. as $answer | .written[]? | . as $path |
         {type:"tool_execution_start",toolName:"ctx_record_put",toolCallId:$path,args:{records:[{path:$path}]}},
-        {type:"tool_execution_end",toolName:"ctx_record_put",toolCallId:$path,isError:false,result:{}}' > "$session_dir.events.json"
+        {type:"tool_execution_end",toolName:"ctx_record_put",toolCallId:$path,isError:($answer.write_error//false),result:{}}' > "$session_dir.events.json"
     printf '%s\n' "$answer" | jq -c --slurpfile assignment "$session_dir.threads.json" '
       . as $answer
       | ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
@@ -154,6 +154,9 @@ start_session() {
       | {type:"message_end",message:{role:"assistant",stopReason:($answer.stop//"stop"),
         content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}}' >> "$session_dir.events.json"
     printf '%s\n' "$answer" | jq -r '.exit // 0' > "$session_dir.status"
+    if [ "$(printf '%s' "$answer" | jq -r '.terminated//false')" = true ]; then
+        : > "$session_dir.terminated"
+    fi
     if [ "$(printf '%s' "$answer" | jq -r '.moves_marker // false')" = true ]; then
         printf '%s\n' '{"data":{"marker":{"window":"w9"}}}' > "$TEST_ROOT/marker"
     fi

@@ -1784,7 +1784,7 @@ update_thread_state() {
 					pointers:((.handled[$t.thread_key].pointers//[])+$t.new_pointers|unique),
 					windows:((.handled[$t.thread_key].windows//[])+($t.windows//[])|unique),
 					outcome:(if any($done.dispositions[];has("record")) then "record" else "none" end),at:$at}
-				| del(.failed[$t.thread_key])
+				| if all(.notes[]?; .thread!=$t.thread_key or .ack!=null) then del(.failed[$t.thread_key]) else . end
 			elif ($stop|IN("finished","model")) or ($stop=="time-limit" and ($assignment[0].threads|length)==1) then
 				.failed[$t.thread_key] = {count:((.failed[$t.thread_key].count//0)+1),
 					window:(.failed[$t.thread_key].window//$t.windows[0]//""),
@@ -1950,7 +1950,11 @@ EOF
 	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
 	if ! run_cross_thread; then
 		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" | jq -cs '.[0].handled=.[1].handled | .[0]')"
+		if [ "${session_stop-}" != terminated ] && [ -z "${run_terminated-}" ]; then
+			finalize_handoffs || return 1
+		fi
 		save_thread_state
+		report_blocked_threads
 		echo "run-cycle: the cross-thread step of round $round did not finish; no window of this round is passed" >&2
 		return 1
 	fi
