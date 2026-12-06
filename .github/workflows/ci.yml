@@ -54,4 +54,4 @@ jobs:
       # The ingest runner ships a shell script, and what it does with the model key and the
       # session's privileges is security-relevant, so it is checked like the Rust is; so is the
       # driver that runs the eligibility check on a copy of the data directory.
-      - run: shellcheck runner/run-cycle.sh scripts/test-runner scripts/eligibility-check
+      - run: shellcheck runner/run-cycle.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check

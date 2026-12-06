@@ -610,6 +610,8 @@ struct RulesPayload<'a> {
 struct RecordShowPayload<'a> {
     path: String,
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frontmatter: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -1467,6 +1469,7 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
     let payload = RecordShowPayload {
         path: document.rel.to_string_lossy().into_owned(),
         text: &document.raw,
+        frontmatter: run.json.then(|| document.frontmatter_json()).transpose()?,
     };
     // The record is the tree's text, printed whole without its control characters.
     run.emit("record show", &payload, |payload, out| {

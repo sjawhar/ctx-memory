@@ -165,6 +165,66 @@ A run repeats for at most nine rounds within a 50-minute budget. Workers get at 
 
 `run-cycle.sh replay /absolute/pointers.txt` takes the ingest lease and resolves up to 1,000 pointer-shaped lines to unique threads, in batches of 50. It runs the same rounds with `"replay": true` and no new pointers, without asking for pending windows or moving a marker. Every message is treated as new for reconciliation. It exits 0 exactly when every requested thread is handled by the end of the run, also when an attempt along the way reached the two-failure threshold and a later round recovered the thread. A successful replay removes that thread's failed state, so a subsequent cycle can process its pending pointers. A replay that fails retains the blocked history.
 
+### Measuring the thread ingest on a copy
+
+`thread-trial.sh` reads source data through a trial server. Graph edits stay in scratch Git
+copies; trial artifacts go to its output directory. It clones the remote through ctx's credential
+path without copying a token or pushing to that remote. Run it in the trial job, with the
+model configuration used by `run-cycle.sh`:
+
+```sh
+thread-trial.sh --tree-remote <url> --data <data-dir> --threads <pointers.txt> \
+  --records <record-paths.txt> --c3-records <record-paths.txt> \
+  --windows-root /opt/ctx-memory-s1 --out <output-dir> \
+  --lease-bucket <trial-lease-bucket> --principal <trial-account-email>
+```
+
+Each input file has one pointer or record path per line. The optional records file adds its
+cited threads to the replay. The optional C3 file selects the records for the windows-mode
+negative control. That control runs first: the S1 release must have `bin/ctx`, `runner/` and
+`skills/` under `--windows-root` (default `/opt/ctx-memory-s1`) and its root-owned omp
+configuration under `/home/ctx-agent-s1`. It gets real window directories with files linked
+to the source data, no marker, and only windows containing eligible messages newer than each
+control record's newest cited message. Unknown source times or an empty selected population
+are errors, not a passing control. The S1 runner runs until no window waits or twelve cycles
+have run. Its result is printed before the thread replays start.
+
+Run A replays one thread per session with four workers. Run B restarts the trial server on
+the base commit and replays eight per session with four workers. Run C replays B's tree with
+B's settings, so `second_run_commits` measures repeat writes. The current server listens on
+loopback port 8181; the S1 control uses 8182. Without a lease bucket the servers use their local
+caller. With a bucket they use the named principal and matching audience; every runner gets
+that trial bucket. An inherited lease bucket is never reused.
+
+The output directory contains:
+
+- `report-A.tsv`, `report-B.tsv`, `report-C.tsv`: per-thread session outcomes, model cost,
+  wall seconds and assistant turns, followed by totals. Session cost, wall time and turns are
+  divided evenly among its threads; a one-thread session is exact. The `written` outcome means
+  a record disposition, not necessarily a new Git write.
+  `thread-report.sh <sessions-dir> [execution]` also produces this report by itself. Wall time
+  uses each child's recorded exit time, not the later result-writing time. Any assistant turn
+  missing cost makes that session's total unknown; the windows control follows the same rule.
+  Missing cost fails the per-thread report and names each affected thread; an empty population
+  is not reported as zero cost.
+- `commits.tsv`: Git commit counts for A, B and C.
+- `records.tsv`: base, windows-control, B and C statuses; change flags for B/C; and whether
+  a new B citation belongs to the record's base threads or a B note naming that record.
+  Status and citations come from parsed frontmatter in revision-specific inspection copies.
+- `summary.json`: base commit, each run's exit/count/cost/time readings, W's cycle/window
+  counts and `second_run_commits`.
+- `projection.json`: per-day eligible-message and thread counts, backlog thread appearances
+  in pages of at most 500 messages, A's cost per thread and projected daily cost, B's throughput,
+  daily inflow and estimated drain hours. Drain is null when throughput does not exceed inflow;
+  missing readings remain null. `--project-from` defaults to `2026-11-27`, inclusive, and
+  `--project-to` to `2026-12-04`, exclusive.
+- `tree-A.bundle`, `tree-B.bundle`, `sessions/`: copied trees and session evidence.
+
+The job log prints `summary.json`, `projection.json`, `records.tsv`, `report-A.tsv` and
+`report-B.tsv`, in that order, each between `thread-trial: begin <file>` and
+`thread-trial: end <file>`. Scratch directories and owned servers are removed on exit.
+A failed windows control, failed replay or incomplete cost evidence makes the trial exit nonzero.
+
 ### A blocked thread
 
 The deployment's blocked-thread alert recipients receive the key and window. Read that key's `failed.sessions` in `agent-sessions/thread-state.json`. Each sealed transcript is `agent-sessions/<session>/events.jsonl`; its job-log lines can be read with `gcloud logging read` filtered by the `session` field. Then read `ctx resolve --thread <key>`.
