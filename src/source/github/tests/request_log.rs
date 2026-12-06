@@ -4,8 +4,33 @@
 use super::fixtures::*;
 use super::requests::*;
 
+use super::super::collect::Stop;
 use super::super::events::{RequestLine, Unread, UnreadReason};
 use super::super::{RequestTo, RequestVerdict, Wait, Why};
+
+#[test]
+fn each_stop_waits_and_leaves_facts_unread_under_the_same_name() {
+    for (stop, wait, reason) in [
+        (Stop::Budget, Wait::RestBudget, UnreadReason::RestBudget),
+        (Stop::Truncated, Wait::RestBudget, UnreadReason::RestBudget),
+        (
+            Stop::RateLimit,
+            Wait::RestRateLimit,
+            UnreadReason::RestRateLimit,
+        ),
+        (
+            Stop::Throttled,
+            Wait::RestThrottled,
+            UnreadReason::RestThrottled,
+        ),
+    ] {
+        // The request a stop leaves waiting, and the facts-unread line it writes, name the
+        // same reason.
+        assert_eq!(Wait::from(stop), wait);
+        assert_eq!(wait.unread(), Some(reason));
+        assert_eq!(wait.name(), reason.name());
+    }
+}
 
 #[test]
 fn each_why_is_named_as_json_names_it_and_reads_back() -> Result<()> {

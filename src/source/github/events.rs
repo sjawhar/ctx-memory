@@ -6,7 +6,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::collect::Stop;
 use super::pulls::Wait;
 
 /// Why facts the eligibility rule needs were left unread, as a `facts-unread` line and the
@@ -69,16 +68,6 @@ impl UnreadReason {
     #[must_use]
     pub const fn retryable(self) -> bool {
         matches!(self, Self::GraphqlBudget)
-    }
-}
-
-impl From<Stop> for UnreadReason {
-    fn from(stop: Stop) -> Self {
-        match stop {
-            Stop::Budget | Stop::Truncated => Self::RestBudget,
-            Stop::RateLimit => Self::RestRateLimit,
-            Stop::Throttled => Self::RestThrottled,
-        }
     }
 }
 

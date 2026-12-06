@@ -14,6 +14,7 @@ use crate::record::Record;
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::events::{RequestLine, Unread};
 use super::facts::{follow_items, merge_facts, Facts};
+use super::pulls::Wait;
 use super::records::{
     comment_built, comment_time, commit_built, commit_time, commits_url, compare_url, head_url,
     issue_built, issue_comments_url, issues_url, item_time, pull_review_comments_url,
@@ -56,9 +57,12 @@ impl Collected {
         if let Some(cursor) = held {
             cursor.clone_into(&mut self.cursor);
         }
-        if let Some(stop) = self.stop.filter(|_| ruled) {
-            self.unread
-                .push(Unread::new(Some(stream), stop.into(), None));
+        if let Some(reason) = self
+            .stop
+            .filter(|_| ruled)
+            .and_then(|stop| Wait::from(stop).unread())
+        {
+            self.unread.push(Unread::new(Some(stream), reason, None));
         }
         self
     }
@@ -1057,6 +1061,17 @@ pub(super) enum Stop {
     Truncated,
     RateLimit,
     Throttled,
+}
+
+/// What a request waits on when a stream's stop leaves its facts unread.
+impl From<Stop> for Wait {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Budget | Stop::Truncated => Self::RestBudget,
+            Stop::RateLimit => Self::RestRateLimit,
+            Stop::Throttled => Self::RestThrottled,
+        }
+    }
 }
 
 impl Stop {

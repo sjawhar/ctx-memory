@@ -13,7 +13,7 @@ use crate::api::github::{api_base, PageKind, Repo};
 use crate::eligibility::raw::{self, PullFactsRaw};
 use crate::record::Record;
 
-use super::collect::{Reader, Stop};
+use super::collect::Reader;
 use super::events::{RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use super::pulls::{
     append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
@@ -349,7 +349,7 @@ fn branch_rules<C: GithubApi + ?Sized>(
     // a server error, no answer — leaves the rules unread, and the request waits for them.
     let page = match reader.page(&url, 0, true) {
         Ok(Ok(page)) => page,
-        Ok(Err(stop)) => return RulesRead::Incomplete(rest_wait(stop)),
+        Ok(Err(stop)) => return RulesRead::Incomplete(Wait::from(stop)),
         Err(_) => return RulesRead::Incomplete(Wait::BranchRules),
     };
     if page.kind == PageKind::Missing {
@@ -518,7 +518,7 @@ fn read_required_statuses<C: GithubApi + ?Sized>(
         let page = reader
             .page(&current, 0, true)
             .map_err(|_| Wait::RequiredStatuses)?
-            .map_err(rest_wait)?;
+            .map_err(Wait::from)?;
         if page.kind != PageKind::Items
             || !page.combined_status
             || page.total.is_none()
@@ -571,14 +571,6 @@ fn commit_status(status: &Value, name: &str) -> Result<RequiredCheck, Wait> {
         state,
         completed,
     })
-}
-
-const fn rest_wait(stop: Stop) -> Wait {
-    match stop {
-        Stop::Budget | Stop::Truncated => Wait::RestBudget,
-        Stop::RateLimit => Wait::RestRateLimit,
-        Stop::Throttled => Wait::RestThrottled,
-    }
 }
 
 /// The records one item's facts make: its review request, when it needs the person, and its
