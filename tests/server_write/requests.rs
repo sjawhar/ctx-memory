@@ -68,11 +68,10 @@ fn put_commits_and_pushes_as_caller() -> Result<()> {
 fn a_tagged_caller_commits_under_its_tag() -> Result<()> {
     let tree = fixture_clone("write-tagged")?;
     fetch_window(&tree)?;
-    let root = tree.parent().context("the fixture has a root")?.to_owned();
-    let api = crate::support::fake_tailscaled::FakeTailscaled::start(
-        &root.join("tailscaled"),
-        &[("100.64.0.7", &["tag:ctx-ingest"])],
-    )?;
+    let api = crate::support::fake_tailscaled::FakeTailscaled::start(&[(
+        "100.64.0.7",
+        &["tag:ctx-ingest"],
+    )])?;
     let socket = api.socket.to_str().context("socket path is not UTF-8")?;
     let server = Server::start(
         &tree,

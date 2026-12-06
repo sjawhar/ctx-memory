@@ -330,14 +330,10 @@ fn a_tagged_cycle_named_by_its_tag_reads_the_context() -> Result<()> {
         "'tag:ctx-ingest'",
         &["C0EXAMPLE01"],
     )?;
-    let root = tree.parent().context("the fixture has a root")?.to_owned();
-    let api = support::fake_tailscaled::FakeTailscaled::start(
-        &root.join("tailscaled"),
-        &[
-            ("100.64.0.7", &["tag:ctx-ingest"]),
-            ("100.64.0.8", &["tag:ctx-legion"]),
-        ],
-    )?;
+    let api = support::fake_tailscaled::FakeTailscaled::start(&[
+        ("100.64.0.7", &["tag:ctx-ingest"]),
+        ("100.64.0.8", &["tag:ctx-legion"]),
+    ])?;
     let socket = api.socket.to_str().context("socket path is not UTF-8")?;
     let server = Server::start(
         &tree,

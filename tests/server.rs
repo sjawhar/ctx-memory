@@ -2741,14 +2741,10 @@ fn an_argument_that_is_not_text_is_refused_not_a_panic() -> Result<()> {
 #[test]
 fn an_allowed_tagged_node_is_answered_by_its_tag() -> Result<()> {
     let tree = fixture_tree("server-tagged")?;
-    let root = tree.parent().context("the tree has no parent")?.to_owned();
-    let api = support::fake_tailscaled::FakeTailscaled::start(
-        &root.join("tailscaled"),
-        &[
-            ("100.64.0.7", &["tag:ctx-ingest"]),
-            ("100.64.0.8", &["tag:other"]),
-        ],
-    )?;
+    let api = support::fake_tailscaled::FakeTailscaled::start(&[
+        ("100.64.0.7", &["tag:ctx-ingest"]),
+        ("100.64.0.8", &["tag:other"]),
+    ])?;
     let socket = api.socket.to_str().context("socket path is not UTF-8")?;
     let mut server = Server::start(
         &tree,
