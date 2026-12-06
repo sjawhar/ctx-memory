@@ -246,9 +246,12 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    // The resume point only orders the reads: the run starts there and goes round, so an item
+    // listed fresh below it is read too, or kept for the next run when the budget runs out.
     if let Some((resume_stream, number)) = facts.watch.resume() {
         if resume_stream == stream {
-            asked.retain(|candidate| *candidate >= number);
+            let split = asked.partition_point(|candidate| *candidate < number);
+            asked.rotate_left(split);
         }
     }
     let mut followed = Followed::default();

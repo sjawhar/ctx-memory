@@ -60,6 +60,11 @@ fn rest_issue(number: u64, assignees: &[&str]) -> Value {
 
 /// The feed lists `items` since the cursor, each with no follow-up.
 fn feed(fake: &FakeGithub, items: Vec<Value>) {
+    feed_since(fake, SINCE, items);
+}
+
+/// The feed lists `items` since `since`, each with no follow-up.
+fn feed_since(fake: &FakeGithub, since: &str, items: Vec<Value>) {
     let base = api_base();
     let subject = tasks();
     for item in &items {
@@ -79,7 +84,7 @@ fn feed(fake: &FakeGithub, items: Vec<Value>) {
             );
         }
     }
-    fake.page(&issues_url(&base, &subject, SINCE), page(items));
+    fake.page(&issues_url(&base, &subject, since), page(items));
 }
 
 fn fake() -> FakeGithub {
@@ -1105,5 +1110,74 @@ fn fully_read_waiting_requests_are_not_counted_as_unread_facts() -> Result<()> {
             .iter()
             .all(|warning| !warning.contains("GitHub facts unread:")));
     }
+    Ok(())
+}
+
+/// Run one reads the watched items 20 to 31 with a budget of one fact query, which reaches the
+/// first ten, and leaves the run after it to go on from #30 when `resume` is set, or watches
+/// nothing otherwise; run two's feed lists pull request #5, which a person asked the person to
+/// review by name. Returns run two.
+fn fresh_request_after_run_one(resume: bool) -> Result<SourceOutcome> {
+    let fake = fake();
+    feed(&fake, Vec::new());
+    let first = first_request()?;
+    if resume {
+        seed_watch(
+            &first.state_dir,
+            &BTreeMap::from([(stream_id(&tasks()), (20..=31).collect())]),
+        )?;
+    }
+    let earlier = run(&fake, &first, &ruled(1))?;
+    let expected = if resume {
+        json!({
+            "version": 1,
+            "items": {"github:example-org/tasks": [30, 31]},
+            "resume": ["github:example-org/tasks", 30],
+        })
+    } else {
+        json!({"version": 1, "items": {}})
+    };
+    assert_eq!(watch_file(&first)?, expected);
+
+    let mut fresh = rest_pull(5);
+    *fresh.get_mut("updated_at").context("updated_at")? = json!("2026-10-27T00:05:00Z");
+    feed_since(&fake, WINDOW_END, vec![fresh]);
+    knows(
+        &fake,
+        5,
+        fact_pull(
+            5,
+            "OPEN",
+            vec![to_person(false)],
+            vec![asked(&actor("User", "ada"))],
+        ),
+        None,
+    );
+    run(&fake, &next_request(&first, &earlier)?, &ruled(1))
+}
+
+#[test]
+fn a_fresh_request_below_the_resume_point_is_read() -> Result<()> {
+    let outcome = fresh_request_after_run_one(true)?;
+    let requests = labelled(&outcome, "review-request");
+    assert_eq!(requests.len(), 1, "{:?}", outcome.warnings);
+    assert!(
+        requests
+            .iter()
+            .all(|record| record.pointer.starts_with("github:example-org/tasks#5/")),
+        "{requests:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_fresh_request_is_read_without_a_resume_point() -> Result<()> {
+    let outcome = fresh_request_after_run_one(false)?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
     Ok(())
 }
