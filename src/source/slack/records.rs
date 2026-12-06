@@ -487,7 +487,7 @@ pub(super) enum Mention<'a> {
 }
 
 impl<'a> Mention<'a> {
-    fn parse(sequence: &'a str) -> Option<Self> {
+    pub(super) fn parse(sequence: &'a str) -> Option<Self> {
         let (target, label) = sequence
             .split_once('|')
             .map_or((sequence, None), |(target, label)| {
@@ -525,7 +525,7 @@ impl<'a> Mention<'a> {
     /// `names` first, since a label is the name Slack had when the message was sent; a channel
     /// by its label first, since Slack is asked only about a channel it left unnamed. A
     /// mention neither names keeps its id.
-    fn render(self, names: &BTreeMap<String, String>, rendered: &mut String) {
+    pub(super) fn render(self, names: &BTreeMap<String, String>, rendered: &mut String) {
         match self {
             Self::User { id, label } => {
                 rendered.push('@');

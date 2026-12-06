@@ -305,7 +305,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     })?;
                 }
                 for record in records {
-                    if let Some(hit) = net_hit(&config.net, &record) {
+                    if let Some(hit) = net_hit(&config.net, &record, names.named()) {
                         content_net::withheld(&hit, &record.pointer);
                         continue;
                     }
@@ -516,7 +516,7 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
         let mut record =
             record_from_message(&message, &channel, &label, names.named(), &config.workspace)?;
         apply_scheme(&mut record, &request.source.scheme);
-        if let Some(hit) = net_hit(&config.net, &record) {
+        if let Some(hit) = net_hit(&config.net, &record, names.named()) {
             content_net::withheld(&hit, &record.pointer);
             continue;
         }
@@ -538,13 +538,18 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
 /// delimit inline code and code blocks, where Slack does not turn an address into a link.
 /// Raw attachment and block strings still carry Slack's HTML escapes, which are decoded once
 /// before checking an address, just as the message renderer decodes its text.
-pub(super) fn net_hit(net: &ContentNet, record: &Record) -> Option<Hit> {
+pub(super) fn net_hit(
+    net: &ContentNet,
+    record: &Record,
+    names: &BTreeMap<String, String>,
+) -> Option<Hit> {
     if net.is_empty() {
         return None;
     }
     net.hit_in_record(record)
-        .or_else(|| text_hit(net, &record.text, true))
-        .or_else(|| visible_hit(net, &record.raw))
+        .or_else(|| text_hit(net, &record.text))
+        .or_else(|| visible_hit(net, &record.raw, names))
+        .or_else(|| payload_hit(net, &record.raw, names))
 }
 
 fn names_prose_address(net: &ContentNet, text: &str) -> bool {
@@ -555,71 +560,218 @@ fn names_prose_address(net: &ContentNet, text: &str) -> bool {
                 '|' | '`' | '<' | '>' | ',' | ';' | ':' | '"' | '(' | ')' | '[' | ']' | '{' | '}'
             )
     })
-    .any(|token| net.names_address(token.trim_end_matches(['.', '!', '?', '\''])))
+    .any(|token| {
+        net.names_address(
+            token
+                .trim_start_matches(['“', '‘', '«'])
+                .trim_end_matches(['.', '!', '?', '\'', '…', '”', '’', '»']),
+        )
+    })
 }
 
-fn text_hit(net: &ContentNet, text: &str, mrkdwn: bool) -> Option<Hit> {
-    let raw_hit = net.hit_in(text).or_else(|| {
-        (net.has_addresses() && names_prose_address(net, text)).then_some(Hit::Address)
-    });
-    if raw_hit.is_some() || !mrkdwn || !text.contains(['*', '_', '~', '`', '<']) {
+fn text_hit(net: &ContentNet, text: &str) -> Option<Hit> {
+    net.hit_in(text)
+        .or_else(|| (net.has_addresses() && names_prose_address(net, text)).then_some(Hit::Address))
+}
+
+fn decoded_text_hit(
+    net: &ContentNet,
+    text: &str,
+    mrkdwn: bool,
+    names: &BTreeMap<String, String>,
+) -> Option<Hit> {
+    let decoded = text.contains('&').then(|| html_unescape(text));
+    let raw_hit = text_hit(net, decoded.as_deref().unwrap_or(text));
+    if raw_hit.is_some() || !mrkdwn || !text.contains(['*', '_', '~', '`', '<', '>']) {
         return raw_hit;
     }
+    // Parse Slack's control sequences before decoding literal angle brackets into text.
     let mut visible = String::with_capacity(text.len());
-    append_mrkdwn(text, &mut visible);
-    text_hit(net, &visible, false)
+    append_mrkdwn(text, names, &mut visible);
+    text_hit(net, &visible)
 }
 
-fn decoded_text_hit(net: &ContentNet, text: &str, mrkdwn: bool) -> Option<Hit> {
-    let decoded = text.contains('&').then(|| html_unescape(text));
-    text_hit(net, decoded.as_deref().unwrap_or(text), mrkdwn)
-}
-
-fn visible_hit(net: &ContentNet, value: &Value) -> Option<Hit> {
+fn visible_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>) -> Option<Hit> {
     match value {
-        Value::String(text) => decoded_text_hit(net, text, true),
-        Value::Array(items) => items.iter().find_map(|item| visible_hit(net, item)),
+        Value::String(text) => decoded_text_hit(net, text, false, names),
+        Value::Array(items) => items.iter().find_map(|item| visible_hit(net, item, names)),
         Value::Object(fields) => match fields.get("type").and_then(Value::as_str) {
             Some("plain_text" | "text" | "link") => fields.values().find_map(|value| match value {
-                Value::String(text) => decoded_text_hit(net, text, false),
-                _ => visible_hit(net, value),
+                Value::String(text) => decoded_text_hit(net, text, false, names),
+                _ => visible_hit(net, value, names),
             }),
             Some("rich_text_section" | "rich_text_quote" | "rich_text_preformatted") => {
                 let mut visible = String::new();
                 if let Some(elements) = fields.get("elements").and_then(Value::as_array) {
                     for element in elements {
-                        let text = element
-                            .get("text")
-                            .or_else(|| element.get("url"))
-                            .and_then(Value::as_str);
-                        if let Some(text) = text {
-                            if text.contains('&') {
-                                visible.push_str(&html_unescape(text));
-                            } else {
-                                visible.push_str(text);
-                            }
-                        } else {
-                            // An inline object is visible content, not whitespace between text runs.
-                            visible.push('\u{fffc}');
-                        }
+                        append_rich_element(element, names, &mut visible);
                     }
                 }
-                text_hit(net, &visible, false)
-                    .or_else(|| fields.values().find_map(|value| visible_hit(net, value)))
+                text_hit(net, &visible).or_else(|| {
+                    fields
+                        .values()
+                        .find_map(|value| visible_hit(net, value, names))
+                })
             }
-            _ => fields.values().find_map(|value| visible_hit(net, value)),
+            _ => fields.iter().find_map(|(name, value)| match value {
+                Value::String(text) => decoded_text_hit(
+                    net,
+                    text,
+                    matches!(name.as_str(), "text" | "pretext" | "fallback"),
+                    names,
+                ),
+                _ => visible_hit(net, value, names),
+            }),
         },
         Value::Null | Value::Bool(_) | Value::Number(_) => None,
     }
 }
 
-fn append_mrkdwn(mut text: &str, visible: &mut String) {
-    while let Some(index) = text.find(['*', '_', '~', '`', '<']) {
+fn payload_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>) -> Option<Hit> {
+    let mut strings = Vec::new();
+    let mut text = Vec::new();
+    payload_hit_in(net, value, names, false, &mut strings, &mut text)
+}
+
+fn payload_hit_in<'a>(
+    net: &ContentNet,
+    value: &'a Value,
+    names: &BTreeMap<String, String>,
+    text_field: bool,
+    strings: &mut Vec<&'a str>,
+    text: &mut Vec<&'a str>,
+) -> Option<Hit> {
+    let strings_start = strings.len();
+    let text_start = text.len();
+    match value {
+        Value::String(string) => {
+            strings.push(string);
+            if text_field {
+                text.push(string);
+            }
+            return None;
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(hit) = payload_hit_in(net, item, names, text_field, strings, text) {
+                    return Some(hit);
+                }
+            }
+        }
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                if let Some(hit) = payload_hit_in(
+                    net,
+                    value,
+                    names,
+                    matches!(
+                        name.as_str(),
+                        "text" | "pretext" | "fallback" | "title" | "alt_text" | "footer"
+                    ),
+                    strings,
+                    text,
+                ) {
+                    return Some(hit);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => return None,
+    }
+    for (parts, mrkdwn) in [
+        (strings.split_at(strings_start).1, false),
+        (text.split_at(text_start).1, true),
+    ] {
+        if parts.is_empty() {
+            continue;
+        }
+        for separator in ["\n", ""] {
+            if let Some(hit) = decoded_text_hit(net, &parts.join(separator), mrkdwn, names) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn rich_mention(value: &Value) -> Option<Mention<'_>> {
+    match value.get("type").and_then(Value::as_str) {
+        Some("user") => Some(Mention::User {
+            id: value.get("user_id")?.as_str()?,
+            label: None,
+        }),
+        Some("channel") => Some(Mention::Channel {
+            id: value.get("channel_id")?.as_str()?,
+            label: None,
+        }),
+        _ => None,
+    }
+}
+
+fn append_rich_element(element: &Value, names: &BTreeMap<String, String>, visible: &mut String) {
+    if let Some(text) = element
+        .get("text")
+        .or_else(|| element.get("url"))
+        .and_then(Value::as_str)
+    {
+        append_decoded(text, visible);
+        return;
+    }
+    let resolved = match rich_mention(element) {
+        Some(Mention::User { id, .. }) => names.get(id).map(|name| ('@', name)),
+        Some(Mention::Channel { id, .. }) => names.get(id).map(|name| ('#', name)),
+        _ => None,
+    };
+    if let Some((sigil, name)) = resolved {
+        visible.push(sigil);
+        visible.push_str(name);
+    } else {
+        // An unknown inline object is content, not whitespace between text runs.
+        visible.push('\u{fffc}');
+    }
+}
+
+fn visit_mentions<'a>(value: &'a Value, visit: &mut impl FnMut(Mention<'a>)) {
+    match value {
+        Value::String(text) => mentions(text).for_each(visit),
+        Value::Array(items) => {
+            for item in items {
+                visit_mentions(item, visit);
+            }
+        }
+        Value::Object(fields) => {
+            if let Some(mention) = rich_mention(value) {
+                visit(mention);
+            }
+            for value in fields.values() {
+                visit_mentions(value, visit);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn append_decoded(text: &str, visible: &mut String) {
+    if text.contains('&') {
+        visible.push_str(&html_unescape(text));
+    } else {
+        visible.push_str(text);
+    }
+}
+
+fn append_mrkdwn(mut text: &str, names: &BTreeMap<String, String>, visible: &mut String) {
+    while let Some(index) = text.find(['*', '_', '~', '`', '<', '>']) {
         let (before, suffix) = text.split_at(index);
-        visible.push_str(before);
+        append_decoded(before, visible);
         let Some(marker) = suffix.chars().next() else {
             break;
         };
+        if marker == '>' {
+            if !visible.is_empty() && !visible.ends_with('\n') {
+                visible.push(marker);
+            }
+            text = suffix.strip_prefix(marker).unwrap_or(suffix);
+            continue;
+        }
         let delimiter = match marker {
             '`' if suffix.starts_with("```") => "```",
             '`' => "`",
@@ -633,9 +785,18 @@ fn append_mrkdwn(mut text: &str, visible: &mut String) {
         let close = if marker == '<' { ">" } else { delimiter };
         if let Some((inside, after_close)) = after_open.split_once(close) {
             match marker {
-                '`' => visible.push_str(inside),
-                '<' => visible.push_str(inside.split_once('|').map_or(inside, |(_, label)| label)),
-                _ => append_mrkdwn(inside, visible),
+                '`' => append_decoded(inside, visible),
+                '<' => {
+                    if let Some(mention) = Mention::parse(inside) {
+                        mention.render(names, visible);
+                    } else {
+                        append_decoded(
+                            inside.split_once('|').map_or(inside, |(_, label)| label),
+                            visible,
+                        );
+                    }
+                }
+                _ => append_mrkdwn(inside, names, visible),
             }
             text = after_close;
         } else {
@@ -643,7 +804,7 @@ fn append_mrkdwn(mut text: &str, visible: &mut String) {
             text = after_open;
         }
     }
-    visible.push_str(text);
+    append_decoded(text, visible);
 }
 
 fn parse_pointer<'a>(
@@ -783,11 +944,7 @@ impl<'r> Names<'r> {
                     bail!("reading Slack user {author}: {error}");
                 }
             }
-            let text = message
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            for mention in mentions(text) {
+            visit_mentions(message, &mut |mention| {
                 let id = match mention {
                     Mention::User { id, .. } => {
                         self.look_up_user(api, id);
@@ -798,7 +955,7 @@ impl<'r> Names<'r> {
                         id
                     }
                     Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => {
-                        continue
+                        return
                     }
                 };
                 if self
@@ -808,7 +965,7 @@ impl<'r> Names<'r> {
                 {
                     self.kept.insert(id.to_owned());
                 }
-            }
+            });
         }
         Ok(())
     }

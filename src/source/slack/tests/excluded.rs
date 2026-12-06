@@ -636,6 +636,10 @@ fn assert_payload_filter(payload: &Value, exclusions: &Value, withheld: bool) ->
     let end = at("2026-10-25T18:00:00Z")?;
     let sent = slack_ts(end - Duration::hours(1));
     let mut api = api_saying("formatted message", &sent);
+    api.users.insert(
+        "U0GRACE001".to_owned(),
+        Some(json!({"profile": {"display_name": "Grace Hopper"}})),
+    );
     for messages in api.histories.values_mut() {
         messages
             .first_mut()
@@ -721,10 +725,10 @@ fn formatting_and_rich_text_runs_cannot_split_an_excluded_key() -> Result<()> {
         ),
         (rich_text_payload(&["SYNTH", "-12"]), true),
         (json!({"text": "see `*SYNTH*-12`"}), false),
-        (rich_text_payload(&["*SYNTH*-12"]), false),
+        (rich_text_payload(&["*SYNTH*-12"]), true),
         (
             json!({"blocks": [{"type": "section", "text": {"type": "plain_text", "text": "*SYNTH*-12"}}]}),
-            false,
+            true,
         ),
         (json!({"text": "see *SYNTHETIC*-12"}), false),
         (rich_text_payload(&["SYNTHETIC", "-12"]), false),
@@ -741,7 +745,7 @@ fn formatting_and_rich_text_runs_cannot_split_an_excluded_multiword_term() -> Re
         (json!({"text": "the *Falcon* _Launch_ review"}), true),
         (rich_text_payload(&["Falcon ", "Launch"]), true),
         (rich_text_payload(&["Falcon", " ", "Launch"]), true),
-        (rich_text_payload(&["Falcon", "Launch"]), false),
+        (rich_text_payload(&["Falcon", "Launch"]), true),
         (rich_text_payload(&["Falcon ", "Launcher"]), false),
     ] {
         assert_payload_filter(
@@ -852,7 +856,7 @@ fn rich_text_link_targets_remain_subject_to_address_exclusions() -> Result<()> {
 }
 
 #[test]
-fn visible_terms_do_not_join_through_an_inline_object() -> Result<()> {
+fn whole_payload_terms_are_checked_across_inline_objects() -> Result<()> {
     let payload = json!({"blocks": [{"type": "rich_text", "elements": [{
         "type": "rich_text_section", "elements": [
             {"type": "text", "text": "Falcon "},
@@ -860,9 +864,304 @@ fn visible_terms_do_not_join_through_an_inline_object() -> Result<()> {
             {"type": "text", "text": " Launch"}
         ]
     }]}]});
+    assert_payload_filter(&payload, &json!({"exclude_terms": ["Falcon Launch"]}), true)?;
+    assert_payload_filter(&payload, &json!({}), false)
+}
+
+#[test]
+fn typographic_punctuation_does_not_hide_an_excluded_address() -> Result<()> {
+    for (text, withheld) in [
+        ("Contact “partner@outside.example”.", true),
+        ("Contact ‘partner@outside.example’.", true),
+        ("Contact partner@outside.example…", true),
+        ("Contact “otherpartner@outside.example”.", false),
+        ("Contact “partner@outside.example.com”.", false),
+        ("Contact other’partner@outside.example", false),
+    ] {
+        for payload in [
+            json!({"text": text}),
+            json!({"attachments": [{"text": text}]}),
+            rich_text_payload(&[text]),
+        ] {
+            assert_payload_filter(
+                &payload,
+                &json!({"exclude_emails": ["partner@outside.example"]}),
+                withheld,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn literal_metadata_is_not_reinterpreted_as_mrkdwn() -> Result<()> {
+    for payload in [
+        json!({"attachments": [{"image_url": "https://example.org/SY_NT_H-12.png"}]}),
+        json!({"blocks": [{"type": "image", "image_url": "https://example.org/SY_NT_H-12.png", "alt_text": "A diagram"}]}),
+        json!({"blocks": [{"type": "section", "block_id": "SY_NT_H-12", "text": {"type": "plain_text", "text": "A diagram"}}]}),
+    ] {
+        assert_payload_filter(&payload, &json!({"exclude_keys": ["SYNTH"]}), false)?;
+    }
+    // A real key in a raw URL is still excluded even when its label is harmless.
     assert_payload_filter(
-        &payload,
-        &json!({"exclude_terms": ["Falcon Launch"]}),
-        false,
+        &json!({"attachments": [{"image_url": "https://example.org/SYNTH-12.png"}]}),
+        &json!({"exclude_keys": ["SYNTH"]}),
+        true,
     )
+}
+
+#[test]
+fn link_labels_and_quotes_preserve_visible_phrase_boundaries() -> Result<()> {
+    for (text, withheld) in [
+        ("Falcon <https://example.org|Launch>", true),
+        ("> Falcon\n> Launch", true),
+        ("> Falcon\n> Launcher", false),
+        ("Falcon <https://example.org|Launcher>", false),
+        ("Falcon <@U0ADA00001> Launch", false),
+        ("Falcon <#C0PUBLIC01|general> Launch", false),
+        ("Falcon :rocket: Launch", false),
+        ("```Falcon\n> Launch```", false),
+    ] {
+        assert_payload_filter(
+            &json!({"text": text}),
+            &json!({"exclude_terms": ["Falcon Launch"]}),
+            withheld,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rich_text_mentions_are_checked_by_the_names_slack_shows() -> Result<()> {
+    for (element, term, withheld) in [
+        (
+            json!({"type": "user", "user_id": "U0GRACE001"}),
+            "Grace Hopper",
+            true,
+        ),
+        (
+            json!({"type": "channel", "channel_id": "C0PUBLIC01"}),
+            "general",
+            true,
+        ),
+        (
+            json!({"type": "user", "user_id": "U0GRACE001"}),
+            "Katherine Johnson",
+            false,
+        ),
+    ] {
+        let payload = json!({"blocks": [{"type": "rich_text", "elements": [{
+            "type": "rich_text_list", "style": "bullet", "indent": 1,
+            "elements": [{"type": "rich_text_section", "elements": [element]}]
+        }]}]});
+        assert_payload_filter(&payload, &json!({"exclude_terms": [term]}), withheld)?;
+        assert_payload_filter(&payload, &json!({}), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_link_syntax_stays_literal_when_checking_addresses() -> Result<()> {
+    for (text, withheld) in [
+        ("part&lt;https://example.org|ner&gt;@outside.example", false),
+        ("part<https://example.org|ner>@outside.example", true),
+        (
+            "part&lt;https://example.org|ner&gt;@outside.example.com",
+            false,
+        ),
+    ] {
+        for payload in [
+            json!({"text": text}),
+            json!({"attachments": [{"text": text}]}),
+            json!({"blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]}),
+        ] {
+            assert_payload_filter(
+                &payload,
+                &json!({"exclude_emails": ["partner@outside.example"]}),
+                withheld,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mrkdwn_mentions_in_blocks_and_attachments_use_their_visible_names() -> Result<()> {
+    for (text, term, withheld) in [
+        ("*Falcon* <@U0GRACE001>", "Falcon @Grace Hopper", true),
+        ("*Falcon* <#C0PUBLIC01>", "Falcon #general", true),
+        ("*Falcon* <@U0GRACE001>", "Falcon @Katherine Johnson", false),
+    ] {
+        for payload in [
+            json!({"text": text}),
+            json!({"attachments": [{"text": text}]}),
+            json!({"blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]}),
+        ] {
+            assert_payload_filter(&payload, &json!({"exclude_terms": [term]}), withheld)?;
+        }
+    }
+    Ok(())
+}
+
+fn split_payloads(first: &str, second: &str) -> [Value; 4] {
+    [
+        json!({"blocks": [{"type": "rich_text", "elements": [
+            {"type": "rich_text_section", "elements": [{"type": "text", "text": first}]},
+            {"type": "rich_text_section", "elements": [{"type": "text", "text": second}]}
+        ]}]}),
+        json!({"blocks": [
+            {"type": "section", "text": {"type": "plain_text", "text": first}},
+            {"type": "section", "text": {"type": "plain_text", "text": second}}
+        ]}),
+        json!({"attachments": [{"text": first}, {"text": second}]}),
+        json!({"extra": [first, second]}),
+    ]
+}
+
+#[test]
+fn whole_payload_concatenation_catches_split_keys_terms_and_addresses() -> Result<()> {
+    for (first, second, exclusions) in [
+        ("SYN", "TH-12", json!({"exclude_keys": ["SYNTH"]})),
+        (
+            "Falcon",
+            "Launch",
+            json!({"exclude_terms": ["Falcon Launch"]}),
+        ),
+        ("Fal", "con", json!({"exclude_terms": ["Falcon"]})),
+        (
+            "partner@",
+            "outside.example",
+            json!({"exclude_emails": ["partner@outside.example"]}),
+        ),
+    ] {
+        for payload in split_payloads(first, second) {
+            assert_payload_filter(&payload, &exclusions, true)?;
+            assert_payload_filter(&payload, &json!({}), false)?;
+            assert_payload_filter(&payload, &json!({"exclude_terms": ["Unrelated"]}), false)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn separate_attachments_cannot_split_an_excluded_key_or_term() -> Result<()> {
+    for (first, second, exclusions) in [
+        ("SYN", "TH-12", json!({"exclude_keys": ["SYNTH"]})),
+        (
+            "Falcon",
+            "Launch",
+            json!({"exclude_terms": ["Falcon Launch"]}),
+        ),
+    ] {
+        let payload = json!({"attachments": [{"text": first}, {"text": second}]});
+        assert_payload_filter(&payload, &exclusions, true)?;
+        assert_payload_filter(&payload, &json!({}), false)?;
+        assert_payload_filter(&payload, &json!({"exclude_terms": ["Unrelated"]}), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn plain_text_markers_do_not_opt_out_of_key_exclusions() -> Result<()> {
+    for payload in [
+        json!({"text": "*SYNTH*-12", "mrkdwn": false}),
+        json!({"attachments": [{"text": "*SYNTH*-12"}]}),
+        json!({"blocks": [{"type": "section", "text": {"type": "plain_text", "text": "*SYNTH*-12"}}]}),
+    ] {
+        assert_payload_filter(&payload, &json!({"exclude_keys": ["SYNTH"]}), true)?;
+        assert_payload_filter(&payload, &json!({}), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn allowed_formatted_messages_keep_their_text_and_raw_payload() -> Result<()> {
+    let root = scratch("unchanged-formatting")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    for text in ["see *SYNTH*-12", "literal `*SYNTH*-12` and `inline code`"] {
+        let mut api = api_saying(text, &sent);
+        for messages in api.histories.values_mut() {
+            messages
+                .first_mut()
+                .context("one message")?
+                .as_object_mut()
+                .context("a message object")?
+                .insert(
+                    "attachments".to_owned(),
+                    json!([{"text": text, "color": "#123456"}]),
+                );
+        }
+        for exclusions in [json!({}), json!({"exclude_terms": ["Unrelated"]})] {
+            let request = fetch_request_excluding(&root, end, &exclusions)?;
+            let fetched = fetch_net(&request, &api)?;
+            let pointer = format!("slack:D0DIRECT01/{sent}");
+            let resolved = resolve_net(&request.config, &pointer, &api)?;
+            assert_eq!(records(&fetched).len(), 4);
+            assert_eq!(records(&resolved).len(), 1);
+            for record in records(&fetched).into_iter().chain(records(&resolved)) {
+                let original = api
+                    .histories
+                    .get(&record.stream)
+                    .and_then(|messages| messages.first())
+                    .context("the original message")?;
+                assert_eq!(record.text, text);
+                assert_eq!(&record.raw, original);
+            }
+        }
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn formatting_only_matches_log_only_the_reason_key_and_pointer() -> Result<()> {
+    let root = scratch("formatting-logs")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    for (text, exclusions, reason, key) in [
+        (
+            "see *SYNTH*-12",
+            json!({"exclude_keys": ["SYNTH"]}),
+            "private-content-net",
+            Some("SYNTH"),
+        ),
+        (
+            "the *Falcon* _Launch_ review",
+            json!({"exclude_terms": ["Falcon Launch"]}),
+            "private-term",
+            None,
+        ),
+    ] {
+        let api = api_saying(text, &sent);
+        let request = fetch_request_excluding(&root, end, &exclusions)?;
+        crate::source::content_net::tests::take_logged();
+        let fetched = fetch_net(&request, &api)?;
+        let resolved = resolve_net(&request.config, &format!("slack:D0DIRECT01/{sent}"), &api)?;
+        assert!(records(&fetched).is_empty());
+        assert!(records(&resolved).is_empty());
+        let logged = crate::source::content_net::tests::take_logged();
+        assert_eq!(logged.len(), 5);
+        for (line, channel) in logged.iter().zip([
+            "C0PUBLIC01",
+            "D0DIRECT01",
+            "G0GROUPDM1",
+            "G0PRIVATE1",
+            "D0DIRECT01",
+        ]) {
+            let mut expected = json!({
+                "event": "withheld", "reason": reason,
+                "pointer": format!("slack:{channel}/{sent}"),
+            });
+            if let Some(key) = key {
+                expected
+                    .as_object_mut()
+                    .context("a log object")?
+                    .insert("key".to_owned(), json!(key));
+            }
+            assert_eq!(serde_json::from_str::<Value>(line)?, expected);
+        }
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
