@@ -2341,6 +2341,247 @@ fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
     Ok(())
 }
 
+/// The window [`ruled_tree`] writes.
+const RULED_WINDOW: &str = "20261102T080000Z-0001";
+
+/// A real tree beside `rig` whose GitHub source names `example-person`, and [`RULED_WINDOW`]
+/// under its data directory ([`write_ruled_window`]). The runner's `ctx` is the real binary on
+/// that tree, run locally. Returns the pointers `ctx eligible --window <id> --only kept` lists.
+fn ruled_tree(rig: &CycleRig) -> Result<Vec<String>> {
+    let tree = rig.root.join("tree");
+    let state = rig.root.join("state");
+    std::fs::create_dir_all(&tree)?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"ruled\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n\
+         person_login = \"example-person\"\n",
+    )?;
+    std::fs::write(tree.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+    write_ruled_window(&rig.data.join("windows").join(RULED_WINDOW))?;
+    let ctx = env!("CARGO_BIN_EXE_ctx");
+    let listed = Command::new(ctx)
+        .arg("--json")
+        .arg("--memory")
+        .arg(&tree)
+        .args(["eligible", "--window", RULED_WINDOW, "--only", "kept"])
+        .env("CTX_STATE_DIR", &state)
+        .env("CTX_DATA_DIR", &rig.data)
+        .output()
+        .context("listing the kept rows")?;
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout)
+        .with_context(|| String::from_utf8_lossy(&listed.stderr).into_owned())?;
+    let kept = listed
+        .pointer("/data/windows/0/messages")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.get("pointer").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    write_executable(
+        &rig.root.join("real-ctx"),
+        &format!(
+            "#!/bin/sh\nunset CTX_SERVER\nexec env CTX_STATE_DIR='{}' '{ctx}' --memory '{}' \"$@\"\n",
+            state.display(),
+            tree.display()
+        ),
+    )?;
+    Ok(kept)
+}
+
+/// Writes [`RULED_WINDOW`] in `dir` as a fetch before the eligibility rule wrote it: a person's
+/// comment, a bot's comment, a commit and a second comment of the person.
+fn write_ruled_window(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let end = "2026-11-02T08:00:00Z";
+    let messages = [
+        (
+            "github:example-org/tasks#7/comment/11",
+            "comment",
+            "ada",
+            "User",
+            1,
+        ),
+        (
+            "github:example-org/tasks#7/comment/12",
+            "comment",
+            "example-reviewer[bot]",
+            "Bot",
+            2,
+        ),
+        (
+            "github:example-org/tasks@d56570d",
+            "commit",
+            "ada",
+            "User",
+            3,
+        ),
+        (
+            "github:example-org/tasks#7/comment/15",
+            "comment",
+            "ada",
+            "User",
+            4,
+        ),
+    ];
+    let mut records = Vec::new();
+    let mut new_messages = Vec::new();
+    for (pointer, label, author, kind, minute) in messages {
+        let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
+        let ts = format!("2026-11-02T07:{minute:02}:00Z");
+        records.push(
+            serde_json::json!({"source": "github", "record": {"pointer": pointer,
+                "stream": stream, "ts": ts, "label": label, "author": author,
+                "text": "a message", "raw": {"author_type": kind}}})
+            .to_string(),
+        );
+        new_messages.push(
+            serde_json::json!({"pointer": pointer, "label": label, "ts": ts,
+            "author": author, "is_reply": false, "thread": null, "excerpt": "a message",
+            "matches": []}),
+        );
+    }
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::json!({"version": 1, "window": RULED_WINDOW, "generated_at": end,
+            "window_end": end, "sources": {}, "warnings": [], "exit_status": "ok"})
+        .to_string(),
+    )?;
+    std::fs::write(dir.join("records.jsonl"), records.join("\n") + "\n")?;
+    std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    std::fs::write(
+        dir.join("delta.json"),
+        serde_json::json!({"version": 1, "window": RULED_WINDOW, "window_end": end,
+            "generated_at": end, "previous_window": null, "new_messages": new_messages,
+            "unreviewed": [], "closed_since_previous": [], "opened_since_previous": []})
+        .to_string(),
+    )?;
+    Ok(())
+}
+
+/// What one cycle of [`ruled_cycle`] did.
+struct RuledRun {
+    /// The pointers `ctx eligible --only kept` listed before the cycle.
+    kept: Vec<String>,
+    output: std::process::Output,
+    /// The pointers the window's ledger holds afterwards.
+    disposed: Vec<String>,
+    /// The marker's window afterwards, if any.
+    marker: Option<String>,
+}
+
+/// One cycle of the whole runner with the real `ctx` of [`ruled_tree`], through a stand-in
+/// session whose final answer gives what `reported` picks of the kept rows the reason
+/// `nothing-new`.
+fn ruled_cycle(label: &str, reported: impl Fn(&[String]) -> Vec<String>) -> Result<RuledRun> {
+    let rig = CycleRig::new(label)?;
+    rig.pretend_root()?;
+    let outcome = (|| {
+        let kept = ruled_tree(&rig)?;
+        let session = rig.root.join("session-events");
+        let result = serde_json::json!({"windows": [{"window": RULED_WINDOW, "dispositions": [
+            {"reason": "nothing-new", "pointers": reported(&kept)}
+        ]}]});
+        std::fs::write(
+            &session,
+            wrote(
+                &[("ctx_record_put", true)],
+                answer(&format!("Handled 1 window.\n\nwindow-result {result}")),
+            ),
+        )?;
+        let output = rig.run_through_the_session(
+            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+            &format!("#!/bin/sh\ncat '{}'\n", session.display()),
+        )?;
+        let disposed = ledger_lines(&rig, RULED_WINDOW)
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|entry| {
+                entry
+                    .get("pointer")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        let shown = Command::new("sh")
+            .arg(rig.root.join("real-ctx"))
+            .args(["--json", "marker", "show"])
+            .env("CTX_DATA_DIR", &rig.data)
+            .output()?;
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+        let marker = shown
+            .pointer("/data/marker/window")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        Ok::<_, anyhow::Error>(RuledRun {
+            kept,
+            output,
+            disposed,
+            marker,
+        })
+    })();
+    rig.remove()?;
+    outcome
+}
+
+/// Under the eligibility rule the runner needs a disposition for exactly the messages the rule
+/// keeps. The whole runner, with the real `ctx` on a tree whose GitHub source names the person,
+/// takes `ctx pending`'s pointer lists as well formed and passes the window once the session
+/// gives each row `ctx eligible --only kept` lists a disposition, with no line for the bot's
+/// comment or the commit; a session that leaves one kept row out leaves the window waiting.
+#[test]
+fn under_the_eligibility_rule_the_runner_needs_dispositions_for_the_kept_rows_alone() -> Result<()>
+{
+    let RuledRun {
+        kept,
+        output: covered,
+        disposed,
+        marker,
+    } = ruled_cycle("ruled-whole-run", <[String]>::to_vec)?;
+    let stderr = String::from_utf8_lossy(&covered.stderr);
+    ensure!(
+        kept == [
+            "github:example-org/tasks#7/comment/11",
+            "github:example-org/tasks#7/comment/15"
+        ],
+        "ctx eligible kept other rows than the person's two comments: {kept:?}"
+    );
+    ensure!(
+        covered.status.success()
+            && !stderr.contains("did not give a listed_pointers array")
+            && disposed == kept
+            && marker.as_deref() == Some(RULED_WINDOW),
+        "the runner did not pass the window once each kept row had a disposition ({}, ledger \
+         {disposed:?}, marker {marker:?}): {stderr}",
+        covered.status
+    );
+
+    let RuledRun {
+        kept,
+        output: short,
+        disposed,
+        marker,
+    } = ruled_cycle("ruled-whole-run-short", |kept| {
+        kept.get(..1).unwrap_or_default().to_vec()
+    })?;
+    let stderr = String::from_utf8_lossy(&short.stderr);
+    let waiting = format!(
+        "run-cycle: window {RULED_WINDOW}: 1 of its {} listed messages have no disposition; the \
+         marker waits before it",
+        kept.len()
+    );
+    ensure!(
+        !short.status.success()
+            && stderr.lines().filter(|line| *line == waiting).count() == 1
+            && disposed.len() == 1
+            && marker.is_none(),
+        "the runner passed a window with a kept row left out, or did not say so once ({}, \
+         ledger {disposed:?}, marker {marker:?}): {stderr}",
+        short.status
+    );
+    Ok(())
+}
+
 /// The session's user, `ctx-agent`, made for [`an_unreadable_window_fails_the_cycle_as_root`] and
 /// removed once the test is done with it. The test makes a system user, so it runs only on a
 /// machine made for it, and never beside a `ctx-agent` it did not make: it removes only its own.
