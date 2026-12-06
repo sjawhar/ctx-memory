@@ -820,7 +820,7 @@ impl Tree {
             .find(|doc| doc.rel == Path::new(RULES_FILE))
     }
 
-    /// The record `path` names: a [`record_path`] this tree loaded, allowing a leading `./`.
+    /// The record `path` names: a [`named_record_path`] this tree loaded.
     ///
     /// The tree loads only regular `.md` files under its root and follows no symbolic link, so
     /// a record this returns is a file inside the tree, whatever the path's text says.
@@ -830,7 +830,7 @@ impl Tree {
     /// Returns an error when `path` is not a record path, or when this tree loaded no record
     /// at it.
     pub fn record(&self, path: &str) -> Result<&Doc> {
-        let normalised = record_path(path.trim_start_matches("./"))?;
+        let normalised = named_record_path(path)?;
         self.docs
             .iter()
             .find(|doc| doc.rel == Path::new(&normalised))
@@ -846,6 +846,16 @@ impl Tree {
                 .with_context(|| format!("rules.md ingest_notes {path:?}")),
         )
     }
+}
+
+/// The [`record_path`] a reader or a setting names, allowing a leading `./`: the one spelling
+/// [`Tree::record`] reads a path in, whether or not a tree holds a record there.
+///
+/// # Errors
+///
+/// Returns an error when `path`, less a leading `./`, is not a record path.
+pub fn named_record_path(path: &str) -> Result<String> {
+    record_path(path.trim_start_matches("./"))
 }
 
 /// Checks the path names a record this tree loads, and returns it in the one spelling the

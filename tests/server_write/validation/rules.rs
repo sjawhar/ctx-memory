@@ -236,6 +236,61 @@ fn a_reviewed_rules_change_during_push_protects_newly_named_notes_after_rebase()
     remove_fixture(&tree)
 }
 
+/// A reviewed rules change can name notes that already exist while the server still serves the
+/// tree from before it. A delete of the notes sent before the follow pass is checked against the
+/// rules page the write pulled, which names them though the delete has removed the record, so it
+/// is refused and the remote keeps them. A delete of another record still lands.
+#[test]
+fn a_delete_sent_before_the_follow_pass_cannot_remove_newly_named_notes() -> Result<()> {
+    let tree = fixture_clone("notes-delete-stale-tree")?;
+    fetch_window(&tree)?;
+    std::fs::create_dir_all(tree.join("notes"))?;
+    std::fs::create_dir_all(tree.join("decisions"))?;
+    std::fs::write(tree.join("notes/ingest.md"), good_record())?;
+    std::fs::write(tree.join("decisions/unrelated.md"), good_record())?;
+    git(&tree, &["add", "-A"])?;
+    commit(&tree, "keep the notes and an unrelated record")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    let bare = remote_of(&tree)?;
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let rules = std::fs::read_to_string(tree.join("rules.md"))?.replacen(
+        "type: rules",
+        "type: rules\ningest_notes: notes/ingest.md",
+        1,
+    );
+    std::fs::write(tree.join("rules.md"), rules)?;
+    git(&tree, &["add", "rules.md"])?;
+    commit(&tree, "name the notes after the server started")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    let named = git(&bare, &["rev-parse", "main"])?;
+    let notes = server.post_as(
+        "ada@example.com",
+        "/v1/records/delete",
+        &json!({"path":"notes/ingest.md","session":"notes-stale-tree"}),
+    )?;
+    let after_notes = git(&bare, &["rev-parse", "main"])?;
+    let kept = git(&bare, &["show", "main:notes/ingest.md"]);
+    let unrelated = server.post_as(
+        "ada@example.com",
+        "/v1/records/delete",
+        &json!({"path":"decisions/unrelated.md","session":"notes-stale-tree"}),
+    )?;
+    let unrelated_gone = git(&bare, &["cat-file", "-e", "main:decisions/unrelated.md"]).is_err();
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(notes.status, 400, "{}", notes.body);
+    assert!(
+        notes.text("error")?.contains("is the tree's ingest notes"),
+        "{}",
+        notes.body
+    );
+    assert_eq!(after_notes, named);
+    assert_eq!(kept?, good_record().trim());
+    assert_eq!(unrelated.status, 200, "{}", unrelated.body);
+    assert!(unrelated_gone);
+    Ok(())
+}
+
 #[test]
 fn a_dot_relative_ingest_notes_path_protects_the_record_it_names() -> Result<()> {
     ingest_notes_guard(false, "./notes/ingest.md")

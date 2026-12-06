@@ -332,12 +332,13 @@ pub(super) fn is_rules_page(path: &str) -> bool {
     path.eq_ignore_ascii_case(RULES_FILE)
 }
 
+/// The record path the rules page names as the ingest notes, whether or not the tree holds a
+/// record there. A write is checked against the served tree, which can be older than the rules
+/// page that names the notes, and against the tree the write leaves, which a delete leaves
+/// without them: so the name alone decides.
 pub(super) fn ingest_notes_path(context: &Context) -> Option<String> {
-    context
-        .tree
-        .ingest_notes()?
-        .ok()
-        .map(|doc| doc.rel.to_string_lossy().into_owned())
+    let named = context.tree.rules()?.front.extra_str("ingest_notes")?;
+    crate::tree::named_record_path(named).ok()
 }
 
 /// One finding for each kind of credential a write carries, in each place the write would
