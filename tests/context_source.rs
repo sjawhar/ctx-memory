@@ -703,3 +703,26 @@ fn github_context_links_cover_item_events_but_not_commits_or_other_schemes() {
         assert_eq!(github_link(pointer), None);
     }
 }
+
+#[test]
+#[ignore = "needs Store::load read_share from feat/fetch-index-kept"]
+fn local_thread_and_context_see_a_window_published_after_the_index_was_built() -> Result<()> {
+    use serde_json::json;
+    let (tree, request) = scoped_fixture("context-late-local-window")?;
+    let before = support::ctx_local(&tree, &["--json","thread","github:example-org/widgets#42"])?;
+    assert_eq!(before.exit_code,0,"{}",before.stderr);
+    let root = tree.parent().context("fixture root")?;
+    let dir = root.join("data/windows/20261025T140000Z-0000");
+    std::fs::create_dir(&dir)?;
+    std::fs::write(dir.join("manifest.json"), json!({"version":1,"window":"20261025T140000Z-0000","generated_at":"2026-10-25T14:00:00Z","window_end":"2026-10-25T14:00:00Z","sources":{},"warnings":[],"exit_status":"ok"}).to_string())?;
+    std::fs::write(dir.join("records.jsonl"), format!("{}\n",json!({"source":"github","record":{"pointer":"github:example-org/widgets#42/comment/44","stream":"github:example-org/widgets","ts":"2026-10-25T14:00:00Z","author":"example-person","text":"see ACME-88","raw":{"author_type":"User"}}})))?;
+    std::fs::write(dir.join("rendered.md"),"# late window\n")?;
+    let after = support::ctx_local(&tree, &["--json","thread","github:example-org/widgets#42"])?;
+    let after_json:Value=serde_json::from_str(&after.stdout)?;
+    let context=support::ctx_local(&tree,&["--json","context","--thread","github:example-org/widgets#42"])?;
+    assert_eq!(context.exit_code,0,"{}",context.stderr);
+    let sent:Value=serde_json::from_str(&std::fs::read_to_string(request)?)?;
+    assert_eq!(after_json.pointer("/data/threads/0/stored_messages"),Some(&json!(2)),"{after_json}; context={sent}");
+    assert!(sent["subjects"].as_array().is_some_and(|subjects| subjects.contains(&json!("ACME-88"))),"{sent}");
+    remove_fixture(&tree)
+}
