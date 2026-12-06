@@ -174,6 +174,11 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
         let Some(id) = conversation.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if is_direct(conversation)
+            && conversation.get("user").and_then(Value::as_str) == Some("USLACKBOT")
+        {
+            continue;
+        }
         listed.insert(id, conversation);
         if discovered(conversation, config) {
             streams.insert(id.to_owned());
@@ -311,12 +316,19 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     }
                     sink(Message::Record(Box::new(record)))?;
                 }
-                ends.push(Message::StreamEnd {
-                    stream: channel.clone(),
-                    status: StreamStatus::Ok,
-                    cursor: Some(end),
-                    error: None,
-                });
+                ends.push(successful_channel_end(channel, end));
+            }
+            Err(error) if unavailable_discovered_channel(&error, channel, config) => {
+                let end = request
+                    .window_end
+                    .to_rfc3339_opts(SecondsFormat::Secs, true);
+                sink(Message::Warning {
+                    stream: Some(channel.clone()),
+                    message: format!(
+                        "{channel}: channel_not_found; skipping discovered conversation"
+                    ),
+                })?;
+                ends.push(successful_channel_end(channel, end));
             }
             Err(error) => {
                 ends.push(Message::StreamEnd {
@@ -349,6 +361,33 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
         sink(end)?;
     }
     Ok(())
+}
+
+fn successful_channel_end(channel: &str, cursor: String) -> Message {
+    Message::StreamEnd {
+        stream: channel.to_owned(),
+        status: StreamStatus::Ok,
+        cursor: Some(cursor),
+        error: None,
+    }
+}
+
+fn unavailable_discovered_channel(
+    error: &anyhow::Error,
+    channel: &str,
+    config: &SlackConfig,
+) -> bool {
+    !config
+        .channels
+        .iter()
+        .any(|configured| configured == channel)
+        && error.chain().any(|cause| {
+            matches!(
+                cause.to_string().as_str(),
+                r#"slack conversations.info: "channel_not_found""#
+                    | r#"slack conversations.history: "channel_not_found""#
+            )
+        })
 }
 
 /// The times one channel's fetch reads between.
@@ -928,12 +967,12 @@ impl<'r> Names<'r> {
     }
 
     /// The label of a conversation this run reads: `@` and the other person's name for a
-    /// direct message, else `#` and the channel's name, or its id when Slack gives no name. A
-    /// failed lookup fails the conversation's read, as it always has.
+    /// direct message, else `#` and the channel's name, or its id when Slack gives no name.
     fn channel_label<C: SlackApi + ?Sized>(&mut self, api: &C, channel: &str) -> Result<String> {
         self.look_up_channel(api, channel);
         if let Some(error) = self.failed.get(channel) {
-            bail!("reading Slack channel {channel}: {error}");
+            return Err(anyhow::anyhow!(error.clone()))
+                .with_context(|| format!("reading Slack channel {channel}"));
         }
         if let Some(person) = self.counterpart.get(channel).cloned() {
             self.look_up_user(api, &person);

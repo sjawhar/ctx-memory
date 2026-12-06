@@ -88,6 +88,7 @@ pub(super) struct FakeSlackApi {
     pub(super) user_calls: RefCell<Vec<String>>,
     /// Channels whose `conversations.info` call fails, with the Slack error it fails with.
     pub(super) channel_errors: BTreeMap<String, String>,
+    pub(super) history_errors: BTreeMap<String, String>,
     /// Every channel the fetch or resolve asked `conversations.info` about, in order.
     pub(super) channel_calls: RefCell<Vec<String>>,
     pub(super) reply_calls: RefCell<Vec<(String, String)>>,
@@ -116,6 +117,9 @@ impl SlackApi for FakeSlackApi {
         self.history_calls
             .borrow_mut()
             .push((channel.to_owned(), oldest, latest));
+        if let Some(error) = self.history_errors.get(channel) {
+            bail!("slack conversations.history: {error:?}");
+        }
         if let Some(path) = &self.corrupt_index {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;

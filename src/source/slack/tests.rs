@@ -5,3 +5,4 @@ mod excluded;
 mod fetch;
 mod fixtures;
 mod records;
+mod unavailable;
