@@ -95,12 +95,15 @@ fn is_absent_channel(error: &str) -> bool {
 pub(super) fn run_fetch(
     request: &FetchRequest,
     config: &SlackConfig,
-    api: &str,
+    api: Option<&str>,
     auth: &dyn SlackAuth,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let token = auth.access_token()?;
-    fetch_pipeline(request, config, &SlackClient::with_api(&token, api), sink)
+    match api {
+        Some(api) => fetch_pipeline(request, config, &SlackClient::with_api(&token, api), sink),
+        None => fetch_pipeline(request, config, &SlackClient::new(&token), sink),
+    }
 }
 
 fn fetch_pipeline<C: SlackApi + ?Sized>(
