@@ -38,10 +38,11 @@
 # MAINTENANCE_PASSES names runs, so no argument can name a file.
 #
 # The exit status says whether the work finished (docs/deployment.md, "What the exit status
-# means"). 0 is a cycle with no pending window, or a session that omp reports as a success and that
-# ended on its model's final answer; a cycle's must also have written a record if it moved the
-# marker past a window that held new messages or recorded a page of one, unless the move itself
-# declared that the window needed no record (`ctx marker advance <window> --no-records
+# means"). 0 is a start that found its role's lease held by another run, which it names on a
+# `lease:` line, a cycle with no pending window, or a session that omp reports as a success and
+# that ended on its model's final answer; a cycle's must also have written a record if it moved
+# the marker past a window that held new messages or recorded a page of one, unless the move
+# itself declared that the window needed no record (`ctx marker advance <window> --no-records
 # <reason>`), and a maintenance pass's must also end with its completion line and leave the
 # marker and its page where they were.
 # Anything else is non-zero, with a `run-cycle:` line that says why, a session its time limit
@@ -96,6 +97,13 @@
 #                        letter or digit, not ending in -retry, at most 122 characters. Unset or
 #                        empty, the name is CLOUD_RUN_EXECUTION, which Cloud Run gives each
 #                        execution
+#   CTX_LEASE_BUCKET     the Cloud Storage bucket of the run's lease (`ctx lease run`). Optional
+#                        on a machine that runs one copy; on Cloud Run (CLOUD_RUN_JOB set) the
+#                        runner does not start without it
+#   CTX_RUNNER_ROOT      optional: the directory of the session's policy.yml and ctx-record.ts,
+#                        by absolute path, /opt/ctx-memory when unset. Neither the directory,
+#                        those files nor a directory above them may be ctx-agent's or writable by
+#                        group or others, or no session runs
 set -eu
 
 refuse() {
@@ -185,6 +193,33 @@ case "$#:${1:-}" in
 *) refuse "usage: run-cycle.sh [maintain <pass>], where <pass> is one of: $MAINTENANCE_PASSES" ;;
 esac
 
+# One run of each role at a time. Cloud Scheduler starts the job on its schedule whether or not
+# the last execution has ended, and two cycles at once would each hand the same windows to a
+# session. So the script runs itself again under `ctx lease run`, which holds the role's lease in
+# CTX_LEASE_BUCKET while it runs: a cycle's role is `ingest`, a pass's `maintain-<pass>`, so a
+# pass never waits on a cycle. A start that finds its role held starts nothing and exits 0, with
+# one `lease:` line naming the holder. CTX_RUN_CYCLE_LEASED tells the copy it starts that the
+# lease is taken. A machine with no lease bucket runs one copy unleased, as `ctx lease run` does;
+# a Cloud Run job has none only by mistake, and does not start.
+if [ -n "$pass" ]; then
+	lease_role="maintain-$pass"
+else
+	lease_role=ingest
+fi
+if [ -z "${CTX_LEASE_BUCKET:-}" ] && [ -n "${CLOUD_RUN_JOB:-}" ]; then
+	refuse "CTX_LEASE_BUCKET must name the lease bucket on Cloud Run: two executions can start at once, and the $lease_role lease keeps one of them the only run"
+fi
+if [ -z "${CTX_RUN_CYCLE_LEASED:-}" ]; then
+	case "$0" in
+	*/*) self="$0" ;;
+	*) self="./$0" ;;
+	esac
+	[ -x "$self" ] || refuse "run-cycle.sh runs itself again under the $lease_role lease, so it must be executable: $0"
+	CTX_RUN_CYCLE_LEASED="$lease_role"
+	export CTX_RUN_CYCLE_LEASED
+	exec ctx lease run "$lease_role" --held-status 0 -- "$self" "$@"
+fi
+
 # The address goes into models.yml as it is, so it must be an http or https origin: a host of
 # letters, digits, dots and hyphens and an optional port of digits, with an optional final slash
 # and nothing else: no user, path, query or character that would end the YAML string or the
@@ -221,6 +256,22 @@ as_agent_user() {
 # the way to it), except a directory that, like /tmp, is root's with the sticky bit, where no one
 # but an entry's owner can remove or rename it. The path is absolute and holds no symbolic link,
 # so the file checked is the file read.
+agent_uid="$(id -u "$AGENT_USER")"
+# Refuses unless neither $1 nor any directory above it is ctx-agent's or writable by group or
+# others, a sticky directory of root's excepted; $2 names the variable the path came from.
+refuse_unless_closed() {
+	closed_path="$1"
+	while :; do
+		if [ -n "$(find "$closed_path" -maxdepth 0 -user "$agent_uid" -print)" ]; then
+			refuse "$AGENT_USER owns $closed_path, on the way to $2"
+		fi
+		if [ -n "$(find "$closed_path" -maxdepth 0 -perm /022 ! \( -type d -user 0 -perm -1000 \) -print)" ]; then
+			refuse "$AGENT_USER can rewrite $closed_path, on the way to $2"
+		fi
+		[ "$closed_path" != / ] || break
+		closed_path="$(dirname "$closed_path")"
+	done
+}
 case "$CTX_MODELS_FILE" in
 /*) ;;
 *) refuse "CTX_MODELS_FILE must be an absolute path: '$CTX_MODELS_FILE'" ;;
@@ -228,18 +279,7 @@ esac
 [ -f "$CTX_MODELS_FILE" ] || refuse "CTX_MODELS_FILE must name a file: '$CTX_MODELS_FILE'"
 [ "$(readlink -f -- "$CTX_MODELS_FILE")" = "$CTX_MODELS_FILE" ] ||
 	refuse "CTX_MODELS_FILE must name its file with no symbolic link, '.', '..' or repeated '/': '$CTX_MODELS_FILE'"
-agent_uid="$(id -u "$AGENT_USER")"
-models_path="$CTX_MODELS_FILE"
-while :; do
-	if [ -n "$(find "$models_path" -maxdepth 0 -user "$agent_uid" -print)" ]; then
-		refuse "$AGENT_USER owns $models_path, on the way to CTX_MODELS_FILE"
-	fi
-	if [ -n "$(find "$models_path" -maxdepth 0 -perm /022 ! \( -type d -user 0 -perm -1000 \) -print)" ]; then
-		refuse "$AGENT_USER can rewrite $models_path, on the way to CTX_MODELS_FILE"
-	fi
-	[ "$models_path" != / ] || break
-	models_path="$(dirname "$models_path")"
-done
+refuse_unless_closed "$CTX_MODELS_FILE" CTX_MODELS_FILE
 # What the file says, past its comment lines, must hold the two lines the guarantees above rest
 # on, and nothing that would undo them: one address, the placeholder, so no provider, model or
 # override sends a call anywhere but CTX_MODEL_BASE_URL; and one key, read from KEY_FILE, which
@@ -256,6 +296,26 @@ if [ "$(printf '%s\n' "$models_text" | grep -c -e "apiKey[\"']*[[:space:]]*:" -e
 	! printf '%s\n' "$models_text" | grep -qxF "    apiKey: \"!cat $KEY_FILE\""; then
 	refuse "CTX_MODELS_FILE must take its one apiKey from the key file this script writes, as runner/models.example.yml does, and name that file nowhere else: $CTX_MODELS_FILE"
 fi
+
+# The session's policy and record tools, which omp loads before the session's first turn, come
+# from the directory CTX_RUNNER_ROOT names, /opt/ctx-memory in the image; one image can then hold
+# two releases' runners, each with its own. They bound what every later session may do, so they
+# are closed to the session as the provider file is: both files, the directory and every
+# directory above it, on an absolute path with no symbolic link.
+runner_root="${CTX_RUNNER_ROOT:-/opt/ctx-memory}"
+case "$runner_root" in
+/*) ;;
+*) refuse "CTX_RUNNER_ROOT must be an absolute path: '$runner_root'" ;;
+esac
+[ -d "$runner_root" ] || refuse "CTX_RUNNER_ROOT must name a directory: '$runner_root'"
+[ "$(readlink -f -- "$runner_root")" = "$runner_root" ] ||
+	refuse "CTX_RUNNER_ROOT must name its directory with no symbolic link, '.', '..' or repeated '/': '$runner_root'"
+for runner_file in policy.yml ctx-record.ts; do
+	if [ ! -f "$runner_root/$runner_file" ] || [ -L "$runner_root/$runner_file" ]; then
+		refuse "CTX_RUNNER_ROOT must hold $runner_file as a file of its own: '$runner_root'"
+	fi
+	refuse_unless_closed "$runner_root/$runner_file" CTX_RUNNER_ROOT
+done
 
 # Every request this execution sends the server, from the pending read below to the session's
 # last write, names its session in the server's request log, and every record the session writes
@@ -1021,7 +1081,7 @@ summarize_events() {
 # writes a file: omp's own state under HOME (agent.db, whose stored keys may be `!commands` it
 # runs) is the session's user's, and omp's approval rules cannot keep a write tool to a directory
 # (tools/approval.ts:366-408 at the pinned release), so the session gets no write tool at all.
-# --trusted-extension loads runner/ctx-record.ts from root's /opt/ctx-memory, and no other
+# --trusted-extension loads runner/ctx-record.ts from root's CTX_RUNNER_ROOT, and no other
 # extension: its two tools hand records to `ctx record put` on standard input, or a path to
 # `ctx record rm`, with no shell, and they are the cycle's only writes.
 # --no-lsp: without it, the first write or edit that checks a file reads a language-server
@@ -1054,9 +1114,9 @@ run_session() {
 		--mode json \
 		--no-title \
 		--approval-mode write \
-		--config /opt/ctx-memory/policy.yml \
+		--config "$runner_root/policy.yml" \
 		--tools bash,read,grep,glob,todo,ctx_record_put,ctx_record_rm \
-		--trusted-extension /opt/ctx-memory/ctx-record.ts \
+		--trusted-extension "$runner_root/ctx-record.ts" \
 		--no-lsp \
 		--model "$CTX_MODEL" \
 		--session-dir "$session_dir" \

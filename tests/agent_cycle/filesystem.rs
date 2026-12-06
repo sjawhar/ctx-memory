@@ -14,7 +14,8 @@ use crate::outcome::{answer, wrote};
 /// Stand-ins for what `run-cycle.sh` calls, so the script runs on a machine without the
 /// image: `ctx` reports one pending window and `omp` records that it was started. The model
 /// provider file is the runner's example, in a directory closed to the session's user, as an
-/// image installs its own.
+/// image installs its own, and so are the policy and the record tools, in the directory
+/// `CTX_RUNNER_ROOT` names.
 struct CycleRig {
     root: PathBuf,
     bin: PathBuf,
@@ -56,6 +57,7 @@ impl CycleRig {
         std::fs::write(&models, runner("models.example.yml")?)?;
         std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o444))?;
         std::fs::set_permissions(root.join("opt"), std::fs::Permissions::from_mode(0o555))?;
+        make_runner_root(&root.join("runner"))?;
         let omp_log = root.join("omp-started");
         write_ctx(
             &bin,
@@ -186,9 +188,13 @@ impl CycleRig {
             .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
             .env("CTX_MODELS_FILE", &self.models)
             .env("CTX_MODEL", EXAMPLE_MODEL)
+            .env("CTX_RUNNER_ROOT", self.root.join("runner"))
             .env("ANTHROPIC_API_KEY", "not-a-key")
             .env("CTX_EXECUTION", "ctx-agent-test-1")
             .env_remove("CLOUD_RUN_EXECUTION")
+            .env_remove("CLOUD_RUN_JOB")
+            .env_remove("CTX_LEASE_BUCKET")
+            .env_remove("CTX_RUN_CYCLE_LEASED")
             .env("XDG_DATA_HOME", self.xdg("data"))
             .env("XDG_STATE_HOME", self.xdg("state"))
             .env("XDG_CACHE_HOME", self.xdg("cache"));
@@ -258,7 +264,8 @@ impl CycleRig {
             &format!("KEY_FILE='{}'", key_file.display()),
         );
         let copy = self.root.join("run-cycle.sh");
-        std::fs::write(&copy, script)?;
+        // Executable, as the image installs it: the runner runs itself again under its lease.
+        write_executable(&copy, &script)?;
         // The provider file names the key file the runner writes, so it moves with it.
         self.replace_models(
             &runner("models.example.yml")?
@@ -318,18 +325,52 @@ fn protocol_answer(client: u32, server: u32) -> String {
 /// Writes `script` to `bin` as the `ctx` stand-in, answering `ctx protocol` before anything in
 /// it as a server and a client of one release do, so a stand-in written for what the runner
 /// does after its check of the protocol versions gets there. That call is not one `script`
-/// records.
+/// records, and neither is `ctx lease run` ([`leased_stand_in`]).
 fn write_ctx(bin: &std::path::Path, script: &str) -> Result<()> {
     let (shebang, rest) = script
         .split_once('\n')
         .context("a ctx stand-in starts with its #! line")?;
     write_executable(
         &bin.join("ctx"),
-        &format!(
-            "{shebang}\nif [ \"$1\" = protocol ]; then printf '%s\\n' '{}'; exit 0; fi\n{rest}",
-            protocol_answer(1, 1)
-        ),
+        &leased_stand_in(
+            bin,
+            &format!(
+                "{shebang}\nif [ \"$1\" = protocol ]; then printf '%s\\n' '{}'; exit 0; fi\n{rest}",
+                protocol_answer(1, 1)
+            ),
+        )?,
     )
+}
+
+/// `script`, a `ctx` stand-in in `bin`, that first answers `ctx lease run <role> … -- <command…>`
+/// the way the real one does when it takes the lease: it notes `<role>` in `lease-roles` beside
+/// `bin`, one line a run, and runs the command in its place.
+fn leased_stand_in(bin: &std::path::Path, script: &str) -> Result<String> {
+    let (shebang, rest) = script
+        .split_once('\n')
+        .context("a ctx stand-in starts with its #! line")?;
+    let roles = bin
+        .parent()
+        .context("the stand-ins' directory has a parent")?
+        .join("lease-roles");
+    Ok(format!(
+        "{shebang}\nif [ \"$1\" = lease ] && [ \"$2\" = run ]; then\n\
+         printf '%s\\n' \"$3\" >> '{}'\n\
+         while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\nfi\n{rest}",
+        roles.display()
+    ))
+}
+
+/// Copies the runner's `policy.yml` and `ctx-record.ts` into `dir`, closed to writes as the image
+/// keeps `/opt/ctx-memory`, for `CTX_RUNNER_ROOT` to name.
+fn make_runner_root(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for file in ["policy.yml", "ctx-record.ts"] {
+        std::fs::write(dir.join(file), runner(file)?)?;
+        std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o444))?;
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))?;
+    Ok(())
 }
 
 fn assert_refused(rig: &CycleRig, output: &std::process::Output, reason: &str) -> Result<()> {
@@ -642,6 +683,7 @@ fn the_cycle_refuses_a_session_user_that_can_write_the_share() -> Result<()> {
 
 /// The session's transcript is the record of what it did; the script stays to give it back
 /// to root once omp exits, rather than handing its process to omp, and seals it however it exits.
+/// Its one `exec` runs the script itself again under its lease, before anything else is done.
 #[test]
 fn the_cycle_seals_its_transcript_after_the_session() -> Result<()> {
     let script = runner("run-cycle.sh")?;
@@ -650,9 +692,14 @@ fn the_cycle_seals_its_transcript_after_the_session() -> Result<()> {
         .map(str::trim)
         .filter(|line| !line.starts_with('#'))
         .collect();
+    let execs: Vec<&&str> = code
+        .iter()
+        .filter(|line| line.starts_with("exec "))
+        .collect();
     ensure!(
-        !code.iter().any(|line| line.starts_with("exec ")),
-        "run-cycle.sh still execs, so nothing runs after the session to seal its transcript"
+        execs == [&"exec ctx lease run \"$lease_role\" --held-status 0 -- \"$self\" \"$@\""],
+        "run-cycle.sh execs something other than itself under its lease, so nothing may run \
+         after the session to seal its transcript: {execs:?}"
     );
     ensure!(
         script_function("seal_session")?.contains("chown -R 0:0 \"$1\""),
@@ -1044,14 +1091,17 @@ fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Re
     let status = rig.root.join("protocol-status");
     write_executable(
         &rig.bin.join("ctx"),
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
-             if [ \"$1\" = protocol ]; then cat '{answer}'; exit \"$(cat '{status}')\"; fi\n\
-             printf '%s\\n' '{{\"ok\":true,\"data\":{{\"windows\":[]}}}}'\n",
-            calls = calls.display(),
-            answer = answer.display(),
-            status = status.display()
-        ),
+        &leased_stand_in(
+            &rig.bin,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
+                 if [ \"$1\" = protocol ]; then cat '{answer}'; exit \"$(cat '{status}')\"; fi\n\
+                 printf '%s\\n' '{{\"ok\":true,\"data\":{{\"windows\":[]}}}}'\n",
+                calls = calls.display(),
+                answer = answer.display(),
+                status = status.display()
+            ),
+        )?,
     )?;
     let run = |said: &str, code: u8| -> Result<(std::process::Output, String)> {
         std::fs::write(&answer, format!("{said}\n"))?;
@@ -1148,6 +1198,142 @@ fn the_runner_refuses_a_window_cap_that_is_not_a_positive_number() -> Result<()>
     }
     rig.remove()?;
     result
+}
+
+/// One run of each role at a time: the runner runs itself again under `ctx lease run`, a cycle
+/// under the `ingest` lease and a maintenance pass under `maintain-<pass>`, so a pass never waits
+/// on a cycle and two copies of either never run at once.
+#[test]
+fn the_runner_runs_under_the_ingest_lease_and_a_pass_under_its_own() -> Result<()> {
+    let rig = CycleRig::new("lease-roles")?;
+    rig.pretend_root()?;
+    rig.nothing_pending()?;
+    let cycle = rig.run()?;
+    let pass = rig
+        .command()?
+        .args(["maintain", "waiting-on"])
+        .output()
+        .context("running run-cycle.sh maintain waiting-on")?;
+    let roles = std::fs::read_to_string(rig.root.join("lease-roles")).unwrap_or_default();
+    rig.remove()?;
+    ensure!(
+        roles == "ingest\nmaintain-waiting-on\n",
+        "the cycle and the pass did not each take their own lease: {roles:?}; cycle: {}; pass: {}",
+        String::from_utf8_lossy(&cycle.stderr),
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    ensure!(
+        cycle.status.success(),
+        "the leased cycle with nothing pending did not stop cleanly: {}",
+        String::from_utf8_lossy(&cycle.stderr)
+    );
+    Ok(())
+}
+
+/// The session's policy and record tools are the ones in the directory `CTX_RUNNER_ROOT` names,
+/// so one image can hold two releases' runners, each loading its own.
+#[test]
+fn the_runner_takes_its_policy_and_record_tools_from_ctx_runner_root() -> Result<()> {
+    let rig = CycleRig::new("runner-root")?;
+    rig.pretend_root()?;
+    let other = rig.root.join("opt2");
+    make_runner_root(&other)?;
+    let other_text = other.to_str().context("the scratch path is not UTF-8")?;
+    let output = rig.run_through_the_session_with(
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}' ;;\n\
+         *) printf '%s\\n' '{\"ok\":true}' ;;\nesac\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            rig.omp_log.display()
+        ),
+        &[("CTX_RUNNER_ROOT", other_text)],
+    )?;
+    let omp_args = std::fs::read_to_string(&rig.omp_log).unwrap_or_default();
+    rig.remove()?;
+    ensure!(
+        omp_args.contains(&format!("--config {other_text}/policy.yml "))
+            && omp_args.contains(&format!("--trusted-extension {other_text}/ctx-record.ts ")),
+        "omp was not started with the policy and record tools of {other_text}: {omp_args:?}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// `CTX_RUNNER_ROOT` names what the session loads before it runs, so the session must not be
+/// able to change it for the next one: like the provider file, the directory, the two files in
+/// it and every directory above them are closed to the session's user, and the path is absolute
+/// and holds no symbolic link, so the files checked are the files loaded.
+#[test]
+fn the_runner_refuses_a_runner_root_the_session_user_can_change() -> Result<()> {
+    let rig = CycleRig::new("runner-root-writable")?;
+    rig.pretend_root()?;
+    let runner_root = rig.root.join("runner");
+    let set_mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    set_mode(&runner_root, 0o775)?;
+    let group_writable = rig.run()?;
+    set_mode(&runner_root, 0o555)?;
+    set_mode(&runner_root.join("policy.yml"), 0o664)?;
+    let policy_writable = rig.run()?;
+    set_mode(&runner_root.join("policy.yml"), 0o444)?;
+    let relative = rig.command()?.env("CTX_RUNNER_ROOT", "runner").output()?;
+    let link = rig.root.join("runner-link");
+    std::os::unix::fs::symlink(&runner_root, &link)?;
+    let linked = rig.command()?.env("CTX_RUNNER_ROOT", &link).output()?;
+    let result = assert_refused(&rig, &group_writable, "on the way to CTX_RUNNER_ROOT")
+        .context("a group-writable CTX_RUNNER_ROOT")
+        .and_then(|()| {
+            assert_refused(&rig, &policy_writable, "on the way to CTX_RUNNER_ROOT")
+                .context("a group-writable policy.yml")
+        })
+        .and_then(|()| {
+            assert_refused(&rig, &relative, "CTX_RUNNER_ROOT must be an absolute path")
+                .context("a relative CTX_RUNNER_ROOT")
+        })
+        .and_then(|()| {
+            assert_refused(&rig, &linked, "with no symbolic link")
+                .context("a CTX_RUNNER_ROOT through a symbolic link")
+        });
+    rig.remove()?;
+    result
+}
+
+/// Cloud Run can start two executions of one job at once, and only the lease keeps one of them
+/// the only run, so on Cloud Run the runner does not start without a lease bucket. With one it
+/// takes its lease.
+#[test]
+fn the_runner_refuses_cloud_run_without_a_lease_bucket() -> Result<()> {
+    let rig = CycleRig::new("lease-cloud-run")?;
+    rig.pretend_root()?;
+    rig.nothing_pending()?;
+    let output = rig
+        .command()?
+        .env("CLOUD_RUN_JOB", "ctx-agent")
+        .output()
+        .context("running run-cycle.sh on Cloud Run with no lease bucket")?;
+    let roles_unleased = rig.root.join("lease-roles").exists();
+    let leased = rig
+        .command()?
+        .env("CLOUD_RUN_JOB", "ctx-agent")
+        .env("CTX_LEASE_BUCKET", "example-leases")
+        .output()
+        .context("running run-cycle.sh on Cloud Run with a lease bucket")?;
+    let roles = std::fs::read_to_string(rig.root.join("lease-roles")).unwrap_or_default();
+    let result = assert_refused(&rig, &output, "CTX_LEASE_BUCKET");
+    rig.remove()?;
+    result?;
+    ensure!(
+        !roles_unleased,
+        "the runner took a lease with no lease bucket"
+    );
+    ensure!(
+        leased.status.success() && roles == "ingest\n",
+        "the runner with a lease bucket did not take the ingest lease: {roles:?}; {}",
+        String::from_utf8_lossy(&leased.stderr)
+    );
+    Ok(())
 }
 
 /// The execution's name is `CTX_EXECUTION`, which any platform can set, or, when that is unset

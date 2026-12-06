@@ -90,7 +90,7 @@ fn the_cycle_approves_no_tool_call_by_itself() -> Result<()> {
         "the cycle does not name the approval mode its session runs under"
     );
     assert!(
-        script.contains("--config /opt/ctx-memory/policy.yml"),
+        script.contains("--config \"$runner_root/policy.yml\""),
         "the cycle does not load the policy that bounds its shell"
     );
     Ok(())

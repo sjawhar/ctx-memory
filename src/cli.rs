@@ -189,6 +189,11 @@ pub enum Command {
         #[command(subcommand)]
         command: SlackCommand,
     },
+    /// Hold a role's lease while a program runs.
+    Lease {
+        #[command(subcommand)]
+        command: LeaseCommand,
+    },
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
@@ -232,6 +237,25 @@ pub struct FetchArgs {
 pub enum SlackCommand {
     /// Sign in through the browser and save the Slack credential.
     Login,
+}
+
+#[derive(Subcommand)]
+pub enum LeaseCommand {
+    /// Run a program while this copy holds the lease of `role`, in the bucket
+    /// `CTX_LEASE_BUCKET` names (with no bucket the program runs with no lease). Signals that
+    /// stop a job are passed on to the program, and a program whose lease is lost is stopped.
+    /// Exits with the program's status, 128 plus the signal that ended it, `--held-status` when
+    /// another copy holds the lease, or 1 when the lease cannot be taken or is lost.
+    Run {
+        /// The role: a lowercase letter, then lowercase letters, digits and '-'.
+        role: String,
+        /// The status to exit with, starting nothing, when another copy holds the lease.
+        #[arg(long, value_name = "N", default_value_t = 3)]
+        held_status: u8,
+        /// The program and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "PROGRAM")]
+        program: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -377,6 +401,9 @@ impl Command {
             Self::Slack {
                 command: SlackCommand::Login,
             } => "slack login".to_owned(),
+            Self::Lease {
+                command: LeaseCommand::Run { .. },
+            } => "lease run".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
             Self::Protocol => "protocol".to_owned(),
             Self::External(arguments) => arguments
@@ -472,6 +499,8 @@ impl Command {
             | Self::Cursor { .. }
             | Self::State { .. }
             | Self::Slack { .. }
+            // `lease run` takes a lease and runs a program on this machine.
+            | Self::Lease { .. }
             | Self::Serve(_)
             // What an external subcommand does is its own business.
             | Self::External(_) => Remote::Local,
@@ -681,6 +710,19 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return slack_login::run(sink, cli.json);
     }
 
+    // `lease run` takes a lease and runs a program; it loads no tree and reaches no server.
+    if let Command::Lease {
+        command:
+            LeaseCommand::Run {
+                role,
+                held_status,
+                program,
+            },
+    } = &cli.command
+    {
+        return lease::run(role, *held_status, program).map(Outcome::Code);
+    }
+
     if let Some(outcome) = remote::run(cli, sink)? {
         return Ok(outcome);
     }
@@ -843,6 +885,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Slack { .. } => Err(anyhow!(
             "slack login is dispatched before the tree commands"
         )),
+        Command::Lease { .. } => Err(anyhow!("lease run is dispatched before the tree commands")),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
         Command::External(_) => Err(anyhow!("external command dispatch failed")),

@@ -50,8 +50,8 @@ fn cycle_omp_arguments(policy: &Path, session_dir: &Path, prompt: &str) -> Resul
         .unwrap_or_default()
         .iter()
         .map(|word| match *word {
-            "/opt/ctx-memory/policy.yml" => Ok(policy.display().to_string()),
-            "/opt/ctx-memory/ctx-record.ts" => {
+            "\"$runner_root/policy.yml\"" => Ok(policy.display().to_string()),
+            "\"$runner_root/ctx-record.ts\"" => {
                 Ok(repo().join("runner/ctx-record.ts").display().to_string())
             }
             "\"$session_dir\"" => Ok(session_dir.display().to_string()),
