@@ -15,8 +15,8 @@ page: the window's `page.worked` oldest messages are done already, this page end
 1. Work the page as you would a window: read the records of the messages the delta lists, by
    their pointers, a few at a time, then write and verify their records.
 2. Give each pointer of the page's `listed_pointers` a disposition in your last line, as the
-   ingest skill's "Dispositions" section says, and end the cycle. Do not read the next page in
-   this cycle.
+   `skill://ctx-memory-ingest/references/dispositions.md` says, and end the windows-mode
+   procedure. Do not read the next page in this cycle.
 
 Once the session has ended, the runner records the page when each of its messages has a
 disposition, and the next cycle's `ctx pending` lists the next page; after the window's last

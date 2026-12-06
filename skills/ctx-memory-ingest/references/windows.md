@@ -1,0 +1,53 @@
+# Per-cycle procedure for windows mode
+
+1. Run `ctx rules --json` (the rules page and record schemas). When `data.ingest_notes`
+   is set, read that path with `ctx record show <path>`. Run `ctx pending --json`.
+2. Handle every window it lists, oldest first; with a window cap, add `--limit <N>`. When it
+   lists none, say so and stop. Report a stream error to whoever runs the cycle, and in the
+   cycle log of step 7 if there is one. A window with zero `new_messages` has nothing to
+   record and nothing to report: the runner passes it. When every window this cycle holds is
+   empty, report that it found nothing new.
+3. Read each window's `dir`: `manifest.json`, `records.jsonl` (one message per line, with
+   its `pointer`, `thread`, `ts`, `author` and `text`), `rendered.md` and `delta.md` (the
+   records each new message touches; update, supersede or close those instead of minting).
+   Work only from the messages `ctx pending` lists, and read `records.jsonl` by their
+   pointers, a few at a time, never whole.
+4. When a window holds a meeting (notes, transcript or calendar event), read
+   `skill://ctx-memory-ingest/references/meetings.md` before you write its records.
+5. Cite each message by the `pointer` of its line in `records.jsonl`, copied exactly (a
+   commit's whole 40-character SHA, for example), or the line's `thread` pointer for a record
+   about a whole thread. Do not copy raw messages into the tree.
+6. Extract decisions, commitments, questions, metrics and entities, each with its owner,
+   `waiting_on`, dates, status, a verbatim quote of at most about 20 words, the source
+   pointer and a tier. Before you write the first record, read
+   `skill://ctx-memory-ingest/references/record-rules.md`, and before you mint one, check it
+   against `skill://ctx-memory-ingest/references/not-a-record.md`. Search for the entity,
+   event or open item first (`ctx search`, `ctx dossier`, `ctx open`) and update it when it
+   exists. Link every new record from a parent or index.
+7. Record the cycle in the cycle log the rules page names in its `cycle_log` field, if any,
+   as data only: the window id, the counts, and what was minted, updated and closed, as
+   wikilinks. Do not narrate your reasoning. With no cycle log named, write no record about
+   the cycle.
+8. Verify each new quote against its source with `ctx resolve <pointer>`, adding `--thread`
+   for a thread pointer.
+9. Write with the `ctx_record_put` tool: its `records` list holds each record's tree path and
+   the whole record, frontmatter and body, as `content`. Remove a record with
+   `ctx_record_rm`. Each runs `ctx record put` or `ctx record rm` against the server with no
+   shell. A refused write fails with its findings and changes nothing: fix them and call
+   again. Write a record before the page that links to it, or in the same call; new records
+   that link each other go in one call, which the server commits all or none of.
+10. Once every record is written, run `ctx sweep` for the whole tree, fix each structural
+    finding you can with another write, and report the rest to whoever runs the cycle.
+11. End your last message with the `window-result` line in
+    `skill://ctx-memory-ingest/references/dispositions.md`, which gives
+    every message `ctx pending` listed a disposition. You never move the marker: never run
+    ctx marker advance or ctx marker page. Once the session has ended, the runner moves the
+    marker past each window, or records the page, whose listed messages all have a
+    disposition. Work a window with a `page` as large-windows.md says.
+
+
+## When a cycle fails
+
+The next cycle resumes after the marker: a window this one was partway through is read again,
+and its records are updated, not minted twice. Report a disposition only for a message whose
+records you have written and verified, or that needs none, never to get past a failure.

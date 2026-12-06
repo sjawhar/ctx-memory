@@ -1150,3 +1150,48 @@ fn eligible_counts_every_window_from_one() -> Result<()> {
         .all(|window| window.get("kept") == Some(&serde_json::json!(1))));
     Ok(())
 }
+
+#[test]
+fn starter_schemas_require_an_owner_or_an_owner_note_on_open_records() -> Result<()> {
+    let root = scratch()?;
+    let tree = root.join("starter");
+    let copied = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("starter"))
+        .arg(&tree)
+        .status()?;
+    anyhow::ensure!(copied.success(), "copying the starter tree failed");
+    let rules = std::fs::read_to_string(tree.join("rules.md"))?;
+    std::fs::write(tree.join("rules.md"), format!("{rules}\n[[questions/q]]\n"))?;
+    let mut outputs = Vec::new();
+    for (status, extra, wanted, field) in [
+        ("open", "", 1, "owner"),
+        ("open", "owner: unassigned\n", 1, "owner_note"),
+        (
+            "open",
+            "owner: unassigned\nowner_note: the thread names no one\n",
+            0,
+            "",
+        ),
+        ("answered", "", 0, ""),
+        (
+            "superseded",
+            "superseded_by: questions/source-coverage.md\n",
+            0,
+            "",
+        ),
+    ] {
+        std::fs::write(tree.join("questions/q.md"),format!("---\ntype: question\nstatus: {status}\nquestion: Who owns the work?\nrevisit_by: 2027-01-22\ntier: 3\nquote: Who owns the work?\nsource: example-person discussion\n{extra}---\n# Ownership\n"))?;
+        let output = binary().arg("--memory").arg(&tree).arg("sweep").output()?;
+        outputs.push((output, wanted, field));
+    }
+    remove_scratch(&root)?;
+    for (output, wanted, field) in outputs {
+        let text = String::from_utf8(output.stdout)?;
+        assert_eq!(output.status.code(), Some(wanted), "{text}");
+        if !field.is_empty() {
+            assert!(text.contains(field), "{text}");
+        }
+    }
+    Ok(())
+}

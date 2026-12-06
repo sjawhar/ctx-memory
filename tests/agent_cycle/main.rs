@@ -8,4 +8,5 @@ mod ledger;
 mod live_session;
 mod outcome;
 mod policy;
+mod thread_notes;
 mod threads;

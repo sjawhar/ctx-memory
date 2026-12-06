@@ -3147,3 +3147,79 @@ jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"as
     );
     rig.remove()
 }
+
+#[test]
+fn the_whole_runner_acknowledges_a_handoff_before_passing_its_real_window() -> Result<()> {
+    for acknowledge in [true, false] {
+        let rig = CycleRig::new("thread-whole-handoff")?;
+        rig.pretend_root()?;
+        let window = real_tree(&rig, 2, 500)?;
+        std::fs::create_dir_all(rig.root.join("tree/decisions"))?;
+        std::fs::write(rig.root.join("tree/decisions/renewal.md"),
+            "---\ntype: question\nstatus: open\n---\n# Earlier item\nThe messages' information is already recorded here.\n")?;
+        let omp = r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+case "$dir" in
+*x)
+    if [ "$TEST_ACK" = yes ]; then
+        result=$(jq -c '{applied:[],declined:[.notes[]|{thread,record,pointer,for,reason:"already-recorded"}]}' "$dir.round.json")
+    else result='{"applied":[],"declined":[]}'; fi
+    text=$(printf 'cross-thread-result %s\ncross-thread step complete' "$result") ;;
+*)
+    result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{handed_on:"decisions/renewal.md",pointers:.new_pointers}]}],notes:[.threads[]|. as $origin|.new_pointers[]|{thread:$origin.thread_key,record:"decisions/renewal.md",pointer:.,for:.,change:"update"}]}' "$dir.threads.json")
+    text="thread-result $result" ;;
+esac
+jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
+"#;
+        let out = rig.run_through_the_session_with(
+            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+            omp,
+            &[
+                ("CTX_INGEST_MODE", "threads"),
+                ("TEST_ACK", if acknowledge { "yes" } else { "no" }),
+            ],
+        )?;
+        assert_eq!(
+            out.status.success(),
+            acknowledge,
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines = ledger_lines(&rig, &window)
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if acknowledge {
+            assert_ne!(lines, [] as [serde_json::Value; 0]);
+            assert!(lines.iter().all(|line| line
+                .get("session")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.ends_with('x'))));
+            assert!(lines.iter().all(|line| line.get("reason")
+                == Some(&serde_json::json!("handoff-declined:already-recorded"))));
+        } else {
+            assert!(lines.is_empty(), "{lines:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("thread blocked:"));
+        }
+        let shown = Command::new("sh")
+            .arg(rig.root.join("real-ctx"))
+            .args(["--json", "marker", "show"])
+            .env("CTX_DATA_DIR", &rig.data)
+            .output()?;
+        ensure!(
+            shown.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+        let expected = acknowledge.then(|| serde_json::json!(window));
+        assert_eq!(shown.pointer("/data/marker/window"), expected.as_ref());
+        rig.remove()?;
+    }
+    Ok(())
+}
