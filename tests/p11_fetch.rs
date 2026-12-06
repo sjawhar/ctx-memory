@@ -204,7 +204,9 @@ fn data_dir_holds_windows_cursors_and_marker() -> Result<()> {
         (data.join(format!("windows/{window}/manifest.json")), true),
         (data.join("cursors.json"), true),
         (data.join("marker.json"), true),
-        (state.join("example/store.sqlite3"), true),
+        (data.join("fetch-index/index.sqlite3"), true),
+        (state.join("example/fetch-index.sqlite3"), true),
+        (state.join("example/store.sqlite3"), false),
         (state.join("example/windows"), false),
         (state.join("example/cursors.json"), false),
         (state.join("example/marker.json"), false),
@@ -217,6 +219,244 @@ fn data_dir_holds_windows_cursors_and_marker() -> Result<()> {
     for (found, expected, path) in &layout {
         assert_eq!(found, expected, "{} exists", path.display());
     }
+    Ok(())
+}
+
+/// A fetch into the shared data directory `data`, from the state directory `state`, with the
+/// echo knobs `knobs`.
+fn shared_fetch(
+    tree: &Path,
+    state: &Path,
+    data: &Path,
+    window_end: &str,
+    knobs: &[(&str, &str)],
+) -> Result<Output> {
+    let output = command(tree, state)?
+        .env("CTX_DATA_DIR", data)
+        .envs(knobs.iter().copied())
+        .args(["fetch", "--window-end", window_end])
+        .output()
+        .context("running ctx fetch")?;
+    if !output.status.success() {
+        bail!(
+            "ctx fetch exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(output)
+}
+
+/// The lines of a fetch's standard error that start with `ctx fetch: `.
+fn fetch_lines(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("ctx fetch: "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `line` is the fetch's timing line: each phase in seconds, to one decimal.
+fn is_timing(line: &str) -> bool {
+    let Some(phases) = line.strip_prefix("ctx fetch: timing: ") else {
+        return false;
+    };
+    let names = ["index", "sources", "publish", "total"];
+    let parts = phases.split(", ").collect::<Vec<_>>();
+    parts.len() == names.len()
+        && parts.iter().zip(names).all(|(part, name)| {
+            part.strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .and_then(|rest| rest.strip_suffix(" s"))
+                .and_then(|seconds| seconds.split_once('.'))
+                .is_some_and(|(whole, tenths)| {
+                    !whole.is_empty()
+                        && whole.bytes().all(|byte| byte.is_ascii_digit())
+                        && tenths.len() == 1
+                        && tenths.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+/// The warnings of `window`'s manifest in the data directory `data`.
+fn manifest_warnings(data: &Path, window: &str) -> Result<Vec<String>> {
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(data.join(format!("windows/{window}/manifest.json")))
+            .context("reading the window manifest")?,
+    )?;
+    Ok(manifest
+        .get("warnings")
+        .and_then(Value::as_array)
+        .context("the manifest lists its warnings")?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Every fetch job execution starts with an empty state directory. The fetch reads the index
+/// the last one kept on the share, rather than every window, and keeps it again, saying which
+/// it did and how long each phase took.
+#[test]
+fn a_second_fetch_keeps_the_index_and_catches_up_nothing() -> Result<()> {
+    let root = scratch("index-kept")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    let first = shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let kept = data.join("fetch-index/index.sqlite3").is_file();
+    let second = shared_fetch(
+        &tree,
+        &root.join("second"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[],
+    )?;
+    remove_scratch(&root)?;
+    let (first, second) = (fetch_lines(&first), fetch_lines(&second));
+
+    let phase = |lines: &[String], prefix: &str| {
+        lines
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or(usize::MAX)
+    };
+    assert!(
+        first
+            .iter()
+            .any(|line| line == "ctx fetch: index: rebuilt (no kept index), 0 window(s) caught up"),
+        "{first:?}"
+    );
+    assert!(kept, "the first fetch kept no index on the share");
+    assert!(
+        second
+            .iter()
+            .any(|line| line.starts_with("ctx fetch: index: kept, ")
+                && line.ends_with(" bytes, 0 window(s) caught up")),
+        "{second:?}"
+    );
+    for lines in [&first, &second] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("ctx fetch: index kept: ")
+                    && line.ends_with(" bytes")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| is_timing(line)).count(),
+            1,
+            "{lines:?}"
+        );
+        assert!(
+            phase(lines, "ctx fetch: index: ") < phase(lines, "ctx fetch: index kept: ")
+                && phase(lines, "ctx fetch: index kept: ") < phase(lines, "ctx fetch: timing: ")
+                && lines.last().is_some_and(|line| is_timing(line)),
+            "the lines are out of order: {lines:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A kept index can lack a window: the write-back after it failed, or a run before it kept an
+/// older copy. The next fetch reads that window before its sources run, so a message the window
+/// delivered is not new when a source sends it again.
+#[test]
+fn a_kept_index_that_lacks_a_window_catches_it_up_and_still_dedupes() -> Result<()> {
+    let root = scratch("index-lacks-window")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    let kept = data.join("fetch-index/index.sqlite3");
+    let snapshot = root.join("snapshot.sqlite3");
+    shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[("ECHO_VERSION", "v1")],
+    )?;
+    fs::copy(&kept, &snapshot).context("copying the first kept index")?;
+    shared_fetch(
+        &tree,
+        &root.join("second"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[("ECHO_VERSION", "v2")],
+    )?;
+    fs::copy(&snapshot, &kept).context("restoring the first kept index")?;
+    let third = shared_fetch(
+        &tree,
+        &root.join("third"),
+        &data,
+        "2026-10-25T20:00:00Z",
+        &[("ECHO_VERSION", "v2")],
+    )?;
+    let window = window_id(&third)?;
+    let warnings = manifest_warnings(&data, &window)?;
+    let lines = fetch_lines(&third);
+    remove_scratch(&root)?;
+
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("ctx fetch: index: kept, ")
+                && line.ends_with(" bytes, 1 window(s) caught up")),
+        "{lines:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("were delivered again unchanged")),
+        "the window the kept index lacked did not count as delivered: {warnings:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_damaged_kept_index_is_rebuilt() -> Result<()> {
+    let root = scratch("index-damaged")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    fs::write(
+        data.join("fetch-index/index.sqlite3"),
+        b"these bytes are no SQLite database ".repeat(128),
+    )?;
+    let second = shared_fetch(
+        &tree,
+        &root.join("second"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[],
+    )?;
+    let window = window_id(&second)?;
+    let warnings = manifest_warnings(&data, &window)?;
+    let lines = fetch_lines(&second);
+    remove_scratch(&root)?;
+
+    assert!(
+        lines.iter().any(|line| line
+            .starts_with("ctx fetch: index: rebuilt (kept index unreadable")
+            && line.ends_with("), 1 window(s) caught up")),
+        "{lines:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("were delivered again unchanged")),
+        "the rebuilt index forgot what the first window delivered: {warnings:?}"
+    );
     Ok(())
 }
 

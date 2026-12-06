@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -16,6 +17,7 @@ use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta::{self, Delta};
 use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
+use crate::fetch_index::{FetchIndex, Opened};
 use crate::lease::{self, Lease};
 use crate::record::Record;
 use crate::redact::one_line;
@@ -26,7 +28,7 @@ use crate::source::{
     self, FetchRequest, Request as SourceRequest, Session, SourceOutcome, SourceRef, StreamResult,
     StreamStatus,
 };
-use crate::store::{database_bytes, disk_use, Store};
+use crate::store::{self, Store};
 use crate::windows::{
     self, Manifest, SourceManifest, SourcedRecord, Status, StreamManifest, Window,
 };
@@ -51,12 +53,18 @@ pub struct FetchOutcome {
 /// Runs every selected configured source into one complete staged window, then moves the cursor
 /// of every stream that stored its messages.
 ///
+/// The fetch index ([`crate::fetch_index`]) is read from the share before the sources run and
+/// written back once the cursors moved. Its standard error names how the index was found and
+/// whether it was kept, and ends with how long each phase took.
+///
 /// # Errors
 ///
 /// Returns an error when the fetch runs as a Cloud Run job with no lease bucket, another fetch
 /// holds the state lock, state artifacts cannot be persisted, or an invalid selected source is
-/// requested. Source failures are retained in the returned outcome and its manifest.
+/// requested. Source failures are retained in the returned outcome and its manifest. A fetch
+/// index that cannot be written back is said on standard error and fails nothing.
 pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> {
+    let started = Instant::now();
     let (_lock, lease) = become_the_writer(context)?;
     let state = context.state()?;
     let data = context.data()?;
@@ -73,16 +81,13 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     // nothing staged.
     let mut backfills = backfill::load(&data.backfill())?;
     let staged = windows::stage(&data.windows(), options.window_end)?;
-    let store = Store::load(data, state)?;
-    // What the windows this store has not indexed yet delivered — another machine's fetches, or
-    // a window whose indexing failed after it was published — counts as delivered too.
-    store.catch_up(data)?;
-    let disk = index_disk(&context.tree.root, state, &store);
-    eprintln!("ctx fetch: index disk: {disk}");
+    let indexing = Instant::now();
+    let index = open_index(data, state)?;
+    let indexed = indexing.elapsed();
     let writer = Publisher {
         context,
         data,
-        store: &store,
+        index: Some(&index),
         lease: lease.as_ref(),
         exclusion: &exclusion,
         schemes: source::configured_schemes(&context.config.sources)?,
@@ -92,6 +97,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let mut collected = Collected::default();
     let reads = begin_backfills(context, data, options, &mut backfills)?;
 
+    let sourcing = Instant::now();
     for (spec, span) in reads {
         check_lease(lease.as_ref(), &format!("fetching {}", spec.id))?;
         let result = run_source(
@@ -108,11 +114,13 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
             spec,
             result,
             &mut collected,
-            &store,
+            data,
+            &index,
             &exclusion,
             &eligibility,
         )?;
     }
+    let sourced = sourcing.elapsed();
 
     let Collected {
         records,
@@ -136,6 +144,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         replay_of: None,
         replay_cohort: None,
     };
+    let publishing = Instant::now();
     let published = writer.publish(staged, &records, manifest)?;
     // The streams that stored their messages move their own cursors; a failed stream holds only
     // its own, so the next fetch re-reads only what this one did not store.
@@ -145,12 +154,49 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     if backfills.finish(&published.manifest) {
         backfill::write(&data.backfill(), &backfills)?;
     }
+    keep_index(index, data, lease.as_ref());
+    let published_in = publishing.elapsed();
     release_the_lease(lease);
+    eprintln!(
+        "ctx fetch: timing: index {:.1} s, sources {:.1} s, publish {:.1} s, total {:.1} s",
+        indexed.as_secs_f64(),
+        sourced.as_secs_f64(),
+        published_in.as_secs_f64(),
+        started.elapsed().as_secs_f64()
+    );
     Ok(FetchOutcome {
         published,
         errored,
         cursors,
     })
+}
+
+/// Opens the fetch index and reads into it the windows it lacks, saying in one line how the
+/// kept index was found and how many windows it lacked.
+fn open_index(data: &DataDir, state: &StateDir) -> Result<FetchIndex> {
+    let index = FetchIndex::open(data, state)?;
+    // What the windows the kept index has not read delivered — a window whose write-back
+    // failed, or one a run with an older kept index published — counts as delivered too.
+    let caught_up = index.catch_up(data)?;
+    let opened = match index.opened() {
+        Opened::Kept { bytes } => format!("kept, {bytes} bytes"),
+        Opened::Rebuilt { why } => format!("rebuilt ({why})"),
+    };
+    eprintln!("ctx fetch: index: {opened}, {caught_up} window(s) caught up");
+    Ok(index)
+}
+
+/// Writes the fetch index back to the share for the next run, while this copy still holds the
+/// lease, and says in one line whether it did. A run whose index was not kept costs the next
+/// run the reading of the windows the kept index lacks, and nothing else, so it fails nothing.
+fn keep_index(index: FetchIndex, data: &DataDir, lease: Option<&Lease>) {
+    match check_lease(lease, "keeping the fetch index").and_then(|()| index.keep(data)) {
+        Ok(bytes) => eprintln!("ctx fetch: index kept: {bytes} bytes"),
+        Err(error) => eprintln!(
+            "ctx fetch: index not kept: {}",
+            one_line(&format!("{error:#}"))
+        ),
+    }
 }
 
 /// Adds each issue and pull request the windows after the marker name to the watch list of
@@ -189,53 +235,6 @@ fn seed_from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)
     Ok((added, waiting.len()))
 }
 
-/// What the fetch job's disk holds once its index is open, as one line: the bytes of the
-/// clone's files, the bytes of the store with the write-ahead log files beside it, and the
-/// largest of the rebuild's samples of the bytes in use on the store's file system
-/// ([`crate::store::Rebuilt`]), of the bytes it holds. A copy into an existing store is sampled
-/// only before and after it, not while it runs. When the index needed no rebuild, the last
-/// figure is what is in use now. A figure that cannot be read is written as unknown and stops
-/// nothing.
-fn index_disk(clone: &Path, state: &StateDir, store: &Store) -> String {
-    let (peak, rebuilt) = match store.rebuilt() {
-        Some(rebuilt) => (rebuilt.peak, ""),
-        None => (disk_use(state.root()), " (no rebuild)"),
-    };
-    let peak = match peak {
-        Some(peak) => format!("{} of {} bytes", peak.used, peak.total),
-        None => "unknown".to_owned(),
-    };
-    let clone = byte_count(file_bytes(clone).ok());
-    let index = byte_count(database_bytes(&state.store()).ok());
-    format!("clone {clone}, store {index}, peak used {peak}{rebuilt}")
-}
-
-/// A count of bytes as the fetch writes it, or `unknown`.
-fn byte_count(count: Option<u64>) -> String {
-    match count {
-        Some(count) => format!("{count} bytes"),
-        None => "unknown".to_owned(),
-    }
-}
-
-/// The bytes of the regular files under `directory`. No symbolic link is followed.
-fn file_bytes(directory: &Path) -> std::io::Result<u64> {
-    let mut total = 0;
-    let mut pending = vec![directory.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        for entry in fs::read_dir(&next)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file() {
-                total += entry.metadata()?.len();
-            }
-        }
-    }
-    Ok(total)
-}
-
 /// A window this process published: its manifest and its delta.
 #[derive(Debug)]
 pub struct Published {
@@ -248,7 +247,8 @@ pub struct Published {
 struct Publisher<'a> {
     context: &'a Context,
     data: &'a DataDir,
-    store: &'a Store,
+    /// The fetch index a fetch notes each window it publishes in; a replay keeps none.
+    index: Option<&'a FetchIndex>,
     lease: Option<&'a Lease>,
     exclusion: &'a Exclusion,
     schemes: crate::pointer::Schemes,
@@ -257,7 +257,7 @@ struct Publisher<'a> {
 
 impl Publisher<'_> {
     /// Writes `records` and `manifest` into `staged`, computes and writes its delta against the
-    /// window before it, publishes the window and indexes it in the store.
+    /// window before it, publishes the window and notes what it delivered in the fetch index.
     fn publish(
         &self,
         staged: Window,
@@ -284,11 +284,13 @@ impl Publisher<'_> {
         // the lease; a copy that lost it publishes nothing, so the window stays staged.
         check_lease(self.lease, "publishing the window")?;
         let window = windows::complete(staged, &self.data.windows())?;
-        // The store learns what this window delivered only once the window is published: a
-        // message whose delivered version the store holds is one no later fetch delivers as new,
-        // so a run that stopped before publishing must leave nothing there. A store write that
-        // fails here leaves the window unindexed, and the next fetch indexes it first.
-        self.store.index_window(&window)?;
+        // The index learns what this window delivered only once the window is published: a
+        // message whose delivered version the index holds is one no later fetch delivers as new,
+        // so a run that stopped before publishing must leave nothing there. An index write that
+        // fails here leaves the window unread, and the next fetch reads it first.
+        if let Some(index) = self.index {
+            index.index_window(&window)?;
+        }
         Ok(Published {
             window,
             manifest,
@@ -413,7 +415,7 @@ pub fn replay(context: &Context, options: &ReplayOptions) -> Result<ReplayOutcom
     let writer = Publisher {
         context,
         data,
-        store: &store,
+        index: None,
         lease: lease.as_ref(),
         exclusion: &exclusion,
         schemes: source::configured_schemes(&context.config.sources)?,
@@ -754,7 +756,8 @@ fn collect_source_result(
     spec: &SourceConfig,
     result: SourceRun,
     collected: &mut Collected,
-    store: &Store,
+    data: &DataDir,
+    index: &FetchIndex,
     exclusion: &Exclusion,
     eligibility: &Eligibility,
 ) -> Result<()> {
@@ -764,7 +767,7 @@ fn collect_source_result(
         outcome,
     } = result;
     if let Some(verbatim) = outcome.verbatim {
-        store.set_source_verbatim(&spec.id, verbatim)?;
+        store::write_source_verbatim(&data.sources(), &spec.id, verbatim)?;
     }
     let failed = outcome.has_errors();
     let SourceOutcome {
@@ -794,7 +797,7 @@ fn collect_source_result(
             spec.id
         ));
     }
-    let held = store.unchanged(&fetched)?;
+    let held = index.unchanged(&fetched)?;
     let (records, repeated) = window_records(&fetched, &held);
     for (stream, count) in repeated {
         collected.warnings.push(format!(

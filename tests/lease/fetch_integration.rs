@@ -309,9 +309,10 @@ fn a_lease_that_cannot_be_given_back_says_so_in_one_line() -> Result<()> {
                 .any(|line| line.starts_with(form) && line.contains(STORAGE_DOWN)),
             "no `{form}` line carries Cloud Storage's reason: {stderr}"
         );
-        // A fetch also says what its index disk holds, in a line of its own.
+        // A fetch also says how it found and kept its index, and how long it took, each in a
+        // line of its own.
         assert_eq!(
-            stray_lines(output, &[form, "ctx fetch: index disk: "]),
+            stray_lines(output, &[form, "ctx fetch: index", "ctx fetch: timing: "]),
             Vec::<String>::new(),
             "a line was broken: {stderr}"
         );

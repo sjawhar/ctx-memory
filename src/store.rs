@@ -640,23 +640,15 @@ impl Store {
         self.put_all(source, records, fetched_at)
     }
 
-    /// Stores whether a source's records are verbatim, as declared in its protocol hello.
-    ///
-    /// The declaration is written beside the windows as well, so a rebuilt store keeps it and
-    /// `ctx cite verify` still checks that source's quotes. Only the fetch path calls this: it
-    /// writes the shared data directory.
+    /// Stores whether a source's records are verbatim, as declared in its protocol hello, in
+    /// this machine's index and beside the windows ([`write_source_verbatim`]).
     ///
     /// # Errors
     ///
     /// Returns an error when SQLite or the source file cannot be written.
     pub fn set_source_verbatim(&self, source: &str, verbatim: bool) -> Result<()> {
         self.cache_source_verbatim(source, verbatim)?;
-        let mut sources = read_sources(&self.sources)?;
-        if sources.get(source) == Some(&verbatim) {
-            return Ok(());
-        }
-        sources.insert(source.to_owned(), verbatim);
-        write_sources(&self.sources, &sources)
+        write_source_verbatim(&self.sources, source, verbatim)
     }
 
     /// Notes a source's verbatim declaration in this machine's index only.
@@ -1185,6 +1177,25 @@ fn read_sources(path: &Path) -> Result<BTreeMap<String, bool>> {
         .into_iter()
         .map(|(source, entry)| (source, entry.verbatim))
         .collect())
+}
+
+/// Writes whether a source's records are verbatim, as declared in its protocol hello, to
+/// `sources`, the file beside the windows, unless it already says so.
+///
+/// Every store reads the declaration there when it opens ([`Store::open`]), a rebuilt one too,
+/// so `ctx cite verify` still checks that source's quotes. Only the fetch path calls this: it
+/// writes the shared data directory.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read or written.
+pub fn write_source_verbatim(sources: &Path, source: &str, verbatim: bool) -> Result<()> {
+    let mut declared = read_sources(sources)?;
+    if declared.get(source) == Some(&verbatim) {
+        return Ok(());
+    }
+    declared.insert(source.to_owned(), verbatim);
+    write_sources(sources, &declared)
 }
 
 fn write_sources(path: &Path, sources: &BTreeMap<String, bool>) -> Result<()> {
