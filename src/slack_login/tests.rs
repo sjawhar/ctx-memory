@@ -77,7 +77,7 @@ fn granted() -> String {
         "app_id": "A0EXAMPLE1",
         "authed_user": {
             "id": "U0EXAMPLE9",
-            "scope": "channels:history,channels:read,groups:history,groups:read,users:read",
+            "scope": "channels:history,channels:read,groups:history,groups:read,users:read,im:history,im:read,mpim:history,mpim:read",
             "access_token": "xoxe.xoxp-1-user-token",
             "expires_in": 43_200,
             "refresh_token": "xoxe-1-refresh-token",
@@ -109,7 +109,7 @@ fn authorize_url_asks_for_the_apps_user_scopes_and_no_bot_scope() -> Result<()> 
             ("client_id".to_owned(), CLIENT_ID.to_owned()),
             (
                 "user_scope".to_owned(),
-                "channels:history,channels:read,groups:history,groups:read,users:read".to_owned()
+                "channels:history,channels:read,groups:history,groups:read,users:read,im:history,im:read,mpim:history,mpim:read".to_owned()
             ),
             ("redirect_uri".to_owned(), SLACK_REDIRECT_URI.to_owned()),
             ("state".to_owned(), "STATE".to_owned()),
