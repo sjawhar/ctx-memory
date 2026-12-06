@@ -7,6 +7,8 @@ use crate::api::client;
 use crate::api::github::Repo;
 use crate::record::Record;
 
+use super::pulls::{AssignEvent, ItemFacts, Kind, Login};
+
 #[cfg(doc)]
 use super::collect::Paging;
 
@@ -223,6 +225,124 @@ pub(super) fn commit_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>)
         },
         repo,
     )))
+}
+
+/// The record of a review request that needs the person: by name at once, or as code owner
+/// once the change is ready. A request still waiting, or one that never needs the person, is no
+/// record, and neither is a change that became ready after the window end: the pull request
+/// stays on the watch list, so a later run makes it. A ready change's text names its head, so
+/// a new head that becomes ready is a new version of the record.
+pub(super) fn review_request_built(
+    item: &ItemFacts,
+    kind: &Kind,
+    repo: &Repo,
+    person: &str,
+    window_end: DateTime<Utc>,
+) -> Built {
+    let (event, ts, text, kind_name) = match kind {
+        Kind::ByName(event) => (
+            event,
+            event.at,
+            format!(
+                "{} asked @{person} to review this pull request.",
+                actor_name(event.actor.as_ref())
+            ),
+            "by_name",
+        ),
+        Kind::Ready {
+            event,
+            approvers,
+            at,
+        } => (
+            event,
+            *at,
+            format!(
+                "Ready for @{person}'s review at {}: not a draft, every required check passed, approved on this head by {}, and no other code owner's review is pending.",
+                item.head.as_deref().map_or("", |head| head.get(..12).unwrap_or(head)),
+                approvers.join(", ")
+            ),
+            "ready",
+        ),
+        Kind::Waiting { .. } | Kind::NotEligible { .. } | Kind::None => return Built::Skip,
+    };
+    if ts > window_end {
+        return Built::Skip;
+    }
+    let as_code_owner = matches!(kind, Kind::Ready { .. });
+    Built::Record(Box::new(record(
+        Parts {
+            pointer: format!(
+                "github:{}/{}#{}/review-request/{}",
+                repo.owner,
+                repo.name,
+                item.number,
+                event.at.timestamp()
+            ),
+            ts,
+            label: Some("review-request".to_owned()),
+            author: event.actor.as_ref().map(|actor| actor.login.clone()),
+            author_id: None,
+            title: Some(item.title.clone()),
+            url: Some(item.url.clone()),
+            text,
+            raw: json!({
+                "kind": kind_name,
+                "actor": event.actor.as_ref().map(|actor| actor.login.as_str()),
+                "actor_type": event.actor.as_ref().map(|actor| actor.kind.as_str()),
+                "requested": person,
+                "as_code_owner": as_code_owner,
+                "head": item.head.as_deref(),
+            }),
+        },
+        repo,
+    )))
+}
+
+/// The record of the item's assignment to the person, `event` being the newest one to the
+/// person; none once the item is closed or the person is no longer among its assignees.
+pub(super) fn assigned_built(
+    item: &ItemFacts,
+    event: &AssignEvent,
+    repo: &Repo,
+    person: &str,
+    window_end: DateTime<Utc>,
+) -> Built {
+    let assigned = item
+        .assignees
+        .iter()
+        .any(|assignee| assignee.eq_ignore_ascii_case(person));
+    if item.state != "OPEN" || !assigned || event.at > window_end {
+        return Built::Skip;
+    }
+    Built::Record(Box::new(record(
+        Parts {
+            pointer: format!(
+                "github:{}/{}#{}/assigned/{}",
+                repo.owner,
+                repo.name,
+                item.number,
+                event.at.timestamp()
+            ),
+            ts: event.at,
+            label: Some("assigned".to_owned()),
+            author: event.actor.as_ref().map(|actor| actor.login.clone()),
+            author_id: None,
+            title: Some(item.title.clone()),
+            url: Some(item.url.clone()),
+            text: format!("{} assigned @{person}.", actor_name(event.actor.as_ref())),
+            raw: json!({
+                "assignee": person,
+                "actor": event.actor.as_ref().map(|actor| actor.login.as_str()),
+                "actor_type": event.actor.as_ref().map(|actor| actor.kind.as_str()),
+            }),
+        },
+        repo,
+    )))
+}
+
+/// The login an event names its actor by, or `ghost`, GitHub's name for a deleted account.
+fn actor_name(actor: Option<&Login>) -> &str {
+    actor.map_or("ghost", |actor| actor.login.as_str())
 }
 
 pub(super) fn stream_id(repo: &Repo) -> String {
