@@ -50,6 +50,14 @@ The server's arguments are `serve --listen <addr> --allow-principal <email|@doma
 
 The fetch job's argument is `fetch`. Its timeout must not be longer than 3,600 seconds: at fetch start it renews a Slack token that expires within that time (`FETCH_JOB_MAX_RUNTIME_SECONDS` in `src/api/slack.rs`), so a longer run could outlive the token it renewed. The Slack app it signs in with is created from [`slack/app-manifest.yaml`](../slack/app-manifest.yaml) ([sources.md](sources.md#the-ctx-memory-slack-app)).
 
+The fetch job keeps its index on the share, in `fetch-index/` under `CTX_DATA_DIR`, so an execution that starts with an empty state directory reads only the windows published since the last one ([sources.md](sources.md#what-each-directory-holds) says how). It writes the index back under the fetch lease, and the share needs room for about twice the index while it does. When the kept index cannot be used, the fetch reads every window, which takes as long as reading the whole share. Its standard error carries three lines about it, each one line and in this order:
+
+- `ctx fetch: index: kept, <bytes> bytes, <n> window(s) caught up`, or `ctx fetch: index: rebuilt (<why>), <n> window(s) caught up`, where `<why>` is `no kept index`, `kept index of version <n>` or `kept index unreadable: <error>`;
+- `ctx fetch: index kept: <bytes> bytes`, or `ctx fetch: index not kept: <error>`, which fails nothing: the next execution reads the windows the kept index lacks;
+- last, `ctx fetch: timing: index <s> s, sources <s> s, publish <s> s, total <s> s`, in seconds: opening the index and reading the windows it lacks, running the sources, publishing the window with the cursor move and the write-back, and the whole run from its start.
+
+[`scripts/fetch-runs`](../scripts/fetch-runs) reads, with the caller's gcloud, how long the fetch job's runs took and which scheduled starts published no window: `CTX_FETCH_JOB=<job> CTX_FETCH_REGIONS=<region>[,<region>…] scripts/fetch-runs [--hours N | --since <rfc3339> --until <rfc3339>] [--max-median-seconds S]`. Each quarter hour of the span is a slot, covered when an execution that started in it succeeded. Cloud Run lists only the executions it still keeps, which can be fewer than a span holds, so the script also reads each execution from the job's system-event audit log, which holds it as it was when it ended; it counts the starts that found the lease held from their `lease is held by` line, and takes each phase's median from the runs' timing lines. It exits 0 when the median run is at most `S` seconds (300 unless given) and every slot is covered, 1 otherwise or when gcloud names no execution in the span, and 2 on a usage error.
+
 Where the share lets only root write, both containers run as root.
 
 ### The server's request log
