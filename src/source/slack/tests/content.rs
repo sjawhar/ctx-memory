@@ -789,3 +789,43 @@ fn a_separator_heavy_address_span_is_decided_in_linear_time() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn query_space_plus_separates_addresses_but_plain_plus_stays_local() -> Result<()> {
+    let plain = json!({"text": "Contact a+tag@outside.example"});
+    assert_payload_filter(&plain, &json!({}), false)?;
+    assert_payload_filter(
+        &plain,
+        &json!({"exclude_emails": ["a+tag@outside.example"]}),
+        true,
+    )?;
+    assert_payload_filter(
+        &plain,
+        &json!({"exclude_emails": ["tag@outside.example"]}),
+        false,
+    )?;
+    for text in [
+        "?q=mail+partner@outside.example",
+        "<https://search.example/?q=mail+partner@outside.example|search>",
+        "<https://search.example/?q=mail+partner%40outside.example|search>",
+    ] {
+        let payload = json!({"text": text});
+        assert_payload_filter(&payload, &json!({}), false)?;
+        assert_payload_filter(
+            &payload,
+            &json!({"exclude_emails": ["partner@outside.example"]}),
+            true,
+        )?;
+    }
+    for text in [
+        "Can you check? mail+partner@outside.example",
+        "<https://search.example/#mail+partner@outside.example|search>",
+    ] {
+        assert_payload_filter(
+            &json!({"text": text}),
+            &json!({"exclude_emails": ["partner@outside.example"]}),
+            false,
+        )?;
+    }
+    Ok(())
+}

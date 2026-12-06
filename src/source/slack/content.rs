@@ -71,12 +71,18 @@ fn names_prose_address(net: &ContentNet, text: &str) -> bool {
                 net.is_excluded_address(address)
                     || net.is_excluded_address(address.trim_matches('\''))
             };
-            names(address)
-                || address
-                    .match_indices(['/', '?', '=', '&', '#'])
+            names(address) || {
+                let query = address
+                    .find('?')
+                    .map(|start| start..address.find('#').unwrap_or(address.len()));
+                address
+                    .match_indices(['/', '?', '=', '&', '#', '+'])
                     .any(|(index, separator)| {
-                        address.get(index + separator.len()..).is_some_and(names)
+                        (separator != "+"
+                            || query.as_ref().is_some_and(|range| range.contains(&index)))
+                            && address.get(index + separator.len()..).is_some_and(names)
                     })
+            }
         })
     })
 }
