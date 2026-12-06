@@ -20,6 +20,8 @@
 
 mod collect;
 mod cursor_state;
+#[cfg_attr(not(test), allow(dead_code))]
+mod pulls;
 mod records;
 
 use std::collections::{BTreeMap, BTreeSet};

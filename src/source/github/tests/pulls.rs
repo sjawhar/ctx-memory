@@ -1,0 +1,442 @@
+//! Pull-request facts read through GraphQL, and which review requests need the person.
+
+use super::fixtures::*;
+use crate::eligibility::People;
+
+use super::super::pulls::{
+    heads_query, items_query, kind, needs_head, parse_heads, parse_items, watched, HeadFacts,
+    ItemFacts, Kind, Login, ITEMS_PER_QUERY,
+};
+
+const PERSON: &str = "example-person";
+const HEAD: &str = "1111111111111111111111111111111111111111";
+const OLDER: &str = "2222222222222222222222222222222222222222";
+const REQUESTED: &str = "2026-10-25T10:00:00Z";
+
+fn people() -> Result<People> {
+    People::new(PERSON, &["*-agent".to_owned()])
+}
+
+fn actor(kind: &str, login: &str) -> Value {
+    json!({"__typename": kind, "login": login})
+}
+
+fn user(login: &str, code_owner: bool) -> Value {
+    json!({"asCodeOwner": code_owner, "requestedReviewer": {"__typename": "User", "login": login}})
+}
+
+fn team(slug: &str, code_owner: bool) -> Value {
+    json!({"asCodeOwner": code_owner, "requestedReviewer": {"__typename": "Team", "slug": slug}})
+}
+
+fn asked(by: &Value, at: &str) -> Value {
+    json!({
+        "__typename": "ReviewRequestedEvent",
+        "createdAt": at,
+        "actor": by,
+        "requestedReviewer": {"__typename": "User", "login": PERSON},
+    })
+}
+
+/// A pull request node as `items_query` answers it, by `author`, with `requests` pending and
+/// `events` in its timeline.
+fn pull(author: &Value, requests: Vec<Value>, events: Vec<Value>) -> Value {
+    json!({
+        "__typename": "PullRequest",
+        "number": 58,
+        "state": "OPEN",
+        "isDraft": false,
+        "title": "Add the parser",
+        "url": "https://github.com/example-org/tasks/pull/58",
+        "headRefOid": HEAD,
+        "reviewDecision": null,
+        "author": author,
+        "assignees": {"nodes": []},
+        "reviewRequests": {"nodes": Value::Array(requests)},
+        "timelineItems": {"nodes": Value::Array(events)},
+    })
+}
+
+fn approved(by: &Value, commit: &str, at: &str) -> Value {
+    json!({"state": "APPROVED", "submittedAt": at, "author": by, "commit": {"oid": commit}})
+}
+
+fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> Value {
+    json!({
+        "__typename": "CheckRun",
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "completedAt": "2026-10-25T11:00:00Z",
+        "isRequired": required,
+    })
+}
+
+/// A head node as `heads_query` answers it.
+fn head(reviews: Vec<Value>, checks: Vec<Value>) -> Value {
+    json!({
+        "headRefOid": HEAD,
+        "latestOpinionatedReviews": {"nodes": Value::Array(reviews)},
+        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {"nodes": Value::Array(checks)}}}}]},
+    })
+}
+
+/// `node` with `field` set to `value`.
+fn with(mut node: Value, field: &str, value: Value) -> Value {
+    if let Some(fields) = node.as_object_mut() {
+        fields.insert(field.to_owned(), value);
+    }
+    node
+}
+
+fn answer(node: &Value) -> Value {
+    json!({"data": {"repository": {"i0": node}}})
+}
+
+fn item_of(node: &Value) -> Result<ItemFacts> {
+    parse_items(&answer(node), &[58])?
+        .into_iter()
+        .next()
+        .flatten()
+        .context("the answer holds the item")
+}
+
+fn head_of(node: &Value) -> Result<HeadFacts> {
+    parse_heads(&answer(node), &[58])?
+        .into_iter()
+        .next()
+        .flatten()
+        .context("the answer holds the head")
+}
+
+/// A change an agent wrote, reviewed and approved by an agent on its head, whose required
+/// checks passed, with the person the only code owner left to review.
+fn ready_pull() -> Value {
+    pull(
+        &actor("Bot", "example-implementer"),
+        vec![user(PERSON, true)],
+        vec![asked(&actor("Bot", "example-implementer"), REQUESTED)],
+    )
+}
+
+fn ready_head() -> Value {
+    head(
+        vec![approved(
+            &actor("Bot", "example-reviewer"),
+            HEAD,
+            "2026-10-25T10:30:00Z",
+        )],
+        vec![
+            check("test", "COMPLETED", Some("SUCCESS"), true),
+            check("controls", "COMPLETED", Some("SUCCESS"), true),
+        ],
+    )
+}
+
+fn judged(pull: &Value, head: Option<&Value>) -> Result<(Kind, bool)> {
+    let item = item_of(pull)?;
+    let facts = head.map(head_of).transpose()?;
+    Ok((
+        kind(&item, facts.as_ref(), &people()?),
+        needs_head(&item, PERSON),
+    ))
+}
+
+fn why(found: &Kind) -> Option<&'static str> {
+    match found {
+        Kind::Waiting { why, .. } | Kind::NotEligible { why, .. } => Some(why),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_ready_change_of_an_agent_author_needs_the_person() -> Result<()> {
+    let (found, needs) = judged(&ready_pull(), Some(&ready_head()))?;
+    assert!(needs);
+    let Kind::Ready {
+        event,
+        approvers,
+        at: ready_at,
+    } = found
+    else {
+        return Err(anyhow!("expected a ready change, got {found:?}"));
+    };
+    assert_eq!(approvers, vec!["example-reviewer[bot]".to_owned()]);
+    assert_eq!(ready_at, at("2026-10-25T11:00:00Z")?);
+    assert_eq!(event.at, at(REQUESTED)?);
+    assert_eq!(
+        event.actor,
+        Some(Login {
+            login: "example-implementer[bot]".to_owned(),
+            kind: "Bot".to_owned(),
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn a_draft_is_not_ready() -> Result<()> {
+    let draft = with(ready_pull(), "isDraft", json!(true));
+    let (found, needs) = judged(&draft, Some(&ready_head()))?;
+    assert_eq!(why(&found), Some("draft"), "{found:?}");
+    assert!(!needs);
+    Ok(())
+}
+
+#[test]
+fn a_failed_or_pending_required_check_is_not_ready() -> Result<()> {
+    for (status, conclusion) in [("COMPLETED", Some("FAILURE")), ("IN_PROGRESS", None)] {
+        let facts = head(
+            vec![approved(
+                &actor("Bot", "example-reviewer"),
+                HEAD,
+                "2026-10-25T10:30:00Z",
+            )],
+            vec![
+                check("test", status, conclusion, true),
+                check("controls", "COMPLETED", Some("SUCCESS"), true),
+            ],
+        );
+        let (found, needs) = judged(&ready_pull(), Some(&facts))?;
+        assert_eq!(why(&found), Some("checks"), "{status}: {found:?}");
+        assert!(needs);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_check_that_is_not_required_does_not_block() -> Result<()> {
+    let facts = head(
+        vec![approved(
+            &actor("Bot", "example-reviewer"),
+            HEAD,
+            "2026-10-25T10:30:00Z",
+        )],
+        vec![
+            check("test", "COMPLETED", Some("SUCCESS"), true),
+            check("lint", "COMPLETED", Some("FAILURE"), false),
+        ],
+    );
+    let (found, _) = judged(&ready_pull(), Some(&facts))?;
+    assert!(matches!(found, Kind::Ready { .. }), "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn an_unreviewed_head_is_not_ready() -> Result<()> {
+    let facts = head(
+        vec![approved(
+            &actor("Bot", "example-reviewer"),
+            OLDER,
+            "2026-10-25T10:30:00Z",
+        )],
+        vec![check("test", "COMPLETED", Some("SUCCESS"), true)],
+    );
+    let (found, needs) = judged(&ready_pull(), Some(&facts))?;
+    assert_eq!(why(&found), Some("unreviewed-head"), "{found:?}");
+    assert!(needs);
+    let own = head(
+        vec![approved(
+            &actor("User", PERSON),
+            HEAD,
+            "2026-10-25T10:30:00Z",
+        )],
+        vec![check("test", "COMPLETED", Some("SUCCESS"), true)],
+    );
+    let (found, _) = judged(&ready_pull(), Some(&own))?;
+    assert_eq!(why(&found), Some("unreviewed-head"), "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn another_pending_code_owner_request_is_not_ready() -> Result<()> {
+    let both = pull(
+        &actor("Bot", "example-implementer"),
+        vec![user(PERSON, true), user("other-owner", true)],
+        vec![asked(&actor("Bot", "example-implementer"), REQUESTED)],
+    );
+    let (found, needs) = judged(&both, Some(&ready_head()))?;
+    assert_eq!(why(&found), Some("other-code-owner"), "{found:?}");
+    assert!(!needs);
+    Ok(())
+}
+
+#[test]
+fn an_approved_review_decision_is_not_ready() -> Result<()> {
+    let decided = with(ready_pull(), "reviewDecision", json!("APPROVED"));
+    let (found, needs) = judged(&decided, Some(&ready_head()))?;
+    assert_eq!(why(&found), Some("approved"), "{found:?}");
+    assert!(!needs);
+    Ok(())
+}
+
+#[test]
+fn changes_requested_on_the_head_is_not_ready() -> Result<()> {
+    let facts = head(
+        vec![
+            approved(
+                &actor("Bot", "example-reviewer"),
+                HEAD,
+                "2026-10-25T10:30:00Z",
+            ),
+            json!({
+                "state": "CHANGES_REQUESTED",
+                "submittedAt": "2026-10-25T10:40:00Z",
+                "author": actor("User", "ada"),
+                "commit": {"oid": HEAD},
+            }),
+        ],
+        vec![check("test", "COMPLETED", Some("SUCCESS"), true)],
+    );
+    let (found, needs) = judged(&ready_pull(), Some(&facts))?;
+    assert_eq!(why(&found), Some("changes-requested"), "{found:?}");
+    assert!(needs);
+    Ok(())
+}
+
+#[test]
+fn a_closed_pull_request_is_not_ready() -> Result<()> {
+    let merged = with(ready_pull(), "state", json!("MERGED"));
+    let item = item_of(&merged)?;
+    let (found, needs) = judged(&merged, Some(&ready_head()))?;
+    assert_eq!(why(&found), Some("closed"), "{found:?}");
+    assert!(!needs);
+    assert!(!watched(&item, PERSON));
+    Ok(())
+}
+
+#[test]
+fn a_team_request_alone_is_not_a_request_to_the_person() -> Result<()> {
+    let teamed = pull(
+        &actor("Bot", "example-implementer"),
+        vec![team("research", true)],
+        Vec::new(),
+    );
+    let item = item_of(&teamed)?;
+    let (found, needs) = judged(&teamed, None)?;
+    assert_eq!(found, Kind::None);
+    assert!(!needs);
+    assert!(!watched(&item, PERSON));
+    Ok(())
+}
+
+#[test]
+fn a_persons_explicit_request_is_by_name() -> Result<()> {
+    let explicit = pull(
+        &actor("Bot", "example-implementer"),
+        vec![user("Example-Person", false)],
+        vec![asked(&actor("User", "ada"), REQUESTED)],
+    );
+    let item = item_of(&explicit)?;
+    let (found, needs) = judged(&explicit, None)?;
+    assert!(matches!(found, Kind::ByName(_)), "{found:?}");
+    assert!(!needs);
+    assert!(watched(&item, PERSON));
+    Ok(())
+}
+
+#[test]
+fn an_agents_explicit_request_is_not_by_name() -> Result<()> {
+    let explicit = pull(
+        &actor("User", "ada"),
+        vec![user(PERSON, false)],
+        vec![asked(&actor("Bot", "example-implementer"), REQUESTED)],
+    );
+    let (found, _) = judged(&explicit, None)?;
+    assert!(matches!(found, Kind::NotEligible { .. }), "{found:?}");
+    assert_eq!(why(&found), Some("agent-request"));
+    Ok(())
+}
+
+#[test]
+fn a_code_owner_request_on_a_persons_pull_request_is_not_by_name() -> Result<()> {
+    let owned = pull(
+        &actor("User", "ada"),
+        vec![user(PERSON, true)],
+        vec![asked(&actor("User", "ada"), REQUESTED)],
+    );
+    let (found, needs) = judged(&owned, None)?;
+    assert_eq!(why(&found), Some("no-head-facts"), "{found:?}");
+    assert!(needs);
+    Ok(())
+}
+
+#[test]
+fn a_graphql_bot_actor_is_spelled_as_rest_spells_it() -> Result<()> {
+    let item = item_of(&ready_pull())?;
+    let expected = Some(Login {
+        login: "example-implementer[bot]".to_owned(),
+        kind: "Bot".to_owned(),
+    });
+    assert_eq!(item.author, expected);
+    assert_eq!(
+        item.request_events
+            .first()
+            .and_then(|event| event.actor.clone()),
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn items_query_asks_for_each_number_under_its_alias() -> Result<()> {
+    let request = items_query(&repo("example-org", "tasks"), &[58, 1625]);
+    assert_eq!(
+        request.get("variables"),
+        Some(&json!({"o": "example-org", "n": "tasks", "i0": 58, "i1": 1625}))
+    );
+    let query = request
+        .get("query")
+        .and_then(Value::as_str)
+        .context("the request carries a query")?;
+    assert!(
+        query.contains("i1: issueOrPullRequest(number: $i1)"),
+        "{query}"
+    );
+    assert!(query.contains("$i1: Int!"), "{query}");
+    Ok(())
+}
+
+#[test]
+fn heads_query_asks_whether_each_check_is_required_for_its_own_pull_request() -> Result<()> {
+    let numbers: Vec<u64> = (1..=10).collect();
+    assert_eq!(numbers.len(), ITEMS_PER_QUERY);
+    let request = heads_query(&repo("example-org", "tasks"), &numbers);
+    let query = request
+        .get("query")
+        .and_then(Value::as_str)
+        .context("the request carries a query")?;
+    assert!(query.contains("i9: pullRequest(number: $i9)"), "{query}");
+    assert!(
+        query.contains("isRequired(pullRequestNumber: $i9)"),
+        "{query}"
+    );
+    assert!(!query.contains("StatusContext"), "{query}");
+    assert_eq!(request.pointer("/variables/i9"), Some(&json!(10)));
+    Ok(())
+}
+
+#[test]
+fn parse_items_answers_none_for_an_alias_the_answer_lacks() -> Result<()> {
+    let found = parse_items(
+        &json!({"data": {"repository": {"i0": ready_pull()}}}),
+        &[58, 59],
+    )?;
+    assert_eq!(found.len(), 2);
+    assert!(found.first().is_some_and(Option::is_some));
+    assert!(found.get(1).is_some_and(Option::is_none));
+    let gone = parse_items(
+        &json!({
+            "data": {"repository": {"i0": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "i0"], "message": "Could not resolve"}],
+        }),
+        &[58],
+    )?;
+    assert!(gone.first().is_some_and(Option::is_none));
+    assert!(parse_items(
+        &json!({"data": null, "errors": [{"type": "RATE_LIMITED", "message": "slow down"}]}),
+        &[58],
+    )
+    .is_err());
+    Ok(())
+}
