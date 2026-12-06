@@ -256,16 +256,28 @@ if [ -n "$records" ]; then
     done <"$records"
 fi
 
+# The UTC date of the time a window id names: 20261127T020000Z-0000 is 2026-11-27. A name that
+# is not a canonical window id, as `ctx` writes one, is refused.
+window_date() {
+    jq -nr --arg id "$1" '
+        ($id | capture("\\A(?<y>[0-9]{4})(?<m>[0-9]{2})(?<d>[0-9]{2})T(?<H>[0-9]{2})(?<M>[0-9]{2})(?<S>[0-9]{2})Z-[0-9A-Fa-f]{4}\\z")
+            // error("malformed window id \($id)")) as $t
+        | ([$t.y,$t.m,$t.d,$t.H,$t.M,$t.S]|map(tonumber)) as [$y,$m,$d,$H,$M,$S]
+        | ([$y,$m-1,$d,$H,$M,$S,0,0]|mktime|todate) as $time
+        | if $time=="\($t.y)-\($t.m)-\($t.d)T\($t.H):\($t.M):\($t.S)Z" then $time[:10]
+          else error("malformed window id \($id)") end'
+}
 : >"$scratch/windows.jsonl"
 marker="$(if [ -f "$data/marker.json" ]; then jq -er '.window//""' "$data/marker.json"; fi)"
 for dir in "$data"/windows/*; do
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/records.jsonl" ] || continue
     window="${dir##*/}"
-    ctx --json delta --window "$window" --threads | jq -ce --arg window "$window" '
+    date="$(window_date "$window")" || fail "cannot date window $window"
+    ctx --json delta --window "$window" --threads | jq -ce --arg window "$window" --arg date "$date" '
         .data
         | (reduce .threads[] as $thread ({};reduce $thread.new_pointers[] as $pointer (.;.[$pointer]=$thread.thread_key))) as $keys
         | if all(.new_messages[];$keys[.pointer]!=null) then
-            {window:$window,date:($window[:10]),new_messages:(.new_messages|length),
+            {window:$window,date:$date,new_messages:(.new_messages|length),
                 threads:([.threads[].thread_key]|unique|length),
                 pairs:[.new_messages[]|{pointer,thread_key:$keys[.pointer]}]}
           else error("message missing from thread view") end' >>"$scratch/windows.jsonl"
