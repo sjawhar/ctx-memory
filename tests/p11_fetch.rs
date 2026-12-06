@@ -418,6 +418,77 @@ fn a_kept_index_that_lacks_a_window_catches_it_up_and_still_dedupes() -> Result<
 }
 
 #[test]
+fn a_failed_index_write_back_still_publishes_and_a_fresh_fetch_catches_up() -> Result<()> {
+    let root = scratch("index-write-failed")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    let kept = data.join("fetch-index/index.sqlite3");
+    fs::create_dir_all(&kept)?;
+    let fetched = shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[("ECHO_VERSION", "v1")],
+    )?;
+    let published = window_id(&fetched)?;
+    for file in ["manifest.json", "records.jsonl", "rendered.md"] {
+        assert!(data.join("windows").join(&published).join(file).is_file());
+    }
+    let cursors: Value = serde_json::from_slice(&fs::read(data.join("cursors.json"))?)?;
+    for stream in ["C0EXAMPLE01", "C0EXAMPLE02"] {
+        let cursor = cursors
+            .get("sources")
+            .and_then(|sources| sources.get("echo"))
+            .and_then(|source| source.get(stream))
+            .context("the successful stream has a cursor")?;
+        assert_eq!(
+            cursor.get("cursor").and_then(Value::as_str),
+            Some("2026-10-25T18:00:00Z")
+        );
+        assert_eq!(
+            cursor.get("window").and_then(Value::as_str),
+            Some(published.as_str())
+        );
+    }
+    let lines = fetch_lines(&fetched);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("ctx fetch: index not kept: "))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    let left = fs::read_dir(data.join("fetch-index"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(left, vec![std::ffi::OsString::from("index.sqlite3")]);
+    fs::remove_dir(&kept)?;
+    let fresh = shared_fetch(
+        &tree,
+        &root.join("fresh"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[("ECHO_VERSION", "v1")],
+    )?;
+    let warnings = manifest_warnings(&data, &window_id(&fresh)?)?;
+    assert!(
+        fetch_lines(&fresh)
+            .iter()
+            .any(|line| line.ends_with("1 window(s) caught up")),
+        "{:?}",
+        fetch_lines(&fresh)
+    );
+    assert!(warnings
+        .iter()
+        .any(|warning| warning.contains("were delivered again unchanged")));
+    assert!(kept.is_file());
+    remove_scratch(&root)?;
+    Ok(())
+}
+
+#[test]
 fn a_damaged_kept_index_is_rebuilt() -> Result<()> {
     let root = scratch("index-damaged")?;
     let tree = tree(&root)?;

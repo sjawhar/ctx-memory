@@ -174,7 +174,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
 /// Opens the fetch index and reads into it the windows it lacks, saying in one line how the
 /// kept index was found and how many windows it lacked.
 fn open_index(data: &DataDir, state: &StateDir) -> Result<FetchIndex> {
-    let index = FetchIndex::open(data, state)?;
+    let mut index = FetchIndex::open(data, state)?;
     // What the windows the kept index has not read delivered — a window whose write-back
     // failed, or one a run with an older kept index published — counts as delivered too.
     let caught_up = index.catch_up(data)?;
@@ -190,7 +190,9 @@ fn open_index(data: &DataDir, state: &StateDir) -> Result<FetchIndex> {
 /// lease, and says in one line whether it did. A run whose index was not kept costs the next
 /// run the reading of the windows the kept index lacks, and nothing else, so it fails nothing.
 fn keep_index(index: FetchIndex, data: &DataDir, lease: Option<&Lease>) {
-    match check_lease(lease, "keeping the fetch index").and_then(|()| index.keep(data)) {
+    match check_lease(lease, "keeping the fetch index")
+        .and_then(|()| index.keep(data, || check_lease(lease, "publishing the fetch index")))
+    {
         Ok(bytes) => eprintln!("ctx fetch: index kept: {bytes} bytes"),
         Err(error) => eprintln!(
             "ctx fetch: index not kept: {}",

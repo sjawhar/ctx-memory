@@ -7,7 +7,7 @@
 //! with an empty disk reads the windows published since the last kept copy, not every window on
 //! the share.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use crate::windows::{self, Window};
 
 /// The schema this build reads. A kept index of another version is not read, and the index
 /// starts empty.
-pub const FETCH_INDEX_VERSION: u32 = 1;
+pub const FETCH_INDEX_VERSION: u32 = 2;
 
 /// How [`FetchIndex::open`] found the kept index.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +72,10 @@ impl FetchIndex {
         remove_local(&local)?;
         let conn = connect(&local)?;
         conn.execute_batch(&format!(
-            "CREATE TABLE indexed (window TEXT PRIMARY KEY) WITHOUT ROWID;
+            "CREATE TABLE indexed (
+                 window TEXT PRIMARY KEY,
+                 stamp TEXT NOT NULL
+             ) WITHOUT ROWID;
              CREATE TABLE delivered (
                  pointer TEXT PRIMARY KEY,
                  version BLOB NOT NULL,
@@ -96,16 +99,34 @@ impl FetchIndex {
 
     /// Reads every completed window the index has not read, oldest first, and returns how many
     /// it read. A window counts by its name, not by its place: one older than the newest the
-    /// index read is read too.
+    /// index read is read too. A removed or changed record file invalidates the cached
+    /// deliveries, which are rebuilt from the remaining completed windows.
     ///
     /// # Errors
     ///
     /// Returns an error when the windows cannot be listed or read, or SQLite cannot write.
-    pub fn catch_up(&self, data: &DataDir) -> Result<usize> {
-        let indexed = self.indexed()?;
+    pub fn catch_up(&mut self, data: &DataDir) -> Result<usize> {
+        let mut indexed = self.indexed()?;
+        let windows = windows::after(&data.windows(), None)?;
+        let stamps = windows
+            .iter()
+            .map(|window| Ok((window.id.as_str(), records_stamp(window)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        if indexed
+            .iter()
+            .any(|(id, stamp)| stamps.get(id.as_str()) != Some(stamp))
+        {
+            self.conn
+                .execute_batch("BEGIN; DELETE FROM delivered; DELETE FROM indexed; COMMIT;")
+                .context("discarding deliveries of removed or changed windows")?;
+            indexed.clear();
+            self.opened = Opened::Rebuilt {
+                why: "indexed window removed or changed".to_owned(),
+            };
+        }
         let mut read = 0;
-        for window in windows::after(&data.windows(), None)? {
-            if !indexed.contains(window.id.as_str()) {
+        for window in windows {
+            if !indexed.contains_key(window.id.as_str()) {
                 self.index_window(&window)?;
                 read += 1;
             }
@@ -148,7 +169,11 @@ impl FetchIndex {
     ///
     /// Returns an error when the window cannot be read or SQLite cannot write.
     pub fn index_window(&self, window: &Window) -> Result<()> {
+        let stamp = records_stamp(window)?;
         let records = window.records()?;
+        if records_stamp(window)? != stamp {
+            bail!("window {} changed while its records were read", window.id);
+        }
         let id = window.id.as_str();
         let transaction = self
             .conn
@@ -176,8 +201,8 @@ impl FetchIndex {
             }
             transaction
                 .execute(
-                    "INSERT OR IGNORE INTO indexed(window) VALUES (?1)",
-                    params![id],
+                    "INSERT OR REPLACE INTO indexed(window, stamp) VALUES (?1, ?2)",
+                    params![id, stamp],
                 )
                 .with_context(|| format!("noting window {id} as indexed"))?;
         }
@@ -190,14 +215,15 @@ impl FetchIndex {
     ///
     /// The copy goes to a temporary file beside the kept index, named for this process and a
     /// random value, is synced, and is renamed over the kept index, so a reader finds the old
-    /// kept index or the new one, never part of one. The temporary file is removed on any
-    /// failure.
+    /// kept index or the new one, never part of one. `before_publish` checks the writer's lease
+    /// after the copy and sync, immediately before the rename; a copy can outlast its lease.
+    /// The temporary file is removed on any failure, including a refused lease check.
     ///
     /// # Errors
     ///
-    /// Returns an error when the index cannot be closed, or the copy cannot be written, synced
-    /// or renamed into place.
-    pub fn keep(self, data: &DataDir) -> Result<u64> {
+    /// Returns an error when the index cannot be closed, the writer's check refuses the
+    /// publication, or the copy cannot be written, synced or renamed into place.
+    pub fn keep(self, data: &DataDir, before_publish: impl FnOnce() -> Result<()>) -> Result<u64> {
         let Self { conn, local, .. } = self;
         conn.close()
             .map_err(|(_, error)| error)
@@ -214,6 +240,7 @@ impl FetchIndex {
             nonce()
         ));
         let written = write_whole(&local, &temporary).and_then(|bytes| {
+            before_publish()?;
             fs::rename(&temporary, &kept)
                 .with_context(|| format!("replacing {}", kept.display()))?;
             Ok(bytes)
@@ -238,16 +265,16 @@ impl FetchIndex {
         Ok(bytes)
     }
 
-    /// The windows the index has read.
-    fn indexed(&self) -> Result<BTreeSet<String>> {
+    /// The windows the index has read, with the identity of each record file.
+    fn indexed(&self) -> Result<BTreeMap<String, String>> {
         let mut statement = self
             .conn
-            .prepare("SELECT window FROM indexed")
+            .prepare("SELECT window, stamp FROM indexed")
             .context("preparing the indexed windows lookup")?;
         let windows = statement
-            .query_map([], |row| row.get(0))
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .context("reading the indexed windows")?
-            .collect::<rusqlite::Result<BTreeSet<String>>>()
+            .collect::<rusqlite::Result<BTreeMap<String, String>>>()
             .context("collecting the indexed windows")?;
         Ok(windows)
     }
@@ -283,12 +310,44 @@ fn copy_kept(kept: &Path, local: &Path) -> Result<Kept> {
         bail!("SQLite's quick_check answered {check}");
     }
     for probe in [
-        "SELECT window FROM indexed",
+        "SELECT window, stamp FROM indexed",
         "SELECT pointer, version, window FROM delivered",
     ] {
         conn.prepare(probe).context("reading its tables")?;
     }
     Ok(Kept::Usable { conn, bytes })
+}
+
+/// Identifies a record file without rereading its contents. Completed windows are immutable;
+/// the metadata also detects replacement, truncation, and ordinary in-place edits or restores.
+fn records_stamp(window: &Window) -> Result<String> {
+    let path = window.dir.join("records.jsonl");
+    let metadata = fs::metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
+    let modified = metadata
+        .modified()
+        .with_context(|| format!("reading the modification time of {}", path.display()))?
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .with_context(|| format!("reading the modification time of {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(format!(
+            "{}:{}:{}:{}:{}:{}",
+            metadata.len(),
+            modified.as_secs(),
+            modified.subsec_nanos(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        ))
+    }
+    #[cfg(not(unix))]
+    Ok(format!(
+        "{}:{}:{}",
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos()
+    ))
 }
 
 /// Copies `from` into a new file at `to` by reading and writing its bytes, and returns how many.
@@ -537,7 +596,7 @@ mod tests {
             12,
             &[context(MESSAGE, "B")],
         )?;
-        let index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
         let caught_up = index.catch_up(&dirs.data)?;
 
         assert_eq!(caught_up, 2);
@@ -571,7 +630,7 @@ mod tests {
             12,
             &[record(MESSAGE, "B")],
         )?;
-        let index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
         index.catch_up(&dirs.data)?;
         let caught_up = (
             unchanged(&index, parent, "a parent")?,
@@ -589,7 +648,7 @@ mod tests {
             unchanged(&index, MESSAGE, "A")?,
             unchanged(&index, MESSAGE, "B")?,
         );
-        let again = FetchIndex::open(&dirs.data, &dirs.fresh_state("again"))?;
+        let mut again = FetchIndex::open(&dirs.data, &dirs.fresh_state("again"))?;
         again.catch_up(&dirs.data)?;
         let rebuilt = (
             unchanged(&again, MESSAGE, "A")?,
@@ -619,7 +678,7 @@ mod tests {
             13,
             &[record(MESSAGE, "v2")],
         )?;
-        let index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
         index.index_window(&newer)?;
         window(
             &dirs.data,
@@ -640,6 +699,111 @@ mod tests {
     }
 
     #[test]
+    fn catch_up_forgets_deliveries_of_a_deleted_window() -> Result<()> {
+        let dirs = Dirs::new("deleted-window")?;
+        window(
+            &dirs.data,
+            "20261025T110000Z-0000",
+            11,
+            &[record(MESSAGE, "A")],
+        )?;
+        let removed_only = "slack:C0EXAMPLE01/2";
+        let removed = window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "B"), record(removed_only, "lost")],
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        index.keep(&dirs.data, || Ok(()))?;
+        std::fs::remove_dir_all(removed.dir)?;
+
+        let mut index = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
+        index.catch_up(&dirs.data)?;
+        assert_eq!(
+            (
+                unchanged(&index, MESSAGE, "A")?,
+                unchanged(&index, MESSAGE, "B")?,
+                unchanged(&index, removed_only, "lost")?,
+            ),
+            (true, false, false),
+            "a deleted delivery must not suppress the next fetch"
+        );
+        assert_eq!(index.catch_up(&dirs.data)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn catch_up_replaces_deliveries_of_a_rewritten_window() -> Result<()> {
+        let dirs = Dirs::new("rewritten-window")?;
+        let removed_only = "slack:C0EXAMPLE01/2";
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "A"), record(removed_only, "lost")],
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        index.keep(&dirs.data, || Ok(()))?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "replacement")],
+        )?;
+
+        let mut index = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
+        index.catch_up(&dirs.data)?;
+        assert_eq!(
+            (
+                unchanged(&index, MESSAGE, "A")?,
+                unchanged(&index, MESSAGE, "replacement")?,
+                unchanged(&index, removed_only, "lost")?,
+            ),
+            (false, true, false),
+            "the same window name does not prove its records are unchanged"
+        );
+        assert_eq!(index.catch_up(&dirs.data)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_checks_its_writer_after_copying_and_keeps_the_old_index_on_refusal() -> Result<()> {
+        let dirs = Dirs::new("keep-revoked")?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "A")],
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        index.keep(&dirs.data, || Ok(()))?;
+        let previous = std::fs::read(dirs.data.fetch_index())?;
+        let directory = dirs.data.root().join("fetch-index");
+        let index = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
+        let refused = index.keep(&dirs.data, || {
+            assert!(
+                names(&directory)?
+                    .iter()
+                    .any(|name| Path::new(name).extension().is_some_and(|ext| ext == "tmp")),
+                "the writer must be checked after the slow copy, before its rename"
+            );
+            anyhow::bail!("the fetch lease was lost during the copy")
+        });
+
+        assert!(
+            refused.is_err_and(|error| error.to_string().contains("lease was lost")),
+            "a writer that lost its lease replaced the kept index"
+        );
+        assert_eq!(std::fs::read(dirs.data.fetch_index())?, previous);
+        assert_eq!(names(&directory)?, vec!["index.sqlite3"]);
+        Ok(())
+    }
+
+    #[test]
     fn keep_writes_the_index_whole_and_open_reads_it_back() -> Result<()> {
         let dirs = Dirs::new("keep")?;
         window(
@@ -648,14 +812,14 @@ mod tests {
             12,
             &[record(MESSAGE, "A")],
         )?;
-        let index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
         let first_opened = index.opened().clone();
         let caught_up = index.catch_up(&dirs.data)?;
         let before = (
             unchanged(&index, MESSAGE, "A")?,
             unchanged(&index, MESSAGE, "B")?,
         );
-        let written = index.keep(&dirs.data)?;
+        let written = index.keep(&dirs.data, || Ok(()))?;
         let on_share = std::fs::metadata(dirs.data.fetch_index())?.len();
         let left = names(
             dirs.data
@@ -664,7 +828,7 @@ mod tests {
                 .context("the kept index has a directory")?,
         )?;
 
-        let reopened = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
+        let mut reopened = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
         let opened = reopened.opened().clone();
         let after = (
             unchanged(&reopened, MESSAGE, "A")?,
@@ -693,6 +857,49 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_index_reads_records_only_of_missing_windows() -> Result<()> {
+        let dirs = Dirs::new("records-read")?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "A")],
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        index.keep(&dirs.data, || Ok(()))?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
+        assert!(matches!(index.opened(), Opened::Kept { .. }));
+        let before = crate::windows::RECORDS_READ.with(std::cell::Cell::get);
+        assert_eq!(index.catch_up(&dirs.data)?, 0);
+        assert_eq!(
+            crate::windows::RECORDS_READ.with(std::cell::Cell::get) - before,
+            0
+        );
+
+        window(
+            &dirs.data,
+            "20261025T110000Z-0000",
+            13,
+            &[record("slack:C0EXAMPLE01/2", "B")],
+        )?;
+        let before = crate::windows::RECORDS_READ.with(std::cell::Cell::get);
+        assert_eq!(index.catch_up(&dirs.data)?, 1);
+        assert_eq!(
+            crate::windows::RECORDS_READ.with(std::cell::Cell::get) - before,
+            1
+        );
+        let before = crate::windows::RECORDS_READ.with(std::cell::Cell::get);
+        assert_eq!(index.catch_up(&dirs.data)?, 0);
+        assert_eq!(
+            crate::windows::RECORDS_READ.with(std::cell::Cell::get) - before,
+            0
+        );
+        assert!(unchanged(&index, "slack:C0EXAMPLE01/2", "B")?);
+        Ok(())
+    }
+
+    #[test]
     fn open_rebuilds_from_a_damaged_or_foreign_kept_index() -> Result<()> {
         let dirs = Dirs::new("damaged")?;
         window(
@@ -704,7 +911,7 @@ mod tests {
         let kept = dirs.data.fetch_index();
         std::fs::create_dir_all(kept.parent().context("the kept index has a directory")?)?;
         std::fs::write(&kept, b"these bytes are no SQLite database ".repeat(128))?;
-        let damaged = FetchIndex::open(&dirs.data, &dirs.state)?;
+        let mut damaged = FetchIndex::open(&dirs.data, &dirs.state)?;
         let damaged_opened = damaged.opened().clone();
         let damaged_caught_up = damaged.catch_up(&dirs.data)?;
         drop(damaged);
@@ -713,7 +920,7 @@ mod tests {
         let foreign = rusqlite::Connection::open(&kept)?;
         foreign.execute_batch("CREATE TABLE other (x TEXT); PRAGMA user_version = 9;")?;
         drop(foreign);
-        let opened = FetchIndex::open(&dirs.data, &dirs.fresh_state("foreign"))?;
+        let mut opened = FetchIndex::open(&dirs.data, &dirs.fresh_state("foreign"))?;
         let foreign_opened = opened.opened().clone();
         let foreign_caught_up = opened.catch_up(&dirs.data)?;
         let answers = unchanged(&opened, MESSAGE, "A")?;
@@ -722,9 +929,9 @@ mod tests {
         // A file of this version without the index's tables, which no fetch writes.
         std::fs::remove_file(&kept)?;
         let tableless = rusqlite::Connection::open(&kept)?;
-        tableless.execute_batch("CREATE TABLE other (x TEXT); PRAGMA user_version = 1;")?;
+        tableless.execute_batch("CREATE TABLE other (x TEXT); PRAGMA user_version = 2;")?;
         drop(tableless);
-        let opened = FetchIndex::open(&dirs.data, &dirs.fresh_state("tableless"))?;
+        let mut opened = FetchIndex::open(&dirs.data, &dirs.fresh_state("tableless"))?;
         let tableless_opened = opened.opened().clone();
         let tableless_caught_up = opened.catch_up(&dirs.data)?;
 
@@ -756,6 +963,56 @@ mod tests {
             answers,
             "the rebuilt index does not answer from the windows"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn open_rebuilds_a_truncated_copy_and_a_version_one_index() -> Result<()> {
+        let dirs = Dirs::new("partial-copy")?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "A")],
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        index.keep(&dirs.data, || Ok(()))?;
+        let kept = dirs.data.fetch_index();
+        let bytes = std::fs::metadata(&kept)?.len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&kept)?
+            .set_len(bytes / 2)?;
+
+        let mut truncated = FetchIndex::open(&dirs.data, &dirs.fresh_state("truncated"))?;
+        assert!(matches!(
+            truncated.opened(),
+            Opened::Rebuilt { why } if why.starts_with("kept index unreadable")
+        ));
+        assert_eq!(truncated.catch_up(&dirs.data)?, 1);
+        assert!(unchanged(&truncated, MESSAGE, "A")?);
+        drop(truncated);
+
+        std::fs::remove_file(&kept)?;
+        let old = rusqlite::Connection::open(&kept)?;
+        old.execute_batch(
+            "CREATE TABLE indexed (window TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE delivered (
+                 pointer TEXT PRIMARY KEY, version BLOB NOT NULL, window TEXT NOT NULL
+             ) WITHOUT ROWID;
+             PRAGMA user_version = 1;",
+        )?;
+        drop(old);
+        let mut reopened = FetchIndex::open(&dirs.data, &dirs.fresh_state("version-one"))?;
+        assert_eq!(
+            reopened.opened(),
+            &Opened::Rebuilt {
+                why: "kept index of version 1".to_owned()
+            }
+        );
+        assert_eq!(reopened.catch_up(&dirs.data)?, 1);
+        assert!(unchanged(&reopened, MESSAGE, "A")?);
         Ok(())
     }
 }
