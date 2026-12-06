@@ -22,6 +22,25 @@ done
 [ -z "$bucket" ] || [ -n "$principal" ] || fail '--lease-bucket needs --principal'
 [ -d "$data/windows" ] && [ -f "$threads" ] || fail 'cannot read the data windows or threads file'
 data="$(realpath "$data")"
+
+# The UTC date of the time a window id names: 20261127T020000Z-0000 is 2026-11-27. A name that
+# is not a canonical window id, as `ctx` writes one, is refused.
+window_date() {
+    jq -nr --arg id "$1" '
+        ($id | capture("\\A(?<y>[0-9]{4})(?<m>[0-9]{2})(?<d>[0-9]{2})T(?<H>[0-9]{2})(?<M>[0-9]{2})(?<S>[0-9]{2})Z-[0-9A-Fa-f]{4}\\z")
+            // error("malformed window id \($id)")) as $t
+        | ([$t.y,$t.m,$t.d,$t.H,$t.M,$t.S]|map(tonumber)) as [$y,$m,$d,$H,$M,$S]
+        | ([$y,$m-1,$d,$H,$M,$S,0,0]|mktime|todate) as $time
+        | if $time=="\($t.y)-\($t.m)-\($t.d)T\($t.H):\($t.M):\($t.S)Z" then $time[:10]
+          else error("malformed window id \($id)") end'
+}
+# Every window the trial reads is dated before a server or a run starts, so a malformed id
+# costs no model run.
+for dir in "$data"/windows/*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/records.jsonl" ] || continue
+    window_date "${dir##*/}" >/dev/null || fail "cannot date window ${dir##*/}"
+done
+
 mkdir -p "$out"
 out="$(realpath "$out")"
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
@@ -256,17 +275,6 @@ if [ -n "$records" ]; then
     done <"$records"
 fi
 
-# The UTC date of the time a window id names: 20261127T020000Z-0000 is 2026-11-27. A name that
-# is not a canonical window id, as `ctx` writes one, is refused.
-window_date() {
-    jq -nr --arg id "$1" '
-        ($id | capture("\\A(?<y>[0-9]{4})(?<m>[0-9]{2})(?<d>[0-9]{2})T(?<H>[0-9]{2})(?<M>[0-9]{2})(?<S>[0-9]{2})Z-[0-9A-Fa-f]{4}\\z")
-            // error("malformed window id \($id)")) as $t
-        | ([$t.y,$t.m,$t.d,$t.H,$t.M,$t.S]|map(tonumber)) as [$y,$m,$d,$H,$M,$S]
-        | ([$y,$m-1,$d,$H,$M,$S,0,0]|mktime|todate) as $time
-        | if $time=="\($t.y)-\($t.m)-\($t.d)T\($t.H):\($t.M):\($t.S)Z" then $time[:10]
-          else error("malformed window id \($id)") end'
-}
 : >"$scratch/windows.jsonl"
 marker="$(if [ -f "$data/marker.json" ]; then jq -er '.window//""' "$data/marker.json"; fi)"
 for dir in "$data"/windows/*; do

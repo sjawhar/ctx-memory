@@ -593,6 +593,42 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
         }
         Ok(())
     }
+    /// A malformed window id is refused before the trial starts a server or a run, so it costs
+    /// no model run; with valid ids the windows control is the first run to start.
+    #[test]
+    fn thread_trial_refuses_a_malformed_window_id_before_any_run_starts() -> Result<()> {
+        for malformed in [Some("20261127T250000Z-0000"), None] {
+            let rig = Rig::new()?;
+            if let Some(window) = malformed {
+                let dir = rig.root.join("data/windows").join(window);
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(
+                    dir.join("records.jsonl"),
+                    format!(
+                        "{}\n",
+                        json!({"pointer":"echo:C0EXAMPLE02/later","thread":"echo:C0EXAMPLE02"})
+                    ),
+                )?;
+            }
+            let out = rig.run(false, false)?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(window) = malformed {
+                assert!(!out.status.success(), "{window}: {stderr}");
+                assert!(
+                    stderr.contains(&format!("malformed window id {window}")),
+                    "{window}: {stderr}"
+                );
+                for started in ["runs", "work-W", "server-8181", "out"] {
+                    assert!(!rig.root.join(started).exists(), "{window}: {started}");
+                }
+            } else {
+                ensure!(out.status.success(), "{stderr}");
+                let runs = std::fs::read_to_string(rig.root.join("runs"))?;
+                assert!(runs.starts_with("trial-W|"), "{runs}");
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn thread_trial_counts_thread_appearances_in_message_order_at_page_boundaries() -> Result<()> {
         let rig = Rig::new()?;
