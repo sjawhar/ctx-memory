@@ -2,14 +2,15 @@
 //! handed, from the session's `window-result` line, and moves the marker itself, only past the
 //! windows each of whose listed messages has a line.
 //!
-//! These run `run-cycle.sh`'s post-session code on `outcome.rs`'s harness, whose `ctx` notes each
-//! marker move with how many ledger lines were written by then.
+//! Most run `run-cycle.sh`'s post-session code on `outcome.rs`'s harness, whose `ctx` notes each
+//! marker move with how many ledger lines were written by then; those that use a `CycleRig` run
+//! the whole runner on `filesystem.rs`'s rig.
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::filesystem::{assert_refused, share_ledger_lines, CycleRig};
-use crate::fixtures::write_executable;
+use crate::fixtures::{script_constant, write_executable};
 use crate::outcome::{
     answer, ended_on_a_model_error, events, listed_pointer, paged_answer, pending_answer, prompt,
     verdict, wrote, Around, Attempt, Verdict, FIRST_PENDING,
@@ -812,6 +813,67 @@ fn a_whole_cycle_passes_only_the_windows_its_ledger_covers() -> Result<()> {
             && stderr.contains("the session moved the marker, which only the runner moves"),
         "a session that moved the marker itself did not fail the cycle ({}, {lines:?}): {stderr}",
         moved_itself.status
+    );
+    Ok(())
+}
+
+/// What the runner keeps of a window-result line it writes to the ledger, and what it then reads
+/// back from the ledger as a complete disposition, rest on one definition of a record path, of
+/// the reasons and of a window id. So every disposition the runner keeps, at the edges of each
+/// shape and with each reason the script defines, counts as complete: no line is ignored as
+/// incomplete, and every window is passed.
+#[test]
+fn every_disposition_the_runner_keeps_counts_as_complete_in_the_ledger() -> Result<()> {
+    let reasons: Vec<String> = serde_json::from_str(&script_constant("disposition_reasons")?)?;
+    let longest_window = format!("20261101T020000Z-{}", "9".repeat(64 - 17));
+    let records = [
+        "a.md".to_owned(),
+        format!("_{}.md", "x".repeat(250)),
+        "decisions/sub-dir/a_b.c.md".to_owned(),
+    ];
+    let pending = pending_answer(&[(W1, records.len()), (&longest_window, reasons.len())]);
+    let by_record = records.iter().enumerate().map(
+        |(index, record)| json!({"record": record, "pointers": [listed_pointer(W1, index + 1)]}),
+    );
+    let by_reason = reasons.iter().enumerate().map(|(index, reason)| {
+        json!({"reason": reason, "pointers": [listed_pointer(&longest_window, index + 1)]})
+    });
+    let result = json!({"windows": [
+        {"window": W1, "dispositions": by_record.collect::<Vec<_>>()},
+        {"window": longest_window, "dispositions": by_reason.collect::<Vec<_>>()}
+    ]});
+    let known: Vec<&str> = records.iter().map(String::as_str).collect();
+    let verdict = after_one_session(
+        &reported(&result),
+        &Around {
+            pending: &[&pending],
+            records: &known,
+            ..Around::default()
+        },
+    )?;
+
+    let written =
+        ledger_pointers(&verdict, W1)?.len() + ledger_pointers(&verdict, &longest_window)?.len();
+    ensure!(
+        written == records.len() + reasons.len(),
+        "the runner did not keep every disposition: {:?}",
+        verdict.ledger
+    );
+    ensure!(
+        !verdict.stderr.contains("ignoring incomplete disposition"),
+        "a disposition the runner kept was read back as incomplete: {}",
+        verdict.stderr
+    );
+    ensure!(
+        verdict.status.success()
+            && verdict.moves
+                == [format!(
+                    "marker advance {longest_window} (ledger {written})"
+                )],
+        "the runner did not pass every window on the lines it wrote ({}): {:?} {}",
+        verdict.status,
+        verdict.moves,
+        verdict.stderr
     );
     Ok(())
 }
