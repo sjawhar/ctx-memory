@@ -1209,3 +1209,154 @@ fn a_put_that_names_no_hash_form_is_refused_before_anything_is_sent() -> Result<
     assert_eq!(asked, 0, "a put whose hash has no form reached the server");
     Ok(())
 }
+
+/// A batch is guarded when any record of it names a hash, the first or a later one: to a
+/// protocol 1 server, which would write it unchecked, a batch whose second record alone names
+/// one is not sent, and `ctx` exits 1. A batch that names no hash is sent as before.
+#[test]
+fn a_batch_guarded_by_a_later_record_is_not_sent_to_a_protocol_1_server() -> Result<()> {
+    let fake = FakeHttp::start()?;
+    fake.json_with_headers(
+        "/v1/protocol",
+        200,
+        &[("X-Ctx-Protocol", "1")],
+        &json!({ "protocol": 1 }).to_string(),
+    )?;
+    fake.json(
+        "/v1/records/put-batch",
+        200,
+        &json!({ "commit": "c0ffee" }).to_string(),
+    )?;
+    let server = fake.url("");
+    let environment = [("CTX_SERVER", server.as_str())];
+    let mixed = json!([
+        { "path": "decisions/a.md", "content": "a record" },
+        { "path": "decisions/b.md", "content": "a record", "expect_sha256": "absent" },
+    ])
+    .to_string();
+    let plain = json!([
+        { "path": "decisions/a.md", "content": "a record" },
+        { "path": "decisions/b.md", "content": "a record" },
+    ])
+    .to_string();
+
+    let guarded = run_client(
+        &["record", "put", "--batch", "-"],
+        Some(&mixed),
+        &environment,
+    )?;
+    let sent_guarded = fake.hits("/v1/records/put-batch")?;
+    let unguarded = run_client(
+        &["record", "put", "--batch", "-"],
+        Some(&plain),
+        &environment,
+    )?;
+
+    assert_eq!(guarded.exit_code, 1, "{}{}", guarded.stdout, guarded.stderr);
+    assert!(
+        guarded
+            .stdout
+            .contains("server too old for expect_sha256: it speaks protocol 1"),
+        "{}{}",
+        guarded.stdout,
+        guarded.stderr
+    );
+    assert_eq!(
+        sent_guarded, 0,
+        "the guarded batch reached a protocol 1 server"
+    );
+    assert_eq!(
+        unguarded.exit_code, 0,
+        "{}{}",
+        unguarded.stdout, unguarded.stderr
+    );
+    assert_eq!(fake.hits("/v1/records/put-batch")?, 1);
+    Ok(())
+}
+
+/// `ctx record put --batch` against a server of this release: a batch whose hashes are the ones
+/// `record show` gives lands; one stale hash refuses the whole batch, exit 1 in text and in
+/// JSON, the JSON error starting `stale_record:`, and neither record changes.
+#[test]
+fn record_put_batch_lands_with_fresh_hashes_and_is_refused_whole_with_one_stale() -> Result<()> {
+    let tree = support::fixture_clone("remote-batch-guard")?;
+    support::fetch_window(&tree)?;
+    let bare = support::remote_of(&tree)?;
+    let server = support::Server::start(&tree, &LOCAL_DOOR)?;
+    let origin = format!("http://{}", server.local_address()?);
+    let environment = [("CTX_SERVER", origin.as_str())];
+    let titled = |title: &str| support::cited_record().replace("Keep the echo cadence", title);
+    let (a, b) = (titled("Record A"), titled("Record B"));
+    let (new_a, new_b) = (titled("Record A, updated"), titled("Record B, updated"));
+    let batch = |records: &[(&str, &str, &str)]| {
+        let records: Vec<serde_json::Value> = records
+            .iter()
+            .map(|(path, content, expect)| {
+                json!({ "path": path, "content": content, "expect_sha256": expect })
+            })
+            .collect();
+        serde_json::Value::Array(records).to_string()
+    };
+    let put = |arguments: &[&str], stdin: &str| run_client(arguments, Some(stdin), &environment);
+    let outcome = (|| -> Result<_> {
+        let created = put(
+            &["record", "put", "--batch", "-"],
+            &batch(&[
+                ("decisions/a.md", &a, "absent"),
+                ("decisions/b.md", &b, "absent"),
+            ]),
+        )?;
+        let fresh = put(
+            &["record", "put", "--batch", "-"],
+            &batch(&[
+                ("decisions/a.md", &new_a, &sha256(&a)),
+                ("decisions/b.md", &new_b, &sha256(&b)),
+            ]),
+        )?;
+        let before = support::git(&bare, &["rev-parse", "main"])?;
+        let stale = batch(&[
+            (
+                "decisions/a.md",
+                &titled("Record A, again"),
+                &sha256(&new_a),
+            ),
+            ("decisions/b.md", &titled("Record B, again"), &sha256(&b)),
+        ]);
+        let text = put(&["record", "put", "--batch", "-"], &stale)?;
+        let json = put(&["--json", "record", "put", "--batch", "-"], &stale)?;
+        let after = support::git(&bare, &["rev-parse", "main"])?;
+        let held = (
+            support::git(&bare, &["show", "main:decisions/a.md"])?,
+            support::git(&bare, &["show", "main:decisions/b.md"])?,
+        );
+        Ok((created, fresh, before, text, json, after, held))
+    })();
+    drop(server);
+    support::remove_fixture(&tree)?;
+    let (created, fresh, before, text, json, after, (held_a, held_b)) = outcome?;
+
+    assert_eq!(created.exit_code, 0, "{}{}", created.stdout, created.stderr);
+    assert_eq!(fresh.exit_code, 0, "{}{}", fresh.stdout, fresh.stderr);
+    assert_eq!(text.exit_code, 1, "{}{}", text.stdout, text.stderr);
+    assert!(
+        text.stdout.starts_with("stale_record: decisions/b.md"),
+        "{}{}",
+        text.stdout,
+        text.stderr
+    );
+    assert_eq!(json.exit_code, 1, "{}{}", json.stdout, json.stderr);
+    let envelope: serde_json::Value = serde_json::from_str(json.stdout.trim())
+        .with_context(|| format!("decoding the stale answer: {}", json.stdout))?;
+    assert!(
+        envelope
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .starts_with("stale_record:"),
+        "{}",
+        json.stdout
+    );
+    assert_eq!(after, before, "a stale batch moved main");
+    assert_eq!((held_a + "\n", held_b + "\n"), (new_a, new_b));
+    Ok(())
+}

@@ -259,35 +259,44 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
 
 /// The paths of `edits` whose record is no longer what its writer read, as the clone holds it
 /// at `absolutes`: a file whose [`sha256_hex`] is not the one expected, a file where
-/// [`ABSENT`] was expected, or no file where a hash was. A put whose text the file already
-/// holds is not stale: it is the same write sent again after it landed, and has nothing left
-/// to change.
+/// [`ABSENT`] was expected, or no file where a hash was. A request each of whose files already
+/// holds the text it writes is not stale: it is the same write sent again after it landed, and
+/// has nothing left to change. A request that would change any file is checked against every
+/// expectation it names, so a batch that holds one record another writer already wrote is
+/// still refused whole.
 fn stale_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Result<Vec<String>, ApplyError> {
-    let mut stale = Vec::new();
-    for (edit, absolute) in edits.iter().zip(absolutes) {
-        let Some(expect) = edit.expect else {
-            continue;
-        };
-        let held = match std::fs::read(absolute) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(ApplyError::Server(
-                    anyhow::Error::new(error).context(format!("reading {}", absolute.display())),
-                ))
-            }
-        };
-        if held.as_deref() == edit.content.map(str::as_bytes) {
-            continue;
-        }
-        let now = held
-            .as_deref()
-            .map_or_else(|| ABSENT.to_owned(), sha256_hex);
-        if now != expect {
-            stale.push(edit.path.clone());
-        }
+    if edits.iter().all(|edit| edit.expect.is_none()) {
+        return Ok(Vec::new());
     }
-    Ok(stale)
+    let held = absolutes
+        .iter()
+        .map(|absolute| match std::fs::read(absolute) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ApplyError::Server(
+                anyhow::Error::new(error).context(format!("reading {}", absolute.display())),
+            )),
+        })
+        .collect::<Result<Vec<Option<Vec<u8>>>, ApplyError>>()?;
+    let sent_again = edits
+        .iter()
+        .zip(&held)
+        .all(|(edit, held)| held.as_deref() == edit.content.map(str::as_bytes));
+    if sent_again {
+        return Ok(Vec::new());
+    }
+    Ok(edits
+        .iter()
+        .zip(&held)
+        .filter(|(edit, held)| {
+            edit.expect.is_some_and(|expect| {
+                held.as_deref()
+                    .map_or_else(|| ABSENT.to_owned(), sha256_hex)
+                    != expect
+            })
+        })
+        .map(|(edit, _)| edit.path.clone())
+        .collect())
 }
 
 /// [`Applied::Stale`] for each record of `edits` whose writer named the text it read and that

@@ -648,3 +648,125 @@ fn concurrent_guarded_puts_to_one_record_publish_only_one_update() -> Result<()>
     assert!(uncommitted.is_empty(), "the loser left work: {uncommitted}");
     Ok(())
 }
+
+/// A batch whose writer read A, and that changes A and B, is stale whole when another writer
+/// has written A's new text meanwhile: B was decided against the A the batch's writer read, so
+/// that A now holds the batch's text by chance excuses nothing. No record of the batch lands.
+#[test]
+fn a_batch_one_of_whose_records_another_writer_already_wrote_is_stale_whole() -> Result<()> {
+    let tree = fixture_clone("guard-batch-written-already")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let (a, b) = (good_record(), titled("Record B"));
+    let new_a = titled("A as both writers wrote it");
+    let server = Server::start(&tree, &[])?;
+    let created = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &json!({ "records": [
+            { "path": PATH, "content": a, "expect_sha256": "absent" },
+            { "path": "decisions/b.md", "content": b, "expect_sha256": "absent" },
+        ] }),
+    )?;
+    let other = server.post_as(
+        "grace@example.com",
+        PUT,
+        &guarded(PATH, &new_a, &sha256(&a)),
+    )?;
+    let before = git(&bare, &["rev-parse", "main"])?;
+    let batch = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &json!({ "records": [
+            { "path": PATH, "content": new_a, "expect_sha256": sha256(&a) },
+            { "path": "decisions/b.md", "content": titled("B decided against the old A"),
+                "expect_sha256": sha256(&b) },
+        ] }),
+    )?;
+    drop(server);
+    let after = git(&bare, &["rev-parse", "main"])?;
+    let held_b = on_main(&bare, "decisions/b.md");
+    remove_fixture(&tree)?;
+
+    assert_eq!(created.status, 200, "unexpected body: {}", created.body);
+    assert_eq!(other.status, 200, "unexpected body: {}", other.body);
+    assert_eq!(batch.status, 409, "unexpected body: {}", batch.body);
+    assert_eq!(batch.field("code")?, &json!("stale_record"));
+    assert_eq!(batch.field("paths")?, &json!([PATH]));
+    assert_eq!(after, before, "a stale batch moved main");
+    assert_eq!(held_b? + "\n", b, "a stale batch wrote B");
+    Ok(())
+}
+
+/// A guarded update that a person's merge of another record races during the push lands: the
+/// merge did not touch the record the writer read, so the rebase joins the two and both are
+/// kept.
+#[test]
+fn a_guarded_put_lands_beside_a_merge_of_another_record() -> Result<()> {
+    let tree = fixture_clone("guard-merge-elsewhere")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let read = good_record();
+    let updated = titled("Keep the echo cadence weekly");
+    let merged = titled("Another record a person merged");
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let created = server.post_as("ada@example.com", PUT, &guarded(PATH, &read, "absent"))?;
+    merge_during_the_push(&tree, "decisions/other.md", &merged)?;
+    let answer = server.post_as(
+        "ada@example.com",
+        PUT,
+        &guarded(PATH, &updated, &sha256(&read)),
+    )?;
+    drop(server);
+    let held = on_main(&bare, PATH);
+    let other = on_main(&bare, "decisions/other.md");
+    remove_fixture(&tree)?;
+
+    assert_eq!(created.status, 200, "unexpected body: {}", created.body);
+    assert_eq!(answer.status, 200, "unexpected body: {}", answer.body);
+    assert_eq!(held? + "\n", updated, "the guarded update was lost");
+    assert_eq!(other? + "\n", merged, "the person's merge was lost");
+    Ok(())
+}
+
+/// A writer names the hash of a record another writer has removed since: the record is gone,
+/// so the put is stale, `main` does not move, and no file is made at the path.
+#[test]
+fn a_put_naming_the_hash_of_a_removed_record_is_stale() -> Result<()> {
+    let tree = fixture_clone("guard-removed")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let read = good_record();
+    let server = Server::start(&tree, &[])?;
+    let created = server.post_as("ada@example.com", PUT, &guarded(PATH, &read, "absent"))?;
+    let removed = server.post_as(
+        "grace@example.com",
+        "/v1/records/delete",
+        &json!({ "path": PATH, "session": "session-guard" }),
+    )?;
+    let before = git(&bare, &["rev-parse", "main"])?;
+    let answer = server.post_as(
+        "ada@example.com",
+        PUT,
+        &guarded(
+            PATH,
+            &titled("Written over a removed record"),
+            &sha256(&read),
+        ),
+    )?;
+    drop(server);
+    let after = git(&bare, &["rev-parse", "main"])?;
+    let listing = git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
+    let on_disk = tree.join(PATH).exists();
+    remove_fixture(&tree)?;
+
+    assert_eq!(created.status, 200, "unexpected body: {}", created.body);
+    assert_eq!(removed.status, 200, "unexpected body: {}", removed.body);
+    assert_eq!(answer.status, 409, "unexpected body: {}", answer.body);
+    assert_eq!(answer.field("code")?, &json!("stale_record"));
+    assert_eq!(answer.field("paths")?, &json!([PATH]));
+    assert_eq!(after, before, "a stale write moved main");
+    assert!(!listing.lines().any(|name| name == PATH), "{listing}");
+    assert!(!on_disk, "the stale write left a file in the clone");
+    Ok(())
+}
