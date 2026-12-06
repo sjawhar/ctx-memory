@@ -215,8 +215,7 @@ if [ -z "${CTX_RUN_CYCLE_LEASED:-}" ]; then
 	*) self="./$0" ;;
 	esac
 	[ -x "$self" ] || refuse "run-cycle.sh runs itself again under the $lease_role lease, so it must be executable: $0"
-	CTX_RUN_CYCLE_LEASED="$lease_role"
-	export CTX_RUN_CYCLE_LEASED
+	export CTX_RUN_CYCLE_LEASED="$lease_role"
 	exec ctx lease run "$lease_role" --held-status 0 -- "$self" "$@"
 fi
 
@@ -1326,9 +1325,10 @@ check_session_marker() {
 # "reason":<word>,"pointers":[<pointer>…]}]}]}, read from the last line of its final answer,
 # `window-result <compact JSON>` in that shape. What is kept: the windows the answer lists, the
 # pointers of each disposition that the answer lists for its window (`listed_pointers`), and a
-# disposition that names either a path of a record path's shape or one of the three reasons. A
-# window that names one pointer twice is dropped whole, since which of its dispositions holds is
-# not known. A missing or malformed line answers {"windows":[]}.
+# disposition that names either a path of a record path's shape or one of the three reasons. The
+# entries that name one window are read as that window's one list of dispositions, and a window
+# that names one pointer twice, in one entry or across them, is dropped whole, since which of
+# its dispositions holds is not known. A missing or malformed line answers {"windows":[]}.
 window_result() {
 	result_message="$(last_model_message "$1.events.json")" || result_message=null
 	result_line="$(last_answer_line "$result_message")" || result_line=
@@ -1346,7 +1346,7 @@ window_result() {
 			| select(.window | type == "string" and test("^[0-9A-Za-z-]{1,64}$"))
 			| {key: .window, value: [.listed_pointers[]? | strings]}] | from_entries) as $listed
 		| if length != 1 then {windows: []} else .[0] end
-		| {windows: [.windows[]? | objects
+		| {windows: [[.windows[]? | objects
 			| .window as $window
 			| select(($window | type) == "string" and ($listed | has($window)))
 			| $listed[$window] as $allowed
@@ -1355,7 +1355,9 @@ window_result() {
 					elif (.reason | reason) and (has("record") | not) then {reason}
 					else empty end)
 					+ {pointers: [.pointers[]? | strings | select(IN($allowed[]))]}
-				| select(.pointers | length > 0)]}
+				| select(.pointers | length > 0)]}]
+			| group_by(.window)[]
+			| {window: .[0].window, dispositions: map(.dispositions[])}
 			| select([.dispositions[].pointers[]] as $named | ($named | length) == ($named | unique | length))]}' 2>/dev/null ||
 		printf '%s\n' '{"windows":[]}'
 }
@@ -1399,52 +1401,41 @@ write_dispositions() {
 }
 
 # How many pointers of JSON list $2 no line of window $1's ledger file names, among the lines that
-# parse.
+# parse. A window with no ledger file yet, or a name no ledger file could have, has a line for
+# none of them.
 undisposed() {
 	case "$1" in
-	"" | *[!0-9A-Za-z-]*)
-		printf '%s' "$2" | jq 'length'
-		return
-		;;
+	"" | *[!0-9A-Za-z-]*) ledger_file=/dev/null ;;
+	*) ledger_file="$ledger_dir/$1.jsonl" ;;
 	esac
-	if [ ! -f "$ledger_dir/$1.jsonl" ]; then
-		printf '%s' "$2" | jq 'length'
-		return
-	fi
+	[ -f "$ledger_file" ] || ledger_file=/dev/null
 	jq -Rn --argjson wanted "$2" '
 		(reduce (inputs | fromjson? | objects | .pointer | strings) as $pointer ({}; .[$pointer] = true)) as $held
-		| [$wanted[] | select($held[.] | not)] | length' "$ledger_dir/$1.jsonl"
-}
-
-# Whether each pointer of JSON list $2 has a line in window $1's ledger: the one test a window
-# passes before the runner moves the marker past it.
-ledger_complete() {
-	undisposed_count="$(undisposed "$1" "$2")" || return 1
-	[ "$undisposed_count" -eq 0 ]
+		| [$wanted[] | select($held[.] | not)] | length' "$ledger_file"
 }
 
 # Each window of pending answer $1, one line of compact JSON each: its id, how many messages the
-# answer lists of it, and their pointers, null when the answer names none.
-listed_windows() {
+# answer lists of it (`listed`, the length of its `listed_pointers`), and how many of those have
+# no ledger line (`missing`, undisposed). A window that lists no message is missing none. The
+# server of this runner's protocol version names every window's listed pointers, as a list, so a
+# window entry without one is not a window of the answer and is left out.
+window_gaps() {
 	printf '%s' "$1" | jq -c '.data.windows[]? | objects
-		| {window: (.window | strings), listed: (.listed_messages // 0), pointers: (.listed_pointers | arrays)}'
+		| {window: (.window | strings), pointers: (.listed_pointers | arrays)}' |
+		while IFS= read -r entry; do
+			window="$(printf '%s' "$entry" | jq -r '.window')"
+			pointers="$(printf '%s' "$entry" | jq -c '.pointers')"
+			listed="$(printf '%s' "$pointers" | jq 'length')"
+			missing="$(undisposed "$window" "$pointers")" || missing="$listed"
+			printf '%s' "$entry" | jq -c --argjson listed "$listed" --argjson missing "$missing" \
+				'{window, listed: $listed, missing: $missing}'
+		done
 }
 
 # The windows of pending answer $1 the marker may pass, as a JSON list of ids: each whose listed
-# messages all have a ledger line (ledger_complete). A window that lists no message is one; a
-# window whose answer lists messages but names no pointer of them is not.
+# messages all have a ledger line (window_gaps).
 passable_windows() {
-	listed_windows "$1" | while IFS= read -r entry; do
-		window="$(printf '%s' "$entry" | jq -r '.window')"
-		pointers="$(printf '%s' "$entry" | jq -c '.pointers')"
-		if [ "$pointers" = null ]; then
-			[ "$(printf '%s' "$entry" | jq '.listed')" -eq 0 ] || continue
-			pointers='[]'
-		fi
-		if ledger_complete "$window" "$pointers"; then
-			printf '%s\n' "$window"
-		fi
-	done | jq -Rsc '[splits("\n") | select(length > 0)]'
+	window_gaps "$1" | jq -sc '[.[] | select(.missing == 0) | .window]'
 }
 
 # The moves that take the marker as far as pending answer $1 lets it, with $2 the windows it may
@@ -1492,19 +1483,8 @@ EOF
 # `run-cycle: window <id>: <n> of its <m> listed messages have no disposition; the marker waits
 # before it`. The marker passes no such window, nor any after it.
 waiting_windows() {
-	listed_windows "$1" | while IFS= read -r entry; do
-		window="$(printf '%s' "$entry" | jq -r '.window')"
-		pointers="$(printf '%s' "$entry" | jq -c '.pointers')"
-		if [ "$pointers" = null ]; then
-			listed="$(printf '%s' "$entry" | jq '.listed')"
-			missing="$listed"
-		else
-			listed="$(printf '%s' "$pointers" | jq 'length')"
-			missing="$(undisposed "$window" "$pointers")" || missing="$listed"
-		fi
-		[ "$missing" -gt 0 ] || continue
-		echo "run-cycle: window $window: $missing of its $listed listed messages have no disposition; the marker waits before it"
-	done
+	window_gaps "$1" | jq -r 'select((.missing | numbers) > 0)
+		| "run-cycle: window \(.window): \(.missing) of its \(.listed) listed messages have no disposition; the marker waits before it"'
 }
 
 # What the runner does once a cycle's session has ended ($1 says when, as read_marker_window takes

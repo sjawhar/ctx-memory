@@ -646,6 +646,36 @@ fn a_delta_read_prints_the_stored_delta_and_never_computes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_window_without_a_delta_is_not_empty_or_passable() -> Result<()> {
+    let root = scratch("missing-delta")?;
+    let tree = tree(&root)?;
+    let state = root.join("state");
+    let window = fetch(&tree, &state, "2026-10-25T18:00:00Z")?;
+    let directory = data_dir(&tree, &state)?;
+    fs::remove_file(directory.join("windows").join(&window).join("delta.json"))?;
+
+    let pending = command(&tree, &state)?.arg("pending").output()?;
+    let advance = command(&tree, &state)?
+        .args(["marker", "advance", &window])
+        .output()?;
+    let marker_exists = directory.join("marker.json").exists();
+    remove_scratch(&root)?;
+
+    assert!(
+        !pending.status.success(),
+        "a window with eligible messages but no delta was listed as empty: {}",
+        String::from_utf8_lossy(&pending.stdout)
+    );
+    assert!(error_message(&pending)?.contains("--write"));
+    assert!(
+        !advance.status.success(),
+        "the marker passed a window whose messages cannot be listed"
+    );
+    assert!(!marker_exists, "a refused move must leave the marker unset");
+    Ok(())
+}
+
 /// Runs `ctx` with `args` against the tree.
 fn run(tree: &Path, state: &Path, args: &[&str]) -> Result<Output> {
     run_env(tree, state, args, &[])

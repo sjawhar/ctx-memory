@@ -573,6 +573,12 @@ fn unworked(
 ) -> Result<Unworked> {
     let manifest = window.manifest()?;
     let mut delta = delta::read(window, serving.exclusion, serving.eligibility)?;
+    if delta.is_none() {
+        bail!(
+            "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
+            window.id, window.id
+        );
+    }
     let new_messages = delta.as_ref().map_or(0, |delta| delta.new_messages.len());
     let mut worked = 0;
     if let Some(delta) = delta.as_mut() {

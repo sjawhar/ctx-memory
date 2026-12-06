@@ -331,6 +331,41 @@ fn a_window_that_names_a_pointer_twice_is_dropped_whole() -> Result<()> {
 }
 
 #[test]
+fn repeated_window_entries_with_conflicting_dispositions_are_dropped_whole() -> Result<()> {
+    let pending = pending_answer(&[(W1, 1)]);
+    let result = json!({"windows": [
+        {"window": W1, "dispositions": [
+            {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1)]}
+        ]},
+        {"window": W1, "dispositions": [
+            {"reason": "nothing-new", "pointers": [listed_pointer(W1, 1)]}
+        ]}
+    ]});
+    let verdict = after_one_session(
+        &reported(&result),
+        &Around {
+            pending: &[&pending],
+            records: &["decisions/a.md"],
+            ..Around::default()
+        },
+    )?;
+
+    ensure!(
+        ledger_pointers(&verdict, W1)?.is_empty() && verdict.moves.is_empty(),
+        "conflicting dispositions in repeated entries reached the ledger or marker: {:?} {:?}",
+        verdict.ledger,
+        verdict.moves
+    );
+    ensure!(
+        verdict.stderr.contains(&waiting_line(W1, 1, 1)),
+        "{}",
+        verdict.stderr
+    );
+    ensure!(verdict.status.code() == Some(1), "{}", verdict.status);
+    Ok(())
+}
+
+#[test]
 fn a_window_session_that_moves_the_marker_fails_the_cycle() -> Result<()> {
     let pending = pending_answer(&[(W1, 1)]);
     let result = json!({"windows": [{"window": W1, "dispositions": [
