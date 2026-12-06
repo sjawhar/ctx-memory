@@ -797,40 +797,33 @@ fn a_configured_shared_drive_is_listed_then_followed_with_its_own_http_cursor() 
     let root = scratch("shared-drive-http")?;
     let server = shared_drive_http_server()?;
     server.use_in_environment("ya29.drive-test");
-    let result = (|| -> Result<_> {
-        let spec = source_spec(
-            "drive",
-            "changes = false\nmeet = false\nshared_drives = [\"0AEXAMPLEDRIVE\"]\n",
-        )?;
-        let mut request = fetch_request(
-            &root,
-            "drive",
-            "drive",
-            json!({
-                "changes": false, "meet": false, "shared_drives": ["0AEXAMPLEDRIVE"]
-            }),
-        )?;
-        let source = source::open(&spec, "drive")?;
-        let first = run_conformance(source.as_ref(), &request);
-        let first_calls = server.requests()?.len();
-        let cursor = first
-            .streams
-            .get("shared-drive:0AEXAMPLEDRIVE")
-            .and_then(|stream| stream.cursor.clone());
-        if let Request::Fetch(fetch) = &mut request {
-            if let Some(cursor) = &cursor {
-                fetch
-                    .cursors
-                    .insert("shared-drive:0AEXAMPLEDRIVE".to_owned(), cursor.clone());
-            }
-            fetch.window_end = timestamp("2026-10-25T19:00:00Z")?;
-        }
-        let later = run_conformance(source.as_ref(), &request);
-        Ok((first, later, first_calls, server.requests()?))
-    })();
+    let spec = source_spec(
+        "drive",
+        "changes = false\nmeet = false\nshared_drives = [\"0AEXAMPLEDRIVE\"]\n",
+    )?;
+    let config = json!({ "changes": false, "meet": false, "shared_drives": ["0AEXAMPLEDRIVE"] });
+    let source = source::open(&spec, "drive")?;
+    let request = fetch_request(&root, "drive", "drive", config.clone())?;
+    let first = run_conformance(source.as_ref(), &request);
+    let first_calls = server.requests()?.len();
+    let cursor = first
+        .streams
+        .get("shared-drive:0AEXAMPLEDRIVE")
+        .and_then(|stream| stream.cursor.clone())
+        .unwrap_or_default();
+    let request = fetch_from(
+        &root,
+        "drive",
+        config,
+        &[("shared-drive:0AEXAMPLEDRIVE", &cursor)],
+        "2026-10-25T19:00:00Z",
+        24,
+    )?;
+    let later = run_conformance(source.as_ref(), &request);
+    let requests = server.requests()?;
     clear_google_environment();
     remove_scratch(&root)?;
-    let (first, later, first_calls, requests) = result?;
+
     assert_shared_drive_outcome(
         &first,
         "drive:1OrchardFirstExample0000000",

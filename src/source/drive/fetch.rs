@@ -31,7 +31,7 @@ const REFERENCE_MIMES: [&str; 2] = [
 pub(super) const MAX_CHANGED_FILES: usize = 500;
 
 /// The stream one shared drive is read on, so each drive keeps its own changes cursor.
-pub(super) fn shared_stream(drive: &str) -> String {
+fn shared_stream(drive: &str) -> String {
     format!("shared-drive:{drive}")
 }
 
@@ -95,9 +95,14 @@ struct Collected {
 const PEOPLE_FIELDS: [&str; 4] = ["owners", "lastModifyingUser", "sharingUser", "permissions"];
 
 impl Collected {
-    fn file_ids(&self) -> impl Iterator<Item = &str> {
+    /// The ids of the files this stream stored for the window, which another stream then
+    /// leaves to it. A context record is not one of them: its file changed after the window
+    /// ended, so no window stores that change yet, and a feed that names the change must hold
+    /// its cursor at it rather than take this record for the whole file.
+    fn stored_file_ids(&self) -> impl Iterator<Item = &str> {
         self.records
             .iter()
+            .filter(|record| !record.context)
             .filter_map(|record| record.pointer.split_once(':').map(|(_, id)| id))
     }
 
@@ -258,17 +263,14 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     let mut covered = meet
         .iter()
         .filter_map(|collected| collected.as_ref().ok())
-        .flat_map(Collected::file_ids)
+        .flat_map(Collected::stored_file_ids)
         .collect::<BTreeSet<_>>();
     let shared = config
         .shared_drives
         .iter()
         .map(|drive| {
             let stream = shared_stream(drive);
-            let feed = Feed {
-                corpus: Corpus::Drive(drive),
-                stream: &stream,
-            };
+            let feed = Feed::shared(drive, &stream);
             let collected = collect_changes(request, config, api, &covered, feed);
             (stream, collected)
         })
@@ -277,13 +279,10 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
         shared
             .iter()
             .filter_map(|(_, collected)| collected.as_ref().ok())
-            .flat_map(Collected::file_ids),
+            .flat_map(Collected::stored_file_ids),
     );
     if config.changes {
-        let feed = Feed {
-            corpus: Corpus::User,
-            stream: STREAM_CHANGES,
-        };
+        let feed = Feed::user();
         let collected = collect_changes(request, config, api, &covered, feed);
         super::emit_stream(
             STREAM_CHANGES,
@@ -308,14 +307,37 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     Ok(())
 }
 
-/// Which body of files one changes stream reads, and the stream it is read on: the user's own
-/// corpus on `drive`, and one shared drive on its own stream.
+/// Which body of files one changes stream reads, and the stream it is read on. Only
+/// [`Feed::user`] and [`Feed::shared`] pair the two: the user's own corpus on
+/// [`STREAM_CHANGES`], and one shared drive on the stream [`shared_stream`] made for it.
 #[derive(Clone, Copy)]
 struct Feed<'a> {
     corpus: Corpus<'a>,
     stream: &'a str,
 }
 
+impl<'a> Feed<'a> {
+    /// Everything the credential can see, read on [`STREAM_CHANGES`].
+    const fn user() -> Self {
+        Self {
+            corpus: Corpus::User,
+            stream: STREAM_CHANGES,
+        }
+    }
+
+    /// One shared drive, read on `stream`, the name [`shared_stream`] made for that drive. A
+    /// drive read on another's stream would follow its feed from the other's cursor.
+    fn shared(drive: &'a str, stream: &'a str) -> Self {
+        debug_assert_eq!(stream.strip_prefix("shared-drive:"), Some(drive));
+        Self {
+            corpus: Corpus::Drive(drive),
+            stream,
+        }
+    }
+}
+
+/// Whether this feed leaves `file` to another: an entry that points at content instead of
+/// holding it, or a file another stream already stored for this window.
 fn skips(file: &Value, covered: &BTreeSet<&str>) -> bool {
     is_reference(file)
         || file

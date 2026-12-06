@@ -11,11 +11,16 @@ fn stream() -> String {
 
 /// A document of the shared drive `drive`, as its listing and its changes feed give one.
 fn document_in(id: &str, name: &str, drive: &str) -> Value {
+    document_in_at(id, name, drive, "2026-10-25T17:00:00Z")
+}
+
+/// The same document, changed at `modified`.
+fn document_in_at(id: &str, name: &str, drive: &str, modified: &str) -> Value {
     json!({
         "id": id,
         "name": name,
         "mimeType": "application/vnd.google-apps.document",
-        "modifiedTime": "2026-10-25T17:00:00Z",
+        "modifiedTime": modified,
         "webViewLink": format!("https://docs.google.com/document/d/{id}"),
         "lastModifyingUser": {"displayName": "Ada Lovelace"},
         "driveId": drive,
@@ -297,10 +302,12 @@ fn a_shared_drive_file_that_names_an_excluded_key_is_withheld() -> Result<()> {
 
 #[test]
 fn enabling_a_shared_drive_keeps_queued_changes_older_than_its_backfill() -> Result<()> {
-    let mut queued = document_in("doc-queued", "An earlier plan", DRIVE);
-    *queued
-        .get_mut("modifiedTime")
-        .context("the file has a modified time")? = json!("2026-10-20T17:00:00Z");
+    let queued = document_in_at(
+        "doc-queued",
+        "An earlier plan",
+        DRIVE,
+        "2026-10-20T17:00:00Z",
+    );
     let api = FakeDriveApi {
         start_page_token: "shared-start".to_owned(),
         changes: Changes {
@@ -378,6 +385,80 @@ fn a_shared_drive_keeps_a_transcript_the_user_corpus_did_not_list() -> Result<()
     assert_eq!(
         stream_cursor(&messages, &stream()).as_deref(),
         Some("shared-start@2026-10-25T18:00:00Z")
+    );
+    Ok(())
+}
+
+/// A Meet artifact changed after the window ends is a context record: this window does not
+/// store that change, so the drive's feed holds its cursor at it instead of taking the Meet
+/// copy for the whole file.
+#[test]
+fn a_meet_artifact_changed_after_the_window_holds_the_shared_drives_cursor() -> Result<()> {
+    let late = document_in_at(
+        "doc-late",
+        "Orchard retrospective",
+        DRIVE,
+        "2026-10-25T18:30:00Z",
+    );
+    let api = FakeDriveApi {
+        files: vec![
+            (
+                "name =".to_owned(),
+                vec![json!({
+                    "id": "meet-root", "mimeType": "application/vnd.google-apps.folder"
+                })],
+            ),
+            (
+                "'meet-root' in parents".to_owned(),
+                vec![json!({
+                    "id": "meeting-folder", "mimeType": "application/vnd.google-apps.folder"
+                })],
+            ),
+            ("'meeting-folder' in parents".to_owned(), vec![late.clone()]),
+        ],
+        pages: BTreeMap::from([(
+            format!("drive={DRIVE} tok-5"),
+            Changes {
+                files: vec![late],
+                next_page_token: "tok-6".to_owned(),
+                more: false,
+            },
+        )]),
+        exports: BTreeMap::from([(
+            "doc-late".to_owned(),
+            ("what the meeting settled".to_owned(), false),
+        )]),
+        ..FakeDriveApi::default()
+    };
+    let cursor = stream();
+    let request = request(
+        json!({"changes": false, "shared_drives": [DRIVE]}),
+        Some((&cursor, "tok-5@2026-10-25T16:00:00Z")),
+    )?;
+
+    let messages = run_fetch(&api, &request)?;
+
+    let stored = records(&messages);
+    let [record] = stored.as_slice() else {
+        bail!("stored {:?}, want the Meet copy alone", pointers(&messages));
+    };
+    assert_eq!(record.pointer, "drive:doc-late");
+    assert_eq!(record.stream, STREAM_MEET);
+    assert!(
+        record.context,
+        "the artifact changed after the window ended"
+    );
+    assert_eq!(
+        stream_cursor(&messages, &stream()).as_deref(),
+        Some("tok-5@2026-10-25T16:00:00Z"),
+        "the shared feed must hold its cursor at the page naming the change"
+    );
+    assert!(
+        warnings(&messages)
+            .iter()
+            .any(|warning| warning.contains("changed after the window ended")),
+        "{:?}",
+        warnings(&messages)
     );
     Ok(())
 }

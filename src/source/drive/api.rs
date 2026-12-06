@@ -49,6 +49,15 @@ impl Corpus<'_> {
             Corpus::Drive(drive) => Some(("driveId", drive.to_owned())),
         }
     }
+
+    /// The body of files a listing searches, `corpora`: everything the credential can see, or
+    /// the one shared drive [`Corpus::drive_id`] names.
+    const fn corpora(self) -> &'static str {
+        match self {
+            Corpus::User => "user",
+            Corpus::Drive(_) => "drive",
+        }
+    }
 }
 
 pub(super) trait DriveApi {
@@ -153,13 +162,7 @@ impl DriveApi for GoogleDriveApi {
             ("supportsAllDrives", "true".to_owned()),
             ("includeItemsFromAllDrives", "true".to_owned()),
         ];
-        parameters.push((
-            "corpora",
-            match corpus {
-                Corpus::User => "user".to_owned(),
-                Corpus::Drive(_) => "drive".to_owned(),
-            },
-        ));
+        parameters.push(("corpora", corpus.corpora().to_owned()));
         parameters.extend(corpus.drive_id());
         let pages = self
             .google
