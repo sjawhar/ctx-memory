@@ -13,6 +13,7 @@
 //!
 //! Without a `person_login` the rule is off and every message is kept.
 
+pub mod check;
 pub mod report;
 #[cfg(test)]
 mod tests;

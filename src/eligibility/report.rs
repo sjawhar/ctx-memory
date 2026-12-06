@@ -227,3 +227,40 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// One row as a rows file holds it, with its window.
+#[derive(Serialize)]
+struct RowLine<'a> {
+    window: &'a str,
+    pointer: &'a str,
+    verdict: &'a str,
+    reason: Reason,
+    author: Option<&'a str>,
+    author_kind: AuthorKind,
+    label: Option<&'a str>,
+}
+
+/// Writes `rows` of `window` as JSON Lines: `{window, pointer, verdict, reason, author,
+/// author_kind, label}`. Authors stay in this file and never reach a check's report.
+///
+/// # Errors
+///
+/// Returns an error when a row cannot be written.
+pub fn write_rows(out: &mut dyn Write, window: &str, rows: &[MessageReport]) -> Result<()> {
+    for row in rows {
+        serde_json::to_writer(
+            &mut *out,
+            &RowLine {
+                window,
+                pointer: &row.pointer,
+                verdict: row.verdict,
+                reason: row.reason,
+                author: row.author.as_deref(),
+                author_kind: row.author_kind,
+                label: row.label.as_deref(),
+            },
+        )?;
+        writeln!(out)?;
+    }
+    Ok(())
+}

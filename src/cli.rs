@@ -15,6 +15,9 @@ use crate::api::github;
 use crate::context::Context;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta;
+use crate::eligibility::check::{
+    self as eligible_check, read_list, read_requests, Expectations, Outcome as CheckOutcome,
+};
 use crate::eligibility::report::{self as eligible, Only, Selection};
 use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
@@ -157,6 +160,23 @@ pub enum Command {
         /// List only kept or only dropped messages.
         #[arg(long, value_enum)]
         only: Option<Only>,
+        /// Judge the windows --from selects against the expectations and print the C1 report;
+        /// exit 1 when a check fails or nothing could be judged.
+        #[arg(long, requires = "from")]
+        check: bool,
+        /// With --check: pointers that must be kept, one a line.
+        #[arg(long, value_name = "FILE", requires = "check")]
+        expect_kept: Option<PathBuf>,
+        /// With --check: items (`github:<owner>/<repo>#<n>`) that must have a kept ready
+        /// review-request record, one a line.
+        #[arg(long, value_name = "FILE", requires = "check")]
+        expect_ready: Option<PathBuf>,
+        /// With --check: the review-request lines the fill's fetches logged.
+        #[arg(long, value_name = "FILE", requires = "check")]
+        requests: Option<PathBuf>,
+        /// With --check: write every row, with its window and author, as JSON Lines.
+        #[arg(long, value_name = "FILE", requires = "check")]
+        rows: Option<PathBuf>,
     },
     /// Print what the tree's context source says about the subjects one window names.
     Context {
@@ -426,7 +446,7 @@ impl Command {
             | Self::Dossier { .. }
             | Self::Open { .. }
             | Self::Pending { .. }
-            | Self::Eligible { .. }
+            | Self::Eligible { check: false, .. }
             | Self::Resolve { .. }
             | Self::Marker {
                 command: MarkerCommand::Show,
@@ -498,6 +518,9 @@ impl Command {
             | Self::State { .. }
             | Self::Slack { .. }
             | Self::Serve(_)
+            // Its check flags name files on the caller's machine, which a server must never
+            // read as its own.
+            | Self::Eligible { check: true, .. }
             // What an external subcommand does is its own business.
             | Self::External(_) => Remote::Local,
         }
@@ -1209,13 +1232,19 @@ fn run_context(
     Ok(Outcome::Pass)
 }
 
-/// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them.
+/// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them,
+/// or with `--check`, C1's report on them.
 fn run_eligible(run: &mut Run<'_, '_>, command: &Command) -> Result<Outcome> {
     let Command::Eligible {
         window,
         from,
         until,
         only,
+        check,
+        expect_kept,
+        expect_ready,
+        requests,
+        rows,
     } = command
     else {
         return Err(anyhow!("ctx eligible was dispatched for another command"));
@@ -1226,9 +1255,31 @@ fn run_eligible(run: &mut Run<'_, '_>, command: &Command) -> Result<Outcome> {
         until: until.as_deref().map(WindowId::parse).transpose()?,
         only: *only,
     };
-    let report = eligible::report(run.context, &selection)?;
-    run.emit("eligible", &report, eligible::print)?;
-    Ok(Outcome::Pass)
+    if !*check {
+        let report = eligible::report(run.context, &selection)?;
+        run.emit("eligible", &report, eligible::print)?;
+        return Ok(Outcome::Pass);
+    }
+    let expectations = Expectations {
+        kept: expect_kept
+            .as_deref()
+            .map(read_list)
+            .transpose()?
+            .unwrap_or_default(),
+        ready: expect_ready
+            .as_deref()
+            .map(read_list)
+            .transpose()?
+            .unwrap_or_default(),
+        requests: requests.as_deref().map(read_requests).transpose()?,
+    };
+    let report = eligible_check::check(run.context, &selection, &expectations, rows.as_deref())?;
+    run.emit("eligible", &report, eligible_check::print_check)?;
+    Ok(if report.outcome == CheckOutcome::Passed {
+        Outcome::Pass
+    } else {
+        Outcome::StructuralDefects
+    })
 }
 
 fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>) -> Result<Outcome> {
