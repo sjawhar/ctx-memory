@@ -638,11 +638,7 @@ fn rest_pages_preserve_lists_comparisons_and_combined_statuses_but_reject_unknow
             let page = client.get_page(1_000_002, &api.url("/endpoint"))?;
             assert_eq!(json!(page.items), items, "{body}");
             assert_eq!(page.total, total, "{body}");
-            assert_eq!(
-                page.status_state.as_deref(),
-                body.get("state").and_then(Value::as_str),
-                "{body}"
-            );
+            assert_eq!(page.combined_status, body.get("state").is_some(), "{body}");
         }
         for body in [
             json!({}),

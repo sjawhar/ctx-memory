@@ -665,7 +665,7 @@ fn read_required_statuses<C: GithubApi + ?Sized>(
             .map_err(|_| Wait::RequiredStatuses)?
             .map_err(rest_wait)?;
         if page.kind != PageKind::Items
-            || page.status_state.is_none()
+            || !page.combined_status
             || page.total.is_none()
             || expected.is_some_and(|total| Some(total) != page.total)
         {

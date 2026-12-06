@@ -609,8 +609,8 @@ pub struct Page {
     pub total: Option<u64>,
     /// What GitHub answered: the page, or a refusal.
     pub kind: PageKind,
-    /// The combined state of a commit's statuses, when this is a combined-status response.
-    pub status_state: Option<String>,
+    /// Whether this is a commit's combined status, with one of GitHub's four combined states.
+    pub combined_status: bool,
 }
 
 /// The GitHub App as a reader: it gets a read-only token for each installation and reads the
@@ -971,13 +971,17 @@ impl GithubClient {
         if !status.is_success() {
             bail!("GitHub answered {status} {}, to GET {url}", excerpt(&body));
         }
-        let (items, total, status_state) = page_payload(&body, url)?;
+        let Payload {
+            items,
+            total,
+            combined_status,
+        } = page_payload(&body, url)?;
         Ok(Page {
             items,
             next: link(&headers, "next"),
             last: link(&headers, "last"),
             total,
-            status_state,
+            combined_status,
             kind: PageKind::Items,
             ..rated
         })
@@ -1003,24 +1007,42 @@ impl GithubClient {
     }
 }
 
-fn page_payload(body: &Value, url: &str) -> Result<(Vec<Value>, Option<u64>, Option<String>)> {
+/// What a successful page's body holds: its items, the total a comparison or a combined
+/// status names, and whether it is a commit's combined status.
+struct Payload {
+    items: Vec<Value>,
+    total: Option<u64>,
+    combined_status: bool,
+}
+
+fn page_payload(body: &Value, url: &str) -> Result<Payload> {
     if let Some(items) = body.as_array() {
-        return Ok((items.clone(), None, None));
+        return Ok(Payload {
+            items: items.clone(),
+            total: None,
+            combined_status: false,
+        });
     }
     if let (Some(items), Some(total)) = (
         body.get("commits").and_then(Value::as_array),
         body.get("total_commits").and_then(Value::as_u64),
     ) {
-        return Ok((items.clone(), Some(total), None));
+        return Ok(Payload {
+            items: items.clone(),
+            total: Some(total),
+            combined_status: false,
+        });
     }
-    if let (Some(items), Some(total), Some(state)) = (
+    if let (Some(items), Some(total), Some("pending" | "success" | "failure" | "error")) = (
         body.get("statuses").and_then(Value::as_array),
         body.get("total_count").and_then(Value::as_u64),
         body.get("state").and_then(Value::as_str),
     ) {
-        if matches!(state, "pending" | "success" | "failure" | "error") {
-            return Ok((items.clone(), Some(total), Some(state.to_owned())));
-        }
+        return Ok(Payload {
+            items: items.clone(),
+            total: Some(total),
+            combined_status: true,
+        });
     }
     bail!("GitHub answered an unrecognized page body, to GET {url}")
 }
