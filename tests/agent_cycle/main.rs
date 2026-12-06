@@ -10,3 +10,4 @@ mod outcome;
 mod policy;
 mod thread_notes;
 mod threads;
+mod trial;

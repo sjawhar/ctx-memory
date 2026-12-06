@@ -1,0 +1,594 @@
+use std::path::Path;
+use std::process::{Command, Output};
+
+use anyhow::{ensure, Context as _, Result};
+use serde_json::json;
+
+use super::fixtures::{remove_scratch, repo, scratch};
+
+fn report(dir: &Path) -> Result<Output> {
+    Ok(Command::new("sh")
+        .arg(repo().join("runner/thread-report.sh"))
+        .arg(dir)
+        .arg("trial-A")
+        .output()?)
+}
+
+#[test]
+fn thread_report_gives_each_thread_its_sessions_cost_and_wall_time() -> Result<()> {
+    let dir = scratch("thread-report")?;
+    for (name, threads, cost, ended) in [
+        ("trial-A.r1w1", vec!["A"], 0.42, 160),
+        ("trial-A.r1w2", vec!["B", "C"], 1.0, 200),
+    ] {
+        let done=threads.iter().map(|key|json!({"thread":key,"dispositions":[{"record":"decisions/x.md","pointers":[]}]})).collect::<Vec<_>>();
+        std::fs::write(
+            dir.join(format!("{name}.result.json")),
+            serde_json::to_vec(
+                &json!({"session":name,"threads":threads,"done":done,"cost":cost,"started":100,"ended":ended,"turns":2}),
+            )?,
+        )?;
+    }
+    let out = report(&dir)?;
+    remove_scratch(&dir)?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)?;
+    let rows = text.lines().collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            "thread_key\tsession\toutcome\tcost_usd\twall_seconds\tturns",
+            "A\ttrial-A.r1w1\twritten\t0.42\t60\t2",
+            "B\ttrial-A.r1w2\twritten\t0.5\t50\t1",
+            "C\ttrial-A.r1w2\twritten\t0.5\t50\t1",
+            "total\t\t\t1.42\t160\t4"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn thread_report_fails_when_a_thread_has_no_cost_line() -> Result<()> {
+    let dir = scratch("thread-report-no-cost")?;
+    std::fs::write(
+        dir.join("trial-A.r1w1.result.json"),
+        serde_json::to_vec(
+            &json!({"session":"trial-A.r1w1","threads":["echo:C0EXAMPLE01/1"],"done":[],"cost":null,"started":100,"ended":160,"turns":0}),
+        )?,
+    )?;
+    let out = report(&dir)?;
+    remove_scratch(&dir)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("echo:C0EXAMPLE01/1"));
+    Ok(())
+}
+
+#[test]
+fn thread_report_refuses_an_empty_population_instead_of_reporting_zero_cost() -> Result<()> {
+    let dir = scratch("thread-report-empty")?;
+    let out = report(&dir)?;
+    remove_scratch(&dir)?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no session results"));
+    Ok(())
+}
+
+mod driver {
+    use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
+    use anyhow::{ensure, Context as _, Result};
+    use serde_json::{json, Value};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    fn git(dir: &Path, args: &[&str]) -> Result<()> {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+    struct Rig {
+        root: PathBuf,
+    }
+    impl Rig {
+        fn new() -> Result<Self> {
+            let root = scratch("thread-trial-driver")?;
+            for d in [
+                "bin",
+                "base/decisions",
+                "data/windows/2026-11-27T01",
+                "data/windows/2026-11-27T02",
+                "data/windows/2026-11-27T03",
+                "s1/bin",
+                "s1/runner",
+            ] {
+                std::fs::create_dir_all(root.join(d))?;
+            }
+            git(&root.join("base"), &["init", "-q", "-b", "main"])?;
+            git(
+                &root.join("base"),
+                &["config", "user.email", "example-person@example.org"],
+            )?;
+            git(
+                &root.join("base"),
+                &["config", "user.name", "Example Person"],
+            )?;
+            for name in ["example", "other"] {
+                std::fs::write(root.join(format!("base/decisions/{name}.md")),"---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/old\n---\n# Record\n")?;
+            }
+            git(&root.join("base"), &["add", "."])?;
+            git(&root.join("base"), &["commit", "-qm", "base"])?;
+            std::fs::write(
+                root.join("threads.txt"),
+                "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\n",
+            )?;
+            std::fs::write(
+                root.join("records.txt"),
+                "decisions/example.md\ndecisions/other.md\n",
+            )?;
+            std::fs::write(root.join("data/sources.json"), "{}")?;
+            std::fs::write(
+                root.join("data/marker.json"),
+                "{\"window\":\"2026-11-27T01\"}",
+            )?;
+            for (id, pointer, key, ts) in [
+                (
+                    "01",
+                    "echo:C0EXAMPLE01/old",
+                    "echo:C0EXAMPLE01",
+                    "2026-11-27T00:00:00Z",
+                ),
+                (
+                    "02",
+                    "echo:C0EXAMPLE01/reply",
+                    "echo:C0EXAMPLE01",
+                    "2026-11-27T02:00:00Z",
+                ),
+                (
+                    "03",
+                    "echo:C0EXAMPLE02/reply",
+                    "echo:C0EXAMPLE02",
+                    "2026-11-27T03:00:00Z",
+                ),
+            ] {
+                std::fs::write(
+                    root.join(format!("data/windows/2026-11-27T{id}/records.jsonl")),
+                    format!("{}\n", json!({"pointer":pointer,"thread":key,"ts":ts})),
+                )?;
+            }
+            write_executable(&root.join("bin/ctx"), CTX)?;
+            write_executable(&root.join("bin/run-cycle.sh"), RUNNER)?;
+            write_executable(&root.join("s1/bin/ctx"), CTX)?;
+            write_executable(&root.join("s1/runner/run-cycle.sh"), RUNNER)?;
+            Ok(Self { root })
+        }
+        fn run(&self, commit_c: bool, lease: bool) -> Result<Output> {
+            let mut cmd = Command::new("sh");
+            cmd.arg(repo().join("runner/thread-trial.sh"))
+                .arg("--tree-remote")
+                .arg(self.root.join("base"))
+                .arg("--data")
+                .arg(self.root.join("data"))
+                .arg("--threads")
+                .arg(self.root.join("threads.txt"))
+                .arg("--records")
+                .arg(self.root.join("records.txt"))
+                .arg("--c3-records")
+                .arg(self.root.join("records.txt"))
+                .arg("--windows-root")
+                .arg(self.root.join("s1"))
+                .arg("--out")
+                .arg(self.root.join("out"))
+                .env("TEST_ROOT", &self.root)
+                .env("TEST_COMMIT_C", if commit_c { "1" } else { "0" })
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        self.root.join("bin").display(),
+                        std::env::var("PATH")?
+                    ),
+                )
+                .env_remove("CTX_SERVER")
+                .env_remove("CTX_MEMORY")
+                .env_remove("CTX_SERVER_AUDIENCE")
+                .env_remove("CTX_IMPERSONATE_SA");
+            if lease {
+                cmd.args([
+                    "--lease-bucket",
+                    "example-trial-lease",
+                    "--principal",
+                    "example-person@example.org",
+                ]);
+            }
+            Ok(cmd.output()?)
+        }
+        fn json(&self, name: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&std::fs::read(
+                self.root.join("out").join(name),
+            )?)?)
+        }
+    }
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = remove_scratch(&self.root);
+        }
+    }
+    const CTX: &str = r#"#!/bin/sh
+set -eu
+memory=
+if [ "${1-}" = --memory ]; then memory="$2";shift 2;fi
+[ "${1-}" != --json ] || shift
+case "$1" in
+rules) git clone -q "$CTX_MEMORY_REMOTE" "$memory";echo '{"data":{}}' ;;
+serve) case "$*" in *8182*) slot=8182;;*) slot=8181;;esac; echo "$CTX_MEMORY_REMOTE" > "$TEST_ROOT/server-$slot";exec sleep 600 ;;
+protocol) test -f "$TEST_ROOT/server-${CTX_SERVER##*:}";echo '{"data":{}}' ;;
+thread)
+ case "$*" in *--record*) keys='["echo:C0EXAMPLE01"]';;*echo:C0EXAMPLE09/*) keys='["echo:C0EXAMPLE09"]';;*echo:C0EXAMPLE02*) keys='["echo:C0EXAMPLE02"]';;*) keys='["echo:C0EXAMPLE01"]';;esac
+ jq -nc --argjson keys "$keys" '{data:{threads:[$keys[]|{thread_key:.,records:[],stored_messages:2}]}}' ;;
+record)
+ path="$3"
+ status=$(git -C "$memory" show "HEAD:$path" | jq -Rsr 'split("\n")|map(select(startswith("status: ")))|first|sub("status: ";"")')
+ pointer=$(git -C "$memory" show "HEAD:$path" | jq -Rsr 'split("\n")|map(select(startswith("source: ")))|first|sub("source: ";"")')
+ jq -nc --arg status "$status" --arg pointer "$pointer" '{data:{frontmatter:{status:$status,source:$pointer}}}' ;;
+resolve)
+ text=$(printf '[2026-11-27T00:00:00Z] example-person\necho:C0EXAMPLE01/old\nOld source')
+ case "$*" in *--thread*) text=$(printf '%s\n\n[2026-11-27T01:00:00Z] example-person\necho:C0EXAMPLE01/reply\nSettled source' "$text");;esac
+ jq -nc --arg text "$text" '{data:[{text:$text,error:null}]}' ;;
+pending)
+ if [ -f "$TEST_ROOT/w-finished" ];then echo '{"data":{"windows":[]}}';else echo '{"data":{"windows":[{"window":"2026-11-27T02"}]}}';fi ;;
+delta)
+ case "$*" in *T03*) if [ -f "$TEST_ROOT/delta-override.json" ];then cat "$TEST_ROOT/delta-override.json";exit 0;fi;;esac
+ case "$*" in *T01*) key=echo:C0EXAMPLE01;p=echo:C0EXAMPLE01/old;;*T02*) key=echo:C0EXAMPLE01;p=echo:C0EXAMPLE01/reply;;*) key=echo:C0EXAMPLE02;p=echo:C0EXAMPLE02/reply;;esac
+ jq -nc --arg key "$key" --arg p "$p" '{data:{new_messages:[{pointer:$p}],threads:[{thread_key:$key,new_pointers:[$p]}]}}' ;;
+*) echo "unknown ctx $*" >&2;exit 1;;
+esac
+"#;
+    const RUNNER: &str = r#"#!/bin/sh
+set -eu
+echo "$CTX_EXECUTION|${CTX_LEASE_BUCKET-}|$HOME|${CTX_RUNNER_ROOT-}|$CTX_DATA_DIR|$*" >> "$TEST_ROOT/runs"
+printf 'trial-runner: %s\n' "$CTX_EXECUTION"
+if [ "$CTX_EXECUTION" = trial-W ]; then
+ test -d "$CTX_DATA_DIR/windows/2026-11-27T02"
+ test ! -L "$CTX_DATA_DIR/windows/2026-11-27T02"
+ test -L "$CTX_DATA_DIR/windows/2026-11-27T02/records.jsonl"
+ test ! -d "$CTX_DATA_DIR/windows/2026-11-27T01"
+ test ! -d "$CTX_DATA_DIR/windows/2026-11-27T03"
+ remote=$(cat "$TEST_ROOT/server-8182")
+ git clone -q "$remote" "$TEST_ROOT/work-W"
+ git -C "$TEST_ROOT/work-W" config user.email example-person@example.org
+ git -C "$TEST_ROOT/work-W" config user.name 'Example Person'
+ printf '%s\n' --- 'type: question' 'status: deferred' 'source: echo:C0EXAMPLE01/old' --- > "$TEST_ROOT/work-W/decisions/example.md"
+ git -C "$TEST_ROOT/work-W" add .;git -C "$TEST_ROOT/work-W" commit -qm W;git -C "$TEST_ROOT/work-W" push -q origin main
+ : > "$TEST_ROOT/w-finished"
+ [ ! -f "$TEST_ROOT/fail-w" ] || exit 1
+ exit 0
+fi
+remote=$(cat "$TEST_ROOT/server-8181")
+clone="$TEST_ROOT/work-$CTX_EXECUTION"
+git clone -q "$remote" "$clone"
+git -C "$clone" config user.email example-person@example.org
+git -C "$clone" config user.name 'Example Person'
+if [ "$CTX_EXECUTION" != trial-C ] || [ "$TEST_COMMIT_C" = 1 ]; then
+ for name in example other; do
+  case "$name" in other) source=echo:C0EXAMPLE09/x;;*) source=echo:C0EXAMPLE01/reply;;esac
+  printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# new reply' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
+ done
+ git -C "$clone" add .;git -C "$clone" commit -qm "$CTX_EXECUTION";git -C "$clone" push -q origin main
+fi
+mkdir -p "$CTX_DATA_DIR/agent-sessions"
+[ ! -f "$TEST_ROOT/no-results" ] || exit 0
+cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
+jq -nc --argjson cost "$cost" --arg session "$CTX_EXECUTION.r1w1" '{session:$session,kind:"worker",threads:["echo:C0EXAMPLE01","echo:C0EXAMPLE02"],done:[{thread:"echo:C0EXAMPLE01",dispositions:[]},{thread:"echo:C0EXAMPLE02",dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1.result.json"
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n' '{"notes":[{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE09/x","change":"update"}]}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.round.json";fi
+"#;
+    #[test]
+    fn thread_trial_runs_three_replays_and_counts_the_last_runs_commits() -> Result<()> {
+        for (changed, n) in [(false, 0), (true, 1)] {
+            let rig = Rig::new()?;
+            let out = rig.run(changed, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                rig.json("summary.json")?.get("second_run_commits"),
+                Some(&json!(n))
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn thread_trial_prints_each_result_file_between_begin_and_end_lines() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout)?;
+        let mut cursor = 0;
+        for name in [
+            "summary.json",
+            "projection.json",
+            "records.tsv",
+            "report-A.tsv",
+            "report-B.tsv",
+        ] {
+            let begin = format!("thread-trial: begin {name}\n");
+            let end = format!("thread-trial: end {name}\n");
+            let rest = text.get(cursor..).context("remaining output")?;
+            let pos = rest.find(&begin).context("begin")? + cursor + begin.len();
+            let stop = text.get(pos..).context("body")?.find(&end).context("end")? + pos;
+            assert_eq!(
+                text.get(pos..stop),
+                Some(std::fs::read_to_string(rig.root.join("out").join(name))?.as_str())
+            );
+            cursor = stop + end.len();
+        }
+        Ok(())
+    }
+    #[test]
+    fn thread_trial_marks_whether_a_change_cites_its_own_thread() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let records = std::fs::read_to_string(rig.root.join("out/records.tsv"))?;
+        assert!(
+            records
+                .lines()
+                .any(|l| l.starts_with("decisions/example.md\t") && l.ends_with("\ty")),
+            "{records}"
+        );
+        assert!(
+            records
+                .lines()
+                .any(|l| l.starts_with("decisions/other.md\t") && l.ends_with("\tn")),
+            "{records}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn thread_trial_runs_the_s1_windows_ingest_first_over_the_settling_windows() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let runs = std::fs::read_to_string(rig.root.join("runs"))?;
+        let first = runs.lines().next().context("W run")?;
+        assert!(first.starts_with("trial-W|"), "{runs}");
+        assert!(first.contains("|/home/ctx-agent-s1|"));
+        assert!(first.contains(&rig.root.join("s1/runner").to_string_lossy().to_string()));
+        assert!(
+            std::fs::read_to_string(rig.root.join("out/records.tsv"))?.contains("status_after_W")
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/records.tsv"))?;
+        assert!(
+            rows.lines().any(|line| line
+                .starts_with("decisions/example.md\topen\tdeferred\tanswered\tanswered\t")),
+            "{rows}"
+        );
+        let stdout = String::from_utf8(out.stdout)?;
+        assert!(
+            stdout.find("thread-trial: W ").context("W summary")?
+                < stdout.find("trial-runner: trial-A").context("A start")?
+        );
+        Ok(())
+    }
+    #[test]
+    fn thread_trial_gives_the_replays_its_lease_bucket() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, true)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let runs = std::fs::read_to_string(rig.root.join("runs"))?;
+        for run in ["A", "B", "C"] {
+            assert!(
+                runs.contains(&format!("trial-{run}|example-trial-lease|")),
+                "{runs}"
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn thread_trial_projects_cost_per_day_and_drain_from_the_windows() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let p = rig.json("projection.json")?;
+        assert_eq!(p.get("cost_per_thread"), Some(&json!(0.5)));
+        assert_eq!(p.get("cost_per_day"), Some(&json!(1.5)));
+        assert_eq!(p.get("backlog_pairs"), Some(&json!(2)));
+        ensure!(p
+            .get("drain_hours")
+            .and_then(Value::as_f64)
+            .is_some_and(|n| n > 0.0));
+        Ok(())
+    }
+    #[test]
+    fn thread_trial_counts_thread_appearances_in_message_order_at_page_boundaries() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("data/marker.json"),
+            "{\"window\":\"2026-11-27T02\"}",
+        )?;
+        let a: Vec<_> = (0..500).map(|n| format!("echo:C0EXAMPLE01/{n}")).collect();
+        let b: Vec<_> = (0..500).map(|n| format!("echo:C0EXAMPLE02/{n}")).collect();
+        let messages: Vec<_> = a
+            .iter()
+            .zip(&b)
+            .flat_map(|(a, b)| [json!({"pointer":a}), json!({"pointer":b})])
+            .collect();
+        std::fs::write(
+            rig.root.join("delta-override.json"),
+            serde_json::to_vec(
+                &json!({"data":{"new_messages":messages,"threads":[{"thread_key":"echo:C0EXAMPLE01","new_pointers":a},{"thread_key":"echo:C0EXAMPLE02","new_pointers":b}]}}),
+            )?,
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("projection.json")?.get("backlog_pairs"),
+            Some(&json!(4))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_keeps_missing_cost_unknown_and_returns_failure() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("no-cost"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("echo:C0EXAMPLE01"));
+        assert!(rig
+            .json("summary.json")?
+            .pointer("/runs/A/cost")
+            .is_some_and(Value::is_null));
+        assert!(rig
+            .json("projection.json")?
+            .get("cost_per_day")
+            .is_some_and(Value::is_null));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_recognizes_a_citation_added_by_a_cross_thread_note() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("note"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/records.tsv"))?;
+        assert!(
+            rows.lines()
+                .find(|line| line.starts_with("decisions/other.md\t"))
+                .is_some_and(|line| line.ends_with("\ty")),
+            "{rows}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn thread_trial_still_attempts_b_and_c_when_a_has_no_session_result() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("no-results"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        let runs = std::fs::read_to_string(rig.root.join("runs"))?;
+        for run in ["trial-A", "trial-B", "trial-C"] {
+            assert!(runs.contains(run), "{runs}");
+        }
+        assert!(rig
+            .json("summary.json")?
+            .pointer("/runs/A/cost")
+            .is_some_and(Value::is_null));
+        Ok(())
+    }
+    #[test]
+    fn thread_trial_does_not_report_success_when_the_windows_control_failed() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("fail-w"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/W/exit"),
+            Some(&json!(1))
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn thread_report_does_not_read_another_execution_with_a_shared_prefix() -> Result<()> {
+    let dir = scratch("thread-report-prefix")?;
+    std::fs::write(
+        dir.join("trial-A.r1w1.result.json"),
+        serde_json::to_vec(
+            &json!({"session":"trial-A.r1w1","threads":["A"],"cost":1,"started":100,"ended":101,"turns":1}),
+        )?,
+    )?;
+    std::fs::write(
+        dir.join("trial-AB.r1w1.result.json"),
+        serde_json::to_vec(
+            &json!({"session":"trial-AB.r1w1","threads":["wrong"],"cost":null,"started":100,"ended":101,"turns":1}),
+        )?,
+    )?;
+    let out = report(&dir)?;
+    remove_scratch(&dir)?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8(out.stdout)?.contains("wrong"));
+    Ok(())
+}
+
+#[test]
+fn thread_report_accepts_a_real_zero_cost_without_treating_missing_cost_as_zero() -> Result<()> {
+    let dir = scratch("thread-report-zero-cost")?;
+    std::fs::write(
+        dir.join("trial-A.r1w1.result.json"),
+        serde_json::to_vec(
+            &json!({"session":"trial-A.r1w1","threads":["A"],"cost":0,"started":100,"ended":101,"turns":1}),
+        )?,
+    )?;
+    let out = report(&dir)?;
+    remove_scratch(&dir)?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)?;
+    assert_eq!(
+        text.lines()
+            .nth(1)
+            .context("A row")?
+            .split('\t')
+            .nth(3)
+            .context("A cost")?
+            .parse::<f64>()?,
+        0.0
+    );
+    Ok(())
+}

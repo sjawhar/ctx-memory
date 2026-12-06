@@ -576,6 +576,34 @@ fn record_show_prints_the_whole_record() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn record_show_json_exposes_parsed_frontmatter_without_changing_text() -> Result<()> {
+    let tree = fixture_tree()?;
+    let text="---\ntype: question\nstatus: answered\nquotes:\n  - source: echo:C0EXAMPLE01/old\n    quote: 'The answer is yes: proceed.'\n    tier: 2\n---\n# Answer\nThe body stays intact.\n";
+    std::fs::write(tree.join("decisions/open.md"), text)?;
+    let shown = ctx_output(&tree, &["--json", "record", "show", "decisions/open.md"])?;
+    let plain = ctx_output(&tree, &["record", "show", "decisions/open.md"])?;
+    remove_scratch(&tree)?;
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(
+        shown.pointer("/data/frontmatter/status"),
+        Some(&serde_json::json!("answered"))
+    );
+    assert_eq!(
+        shown.pointer("/data/frontmatter/quotes/0/source"),
+        Some(&serde_json::json!("echo:C0EXAMPLE01/old"))
+    );
+    assert_eq!(shown.pointer("/data/text"), Some(&serde_json::json!(text)));
+    assert!(plain.status.success());
+    assert_eq!(String::from_utf8(plain.stdout)?, text);
+    Ok(())
+}
+
 /// A path that names no record of the tree is an error, never empty text: a cycle that read
 /// nothing must not take it for an empty record.
 #[test]
