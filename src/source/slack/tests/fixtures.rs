@@ -168,7 +168,8 @@ impl SlackApi for FakeSlackApi {
 
 /// A thread as `conversations.replies` answers it: the parent, then each reply in order.
 pub(super) fn thread<S: AsRef<str>>(parent: &str, replies: &[S]) -> Vec<Value> {
-    let mut messages = vec![json!({"ts": parent, "text": "parent"})];
+    let mut messages = Vec::with_capacity(replies.len() + 1);
+    messages.push(json!({"ts": parent, "text": "parent"}));
     for reply in replies {
         messages.push(json!({"ts": reply.as_ref(), "thread_ts": parent, "text": "reply"}));
     }
