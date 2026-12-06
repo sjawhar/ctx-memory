@@ -74,7 +74,7 @@ pub struct SpelledMessage {
 pub struct Mentions<'s> {
     store: &'s Store,
     schemes: Vec<String>,
-    nets: BTreeMap<String, Option<ContentNet>>,
+    nets: BTreeMap<String, ContentNet>,
     names: RefCell<BTreeMap<String, Option<String>>>,
     every_name: RefCell<BTreeMap<String, Vec<String>>>,
 }
@@ -88,31 +88,28 @@ impl<'s> Mentions<'s> {
     pub fn new(store: &'s Store, sources: &[SourceConfig]) -> Result<Self> {
         let schemes = slack_schemes(sources)?;
         let mut invalid = BTreeSet::new();
-        let nets = sources
-            .iter()
-            .filter(|source| source.kind == "slack")
-            .map(|source| {
-                let net = crate::source::config_json(source)
-                    .and_then(|value| {
-                        serde_json::from_value::<Exclusions>(value)
-                            .context("parsing Slack content net")
-                    })
-                    .and_then(|exclusions| {
-                        ContentNet::build(&exclusions.net_lists(), &crate::source::environment)
-                    });
-                let net = match net {
-                    Ok(net) => Some(net),
-                    Err(error) => {
-                        invalid.insert(error.downcast_ref::<NetSetting>().map_or(
-                            "exclude_keys / exclude_terms / exclude_repositories / exclude_emails",
-                            |setting| setting.name(),
-                        ));
-                        None
-                    }
-                };
-                Ok((crate::source::scheme(source)?, net))
-            })
-            .collect::<Result<_>>()?;
+        let mut nets = BTreeMap::new();
+        for source in sources.iter().filter(|source| source.kind == "slack") {
+            let net = crate::source::config_json(source)
+                .and_then(|value| {
+                    serde_json::from_value::<Exclusions>(value).context("parsing Slack content net")
+                })
+                .and_then(|exclusions| {
+                    ContentNet::build(&exclusions.net_lists(), &crate::source::environment)
+                });
+            let scheme = crate::source::scheme(source)?;
+            match net {
+                Ok(net) => {
+                    nets.insert(scheme, net);
+                }
+                Err(error) => {
+                    invalid.insert(error.downcast_ref::<NetSetting>().map_or(
+                        "exclude_keys / exclude_terms / exclude_repositories / exclude_emails",
+                        |setting| setting.name(),
+                    ));
+                }
+            }
+        }
         if !invalid.is_empty() {
             eprintln!(
                 "warning: Slack mention filling disabled: invalid {}; serving stored text",
@@ -142,7 +139,6 @@ impl<'s> Mentions<'s> {
             .pointer
             .split_once(':')
             .and_then(|(scheme, _)| self.nets.get(scheme))
-            .and_then(Option::as_ref)
         else {
             return Ok(None);
         };
