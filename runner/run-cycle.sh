@@ -1835,8 +1835,10 @@ write_thread_context() {
 			context_start="$(date +%s)"
 			if context_answer="$(timeout "$context_seconds" ctx --json context --thread "$context_key" --max-subjects 30 --seconds "$context_seconds" 2>/dev/null)"; then
 				context_entry="$(printf '%s' "$context_answer" | jq -c --arg key "$context_key" '
-					.data | objects | {thread_key:$key,subjects:(.subjects//[]),items:(.items//[])}
-						+ (if has("unavailable") then {unavailable} else {} end)')" || context_entry=
+					.data | objects
+						| select((.subjects|type)=="array" and (.items|type)=="array")
+						| . as $data | {thread_key:$key,subjects,items}
+						+ (if $data|has("unavailable") then {unavailable:$data.unavailable} else {} end)')" || context_entry=
 			fi
 			round_context_seconds_left=$((round_context_seconds_left - ($(date +%s) - context_start)))
 		fi
@@ -1888,7 +1890,8 @@ write_session_result() {
 		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
 		| {session:$session,kind:$kind,threads:[$assignment[0].threads[].thread_key],
 			started:$started,ended:$ended,status:$status,done:$result.done,
-			cost:([$turns[].usage.cost.total|numbers]|if length>0 then add else null end),turns:($turns|length)}' >"$1.result.json"
+			cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
+				then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
 	chown 0:0 "$1.result.json"
 	chmod 0644 "$1.result.json"
 }

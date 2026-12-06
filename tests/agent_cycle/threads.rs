@@ -1300,3 +1300,68 @@ touch "$dir.exited"
     assert!(h.calls().contains("marker advance w1"));
     Ok(())
 }
+
+#[test]
+fn thread_context_falls_back_for_failed_malformed_spent_and_oversized_answers() -> Result<()> {
+    for mode in ["failed","malformed","spent","oversized"] {
+        let h=Harness::new("thread-context-fallbacks")?;
+        h.put("assignment",&json!({"threads":[thread("A",1,&["w1"]),thread("B",1,&["w1"])]}))?;
+        h.put("mode",&json!(mode))?;
+        h.put("context-answer",&json!({"data":{"subjects":["subject"],"items":[{"title":"x".repeat(100000)}]}}))?;
+        let out=h.run(r#"
+ctx() {
+    echo context >> "$TEST_ROOT/context-calls"
+    case "$(jq -r . "$TEST_ROOT/mode")" in
+    failed) return 1;;
+    malformed) echo '{"data":{"subjects":[],"items":"not an array"}}';;
+    spent) echo 101 > "$TEST_ROOT/clock"; return 124;;
+    oversized) cat "$TEST_ROOT/context-answer";;
+    esac
+}
+round_context_seconds_left=1
+write_thread_context "$TEST_ROOT/assignment" "$TEST_ROOT/context-output"
+"#)?;
+        ensure!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let context=h.get("context-output")?;
+        let entries=context["threads"].as_array().context("context threads")?;
+        assert_eq!(entries.len(),2);
+        for entry in entries {
+            assert!(entry["unavailable"].is_string(),"{mode}: {entry}");
+            assert_eq!(entry["items"],json!([]),"{mode}: {entry}");
+        }
+        assert!(std::fs::metadata(h.root.join("context-output"))?.len()<98304);
+        assert_eq!(std::fs::read_to_string(h.root.join("context-calls"))?.lines().count(),if mode=="spent"{1}else{2});
+    }
+    Ok(())
+}
+
+#[test]
+fn session_cost_is_exact_only_when_every_assistant_turn_reports_usage() -> Result<()> {
+    for (costs,expected) in [
+        (vec![Some(1.25),Some(2.5)],json!(3.75)),
+        (vec![Some(1.25),None],Value::Null),
+        (vec![None,None],Value::Null),
+        (vec![Some(0.0),Some(0.0)],json!(0.0)),
+    ] {
+        let h=Harness::new("thread-result-cost")?;
+        h.put("assignment",&json!({"threads":[]}))?;
+        std::fs::create_dir(h.root.join("session"))?;
+        h.put("session/.started",&json!(true))?;
+        h.put("session.ended",&json!(123))?;
+        let events=costs.into_iter().map(|cost| {
+            let mut message=json!({"role":"assistant","content":[]});
+            if let Some(cost)=cost { message["usage"]=json!({"cost":{"total":cost}}); }
+            json!({"type":"message_end","message":message}).to_string()
+        }).collect::<Vec<_>>().join("\n");
+        std::fs::write(h.root.join("session.events.json"),format!("{events}\n"))?;
+        let out=h.run("write_session_result \"$TEST_ROOT/session\" \"$TEST_ROOT/assignment\" '{\"done\":[],\"notes\":[]}'")?;
+        ensure!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        let result=h.get("session.result.json")?;
+        if expected.is_null() {
+            assert!(result["cost"].is_null(),"{result}");
+        } else {
+            assert_eq!(result["cost"].as_f64(),expected.as_f64());
+        }
+    }
+    Ok(())
+}
