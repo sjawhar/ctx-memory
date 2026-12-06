@@ -15,6 +15,7 @@ use crate::api::github;
 use crate::context::Context;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta;
+use crate::eligibility::report::{self as eligible, Only, Selection};
 use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::fetch::{self, FetchOptions, ReplayOptions};
@@ -44,7 +45,7 @@ use crate::source::{
 use crate::store::Store;
 use crate::sweep;
 use crate::tree::Doc;
-use crate::windows::{self, SourceManifest, Status, Window};
+use crate::windows::{self, SourceManifest, Status, Window, WindowId};
 
 #[derive(Parser)]
 #[command(name = "ctx", version, arg_required_else_help = true)]
@@ -141,6 +142,21 @@ pub enum Command {
         /// cycle. Omitted, every pending window is listed.
         #[arg(long)]
         limit: Option<usize>,
+    },
+    /// List or count what the eligibility rule keeps and drops in stored windows.
+    Eligible {
+        /// List each new message of this window with its verdict.
+        #[arg(long, conflicts_with_all = ["from", "until"], required_unless_present = "from")]
+        window: Option<String>,
+        /// Count verdicts in every window at or after this one; the id need not name a window.
+        #[arg(long)]
+        from: Option<String>,
+        /// With --from: the last window to count, inclusive.
+        #[arg(long, requires = "from")]
+        until: Option<String>,
+        /// List only kept or only dropped messages.
+        #[arg(long, value_enum)]
+        only: Option<Only>,
     },
     /// Print what the tree's context source says about the subjects one window names.
     Context {
@@ -352,6 +368,7 @@ impl Command {
                 command: CursorCommand::Show,
             } => "cursor show".to_owned(),
             Self::Pending { .. } => "pending".to_owned(),
+            Self::Eligible { .. } => "eligible".to_owned(),
             Self::Context { .. } => "context".to_owned(),
             Self::Marker {
                 command: MarkerCommand::Show,
@@ -409,6 +426,7 @@ impl Command {
             | Self::Dossier { .. }
             | Self::Open { .. }
             | Self::Pending { .. }
+            | Self::Eligible { .. }
             | Self::Resolve { .. }
             | Self::Marker {
                 command: MarkerCommand::Show,
@@ -820,6 +838,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Delta { window, write } => run_delta(run, window.as_deref(), *write),
         Command::Cursor { command } => run_cursor(run, command),
         Command::Pending { limit } => run_pending(run, *limit),
+        Command::Eligible { .. } => run_eligible(run, command),
         Command::Context {
             window,
             max_subjects,
@@ -1187,6 +1206,28 @@ fn run_context(
         crate::context_source::read,
     );
     run.emit("context", &payload, crate::context_source::print)?;
+    Ok(Outcome::Pass)
+}
+
+/// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them.
+fn run_eligible(run: &mut Run<'_, '_>, command: &Command) -> Result<Outcome> {
+    let Command::Eligible {
+        window,
+        from,
+        until,
+        only,
+    } = command
+    else {
+        return Err(anyhow!("ctx eligible was dispatched for another command"));
+    };
+    let selection = Selection {
+        window: window.clone(),
+        from: from.as_deref().map(WindowId::parse).transpose()?,
+        until: until.as_deref().map(WindowId::parse).transpose()?,
+        only: *only,
+    };
+    let report = eligible::report(run.context, &selection)?;
+    run.emit("eligible", &report, eligible::print)?;
     Ok(Outcome::Pass)
 }
 

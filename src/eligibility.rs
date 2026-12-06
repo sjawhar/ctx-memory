@@ -13,6 +13,7 @@
 //!
 //! Without a `person_login` the rule is off and every message is kept.
 
+pub mod report;
 #[cfg(test)]
 mod tests;
 
@@ -103,6 +104,40 @@ pub struct Verdict {
     pub kept: bool,
     pub reason: Reason,
     pub author_kind: AuthorKind,
+}
+
+impl Reason {
+    /// The name a report prints, as JSON spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NotRuled => "not-ruled",
+            Self::Person => "person",
+            Self::NamesPerson => "names-person",
+            Self::Assigned => "assigned",
+            Self::ReviewRequestByName => "review-request-by-name",
+            Self::ReviewRequestReady => "review-request-ready",
+            Self::Commit => "commit",
+            Self::Agent => "agent",
+            Self::Bot => "bot",
+            Self::ReviewRequestNotEligible => "review-request-not-eligible",
+            Self::NotificationNotForPerson => "notification-not-for-person",
+            Self::Excluded => "excluded",
+        }
+    }
+}
+
+impl AuthorKind {
+    /// The name a report prints, as JSON spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Agent => "agent",
+            Self::Bot => "bot",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 impl Verdict {
