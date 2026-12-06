@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use super::{AuthorKind, Eligibility, Reason, Verdict};
+use super::{AuthorKind, Decision, Eligibility, Reason, Verdict};
 use crate::context::Context;
 use crate::delta;
 use crate::exclude::Exclusion;
@@ -22,21 +22,39 @@ use crate::output::printable;
 use crate::record::Record;
 use crate::windows::{self, Window, WindowId};
 
-/// Which rows a report lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Only {
-    Kept,
-    Dropped,
+/// The windows from one id through another, both included; neither id need name a window.
+#[derive(Debug)]
+pub struct Range {
+    pub from: WindowId,
+    /// The last id, or none for every window after `from`.
+    pub until: Option<WindowId>,
 }
 
-/// The windows a report covers: one window, listed message by message, or every window from
-/// one id through another, counted.
+impl Range {
+    /// The completed windows in the range, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the data directory or its windows cannot be read.
+    pub fn windows(&self, context: &Context) -> Result<Vec<Window>> {
+        Ok(windows::after(&context.data()?.windows(), None)?
+            .into_iter()
+            .filter(|window| {
+                window.id >= self.from
+                    && self.until.as_ref().is_none_or(|until| window.id <= *until)
+            })
+            .collect())
+    }
+}
+
+/// The windows a report covers.
 #[derive(Debug)]
-pub struct Selection {
-    pub window: Option<String>,
-    pub from: Option<WindowId>,
-    pub until: Option<WindowId>,
-    pub only: Option<Only>,
+pub enum Selection {
+    /// One window, `newest` or an id, listed message by message: every message, or only those
+    /// with the decision `only` names.
+    Window { id: String, only: Option<Decision> },
+    /// Every window in the range, counted.
+    Range(Range),
 }
 
 /// What the rule keeps and drops in the selected windows.
@@ -62,7 +80,8 @@ pub struct MessageReport {
     pub pointer: String,
     /// The delta message's own time, which pending orders and cuts pages by.
     pub ts: DateTime<Utc>,
-    pub verdict: &'static str,
+    /// The decision `reason` makes.
+    pub verdict: Decision,
     pub reason: Reason,
     pub author: Option<String>,
     pub author_kind: AuthorKind,
@@ -99,26 +118,17 @@ pub fn rows(
         .into_iter()
         .map(|message| {
             let record = records.get(&message.pointer);
-            let judged = record.filter(|record| !record.context).map_or(
-                Verdict {
-                    kept: true,
-                    reason: Reason::NotRuled,
-                    author_kind: AuthorKind::Unknown,
-                },
-                |record| eligibility.verdict(record),
-            );
+            let judged = record
+                .filter(|record| !record.context)
+                .map_or(Verdict::NOT_RULED, |record| eligibility.verdict(record));
             let verdict = if exclusion.matches(&message.pointer) {
-                Verdict {
-                    kept: false,
-                    reason: Reason::Excluded,
-                    author_kind: judged.author_kind,
-                }
+                Verdict::new(Reason::Excluded, judged.author_kind)
             } else {
                 judged
             };
             MessageReport {
                 ts: message.ts,
-                verdict: if verdict.kept { "kept" } else { "dropped" },
+                verdict: verdict.decision(),
                 reason: verdict.reason,
                 author: record
                     .and_then(|record| record.author.clone())
@@ -141,55 +151,44 @@ pub fn rows(
 /// or a selected window cannot be read.
 pub fn report(context: &Context, selection: &Selection) -> Result<Report> {
     let eligibility = Eligibility::configured(&context.config)?;
-    let data = context.data()?;
-    let selected = match &selection.window {
-        Some(window) => vec![Window::open(windows::resolve_arg(
-            window,
-            &data.windows(),
-        )?)?],
-        None => windows::after(&data.windows(), None)?
-            .into_iter()
-            .filter(|window| {
-                selection
-                    .from
-                    .as_ref()
-                    .is_none_or(|from| window.id >= *from)
-                    && selection
-                        .until
-                        .as_ref()
-                        .is_none_or(|until| window.id <= *until)
-            })
-            .collect(),
-    };
-    let windows = selected
-        .iter()
-        .map(|window| {
-            let rows = rows(context, window, &eligibility)?;
-            let kept = rows.iter().filter(|row| row.verdict == "kept").count();
-            let dropped = rows.len() - kept;
-            let mut by_reason = BTreeMap::new();
-            for row in &rows {
-                *by_reason.entry(row.reason).or_insert(0) += 1;
-            }
-            let messages = selection.window.is_some().then(|| {
+    let windows = match selection {
+        Selection::Window { id, only } => {
+            let window = Window::open(windows::resolve_arg(id, &context.data()?.windows())?)?;
+            let rows = rows(context, &window, &eligibility)?;
+            let mut counted = counts(&window, &rows);
+            counted.messages = Some(
                 rows.into_iter()
-                    .filter(|row| {
-                        selection
-                            .only
-                            .is_none_or(|only| (only == Only::Kept) == (row.verdict == "kept"))
-                    })
-                    .collect()
-            });
-            Ok(WindowReport {
-                window: window.id.to_string(),
-                kept,
-                dropped,
-                by_reason,
-                messages,
-            })
-        })
-        .collect::<Result<_>>()?;
+                    .filter(|row| only.is_none_or(|only| row.verdict == only))
+                    .collect(),
+            );
+            vec![counted]
+        }
+        Selection::Range(range) => range
+            .windows(context)?
+            .iter()
+            .map(|window| Ok(counts(window, &rows(context, window, &eligibility)?)))
+            .collect::<Result<_>>()?,
+    };
     Ok(Report { windows })
+}
+
+/// `window`'s counts of `rows`, kept and dropped and by reason, with no rows listed.
+fn counts(window: &Window, rows: &[MessageReport]) -> WindowReport {
+    let kept = rows
+        .iter()
+        .filter(|row| row.verdict == Decision::Kept)
+        .count();
+    let mut by_reason = BTreeMap::new();
+    for row in rows {
+        *by_reason.entry(row.reason).or_insert(0) += 1;
+    }
+    WindowReport {
+        window: window.id.to_string(),
+        kept,
+        dropped: rows.len() - kept,
+        by_reason,
+        messages: None,
+    }
 }
 
 /// One line for each window, `<window> kept <k> dropped <d> (<reason> <n>, …)`, then one for
@@ -217,7 +216,7 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
             writeln!(
                 out,
                 "{} {} {} {} {}",
-                row.verdict,
+                row.verdict.name(),
                 row.reason.name(),
                 row.author_kind.name(),
                 printable(row.author.as_deref().unwrap_or("unknown")),
@@ -233,7 +232,7 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
 struct RowLine<'a> {
     window: &'a str,
     pointer: &'a str,
-    verdict: &'a str,
+    verdict: Decision,
     reason: Reason,
     author: Option<&'a str>,
     author_kind: AuthorKind,

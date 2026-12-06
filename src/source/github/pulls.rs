@@ -58,7 +58,8 @@ pub(super) enum Reviewer {
 }
 
 impl Reviewer {
-    fn is_user(&self, person: &str) -> bool {
+    /// Whether the review is asked of the user `person`.
+    pub(super) fn is_user(&self, person: &str) -> bool {
         matches!(self, Self::User(login) if login.eq_ignore_ascii_case(person))
     }
 }
@@ -91,7 +92,8 @@ pub(super) struct AssignEvent {
 pub(super) struct ItemFacts {
     pub(super) number: u64,
     pub(super) is_pull: bool,
-    pub(super) state: String,
+    /// Whether GitHub calls it `OPEN`, not closed or merged.
+    pub(super) open: bool,
     pub(super) draft: bool,
     pub(super) title: String,
     pub(super) url: String,
@@ -130,6 +132,42 @@ pub(super) struct HeadFacts {
     pub(super) required: Vec<RequiredCheck>,
 }
 
+/// Why a pending review request does not need the person yet; a log line names it as
+/// [`Wait::name`] spells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Wait {
+    /// The item is closed or merged.
+    Closed,
+    Draft,
+    /// The pull request's review decision is `APPROVED` already.
+    Approved,
+    /// Another code owner's review is pending too.
+    OtherCodeOwner,
+    /// The run has no facts of the pull request's current head.
+    NoHeadFacts,
+    /// A required check has not passed.
+    Checks,
+    /// No one else approved the current head.
+    UnreviewedHead,
+    /// Someone else requested changes.
+    ChangesRequested,
+}
+
+impl Wait {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Draft => "draft",
+            Self::Approved => "approved",
+            Self::OtherCodeOwner => "other-code-owner",
+            Self::NoHeadFacts => "no-head-facts",
+            Self::Checks => "checks",
+            Self::UnreviewedHead => "unreviewed-head",
+            Self::ChangesRequested => "changes-requested",
+        }
+    }
+}
+
 /// Whether the person's pending review request needs the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -141,16 +179,14 @@ pub(super) enum Kind {
         approvers: Vec<String>,
         at: DateTime<Utc>,
     },
-    /// A code-owner request on a change not ready yet, and the first reason why.
-    Waiting {
-        event: RequestEvent,
-        why: &'static str,
-    },
-    /// A request that never needs the person, and why.
-    NotEligible {
-        event: RequestEvent,
-        why: &'static str,
-    },
+    /// A request that does not need the person yet — on a closed item, or a code-owner request
+    /// on a change not ready — and the first reason why.
+    Waiting { event: RequestEvent, why: Wait },
+    /// A request by name that an agent or a bot made, which never needs the person.
+    NotEligible(RequestEvent),
+    /// A review is pending from the person, and the timeline the query reads holds no event
+    /// that asked for it.
+    NoRequestEvent,
     /// No review is pending from the person.
     None,
 }
@@ -294,7 +330,7 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
     Ok(ItemFacts {
         number,
         is_pull,
-        state: text(node, "state")?.to_owned(),
+        open: text(node, "state")? == "OPEN",
         draft: node
             .get("isDraft")
             .and_then(Value::as_bool)
@@ -435,7 +471,7 @@ fn only_owner_request(item: &ItemFacts, person: &str) -> bool {
 /// yet, and the person is the one code owner whose review is pending.
 pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
     item.is_pull
-        && item.state == "OPEN"
+        && item.open
         && !item.draft
         && item.review_decision.as_deref() != Some("APPROVED")
         && only_owner_request(item, person)
@@ -459,12 +495,12 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
         .max_by_key(|event| event.at)
         .cloned()
     else {
-        return Kind::None;
+        return Kind::NoRequestEvent;
     };
-    if item.state != "OPEN" {
+    if !item.open {
         return Kind::Waiting {
             event,
-            why: "closed",
+            why: Wait::Closed,
         };
     }
     if !pending.as_code_owner {
@@ -475,10 +511,7 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
         ) {
             Kind::ByName(event)
         } else {
-            Kind::NotEligible {
-                event,
-                why: "agent-request",
-            }
+            Kind::NotEligible(event)
         };
     }
     let waiting = |why| Kind::Waiting {
@@ -486,16 +519,16 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
         why,
     };
     if item.draft {
-        return waiting("draft");
+        return waiting(Wait::Draft);
     }
     if item.review_decision.as_deref() == Some("APPROVED") {
-        return waiting("approved");
+        return waiting(Wait::Approved);
     }
     if !only_owner_request(item, person) {
-        return waiting("other-code-owner");
+        return waiting(Wait::OtherCodeOwner);
     }
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
-        return waiting("no-head-facts");
+        return waiting(Wait::NoHeadFacts);
     };
     let passed = head.required.iter().all(|check| {
         check.status == "COMPLETED"
@@ -505,7 +538,7 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
             )
     });
     if !passed {
-        return waiting("checks");
+        return waiting(Wait::Checks);
     }
     let approvals: Vec<&HeadReview> = head
         .reviews
@@ -517,12 +550,12 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
         })
         .collect();
     if approvals.is_empty() {
-        return waiting("unreviewed-head");
+        return waiting(Wait::UnreviewedHead);
     }
     if head.reviews.iter().any(|review| {
         review.state == "CHANGES_REQUESTED" && !review.author.login.eq_ignore_ascii_case(person)
     }) {
-        return waiting("changes-requested");
+        return waiting(Wait::ChangesRequested);
     }
     let at = approvals
         .iter()
@@ -542,7 +575,7 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
 /// Whether a later run should read `item` again: it is open and a review is pending from the
 /// person.
 pub(super) fn watched(item: &ItemFacts, person: &str) -> bool {
-    item.state == "OPEN"
+    item.open
         && item
             .requests
             .iter()

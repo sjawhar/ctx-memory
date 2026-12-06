@@ -4,7 +4,7 @@ use super::fixtures::*;
 use crate::record::Record;
 
 use super::super::collect::LOGGED_REQUESTS;
-use super::super::{github_item, seed_watch};
+use super::super::{github_item, seed_watch, RequestLine, RequestTo, RequestVerdict};
 
 const PERSON: &str = "example-person";
 const HEAD: &str = "1111111111111111111111111111111111111111";
@@ -198,9 +198,12 @@ fn requested_seconds() -> Result<i64> {
     Ok(at(REQUESTED)?.timestamp())
 }
 
+fn take_logged_lines() -> Vec<String> {
+    LOGGED_REQUESTS.with(|logged| std::mem::take(&mut *logged.borrow_mut()))
+}
+
 fn take_logged() -> Result<Vec<Value>> {
-    LOGGED_REQUESTS
-        .with(|logged| std::mem::take(&mut *logged.borrow_mut()))
+    take_logged_lines()
         .iter()
         .map(|line| serde_json::from_str(line).context("a logged line is JSON"))
         .collect()
@@ -573,9 +576,13 @@ fn each_pending_request_is_logged_with_its_verdict() -> Result<()> {
     take_logged()?;
     run(&fake, &first_request()?, &ruled(60))?;
 
+    let lines = take_logged_lines();
     let line = |item: &str, to: &str, verdict: &str, why: &str| json!({"event": "review-request", "item": item, "to": to, "verdict": verdict, "why": why});
     assert_eq!(
-        take_logged()?,
+        lines
+            .iter()
+            .map(|logged| serde_json::from_str(logged).context("a logged line is JSON"))
+            .collect::<Result<Vec<Value>>>()?,
         vec![
             line("github:example-org/tasks#58", "person", "ready", "ready"),
             line(
@@ -588,6 +595,43 @@ fn each_pending_request_is_logged_with_its_verdict() -> Result<()> {
                 "github:example-org/tasks#60",
                 "person",
                 "waiting",
+                "unreviewed-head"
+            ),
+        ]
+    );
+    // scripts/eligibility-check keeps the lines that start so, and `ctx eligible --check`
+    // reads each back as the line the source logged.
+    assert!(
+        lines
+            .iter()
+            .all(|logged| logged.starts_with(r#"{"event":"review-request""#)),
+        "{lines:?}"
+    );
+    let read: Vec<RequestLine<'static>> = lines
+        .iter()
+        .map(|logged| serde_json::from_str(logged).context("a logged line is a request line"))
+        .collect::<Result<_>>()?;
+    assert_eq!(
+        read.iter()
+            .map(|line| (line.item.as_ref(), line.to, line.verdict, line.why.as_ref()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "github:example-org/tasks#58",
+                RequestTo::Person,
+                RequestVerdict::Ready,
+                "ready"
+            ),
+            (
+                "github:example-org/tasks#59",
+                RequestTo::Team,
+                RequestVerdict::NotEligible,
+                "team"
+            ),
+            (
+                "github:example-org/tasks#60",
+                RequestTo::Person,
+                RequestVerdict::Waiting,
                 "unreviewed-head"
             ),
         ]

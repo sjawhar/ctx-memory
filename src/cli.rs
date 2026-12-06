@@ -18,8 +18,8 @@ use crate::delta;
 use crate::eligibility::check::{
     self as eligible_check, read_list, read_requests, Expectations, Outcome as CheckOutcome,
 };
-use crate::eligibility::report::{self as eligible, Only, Selection};
-use crate::eligibility::Eligibility;
+use crate::eligibility::report::{self as eligible, Range, Selection};
+use crate::eligibility::{Decision, Eligibility};
 use crate::exclude::Exclusion;
 use crate::fetch::{self, FetchOptions, ReplayOptions};
 use crate::git;
@@ -147,37 +147,7 @@ pub enum Command {
         limit: Option<usize>,
     },
     /// List or count what the eligibility rule keeps and drops in stored windows.
-    Eligible {
-        /// List each new message of this window with its verdict.
-        #[arg(long, conflicts_with_all = ["from", "until"], required_unless_present = "from")]
-        window: Option<String>,
-        /// Count verdicts in every window at or after this one; the id need not name a window.
-        #[arg(long)]
-        from: Option<String>,
-        /// With --from: the last window to count, inclusive.
-        #[arg(long, requires = "from")]
-        until: Option<String>,
-        /// List only kept or only dropped messages.
-        #[arg(long, value_enum)]
-        only: Option<Only>,
-        /// Judge the windows --from selects against the expectations and print the C1 report;
-        /// exit 1 when a check fails or nothing could be judged.
-        #[arg(long, requires = "from")]
-        check: bool,
-        /// With --check: pointers that must be kept, one a line.
-        #[arg(long, value_name = "FILE", requires = "check")]
-        expect_kept: Option<PathBuf>,
-        /// With --check: items (`github:<owner>/<repo>#<n>`) that must have a kept ready
-        /// review-request record, one a line.
-        #[arg(long, value_name = "FILE", requires = "check")]
-        expect_ready: Option<PathBuf>,
-        /// With --check: the review-request lines the fill's fetches logged.
-        #[arg(long, value_name = "FILE", requires = "check")]
-        requests: Option<PathBuf>,
-        /// With --check: write every row, with its window and author, as JSON Lines.
-        #[arg(long, value_name = "FILE", requires = "check")]
-        rows: Option<PathBuf>,
-    },
+    Eligible(EligibleArgs),
     /// Print what the tree's context source says about the subjects one window names.
     Context {
         /// The completed window's id.
@@ -274,6 +244,40 @@ pub struct FetchArgs {
     /// With --replay: the most cohort windows that keep a message one run takes.
     #[arg(long, value_name = "M", default_value = "25", requires = "replay")]
     max_windows: NonZeroUsize,
+}
+
+/// Arguments of `ctx eligible`.
+#[derive(clap::Args, Debug)]
+pub struct EligibleArgs {
+    /// List each new message of this window with its verdict.
+    #[arg(long, conflicts_with_all = ["from", "until"], required_unless_present = "from")]
+    window: Option<String>,
+    /// Count verdicts in every window at or after this one; the id need not name a window.
+    #[arg(long)]
+    from: Option<String>,
+    /// With --from: the last window to count, inclusive.
+    #[arg(long, requires = "from")]
+    until: Option<String>,
+    /// With --window: list only kept or only dropped messages.
+    #[arg(long, value_enum, requires = "window")]
+    only: Option<Decision>,
+    /// Judge the windows --from selects against the expectations and print the C1 report;
+    /// exit 1 when a check fails or nothing could be judged.
+    #[arg(long, requires = "from")]
+    check: bool,
+    /// With --check: pointers that must be kept, one a line.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    expect_kept: Option<PathBuf>,
+    /// With --check: items (`github:<owner>/<repo>#<n>`) that must have a kept ready
+    /// review-request record, one a line.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    expect_ready: Option<PathBuf>,
+    /// With --check: the review-request lines the fill's fetches logged.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    requests: Option<PathBuf>,
+    /// With --check: write every row, with its window and author, as JSON Lines.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    rows: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -397,7 +401,7 @@ impl Command {
                 command: CursorCommand::Show,
             } => "cursor show".to_owned(),
             Self::Pending { .. } => "pending".to_owned(),
-            Self::Eligible { .. } => "eligible".to_owned(),
+            Self::Eligible(_) => "eligible".to_owned(),
             Self::Context { .. } => "context".to_owned(),
             Self::Marker {
                 command: MarkerCommand::Show,
@@ -458,7 +462,7 @@ impl Command {
             | Self::Dossier { .. }
             | Self::Open { .. }
             | Self::Pending { .. }
-            | Self::Eligible { check: false, .. }
+            | Self::Eligible(EligibleArgs { check: false, .. })
             | Self::Resolve { .. }
             | Self::Marker {
                 command: MarkerCommand::Show,
@@ -522,7 +526,7 @@ impl Command {
             | Self::Serve(_)
             // Its check flags name files on the caller's machine, which a server must never
             // read as its own.
-            | Self::Eligible { check: true, .. }
+            | Self::Eligible(EligibleArgs { check: true, .. })
             // What an external subcommand does is its own business.
             | Self::External(_) => Remote::Local,
         }
@@ -859,7 +863,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Delta { window, write } => run_delta(run, window.as_deref(), *write),
         Command::Cursor { command } => run_cursor(run, command),
         Command::Pending { limit } => run_pending(run, *limit),
-        Command::Eligible { .. } => run_eligible(run, command),
+        Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
             window,
             max_subjects,
@@ -1233,32 +1237,44 @@ fn run_context(
 
 /// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them,
 /// or with `--check`, C1's report on them.
-fn run_eligible(run: &mut Run<'_, '_>, command: &Command) -> Result<Outcome> {
-    let Command::Eligible {
-        window,
-        from,
-        until,
-        only,
-        check,
-        expect_kept,
-        expect_ready,
-        requests,
-        rows,
-    } = command
-    else {
-        return Err(anyhow!("ctx eligible was dispatched for another command"));
-    };
-    let selection = Selection {
-        window: window.clone(),
-        from: from.as_deref().map(WindowId::parse).transpose()?,
-        until: until.as_deref().map(WindowId::parse).transpose()?,
-        only: *only,
-    };
-    if !*check {
+fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outcome> {
+    let range = arguments
+        .from
+        .as_deref()
+        .map(|from| -> Result<Range> {
+            Ok(Range {
+                from: WindowId::parse(from)?,
+                until: arguments
+                    .until
+                    .as_deref()
+                    .map(WindowId::parse)
+                    .transpose()?,
+            })
+        })
+        .transpose()?;
+    if !arguments.check {
+        let selection = match (&arguments.window, range) {
+            (Some(id), _) => Selection::Window {
+                id: id.clone(),
+                only: arguments.only,
+            },
+            (None, Some(range)) => Selection::Range(range),
+            // clap requires --window unless --from is given.
+            (None, None) => return Err(anyhow!("ctx eligible needs --window or --from")),
+        };
         let report = eligible::report(run.context, &selection)?;
         run.emit("eligible", &report, eligible::print)?;
         return Ok(Outcome::Pass);
     }
+    // clap requires --from with --check.
+    let range = range.context("ctx eligible --check needs --from")?;
+    let EligibleArgs {
+        expect_kept,
+        expect_ready,
+        requests,
+        rows,
+        ..
+    } = arguments;
     let expectations = Expectations {
         kept: expect_kept
             .as_deref()
@@ -1272,7 +1288,7 @@ fn run_eligible(run: &mut Run<'_, '_>, command: &Command) -> Result<Outcome> {
             .unwrap_or_default(),
         requests: requests.as_deref().map(read_requests).transpose()?,
     };
-    let report = eligible_check::check(run.context, &selection, &expectations, rows.as_deref())?;
+    let report = eligible_check::check(run.context, &range, &expectations, rows.as_deref())?;
     run.emit("eligible", &report, eligible_check::print_check)?;
     Ok(if report.outcome == CheckOutcome::Passed {
         Outcome::Pass

@@ -1,11 +1,13 @@
 //! GitHub repository collection and request governance.
 
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::github::{api_base, retry_after, Page, PageKind, Repo, Unauthorized};
@@ -176,7 +178,7 @@ pub(super) struct FactsRun<'a> {
 impl FactsRun<'_> {
     /// Saves the watch list for the next run, first forgetting each stream not in `streams`
     /// when the run knows every repository the app reads.
-    pub(super) fn finish(mut self, streams: Option<&Vec<String>>, dir: &Path) -> Result<()> {
+    pub(super) fn finish(mut self, streams: Option<&[String]>, dir: &Path) -> Result<()> {
         if let Some(streams) = streams {
             self.watch.retain_streams(streams);
         }
@@ -275,7 +277,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 continue;
             };
             let found = kind(&item, heads.get(number), people);
-            log_requests(&stream, &item, &found, person);
+            log_requests(&stream, &item, &found);
             followed
                 .records
                 .extend(item_records(&item, &found, repo, person, window_end));
@@ -381,27 +383,92 @@ fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemF
 
 /// Logs each pending review request of an item whose facts were read: the person's, with the
 /// verdict on it, and each team's, which never needs the person.
-fn log_requests(stream: &str, item: &ItemFacts, found: &Kind, person: &str) {
+fn log_requests(stream: &str, item: &ItemFacts, found: &Kind) {
     let name = format!("{stream}#{}", item.number);
-    if item
-        .requests
-        .iter()
-        .any(|request| matches!(&request.reviewer, Reviewer::User(login) if login.eq_ignore_ascii_case(person)))
-    {
-        let (verdict, why) = match found {
-            Kind::ByName(_) => ("by-name", "by-name"),
-            Kind::Ready { .. } => ("ready", "ready"),
-            Kind::Waiting { why, .. } => ("waiting", *why),
-            Kind::NotEligible { why, .. } => ("not-eligible", *why),
-            Kind::None => ("waiting", "no-request-event"),
-        };
-        log_review_request(&name, "person", verdict, why);
+    let person = match found {
+        Kind::None => None,
+        Kind::ByName(_) => Some((RequestVerdict::ByName, "by-name")),
+        Kind::Ready { .. } => Some((RequestVerdict::Ready, "ready")),
+        Kind::Waiting { why, .. } => Some((RequestVerdict::Waiting, why.name())),
+        Kind::NoRequestEvent => Some((RequestVerdict::Waiting, "no-request-event")),
+        Kind::NotEligible(_) => Some((RequestVerdict::NotEligible, "agent-request")),
+    };
+    if let Some((verdict, why)) = person {
+        log_review_request(&RequestLine {
+            item: Cow::Borrowed(&name),
+            to: RequestTo::Person,
+            verdict,
+            why: Cow::Borrowed(why),
+        });
     }
     for request in &item.requests {
         if matches!(request.reviewer, Reviewer::Team(_)) {
-            log_review_request(&name, "team", "not-eligible", "team");
+            log_review_request(&RequestLine {
+                item: Cow::Borrowed(&name),
+                to: RequestTo::Team,
+                verdict: RequestVerdict::NotEligible,
+                why: Cow::Borrowed("team"),
+            });
         }
     }
+}
+
+/// Whom a pending review request asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestTo {
+    Person,
+    Team,
+}
+
+/// What became of a pending review request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestVerdict {
+    /// A record: a person asked the person by name.
+    ByName,
+    /// A record: a code-owner request on a change ready for the person's review.
+    Ready,
+    /// No record yet: the request may need the person later.
+    Waiting,
+    /// No record: the request never needs the person.
+    NotEligible,
+}
+
+impl RequestTo {
+    /// The name a log line spells it with.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Team => "team",
+        }
+    }
+}
+
+impl RequestVerdict {
+    /// The name a log line spells it with.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ByName => "by-name",
+            Self::Ready => "ready",
+            Self::Waiting => "waiting",
+            Self::NotEligible => "not-eligible",
+        }
+    }
+}
+
+/// What became of one pending review request, as the source logs it to standard error
+/// ([`log_review_request`]) and `ctx eligible --check` reads it back: the item
+/// (`github:<owner>/<repo>#<n>`), whom the review is asked of, the verdict and its reason. It
+/// never names a person, a team, a title or any text.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RequestLine<'a> {
+    pub item: Cow<'a, str>,
+    pub to: RequestTo,
+    pub verdict: RequestVerdict,
+    pub why: Cow<'a, str>,
 }
 
 #[cfg(test)]
@@ -411,11 +478,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Logs to standard error what became of one pending review request: one JSON line that names
-/// the item, whom the review is asked of (`person` or `team`), the verdict and its reason, and
-/// never a person, a team, a title or any text. It is the record of the requests the source
-/// does not store.
-pub(super) fn log_review_request(item: &str, to: &str, verdict: &str, why: &str) {
+/// Logs `line` to standard error as one JSON object, `{"event":"review-request", …}` and then
+/// its fields. It is the record of the requests the source does not store.
+pub(super) fn log_review_request(line: &RequestLine<'_>) {
+    // Named in full, so a field added to the line is a field this has to write.
+    let RequestLine {
+        item,
+        to,
+        verdict,
+        why,
+    } = line;
     let line = json!({
         "event": "review-request",
         "item": item,

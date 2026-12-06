@@ -38,6 +38,7 @@ use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
 use collect::{collect_repo, follow_items, FactsBudget, FactsRun, Followed, Governor, Stop};
+pub use collect::{RequestLine, RequestTo, RequestVerdict};
 use cursor_state::{Position, State};
 use records::stream_id;
 use watch::Watch;
@@ -536,7 +537,10 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         state.retain(&streams);
     }
     if let Some(facts) = facts {
-        facts.finish((!any_throttled).then_some(&streams), &request.state_dir)?;
+        facts.finish(
+            (!any_throttled).then_some(streams.as_slice()),
+            &request.state_dir,
+        )?;
     }
     state.save(&request.state_dir)
 }

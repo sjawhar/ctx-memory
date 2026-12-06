@@ -5,7 +5,7 @@ use crate::eligibility::People;
 
 use super::super::pulls::{
     heads_query, items_query, kind, needs_head, parse_heads, parse_items, watched, HeadFacts,
-    ItemFacts, Kind, Login, ITEMS_PER_QUERY,
+    ItemFacts, Kind, Login, Wait, ITEMS_PER_QUERY,
 };
 
 const PERSON: &str = "example-person";
@@ -142,9 +142,9 @@ fn judged(pull: &Value, head: Option<&Value>) -> Result<(Kind, bool)> {
     ))
 }
 
-fn why(found: &Kind) -> Option<&'static str> {
+fn why(found: &Kind) -> Option<Wait> {
     match found {
-        Kind::Waiting { why, .. } | Kind::NotEligible { why, .. } => Some(why),
+        Kind::Waiting { why, .. } => Some(*why),
         _ => None,
     }
 }
@@ -178,7 +178,7 @@ fn a_ready_change_of_an_agent_author_needs_the_person() -> Result<()> {
 fn a_draft_is_not_ready() -> Result<()> {
     let draft = with(ready_pull(), "isDraft", json!(true));
     let (found, needs) = judged(&draft, Some(&ready_head()))?;
-    assert_eq!(why(&found), Some("draft"), "{found:?}");
+    assert_eq!(why(&found), Some(Wait::Draft), "{found:?}");
     assert!(!needs);
     Ok(())
 }
@@ -198,7 +198,7 @@ fn a_failed_or_pending_required_check_is_not_ready() -> Result<()> {
             ],
         );
         let (found, needs) = judged(&ready_pull(), Some(&facts))?;
-        assert_eq!(why(&found), Some("checks"), "{status}: {found:?}");
+        assert_eq!(why(&found), Some(Wait::Checks), "{status}: {found:?}");
         assert!(needs);
     }
     Ok(())
@@ -233,7 +233,7 @@ fn an_unreviewed_head_is_not_ready() -> Result<()> {
         vec![check("test", "COMPLETED", Some("SUCCESS"), true)],
     );
     let (found, needs) = judged(&ready_pull(), Some(&facts))?;
-    assert_eq!(why(&found), Some("unreviewed-head"), "{found:?}");
+    assert_eq!(why(&found), Some(Wait::UnreviewedHead), "{found:?}");
     assert!(needs);
     let own = head(
         vec![approved(
@@ -244,7 +244,7 @@ fn an_unreviewed_head_is_not_ready() -> Result<()> {
         vec![check("test", "COMPLETED", Some("SUCCESS"), true)],
     );
     let (found, _) = judged(&ready_pull(), Some(&own))?;
-    assert_eq!(why(&found), Some("unreviewed-head"), "{found:?}");
+    assert_eq!(why(&found), Some(Wait::UnreviewedHead), "{found:?}");
     Ok(())
 }
 
@@ -256,7 +256,7 @@ fn another_pending_code_owner_request_is_not_ready() -> Result<()> {
         vec![asked(&actor("Bot", "example-implementer"), REQUESTED)],
     );
     let (found, needs) = judged(&both, Some(&ready_head()))?;
-    assert_eq!(why(&found), Some("other-code-owner"), "{found:?}");
+    assert_eq!(why(&found), Some(Wait::OtherCodeOwner), "{found:?}");
     assert!(!needs);
     Ok(())
 }
@@ -265,7 +265,7 @@ fn another_pending_code_owner_request_is_not_ready() -> Result<()> {
 fn an_approved_review_decision_is_not_ready() -> Result<()> {
     let decided = with(ready_pull(), "reviewDecision", json!("APPROVED"));
     let (found, needs) = judged(&decided, Some(&ready_head()))?;
-    assert_eq!(why(&found), Some("approved"), "{found:?}");
+    assert_eq!(why(&found), Some(Wait::Approved), "{found:?}");
     assert!(!needs);
     Ok(())
 }
@@ -289,7 +289,7 @@ fn changes_requested_on_the_head_is_not_ready() -> Result<()> {
         vec![check("test", "COMPLETED", Some("SUCCESS"), true)],
     );
     let (found, needs) = judged(&ready_pull(), Some(&facts))?;
-    assert_eq!(why(&found), Some("changes-requested"), "{found:?}");
+    assert_eq!(why(&found), Some(Wait::ChangesRequested), "{found:?}");
     assert!(needs);
     Ok(())
 }
@@ -299,7 +299,7 @@ fn a_closed_pull_request_is_not_ready() -> Result<()> {
     let merged = with(ready_pull(), "state", json!("MERGED"));
     let item = item_of(&merged)?;
     let (found, needs) = judged(&merged, Some(&ready_head()))?;
-    assert_eq!(why(&found), Some("closed"), "{found:?}");
+    assert_eq!(why(&found), Some(Wait::Closed), "{found:?}");
     assert!(!needs);
     assert!(!watched(&item, PERSON));
     Ok(())
@@ -317,6 +317,17 @@ fn a_team_request_alone_is_not_a_request_to_the_person() -> Result<()> {
     assert_eq!(found, Kind::None);
     assert!(!needs);
     assert!(!watched(&item, PERSON));
+    Ok(())
+}
+
+#[test]
+fn a_pending_request_with_no_event_in_the_timeline_is_watched_and_not_decided() -> Result<()> {
+    let unmatched = pull(&actor("User", "ada"), vec![user(PERSON, false)], Vec::new());
+    let item = item_of(&unmatched)?;
+    let (found, needs) = judged(&unmatched, None)?;
+    assert_eq!(found, Kind::NoRequestEvent);
+    assert!(!needs);
+    assert!(watched(&item, PERSON));
     Ok(())
 }
 
@@ -343,8 +354,7 @@ fn an_agents_explicit_request_is_not_by_name() -> Result<()> {
         vec![asked(&actor("Bot", "example-implementer"), REQUESTED)],
     );
     let (found, _) = judged(&explicit, None)?;
-    assert!(matches!(found, Kind::NotEligible { .. }), "{found:?}");
-    assert_eq!(why(&found), Some("agent-request"));
+    assert!(matches!(found, Kind::NotEligible(_)), "{found:?}");
     Ok(())
 }
 
@@ -356,7 +366,7 @@ fn a_code_owner_request_on_a_persons_pull_request_is_not_by_name() -> Result<()>
         vec![asked(&actor("User", "ada"), REQUESTED)],
     );
     let (found, needs) = judged(&owned, None)?;
-    assert_eq!(why(&found), Some("no-head-facts"), "{found:?}");
+    assert_eq!(why(&found), Some(Wait::NoHeadFacts), "{found:?}");
     assert!(needs);
     Ok(())
 }

@@ -63,10 +63,8 @@ impl Watch {
     }
 
     /// The numbers watched in `stream`, lowest first.
-    pub(super) fn items(&self, stream: &str) -> Vec<u64> {
-        self.items
-            .get(stream)
-            .map_or_else(Vec::new, |numbers| numbers.iter().copied().collect())
+    pub(super) fn items(&self, stream: &str) -> impl Iterator<Item = u64> + '_ {
+        self.items.get(stream).into_iter().flatten().copied()
     }
 
     pub(super) fn keep(&mut self, stream: &str, number: u64) {

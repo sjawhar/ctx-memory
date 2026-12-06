@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::api::client;
 use crate::api::github::Repo;
+use crate::eligibility::RequestKind;
 use crate::record::Record;
 
 use super::pulls::{AssignEvent, ItemFacts, Kind, Login};
@@ -239,7 +240,7 @@ pub(super) fn review_request_built(
     person: &str,
     window_end: DateTime<Utc>,
 ) -> Built {
-    let (event, ts, text, kind_name) = match kind {
+    let (event, ts, text, request_kind) = match kind {
         Kind::ByName(event) => (
             event,
             event.at,
@@ -247,7 +248,7 @@ pub(super) fn review_request_built(
                 "{} asked @{person} to review this pull request.",
                 actor_name(event.actor.as_ref())
             ),
-            "by_name",
+            RequestKind::ByName,
         ),
         Kind::Ready {
             event,
@@ -261,14 +262,16 @@ pub(super) fn review_request_built(
                 item.head.as_deref().map_or("", |head| head.get(..12).unwrap_or(head)),
                 approvers.join(", ")
             ),
-            "ready",
+            RequestKind::Ready,
         ),
-        Kind::Waiting { .. } | Kind::NotEligible { .. } | Kind::None => return Built::Skip,
+        Kind::Waiting { .. } | Kind::NotEligible(_) | Kind::NoRequestEvent | Kind::None => {
+            return Built::Skip
+        }
     };
     if ts > window_end {
         return Built::Skip;
     }
-    let as_code_owner = matches!(kind, Kind::Ready { .. });
+    let as_code_owner = request_kind == RequestKind::Ready;
     Built::Record(Box::new(record(
         Parts {
             pointer: format!(
@@ -286,7 +289,7 @@ pub(super) fn review_request_built(
             url: Some(item.url.clone()),
             text,
             raw: json!({
-                "kind": kind_name,
+                "kind": request_kind,
                 "actor": event.actor.as_ref().map(|actor| actor.login.as_str()),
                 "actor_type": event.actor.as_ref().map(|actor| actor.kind.as_str()),
                 "requested": person,
@@ -311,7 +314,7 @@ pub(super) fn assigned_built(
         .assignees
         .iter()
         .any(|assignee| assignee.eq_ignore_ascii_case(person));
-    if item.state != "OPEN" || !assigned || event.at > window_end {
+    if !item.open || !assigned || event.at > window_end {
         return Built::Skip;
     }
     Built::Record(Box::new(record(
