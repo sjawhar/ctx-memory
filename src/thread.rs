@@ -1,5 +1,19 @@
 //! Thread keys for stored source messages.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+
+use anyhow::{bail, Result};
+use serde::Serialize;
+
+use crate::context::Context;
+use crate::delta::{cited_pointers, NewMessage};
+use crate::eligibility::Eligibility;
+use crate::output::printable;
+use crate::pointer::Schemes;
+use crate::store::Store;
+use crate::tree::Tree;
+
 /// The source's explicit thread, a GitHub item, or the message itself.
 #[must_use]
 pub fn key(pointer: &str, thread: Option<&str>) -> String {
@@ -16,6 +30,228 @@ pub fn key(pointer: &str, thread: Option<&str>) -> String {
         }
     }
     pointer.to_owned()
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ThreadView {
+    pub thread_key: String,
+    pub new_pointers: Vec<String>,
+    pub windows: Vec<String>,
+    pub records: Vec<String>,
+    pub stored_messages: usize,
+    pub streams: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ThreadInfo {
+    pub input: String,
+    pub thread_key: String,
+    pub stored_messages: usize,
+    pub records: Vec<String>,
+    pub streams: Vec<String>,
+}
+
+pub struct Citing {
+    records: BTreeMap<String, BTreeSet<String>>,
+    keys: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Citing {
+    /// Indexes citations from every document, regardless of its type or status.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read a cited pointer.
+    pub fn build(tree: &Tree, schemes: &Schemes, store: &Store) -> Result<Self> {
+        let mut citing = Self {
+            records: BTreeMap::new(),
+            keys: BTreeMap::new(),
+        };
+        for document in &tree.docs {
+            let path = document.rel.to_string_lossy().into_owned();
+            for pointer in cited_pointers(document, schemes) {
+                let key = store
+                    .thread_key_of(&pointer)?
+                    .unwrap_or_else(|| key(&pointer, None));
+                citing
+                    .records
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(path.clone());
+                citing.keys.entry(path.clone()).or_default().insert(key);
+            }
+        }
+        Ok(citing)
+    }
+
+    #[must_use]
+    pub fn records(&self, key: &str) -> Vec<String> {
+        self.records
+            .get(key)
+            .map_or_else(Vec::new, |paths| paths.iter().cloned().collect())
+    }
+
+    #[must_use]
+    pub fn keys_of(&self, path: &str) -> Vec<String> {
+        self.keys
+            .get(path)
+            .map_or_else(Vec::new, |keys| keys.iter().cloned().collect())
+    }
+}
+
+fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<(usize, Vec<String>)> {
+    let mut count = 0;
+    let mut streams = BTreeSet::new();
+    for record in store.thread_records(key)? {
+        if eligibility.admits(&record) {
+            count += 1;
+            streams.insert(record.stream);
+        }
+    }
+    Ok((count, streams.into_iter().collect()))
+}
+
+/// Groups exactly the messages an answer lists, preserving their pointer and window order.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot read a message or thread.
+pub fn view(
+    listed: &[(String, Vec<NewMessage>)],
+    citing: &Citing,
+    store: &Store,
+    eligibility: &Eligibility,
+) -> Result<Vec<ThreadView>> {
+    let mut groups = BTreeMap::<String, (ThreadView, BTreeSet<String>)>::new();
+    for (window, messages) in listed {
+        for message in messages {
+            let key = store
+                .thread_key_of(&message.pointer)?
+                .unwrap_or_else(|| key(&message.pointer, message.thread.as_deref()));
+            let (thread, pointers) = match groups.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let (stored_messages, streams) = stored(store, &key, eligibility)?;
+                    entry.insert((
+                        ThreadView {
+                            records: citing.records(&key),
+                            thread_key: key,
+                            new_pointers: Vec::new(),
+                            windows: Vec::new(),
+                            stored_messages,
+                            streams,
+                        },
+                        BTreeSet::new(),
+                    ))
+                }
+            };
+            if pointers.insert(message.pointer.clone()) {
+                thread.new_pointers.push(message.pointer.clone());
+            }
+            if thread.windows.last() != Some(window) {
+                thread.windows.push(window.clone());
+            }
+        }
+    }
+    Ok(groups.into_values().map(|(thread, _)| thread).collect())
+}
+
+/// Describes the threads named by pointers and record paths.
+///
+/// # Errors
+///
+/// Returns an error for an invalid pointer, an unknown record, or an unreadable store.
+pub fn inspect(
+    context: &Context,
+    pointers: &[String],
+    records: &[String],
+) -> Result<Vec<ThreadInfo>> {
+    let store = Store::load(context.data()?, context.state()?)?;
+    let schemes = crate::source::configured_schemes(&context.config.sources)?;
+    let citing = Citing::build(&context.tree, &schemes, &store)?;
+    let eligibility = Eligibility::configured(&context.config)?;
+    let mut inputs = Vec::new();
+    for input in pointers {
+        let Some(pointer) = schemes.parse(input) else {
+            bail!("invalid or unregistered pointer: {input}");
+        };
+        let pointer = pointer.to_string();
+        let key = store
+            .thread_key_of(&pointer)?
+            .unwrap_or_else(|| key(&pointer, None));
+        inputs.push((input.clone(), key));
+    }
+    for path in records {
+        if !context
+            .tree
+            .docs
+            .iter()
+            .any(|doc| doc.rel.to_string_lossy() == path.as_str())
+        {
+            bail!("{path} is not a record of this tree");
+        }
+        inputs.extend(
+            citing
+                .keys_of(path)
+                .into_iter()
+                .map(|key| (path.clone(), key)),
+        );
+    }
+    inputs
+        .into_iter()
+        .map(|(input, thread_key)| {
+            let (stored_messages, streams) = stored(&store, &thread_key, &eligibility)?;
+            Ok(ThreadInfo {
+                input,
+                records: citing.records(&thread_key),
+                thread_key,
+                stored_messages,
+                streams,
+            })
+        })
+        .collect()
+}
+
+/// Prints thread summaries without source control characters.
+///
+/// # Errors
+///
+/// Returns an error when the output cannot be written.
+pub fn print(threads: &[ThreadInfo], out: &mut dyn Write) -> std::io::Result<()> {
+    for thread in threads {
+        writeln!(
+            out,
+            "{}: {} ({} stored messages)",
+            printable(&thread.input),
+            printable(&thread.thread_key),
+            thread.stored_messages
+        )?;
+        for path in &thread.records {
+            writeln!(out, "  {}", printable(path))?;
+        }
+    }
+    Ok(())
+}
+
+/// Prints the threads with new messages in an answer.
+///
+/// # Errors
+///
+/// Returns an error when the output cannot be written.
+pub fn print_view(threads: &[ThreadView], out: &mut dyn Write) -> std::io::Result<()> {
+    for thread in threads {
+        writeln!(
+            out,
+            "{}: {} new, {} stored messages",
+            printable(&thread.thread_key),
+            thread.new_pointers.len(),
+            thread.stored_messages
+        )?;
+        for path in &thread.records {
+            writeln!(out, "  {}", printable(path))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

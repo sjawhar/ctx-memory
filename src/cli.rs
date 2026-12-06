@@ -47,6 +47,7 @@ use crate::source::{
 };
 use crate::store::Store;
 use crate::sweep;
+use crate::thread::{self, Citing, ThreadInfo, ThreadView};
 use crate::tree::Doc;
 use crate::windows::{self, SourceManifest, Status, Window, WindowId};
 
@@ -121,6 +122,8 @@ pub enum Command {
         /// Keep the items whose `revisit_by` or `due` date has passed.
         #[arg(long)]
         overdue: bool,
+        #[arg(long)]
+        threads: bool,
     },
     /// Fetch all configured sources into a durable window, or with --replay deliver a cohort's
     /// messages again.
@@ -131,6 +134,8 @@ pub enum Command {
         window: Option<String>,
         #[arg(long)]
         write: bool,
+        #[arg(long, conflicts_with = "write")]
+        threads: bool,
     },
 
     /// Inspect durable source cursors.
@@ -145,6 +150,14 @@ pub enum Command {
         /// cycle. Omitted, every pending window is listed.
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long)]
+        threads: bool,
+    },
+    /// Describe the threads named by source pointers or record paths.
+    Thread {
+        pointers: Vec<String>,
+        #[arg(long = "record", value_name = "PATH")]
+        records: Vec<String>,
     },
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
@@ -403,6 +416,7 @@ impl Command {
                 command: CursorCommand::Show,
             } => "cursor show".to_owned(),
             Self::Pending { .. } => "pending".to_owned(),
+            Self::Thread { .. } => "thread".to_owned(),
             Self::Eligible(_) => "eligible".to_owned(),
             Self::Context { .. } => "context".to_owned(),
             Self::Marker {
@@ -464,6 +478,7 @@ impl Command {
             | Self::Dossier { .. }
             | Self::Open { .. }
             | Self::Pending { .. }
+            | Self::Thread { .. }
             | Self::Eligible(EligibleArgs { check: false, .. })
             | Self::Resolve { .. }
             | Self::Marker {
@@ -589,6 +604,18 @@ struct RecordShowPayload<'a> {
 #[derive(Serialize)]
 struct OpenPayload {
     items: Vec<OpenItemView>,
+}
+
+#[derive(Serialize)]
+struct ThreadPayload {
+    threads: Vec<ThreadInfo>,
+}
+
+#[derive(Serialize)]
+struct DeltaThreadPayload<'a> {
+    #[serde(flatten)]
+    delta: &'a delta::Delta,
+    threads: Vec<ThreadView>,
 }
 
 #[derive(Serialize)]
@@ -837,34 +864,34 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             owner,
             waiting_on,
             overdue,
-        } => {
-            let stale = if run.context.config.sources.is_empty() {
-                BTreeMap::new()
-            } else {
-                delta::staleness(
-                    &run.context.data()?.windows(),
-                    &run.context.tree,
-                    &Exclusion::configured(&run.context.config)?,
-                )?
-            };
-            let filter = OpenFilter {
+            threads,
+        } => run_open(
+            run,
+            &OpenFilter {
                 linked,
                 owners: owner,
                 waiting_on,
                 overdue: *overdue,
+            },
+            *threads,
+        ),
+        Command::Fetch(arguments) => run_fetch_command(run, arguments),
+        Command::Delta {
+            window,
+            write,
+            threads,
+        } => run_delta(run, window.as_deref(), *write, *threads),
+        Command::Cursor { command } => run_cursor(run, command),
+        Command::Pending { limit, threads } => run_pending(run, *limit, *threads),
+        Command::Thread { pointers, records } => {
+            let payload = ThreadPayload {
+                threads: thread::inspect(run.context, pointers, records)?,
             };
-            let mut items = open_items_with_filters(&run.context.tree, &filter, today_utc())?;
-            apply_staleness(&mut items, &stale);
-            let payload = OpenPayload { items };
-            run.emit("open", &payload, |payload, out| {
-                open::print(&payload.items, out)
+            run.emit("thread", &payload, |payload, out| {
+                thread::print(&payload.threads, out)
             })?;
             Ok(Outcome::Pass)
         }
-        Command::Fetch(arguments) => run_fetch_command(run, arguments),
-        Command::Delta { window, write } => run_delta(run, window.as_deref(), *write),
-        Command::Cursor { command } => run_cursor(run, command),
-        Command::Pending { limit } => run_pending(run, *limit),
         Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
             window,
@@ -1134,7 +1161,12 @@ fn run_replay(run: &mut Run<'_, '_>, options: &ReplayOptions) -> Result<Outcome>
 /// many minutes, and a server answers this read to anyone who may read the tree. A window
 /// without a delta is refused; `--write`, which only runs where the fetch lease can be taken,
 /// is what computes one.
-fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Result<Outcome> {
+fn run_delta(
+    run: &mut Run<'_, '_>,
+    requested: Option<&str>,
+    write: bool,
+    threads: bool,
+) -> Result<Outcome> {
     // `--write` replaces the window's `delta.json`, `delta.md` and `open-snapshot.json`, which
     // the fetch writes under its lease, on the share every machine reads. So a write takes the
     // fetch lease first, and computes nothing while another copy holds it.
@@ -1173,7 +1205,8 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
         delta::write(&window, &snapshot, &computed)?;
         give_back(lease, run.sink.err);
     }
-    let mut shown = delta::read(&window, &exclusion, &Eligibility::configured(&context.config)?)?.with_context(|| {
+    let eligibility = Eligibility::configured(&context.config)?;
+    let mut shown = delta::read(&window, &exclusion, &eligibility)?.with_context(|| {
         format!(
             "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
             window.id, window.id
@@ -1189,6 +1222,26 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
     // What is printed is also what a server answers with, so it is cut to one answer's size;
     // `omitted_messages` counts what the window's own delta.json lists beyond it.
     shown.fit(delta::ANSWER_DELTA_BYTES);
+    if threads {
+        let store = Store::load(data, context.state()?)?;
+        let schemes = source::configured_schemes(&context.config.sources)?;
+        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        let threads = thread::view(
+            &[(window.id.to_string(), shown.new_messages.clone())],
+            &citing,
+            &store,
+            &eligibility,
+        )?;
+        let payload = DeltaThreadPayload {
+            delta: &shown,
+            threads,
+        };
+        run.emit("delta", &payload, |payload, out| {
+            writeln!(out, "{}", output::printable(&delta::render(payload.delta)))?;
+            thread::print_view(&payload.threads, out)
+        })?;
+        return Ok(Outcome::Pass);
+    }
     // A delta quotes each new message, which is a source's text.
     run.emit("delta", &shown, |delta, out| {
         writeln!(out, "{}", output::printable(&delta::render(delta)))
@@ -1301,8 +1354,8 @@ fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outco
     })
 }
 
-fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>) -> Result<Outcome> {
-    let payload = marker::pending(run.context, limit)?;
+fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>, threads: bool) -> Result<Outcome> {
+    let payload = marker::pending(run.context, limit, threads)?;
     run.emit("pending", &payload, marker::print_pending)?;
     Ok(Outcome::Pass)
 }
@@ -1540,4 +1593,32 @@ fn print_replay(payload: &ReplayPayload<'_>, out: &mut dyn Write) -> std::io::Re
         )?;
     }
     writeln!(out, "{} origin window(s) left to replay", payload.remaining)
+}
+
+fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Result<Outcome> {
+    let context = run.context;
+    let stale = if context.config.sources.is_empty() {
+        BTreeMap::new()
+    } else {
+        delta::staleness(
+            &context.data()?.windows(),
+            &context.tree,
+            &Exclusion::configured(&context.config)?,
+        )?
+    };
+    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
+    apply_staleness(&mut items, &stale);
+    if threads {
+        let store = Store::load(context.data()?, context.state()?)?;
+        let schemes = source::configured_schemes(&context.config.sources)?;
+        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        for item in &mut items {
+            item.threads = Some(citing.keys_of(&item.path));
+        }
+    }
+    let payload = OpenPayload { items };
+    run.emit("open", &payload, |payload, out| {
+        open::print(&payload.items, out)
+    })?;
+    Ok(Outcome::Pass)
 }

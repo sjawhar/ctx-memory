@@ -73,6 +73,8 @@ pub struct OpenItemView {
     pub title: String,
     pub opened: Option<NaiveDate>,
     pub unreviewed: Option<Vec<Staleness>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<String>>,
 }
 
 /// Returns the currently open items using today's UTC date.
@@ -202,6 +204,7 @@ fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {
         opened: document.front.opened.or(document.front.date),
         title: document.label(),
         unreviewed: None,
+        threads: None,
     }
 }
 
@@ -397,6 +400,9 @@ pub fn print(items: &[OpenItemView], out: &mut dyn Write) -> std::io::Result<()>
                     same_day
                 )?;
             }
+        }
+        if let Some(threads) = &item.threads {
+            writeln!(out, "     threads {}", printable(&threads.join(", ")))?;
         }
         writeln!(out)?;
     }

@@ -2967,3 +2967,39 @@ fn allowed_tags_need_a_tailnet_listener_and_a_socket() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn the_read_door_answers_ctx_thread() -> Result<()> {
+    let tree = fixture_tree("server-thread")?;
+    std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"server-test\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n")?;
+    let root = tree.parent().context("fixture root")?;
+    let id = "20261025T120000Z-0000";
+    let dir = root.join("data/windows").join(id);
+    std::fs::create_dir_all(&dir)?;
+    let at = "2026-10-25T12:00:00Z";
+    std::fs::write(dir.join("manifest.json"), json!({"version":1,"window":id,"generated_at":at,"window_end":at,"sources":{},"warnings":[],"exit_status":"ok"}).to_string())?;
+    let records = [
+        json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/record","stream":"C0EXAMPLE01","ts":at,"text":"parent"}}),
+        json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/reply","thread":"echo:C0EXAMPLE01/record","stream":"C0EXAMPLE01","ts":at,"text":"reply"}}),
+    ];
+    std::fs::write(
+        dir.join("records.jsonl"),
+        records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.command(&["thread", "echo:C0EXAMPLE01/reply", "--json"])?;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.field("exit_code")?, &json!(0));
+    let out: Value = serde_json::from_str(reply.text("stdout")?)?;
+    assert_eq!(
+        out.pointer("/data/threads/0/thread_key"),
+        Some(&json!("echo:C0EXAMPLE01/record"))
+    );
+    drop(server);
+    remove_fixture(&tree)
+}
