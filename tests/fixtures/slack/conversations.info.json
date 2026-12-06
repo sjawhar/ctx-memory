@@ -1,0 +1,59 @@
+{
+  "ok": true,
+  "channel": {
+    "id": "redacted",
+    "created": 1772832778,
+    "creator": "redacted",
+    "is_org_shared": false,
+    "is_im": false,
+    "context_team_id": "redacted",
+    "updated": 1786590385641,
+    "name": "redacted",
+    "name_normalized": "redacted",
+    "is_channel": true,
+    "is_group": false,
+    "is_mpim": false,
+    "is_private": false,
+    "is_archived": false,
+    "is_general": false,
+    "is_shared": false,
+    "is_ext_shared": false,
+    "unlinked": 0,
+    "is_pending_ext_shared": false,
+    "pending_shared": [],
+    "parent_conversation": null,
+    "purpose": {
+      "value": "redacted",
+      "creator": "redacted",
+      "last_set": 0
+    },
+    "topic": {
+      "value": "redacted",
+      "creator": "redacted",
+      "last_set": 0
+    },
+    "shared_team_ids": [
+      "redacted"
+    ],
+    "pending_connected_team_ids": [],
+    "is_member": true,
+    "last_read": "redacted",
+    "properties": {
+      "tabs": [
+        {
+          "type": "redacted",
+          "label": "redacted",
+          "id": "redacted"
+        }
+      ],
+      "tabz": [
+        {
+          "type": "redacted"
+        }
+      ]
+    },
+    "previous_names": [
+      "redacted"
+    ]
+  }
+}
