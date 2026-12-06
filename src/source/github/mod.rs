@@ -444,16 +444,21 @@ fn facts_run<'a>(
     let Some(rule) = rule else {
         return Ok(Facts::Off);
     };
-    let (watch, warning) = Watch::load(&request.state_dir);
-    if let Some(message) = warning {
-        let gap = Unread::new(None, UnreadReason::UnreadWatchList, None);
-        sink(Message::Warning {
-            stream: None,
-            message: gap.warning(&format!("; {message}")),
-        })?;
-        log(Event::FactsUnread(gap));
-        return Ok(Facts::Held);
-    }
+    let watch = match Watch::load(&request.state_dir) {
+        Ok(watch) => watch,
+        Err(error) => {
+            let gap = Unread::new(None, UnreadReason::UnreadWatchList, None);
+            sink(Message::Warning {
+                stream: None,
+                message: gap.warning(&format!(
+                    "; {} could not be read; its contents are preserved, no item facts are read this run, and each stream read holds its cursor for the next fetch: {error:#}",
+                    request.state_dir.join(watch::WATCH_FILE).display()
+                )),
+            })?;
+            log(Event::FactsUnread(gap));
+            return Ok(Facts::Held);
+        }
+    };
     Ok(Facts::Read(FactsRun {
         rule,
         budget: FactsBudget(rule.facts_query_budget),

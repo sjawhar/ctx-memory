@@ -30,17 +30,9 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    pub(super) fn load(dir: &Path) -> (Self, Option<String>) {
-        match read(dir) {
-            Ok(file) => (Self { file }, None),
-            Err(error) => (
-                Self::default(),
-                Some(format!(
-                    "{} could not be read; its contents are preserved, no item facts are read this run, and each stream read holds its cursor for the next fetch: {error:#}",
-                    dir.join(WATCH_FILE).display()
-                )),
-            ),
-        }
+    /// The watch list `dir` holds, empty when there is none.
+    pub(super) fn load(dir: &Path) -> Result<Self> {
+        Ok(Self { file: read(dir)? })
     }
 
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
