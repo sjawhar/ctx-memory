@@ -9,6 +9,7 @@ mod ledger;
 mod live_session;
 mod outcome;
 mod policy;
+mod thread_fixtures;
 mod thread_notes;
 mod threads;
 mod trial;

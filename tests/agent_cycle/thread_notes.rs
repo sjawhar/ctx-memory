@@ -1,4 +1,4 @@
-use super::threads::{answer, thread, Harness};
+use super::thread_fixtures::{answer, thread, Harness};
 use crate::fixtures::runner_lib;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};

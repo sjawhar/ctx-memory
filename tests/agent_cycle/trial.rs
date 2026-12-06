@@ -829,7 +829,7 @@ fn thread_report_accepts_a_real_zero_cost_without_treating_missing_cost_as_zero(
 #[test]
 fn thread_report_reads_large_runner_results_with_each_childs_end_time_and_complete_cost_only(
 ) -> Result<()> {
-    use super::threads::Harness;
+    use super::thread_fixtures::Harness;
     for missing in [true, false] {
         let h = Harness::new("thread-report-runner-results")?;
         for (worker, threads, costs, ended) in [
