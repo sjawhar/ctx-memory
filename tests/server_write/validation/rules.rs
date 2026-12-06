@@ -115,3 +115,72 @@ fn a_write_is_refused_while_the_rules_page_is_broken() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn the_ingest_notes_the_rules_page_names_are_refused_like_the_rules_page() -> Result<()> {
+    ingest_notes_guard(false)
+}
+
+#[test]
+fn ingest_notes_protection_uses_the_rules_pulled_for_the_write() -> Result<()> {
+    ingest_notes_guard(true)
+}
+
+fn ingest_notes_guard(after_start: bool) -> Result<()> {
+    let tree = fixture_clone("ingest-notes-guard")?;
+    fetch_window(&tree)?;
+    let early = if after_start {
+        Some(Server::start(&tree, &[])?)
+    } else {
+        None
+    };
+    std::fs::create_dir_all(tree.join("notes"))?;
+    std::fs::write(tree.join("notes/ingest.md"), good_record())?;
+    std::fs::write(
+        tree.join("rules.md"),
+        "---\ntype: rules\ningest_notes: notes//ingest.md\n---\n# Rules\n",
+    )?;
+    git(&tree, &["add", "-A"])?;
+    commit(&tree, "configure ingest notes")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    let server = match early {
+        Some(server) => server,
+        None => Server::start(&tree, &[])?,
+    };
+    let mut replies = Vec::new();
+    for path in ["notes/ingest.md", "Notes/Ingest.md", "notes/ingest.md/"] {
+        replies.push(server.post_as(
+            "ada@example.com",
+            "/v1/records/put",
+            &put_body(path, &good_record(), "notes-test"),
+        )?);
+    }
+    replies.push(server.post_as(
+        "ada@example.com",
+        "/v1/records/delete",
+        &json!({"path":"notes/ingest.md","session":"notes-test"}),
+    )?);
+    let other = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body("decisions/other.md", &good_record(), "notes-test"),
+    )?;
+    let rules = server.command(&["rules", "--json"])?;
+    let rules_json: serde_json::Value = serde_json::from_str(rules.text("stdout")?)?;
+    drop(server);
+    remove_fixture(&tree)?;
+    for reply in replies {
+        assert_eq!(reply.status, 400, "{}", reply.body);
+        assert!(
+            reply.text("error")?.contains("is the tree's ingest notes"),
+            "{}",
+            reply.body
+        );
+    }
+    assert_eq!(other.status, 200, "{}", other.body);
+    assert_eq!(
+        rules_json.pointer("/data/ingest_notes"),
+        Some(&json!("notes//ingest.md"))
+    );
+    Ok(())
+}

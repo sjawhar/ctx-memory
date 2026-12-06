@@ -90,6 +90,9 @@ bash:
     # ledger covers, and a session that moved it fails the cycle.
     - match: "ctx rules"
       approval: allow
+    # Each procedure reads the rules page's ingest_notes before it handles source text.
+    - match: "ctx rules --json"
+      approval: allow
     - match: "ctx pending"
       approval: allow
     - match: "ctx pending *"

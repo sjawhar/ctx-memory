@@ -332,6 +332,10 @@ pub(super) fn is_rules_page(path: &str) -> bool {
     path.eq_ignore_ascii_case(RULES_FILE)
 }
 
+pub(super) fn ingest_notes_path(context: &Context) -> Option<String> {
+    crate::tree::record_path(context.tree.rules()?.front.extra_str("ingest_notes")?).ok()
+}
+
 /// One finding for each kind of credential a write carries, in each place the write would
 /// store it: each record's path, which becomes a file name and part of the commit message; the
 /// session, which becomes the commit's `Session:` line; and each record a put writes.

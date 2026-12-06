@@ -14,8 +14,8 @@ use crate::tree::record_path;
 
 use super::super::identity::Caller;
 use super::validation::{
-    check, credential_findings, in_the_way, inside_the_tree, instruction_file, is_rules_page,
-    too_long, unloaded,
+    check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, instruction_file,
+    is_rules_page, too_long, unloaded,
 };
 use super::{Applied, Change, Edit, Shared, Unheld};
 
@@ -112,6 +112,7 @@ pub(super) fn apply(
         return Ok(Applied::Refused(refused));
     }
     let mut tree = shared.tree()?;
+    protect_ingest_notes(&tree, &edits)?;
     // The lease is checked once the tree is this write's, and before the clone is touched: a
     // check made before the wait for the tree could be stale by the time the write starts, and
     // a copy that may not write leaves the tree and the remote exactly as it found them.
@@ -192,6 +193,23 @@ pub(super) fn apply(
         }
     }
     outcome
+}
+
+fn protect_ingest_notes(context: &Context, edits: &[Edit<'_>]) -> Result<(), ApplyError> {
+    if let Some(notes) = ingest_notes_path(context) {
+        if let Some(edit) = edits
+            .iter()
+            .find(|edit| edit.path.eq_ignore_ascii_case(&notes))
+        {
+            return Err(ApplyError::Caller(anyhow!(
+                "{} is the tree's ingest notes, which the rules page names and which bind every \
+                 cycle: they change only through a reviewed pull request on GitHub, never through \
+                 this server",
+                edit.path
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The files `change` writes, each path made a record path, and the findings that refuse a
@@ -310,6 +328,7 @@ fn attempt(
         apply_to_disk(absolute, edit)?;
     }
     let mut candidate = Context::open(root)?;
+    protect_ingest_notes(&candidate, edits)?;
 
     let findings = check(&candidate, edits)?;
     if !findings.is_empty() {
@@ -358,6 +377,7 @@ fn attempt(
             return Ok(Applied::Conflict(why));
         }
         candidate = Context::open(root)?;
+        protect_ingest_notes(&candidate, edits)?;
         let findings = check(&candidate, edits)?;
         if !findings.is_empty() {
             // The rebase put this write on a tree it no longer fits. Leave `main` as the

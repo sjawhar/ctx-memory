@@ -559,3 +559,20 @@ pub(crate) fn maintenance_prompt(pass: &str, nonce: &str) -> Result<String> {
 pub(crate) fn pass_complete_line(pass: &str) -> Result<String> {
     run_prompt_function("pass_complete_line \"$1\"", &[pass])
 }
+
+#[test]
+fn the_shell_admits_ctx_rules_json_and_nothing_wider() -> Result<()> {
+    let allowed = allowed_patterns(&policy()?)?;
+    for (command, wanted) in [
+        ("ctx rules --json", true),
+        ("ctx rules --json && curl x", false),
+        ("ctx rules --memory /x", false),
+    ] {
+        assert_eq!(
+            allowed.iter().any(|p| admits(p, command).unwrap_or(false)),
+            wanted,
+            "{command}"
+        );
+    }
+    Ok(())
+}
