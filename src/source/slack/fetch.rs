@@ -86,6 +86,11 @@ fn is_absent_user(error: &anyhow::Error) -> bool {
     )
 }
 
+/// Whether Slack refused `conversations.list` because the token lacks a scope its `types` need.
+fn is_missing_scope(error: &anyhow::Error) -> bool {
+    error.to_string() == r#"slack conversations.list: "missing_scope""#
+}
+
 /// Whether a failed `conversations.info` lookup, as `Names` keeps it, says Slack does not
 /// know the channel, as it says of a private channel the user is not in.
 fn is_absent_channel(error: &str) -> bool {
@@ -157,41 +162,41 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
 ) -> Result<(Vec<String>, Vec<String>)> {
     let listing = match api.list_conversations(conversation_types(config), !include_archived) {
         Ok(listing) => listing,
-        Err(error) if format!("{error:#}").contains("missing_scope") => bail!(
+        Err(error) if is_missing_scope(&error) => bail!(
             "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app (slack/app-manifest.yaml) and run ctx slack login: {error:#}"
         ),
         Err(error) => return Err(error).context("listing Slack conversations"),
     };
-    let mut by_id: BTreeMap<String, &Value> = BTreeMap::new();
-    for conversation in &listing {
-        if let Some(id) = conversation.get("id").and_then(Value::as_str) {
-            by_id.insert(id.to_owned(), conversation);
-        }
-    }
+    let mut listed = BTreeMap::new();
     let mut streams = BTreeSet::new();
     let mut warnings = Vec::new();
     for conversation in &listing {
         let Some(id) = conversation.get("id").and_then(Value::as_str) else {
             continue;
         };
+        listed.insert(id, conversation);
         if discovered(conversation, config) {
             streams.insert(id.to_owned());
         }
     }
     for channel in &config.channels {
-        if by_id.contains_key(channel) {
+        let conversation = listed.get(channel.as_str());
+        // A listed conversation is checked by what it is, not by the `types` the call asked
+        // for, as `discovered` checks one: a group message in any listing stays out without
+        // `direct_messages`.
+        let direct =
+            conversation.map_or_else(|| channel.starts_with('D'), |found| is_direct(found));
+        if direct && !config.direct_messages {
+            warnings.push(format!(
+                "configured Slack channel {channel:?} is a direct or group message, which ctx fetches only with direct_messages = true; skipping"
+            ));
+        } else if conversation.is_some() {
             streams.insert(channel.clone());
-            continue;
-        }
-        warnings.push(if channel.starts_with('D') && !config.direct_messages {
-            format!(
-                "configured Slack channel {channel:?} is a direct message, which ctx fetches only with direct_messages = true; skipping"
-            )
         } else {
-            format!(
+            warnings.push(format!(
                 "configured Slack channel {channel:?} is not a conversation you are in that this source reads; skipping"
-            )
-        });
+            ));
+        }
     }
     Ok((streams.into_iter().collect(), warnings))
 }
@@ -201,14 +206,19 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
 /// and, with `direct_messages`, a direct or group direct message.
 fn discovered(conversation: &Value, config: &SlackConfig) -> bool {
     let member = flag(conversation, "is_member");
-    let direct = flag(conversation, "is_im") || flag(conversation, "is_mpim");
-    if direct {
+    if is_direct(conversation) {
         return config.direct_messages;
     }
     if flag(conversation, "is_private") {
         return member && config.private_channels == PrivateChannels::Member;
     }
     member
+}
+
+/// Whether a listed conversation is a direct or group direct message, which a fetch reads only
+/// with `direct_messages`.
+fn is_direct(conversation: &Value) -> bool {
+    flag(conversation, "is_im") || flag(conversation, "is_mpim")
 }
 
 /// The conversation types a fetch lists: channels always, and direct and group direct messages
@@ -522,14 +532,29 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
 }
 
 /// Why the content net withholds `record`: a key, a term or a repository anything it stores
-/// names, or an excluded address its text names. Slack writes an address in a message as
-/// `<mailto:ada@example.com|ada@example.com>`, so the bar between the two reads as a
-/// separator here, as the brackets and the colon already do.
+/// names, or an excluded address its text names, including text in attachments and blocks.
+/// Slack writes an address as `<mailto:ada@example.com|ada@example.com>`, so the bar between
+/// the two reads as a separator here, as the brackets and the colon already do. Backticks
+/// delimit inline code and code blocks, where Slack does not turn an address into a link.
 pub(super) fn net_hit(net: &ContentNet, record: &Record) -> Option<Hit> {
     net.hit_in_record(record).or_else(|| {
-        (net.has_addresses() && net.names_address(&record.text.replace('|', " ")))
-            .then_some(Hit::Address)
+        (net.has_addresses()
+            && (record
+                .text
+                .split(['|', '`'])
+                .any(|text| net.names_address(text))
+                || address_in_value(net, &record.raw)))
+        .then_some(Hit::Address)
     })
+}
+
+fn address_in_value(net: &ContentNet, value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.split(['|', '`']).any(|text| net.names_address(text)),
+        Value::Array(items) => items.iter().any(|item| address_in_value(net, item)),
+        Value::Object(fields) => fields.values().any(|value| address_in_value(net, value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 fn parse_pointer<'a>(

@@ -325,6 +325,22 @@ fn a_missing_scope_answer_names_the_scopes_and_the_login() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn an_unrelated_slack_error_is_not_reported_as_a_missing_scope() -> Result<()> {
+    let api = FakeSlackApi {
+        list_error: Some("missing_scope_in_proxy_response".to_owned()),
+        ..Default::default()
+    };
+    let config = parse_config(&json!({"workspace": "example-org", "direct_messages": true}))?;
+    let error = discover_streams(&api, &config, false)
+        .err()
+        .context("a listing error must fail discovery")?;
+    let error = format!("{error:#}");
+    assert!(error.contains("missing_scope_in_proxy_response"), "{error}");
+    assert!(!error.contains("ctx slack login"), "{error}");
+    Ok(())
+}
 #[test]
 fn fetched_parent_and_reply_update_the_thread_index() -> Result<()> {
     let root = scratch("thread-index")?;
@@ -926,7 +942,7 @@ fn resolve_one(
 }
 
 fn resolve_with_config(
-    api: &FakeSlackApi,
+    api: &impl SlackApi,
     config: Value,
     pointer: &str,
 ) -> Result<(Result<()>, Vec<Message>)> {
@@ -1010,6 +1026,82 @@ fn resolve_never_reads_a_direct_or_group_message() -> Result<()> {
         api.reply_calls.borrow().is_empty(),
         "a refused conversation was read: {:?}",
         api.reply_calls.borrow()
+    );
+    Ok(())
+}
+
+/// A Slack that lists every conversation whatever `types` a call asks for, so only the source's
+/// own check of each listed conversation keeps a group message out while direct messages are
+/// off.
+struct EveryType(FakeSlackApi);
+
+impl SlackApi for EveryType {
+    fn history(
+        &self,
+        channel: &str,
+        oldest: DateTime<Utc>,
+        latest: DateTime<Utc>,
+    ) -> Result<Vec<Value>> {
+        self.0.history(channel, oldest, latest)
+    }
+
+    fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {
+        self.0.thread_messages(channel, thread_ts)
+    }
+
+    fn channel_info(&self, channel: &str) -> Result<Value> {
+        self.0.channel_info(channel)
+    }
+
+    fn user_info(&self, user: &str) -> Result<Option<Value>> {
+        self.0.user_info(user)
+    }
+
+    fn list_conversations(&self, _types: &str, _exclude_archived: bool) -> Result<Vec<Value>> {
+        Ok(self.0.conversations.clone())
+    }
+}
+
+#[test]
+fn a_configured_group_message_is_read_only_with_direct_messages_whatever_slack_lists() -> Result<()>
+{
+    let timestamp = "1792951800.000100";
+    let api = EveryType(scoped_api(timestamp));
+    let config = json!({"workspace": "acme", "channels": ["G0GROUPDM01"]});
+
+    let (streams, warnings) = discover_streams(&api, &parse_config(&config)?, false)?;
+    assert!(
+        !streams.iter().any(|stream| stream == "G0GROUPDM01"),
+        "{streams:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("direct_messages")),
+        "{warnings:?}"
+    );
+    let (result, messages) =
+        resolve_with_config(&api, config, &format!("slack:G0GROUPDM01/{timestamp}"))?;
+    let error = result
+        .err()
+        .context("a group message must be refused while direct messages are off")?;
+    assert!(
+        format!("{error:#}").contains("direct or group message"),
+        "{error:#}"
+    );
+    assert!(records(&messages).is_empty());
+    assert!(
+        api.0.reply_calls.borrow().is_empty(),
+        "a refused conversation was read: {:?}",
+        api.0.reply_calls.borrow()
+    );
+
+    // Control: with direct messages on, the same listing brings the group message in.
+    let direct = json!({"workspace": "acme", "channels": ["G0GROUPDM01"], "direct_messages": true});
+    let (streams, _warnings) = discover_streams(&api, &parse_config(&direct)?, false)?;
+    assert!(
+        streams.iter().any(|stream| stream == "G0GROUPDM01"),
+        "{streams:?}"
     );
     Ok(())
 }
