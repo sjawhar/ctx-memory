@@ -119,6 +119,10 @@ pub(crate) struct Around<'a> {
     pub(crate) records: &'a [&'a str],
     /// Ledger files on the share when the runner starts: `(window, lines)`.
     pub(crate) ledger: &'a [(&'a str, &'a str)],
+    /// Where a termination signal reaches the runner once its first session has run and the
+    /// trap that `start_session` installs is in place: `"session"` right as that session ends,
+    /// `"pending"` inside the `ctx pending` read that prepares the fresh session.
+    pub(crate) term_at: Option<&'a str>,
 }
 
 /// Runs the post-session code with what `around` sets up.
@@ -239,6 +243,9 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
     if around.marker_unreadable {
         std::fs::write(dir.join("marker-unreadable"), "")?;
     }
+    if let Some(at) = around.term_at {
+        std::fs::write(dir.join(format!("term-{at}")), "")?;
+    }
     std::fs::write(dir.join("records"), around.records.join("\n") + "\n")?;
     let ledger = dir.join("data/dispositions");
     std::fs::create_dir_all(&ledger)?;
@@ -281,8 +288,10 @@ fn run_after_launch(
     // What the script holds when its sessions start, and stand-ins for what reaches past this
     // machine: ctx-agent's checks pass, chown changes nothing, `ctx` answers as `ctx_stand_in`
     // says, and a session leaves its events in the capture beside its transcript directory, where
-    // the real run_session's omp writes them. `timeout` runs the command it is handed, so a
-    // context read reaches the `ctx` stand-in and not a real one.
+    // the real run_session's omp writes them, and installs the termination trap start_session
+    // installs, sending the runner that signal as it ends when `term-session` is there. `timeout`
+    // runs the command it is handed, so a context read reaches the `ctx` stand-in and not a real
+    // one.
     let prelude = format!(
         r#"set -eu
 {error_class}
@@ -324,6 +333,7 @@ chown() {{ :; }}
 timeout() {{ shift; "$@"; }}
 {ctx}
 run_session() {{
+	trap terminate_sessions TERM INT HUP
 	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
 	echo "$attempt" >"$VERDICT_DIR/sessions"
 	if [ ! -f "$VERDICT_DIR/events-$attempt" ]; then
@@ -332,6 +342,7 @@ run_session() {{
 	fi
 	cp "$VERDICT_DIR/events-$attempt" "$session_dir.events.json"
 	cp "$VERDICT_DIR/status-$attempt" "$session_dir.status"
+	if [ "$attempt" = 1 ] && [ -f "$VERDICT_DIR/term-session" ]; then kill -TERM $$; fi
 	return "$(cat "$VERDICT_DIR/status-$attempt")"
 }}
 "#,
@@ -405,7 +416,9 @@ fn ledger_files(dir: &Path) -> Result<BTreeMap<String, String>> {
 
 /// The `ctx` the runner's post-session code calls, as a shell function. `ctx pending` answers
 /// what `pending-<sessions run so far>` holds (`pending-0` when there is no such file; an empty
-/// file fails the read). `ctx record show <path>` answers for the paths the `records` file lists,
+/// file fails the read); once one session has run, its first read sends the runner a termination
+/// signal when `term-pending` is there. `ctx record show <path>` answers for the paths the
+/// `records` file lists,
 /// and refuses every other one. `ctx marker advance` and
 /// `ctx marker page` note the move in `moves`, with how many lines the ledger held, and move the
 /// marker or its page. `ctx marker show` answers [`MARKER_BEFORE`], or what `marker-0` names, until
@@ -443,6 +456,10 @@ fn ctx_stand_in() -> String {
 	esac
 	case "$*" in
 	*pending*)
+		if [ "$ran" = 1 ] && [ -f "$VERDICT_DIR/term-pending" ] && [ ! -f "$VERDICT_DIR/termed" ]; then
+			: >"$VERDICT_DIR/termed"
+			kill -TERM $$
+		fi
 		answer="$VERDICT_DIR/pending-$ran"
 		[ -f "$answer" ] || answer="$VERDICT_DIR/pending-0"
 		if [ ! -s "$answer" ]; then
@@ -1206,6 +1223,61 @@ fn a_refused_cycle_gets_one_fresh_session_judged_like_the_first() -> Result<()> 
         "the runner retried a session that was stopped by its time limit, not refused: {}",
         verdict.stderr
     );
+    Ok(())
+}
+
+/// A termination signal that reaches the runner after a refused first session starts no fresh
+/// session: neither when it arrives as that session ends, nor when it arrives while the runner
+/// reads what is pending for the fresh session. The cycle fails with the first session's status,
+/// and one line says the signal is why. A signal that arrived before the retry was decided starts
+/// no preparation for it either, so the runner does not say it starts a fresh session.
+#[test]
+fn a_termination_after_a_refused_session_starts_no_fresh_session() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 2 windows.");
+    for term_at in ["session", "pending"] {
+        let outcome = verdict(
+            None,
+            &[
+                Attempt {
+                    status: 1,
+                    events: &refused,
+                },
+                Attempt {
+                    status: 0,
+                    events: &finished,
+                },
+            ],
+            &Around {
+                term_at: Some(term_at),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            outcome.sessions == 1 && outcome.status.code() == Some(1),
+            "{term_at}: the runner started {} session(s) and exited with {} after a termination \
+             signal: {}{}",
+            outcome.sessions,
+            outcome.status,
+            outcome.stdout,
+            outcome.stderr
+        );
+        ensure!(
+            outcome
+                .lines_saying("termination signal; starting no fresh session")
+                .len()
+                == 1,
+            "{term_at}: no line says the signal stopped the fresh session: {}{}",
+            outcome.stdout,
+            outcome.stderr
+        );
+        ensure!(
+            (term_at == "pending") == !outcome.lines_saying(FRESH_SESSION).is_empty(),
+            "{term_at}: {}{}",
+            outcome.stdout,
+            outcome.stderr
+        );
+    }
     Ok(())
 }
 

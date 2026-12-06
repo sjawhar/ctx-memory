@@ -1541,6 +1541,78 @@ run_threads"#
     Ok(())
 }
 
+/// A termination signal can also arrive inside the cross-thread step before its session starts:
+/// during `ctx rules`, during the round sweep that finds a problem, or after a first cross-thread
+/// session a model error ended and before its retry. No cross-thread session starts after it,
+/// and the round moves no marker.
+#[test]
+fn a_termination_before_a_cross_thread_session_starts_no_cross_thread_session() -> Result<()> {
+    let definitions = script_function("terminate_sessions")?;
+    let note = json!({"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]});
+    for during in ["rules", "sweep", "retry"] {
+        let h = Harness::new("thread-termination-before-cross")?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
+        let answers = match during {
+            "rules" => json!([note, {"written":["decisions/x.md"]}]),
+            "sweep" => json!([{}, {"written":["decisions/x.md"]}]),
+            _ => json!([note, {"stop":"error"}, {"written":["decisions/x.md"]}]),
+        };
+        h.put("answers", &answers)?;
+        if during == "retry" {
+            std::fs::write(
+                h.root.join("after-session"),
+                "#!/bin/sh\ncase \"$1\" in *.r1x) ;; *) exit 0 ;; esac\n: > \"$TEST_ROOT/termed\"\nprintf 'TERM\\n' >> \"$TEST_ROOT/calls\"\nkill -TERM \"$RUNNER_PID\"\n",
+            )?;
+        }
+        let body = format!(
+            r#"{definitions}
+RUNNER_PID=$$; export RUNNER_PID
+running_sessions=
+trap terminate_sessions TERM INT HUP
+term_once() {{
+    if [ "$1" = {during} ] && [ ! -f "$TEST_ROOT/termed" ]; then
+        : > "$TEST_ROOT/termed"; printf 'TERM\n' >> "$TEST_ROOT/calls"; kill -TERM "$RUNNER_PID"
+    fi
+}}
+ctx() {{
+    printf '%s\n' "$*" >> "$TEST_ROOT/calls"
+    [ "${{1-}}" != --json ] || shift
+    case "$*" in
+    *pending*) cat "$TEST_ROOT/pending" ;;
+    'rules '*) term_once rules; echo '{{"data":{{"cycle_log":null}}}}' ;;
+    sweep*)
+        term_once sweep
+        if [ {during} = sweep ]; then echo '{{"data":{{"findings":["planted"]}}}}'; return 1; fi ;;
+    *'marker show'*) cat "$TEST_ROOT/marker" ;;
+    'marker advance '*) jq -n --arg w "$3" '{{data:{{marker:{{window:$w}}}}}}' > "$TEST_ROOT/marker" ;;
+    'record show '*) printf '%s\n' '{{"data":{{}}}}' ;;
+    *context*) printf '%s\n' '{{"data":{{"subjects":[],"items":[]}}}}' ;;
+    *) printf '%s\n' '{{"data":{{}}}}' ;;
+    esac
+}}
+run_threads"#
+        );
+        let out = h.run(&body)?;
+        let calls = h.calls();
+        let after: Vec<&str> = calls.lines().skip_while(|l| *l != "TERM").collect();
+        assert!(h.root.join("termed").exists(), "{during}: {calls}");
+        assert!(
+            !after.iter().any(|l| l.starts_with("start ")),
+            "{during}: a session started after SIGTERM: {after:?}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !after.iter().any(|l| l.contains("marker advance")),
+            "{during}: {after:?}"
+        );
+        assert!(!out.status.success(), "{during}: {calls}");
+    }
+    Ok(())
+}
+
 #[test]
 fn thread_context_falls_back_for_failed_malformed_spent_and_oversized_answers() -> Result<()> {
     for mode in ["failed", "malformed", "spent", "oversized"] {

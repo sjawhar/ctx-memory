@@ -139,9 +139,11 @@ session_is_live() {
 		[ -n "$(find "$1/.started" -maxdepth 0 -type f -user 0 -mmin "-$SESSION_MINUTES" -print)" ]
 }
 
-# The termination trap. It records that the run must stop, also when no session runs, so a
-# thread run starts no further context read, session or round; and it passes the signal to every
-# running session.
+# The termination trap, which the first start_session installs. It records that the run must
+# stop, also when no session runs, and every later session start checks that record: no thread
+# worker, cross-thread session or fresh session of a cycle or pass starts after the signal, and a
+# thread run starts no further context read or round. It also passes the signal to every running
+# session. Before the first session no trap is set, and the signal ends the script itself.
 terminate_sessions() {
 	run_terminated=1
 	while read -r terminating_pid terminating_dir; do
@@ -2159,6 +2161,7 @@ run_cross_thread() {
 			| {threads:((flatten+[$pending.data.threads[]|select(.thread_key|IN($notes[].thread))])|unique_by(.thread_key)),replay:true}' >"$cross_dir.threads.json" &&
 			chown 0:0 "$cross_dir.threads.json" && chmod 0644 "$cross_dir.threads.json" || return 1
 		cross_prompt "$round_file" "$nonce"
+		[ -z "${run_terminated-}" ] || return 1
 		start_session "$cross_dir" "$cross_minutes" "$prompt" || return 1
 		wait_sessions || return 1
 		judge_session "$cross_dir" "$(cross_complete_line)"
@@ -2339,6 +2342,13 @@ if [ "$status" -ne 0 ] && [ -z "$marker_moved" ]; then
 		retry_reason="ended on a model error ($(model_error_fields))"
 	fi
 fi
+# A termination signal the trap start_session installed has recorded (terminate_sessions) starts
+# no fresh session, whether it arrived as the first session ended or while the fresh one was
+# prepared below; the job then fails with the first session's status.
+if [ -n "$retry_reason" ] && [ -n "${run_terminated-}" ]; then
+	echo "run-cycle: the session $retry_reason, but the run received a termination signal; starting no fresh session" >&2
+	retry_reason=
+fi
 if [ -n "$retry_reason" ]; then
 	echo "run-cycle: the session $retry_reason; starting one fresh session"
 	# The first attempt's transcript is sealed now, with its capture moved into it, before the
@@ -2393,14 +2403,18 @@ if [ -n "$retry_reason" ]; then
 	fi
 	if [ -n "$retry_ready" ]; then
 		read_marker_before
-		status=0
-		run_session || status=$?
-		echo "run-cycle: the second session exited with status $status; sealing $session_dir"
-		judge_session "$session_dir" "${pass:+$(pass_complete_line "$pass")}"
-		if [ -n "$pass" ]; then
-			check_session_marker "after the second session"
+		if [ -n "${run_terminated-}" ]; then
+			echo "run-cycle: the run received a termination signal; starting no fresh session" >&2
 		else
-			pass_listed_windows "after the second session"
+			status=0
+			run_session || status=$?
+			echo "run-cycle: the second session exited with status $status; sealing $session_dir"
+			judge_session "$session_dir" "${pass:+$(pass_complete_line "$pass")}"
+			if [ -n "$pass" ]; then
+				check_session_marker "after the second session"
+			else
+				pass_listed_windows "after the second session"
+			fi
 		fi
 	fi
 fi
