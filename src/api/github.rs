@@ -68,12 +68,22 @@ pub fn reads_a_token_secret() -> Result<bool> {
         .find(|name| std::env::var_os(name).is_some())
     {
         bail!(
-            "{TOKENS_ENV} and {app} are both set: ctx reads GitHub either with the installation tokens of the secret {TOKENS_ENV} names or with tokens it mints from the app key {app} names, so unset one of them"
+            concat!(
+                "{variable} and {app} are both set: ctx reads GitHub either with the installation ",
+                "tokens of the secret {variable} names or with tokens it mints from the app key ",
+                "{app} names, so unset one of them"
+            ),
+            variable = TOKENS_ENV,
+            app = app,
         );
     }
     if tokens.is_empty() {
         bail!(
-            "{TOKENS_ENV} is set but empty: name the Secret Manager secret the GitHub tokens are in, projects/<project>/secrets/<secret>, or unset it"
+            concat!(
+                "{variable} is set but empty: name the Secret Manager secret the GitHub tokens ",
+                "are in, projects/<project>/secrets/<secret>, or unset it"
+            ),
+            variable = TOKENS_ENV,
         );
     }
     Ok(true)
@@ -1035,8 +1045,14 @@ pub fn retry_after(error: anyhow::Error, attempt: u32) -> Result<()> {
     eprintln!(
         "{}",
         one_line(&format!(
-            "github: try {attempt} of {READ_ATTEMPTS} got no answer, trying again in {} s: {error:#}",
-            READ_RETRY_PAUSE.as_secs()
+            concat!(
+                "github: try {attempt} of {attempts} got no answer, trying again in {pause} s: ",
+                "{error:#}"
+            ),
+            attempt = attempt,
+            attempts = READ_ATTEMPTS,
+            pause = READ_RETRY_PAUSE.as_secs(),
+            error = error,
         ))
     );
     std::thread::sleep(READ_RETRY_PAUSE);

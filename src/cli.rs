@@ -984,7 +984,11 @@ fn run_source(run: &mut Run<'_, '_>, id: &str, op: SourceOperation) -> Result<Ou
         .ok_or_else(|| anyhow!("source {id} is not configured"))?;
     if matches!(op, SourceOperation::Fetch) && spec.kind == "slack" {
         return Err(anyhow!(
-            "ctx source run {id} --op fetch is refused: only ctx fetch may rotate the Slack credential"
+            concat!(
+                "ctx source run {id} --op fetch is refused: only ctx fetch may rotate the Slack ",
+                "credential"
+            ),
+            id = id
         ));
     }
     // As in `ctx fetch`: the source is of no use once this command is gone.
@@ -1316,9 +1320,10 @@ fn run_marker(run: &mut Run<'_, '_>, command: &MarkerCommand) -> Result<Outcome>
             // The marker is on the share, and the server moves it under its write lease. A
             // move made here takes that lease while it writes, and moves nothing while another
             // copy, such as a running server, holds it.
-            let lease = lease::for_role("server").context(
-                "ctx marker advance moves the marker the server moves, so it takes the server lease",
-            )?;
+            let lease = lease::for_role("server").context(concat!(
+                "ctx marker advance moves the marker the server moves, so it takes the server ",
+                "lease"
+            ))?;
             let moved = marker::advance(run.context, window, &session_id::caller());
             give_back(lease, run.sink.err);
             let payload = MarkerAdvancePayload {
