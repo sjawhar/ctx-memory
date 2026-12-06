@@ -1,56 +1,50 @@
 #!/usr/bin/env bash
-# Reports how long the fetch job's runs took over a span of time, and which of its quarter
-# hours published no window: whether the median run takes at most five minutes and whether
-# every scheduled start published one.
+# Measures the fetch job over fixed UTC bounds. CTX_FETCH_JOB names the Cloud Run job;
+# CTX_FETCH_REGIONS names its regions, comma-separated. gcloud chooses its own project.
 #
-# Usage: scripts/fetch-runs [--hours N | --since <rfc3339> --until <rfc3339>]
+# Usage: scripts/fetch-runs [--from <UTC> | --hours N] [--to <UTC>]
 #                           [--max-median-seconds S]
 #
-# CTX_FETCH_JOB names the Cloud Run job, and CTX_FETCH_REGIONS its regions, comma-separated.
-# gcloud takes the project from CLOUDSDK_CORE_PROJECT or from its own configuration.
+# --hours defaults to 72, ending at --to or now. A span can be read 15 minutes after --to;
+# until then the result is UNKNOWN, without shifting either bound.
 #
-# Each scheduled start of the span, every quarter hour of the clock, is a slot. A slot is
-# covered when an execution that started in it succeeded, which is what publishing a window
-# is; such a run took its completion time less its start time. --hours N, 72 when no span is
-# given, is the N hours that ended 15 minutes ago, so a run that started in them and took less
-# than a quarter hour has ended.
+# Each quarter-hour start in [from, to) is a scheduled slot. Executions are joined by name
+# across retained executions and system-event audit logs. Success or the fetch's timing
+# line proves publication, including a run that exits with a source error after publishing.
+# Published executions' completion minus start times supply the duration median.
 #
-# Cloud Run lists only the executions it still keeps, which can be fewer than a span holds,
-# so the executions also come from the job's system-event audit log, which holds each
-# execution as it was when it ended. A start that found the lease held logs a line within the
-# slot it started in; the timing line of a run is counted for the run that logged it.
+# Prints scheduled starts, executions, successes and publications separately, the duration
+# median, uncovered slots and lease-held executions by name, and available phase medians.
+# Every lease-held execution fails the verdict even if another run covered its slot.
 #
-# It prints
-#   published <n>, median <s> s (<m> min), slots <k>, slots without a published window <j>,
-#   lease-held starts <l>
-# on one line; then, when the published runs logged the fetch's timing line, the median of
-# each phase:
-#   phase medians: index <s> s, sources <s> s, publish <s> s
-# then the span, and the start of each slot without a published window.
-#
-# Exits 0 when the median is at most --max-median-seconds (300 unless given) and every slot is
-# covered; 1 otherwise, and when gcloud names no execution in the span or cannot be read; 2 on
-# a usage error.
+# Exits 0 when every slot published, no execution found the lease held, and the median is at
+# most --max-median-seconds (300 by default); 1 on failure or UNKNOWN; 2 on a usage error.
 set -euo pipefail
 
 usage() {
 	printf 'fetch-runs: %s\n' "$1" >&2
-	printf 'usage: scripts/fetch-runs [--hours N | --since <rfc3339> --until <rfc3339>] [--max-median-seconds S]\n' >&2
+	printf 'usage: scripts/fetch-runs [--from <UTC> | --hours N] [--to <UTC>] [--max-median-seconds S]\n' >&2
 	exit 2
 }
 
+# Nothing could be judged: gcloud could not be read, or what it gave could not be.
+unknown() {
+	printf 'UNKNOWN: %s\n' "$1"
+	exit 1
+}
+
 hours=
-since=
-until=
+from_arg=
+to_arg=
 max_median=300
 while (($#)); do
 	case $1 in
-	--hours | --since | --until | --max-median-seconds)
+	--hours | --from | --to | --max-median-seconds)
 		(($# >= 2)) || usage "$1 needs a value"
 		case $1 in
 		--hours) hours=$2 ;;
-		--since) since=$2 ;;
-		--until) until=$2 ;;
+		--from) from_arg=$2 ;;
+		--to) to_arg=$2 ;;
 		--max-median-seconds) max_median=$2 ;;
 		esac
 		shift 2
@@ -67,22 +61,27 @@ for region in "${regions[@]}"; do
 done
 [[ $max_median =~ ^[0-9]+$ ]] || usage "--max-median-seconds takes a whole number of seconds"
 
-if [[ -n $since || -n $until ]]; then
-	[[ -z $hours ]] || usage "give --hours, or --since with --until, not both"
-	[[ -n $since && -n $until ]] || usage "--since and --until go together"
-	from=$(date -u -d "$since" +%s 2>/dev/null) || usage "--since $since is not a time"
-	to=$(date -u -d "$until" +%s 2>/dev/null) || usage "--until $until is not a time"
+quarter=900
+now=$(date -u +%s)
+utc_time() {
+	[[ $2 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|\+00:00)$ ]] ||
+		usage "$1 takes a UTC RFC 3339 time"
+	date -u -d "$2" +%s 2>/dev/null || usage "$1 $2 is not a time"
+}
+to=$now
+if [[ -n $to_arg ]]; then to=$(utc_time --to "$to_arg"); fi
+if [[ -n $from_arg ]]; then
+	[[ -z $hours && -n $to_arg ]] || usage "give --from with --to, or --hours, not both"
+	from=$(utc_time --from "$from_arg")
 else
 	hours=${hours:-72}
-	if ! [[ $hours =~ ^[0-9]+$ ]] || ((hours == 0)); then
-		usage "--hours takes a whole number of hours"
-	fi
-	now=$(date -u +%s)
-	to=$((now - 900))
+	[[ $hours =~ ^[1-9][0-9]*$ ]] || usage "--hours takes a whole number of hours"
 	from=$((to - hours * 3600))
 fi
+((to > from)) || usage "--to must be later than --from"
 
-quarter=900
+# The slots start at $first, the first quarter hour at or after $from, and end before $last,
+# the first quarter hour at or after $to.
 first=$(((from + quarter - 1) / quarter * quarter))
 last=$(((to + quarter - 1) / quarter * quarter))
 ((last > first)) || usage "the span holds no scheduled start"
@@ -91,29 +90,29 @@ iso() {
 	date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ
 }
 
+((to <= now - quarter)) || unknown "span ends $(iso "$to"); it can be read at $(iso "$((to + quarter))")"
+
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 for region in "${regions[@]}"; do
-	if ! gcloud run jobs executions list --job "$CTX_FETCH_JOB" --region "$region" \
-		--page-size 20 --format=json >"$work/executions-$region.json"; then
-		printf 'UNKNOWN: gcloud could not list the executions of %s in %s\n' "$CTX_FETCH_JOB" "$region"
-		exit 1
-	fi
+	gcloud run jobs executions list --job "$CTX_FETCH_JOB" --region "$region" \
+		--page-size 20 --format=json >"$work/executions-$region.json" ||
+		unknown "gcloud could not list the executions of $CTX_FETCH_JOB in $region"
 done
 
 locations=$(printf '"%s" OR ' "${regions[@]}")
 job_filter="resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$CTX_FETCH_JOB\""
 job_filter+=" AND resource.labels.location=(${locations% OR })"
 
-# Reads into $work/<name>.json the job's log entries from <from> to <to> that meet <condition>.
+# Reads into $work/<name>.json the job's log entries that meet <condition>, from <begin> up to
+# but not including <end>.
 read_log() {
-	local filter="$job_filter AND $2"
-	filter+=" AND timestamp>=\"$(iso "$3")\" AND timestamp<\"$(iso "$4")\""
-	if ! gcloud logging read "$filter" --format=json >"$work/$1.json"; then
-		printf 'UNKNOWN: gcloud could not read the logs of %s\n' "$CTX_FETCH_JOB"
-		exit 1
-	fi
+	local name=$1 condition=$2 begin=$3 end=$4
+	local filter="$job_filter AND $condition"
+	filter+=" AND timestamp>=\"$(iso "$begin")\" AND timestamp<\"$(iso "$end")\""
+	gcloud logging read "$filter" --format=json >"$work/$name.json" ||
+		unknown "gcloud could not read the logs of $CTX_FETCH_JOB"
 }
 # A run of the last slot ends after the span does, and logs its end then.
 ended=$((last + 3600))
@@ -122,61 +121,67 @@ read_log lease 'textPayload:"lease is held by"' "$first" "$last"
 read_log timing 'textPayload:"ctx fetch: timing:"' "$first" "$ended"
 
 # The last line jq prints is the verdict; every line before it is the report.
-if ! report=$(
+report=$(
 	jq -n -r \
-		--argjson first "$first" --argjson last "$last" --argjson max "$max_median" \
-		--arg job "$CTX_FETCH_JOB" --arg regions "$CTX_FETCH_REGIONS" \
+		--argjson first "$first" --argjson last "$last" --argjson quarter "$quarter" \
+		--argjson from "$from" --argjson to "$to" \
+		--argjson max "$max_median" --arg job "$CTX_FETCH_JOB" --arg regions "$CTX_FETCH_REGIONS" \
 		--slurpfile audit "$work/audit.json" --slurpfile lease "$work/lease.json" \
 		--slurpfile timing "$work/timing.json" '
-	def epoch: sub("\\.[0-9]+"; "") | fromdateiso8601;
+	def epoch: if . == null then null else sub("\\.[0-9]+"; "") | fromdateiso8601 end;
 	def median:
 		sort | length as $n
 		| if $n == 0 then null
 		  elif $n % 2 == 1 then .[($n - 1) / 2]
 		  else (.[$n / 2 - 1] + .[$n / 2]) / 2 end;
 	def tenths: (. * 10 | round) as $t | "\($t / 10 | floor).\($t % 10)";
-	def seconds: if . == null then "none" else "\(tenths) s" end;
+	def seconds: "\(tenths) s";
+	def duration: if . == null then "none" else "\(seconds) (\(. / 60 | tenths) min)" end;
 	(([inputs] | add // []) + [$audit[0][] | .protoPayload.response | objects]) as $listed
 	| ([$listed[]
 		| select(.metadata.name != null and .status.startTime != null)
 		| {name: .metadata.name,
 		   start: (.status.startTime | epoch),
-		   end: (.status.completionTime | if . == null then null else epoch end),
+		   end: (.status.completionTime | epoch),
 		   succeeded: ((.status.succeededCount // 0) > 0)}
 		| select(.start >= $first and .start < $last)]
 		| group_by(.name) | map(max_by([.succeeded, .end != null]))) as $runs
-	| [$runs[] | select(.succeeded and .end != null)] as $published
+	| [$timing[0][]
+		| {name: .labels["run.googleapis.com/execution_name"],
+		   phases: ((.textPayload // "")
+			| capture("timing: index (?<index>[0-9.]+) s, sources (?<sources>[0-9.]+) s, publish (?<publish>[0-9.]+) s")
+			| map_values(tonumber))}] as $timed
+	| ($timed | map(.name)) as $timed_names
+	| [$runs[] | select(.succeeded or (.name | IN($timed_names[])))] as $published
 	| ($published | map(.name)) as $names
-	| ($published | map(.end - .start) | median) as $median
-	| [range($first; $last; 900) as $slot
-		| select(any($published[]; .start >= $slot and .start < $slot + 900) | not)
+	| ($published | map(select(.end != null) | .end - .start) | median) as $median
+	| [range($first; $last; $quarter) as $slot
+		| select(any($published[]; .start >= $slot and .start < $slot + $quarter) | not)
 		| $slot] as $uncovered
 	| ([$lease[0][] | .labels["run.googleapis.com/execution_name"] // .insertId]
-		| unique | length) as $held
-	| [$timing[0][]
-		| select(.labels["run.googleapis.com/execution_name"] | IN($names[]))
-		| .textPayload // ""
-		| capture("timing: index (?<index>[0-9.]+) s, sources (?<sources>[0-9.]+) s, publish (?<publish>[0-9.]+) s")
-		| map_values(tonumber)] as $phases
+		| unique) as $held
+	| [$timed[] | select(.name | IN($names[])) | .phases] as $phases
+	| [range($first; $last; $quarter) as $slot
+		| select(any($runs[]; .start >= $slot and .start < $slot + $quarter) | not)
+		| $slot] as $unstarted
 	| if ($runs | length) == 0 then
 		"UNKNOWN: no execution listed for \($job) in \($regions) from \($first | todate) to \($last | todate)",
 		"unknown"
 	  else
-		"published \($published | length), median \($median | seconds)\(if $median == null then "" else " (\($median / 60 | tenths) min)" end), slots \(($last - $first) / 900), slots without a published window \($uncovered | length), lease-held starts \($held)",
+		"scheduled starts \(($last - $first) / $quarter), executions \($runs | length), succeeded \([$runs[] | select(.succeeded)] | length), published \($published | length), median \($median | duration), slots \(($last - $first) / $quarter), slots without a published window \($uncovered | length), lease-held starts \($held | length)",
+		"slots without an execution \($unstarted | length)",
+		(if ($held | length) > 0 then "lease-held executions: \($held | join(" "))" else empty end),
 		(if ($phases | length) > 0 then
 			"phase medians: index \($phases | map(.index) | median | seconds), sources \($phases | map(.sources) | median | seconds), publish \($phases | map(.publish) | median | seconds)"
 		 else empty end),
-		"span \($first | todate) to \($last | todate)",
+		"span \($from | todate) to \($to | todate)",
 		(if ($uncovered | length) > 0 then
 			"slots without a published window: \($uncovered | map(todate) | join(" "))"
 		 else empty end),
 		(if $median != null and $median <= $max and ($uncovered | length) == 0
-		 then "pass" else "fail" end)
+			and ($held | length) == 0 then "pass" else "fail" end)
 	  end
 	' "$work"/executions-*.json
-); then
-	printf 'UNKNOWN: the executions or logs gcloud gave for %s could not be read\n' "$CTX_FETCH_JOB"
-	exit 1
-fi
+) || unknown "the executions or logs gcloud gave for $CTX_FETCH_JOB could not be read"
 printf '%s\n' "${report%$'\n'*}"
 [[ ${report##*$'\n'} == pass ]]

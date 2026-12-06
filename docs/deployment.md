@@ -50,13 +50,24 @@ The server's arguments are `serve --listen <addr> --allow-principal <email|@doma
 
 The fetch job's argument is `fetch`. Its timeout must not be longer than 3,600 seconds: at fetch start it renews a Slack token that expires within that time (`FETCH_JOB_MAX_RUNTIME_SECONDS` in `src/api/slack.rs`), so a longer run could outlive the token it renewed. The Slack app it signs in with is created from [`slack/app-manifest.yaml`](../slack/app-manifest.yaml) ([sources.md](sources.md#the-ctx-memory-slack-app)).
 
-The fetch job keeps its index on the share, in `fetch-index/` under `CTX_DATA_DIR`, so an execution that starts with an empty state directory reads only the windows published since the last one ([sources.md](sources.md#what-each-directory-holds) says how). It writes the index back under the fetch lease, and the share needs room for about twice the index while it does. When the kept index cannot be used, the fetch reads every window, which takes as long as reading the whole share. Its standard error carries three lines about it, each one line and in this order:
+The fetch job keeps its index on the share, in `fetch-index/` under `CTX_DATA_DIR`, so an execution that starts with an empty state directory reads only the windows published since the last one ([sources.md](sources.md#what-each-directory-holds) says how). It writes the index back under the fetch lease, and the share needs room for about twice the index while it does. When the kept index cannot be used, or a window it read was removed from the share or had its records changed, the fetch reads every window, which takes as long as reading the whole share. Its standard error carries three lines about it, each one line and in this order:
 
-- `ctx fetch: index: kept, <bytes> bytes, <n> window(s) caught up`, or `ctx fetch: index: rebuilt (<why>), <n> window(s) caught up`, where `<why>` is `no kept index`, `kept index of version <n>` or `kept index unreadable: <error>`;
+- `ctx fetch: index: kept, <bytes> bytes, <n> window(s) caught up`, or `ctx fetch: index: rebuilt (<why>), <n> window(s) caught up`, where `<why>` is `no kept index`, `kept index of version <n>`, `kept index unreadable: <error>` or `indexed window removed or changed`;
 - `ctx fetch: index kept: <bytes> bytes`, or `ctx fetch: index not kept: <error>`, which fails nothing: the next execution reads the windows the kept index lacks;
 - last, `ctx fetch: timing: index <s> s, sources <s> s, publish <s> s, total <s> s`, in seconds: opening the index and reading the windows it lacks, running the sources, publishing the window with the cursor move and the write-back, and the whole run from its start.
 
-[`scripts/fetch-runs`](../scripts/fetch-runs) reads, with the caller's gcloud, how long the fetch job's runs took and which scheduled starts published no window: `CTX_FETCH_JOB=<job> CTX_FETCH_REGIONS=<region>[,<region>…] scripts/fetch-runs [--hours N | --since <rfc3339> --until <rfc3339>] [--max-median-seconds S]`. Each quarter hour of the span is a slot, covered when an execution that started in it succeeded. Cloud Run lists only the executions it still keeps, which can be fewer than a span holds, so the script also reads each execution from the job's system-event audit log, which holds it as it was when it ended; it counts the starts that found the lease held from their `lease is held by` line, and takes each phase's median from the runs' timing lines. It exits 0 when the median run is at most `S` seconds (300 unless given) and every slot is covered, 1 otherwise or when gcloud names no execution in the span, and 2 on a usage error.
+[`scripts/fetch-runs`](../scripts/fetch-runs) measures a fixed UTC span with the caller's gcloud:
+
+```sh
+CTX_FETCH_JOB=<job> CTX_FETCH_REGIONS=<region>[,<region>…] \
+  scripts/fetch-runs --from <pin-time-UTC> --to <pin-plus-72h-UTC>
+```
+
+Run this at least 15 minutes after the 72-hour span ends. Both bounds are UTC RFC 3339 times, such as `2026-12-01T12:00:00Z`. `--hours N` can replace `--from`, calculating the start as `--to` minus N hours (72 by default); without `--to`, the end is now. An end less than 15 minutes ago gives `UNKNOWN` and the time the span can be read. Neither bound is shifted.
+
+Each scheduled quarter-hour start in the span is a slot. The report counts scheduled starts, executions, execution successes and published windows separately. Success or a `ctx fetch: timing:` line proves publication, so a run that publishes and then exits with a source error still counts. Published runs' completion minus start times give the duration median; timing lines give each phase's median. Cloud Run retains only some executions, so the script also reads the job's system-event audit log and joins executions by name.
+
+The driver exits 0 only when the duration median is at most 300 seconds (or `--max-median-seconds S`), every slot published a window, and no execution logged `lease is held by`. Every lease-held execution is listed by name and fails the verdict even if another execution published in the same slot. Exit 1 means failure or `UNKNOWN` (nothing listed, an unreadable response, or a span not ready to read); exit 2 means a usage error.
 
 Where the share lets only root write, both containers run as root.
 

@@ -67,17 +67,34 @@ case "$1 $2" in
 	;;
 "logging read")
 	case "$3" in
-	*'cloudaudit.googleapis.com%2Fsystem_event'*) cat "$here/audit.json" ;;
-	*'lease is held by'*) cat "$here/lease.json" ;;
-	*'ctx fetch: timing:'*) cat "$here/timing.json" ;;
-	*) printf '[]\n' ;;
+	*'cloudaudit.googleapis.com%2Fsystem_event'*) kind=audit ;;
+	*'lease is held by'*) kind=lease ;;
+	*'ctx fetch: timing:'*) kind=timing ;;
+	*) exit 65 ;;
 	esac
+	if [ -f "$here/$kind.filter" ]; then
+		expected=$(cat "$here/$kind.filter")
+		if [ "$3" != "$expected" ]; then
+			printf 'unexpected %s filter: %s\nexpected: %s\n' "$kind" "$3" "$expected" >&2
+			exit 65
+		fi
+	fi
+	cat "$here/$kind.json"
 	;;
 *) exit 64 ;;
 esac
 "#,
         )?;
         make_executable(&gcloud)?;
+        let date = fake.root.join("date");
+        fs::write(
+            &date,
+            format!(
+                "#!/bin/sh\nif [ \"$*\" = '-u +%s' ]; then printf '%s\\n' '{}'; else exec /usr/bin/date \"$@\"; fi\n",
+                time("2026-12-06T12:00:00Z")?.timestamp()
+            ),
+        )?;
+        make_executable(&date)?;
         Ok(fake)
     }
 
@@ -226,9 +243,9 @@ fn fetch_runs_passes_a_span_of_short_runs_with_every_slot_covered() -> Result<()
     let output = fake.run(
         "us-central1",
         &[
-            "--since",
+            "--from",
             "2026-12-05T23:58:00Z",
-            "--until",
+            "--to",
             "2026-12-06T02:00:00Z",
         ],
     )?;
@@ -307,18 +324,18 @@ fn fetch_runs_fails_the_span_the_audit_measured() -> Result<()> {
     let output = fake.run(
         "us-west1,us-central1",
         &[
-            "--since",
+            "--from",
             "2026-12-05T18:00:00Z",
-            "--until",
+            "--to",
             "2026-12-05T21:00:00Z",
         ],
     )?;
     let tolerant = fake.run(
         "us-west1,us-central1",
         &[
-            "--since",
+            "--from",
             "2026-12-05T18:00:00Z",
-            "--until",
+            "--to",
             "2026-12-05T21:00:00Z",
             "--max-median-seconds",
             "900",
@@ -359,9 +376,9 @@ fn fetch_runs_says_unknown_when_nothing_is_listed() -> Result<()> {
     let output = fake.run(
         "us-central1",
         &[
-            "--since",
+            "--from",
             "2026-12-05T18:00:00Z",
-            "--until",
+            "--to",
             "2026-12-05T21:00:00Z",
         ],
     )?;
@@ -380,15 +397,15 @@ fn fetch_runs_refuses_a_call_without_its_job_regions_or_span() -> Result<()> {
     let fake = Fake::new("usage", &Answers::default())?;
 
     let no_regions = fake.run("", &["--hours", "72"])?;
-    let half_span = fake.run("us-central1", &["--since", "2026-12-05T18:00:00Z"])?;
+    let half_span = fake.run("us-central1", &["--from", "2026-12-05T18:00:00Z"])?;
     let both = fake.run(
         "us-central1",
         &[
             "--hours",
             "3",
-            "--since",
+            "--from",
             "2026-12-05T18:00:00Z",
-            "--until",
+            "--to",
             "2026-12-05T21:00:00Z",
         ],
     )?;
@@ -407,5 +424,359 @@ fn fetch_runs_refuses_a_call_without_its_job_regions_or_span() -> Result<()> {
         Vec::<String>::new(),
         "a usage error still called gcloud"
     );
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_counts_a_failed_execution_that_published_its_window() -> Result<()> {
+    let slot = time("2026-12-05T18:00:00Z")?;
+    let fake = Fake::new(
+        "published-with-source-error",
+        &Answers {
+            listed: vec![(
+                "us-central1",
+                vec![execution("ctx-fetch-error", slot, 5, Some((120, false)))],
+            )],
+            timing: vec![entry(
+                "ctx-fetch-error",
+                slot,
+                124,
+                "ctx fetch: timing: index 2.0 s, sources 100.0 s, publish 5.0 s, total 107.0 s",
+            )],
+            ..Answers::default()
+        },
+    )?;
+    let output = fake.run(
+        "us-central1",
+        &[
+            "--from",
+            "2026-12-05T18:00:00Z",
+            "--to",
+            "2026-12-05T18:15:00Z",
+        ],
+    )?;
+    let printed = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    assert!(
+        printed.contains("scheduled starts 1, executions 1, succeeded 0, published 1"),
+        "{printed}"
+    );
+    assert!(printed.contains("median 120.0 s"), "{printed}");
+    assert!(
+        printed.contains("slots without a published window 0"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("phase medians: index 2.0 s, sources 100.0 s, publish 5.0 s"),
+        "{printed}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_rejects_each_lease_held_execution_even_in_a_covered_slot() -> Result<()> {
+    let slot = time("2026-12-05T18:00:00Z")?;
+    let fake = Fake::new(
+        "covered-lease-skip",
+        &Answers {
+            listed: vec![(
+                "us-central1",
+                vec![
+                    execution("ctx-fetch-ok", slot, 5, Some((120, true))),
+                    execution("ctx-fetch-skipped", slot, 45, Some((1, false))),
+                ],
+            )],
+            lease_held: vec![entry(
+                "ctx-fetch-skipped",
+                slot,
+                46,
+                "Error: the fetch lease is held by fetch@ctx-fetch-ok",
+            )],
+            ..Answers::default()
+        },
+    )?;
+    let output = fake.run(
+        "us-central1",
+        &[
+            "--from",
+            "2026-12-05T18:00:00Z",
+            "--to",
+            "2026-12-05T18:15:00Z",
+        ],
+    )?;
+    let printed = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(
+        printed.contains("scheduled starts 1, executions 2, succeeded 1, published 1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("slots without a published window 0"),
+        "{printed}"
+    );
+    assert!(printed.contains("lease-held starts 1"), "{printed}");
+    assert!(
+        printed.contains("lease-held executions: ctx-fetch-skipped"),
+        "{printed}"
+    );
+    Ok(())
+}
+
+fn measured_durations(label: &str, durations: &[i64], maximum: Option<&str>) -> Result<Output> {
+    let slot = time("2026-12-05T18:00:00Z")?;
+    let listed = durations
+        .iter()
+        .enumerate()
+        .map(|(index, seconds)| {
+            execution(
+                &format!("ctx-fetch-{index}"),
+                slot + Duration::minutes(15 * i64::try_from(index).unwrap_or_default()),
+                5,
+                Some((*seconds, true)),
+            )
+        })
+        .collect();
+    let fake = Fake::new(
+        label,
+        &Answers {
+            listed: vec![("us-central1", listed)],
+            ..Answers::default()
+        },
+    )?;
+    let to = (slot + Duration::minutes(15 * i64::try_from(durations.len())?)).to_rfc3339();
+    let mut arguments = vec!["--from", "2026-12-05T18:00:00Z", "--to", &to];
+    if let Some(maximum) = maximum {
+        arguments.extend(["--max-median-seconds", maximum]);
+    }
+    fake.run("us-central1", &arguments)
+}
+
+#[test]
+fn fetch_runs_rejects_a_fully_covered_span_on_its_median_alone() -> Result<()> {
+    let output = measured_durations("slow-covered", &[774, 774, 774, 774], None)?;
+    let tolerant = measured_durations("slow-tolerated", &[774, 774, 774, 774], Some("900"))?;
+    let printed = stdout(&output);
+    assert!(
+        printed.contains("slots without a published window 0"),
+        "{printed}"
+    );
+    assert!(printed.contains("lease-held starts 0"), "{printed}");
+    assert!(printed.contains("median 774.0 s"), "{printed}");
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert_eq!(tolerant.status.code(), Some(0), "{}", stdout(&tolerant));
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_uses_odd_and_even_medians_and_includes_the_300_second_boundary() -> Result<()> {
+    for (label, durations, median, code) in [
+        ("odd", &[1000, 10, 100][..], "100.0", 0),
+        ("even", &[1000, 100, 300, 200][..], "250.0", 0),
+        ("boundary", &[301, 299][..], "300.0", 0),
+        ("over-boundary", &[301, 300][..], "300.5", 1),
+    ] {
+        let output = measured_durations(label, durations, None)?;
+        let printed = stdout(&output);
+        assert_eq!(output.status.code(), Some(code), "{label}: {printed}");
+        assert!(
+            printed.contains(&format!("median {median} s")),
+            "{label}: {printed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_measures_fixed_bounds_and_hours_ending_at_the_given_to() -> Result<()> {
+    let slot = time("2026-12-05T18:00:00Z")?;
+    let fake = Fake::new(
+        "fixed-span",
+        &Answers {
+            listed: vec![(
+                "us-central1",
+                (0..4)
+                    .map(|index| {
+                        execution(
+                            &format!("ctx-fetch-{index}"),
+                            slot + Duration::minutes(15 * index),
+                            5,
+                            Some((120, true)),
+                        )
+                    })
+                    .collect(),
+            )],
+            ..Answers::default()
+        },
+    )?;
+    for arguments in [
+        vec![
+            "--from",
+            "2026-12-05T18:00:00Z",
+            "--to",
+            "2026-12-05T19:00:00Z",
+        ],
+        vec!["--hours", "1", "--to", "2026-12-05T19:00:00Z"],
+    ] {
+        let output = fake.run("us-central1", &arguments)?;
+        let printed = stdout(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{printed}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            printed.contains("span 2026-12-05T18:00:00Z to 2026-12-05T19:00:00Z"),
+            "{printed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_leaves_a_recent_span_unknown_without_shifting_it() -> Result<()> {
+    let fake = Fake::new("not-ready", &Answers::default())?;
+    for arguments in [
+        vec![
+            "--from",
+            "2026-12-03T11:46:00Z",
+            "--to",
+            "2026-12-06T11:46:00Z",
+        ],
+        vec!["--hours", "72"],
+    ] {
+        let output = fake.run("us-central1", &arguments)?;
+        let printed = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{printed}");
+        assert!(printed.starts_with("UNKNOWN:"), "{printed}");
+        let ready = if arguments.contains(&"--to") {
+            "2026-12-06T12:01:00Z"
+        } else {
+            "2026-12-06T12:15:00Z"
+        };
+        assert!(printed.contains(ready), "{printed}");
+    }
+    assert!(fake.calls().is_empty(), "an unreadable span called gcloud");
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_accepts_a_span_exactly_fifteen_minutes_old() -> Result<()> {
+    let slot = time("2026-12-06T11:30:00Z")?;
+    let fake = Fake::new(
+        "ready-boundary",
+        &Answers {
+            listed: vec![(
+                "us-central1",
+                vec![execution("ctx-fetch-boundary", slot, 5, Some((120, true)))],
+            )],
+            ..Answers::default()
+        },
+    )?;
+    let output = fake.run(
+        "us-central1",
+        &[
+            "--from",
+            "2026-12-06T11:30:00Z",
+            "--to",
+            "2026-12-06T11:45:00Z",
+        ],
+    )?;
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_scopes_each_log_filter_to_its_job_regions_and_time_bounds() -> Result<()> {
+    let quarters = slots("2026-12-06T00:00:00Z", 8)?;
+    let fake = Fake::new(
+        "filters",
+        &Answers {
+            listed: vec![(
+                "us-central1",
+                quarters
+                    .iter()
+                    .enumerate()
+                    .map(|(index, slot)| {
+                        execution(&format!("ctx-fetch-{index}"), *slot, 5, Some((120, true)))
+                    })
+                    .collect(),
+            )],
+            ..Answers::default()
+        },
+    )?;
+    let job = "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"ctx-fetch\" AND resource.labels.location=(\"us-west1\" OR \"us-central1\")";
+    for (kind, condition, end) in [
+        (
+            "audit",
+            "logName:\"cloudaudit.googleapis.com%2Fsystem_event\"",
+            "2026-12-06T03:00:00Z",
+        ),
+        (
+            "lease",
+            "textPayload:\"lease is held by\"",
+            "2026-12-06T02:00:00Z",
+        ),
+        (
+            "timing",
+            "textPayload:\"ctx fetch: timing:\"",
+            "2026-12-06T03:00:00Z",
+        ),
+    ] {
+        fs::write(fake.root.join(format!("{kind}.filter")),
+            format!("{job} AND {condition} AND timestamp>=\"2026-12-06T00:00:00Z\" AND timestamp<\"{end}\""))?;
+    }
+    let output = fake.run(
+        "us-west1,us-central1",
+        &[
+            "--from",
+            "2026-12-05T23:58:00Z",
+            "--to",
+            "2026-12-06T01:59:00Z",
+        ],
+    )?;
+    let printed = stdout(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{printed}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|call| call.starts_with("logging read "))
+            .count(),
+        3
+    );
+    assert!(
+        printed.contains("span 2026-12-05T23:58:00Z to 2026-12-06T01:59:00Z"),
+        "{printed}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_refuses_non_utc_bounds_and_leading_zero_hours() -> Result<()> {
+    let fake = Fake::new("utc-usage", &Answers::default())?;
+    for arguments in [
+        vec!["--hours", "08"],
+        vec![
+            "--from",
+            "2026-12-05T18:00:00",
+            "--to",
+            "2026-12-05T19:00:00Z",
+        ],
+        vec![
+            "--from",
+            "2026-12-05T18:00:00Z",
+            "--to",
+            "2026-12-05T19:00:00+01:00",
+        ],
+    ] {
+        let output = fake.run("us-central1", &arguments)?;
+        assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    }
+    assert_eq!(fake.calls(), Vec::<String>::new());
     Ok(())
 }
