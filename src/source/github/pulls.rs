@@ -147,6 +147,10 @@ pub(super) enum Completeness {
 pub(super) struct BranchRules {
     pub(super) code_owner: bool,
     pub(super) contexts: Vec<String>,
+    /// Whether a ruleset holds a rule type the source does not read that may block the merge
+    /// until a result exists (`workflows`, `code_scanning`, `required_deployments`, or a type
+    /// this build does not know), so that a head with no check may still lack one.
+    pub(super) unseen_gates: bool,
 }
 
 /// A reviewer's latest opinion of a pull request.
@@ -610,6 +614,7 @@ fn classic_rules(node: &Value) -> Result<Option<BranchRules>> {
                             .context("invalid required status context")
                     })
                     .collect::<Result<_>>()?,
+                unseen_gates: false,
             })
         })
         .transpose()
@@ -873,9 +878,11 @@ fn code_owner_kind(
         return waiting(Wait::NoHeadFacts);
     };
     // A head GitHub reports no check on is complete when the branch's rules, all of them read,
-    // require none: classic protection GitHub would not show could require one still missing.
+    // require none: classic protection GitHub would not show, or a ruleset gate the source
+    // does not read, could require one still missing.
     let rules_read = item.classic_protection != ClassicProtection::Unreadable;
-    let requires_none = head.no_checks && rules_read && rules.contexts.is_empty();
+    let requires_none =
+        head.no_checks && rules_read && rules.contexts.is_empty() && !rules.unseen_gates;
     if !(head.complete || requires_none) {
         return waiting(Wait::IncompleteFacts);
     }

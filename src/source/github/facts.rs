@@ -318,6 +318,7 @@ fn read_branch_rules<C: GithubApi + ?Sized>(
                 let mut combined = rules.clone();
                 if let Some(classic) = &item.rules {
                     combined.code_owner |= classic.code_owner;
+                    combined.unseen_gates |= classic.unseen_gates;
                     combined.contexts.extend(classic.contexts.iter().cloned());
                     combined.contexts.sort();
                     combined.contexts.dedup();
@@ -361,6 +362,7 @@ fn branch_rules<C: GithubApi + ?Sized>(
         let mut rules = BranchRules {
             code_owner: false,
             contexts: Vec::new(),
+            unseen_gates: false,
         };
         for rule in page.items {
             match rule.get("type").and_then(Value::as_str)? {
@@ -379,13 +381,40 @@ fn branch_rules<C: GithubApi + ?Sized>(
                             .push(status.get("context").and_then(Value::as_str)?.to_owned());
                     }
                 }
-                _ => {}
+                kind if NON_WAITING_RULES.contains(&kind) => {}
+                // `workflows`, `code_scanning`, `code_quality`, `code_coverage`,
+                // `required_deployments`, `license_compliance_scanning`, and any type this
+                // build does not know: it may block the merge until a result exists.
+                _ => rules.unseen_gates = true,
             }
         }
         Some(rules)
     };
     parse().map_or(RulesRead::Incomplete(Wait::BranchRules), RulesRead::Known)
 }
+
+/// The ruleset rule types besides `pull_request` and `required_status_checks` that never wait
+/// on a result for a pull request's head: they restrict pushes, names, files or history, or
+/// change how the merge happens.
+const NON_WAITING_RULES: [&str; 17] = [
+    "creation",
+    "update",
+    "deletion",
+    "required_linear_history",
+    "required_signatures",
+    "non_fast_forward",
+    "commit_message_pattern",
+    "commit_author_email_pattern",
+    "committer_email_pattern",
+    "branch_name_pattern",
+    "tag_name_pattern",
+    "file_path_restriction",
+    "max_file_path_length",
+    "file_extension_restriction",
+    "max_file_size",
+    "merge_queue",
+    "copilot_code_review",
+];
 
 /// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer.
 fn read_heads<C: GithubApi + ?Sized>(

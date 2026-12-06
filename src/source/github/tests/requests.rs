@@ -935,3 +935,77 @@ fn a_limited_token_cannot_tell_a_head_with_no_checks() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_ruleset_gate_the_source_does_not_read_keeps_a_head_with_no_checks_waiting() -> Result<()> {
+    let pull_rule = json!({
+        "type": "pull_request",
+        "parameters": {"require_code_owner_review": true},
+    });
+    let status_rule = json!({
+        "type": "required_status_checks",
+        "parameters": {"required_status_checks": [{"context": "test"}]},
+    });
+    let workflow_rule = json!({
+        "type": "workflows",
+        "parameters": {"workflows": [{
+            "path": ".github/workflows/required.yml", "repository_id": 1, "ref": "refs/heads/main",
+        }]},
+    });
+    let ruleset = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    for (name, rules, expected) in [
+        // Controls: a ruleset with no check, or with a rule that never waits on a result.
+        ("no required check", vec![pull_rule.clone()], 1),
+        (
+            "a deletion rule",
+            vec![pull_rule.clone(), json!({"type": "deletion"})],
+            1,
+        ),
+        ("a required status", vec![pull_rule.clone(), status_rule], 0),
+        // A required workflow blocks the merge until it runs, and names no status context.
+        (
+            "a required workflow",
+            vec![pull_rule.clone(), workflow_rule],
+            0,
+        ),
+        // A rule type this build does not know fails closed.
+        (
+            "an unknown rule",
+            vec![pull_rule, json!({"type": "some_new_gate"})],
+            0,
+        ),
+    ] {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        let item = changed(owner_pull(58), "/baseRef", Value::Null)?;
+        let head = changed(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            "/commits/nodes/0/commit/statusCheckRollup",
+            Value::Null,
+        )?;
+        knows(&fake, 58, item, Some(head));
+        fake.page(&ruleset, page(rules));
+        let first = first_request()?;
+        let outcome = run(&fake, &first, &ruled(60))?;
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            expected,
+            "{name}: {:?}",
+            outcome.warnings
+        );
+        if expected == 0 {
+            assert!(
+                stream_warnings(&outcome)
+                    .iter()
+                    .any(|warning| warning.contains("1 item(s); reason=incomplete-facts")),
+                "{name}: {:?}",
+                outcome.warnings
+            );
+            assert_eq!(watched_numbers(&first)?, vec![58], "{name}");
+        }
+    }
+    Ok(())
+}
