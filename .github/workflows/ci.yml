@@ -51,7 +51,8 @@ jobs:
       # rules page asks for: the sweep, and cite verify, which exits 1 on a claim it cannot check.
       - run: cargo run -- --memory starter sweep
       - run: cargo run -- --memory starter cite verify
-      # The ingest runner ships a shell script, and what it does with the model key and the
-      # session's privileges is security-relevant, so it is checked like the Rust is; so is the
+      # The ingest runner ships shell scripts, and what they do with the model key and the
+      # session's privileges is security-relevant, so they are checked like the Rust is: the
+      # entrypoint, the library it sources from runner/lib, the trial and its report; so is the
       # driver that runs the eligibility check on a copy of the data directory.
-      - run: shellcheck runner/run-cycle.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check
+      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check
