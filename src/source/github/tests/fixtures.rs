@@ -23,7 +23,7 @@ pub(super) use super::super::records::{
 };
 pub(super) use super::super::{
     declared_list_ids, excluded_repositories, fetch_with_api, installations, parse_config,
-    Excluded, GithubApi, GithubConfig, Request, PROTOCOL_VERSION,
+    Excluded, GithubApi, GithubConfig, Out, Request, PROTOCOL_VERSION,
 };
 
 pub(super) const WINDOW_END: &str = "2026-10-27T00:00:00Z";
@@ -356,8 +356,10 @@ pub(super) fn run_declaring(
         &installations,
         &excluded,
         api,
-        &mut |message| session.accept(message).map(|_| ()),
-        &mut |event| api.logged.borrow_mut().push(event),
+        &mut Out {
+            sink: &mut |message| session.accept(message).map(|_| ()),
+            log: &mut |event| api.logged.borrow_mut().push(event),
+        },
     );
     Ok(session.finish(run))
 }

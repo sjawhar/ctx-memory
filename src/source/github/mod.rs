@@ -115,8 +115,10 @@ impl Source for GithubSource {
                     &installations,
                     &excluded,
                     &client,
-                    sink,
-                    &mut |event| eprintln!("{}", event.line()),
+                    &mut Out {
+                        sink,
+                        log: &mut |event| eprintln!("{}", event.line()),
+                    },
                 )
             }
             Request::Resolve(request) => emit_resolve_hello(request, sink),
@@ -434,6 +436,13 @@ fn list_repositories<C: GithubApi + ?Sized>(
     Ok(listed)
 }
 
+/// Where a fetch's output goes: the protocol's messages (`sink`), and beside them, one JSON
+/// object a line on standard error, the lines the source logs ([`Event`]).
+struct Out<'a> {
+    sink: &'a mut dyn FnMut(Message) -> Result<()>,
+    log: &'a mut dyn FnMut(Event),
+}
+
 /// What the run's fact reads start from under the eligibility rule: the watch list the last
 /// run left, which brings back each pull request still waiting on the person, and the run's
 /// budget of fact queries. Without the rule nothing is read and `watch.json` is never written.
@@ -442,8 +451,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
 fn facts_run<'a>(
     rule: Option<&'a SourceRule>,
     request: &FetchRequest,
-    sink: &mut dyn FnMut(Message) -> Result<()>,
-    log: &mut dyn FnMut(Event),
+    out: &mut Out<'_>,
 ) -> Result<Facts<'a>> {
     let Some(rule) = rule else {
         return Ok(Facts::Off);
@@ -452,7 +460,7 @@ fn facts_run<'a>(
         Ok(watch) => watch,
         Err(error) => {
             let gap = Unread::new(None, UnreadReason::UnreadWatchList, None);
-            sink(Message::Warning {
+            (out.sink)(Message::Warning {
                 stream: None,
                 message: gap.warning(&format!(
                     concat!(
@@ -464,7 +472,7 @@ fn facts_run<'a>(
                     error
                 )),
             })?;
-            log(Event::FactsUnread(gap));
+            (out.log)(Event::FactsUnread(gap));
             return Ok(Facts::Held);
         }
     };
@@ -489,15 +497,14 @@ fn warn(sink: &mut dyn FnMut(Message) -> Result<()>, messages: Vec<String>) -> R
 }
 
 /// Reads every repository the installations list, a stream each. Under the eligibility rule,
-/// each set of facts the run leaves unread is logged (`log`) beside its warning.
+/// each set of facts the run leaves unread is logged (`out.log`) beside its warning.
 fn fetch_with_api<C: GithubApi + ?Sized>(
     request: &FetchRequest,
     config: &GithubConfig,
     installations: &[u64],
     excluded: &Excluded,
     api: &C,
-    sink: &mut dyn FnMut(Message) -> Result<()>,
-    log: &mut dyn FnMut(Event),
+    out: &mut Out<'_>,
 ) -> Result<()> {
     let Listed {
         repos,
@@ -507,20 +514,20 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         unread: listing_unread,
     } = list_repositories(installations, excluded, api)?;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
-    emit_fetch_hello(request, &streams, sink)?;
-    warn(sink, listing_warnings)?;
+    emit_fetch_hello(request, &streams, out.sink)?;
+    warn(out.sink, listing_warnings)?;
 
     let (mut state, warnings) = State::load(&request.state_dir)?;
-    warn(sink, warnings)?;
-    let unchanged = unchanged_repositories(&repos, request, &state, api, sink)?;
+    warn(out.sink, warnings)?;
+    let unchanged = unchanged_repositories(&repos, request, &state, api, out.sink)?;
     let rule = config.rule()?;
     if rule.is_some() {
         for gap in listing_unread {
-            log(Event::FactsUnread(gap));
+            (out.log)(Event::FactsUnread(gap));
         }
     }
     let exclusion = Exclusion::from_parts(&request.exclude, rule.as_ref().map(|_| "github:*@*"))?;
-    let mut facts = facts_run(rule.as_ref(), request, sink, log)?;
+    let mut facts = facts_run(rule.as_ref(), request, out)?;
     let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every repository in turn rather than the same ones first on every run. A
@@ -543,7 +550,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         if let Some(head) = unchanged.get(&stream) {
             let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
             state.settle(&stream, &collected.cursor);
-            super::emit_stream(&stream, Ok(reported(collected, log)), sink)?;
+            super::emit_stream(&stream, Ok(reported(collected, out.log)), out.sink)?;
             continue;
         }
         let fresh = if reading == Some(*installation) {
@@ -572,8 +579,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         }
         super::emit_stream(
             &stream,
-            collected.map(|collected| reported(collected, log)),
-            sink,
+            collected.map(|collected| reported(collected, out.log)),
+            out.sink,
         )?;
     }
     state.first = first_stopped.or(unplanned);
