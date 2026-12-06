@@ -583,44 +583,41 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
 }
 
 /// A lease that goes unrenewed for 88 seconds gets its program SIGTERM and the shutdown grace;
-/// a program that ignores the SIGTERM is killed with its descendant once the grace ends. Every
-/// renewal here fails with a 503, which is not a refused write, so the lease is lost by age even
-/// though another copy takes it over meanwhile. A refused write gets no grace at all
+/// a program that ignores the SIGTERM is killed with its descendant once the grace ends. The
+/// supervisor runs in this process with a clock the test moves: 88 seconds on, so the lease is
+/// lost by age, and once the program has seen SIGTERM, to 3 seconds before takeover, so the grace
+/// ends within a second instead of 30. Renewals come every 30 seconds, after this test is over,
+/// so another copy's takeover meanwhile never refuses one. A refused write gets no grace at all
 /// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]).
 #[test]
 fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{mpsc, Arc};
 
-    use crate::support::fake_http::{self, Response};
+    use ctx_memory::lease::{run_with, Clock};
 
-    let cloud = Cloud::start()?;
+    let _cloud = Cloud::start()?;
     let dir = scratch("lease-run-force-kill")?;
-    let writes = AtomicUsize::new(0);
-    let storage = cloud.storage.url();
-    let client = reqwest::blocking::Client::new();
-    let endpoint = fake_http::serve("lease storage that fails renewals", move |request, _| {
-        if request.method == "POST" && writes.fetch_add(1, Ordering::SeqCst) > 0 {
-            return Ok(Response::json(503, r#"{"error":"renewal unavailable"}"#));
-        }
-        let response = client
-            .request(
-                request.method.parse()?,
-                format!("{storage}{}", request.target),
-            )
-            .header("Authorization", "Bearer test")
-            .body(request.body.clone())
-            .send()?;
-        Ok(Response::json(response.status().as_u16(), response.text()?))
-    })?;
-    let mut environment = cloud.environment();
-    environment.retain(|(key, _)| key != "CTX_STORAGE_URL");
-    environment.push(("CTX_STORAGE_URL".to_owned(), format!("http://{endpoint}")));
-    let child = lease_run(
-        &dir,
-        &["ingest", "--", "sh", "-c",
-            "trap 'echo term > term' TERM; sh -c 'trap \"\" TERM; echo $$ > descendant; while :; do echo alive >> activity; sleep 0.05; done' & echo $$ > pid; while :; do wait; sleep 0.1; done"],
-        &environment,
-    ).spawn()?;
+    let skew = Arc::new(AtomicI64::new(0));
+    let skewed = Arc::clone(&skew);
+    let clock =
+        Clock::from_fn(move || Utc::now() + Duration::seconds(skewed.load(Ordering::SeqCst)));
+    let program: Vec<OsString> = [
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "cd '{}' && trap 'echo term > term' TERM; sh -c 'trap \"\" TERM; echo $$ > descendant; while :; do echo alive >> activity; sleep 0.05; done' & echo $$ > pid; while :; do wait; sleep 0.1; done",
+            dir.display()
+        ),
+    ]
+    .map(OsString::from)
+    .to_vec();
+    let (send, receive) = mpsc::channel();
+    let supervisor = std::thread::spawn(move || {
+        let ended = run_with(Some(BUCKET), "ingest", 3, &program, &clock);
+        let _ = send.send(ended.map_err(|error| format!("{error:#}")));
+    });
     wait_for(&dir.join("descendant"), 30)?;
     wait_for(&dir.join("activity"), 30)?;
     let pid = std::fs::read_to_string(dir.join("pid"))?;
@@ -637,9 +634,23 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
         "ingest@takeover",
         frozen(Utc::now() + Duration::seconds(121)),
     )?;
-    let terminated = wait_for(&dir.join("term"), 100);
+    skew.store(88, Ordering::SeqCst);
+    let terminated = wait_for(&dir.join("term"), 30);
     let started = Instant::now();
-    let output = finish(child, if terminated.is_ok() { 32 } else { 0 }, &dir)?;
+    skew.store(117, Ordering::SeqCst);
+    let ended = receive.recv_timeout(if terminated.is_ok() {
+        Wait::from_secs(32)
+    } else {
+        Wait::ZERO
+    });
+    if ended.is_err() {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", pid.trim())])
+            .status();
+    }
+    supervisor
+        .join()
+        .map_err(|_| anyhow::anyhow!("the supervisor panicked"))?;
     terminated?;
     let elapsed = started.elapsed();
     std::thread::sleep(Wait::from_millis(100));
@@ -655,7 +666,7 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
             .status();
     }
     remove(&dir)?;
-    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(ended, Ok(Ok(1)), "the run did not end as a lost lease");
     assert!(
         elapsed < Wait::from_secs(32),
         "the program outlived its shutdown grace: {elapsed:?}"

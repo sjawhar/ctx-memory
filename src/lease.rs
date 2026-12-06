@@ -50,7 +50,7 @@ use crate::credentials;
 use crate::redact::one_line;
 
 mod run;
-pub use run::run;
+pub use run::{run, run_with};
 
 /// Google's Cloud Storage JSON API.
 const STORAGE_API: &str = "https://storage.googleapis.com";

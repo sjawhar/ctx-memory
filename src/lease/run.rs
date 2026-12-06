@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 
-use super::{bucket, holder_name, ChangedWhileTaken, HeldElsewhere, Lease, TakenOver};
+use super::{bucket, holder_name, ChangedWhileTaken, Clock, HeldElsewhere, Lease, TakenOver};
 use crate::redact::one_line;
 
 /// How long a program whose lease went unrenewed has to stop after SIGTERM before it is killed.
@@ -41,6 +41,29 @@ const POLL: Duration = Duration::from_secs(1);
 ///
 /// Returns an error when `role` is not one name, or the program cannot be started.
 pub fn run(role: &str, held_status: u8, program: &[OsString]) -> Result<u8> {
+    run_with(
+        bucket().as_deref(),
+        role,
+        held_status,
+        program,
+        &Clock::system(),
+    )
+}
+
+/// Runs `program` as [`run`] does, with its lease taken in `bucket` (with none, the program runs
+/// unleased) and its age judged by `clock`. A test hands in a clock it moves itself, so the
+/// minute and a half an unrenewed lease takes to be lost costs it seconds.
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_with(
+    bucket: Option<&str>,
+    role: &str,
+    held_status: u8,
+    program: &[OsString],
+    clock: &Clock,
+) -> Result<u8> {
     if !one_name(role) {
         bail!(
             "the lease role must be one name of lowercase letters, digits and '-' that starts with a letter, at most 63 characters: got {role:?}"
@@ -54,9 +77,9 @@ pub fn run(role: &str, held_status: u8, program: &[OsString]) -> Result<u8> {
         .map_or_else(|| first.to_string_lossy(), |name| name.to_string_lossy())
         .into_owned();
     let signals = Signals::block()?;
-    let lease = match bucket() {
+    let lease = match bucket {
         None => None,
-        Some(bucket) => match take(&bucket, role) {
+        Some(bucket) => match take(bucket, role, clock) {
             Taken::Held(lease) => Some(lease),
             Taken::Elsewhere(holder) => {
                 eprintln!("lease: the {role} lease is held by {holder}; not starting {name}");
@@ -130,12 +153,12 @@ enum Taken {
 }
 
 /// Takes `role`'s lease in `bucket`, trying once more when it changed while it was taken.
-fn take(bucket: &str, role: &str) -> Taken {
+fn take(bucket: &str, role: &str, clock: &Clock) -> Taken {
     let holder = holder_name(role);
     let mut tries = 0;
     loop {
         tries += 1;
-        match Lease::acquire(bucket, role, &holder) {
+        match Lease::acquire_with(bucket, role, &holder, clock.clone()) {
             Ok(lease) => return Taken::Held(lease),
             Err(error) => {
                 if let Some(held) = error.downcast_ref::<HeldElsewhere>() {
