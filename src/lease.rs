@@ -373,6 +373,13 @@ impl Lease {
         Ok(self.held.renewal_age(&state).1)
     }
 
+    /// Whether another copy has taken this lease over: a renewal's write was refused. A lease
+    /// whose state was poisoned reads as taken over, since this copy can no longer tell.
+    #[must_use]
+    pub fn taken_over(&self) -> bool {
+        self.held.state().map_or(true, |state| state.lost.is_some())
+    }
+
     /// Stops renewing the lease without giving it up, which a copy whose check failed does.
     ///
     /// When the check failed by age, the object is still this copy's, and freeing it would let
