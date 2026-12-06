@@ -73,8 +73,7 @@ export default function (pi: ExtensionAPI) {
 					only.content,
 					signal,
 				);
-			const batch = params.records.map(({ path, content, expect_sha256 }) => ({ path, content, expect_sha256 }));
-			return ctx(["record", "put", "--batch", "-"], JSON.stringify(batch), signal);
+			return ctx(["record", "put", "--batch", "-"], JSON.stringify(params.records), signal);
 		},
 	});
 	pi.registerTool({

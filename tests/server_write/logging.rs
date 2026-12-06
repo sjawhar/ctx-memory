@@ -632,7 +632,7 @@ fn a_following_copy_says_so_once_and_not_on_every_pass() -> Result<()> {
     Ok(())
 }
 
-/// A failed follow pass is one line too. README promises three fixed-form lines an alert can
+/// A failed follow pass is one line too. README promises five fixed-form lines an alert can
 /// match; `write failed:` folds git's error onto its line, but `following main: <why>` prints
 /// git's standard error as it came, so a pull that fails writes the prefix line and then git's
 /// further lines (and blank ones), each its own log entry in Cloud Logging, matching no form.
