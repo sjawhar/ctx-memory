@@ -14,14 +14,9 @@ A thread assignment lists new messages in `new_pointers`; a window lists them in
     a spend alert or pipeline bookkeeping.
   - `already-recorded`: the records the tree holds already carry what it says, unchanged.
 - in thread mode only, `{"handed_on":"<record path>","pointers":[...]}` for an update another
-  thread's record must receive. Each note names the assigned origin `thread`, target `record`,
-  proving source `pointer`, optional `for` (the assigned new pointer it completes), and
-  `change: settle|update`, as the Thread procedure defines. The three reason codes above
-  are the worker's ordinary dispositions, not the cross-thread decline vocabulary.
-  The cross-thread session acknowledges an existing target after a successful write,
-  or declines with `nothing-new`, `not-a-record`, `already-recorded`, `unsupported` or
-  `conflict`. All notes for a handed-on pointer must be acknowledged before its ledger line.
-  Unacknowledged notes hold their origin windows across runs; repeated failures block.
+  thread's record must receive, with a matching note as the Thread procedure defines. The
+  cross-thread session acknowledges each note by applying or declining it; the pointer's
+  ledger line waits until every note for it is acknowledged.
 
 Writing nothing is often right, but say so in the disposition: a reason is the only text it
 takes, never a sentence of your own and never anything a message said. A thread worker uses

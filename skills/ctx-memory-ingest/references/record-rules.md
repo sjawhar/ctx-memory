@@ -24,7 +24,7 @@ Read this before the first write in either ingest procedure or a maintenance pas
   `skill://ctx-memory-ingest/references/threads.md` and states the unread count as a gap.
   A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
 
-### R7: one item, its owner and its existing record
+### One item, its owner and its existing record
 
 - Keep one record per decision, commitment or question of a thread. A step, review point,
   checklist or action row belongs in the record of the substantive item it serves. If no
@@ -84,8 +84,6 @@ Read this before the first write in either ingest procedure or a maintenance pas
   and corrects them when the sources it cites do not establish them or a newer cited source
   settles the item. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
   as `skill://ctx-memory-ingest/references/context.md` allows.
-- Keep superseded values with their citations; mark them superseded and link the
-  replacement.
 - Give decisions/questions `revisit_by` and commitments `due`, including after closure.
   Use a date the source states; resolve relative dates against the source message's time
   and stated timezone, not the run's date. Retain the existing cited or operational date

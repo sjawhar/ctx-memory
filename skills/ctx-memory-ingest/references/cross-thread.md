@@ -45,14 +45,12 @@
    exists. Every note holds its origin windows until acknowledged. For a handed-on new
    pointer, all its notes must be acknowledged: one or more applied gives one `record`
    ledger line; all declined gives one `none` line with `handoff-declined:<reasons>`.
-   The ledger names `for`, never a different proving `pointer`. A note without `for`
-   writes no ledger line. An ordinary worker record disposition takes precedence and
-   gets no duplicate line. After every required write, cycle-log update and sweep
-   succeeds, end with this exact last line:
+   After every required write, cycle-log update and sweep succeeds, end with this exact
+   last line:
 
        cross-thread step complete
 
 Run one `ctx` command per shell call, without a pipe, redirection, `;`, `&&` or `||`. A
-shell refusal does not remove shell access: split the commands and run each alone. Writes
-use only the record tools. Context-only closure of another thread's record belongs to the
-separate daily revisit pass, never this note protocol.
+shell refusal does not remove shell access: split the commands and run each alone.
+Context-only closure of another thread's record belongs to the separate daily revisit pass,
+never this note protocol.

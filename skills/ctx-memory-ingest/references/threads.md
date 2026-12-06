@@ -12,11 +12,8 @@
    treat each message you read as new.
 3. Run `ctx record show <path> --json` for every listed record and keep `data.sha256`.
 4. Read this thread's context entry and
-   `skill://ctx-memory-ingest/references/context.md`. A newer cited source wins over older
-   context. Context alone never closes another thread's record: the daily revisit pass
-   handles that. A resolving tier-3 settling source in the unrelated-context route changes
-   nothing; report it in prose before the result line. If handing its pointer to another
-   record's session, set `from_context: true` on the note so the same tier-1/2 rule applies.
+   `skill://ctx-memory-ingest/references/context.md`, which says what context may change,
+   what it never changes, and when a handoff note carries `from_context: true`.
 5. For meeting material, read `skill://ctx-memory-ingest/references/meetings.md`: this
    applies when `streams` contains `meet`, a stream starts `shared-drive:`, or the key uses
    the calendar source's scheme (`gcal` by default).
@@ -54,9 +51,7 @@
        thread-result {"done":[{"thread":"<key>","dispositions":[{"record":"<path>","pointers":["<pointer>"]},{"reason":"nothing-new","pointers":["<pointer>"]},{"handed_on":"<record path>","pointers":["<pointer>"]}]}],"notes":[{"thread":"<key>","record":"<path>","pointer":"<proving source pointer>","for":"<assigned new pointer>","change":"update"}]}
 
    Name each `new_pointers` entry exactly once for every done thread, using the shared
-   reasons in `skill://ctx-memory-ingest/references/dispositions.md`. When one message holds
-   several items, name one record holding part of it: the ledger proves the message reached
-   the graph, not a separate disposition per item. A replay has no new pointers and gives
-   `"dispositions":[]`. A thread not fully handled stays out of `done`. The runner, never
-   a worker, reads pending windows and moves the marker. The cross-thread session runs
-   `ctx sweep` after all round writes and reports its findings.
+   reasons in `skill://ctx-memory-ingest/references/dispositions.md`. A replay has no new
+   pointers and gives `"dispositions":[]`. A thread not fully handled stays out of `done`.
+   The runner, never a worker, reads pending windows and moves the marker. The cross-thread
+   session runs `ctx sweep` after all round writes and reports its findings.
