@@ -7,8 +7,8 @@ use std::process::Command;
 use anyhow::{ensure, Context as _, Result};
 
 use crate::fixtures::{
-    install_runner, remove_scratch, repo, runner, runner_code, runner_lib, runner_library,
-    scratch, script_function, write_executable, EXAMPLE_MODEL,
+    install_runner, remove_scratch, repo, runner, runner_code, runner_lib, runner_library, scratch,
+    script_function, write_executable, EXAMPLE_MODEL,
 };
 use crate::outcome::{answer, listed_pointer, pending_answer, wrote};
 
@@ -830,7 +830,9 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
     );
     ensure!(
         code.iter()
-            .filter(|line| line.contains("run_session \"$session_dir\"") && line.contains("|| status="))
+            .filter(
+                |line| line.contains("run_session \"$session_dir\"") && line.contains("|| status=")
+            )
             .count()
             == 2,
         "run-cycle.sh must run exactly two sessions at most: the cycle and its one retry"

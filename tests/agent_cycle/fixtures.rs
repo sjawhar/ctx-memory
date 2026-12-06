@@ -65,7 +65,7 @@ pub(super) fn install_runner(dir: &Path, script: &str) -> Result<()> {
 pub(super) fn runner_scripts() -> Result<Vec<(String, String)>> {
     let mut scripts = vec![("run-cycle.sh".to_owned(), runner("run-cycle.sh")?)];
     for name in runner_library()? {
-        if name.ends_with(".sh") {
+        if Path::new(&name).extension().is_some_and(|e| e == "sh") {
             let text = runner(&format!("lib/{name}"))?;
             scripts.push((format!("lib/{name}"), text));
         }

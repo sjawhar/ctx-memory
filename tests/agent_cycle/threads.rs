@@ -321,8 +321,7 @@ fn thread_result_keeps_only_what_the_assignment_names_and_the_rules_allow() -> R
     for pointers in [json!(["A/0", "A/1"]), json!(["A/0", "A/0"]), json!(["A/0"])] {
         let result = json!({"done":[{"thread":"A","dispositions":[{"reason":"nothing-new","pointers":pointers}]},{"thread":"Z","dispositions":[]},{"thread":"B","dispositions":[{"reason":"maybe","pointers":["B/0"]}]}],"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/9","change":"settle"}]});
         h.put("capture.events.json",&json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("thread-result {result}")}]}}))?;
-        let got =
-            h.json("thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0")?;
+        let got = h.json("thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0")?;
         assert_eq!(
             field(&got, "/done")?.as_array().map(Vec::len),
             Some(usize::from(pointers == json!(["A/0", "A/1"])))
@@ -1166,8 +1165,7 @@ fn handed_on_requires_its_note_and_preserves_the_context_restriction() -> Result
     for present in [false, true] {
         let result = json!({"done":[{"thread":"echo:C0EXAMPLE01","dispositions":[{"handed_on":"decisions/x.md","pointers":["echo:C0EXAMPLE01/0"]}]}],"notes":if present {json!([{"thread":"echo:C0EXAMPLE01","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/0","for":"echo:C0EXAMPLE01/0","change":"update","from_context":true}])} else {json!([])}});
         h.put("capture.events.json",&json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("thread-result {result}")}]}}))?;
-        let got =
-            h.json("thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0")?;
+        let got = h.json("thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0")?;
         assert_eq!(
             field(&got, "/done")?.as_array().map(Vec::len),
             Some(usize::from(present))
