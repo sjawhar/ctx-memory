@@ -564,7 +564,8 @@ fn tree_with(root: &Path, sources: &str) -> Result<PathBuf> {
 /// a rule it cannot read still refuses.
 #[test]
 fn the_rule_reads_only_the_notification_rule_of_a_gmail_source() -> Result<()> {
-    let github = "[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n";
+    let github =
+        "[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n";
     for (gmail, readable) in [
         (
             "github_notification_rule = \"eligible-only\"\nnot_a_gmail_setting = 1\n",
@@ -614,7 +615,10 @@ fn watch_waiting_refuses_an_empty_person_login() -> Result<()> {
     let fetched = fetched?;
     let printed = String::from_utf8_lossy(&fetched.stderr);
     assert!(!fetched.status.success(), "{printed}");
-    assert!(printed.contains("person_login must not be empty"), "{printed}");
+    assert!(
+        printed.contains("person_login must not be empty"),
+        "{printed}"
+    );
     assert!(!watch, "the refused seed wrote a watch list");
     Ok(())
 }
