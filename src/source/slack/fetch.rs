@@ -198,8 +198,13 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
         } else if conversation.is_some() {
             streams.insert(channel.clone());
         } else {
+            let hint = if config.direct_messages {
+                ""
+            } else {
+                "; a group direct message needs direct_messages = true"
+            };
             warnings.push(format!(
-                "configured Slack channel {channel:?} is not a conversation you are in that this source reads; skipping"
+                "configured Slack channel {channel:?} is not a conversation you are in that this source reads; skipping{hint}"
             ));
         }
     }
@@ -314,6 +319,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                         content_net::withheld(&hit, &record.pointer);
                         continue;
                     }
+                    names.sent(&record);
                     sink(Message::Record(Box::new(record)))?;
                 }
                 ends.push(successful_channel_end(channel, end));
@@ -559,6 +565,7 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
             content_net::withheld(&hit, &record.pointer);
             continue;
         }
+        names.sent(&record);
         sink(Message::Record(Box::new(record)))?;
     }
     if let Some(warning) = names.warning() {
@@ -938,7 +945,7 @@ struct Names<'r> {
     unnamed: BTreeSet<String>,
     /// Each id whose lookup failed, with the error.
     failed: BTreeMap<String, String>,
-    /// Each mentioned id that kept its id because its lookup failed, which the run warns of.
+    /// Failed mentions retained in records this run sends.
     kept: BTreeSet<String>,
     /// The other person in each direct message this run read, as `conversations.info` gives
     /// them: a direct message is labelled by that person, not by a channel name.
@@ -1007,30 +1014,33 @@ impl<'r> Names<'r> {
                     bail!("reading Slack user {author}: {error}");
                 }
             }
-            visit_mentions(message, PayloadField::Literal, &mut |mention| {
-                let id = match mention {
-                    Mention::User { id, .. } => {
-                        self.look_up_user(api, id);
-                        id
-                    }
-                    Mention::Channel { id, label: None } => {
-                        self.look_up_channel(api, id);
-                        id
-                    }
-                    Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => {
-                        return
-                    }
-                };
-                if self
-                    .failed
-                    .get(id)
-                    .is_some_and(|error| !is_absent_channel(error))
-                {
-                    self.kept.insert(id.to_owned());
-                }
-            });
+            visit_mentions(
+                message,
+                PayloadField::Literal,
+                &mut |mention| match mention {
+                    Mention::User { id, .. } => self.look_up_user(api, id),
+                    Mention::Channel { id, label: None } => self.look_up_channel(api, id),
+                    Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => {}
+                },
+            );
         }
         Ok(())
+    }
+
+    fn sent(&mut self, record: &Record) {
+        visit_mentions(&record.raw, PayloadField::Literal, &mut |mention| {
+            let id = match mention {
+                Mention::User { id, .. } | Mention::Channel { id, label: None } => id,
+                Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => return,
+            };
+            if self
+                .failed
+                .get(id)
+                .is_some_and(|error| !is_absent_channel(error))
+            {
+                self.kept.insert(id.to_owned());
+            }
+        });
     }
 
     fn look_up_user<C: SlackApi + ?Sized>(&mut self, api: &C, id: &str) {

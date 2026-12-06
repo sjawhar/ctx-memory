@@ -1560,3 +1560,32 @@ fn a_live_resolve_names_mentions_through_slacks_client() -> Result<()> {
     assert!(warnings(&messages).is_empty(), "{:?}", warnings(&messages));
     Ok(())
 }
+
+#[test]
+fn an_unlisted_configured_group_message_explains_how_to_enable_direct_messages() -> Result<()> {
+    let api = FakeSlackApi {
+        conversations: vec![json!({
+            "id": "G0GROUPDM01", "is_mpim": true, "is_private": true, "is_member": true
+        })],
+        ..Default::default()
+    };
+    for enabled in [false, true] {
+        let config = parse_config(&json!({
+            "workspace": "example-org", "channels": ["G0GROUPDM01"], "direct_messages": enabled
+        }))?;
+        let (streams, warnings) = discover_streams(&api, &config, false)?;
+        if enabled {
+            assert_eq!(streams, ["G0GROUPDM01"]);
+            assert!(warnings.is_empty(), "{warnings:?}");
+        } else {
+            assert!(streams.is_empty(), "{streams:?}");
+            let [warning] = warnings.as_slice() else {
+                bail!("expected one warning: {warnings:?}");
+            };
+            assert!(warning.contains("G0GROUPDM01"), "{warning}");
+            assert!(warning.contains("group direct message"), "{warning}");
+            assert!(warning.contains("direct_messages = true"), "{warning}");
+        }
+    }
+    Ok(())
+}

@@ -1312,3 +1312,128 @@ fn application_metadata_does_not_discover_mentions() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_withheld_slack_message_leaves_no_name_warning() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    for excluded in [true, false] {
+        let root = scratch("withheld-mention-warning")?;
+        let mut api = api_saying("see SYNTH-12 <@U0OUTSIDE>", &sent);
+        api.user_errors
+            .insert("U0OUTSIDE".to_owned(), "ratelimited".to_owned());
+        let lists = if excluded {
+            json!({"exclude_keys": ["SYNTH"]})
+        } else {
+            json!({})
+        };
+        let request = fetch_request_excluding(&root, end, &lists)?;
+        let messages = fetch_net(&request, &api)?;
+        std::fs::remove_dir_all(root)?;
+        if excluded {
+            assert!(records(&messages).is_empty(), "{messages:?}");
+            assert!(
+                warnings(&messages).is_empty(),
+                "a withheld message left a warning: {:?}",
+                warnings(&messages)
+            );
+        } else {
+            assert_eq!(records(&messages).len(), 4, "{messages:?}");
+            assert!(
+                warnings(&messages)
+                    .iter()
+                    .any(|warning| warning.contains("U0OUTSIDE")),
+                "control: {:?}",
+                warnings(&messages)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_withheld_resolved_slack_message_leaves_no_name_warning() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    for excluded in [true, false] {
+        let mut api = api_saying("see SYNTH-12 <@U0OUTSIDE>", &sent);
+        api.user_errors
+            .insert("U0OUTSIDE".to_owned(), "ratelimited".to_owned());
+        let mut config = json!({
+            "workspace": "example-org", "direct_messages": true, "private_channels": "member"
+        });
+        if excluded {
+            config
+                .as_object_mut()
+                .context("configuration object")?
+                .insert("exclude_keys".to_owned(), json!(["SYNTH"]));
+        }
+        let messages = resolve_net(&config, &format!("slack:D0DIRECT01/{sent}"), &api)?;
+        if excluded {
+            assert!(records(&messages).is_empty(), "{messages:?}");
+            assert!(warnings(&messages).is_empty(), "{messages:?}");
+        } else {
+            assert_eq!(records(&messages).len(), 1, "control: {messages:?}");
+            assert!(warnings(&messages)
+                .iter()
+                .any(|warning| warning.contains("U0OUTSIDE")));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mention_warnings_name_only_ids_in_delivered_records() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
+    let hidden_ts = slack_ts(end - Duration::hours(1));
+    let visible_ts = slack_ts(end - Duration::minutes(30));
+    for resolve in [false, true] {
+        let root = scratch("mixed-mention-warnings")?;
+        let mut api = api_saying("SYNTH-12 <@U0HIDDEN>", &hidden_ts);
+        for messages in api.histories.values_mut() {
+            messages.push(json!({
+                "ts": visible_ts, "text": "public plan <@U0VISIBLE>", "user": "U0ADA00001"
+            }));
+        }
+        for id in ["U0HIDDEN", "U0VISIBLE"] {
+            api.user_errors
+                .insert(id.to_owned(), "ratelimited".to_owned());
+        }
+        let fetch = fetch_request_excluding(&root, end, &json!({"exclude_keys": ["SYNTH"]}))?;
+        let messages = if resolve {
+            let mut config = parse_config(&fetch.config)?;
+            config.net = ContentNet::build(&config.net_lists(), &|_| Ok(None))?;
+            let request = ResolveRequest {
+                protocol: PROTOCOL_VERSION,
+                source: SourceRef {
+                    id: "slack".to_owned(),
+                    kind: "slack".to_owned(),
+                    scheme: "slack".to_owned(),
+                },
+                state_dir: root.clone(),
+                config: fetch.config.clone(),
+                pointers: vec![
+                    format!("slack:D0DIRECT01/{hidden_ts}"),
+                    format!("slack:D0DIRECT01/{visible_ts}"),
+                ],
+            };
+            let mut messages = Vec::new();
+            resolve_with_api(&request, &config, &api, &mut |message| {
+                messages.push(message);
+                Ok(())
+            })?;
+            messages
+        } else {
+            fetch_net(&fetch, &api)?
+        };
+        std::fs::remove_dir_all(root)?;
+        assert_eq!(records(&messages).len(), if resolve { 1 } else { 4 });
+        let names = warnings(&messages);
+        let [warning] = names.as_slice() else {
+            bail!("expected one warning: {messages:?}");
+        };
+        assert!(warning.contains("U0VISIBLE"), "{warning}");
+        assert!(!warning.contains("U0HIDDEN"), "{warning}");
+    }
+    Ok(())
+}
