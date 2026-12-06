@@ -20,7 +20,7 @@ use crate::marker;
 use crate::output::{self, Outcome, Sink};
 use crate::protocol::{
     self, Captured, CommandRequest, Committed, DeleteRequest, Draft, MarkerRequest, MarkerResponse,
-    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, Stale,
+    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, Stale, ABSENT,
     COMMAND_ROUTE, DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
     STALE_RECORD,
 };
@@ -223,8 +223,8 @@ impl Client {
         session: &str,
     ) -> Result<Written> {
         if expect_sha256.is_some() {
-            if let Some(refused) = self.unguarded()? {
-                return Ok(refused);
+            if let Some(server) = self.too_old_for_the_guard()? {
+                return Ok(Written::ServerTooOld(server));
             }
         }
         self.write(
@@ -247,8 +247,8 @@ impl Client {
     /// other than a check finding or a stale record.
     pub fn put_batch(&self, records: Vec<RecordFile>, session: &str) -> Result<Written> {
         if records.iter().any(|record| record.expect_sha256.is_some()) {
-            if let Some(refused) = self.unguarded()? {
-                return Ok(refused);
+            if let Some(server) = self.too_old_for_the_guard()? {
+                return Ok(Written::ServerTooOld(server));
             }
         }
         self.write(
@@ -260,12 +260,12 @@ impl Client {
         )
     }
 
-    /// [`Written::ServerTooOld`] when the server speaks a protocol older than
-    /// [`protocol::GUARDED_SINCE`]: it would take `expect_sha256` for a field it does not know
-    /// and write the record unchecked. `None` when it checks it.
-    fn unguarded(&self) -> Result<Option<Written>> {
+    /// The protocol the server speaks when it is older than [`protocol::GUARDED_SINCE`], and so
+    /// would take `expect_sha256` for a field it does not know and write the record unchecked;
+    /// `None` when it checks it.
+    fn too_old_for_the_guard(&self) -> Result<Option<u32>> {
         let server = self.protocol()?;
-        Ok((server < protocol::GUARDED_SINCE).then_some(Written::ServerTooOld(server)))
+        Ok((server < protocol::GUARDED_SINCE).then_some(server))
     }
 
     /// Removes one record through the server.
@@ -638,17 +638,17 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
         } => {
             let content = record_content(source)?;
             let written = client()?.put(path, &content, expect_sha256, &session)?;
-            report_write(&written, cli.json, "record put", path, sink).map(Some)
+            report_write(written, cli.json, "record put", path, sink).map(Some)
         }
         Remote::PutBatch { source } => {
             let records = batch_records(source)?;
             let paths: Vec<String> = records.iter().map(|record| record.path.clone()).collect();
             let written = client()?.put_batch(records, &session)?;
-            report_batch(&written, cli.json, &paths, sink).map(Some)
+            report_batch(written, cli.json, &paths, sink).map(Some)
         }
         Remote::Rm { path } => {
             let written = client()?.delete(path, &session)?;
-            report_write(&written, cli.json, "record rm", path, sink).map(Some)
+            report_write(written, cli.json, "record rm", path, sink).map(Some)
         }
         Remote::MarkerAdvance { window, no_records } => {
             let marker = client()?.marker_advance(window, &session)?;
@@ -815,7 +815,8 @@ fn record_content(source: &str) -> Result<String> {
 }
 
 /// Reads the records of a batch, a JSON list of `{"path": …, "content": …}` objects, each with
-/// an optional `"expect_sha256"`, from the named file, or from standard input for `-`.
+/// an optional `"expect_sha256"`, from the named file, or from standard input for `-`. An
+/// `expect_sha256` the server would refuse is refused here, before anything is sent.
 ///
 /// serde's own error quotes the value it could not read, and that value is the caller's text:
 /// a record, or a credential pasted in by mistake. So the error says where the batch went
@@ -839,13 +840,27 @@ fn batch_records(source: &str) -> Result<Vec<RecordFile>> {
     if records.is_empty() {
         bail!("the batch names no record; a write changes at least one");
     }
+    // The caller's value is not quoted: it is no hash, so it may be anything at all.
+    if let Some(record) = records.iter().find(|record| {
+        record
+            .expect_sha256
+            .as_deref()
+            .is_some_and(|expect| !protocol::names_a_record_state(expect))
+    }) {
+        bail!(
+            "the expect_sha256 of {} in the batch is neither 64 lowercase hexadecimal digits nor \
+             `{ABSENT}`: name the sha256 `ctx record show --json` gave for the record, or \
+             `{ABSENT}` when there was none",
+            redact::redacted(&record.path)?
+        );
+    }
     Ok(records)
 }
 
 /// Prints what a write did, and fails the command when the server refused it or did not
 /// write it.
 fn report_write(
-    written: &Written,
+    written: Written,
     json: bool,
     command: &str,
     path: &str,
@@ -858,7 +873,7 @@ fn report_write(
                 writeln!(
                     out,
                     "{} {}",
-                    output::printable(commit),
+                    output::printable(&commit),
                     output::printable(path)
                 )
             })?;
@@ -884,15 +899,15 @@ fn report_write(
             })?;
             Ok(Outcome::StructuralDefects)
         }
-        Written::Stale(stale) => report_unwritten(stale.error.clone(), json, command, sink),
-        Written::ServerTooOld(server) => report_unwritten(too_old(*server), json, command, sink),
+        Written::Stale(stale) => report_unwritten(stale.error, json, command, sink),
+        Written::ServerTooOld(server) => report_unwritten(too_old(server), json, command, sink),
     }
 }
 
 /// Prints what a batch write did, and fails the command when the server refused it or did not
 /// write it. Each finding names the record it is about, since a batch has several.
 fn report_batch(
-    written: &Written,
+    written: Written,
     json: bool,
     paths: &[String],
     sink: &mut Sink<'_>,
@@ -902,7 +917,7 @@ fn report_batch(
             let payload = json!({ "paths": paths, "commit": commit });
             output::emit(sink, json, "record put", &payload, |_, out| {
                 for path in paths {
-                    let (commit, path) = (output::printable(commit), output::printable(path));
+                    let (commit, path) = (output::printable(&commit), output::printable(path));
                     writeln!(out, "{commit} {path}")?;
                 }
                 Ok(())
@@ -933,9 +948,9 @@ fn report_batch(
             })?;
             Ok(Outcome::StructuralDefects)
         }
-        Written::Stale(stale) => report_unwritten(stale.error.clone(), json, "record put", sink),
+        Written::Stale(stale) => report_unwritten(stale.error, json, "record put", sink),
         Written::ServerTooOld(server) => {
-            report_unwritten(too_old(*server), json, "record put", sink)
+            report_unwritten(too_old(server), json, "record put", sink)
         }
     }
 }

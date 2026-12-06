@@ -8,7 +8,7 @@ use anyhow::{anyhow, Context as _, Result};
 use crate::config::RULES_FILE;
 use crate::context::Context;
 use crate::git::{Access, Author, Push, Repo};
-use crate::protocol::{sha256_hex, Finding, ABSENT};
+use crate::protocol::{names_a_record_state, sha256_hex, Finding, ABSENT};
 use crate::redact::one_line;
 use crate::tree::record_path;
 
@@ -255,15 +255,6 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
         });
     }
     Ok((edits, refused))
-}
-
-/// Whether `expect` is what an `expect_sha256` may be: a [`sha256_hex`] or [`ABSENT`].
-fn names_a_record_state(expect: &str) -> bool {
-    expect == ABSENT
-        || (expect.len() == 64
-            && expect
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
 }
 
 /// The paths of `edits` whose record is no longer what its writer read, as the clone holds it

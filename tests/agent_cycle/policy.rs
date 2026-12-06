@@ -234,6 +234,7 @@ fn the_shell_admits_only_the_ctx_subcommands_the_cycle_needs() -> Result<()> {
 fn the_shell_admits_every_ctx_command_the_skills_name() -> Result<()> {
     let allowed = allowed_patterns(&policy()?)?;
     let placeholder = regex::Regex::new("<[^>]*>")?;
+    let expected_hash = regex::Regex::new("(--expect-sha256[ =])<[^>]*>")?;
     let mut checked = 0;
     let mut writes = 0;
     for (skill, text) in session_instructions()? {
@@ -241,8 +242,10 @@ fn the_shell_admits_every_ctx_command_the_skills_name() -> Result<()> {
             let Some(command) = span.strip_prefix("ctx ") else {
                 continue;
             };
-            // `1` parses wherever a placeholder stands: a path, an id or a count.
-            let filled = placeholder.replace_all(command, "1");
+            // `1` parses wherever a placeholder stands: a path, an id or a count. The hash a
+            // write names is the exception: ctx takes only a sha256 or `absent` there.
+            let filled = expected_hash.replace_all(command, "${1}absent");
+            let filled = placeholder.replace_all(&filled, "1");
             let words: Vec<&str> = filled
                 .split_whitespace()
                 .map(|word| word.trim_matches('"'))

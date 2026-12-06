@@ -27,6 +27,7 @@ use crate::open::{
 use crate::output::{self, Outcome, Sink};
 use crate::plugin::{run_external, PluginEnv};
 use crate::proc;
+use crate::protocol::{names_a_record_state, ABSENT};
 use crate::records_schema;
 use crate::redact;
 use crate::remote;
@@ -253,7 +254,12 @@ pub enum RecordCommand {
         /// The `sha256` `ctx record show --json` gave for the record this write changes, or
         /// `absent` for a new one. The server refuses the write as `stale_record` when the
         /// record no longer is what was read; read it again and write it again.
-        #[arg(long, value_name = "HEX|absent", conflicts_with = "batch")]
+        #[arg(
+            long,
+            value_name = "HEX|absent",
+            value_parser = parse_expect_sha256,
+            conflicts_with = "batch"
+        )]
         expect_sha256: Option<String>,
         /// Write several records in one commit, each checked against the tree with all of them
         /// in it, so new records may link each other. `-` reads them from standard input,
@@ -1356,6 +1362,18 @@ fn parse_window_end(value: &str) -> std::result::Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(value)
         .map(|timestamp| timestamp.with_timezone(&Utc))
         .map_err(|error| format!("window end must be RFC 3339: {error}"))
+}
+
+/// `--expect-sha256`, taken only as the server takes it ([`names_a_record_state`]), so a value
+/// it would refuse is refused here, before anything is sent.
+fn parse_expect_sha256(value: &str) -> std::result::Result<String, String> {
+    if names_a_record_state(value) {
+        return Ok(value.to_owned());
+    }
+    Err(format!(
+        "neither 64 lowercase hexadecimal digits nor `{ABSENT}`: name the sha256 \
+         `ctx record show --json` gave for the record, or `{ABSENT}` when there was none"
+    ))
 }
 
 fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Result<()> {

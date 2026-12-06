@@ -59,6 +59,18 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Whether `expect` is what an `expect_sha256` may be: a [`sha256_hex`] or [`ABSENT`]. The
+/// client checks it before it sends a guarded put and the server before it reads the record, so
+/// the two take the same values.
+#[must_use]
+pub fn names_a_record_state(expect: &str) -> bool {
+    expect == ABSENT
+        || (expect.len() == 64
+            && expect
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+}
+
 /// The route that answers how the server is and which protocol version it speaks.
 pub const HEALTH_ROUTE: &str = "/healthz";
 

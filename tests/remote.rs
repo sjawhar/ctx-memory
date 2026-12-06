@@ -1041,45 +1041,21 @@ fn a_guarded_put_to_a_protocol_1_server_is_refused_before_it_is_sent() -> Result
     )?;
     fake.json("/v1/records/put", 200, &committed)?;
     fake.json("/v1/records/put-batch", 200, &committed)?;
-    let environment = [("CTX_SERVER", fake.url(""))];
-    let environment: Vec<(&str, &str)> = environment
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect();
-    let batch =
-        json!([{ "path": "decisions/g.md", "content": "a record", "expect_sha256": "absent" }])
-            .to_string();
 
-    let single = run_client(
-        &[
-            "--json",
-            "record",
-            "put",
-            "--expect-sha256",
-            "absent",
-            "decisions/g.md",
-            "-",
-        ],
-        Some("a record"),
-        &environment,
-    )?;
-    let batched = run_client(
-        &["record", "put", "--batch", "-"],
-        Some(&batch),
-        &environment,
-    )?;
+    let [single, batched] = guarded_puts(&fake, "absent")?;
     let guarded_sends = fake
         .requests()?
         .iter()
         .filter(|request| request.path.starts_with("/v1/records/"))
         .count();
+    let server = fake.url("");
     let unguarded = run_client(
         &["record", "put", "decisions/g.md", "-"],
         Some("a record"),
-        &environment,
+        &[("CTX_SERVER", server.as_str())],
     )?;
 
-    for (what, client) in [("a single put", &single), ("a batch", &batched)] {
+    for (what, client) in [&single, &batched] {
         assert_eq!(
             client.exit_code, 1,
             "{what}: {}{}",
@@ -1104,5 +1080,132 @@ fn a_guarded_put_to_a_protocol_1_server_is_refused_before_it_is_sent() -> Result
         unguarded.stdout, unguarded.stderr
     );
     assert_eq!(fake.hits("/v1/records/put")?, 1);
+    Ok(())
+}
+
+/// Runs one guarded put and one guarded batch against `fake`, each naming `expect` for
+/// `decisions/g.md`: the single put with `--json`, the batch as text.
+fn guarded_puts(fake: &FakeHttp, expect: &str) -> Result<[(&'static str, Local); 2]> {
+    let server = fake.url("");
+    let environment = [("CTX_SERVER", server.as_str())];
+    let batch =
+        json!([{ "path": "decisions/g.md", "content": "a record", "expect_sha256": expect }])
+            .to_string();
+    let single = run_client(
+        &[
+            "--json",
+            "record",
+            "put",
+            "--expect-sha256",
+            expect,
+            "decisions/g.md",
+            "-",
+        ],
+        Some("a record"),
+        &environment,
+    )?;
+    let batched = run_client(
+        &["record", "put", "--batch", "-"],
+        Some(&batch),
+        &environment,
+    )?;
+    Ok([("a single put", single), ("a batch", batched)])
+}
+
+/// A guarded put is sent only once the server has said it speaks protocol 2 or later. A server
+/// whose protocol cannot be read may be one that writes the record unchecked, so the put fails
+/// and is not sent: an answer that names no version, and a version that is no number. A
+/// server older than the version header, protocol 0, is too old, as protocol 1 is.
+#[test]
+fn a_guarded_put_is_not_sent_unless_the_server_says_it_checks_the_hash() -> Result<()> {
+    let committed = json!({ "commit": "c0ffee" }).to_string();
+    let unavailable = FakeHttp::start()?;
+    unavailable.json("/v1/protocol", 503, "{}")?;
+    let malformed = FakeHttp::start()?;
+    malformed.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "two")], "{}")?;
+    // No answer for `/v1/protocol` is a `404` that names no version, as from a server older
+    // than that route; `/healthz` then names none either.
+    let oldest = FakeHttp::start()?;
+    oldest.json("/healthz", 200, "{}")?;
+    for (fake, exit_code, says) in [
+        (&unavailable, 2, "naming no protocol version"),
+        (&malformed, 2, "is not a protocol version"),
+        (
+            &oldest,
+            1,
+            "server too old for expect_sha256: it speaks protocol 0",
+        ),
+    ] {
+        fake.json("/v1/records/put", 200, &committed)?;
+        fake.json("/v1/records/put-batch", 200, &committed)?;
+        for (what, client) in guarded_puts(fake, "absent")? {
+            assert_eq!(
+                client.exit_code, exit_code,
+                "{what}, {says}: {}{}",
+                client.stdout, client.stderr
+            );
+            assert!(
+                format!("{}{}", client.stdout, client.stderr).contains(says),
+                "{what}, {says}: {}{}",
+                client.stdout,
+                client.stderr
+            );
+        }
+        let sent: Vec<String> = fake
+            .requests()?
+            .into_iter()
+            .map(|request| request.path)
+            .filter(|path| path.starts_with("/v1/records/"))
+            .collect();
+        assert!(sent.is_empty(), "{says}: a guarded put was sent: {sent:?}");
+    }
+    Ok(())
+}
+
+/// An `expect_sha256` that is neither a sha256 nor `absent` is refused before anything is sent,
+/// as the server would refuse it: exit 2, and a batch's error names the record and not the
+/// value, which may be anything at all.
+#[test]
+fn a_put_that_names_no_hash_form_is_refused_before_anything_is_sent() -> Result<()> {
+    let fake = FakeHttp::start()?;
+    let committed = json!({ "commit": "c0ffee" }).to_string();
+    fake.json_with_headers(
+        "/v1/protocol",
+        200,
+        &[("X-Ctx-Protocol", "2")],
+        &json!({ "protocol": 2 }).to_string(),
+    )?;
+    fake.json("/v1/records/put", 200, &committed)?;
+    fake.json("/v1/records/put-batch", 200, &committed)?;
+    let value = "NOT-A-HASH";
+
+    let [single, batched] = guarded_puts(&fake, value)?;
+    let asked = fake.requests()?.len();
+
+    for (what, client) in [&single, &batched] {
+        assert_eq!(
+            client.exit_code, 2,
+            "{what}: {}{}",
+            client.stdout, client.stderr
+        );
+        assert!(
+            format!("{}{}", client.stdout, client.stderr)
+                .contains("neither 64 lowercase hexadecimal digits nor `absent`"),
+            "{what}: {}{}",
+            client.stdout,
+            client.stderr
+        );
+    }
+    let (_, batched) = batched;
+    assert!(
+        batched
+            .stderr
+            .contains("the expect_sha256 of decisions/g.md in the batch")
+            && !batched.stderr.contains(value),
+        "{}{}",
+        batched.stdout,
+        batched.stderr
+    );
+    assert_eq!(asked, 0, "a put whose hash has no form reached the server");
     Ok(())
 }
