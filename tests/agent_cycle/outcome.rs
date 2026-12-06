@@ -275,6 +275,7 @@ fn run_after_launch(
         r#"set -eu
 {error_class}
 {refuse}
+{validate_pending}
 {complete}
 {seal}
 {write_context}
@@ -321,6 +322,7 @@ run_session() {{
 }}
 "#,
         refuse = script_function("refuse")?,
+        validate_pending = script_function("validate_pending")?,
         error_class = script_function("error_class_def")?,
         complete = script_function("pass_complete_line")?,
         seal = script_function("seal_session")?,

@@ -61,7 +61,7 @@ impl CycleRig {
         let omp_log = root.join("omp-started");
         write_ctx(
             &bin,
-            "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}'\n",
+            "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}'\n",
         )?;
         write_executable(
             &bin.join("omp"),
@@ -305,7 +305,7 @@ impl CycleRig {
         write_ctx(
             &self.bin,
             &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"${{CTX_SESSION-}}\" >> '{}'\nprintf '%s\\n' '{{\"ok\":true,\"data\":{{\"windows\":[{{\"window\":\"w1\",\"dir\":\"windows/w1\"}}]}}}}'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"${{CTX_SESSION-}}\" >> '{}'\nprintf '%s\\n' '{{\"ok\":true,\"data\":{{\"windows\":[{{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}}]}}}}'\n",
                 calls.display()
             ),
         )?;
@@ -1248,7 +1248,7 @@ fn the_runner_takes_its_policy_and_record_tools_from_ctx_runner_root() -> Result
     let other_text = other.to_str().context("the scratch path is not UTF-8")?;
     let output = rig.run_through_the_session_with(
         "#!/bin/sh\ncase \"$*\" in\n\
-         *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}' ;;\n\
+         *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}' ;;\n\
          *) printf '%s\\n' '{\"ok\":true}' ;;\nesac\n",
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
@@ -1367,7 +1367,7 @@ fn a_ledger_directory_the_session_could_write_starts_no_session() -> Result<()> 
         )?;
         let output = rig.run_with_stand_ins(
             "#!/bin/sh\ncase \"$*\" in\n\
-             *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}' ;;\n\
+             *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}' ;;\n\
              *) printf '%s\\n' '{\"ok\":true}' ;;\nesac\n",
             &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
@@ -1632,7 +1632,7 @@ fn the_session_loads_omps_native_module_from_the_directory_the_cycle_checks() ->
     rig.pretend_root()?;
     let seen = rig.root.join("natives-dir-seen");
     let output = rig.run_through_the_session_with(
-        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}'\n",
+        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}'\n",
         &format!(
             "#!/bin/sh\nprintf '%s %s\\n' \"${{PI_NATIVES_DIR-unset}}\" \"${{__PI_NATIVES_DIR_HANDOFF-unset}}\" >> '{}'\n",
             seen.display()
@@ -1978,7 +1978,7 @@ fn the_runner_reads_context_before_the_session_and_names_it_in_the_prompt() -> R
         &format!(
             "#!/bin/sh\nprintf 'ctx %s\\n' \"$*\" >> '{calls}'\ncase \"$*\" in\n\
              *context*) printf '%s\\n' '{{\"ok\":true,\"data\":{{\"window\":\"20261102T110000Z-0001\",\"subjects\":[\"K-1\"],\"items\":[]}}}}' ;;\n\
-             *pending*) printf '%s\\n' '{{\"ok\":true,\"data\":{{\"windows\":[{{\"window\":\"20261102T110000Z-0001\",\"dir\":\"windows/20261102T110000Z-0001\"}}]}}}}' ;;\n\
+             *pending*) printf '%s\\n' '{{\"ok\":true,\"data\":{{\"windows\":[{{\"window\":\"20261102T110000Z-0001\",\"dir\":\"windows/20261102T110000Z-0001\",\"listed_pointers\":[]}}]}}}}' ;;\n\
              *) printf '%s\\n' '{{\"ok\":true}}' ;;\nesac\n",
             calls = calls.display()
         ),
@@ -2028,6 +2028,51 @@ fn ledger_lines(rig: &CycleRig, window: &str) -> Vec<String> {
     .lines()
     .map(str::to_owned)
     .collect()
+}
+
+#[test]
+fn a_pending_window_without_a_pointer_array_starts_no_session() -> Result<()> {
+    let window = "20261102T080000Z-0001";
+    for pointers in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!({})),
+        Some(serde_json::json!("pointer")),
+    ] {
+        let rig = CycleRig::new("pending-pointer-array")?;
+        rig.pretend_root()?;
+        let mut pending: serde_json::Value = serde_json::from_str(&pending_answer(&[(window, 1)]))?;
+        let entry = pending
+            .pointer_mut("/data/windows/0")
+            .and_then(serde_json::Value::as_object_mut)
+            .context("the pending fixture has no window")?;
+        match pointers {
+            Some(value) => {
+                entry.insert("listed_pointers".to_owned(), value);
+            }
+            None => {
+                entry.remove("listed_pointers");
+            }
+        }
+        std::fs::write(rig.root.join("pending"), pending.to_string())?;
+        let marker = rig.root.join("marker-moved");
+        let output = rig.run_through_the_session(
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n*pending*) cat '{}/pending' ;;\n*marker*advance* | *marker*page*) touch '{}' ;;\n*marker*) printf '%s\\n' '{{\"data\":{{\"marker\":null}}}}' ;;\n*context*) printf '%s\\n' '{{\"data\":{{\"subjects\":[],\"items\":[]}}}}' ;;\nesac\n",
+                rig.root.display(), marker.display()
+            ),
+            &format!("#!/bin/sh\ntouch '{}'\nprintf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"Done.\"}}]}}}}'\n", rig.omp_log.display()),
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.code() == Some(1) && !rig.omp_started() && !marker.exists()
+                && stderr.contains(window) && stderr.contains("listed_pointers"),
+            "a malformed pointer list did not stop before the session and marker ({}, started {}, moved {}): {stderr}",
+            output.status, rig.omp_started(), marker.exists()
+        );
+        rig.remove()?;
+    }
+    Ok(())
 }
 
 /// The whole runner, through a stand-in session that ends on its final answer, whose last line

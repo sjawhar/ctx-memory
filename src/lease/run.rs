@@ -2,9 +2,9 @@
 //!
 //! A scheduled job that a platform can start twice at once, such as the ingest cycle, runs its
 //! program under the lease of its role, so two copies never run beside each other. The program
-//! is started once the lease is taken, the lease is checked every 30 seconds while it runs, and
-//! it is given up once the program has exited. A program whose lease is lost is stopped: SIGTERM,
-//! then, 30 seconds later, SIGKILL to every process it started.
+//! is started once the lease is taken, its renewal state is checked every second while it runs,
+//! and it is given up once the program has exited. A program whose lease is lost is stopped:
+//! SIGTERM, then, 30 seconds later, SIGKILL to every process it started.
 //!
 //! The signals that stop a job (SIGTERM, SIGINT, SIGHUP) are passed on to the program, which
 //! decides how it stops. They are blocked in every thread of this process and taken with
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 
-use super::{bucket, holder_name, ChangedWhileTaken, HeldElsewhere, Lease, RENEW};
+use super::{bucket, holder_name, ChangedWhileTaken, HeldElsewhere, Lease};
 use crate::redact::one_line;
 
 /// How long a program whose lease is lost has to stop after SIGTERM before it is killed.
@@ -98,8 +98,8 @@ pub fn run(role: &str, held_status: u8, program: &[OsString]) -> Result<u8> {
         }
         Ended::Lost(why) => {
             if let Some(lease) = lease {
-                // The program is stopped, but what it started may not be: the lease is left to
-                // run out rather than freed, as a copy whose check failed leaves it.
+                // Keep the takeover delay even after local work stops: a remote request from
+                // the program may still be in flight.
                 lease.forsake();
             }
             eprintln!("lease: lost the {role} lease ({why}); stopped {name}");
@@ -156,12 +156,10 @@ enum Ended {
     Lost(String),
 }
 
-/// Waits for `child`, passing on each signal that stops a job and checking `lease` every 30
-/// seconds. A lease that fails its check stops the program.
+/// Renewal writes check ownership in the background. Supervision checks only local state, so a
+/// slow ownership request cannot move the stop deadline past the time reserved for shutdown.
 fn supervise(mut child: Child, lease: Option<&Lease>, signals: &Signals) -> Ended {
     let pid = child_pid(&child);
-    let interval = Duration::from_secs(RENEW.unsigned_abs());
-    let mut next_check = Instant::now() + interval;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -175,20 +173,12 @@ fn supervise(mut child: Child, lease: Option<&Lease>, signals: &Signals) -> Ende
                 return stop(&mut child, pid, signals, format!("waiting for it: {error}"))
             }
         }
-        let wait = if let Some(lease) = lease {
-            let now = Instant::now();
-            if now >= next_check {
-                next_check = now + interval;
-                if let Err(error) = lease.check() {
-                    return stop(&mut child, pid, signals, one_line(&format!("{error:#}")));
-                }
+        if let Some(lease) = lease {
+            if let Err(error) = lease.check_local(STOP_GRACE + POLL) {
+                return stop(&mut child, pid, signals, one_line(&format!("{error:#}")));
             }
-            next_check.saturating_duration_since(now).min(POLL)
-        } else {
-            // No renewal deadline exists when the program runs without a lease.
-            POLL
-        };
-        if let Some(signal) = signals.wait(wait) {
+        }
+        if let Some(signal) = signals.wait(POLL) {
             if signal != libc::SIGCHLD {
                 send(pid, signal);
             }
@@ -203,7 +193,9 @@ fn stop(child: &mut Child, pid: libc::pid_t, signals: &Signals, why: String) -> 
     send(pid, libc::SIGTERM);
     let deadline = Instant::now() + STOP_GRACE;
     while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
-        if let Some(signal) = signals.wait(POLL) {
+        if let Some(signal) =
+            signals.wait(POLL.min(deadline.saturating_duration_since(Instant::now())))
+        {
             if signal != libc::SIGCHLD {
                 send(pid, signal);
             }
@@ -355,6 +347,58 @@ mod tests {
                 "the supervisor left signal {signal} blocked"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_local_stop_deadline_fits_the_grace_inside_takeover() -> Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        use crate::lease::{Clock, Held, Lease, State};
+
+        let held = Arc::new(Held::new(
+            "test-leases",
+            "ingest",
+            "holder",
+            Clock::system(),
+        )?);
+        held.set(State {
+            generation: 1,
+            renewed_at: chrono::Utc::now() - chrono::Duration::seconds(89),
+            lost: None,
+            released: false,
+        })?;
+        let mut child = std::process::Command::new("sleep");
+        child.arg("300").process_group(0);
+        let child = child.spawn()?;
+        let pid = super::child_pid(&child);
+        let (send, receive) = mpsc::channel();
+        let started = Instant::now();
+        let supervisor = std::thread::spawn(move || -> Result<()> {
+            let signals = Signals::block()?;
+            let lease = Lease {
+                held,
+                renewal: None,
+            };
+            let ended = super::supervise(child, Some(&lease), &signals);
+            lease.forsake();
+            send.send(matches!(ended, super::Ended::Lost(_)))?;
+            Ok(())
+        });
+        let ended = receive.recv_timeout(Duration::from_secs(2));
+        if ended.is_err() {
+            super::kill_group(pid);
+        }
+        supervisor
+            .join()
+            .map_err(|_| anyhow::anyhow!("the supervisor panicked"))??;
+        assert!(
+            ended == Ok(true),
+            "the program was not stopped at renewal age 89 s, leaving its 30 s grace and polling latency inside the 120 s takeover: {ended:?} after {:?}",
+            started.elapsed()
+        );
         Ok(())
     }
 }

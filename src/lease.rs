@@ -308,18 +308,10 @@ impl Lease {
     /// enough that another copy may take it over, or when Cloud Storage cannot be reached. A
     /// caller that sees an error must write nothing.
     pub fn check(&self) -> Result<()> {
-        let held_before = self.lost_or_generation()?;
+        let reserve = Wait::from_secs(RENEW.unsigned_abs());
+        let held_before = self.check_local(reserve)?;
         let current = self.held.generation()?;
-        let held_after = self.lost_or_generation()?;
-        let renewed_at = self.held.state()?.renewed_at;
-        let age = self.held.clock.now() - renewed_at;
-        if age >= Duration::seconds(TAKEOVER - RENEW) {
-            bail!(
-                "the {} lease has not been renewed for {} seconds; another copy may take it over after {TAKEOVER} seconds, so this copy stops writing",
-                self.held.object,
-                age.num_seconds()
-            );
-        }
+        let held_after = self.check_local(reserve)?;
         // The renewal thread may have moved the generation while Cloud Storage answered; both
         // the generation before the read and the one after it are this copy's.
         match current {
@@ -335,13 +327,21 @@ impl Lease {
         }
     }
 
-    /// The generation this copy holds, or why it holds none.
-    fn lost_or_generation(&self) -> Result<i64> {
+    fn check_local(&self, reserve: Wait) -> Result<i64> {
         let state = self.held.state()?;
         if let Some(reason) = &state.lost {
             bail!(
                 "this copy no longer holds the {} lease: {reason}",
                 self.held.object
+            );
+        }
+        let age = self.held.clock.now() - state.renewed_at;
+        let maximum_age = Duration::seconds(TAKEOVER) - Duration::from_std(reserve)?;
+        if age >= maximum_age {
+            bail!(
+                "the {} lease has not been renewed for {} seconds; another copy may take it over after {TAKEOVER} seconds, so this copy stops writing",
+                self.held.object,
+                age.num_seconds()
             );
         }
         Ok(state.generation)
