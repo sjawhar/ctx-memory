@@ -2167,7 +2167,7 @@ run_threads() {
 	replay_base_failed='{}'
 	if [ "${replay_mode:-false}" = true ]; then
 		replay_base_failed="$(printf '%s' "$thread_state" | jq -c .failed)"
-		thread_state="$(printf '%s' "$thread_state" | jq -c --argjson input "$pending" 'reduce $input.data.threads[].thread_key as $key (.;del(.handled[$key]))')"
+		thread_state="$(printf '%s\n' "$thread_state" "$pending" | jq -cs '.[1] as $input | .[0] | reduce $input.data.threads[].thread_key as $key (.;del(.handled[$key]))')"
 	fi
 	run_started="$(date +%s)"
 	round=1
@@ -2191,6 +2191,7 @@ run_threads() {
 	done
 	if [ "${replay_mode:-false}" = true ]; then
 		[ "$(done_thread_keys "$pending" | jq length)" -eq "$(printf '%s' "$pending" | jq '.data.threads|length')" ] || return 1
+		return 0
 	fi
 	[ "$run_failed" -eq 0 ]
 }

@@ -163,7 +163,7 @@ After the workers, a cross-thread session applies notes in source-time order and
 
 A run repeats for at most nine rounds within a 50-minute budget. Workers get at most 25 minutes, reserving 15 minutes for cross-thread work; a new round needs at least ten worker minutes. Each round re-reads pending threads, except that the first uses the preflight answer. No pending window, no assignable thread with no marker move, or insufficient time stops the loop.
 
-`run-cycle.sh replay /absolute/pointers.txt` takes the ingest lease and resolves up to 1,000 pointer-shaped lines to unique threads, in batches of 50. It runs the same rounds with `"replay": true` and no new pointers, without asking for pending windows or moving a marker. Every message is treated as new for reconciliation. It exits 0 only when every requested thread is handled. A successful replay removes that thread's failed state, so a subsequent cycle can process its pending pointers. A replay that fails retains the blocked history.
+`run-cycle.sh replay /absolute/pointers.txt` takes the ingest lease and resolves up to 1,000 pointer-shaped lines to unique threads, in batches of 50. It runs the same rounds with `"replay": true` and no new pointers, without asking for pending windows or moving a marker. Every message is treated as new for reconciliation. It exits 0 exactly when every requested thread is handled by the end of the run, also when an attempt along the way reached the two-failure threshold and a later round recovered the thread. A successful replay removes that thread's failed state, so a subsequent cycle can process its pending pointers. A replay that fails retains the blocked history.
 
 ### A blocked thread
 

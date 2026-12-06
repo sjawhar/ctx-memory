@@ -1081,3 +1081,28 @@ fn handed_on_requires_its_note_and_preserves_the_context_restriction() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn a_replay_that_succeeds_after_a_prior_failure_does_not_keep_a_transient_blocked_exit(
+) -> Result<()> {
+    let h = Harness::new("thread-replay-recovered")?;
+    let file = replay_fixture(&h)?;
+    h.put("data/agent-sessions/thread-state.json", &json!({
+        "version":1,"handled":{},"failed":{
+            "echo:C0EXAMPLE01":{"count":1,"window":"w1","since":"2026-01-01T00:00:00Z","sessions":["earlier"]}
+        }
+    }))?;
+    h.put("answers", &json!([{"stop":"error"}, {}, {}]))?;
+    let out = h.run(&format!(
+        "replay_file='{}'; read_replay_threads \"$replay_file\"; run_threads",
+        file.display()
+    ))?;
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(state.get("failed"), Some(&json!({})), "{state}");
+    ensure!(
+        out.status.success(),
+        "all replay keys recovered but the replay failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
