@@ -365,7 +365,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
         let Some(listing) = listing else {
             listed.any_throttled = true;
             listed.warnings.push(format!(
-                "installation {installation}: GitHub refused its repository listing to protect its rate limit; its repositories are read by the next fetch"
+                "GitHub facts unread: item count unknown; reason=unread-repository-listing; installation {installation}: GitHub refused its repository listing to protect its rate limit; its repositories are read by the next fetch"
             ));
             continue;
         };
@@ -392,7 +392,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
     }
     for (installation, count) in unidentified {
         listed.warnings.push(format!(
-            "installation {installation}: GitHub listed {count} repository entr{} without an id; {} not read",
+            "GitHub facts unread: item count unknown; reason=missing-repository-id; installation {installation}: GitHub listed {count} repository entr{} without an id; {} not read",
             if count == 1 { "y" } else { "ies" },
             if count == 1 { "it is" } else { "they are" }
         ));
@@ -415,7 +415,9 @@ fn facts_run<'a>(
     if let Some(message) = warning {
         sink(Message::Warning {
             stream: None,
-            message,
+            message: format!(
+                "GitHub facts unread: item count unknown; reason=unread-watch-list; {message}"
+            ),
         })?;
         return Ok(None);
     }

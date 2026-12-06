@@ -13,13 +13,48 @@
 #          [--no-fill]
 #
 # Exit status: the check's (0 every check passed, 1 a check failed or nothing could be judged),
-# 1 when a fill fetch failed or GitHub did not answer the facts, 2 on a usage error.
+# 1 when a fill fetch failed or GitHub left facts unread, 2 on a usage error.
 set -euo pipefail
 export LC_ALL=C
 
 usage() {
 	printf 'eligibility-check: %s\n' "$1" >&2
 	exit 2
+}
+
+fill_gaps() {
+	local line detail reason summary="" retryable=1
+	while IFS= read -r line; do
+		reason=""
+		case "$line" in
+		*"GitHub facts unread: "*)
+			detail="${line#*GitHub facts unread: }"
+			[[ "$detail" == *"reason=graphql-budget"* ]] || retryable=0
+			;;
+		*"the run's request budget ran out"* | *"the run's request budget does not cover"*)
+			reason="rest-budget"
+			;;
+		*"GitHub's remaining rate limit is low"*)
+			reason="rest-rate-limit"
+			;;
+		*"GitHub refused the request to protect its rate limit"*)
+			reason="rest-throttled"
+			;;
+		*"no item facts are read this run"*)
+			reason="unread-watch-list"
+			;;
+		*) continue ;;
+		esac
+		if [[ -n "$reason" ]]; then
+			detail="item count unknown; reason=$reason; ${line#warning: }"
+			retryable=0
+		fi
+		summary+="${summary:+$'\n'}$detail"
+	done <<<"$1"
+	[[ -n "$summary" ]] || return 0
+	printf '%s\n' "$summary"
+	((retryable)) && return 2
+	return 1
 }
 
 share="" from="" tree="" config="" work="" out=""
@@ -133,9 +168,10 @@ if [ "$fill" -eq 1 ]; then
 	run=1
 	while :; do
 		log="$out/fill-$run.log"
+		fetch_failed=0
 		if ! ctx fetch --source "$source_id" "${watch_waiting[@]}" >"$out/fill-$run.json" 2>"$log"; then
 			printf 'eligibility-check: fill fetch %s failed; its standard error is %s\n' "$run" "$log" >&2
-			exit 1
+			fetch_failed=1
 		fi
 		watch_waiting=()
 		while IFS= read -r line; do
@@ -144,16 +180,22 @@ if [ "$fill" -eq 1 ]; then
 			fi
 		done <"$log"
 		text="$(<"$out/fill-$run.json")"$'\n'"$(<"$log")"
-		if [[ "$text" == *"did not answer the facts"* ]]; then
-			phase fill finished
-			printf 'UNKNOWN: GitHub did not answer the facts of some items, so the fill is incomplete\n' >"$out/report.txt"
-			cat "$out/report.txt"
-			exit 1
+		if gaps="$(fill_gaps "$text")"; then
+			if ((fetch_failed == 0)); then
+				break
+			fi
+			gaps="item count unknown; reason=fetch-failed; see $log"
+			gap_status=1
+		else
+			gap_status=$?
 		fi
-		[[ "$text" == *"GraphQL fact budget ran out"* ]] || break
-		if [ "$run" -ge "$fill_runs" ]; then
+		if ((fetch_failed != 0 || gap_status != 2 || run >= fill_runs)); then
 			phase fill finished
-			printf 'UNKNOWN: the fill run limit was reached with GitHub facts unread\n' >"$out/report.txt"
+			if ((fetch_failed == 0 && gap_status == 2)); then
+				printf 'UNKNOWN: the fill run limit was reached with GitHub facts unread\n%s\n' "$gaps" >"$out/report.txt"
+			else
+				printf 'UNKNOWN: GitHub left facts unread\n%s\n' "$gaps" >"$out/report.txt"
+			fi
 			cat "$out/report.txt"
 			exit 1
 		fi

@@ -135,7 +135,9 @@ fn write(dir: &Path, file: &WatchFile) -> Result<()> {
 ///
 /// Returns an error when the existing list cannot be read or the merged list cannot be written.
 pub fn seed_watch(state_dir: &Path, items: &BTreeMap<String, BTreeSet<u64>>) -> Result<usize> {
-    let mut held = read(state_dir)?;
+    let mut held = read(state_dir).context(
+        "GitHub facts unread: item count unknown; reason=unread-watch-list; the watch list is preserved",
+    )?;
     let mut added = 0;
     for (stream, numbers) in items {
         let watched = held.items.entry(stream.clone()).or_default();

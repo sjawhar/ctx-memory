@@ -17,7 +17,7 @@ use crate::record::Record;
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::pulls::{
     heads_query, items_query, kind, needs_head, parse_heads, parse_items, watched, BranchRules,
-    HeadFacts, ItemFacts, Kind, Reviewer, ITEMS_PER_QUERY,
+    Completeness, HeadFacts, ItemFacts, Kind, Reviewer, Wait, ITEMS_PER_QUERY,
 };
 use super::records::{
     assigned_built, comment_built, comment_time, commit_built, commit_time, commits_url,
@@ -180,7 +180,7 @@ pub(super) struct FactsRun<'a> {
 pub(super) enum RulesRead {
     Known(BranchRules),
     Unavailable,
-    Incomplete,
+    Incomplete(Wait),
 }
 
 impl FactsRun<'_> {
@@ -237,6 +237,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let rule: &SourceRule = facts.rule;
     let people = &rule.people;
     let person = people.person();
+    let mut gaps = BTreeMap::new();
     let mut asked: Vec<u64> = numbers
         .iter()
         .copied()
@@ -284,13 +285,14 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             .collect();
         let mut heads = if wanted.is_empty() {
             BTreeMap::new()
-        } else if facts.budget.spend() {
-            read_heads(installation, repo, &wanted, api).unwrap_or_else(|| {
-                unanswered += wanted.len();
-                BTreeMap::new()
-            })
-        } else {
+        } else if !facts.budget.spend() {
             unread += wanted.len();
+            BTreeMap::new()
+        } else if let Some(heads) = read_heads(installation, repo, &wanted, api) {
+            unanswered += wanted.len().saturating_sub(heads.len());
+            heads
+        } else {
+            unanswered += wanted.len();
             BTreeMap::new()
         };
         for (number, item) in chunk.iter().zip(items) {
@@ -301,6 +303,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             warn_hidden_reviewers(&mut followed, &stream, &item);
             item.read_head = heads.remove(number);
             let found = kind(&item, item.read_head.as_ref(), people);
+            if let Some(reason) = unread_reason(&item, &found) {
+                *gaps.entry(reason).or_default() += 1;
+            }
             log_requests(&stream, &item, &found);
             followed
                 .records
@@ -313,17 +318,52 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             followed.facts.insert(*number, item);
         }
     }
+    fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
+    followed
+}
+
+fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<&'static str> {
+    if let Completeness::Incomplete(reason) = item.completeness {
+        return Some(reason.name());
+    }
+    match found {
+        Kind::UnreadFacts => Some(Wait::IncompleteFacts.name()),
+        Kind::NoRequestEvent => Some("no-request-event"),
+        Kind::Waiting { why, .. }
+            if matches!(
+                why,
+                Wait::BranchRules | Wait::IncompleteFacts | Wait::RequiredStatuses
+            ) || (*why == Wait::NoHeadFacts && item.read_head.is_some()) =>
+        {
+            Some(why.name())
+        }
+        _ => None,
+    }
+}
+
+fn fact_warnings(
+    followed: &mut Followed,
+    stream: &str,
+    mut gaps: BTreeMap<&'static str, usize>,
+    unread: usize,
+    unanswered: usize,
+) {
     if unread > 0 {
-        followed.warnings.push(format!(
-            "{stream}: the run's GraphQL fact budget ran out; {unread} item(s) wait in the watch list for the next fetch"
-        ));
+        *gaps.entry("graphql-budget").or_default() += unread;
     }
     if unanswered > 0 {
+        *gaps.entry("unanswered-query").or_default() += unanswered;
+    }
+    for (reason, count) in gaps {
+        let detail = match reason {
+            "graphql-budget" => "; the run's GraphQL fact budget ran out",
+            "unanswered-query" => "; GitHub's GraphQL API did not answer the facts",
+            _ => "",
+        };
         followed.warnings.push(format!(
-            "{stream}: GitHub's GraphQL API did not answer the facts of {unanswered} item(s); they wait in the watch list for the next fetch"
+            "{stream}: GitHub facts unread: {count} item(s); reason={reason}{detail}"
         ));
     }
-    followed
 }
 
 fn warn_hidden_reviewers(followed: &mut Followed, stream: &str, item: &ItemFacts) {
@@ -375,8 +415,8 @@ fn read_branch_rules<C: GithubApi + ?Sized>(
                 item.rules = Some(combined);
             }
             RulesRead::Unavailable => {}
-            RulesRead::Incomplete => {
-                item.completeness = super::pulls::Completeness::Incomplete;
+            RulesRead::Incomplete(reason) => {
+                item.completeness = Completeness::Incomplete(*reason);
             }
         }
     }
@@ -396,14 +436,20 @@ fn branch_rules<C: GithubApi + ?Sized>(
     );
     let page = match reader.page(&url, 0, true) {
         Ok(Ok(page)) => page,
-        Ok(Err(_)) => return RulesRead::Incomplete,
+        Ok(Err(stop)) => {
+            return RulesRead::Incomplete(match stop {
+                Stop::Budget | Stop::Truncated => Wait::RestBudget,
+                Stop::RateLimit => Wait::RestRateLimit,
+                Stop::Throttled => Wait::RestThrottled,
+            });
+        }
         Err(_) => return RulesRead::Unavailable,
     };
     if page.kind == PageKind::Missing {
         return RulesRead::Unavailable;
     }
     if page.kind != PageKind::Items || page.next.is_some() {
-        return RulesRead::Incomplete;
+        return RulesRead::Incomplete(Wait::BranchRules);
     }
     let parse = || -> Option<BranchRules> {
         let mut rules = BranchRules {
@@ -432,7 +478,7 @@ fn branch_rules<C: GithubApi + ?Sized>(
         }
         Some(rules)
     };
-    parse().map_or(RulesRead::Incomplete, RulesRead::Known)
+    parse().map_or(RulesRead::Incomplete(Wait::BranchRules), RulesRead::Known)
 }
 
 /// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer.

@@ -266,8 +266,7 @@ fn a_repository_listed_without_an_id_is_not_read_and_a_warning_says_so() -> Resu
             _ => None,
         })
         .collect::<Vec<_>>();
-    let expected =
-        "installation 1000002: GitHub listed 1 repository entry without an id; it is not read";
+    let expected = "GitHub facts unread: item count unknown; reason=missing-repository-id; installation 1000002: GitHub listed 1 repository entry without an id; it is not read";
     assert!(
         warnings.iter().any(|warning| warning == expected),
         "{warnings:?}"

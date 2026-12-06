@@ -364,7 +364,7 @@ fn the_fill_runs_watch_waiting_then_until_the_budget_warning_stops() -> Result<(
         &fixture.root,
         &log,
         &format!(
-            "  if [ \"$n\" -le 2 ]; then echo 'github:example-org/tasks: the run'\"'\"'s GraphQL fact budget ran out; 2 item(s) wait in the watch list for the next fetch' >&2; echo '{REQUEST_LINE}' >&2; fi"
+            "  if [ \"$n\" -le 2 ]; then echo 'github:example-org/tasks: GitHub facts unread: 2 item(s); reason=graphql-budget'; echo '{REQUEST_LINE}' >&2; fi"
         ),
     )?;
     let output = fixture.driver(&ctx, &[], None)?;
@@ -442,7 +442,7 @@ fn an_unanswered_fact_query_makes_the_fill_unknown() -> Result<()> {
     let ctx = fake_ctx(
         &fixture.root,
         &log,
-        "  echo \"github:example-org/tasks: GitHub's GraphQL API did not answer the facts of 1 item(s); they wait in the watch list for the next fetch\" >&2",
+        "  echo \"github:example-org/tasks: GitHub facts unread: 1 item(s); reason=unanswered-query; GitHub's GraphQL API did not answer the facts\"",
     )?;
     let output = fixture.driver(&ctx, &[], None)?;
     let printed = stdout(&output);
@@ -520,7 +520,7 @@ fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
     let fake = fake_ctx(
         &fixture.root,
         &log,
-        "printf '%s\\n' 'GraphQL fact budget ran out' >&2",
+        "printf '%s\\n' 'GitHub facts unread: 1 item(s); reason=graphql-budget'",
     )?;
     let output = fixture.driver(&fake, &["--fill-runs", "2"], None)?;
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
@@ -644,6 +644,11 @@ enum FillFacts {
     Complete,
     Budget,
     Unanswered,
+    RestBudget,
+    Incomplete,
+    ThrottledListing,
+    UnidentifiedRepository,
+    UnreadWatch,
 }
 
 fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
@@ -653,47 +658,40 @@ fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
     } else {
         1
     };
+    let rest_budget = if matches!(facts, FillFacts::RestBudget) {
+        1
+    } else {
+        600
+    };
+    let installations: &[u64] = if matches!(facts, FillFacts::ThrottledListing) {
+        &[1_000_002, 1_000_003]
+    } else {
+        &[1_000_002]
+    };
     fixture.write(
         "tree/ctx.toml",
         &format!(
-            "{}installations = [1000002]\nfacts_query_budget = {budget}\n",
+            "{}installations = {installations:?}\nfacts_query_budget = {budget}\nrequest_budget = {rest_budget}\n",
             config()
         ),
     )?;
     let api = support::fake_http::FakeHttp::start()?;
-    api.json(
-        "/app/installations/1000002/access_tokens",
-        201,
-        &json!({
-            "token": "ghs_fixture",
-            "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
-        })
-        .to_string(),
-    )?;
-    api.json("/installation/repositories", 200, &json!({
-        "total_count": 1,
-        "repositories": [{"id": 1001, "full_name": "example-org/tasks", "default_branch": "main"}],
-    }).to_string())?;
+    fill_listing(&api, installations, facts)?;
+    if matches!(facts, FillFacts::UnreadWatch) {
+        std::fs::create_dir_all(fixture.path("share/sources/github"))?;
+        fixture.write("share/sources/github/watch.json", "{unreadable")?;
+    }
     api.json("/repos/example-org/tasks/issues", 200, "[]")?;
     let at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-    let reviewer = json!({"__typename": "User", "login": "example-person"});
     let mut aliases = serde_json::Map::new();
     for index in 0..10 {
-        aliases.insert(format!("i{index}"), json!({
-            "__typename": "PullRequest", "number": index + 1, "state": "OPEN",
-            "isDraft": false, "title": "Review the change",
-            "url": format!("https://github.com/example-org/tasks/pull/{}", index + 1),
-            "headRefOid": "1111111111111111111111111111111111111111",
-            "baseRefName": "main", "baseRef": null, "reviewDecision": "REVIEW_REQUIRED",
-            "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": []},
-            "reviewRequests": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
-                "asCodeOwner": false, "requestedReviewer": reviewer,
-            }]},
-            "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
-                "__typename": "ReviewRequestedEvent", "createdAt": at,
-                "actor": {"__typename": "User", "login": "ada"}, "requestedReviewer": reviewer,
-            }]},
-        }));
+        let mut item = fill_item(index + 1, &at, matches!(facts, FillFacts::RestBudget));
+        if index == 0 && matches!(facts, FillFacts::Incomplete) {
+            *item
+                .pointer_mut("/reviewRequests/pageInfo/hasNextPage")
+                .context("request page info")? = json!(true);
+        }
+        aliases.insert(format!("i{index}"), item);
     }
     api.json(
         "/graphql",
@@ -710,22 +708,26 @@ fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
             .to_string(),
         )?;
     }
-    let end = if matches!(facts, FillFacts::Complete) {
-        10
-    } else {
+    let end = if matches!(facts, FillFacts::Budget | FillFacts::Unanswered) {
         11
+    } else {
+        10
     };
     let mut seed = String::new();
     for number in 1..=end {
         writeln!(seed, "github:example-org/tasks#{number}")?;
     }
     let seed = fixture.write("seed.txt", &seed)?;
+    let seed_text = seed.display().to_string();
+    let fill = ["--fill-runs", "1"];
+    let seeded = ["--fill-runs", "1", "--seed", seed_text.as_str()];
+    let arguments = if matches!(facts, FillFacts::UnreadWatch) {
+        fill.as_slice()
+    } else {
+        seeded.as_slice()
+    };
     let output = fixture
-        .driver_command(
-            Path::new(env!("CARGO_BIN_EXE_ctx")),
-            &["--fill-runs", "1", "--seed", &seed.display().to_string()],
-            None,
-        )
+        .driver_command(Path::new(env!("CARGO_BIN_EXE_ctx")), arguments, None)
         .env("CTX_GITHUB_API", api.url(""))
         .env(
             "CTX_CREDENTIAL_GITHUB_APP",
@@ -735,13 +737,17 @@ fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
         .env_remove("CTX_CREDENTIAL_GITHUB_APP_FILE")
         .env_remove("CTX_SECRET_GITHUB_TOKENS")
         .output()?;
-    assert_eq!(api.hits("/app/installations/1000002/access_tokens")?, 1);
+    let expected = usize::from(!matches!(facts, FillFacts::UnreadWatch));
+    assert_eq!(
+        api.hits("/app/installations/1000002/access_tokens")?,
+        expected
+    );
     assert_eq!(
         api.hits("/graphql")?,
         if matches!(facts, FillFacts::Unanswered) {
             2
         } else {
-            1
+            expected
         }
     );
     Ok((fixture, output))
@@ -786,5 +792,171 @@ fn the_real_cli_complete_fact_fill_passes_the_driver() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!stdout(&output).contains("UNKNOWN:"), "{}", stdout(&output));
+    Ok(())
+}
+
+fn fill_item(number: u64, at: &str, code_owner: bool) -> Value {
+    let reviewer = json!({"__typename": "User", "login": "example-person"});
+    json!({
+        "__typename": "PullRequest", "number": number, "state": "OPEN",
+        "isDraft": false, "title": "Review the change",
+        "url": format!("https://github.com/example-org/tasks/pull/{number}"),
+        "headRefOid": "1111111111111111111111111111111111111111",
+        "baseRefName": "main", "baseRef": null, "reviewDecision": "REVIEW_REQUIRED",
+        "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": []},
+        "reviewRequests": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
+            "asCodeOwner": code_owner, "requestedReviewer": reviewer,
+        }]},
+        "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
+            "__typename": "ReviewRequestedEvent", "createdAt": at,
+            "actor": {"__typename": "User", "login": "ada"}, "requestedReviewer": reviewer,
+        }]},
+    })
+}
+
+#[test]
+fn the_real_cli_rest_budget_leaves_counted_unread_facts_and_fails_the_driver() -> Result<()> {
+    let (fixture, output) = real_github_fill(FillFacts::RestBudget)?;
+    let log = std::fs::read_to_string(fixture.path("out/fill-1.log"))?;
+    assert!(log.contains("\"why\":\"incomplete-facts\""), "{log}");
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+    assert!(report.starts_with("UNKNOWN:"), "{report}");
+    assert!(
+        report.contains("10 item(s); reason=rest-budget"),
+        "{report}"
+    );
+    assert!(!fixture.path("out/rows.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_incomplete_item_leaves_counted_unread_facts_and_fails_the_driver() -> Result<()> {
+    let (fixture, output) = real_github_fill(FillFacts::Incomplete)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+    assert!(report.starts_with("UNKNOWN:"), "{report}");
+    assert!(
+        report.contains("1 item(s); reason=incomplete-facts"),
+        "{report}"
+    );
+    assert!(!fixture.path("out/rows.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn an_exhausted_rest_feed_budget_cannot_pass_with_an_unknown_item_count() -> Result<()> {
+    let fixture = Fixture::new("rest-feed-gap", true)?;
+    let calls = fixture.path("calls.log");
+    let fake = fake_ctx(
+        &fixture.root,
+        &calls,
+        &format!(
+            "echo 'warning: source github stream github:example-org/tasks: github:example-org/tasks: the run'\"'\"'s request budget ran out; the next fetch continues from the issues after #42'; echo '{REQUEST_LINE}' >&2"
+        ),
+    )?;
+    let output = fixture.driver(&fake, &["--fill-runs", "1"], None)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+    assert!(report.starts_with("UNKNOWN:"), "{report}");
+    assert!(
+        report.contains("item count unknown; reason=rest-budget"),
+        "{report}"
+    );
+    assert!(!fixture.path("out/rows.jsonl").exists());
+    Ok(())
+}
+
+fn fill_listing(
+    api: &support::fake_http::FakeHttp,
+    installations: &[u64],
+    facts: FillFacts,
+) -> Result<()> {
+    for installation in installations {
+        api.json(
+            &format!("/app/installations/{installation}/access_tokens"),
+            201,
+            &json!({
+                "token": "ghs_fixture",
+                "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            })
+            .to_string(),
+        )?;
+    }
+    let mut repositories = vec![json!({
+        "id": 1001, "full_name": "example-org/tasks", "default_branch": "main",
+    })];
+    if matches!(facts, FillFacts::UnidentifiedRepository) {
+        repositories.push(json!({
+            "full_name": "example-org/unidentified", "default_branch": "main",
+        }));
+    }
+    api.json(
+        "/installation/repositories",
+        200,
+        &json!({
+            "total_count": repositories.len(), "repositories": repositories,
+        })
+        .to_string(),
+    )?;
+    if matches!(facts, FillFacts::ThrottledListing) {
+        api.then_json(
+            "/installation/repositories",
+            429,
+            r#"{"message":"slow down"}"#,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_throttled_listing_is_unknown_beside_a_readable_installation() -> Result<()> {
+    let (fixture, output) = real_github_fill(FillFacts::ThrottledListing)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+    assert!(report.starts_with("UNKNOWN:"), "{report}");
+    assert!(
+        report.contains("item count unknown; reason=unread-repository-listing"),
+        "{report}"
+    );
+    assert!(!fixture.path("out/rows.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_unidentified_repository_is_unknown_beside_a_readable_repository() -> Result<()> {
+    let (fixture, output) = real_github_fill(FillFacts::UnidentifiedRepository)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+    assert!(report.starts_with("UNKNOWN:"), "{report}");
+    assert!(
+        report.contains("item count unknown; reason=missing-repository-id"),
+        "{report}"
+    );
+    assert!(!report.contains("example-org/unidentified"), "{report}");
+    assert!(!fixture.path("out/rows.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_unreadable_watch_reports_unknown_without_replacing_the_file() -> Result<()> {
+    let (fixture, output) = real_github_fill(FillFacts::UnreadWatch)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(
+        fixture.path("out/report.txt").is_file(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+    assert!(report.starts_with("UNKNOWN:"), "{report}");
+    assert!(
+        report.contains("item count unknown; reason=unread-watch-list"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read(fixture.path("work/data/sources/github/watch.json"))?,
+        b"{unreadable"
+    );
+    assert!(!fixture.path("out/rows.jsonl").exists());
     Ok(())
 }

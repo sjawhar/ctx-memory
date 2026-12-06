@@ -462,7 +462,7 @@ fn a_spent_facts_budget_leaves_the_rest_in_the_watch_list() -> Result<()> {
     let warned = stream_warnings(&outcome);
     assert!(
         warned.contains(
-            &"github:example-org/tasks: the run's GraphQL fact budget ran out; 2 item(s) wait in the watch list for the next fetch"
+            &"github:example-org/tasks: GitHub facts unread: 2 item(s); reason=graphql-budget; the run's GraphQL fact budget ran out"
                 .to_owned()
         ),
         "{warned:?}"
@@ -483,7 +483,7 @@ fn an_unanswered_fact_query_keeps_its_items_in_the_watch_list() -> Result<()> {
     let warned = stream_warnings(&outcome);
     assert!(
         warned.contains(
-            &"github:example-org/tasks: GitHub's GraphQL API did not answer the facts of 1 item(s); they wait in the watch list for the next fetch"
+            &"github:example-org/tasks: GitHub facts unread: 1 item(s); reason=unanswered-query; GitHub's GraphQL API did not answer the facts"
                 .to_owned()
         ),
         "{warned:?}"
@@ -737,10 +737,12 @@ fn an_unreadable_watch_file_is_preserved_and_disables_fact_reads() -> Result<()>
     assert_eq!(fake.fact_queries(), 0);
     assert!(labelled(&outcome, "review-request").is_empty());
     assert!(
-        outcome
-            .warnings
-            .iter()
-            .any(|warning| warning.message.contains("could not be read")),
+        outcome.warnings.iter().any(|warning| {
+            warning
+                .message
+                .contains("GitHub facts unread: item count unknown; reason=unread-watch-list")
+                && warning.message.contains("could not be read")
+        }),
         "{:?}",
         outcome.warnings
     );
@@ -974,5 +976,124 @@ fn a_persons_direct_request_keeps_hidden_code_owner_facts() -> Result<()> {
         }))
     );
     assert_eq!(stream_warnings(&outcome).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn unread_item_rules_and_head_facts_are_counted_without_counting_ready_items() -> Result<()> {
+    let changed = |mut value: Value, path: &str, replacement: Value| -> Result<Value> {
+        *value.pointer_mut(path).context("fixture field")? = replacement;
+        Ok(value)
+    };
+    let head = || fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
+    let cases = [
+        (
+            changed(
+                owner_pull(58),
+                "/reviewRequests/pageInfo/hasNextPage",
+                json!(true),
+            )?,
+            Some(head()),
+            "incomplete-facts",
+        ),
+        (
+            changed(owner_pull(58), "/reviewDecision", Value::Null)?,
+            Some(head()),
+            "incomplete-facts",
+        ),
+        (
+            changed(owner_pull(58), "/timelineItems/nodes", json!([]))?,
+            Some(head()),
+            "no-request-event",
+        ),
+        (
+            changed(owner_pull(58), "/baseRef", Value::Null)?,
+            Some(head()),
+            "unread-branch-rules",
+        ),
+        (
+            owner_pull(58),
+            Some(changed(
+                head(),
+                "/latestOpinionatedReviews/pageInfo/hasNextPage",
+                json!(true),
+            )?),
+            "incomplete-facts",
+        ),
+        (
+            owner_pull(58),
+            Some(changed(
+                head(),
+                "/commits/nodes/0/commit/statusCheckRollup",
+                Value::Null,
+            )?),
+            "incomplete-facts",
+        ),
+        (
+            owner_pull(58),
+            Some(changed(
+                head(),
+                "/commits/nodes/0/commit/statusCheckRollup/contexts/nodes/0/name",
+                json!("unrelated"),
+            )?),
+            "unread-required-statuses",
+        ),
+        (
+            owner_pull(58),
+            Some(changed(head(), "/headRefOid", json!(OLDER))?),
+            "no-head-facts",
+        ),
+        (owner_pull(58), None, "unanswered-query"),
+    ];
+    let mut missing = Vec::new();
+    for (item, head, reason) in cases {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58), rest_pull(59)]);
+        knows(&fake, 58, item, head);
+        knows(
+            &fake,
+            59,
+            owner_pull(59),
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+        let outcome = run(&fake, &first_request()?, &ruled(60))?;
+        assert_eq!(labelled(&outcome, "review-request").len(), 1, "{reason}");
+        let counted: Vec<String> = stream_warnings(&outcome)
+            .into_iter()
+            .filter(|warning| warning.contains("GitHub facts unread:"))
+            .collect();
+        if counted.len() != 1
+            || !counted
+                .iter()
+                .any(|warning| warning.contains(&format!("1 item(s); reason={reason}")))
+        {
+            missing.push((reason, counted));
+        }
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+    Ok(())
+}
+
+#[test]
+fn fully_read_waiting_requests_are_not_counted_as_unread_facts() -> Result<()> {
+    for (commit, status, conclusion) in [
+        (HEAD, "QUEUED", None),
+        (HEAD, "COMPLETED", Some("FAILURE")),
+        (OLDER, "COMPLETED", Some("SUCCESS")),
+    ] {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        knows(
+            &fake,
+            58,
+            owner_pull(58),
+            Some(fact_head(commit, status, conclusion)),
+        );
+        let outcome = run(&fake, &first_request()?, &ruled(60))?;
+        assert!(labelled(&outcome, "review-request").is_empty());
+        assert!(stream_warnings(&outcome)
+            .iter()
+            .all(|warning| !warning.contains("GitHub facts unread:")));
+    }
     Ok(())
 }

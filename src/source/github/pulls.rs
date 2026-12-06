@@ -126,7 +126,7 @@ pub(super) struct ItemFacts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Completeness {
     Complete,
-    Incomplete,
+    Incomplete(Wait),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +186,9 @@ pub(super) enum Wait {
     CodeOwnerNotRequired,
     IncompleteFacts,
     RequiredStatuses,
+    RestBudget,
+    RestRateLimit,
+    RestThrottled,
 }
 
 impl Wait {
@@ -204,6 +207,9 @@ impl Wait {
             Self::CodeOwnerNotRequired => "code-owner-not-required",
             Self::IncompleteFacts => "incomplete-facts",
             Self::RequiredStatuses => "unread-required-statuses",
+            Self::RestBudget => "rest-budget",
+            Self::RestRateLimit => "rest-rate-limit",
+            Self::RestThrottled => "rest-throttled",
         }
     }
 }
@@ -396,7 +402,7 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
         {
             Completeness::Complete
         } else {
-            Completeness::Incomplete
+            Completeness::Incomplete(Wait::IncompleteFacts)
         },
         read_head: None,
         review_decision: optional_text(node, "reviewDecision"),
@@ -616,7 +622,7 @@ pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
 /// request's author is never read.
 pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) -> Kind {
     let person = people.person();
-    if item.completeness == Completeness::Incomplete {
+    if item.completeness != Completeness::Complete {
         return Kind::UnreadFacts;
     }
     let Some(pending) = item
@@ -746,7 +752,7 @@ fn code_owner_kind(
 
 pub(super) fn watched(item: &ItemFacts, person: &str) -> bool {
     item.open
-        && (item.completeness == Completeness::Incomplete
+        && (item.completeness != Completeness::Complete
             || item
                 .requests
                 .iter()
