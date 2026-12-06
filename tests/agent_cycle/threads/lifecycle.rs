@@ -304,6 +304,51 @@ fn a_termination_marks_only_the_workers_still_running() -> Result<()> {
     terminate_one_of_two_workers(&h, "trial-test")
 }
 
+/// An execution name can be used again (`CTX_EXECUTION` is the deployment's to set, not only
+/// Cloud Run's), and an earlier run of that name left its sessions' control files beside their
+/// directories: `.ended`, `.terminated` and `.status`. They change nothing in the new run: its
+/// finished worker is judged on its own end, and the termination signal reaches and stops its
+/// running worker, though the earlier run left that name `.ended`. The earlier run's transcript
+/// stays, and the new capture is kept beside it.
+#[test]
+fn a_reused_session_names_earlier_control_files_change_nothing() -> Result<()> {
+    let h = Harness::new("thread-reused-name")?;
+    let sessions = h.root.join("data/agent-sessions");
+    let earlier = sessions.join("trial-test.r1w1");
+    std::fs::create_dir_all(&earlier)?;
+    std::fs::write(
+        earlier.join("events.jsonl"),
+        "the earlier run's transcript\n",
+    )?;
+    for (name, text) in [
+        ("trial-test.r1w1.terminated", ""),
+        ("trial-test.r1w1.ended", "1\n"),
+        ("trial-test.r1w1.status", "143\n"),
+        ("trial-test.r1w2.ended", "1\n"),
+    ] {
+        std::fs::write(sessions.join(name), text)?;
+    }
+    terminate_one_of_two_workers(&h, "trial-test")?;
+    let pid = std::fs::read_to_string(sessions.join("trial-test.r1w2.live"))?;
+    ensure!(
+        !Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()?
+            .success(),
+        "the running worker still lives after the run"
+    );
+    assert_eq!(
+        std::fs::read_to_string(earlier.join("events.jsonl"))?,
+        "the earlier run's transcript\n"
+    );
+    ensure!(
+        earlier.join("events.1.jsonl").exists(),
+        "the new run's capture was not kept beside the earlier transcript"
+    );
+    Ok(())
+}
+
 /// Cloud Run runs a failed execution's task again under the execution's name, and the later
 /// attempt names its sessions `<execution>.a<N>…`. What the first attempt left at its own names, a
 /// sealed transcript and its `.terminated`, `.ended`, `.status` and `.result.json`, changes nothing

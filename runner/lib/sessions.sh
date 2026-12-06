@@ -265,6 +265,11 @@ summarize_events() {
 # captures and statuses; the caller starts its whole group before waiting.
 # The session's own requests and commits carry its name, the directory's, in CTX_SESSION, which
 # only its process gets: the runner's own requests keep the execution's name.
+# An execution name can be used again, so an earlier run of this session's name can have left its
+# control files: the end stamp, termination marker and status beside the directory and the start
+# stamp in it. They are removed before the session starts, or a termination signal would pass
+# over the session as one that had ended (terminate_sessions) and judge_session would read the
+# earlier run's end; that run's transcript and captures stay, as evidence.
 start_session() {
 	start_dir="$1"
 	start_minutes="$2"
@@ -273,6 +278,7 @@ start_session() {
 	if [ -e "$start_dir.events.json" ]; then
 		seal_session "$start_dir" || return 1
 	fi
+	rm -f "$start_dir.ended" "$start_dir.terminated" "$start_dir.status"
 	rm -f "$start_dir/.started"
 	: >"$start_dir/.started"
 	chmod 0644 "$start_dir/.started"
