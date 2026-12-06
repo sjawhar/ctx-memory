@@ -308,7 +308,7 @@ context_subjects_left=30
 pending="$(cat "$VERDICT_DIR/pending-0")"
 as_agent_user() {{ case "$*" in *"test -w "*context.json | *"test -w "*dispositions) return 1 ;; esac; }}
 chown() {{ :; }}
-timeout() {{ shift; "$@"; }}
+timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
 {ctx}
 run_session() {{
 	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))

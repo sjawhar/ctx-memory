@@ -2,10 +2,14 @@
 //! session's policy and record tools come from.
 
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 
 use crate::filesystem::{assert_refused, make_runner_root, CycleRig};
+use crate::fixtures::{remove_scratch, scratch, script_function, write_executable};
 
 /// One run of each role at a time: the runner runs itself again under `ctx lease run`, a cycle
 /// under the `ingest` lease and a maintenance pass under `maintain-<pass>`, so a pass never waits
@@ -192,5 +196,115 @@ fn the_runner_refuses_cloud_run_without_a_lease_bucket() -> Result<()> {
         "the runner with a lease bucket did not take the ingest lease: {roles:?}; {}",
         String::from_utf8_lossy(&leased.stderr)
     );
+    Ok(())
+}
+
+/// Whether process `pid` runs, and is not a zombie its parent has yet to reap.
+fn running(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next().map(|state| state != "Z"))
+        })
+        .unwrap_or(false)
+}
+
+/// Runs `code`, `run-cycle.sh` code that runs `ctx` under `timeout`, as the leader of a process
+/// group of its own, as `ctx lease run` starts the runner, with `ctx` a stand-in that notes its
+/// pid and waits. Once that `ctx` runs, the group is killed, as `ctx lease run` kills it. Answers
+/// whether the `ctx` ran before the kill, and whether it still runs after it.
+fn ctx_after_its_group_is_killed(label: &str, code: &str) -> Result<(bool, bool)> {
+    let root = scratch(label)?;
+    let outcome = (|| {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        let pid_file = root.join("ctx-pid");
+        write_executable(
+            &bin.join("ctx"),
+            &format!(
+                "#!/bin/sh\necho $$ > '{}.part'\nmv '{0}.part' '{0}'\nexec sleep 300\n",
+                pid_file.display()
+            ),
+        )?;
+        let path = std::env::var("PATH").context("PATH is not set")?;
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg(code)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .env("ROOT", &root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        let group = format!("-{}", runner.id());
+        let kill_group = || {
+            Command::new("kill")
+                .args(["-KILL", "--", &group])
+                .stderr(Stdio::null())
+                .status()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() {
+            if Instant::now() > deadline {
+                kill_group()?;
+                let _ = runner.wait();
+                bail!("{label}: the ctx stand-in never started");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = std::fs::read_to_string(&pid_file)?;
+        let before = running(&pid);
+        kill_group()?;
+        runner.wait()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let after = loop {
+            let alive = running(&pid);
+            if !alive || Instant::now() > deadline {
+                break alive;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if after {
+            Command::new("kill")
+                .args(["-KILL", pid.trim()])
+                .stderr(Stdio::null())
+                .status()?;
+        }
+        Ok((before, after))
+    })();
+    remove_scratch(&root)?;
+    outcome
+}
+
+/// `timeout` moves itself and the command it runs into a process group of their own unless it is
+/// given `--foreground`, and `ctx lease run` stops the runner by killing the runner's process
+/// group. So each `ctx` the runner runs under `timeout`, the wait for the server's read and each
+/// window's context read, must stay in that group and die with it.
+#[test]
+fn a_ctx_the_runner_runs_under_timeout_dies_with_the_runners_process_group() -> Result<()> {
+    let probe = format!(
+        "set -eu\nSERVER_PROBE_SECONDS=15\nSERVER_READY_SECONDS=300\n{}\nwait_for_server\n",
+        script_function("wait_for_server")?
+    );
+    let context = format!(
+        "set -eu\nCTX_DATA_DIR=\"$ROOT\"\nexecution=ctx-agent-test-1\nCONTEXT_BYTES=49152\n\
+         context_seconds_left=60\ncontext_subjects_left=30\n\
+         context_file=\"$ROOT/$execution.context.json\"\n{}\n\
+         write_context '{{\"data\":{{\"windows\":[{{\"window\":\"w1\"}}]}}}}'\n",
+        script_function("write_context")?
+    );
+    for (label, code) in [
+        ("timeout-server-read", probe),
+        ("timeout-context-read", context),
+    ] {
+        let (before, after) = ctx_after_its_group_is_killed(label, &code)?;
+        ensure!(before, "control: {label}: the ctx under timeout never ran");
+        ensure!(
+            !after,
+            "{label}: the ctx under timeout outlived the runner's process group"
+        );
+    }
     Ok(())
 }

@@ -341,6 +341,9 @@ export CTX_SESSION="$execution"
 SERVER_PROBE_SECONDS=15
 SERVER_READY_SECONDS=300
 
+# Every timeout(1) here is given --foreground: without it, timeout moves itself and the ctx it runs
+# into a process group of their own, which `ctx lease run` does not kill when it kills the runner's
+# group. The ctx it runs starts no child, which is what --foreground leaves untimed.
 command -v timeout >/dev/null 2>&1 ||
 	refuse "this image has no timeout(1), which the wait for the server needs"
 
@@ -356,7 +359,7 @@ wait_for_server() {
 		patience=$((deadline - started))
 		[ "$patience" -gt 0 ] || return 1
 		[ "$patience" -le "$SERVER_PROBE_SECONDS" ] || patience="$SERVER_PROBE_SECONDS"
-		if probe="$(timeout "$patience" ctx marker show --json 2>&1)"; then
+		if probe="$(timeout --foreground "$patience" ctx marker show --json 2>&1)"; then
 			echo "run-cycle: the server answered a read in $(($(date +%s) - started))s"
 			return 0
 		else
@@ -808,7 +811,7 @@ write_context() {
 			asked="$context_subjects_left"
 			context_subjects_left=0
 			read_started="$(date +%s)"
-			if answer="$(timeout "$((context_seconds_left + 5))" ctx --json context "$window" \
+			if answer="$(timeout --foreground "$((context_seconds_left + 5))" ctx --json context "$window" \
 				--max-subjects "$asked" --seconds "$context_seconds_left" 2>/dev/null)" &&
 				entry="$(printf '%s' "$answer" | jq -c '.data | select(type == "object")')" && [ -n "$entry" ] &&
 				used="$(printf '%s' "$entry" | jq '.subjects | length')"; then
