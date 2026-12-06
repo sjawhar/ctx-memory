@@ -63,6 +63,8 @@ pub const PAGE_ROUTE: &str = "/v1/marker/page";
 /// The route that answers what the tree's context source says about one window, with the
 /// window id in place of `{id}`.
 pub const CONTEXT_ROUTE: &str = "/v1/windows/{id}/context";
+/// The route that answers context for a thread key or record path.
+pub const SCOPED_CONTEXT_ROUTE: &str = "/v1/context";
 
 /// [`CONTEXT_ROUTE`] for one window.
 #[must_use]

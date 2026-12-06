@@ -374,3 +374,307 @@ fn a_window_that_is_not_there_is_refused() -> Result<()> {
     assert_eq!(missing.status, 404, "{}", missing.body);
     Ok(())
 }
+
+fn scoped_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
+    let (tree, _, request) = tree_with_source(label, r#"printf '%s' '{"items":[]}'"#, "")?;
+    let config = std::fs::read_to_string(tree.join("ctx.toml"))?
+        .replace(
+            "key_pattern = 'C0EXAMPLE[0-9]+'",
+            r"key_pattern = '\bACME-[0-9]+\b'",
+        )
+        .replace(
+            "link_prefixes = ['https://tracker.example/']",
+            "link_prefixes = ['https://github.com/']",
+        );
+    std::fs::write(tree.join("ctx.toml"), format!("{config}\n[[sources]]\nid = 'github'\nkind = 'github'\nperson_login = 'example-person'\n"))?;
+    std::fs::write(tree.join("decisions/x.md"), "---\ntype: decision\nstatus: closed\nsource: github:example-org/widgets#42/comment/1\n---\nThe thread's record.\n")?;
+    let root = tree.parent().context("fixture root")?;
+    let window = "20261025T130000Z-0000";
+    let dir = root.join("data/windows").join(window);
+    std::fs::create_dir_all(&dir)?;
+    let at = "2026-10-25T13:00:00Z";
+    std::fs::write(dir.join("manifest.json"), serde_json::json!({"version":1,"window":window,"generated_at":at,"window_end":at,"sources":{},"warnings":[],"exit_status":"ok"}).to_string())?;
+    let mut records = String::new();
+    for (pointer, author, kind, text) in [
+        (
+            "github:example-org/widgets#42/comment/1",
+            "example-person",
+            "User",
+            "see ACME-7",
+        ),
+        (
+            "github:example-org/widgets#42/comment/2",
+            "example-implementer[bot]",
+            "Bot",
+            "ACME-999",
+        ),
+        (
+            "github:example-org/widgets#43/comment/1",
+            "example-person",
+            "User",
+            "ACME-43",
+        ),
+    ] {
+        let record = serde_json::json!({"source":"github","record":{"pointer":pointer,"stream":"github:example-org/widgets","ts":at,"author":author,"text":text,"raw":{"author_type":kind}}});
+        records.push_str(&record.to_string());
+        records.push('\n');
+    }
+    std::fs::write(dir.join("records.jsonl"), records)?;
+    std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    git(&tree, &["add", "ctx.toml", "decisions/x.md"])?;
+    commit(&tree, "thread context fixture")?;
+    let data = ctx_memory::config::DataDir::new(root.join("data"));
+    let state = ctx_memory::config::StateDir::new(root.join("state/server-write"));
+    ctx_memory::store::Store::load(&data, &state)?.read_share(&data)?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    Ok((tree, request))
+}
+
+#[test]
+fn a_thread_context_names_the_keys_and_links_of_the_threads_messages_and_records() -> Result<()> {
+    let (tree, request) = scoped_fixture("context-thread")?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.get(
+        server.tailnet_address()?,
+        "/v1/context?thread=github%3Aexample-org%2Fwidgets%2342",
+        &[("Tailscale-User-Login", CYCLE)],
+    )?;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(&request)?)?;
+    assert_eq!(
+        sent.get("window"),
+        Some(&serde_json::json!("thread:github:example-org/widgets#42"))
+    );
+    assert_eq!(
+        sent.get("subjects"),
+        Some(&serde_json::json!([
+            "ACME-7",
+            "https://github.com/example-org/widgets/issues/42"
+        ]))
+    );
+    drop(server);
+    remove_fixture(&tree)
+}
+
+#[test]
+fn a_record_context_names_its_cited_github_items_as_links() -> Result<()> {
+    let (tree, request) = scoped_fixture("context-record")?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.get(
+        server.tailnet_address()?,
+        "/v1/context?record=decisions%2Fx.md",
+        &[("Tailscale-User-Login", CYCLE)],
+    )?;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(&request)?)?;
+    assert_eq!(
+        sent.get("window"),
+        Some(&serde_json::json!("record:decisions/x.md"))
+    );
+    assert_eq!(
+        sent.get("subjects"),
+        Some(&serde_json::json!([
+            "https://github.com/example-org/widgets/issues/42",
+            "ACME-7"
+        ]))
+    );
+    drop(server);
+    remove_fixture(&tree)
+}
+
+#[test]
+fn a_scoped_context_is_refused_to_a_caller_the_tree_does_not_name() -> Result<()> {
+    let (tree, request) = scoped_fixture("context-scoped-caller")?;
+    let server = Server::start(&tree, &[])?;
+    for scope in [
+        "thread=github%3Aexample-org%2Fwidgets%2342",
+        "record=decisions%2Fx.md",
+    ] {
+        let path = format!("/v1/context?{scope}");
+        let reply = server.get(
+            server.tailnet_address()?,
+            &path,
+            &[("Tailscale-User-Login", "ada@example.com")],
+        )?;
+        assert_eq!(reply.status, 403, "{}", reply.body);
+        assert!(
+            !request.exists(),
+            "context program ran for a refused caller"
+        );
+        assert_eq!(
+            server.get(server.tailnet_address()?, &path, &[])?.status,
+            401
+        );
+        assert_eq!(
+            server
+                .get(
+                    server.tailnet_address()?,
+                    &path,
+                    &[("Tailscale-User-Login", CYCLE)]
+                )?
+                .status,
+            200
+        );
+        std::fs::remove_file(&request)?;
+    }
+    drop(server);
+    remove_fixture(&tree)
+}
+
+#[test]
+fn a_context_with_no_scope_or_two_is_a_usage_error() -> Result<()> {
+    let tree = fixture_clone("context-scope-usage")?;
+    for args in [
+        vec!["context"],
+        vec![
+            "context",
+            "20261025T130000Z-0000",
+            "--thread",
+            "github:example-org/widgets#42",
+        ],
+        vec![
+            "context",
+            "--thread",
+            "github:example-org/widgets#42",
+            "--record",
+            "decisions/x.md",
+        ],
+    ] {
+        let output = support::ctx_local(&tree, &args)?;
+        assert_eq!(
+            output.exit_code, 2,
+            "stdout={} stderr={}",
+            output.stdout, output.stderr
+        );
+    }
+    remove_fixture(&tree)
+}
+
+#[test]
+fn scoped_context_cli_reads_local_and_remote_scopes() -> Result<()> {
+    let (tree, request) = scoped_fixture("context-scope-cli")?;
+    let local = support::ctx_local(
+        &tree,
+        &[
+            "--json",
+            "context",
+            "--thread",
+            "github:example-org/widgets#42",
+            "--max-subjects",
+            "1",
+        ],
+    )?;
+    assert_eq!(
+        local.exit_code, 0,
+        "stdout={} stderr={}",
+        local.stdout, local.stderr
+    );
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(&request)?)?;
+    assert_eq!(sent.get("subjects"), Some(&serde_json::json!(["ACME-7"])));
+    let server = Server::start(
+        &tree,
+        &[
+            "--local-listen",
+            "127.0.0.1:0",
+            "--local-caller",
+            "Cycle <cycle@example.com>",
+        ],
+    )?;
+    let origin = format!("http://{}", server.local_address()?);
+    let remote = support::ctx_remote(
+        tree.parent().context("fixture root")?,
+        &[("CTX_SERVER", &origin)],
+        &[
+            "--json",
+            "context",
+            "--record",
+            "decisions/x.md",
+            "--max-subjects",
+            "1",
+        ],
+        None,
+    )?;
+    assert_eq!(
+        remote.exit_code, 0,
+        "stdout={} stderr={}",
+        remote.stdout, remote.stderr
+    );
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(&request)?)?;
+    assert_eq!(
+        sent.get("subjects"),
+        Some(&serde_json::json!([
+            "https://github.com/example-org/widgets/issues/42"
+        ]))
+    );
+    drop(server);
+    remove_fixture(&tree)
+}
+
+#[test]
+fn scoped_context_admits_github_links_only_under_a_configured_prefix() -> Result<()> {
+    let (tree, request) = scoped_fixture("context-prefix")?;
+    let config = std::fs::read_to_string(tree.join("ctx.toml"))?.replace(
+        "link_prefixes = ['https://github.com/']",
+        "link_prefixes = ['https://tracker.example/']",
+    );
+    std::fs::write(tree.join("ctx.toml"), config)?;
+    let local = support::ctx_local(&tree, &["context", "--record", "decisions/x.md"])?;
+    assert_eq!(local.exit_code, 0, "{}", local.stderr);
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(&request)?)?;
+    assert_eq!(sent.get("subjects"), Some(&serde_json::json!(["ACME-7"])));
+    remove_fixture(&tree)
+}
+
+#[test]
+fn scoped_context_refuses_malformed_scopes_and_missing_records() -> Result<()> {
+    let (tree, request) = scoped_fixture("context-scope-errors")?;
+    let server = Server::start(&tree, &[])?;
+    for (query, status) in [
+        ("", 400),
+        (
+            "thread=github%3Aexample-org%2Fwidgets%2342&record=decisions%2Fx.md",
+            400,
+        ),
+        ("thread=not-a-pointer", 400),
+        ("record=decisions%2Fmissing.md", 404),
+    ] {
+        let reply = server.get(
+            server.tailnet_address()?,
+            &format!("/v1/context?{query}"),
+            &[("Tailscale-User-Login", CYCLE)],
+        )?;
+        assert_eq!(reply.status, status, "{}", reply.body);
+        assert!(
+            !request.exists(),
+            "context program ran for an invalid scope"
+        );
+    }
+    drop(server);
+    remove_fixture(&tree)
+}
+
+#[test]
+fn github_context_links_cover_item_events_but_not_commits_or_other_schemes() {
+    use ctx_memory::context_source::github_link;
+    for suffix in [
+        "",
+        "/comment/1",
+        "/review/2",
+        "/review-comment/3",
+        "/review-request/4",
+        "/assigned/5",
+    ] {
+        assert_eq!(
+            github_link(&format!("github:example-org/widgets.js#42{suffix}")).as_deref(),
+            Some("https://github.com/example-org/widgets.js/issues/42")
+        );
+    }
+    for pointer in [
+        "github:example-org/widgets@abc",
+        "github:example-org/widgets#bad",
+        "echo:C0EXAMPLE01/record",
+        "github:missing-repo#42",
+    ] {
+        assert_eq!(github_link(pointer), None);
+    }
+}

@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::api::github;
 use crate::context::Context;
+use crate::context_source::{Scope, ScopeRef};
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta;
 use crate::eligibility::check::{
@@ -161,10 +162,14 @@ pub enum Command {
     },
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
-    /// Print what the tree's context source says about the subjects one window names.
+    /// Print context for exactly one window, thread or record.
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record"])))]
     Context {
-        /// The completed window's id.
-        window: String,
+        window: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        record: Option<String>,
         /// Send at most this many subjects (at most 30): what is left of a cycle's budget.
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
@@ -521,12 +526,17 @@ impl Command {
             } => Remote::MarkerPage { window, ends_at },
             Self::Context {
                 window,
+                thread,
+                record,
                 max_subjects,
                 seconds,
-            } => Remote::Context {
-                window,
-                limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
-            },
+            } => context_scope(window.as_deref(), thread.as_deref(), record.as_deref()).map_or(
+                Remote::Local,
+                |scope| Remote::Context {
+                    scope,
+                    limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
+                },
+            ),
             Self::Protocol => Remote::Protocol,
             // `--write` replaces the window's `delta.json`, `delta.md` and
             // `open-snapshot.json`, which the fetch job owns.
@@ -570,10 +580,9 @@ pub enum Remote<'a> {
     MarkerAdvance { window: &'a str },
     /// `marker page`: `/v1/marker/page`, under the server's write lease.
     MarkerPage { window: &'a str, ends_at: &'a str },
-    /// `context`: `GET /v1/windows/{id}/context`, which only the callers the tree's
-    /// `[context_source]` names may read.
+    /// Context scoped to a window, thread or record, restricted to the tree's callers.
     Context {
-        window: &'a str,
+        scope: ScopeRef<'a>,
         limits: crate::context_source::Limits,
     },
     /// `protocol`: the client's own protocol version, and `GET /v1/protocol` for the server's,
@@ -883,23 +892,19 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         } => run_delta(run, window.as_deref(), *write, *threads),
         Command::Cursor { command } => run_cursor(run, command),
         Command::Pending { limit, threads } => run_pending(run, *limit, *threads),
-        Command::Thread { pointers, records } => {
-            let payload = ThreadPayload {
-                threads: thread::inspect(run.context, pointers, records)?,
-            };
-            run.emit("thread", &payload, |payload, out| {
-                thread::print(&payload.threads, out)
-            })?;
-            Ok(Outcome::Pass)
-        }
+        Command::Thread { pointers, records } => run_thread(run, pointers, records),
         Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
             window,
+            thread,
+            record,
             max_subjects,
             seconds,
         } => run_context(
             run,
-            window,
+            &context_scope(window.as_deref(), thread.as_deref(), record.as_deref())
+                .context("context needs one window, thread or record")?
+                .to_owned_scope(),
             crate::context_source::Limits::capped(*max_subjects, *seconds),
         ),
         Command::Marker { command } => run_marker(run, command),
@@ -1277,15 +1282,25 @@ fn run_cursor(run: &mut Run<'_, '_>, command: &CursorCommand) -> Result<Outcome>
     Ok(Outcome::Pass)
 }
 
-/// `ctx context <window>` on a tree of this machine's own: the context source runs here, as
-/// the server would run it. A tree with none answers an empty list.
+fn context_scope<'a>(
+    window: Option<&'a str>,
+    thread: Option<&'a str>,
+    record: Option<&'a str>,
+) -> Option<ScopeRef<'a>> {
+    window
+        .map(ScopeRef::Window)
+        .or_else(|| thread.map(ScopeRef::Thread))
+        .or_else(|| record.map(ScopeRef::Record))
+}
+
+/// Runs the context source locally for the selected scope.
 fn run_context(
     run: &mut Run<'_, '_>,
-    window: &str,
+    scope: &Scope,
     limits: crate::context_source::Limits,
 ) -> Result<Outcome> {
-    let payload = crate::context_source::prepare(run.context, window, limits)?.map_or_else(
-        || crate::context_source::WindowContext::empty(window),
+    let payload = crate::context_source::prepare_scope(run.context, scope, limits)?.map_or_else(
+        || crate::context_source::WindowContext::empty(&scope.label()),
         crate::context_source::read,
     );
     run.emit("context", &payload, crate::context_source::print)?;
@@ -1619,6 +1634,16 @@ fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Re
     let payload = OpenPayload { items };
     run.emit("open", &payload, |payload, out| {
         open::print(&payload.items, out)
+    })?;
+    Ok(Outcome::Pass)
+}
+
+fn run_thread(run: &mut Run<'_, '_>, pointers: &[String], records: &[String]) -> Result<Outcome> {
+    let payload = ThreadPayload {
+        threads: thread::inspect(run.context, pointers, records)?,
+    };
+    run.emit("thread", &payload, |payload, out| {
+        thread::print(&payload.threads, out)
     })?;
     Ok(Outcome::Pass)
 }

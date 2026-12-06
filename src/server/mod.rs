@@ -1066,6 +1066,7 @@ fn router(shared: Arc<Shared>, identity: Identity) -> Router {
         .route(protocol::MARKER_ROUTE, post(write::marker_advance))
         .route(protocol::PAGE_ROUTE, post(write::marker_page))
         .route(protocol::CONTEXT_ROUTE, get(context::window_context))
+        .route(protocol::SCOPED_CONTEXT_ROUTE, get(context::scoped_context))
         .with_state(Listener {
             shared: Arc::clone(&shared),
             identity,

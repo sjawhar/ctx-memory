@@ -1,12 +1,12 @@
 //! The context source: an optional program that says what a system the graph does not ingest,
-//! such as an issue tracker, knows about the subjects one window names.
+//! such as an issue tracker, knows about the subjects a window, thread or record names.
 //!
 //! `[context_source]` in `ctx.toml` names the program. It gets one JSON request on standard
 //! input, `{"window": <id>, "subjects": [<subject>…]}`, and answers on standard output with
 //! `{"items": [{"ref", "title", "status", "updated_at", "links"}…], "unavailable": <reason>}`.
 //! A subject is a key the configured pattern matches or a web address under a configured
-//! prefix, found in the window's messages and in the `tracked_by` of every open record. Of a
-//! window worked in pages, only the messages of the page `ctx pending` lists are read.
+//! prefix. A window uses its listed messages and every open record's `tracked_by`; a thread
+//! or record uses only its own messages and citations.
 //!
 //! What it answers reaches an agent that reads text outside parties wrote, so every field is
 //! cut and cleaned here, whatever the program did: control characters go, a title is at most
@@ -26,12 +26,53 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ContextSourceConfig;
+use crate::delta::cited_pointers;
+use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::pointer::{is_web_address, Schemes};
 use crate::proc;
 use crate::redact::one_line;
+use crate::store::Store;
+use crate::thread::Citing;
+use crate::tree::Doc;
 use crate::tree::Tree;
 use crate::windows::{Window, WindowId};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Window(String),
+    Thread(String),
+    Record(String),
+}
+
+impl Scope {
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Window(window) => window.clone(),
+            Self::Thread(key) => format!("thread:{key}"),
+            Self::Record(path) => format!("record:{path}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeRef<'a> {
+    Window(&'a str),
+    Thread(&'a str),
+    Record(&'a str),
+}
+
+impl ScopeRef<'_> {
+    #[must_use]
+    pub fn to_owned_scope(self) -> Scope {
+        match self {
+            Self::Window(window) => Scope::Window(window.to_owned()),
+            Self::Thread(key) => Scope::Thread(key.to_owned()),
+            Self::Record(path) => Scope::Record(path.to_owned()),
+        }
+    }
+}
 
 /// The most seconds one run of the program may take, and the default.
 pub const TOTAL_SECONDS: u64 = 60;
@@ -172,12 +213,12 @@ pub fn validate(config: &ContextSourceConfig) -> Result<()> {
     Ok(())
 }
 
-/// Why a window's context cannot be asked for: the caller named it wrongly, or it is not there.
+/// Why the requested context scope is malformed or absent from the stored data.
 #[derive(Debug)]
 pub enum Refused {
-    /// Not a window id.
+    /// A malformed scope.
     Malformed(String),
-    /// No completed window by that id.
+    /// A scope that does not exist in the stored data.
     Missing(String),
 }
 
@@ -272,6 +313,135 @@ pub fn prepare(
     }))
 }
 
+/// Prepares context from a window, an eligible stored thread, or a record and its threads.
+///
+/// # Errors
+///
+/// Returns an error for a malformed scope or when its records cannot be read.
+pub fn prepare_scope(
+    context: &crate::context::Context,
+    scope: &Scope,
+    limits: Limits,
+) -> Result<Option<Prepared>> {
+    if let Scope::Window(window) = scope {
+        return prepare(context, window, limits);
+    }
+    let Some(config) = context.config.context_source.clone() else {
+        return Ok(None);
+    };
+    let schemes = crate::source::configured_schemes(&context.config.sources)?;
+    let store = Store::load(context.data()?, context.state()?)?;
+    let eligibility = Eligibility::configured(&context.config)?;
+    let citing = Citing::build(&context.tree, &schemes, &store)?;
+    let pattern = config
+        .key_pattern
+        .as_deref()
+        .map(Regex::new)
+        .transpose()
+        .context("key_pattern")?;
+    let mut found = Found::default();
+    match scope {
+        Scope::Thread(pointer) => {
+            let pointer = schemes.parse(pointer).ok_or_else(|| {
+                Refused::Malformed(format!("invalid or unregistered pointer: {pointer}"))
+            })?;
+            let pointer = pointer.to_string();
+            let key = store
+                .thread_key_of(&pointer)?
+                .unwrap_or_else(|| crate::thread::key(&pointer, None));
+            scan_thread(
+                &mut found,
+                &key,
+                &store,
+                &eligibility,
+                pattern.as_ref(),
+                &config,
+            )?;
+            for path in citing.records(&key) {
+                if let Some(document) = context
+                    .tree
+                    .docs
+                    .iter()
+                    .find(|document| document.rel.to_string_lossy() == path)
+                {
+                    found.document(document, &schemes, pattern.as_ref(), &config);
+                }
+            }
+        }
+        Scope::Record(path) => {
+            let document = context
+                .tree
+                .docs
+                .iter()
+                .find(|document| document.rel.to_string_lossy() == path.as_str())
+                .ok_or_else(|| Refused::Missing(format!("record {path} does not exist")))?;
+            found.document(document, &schemes, pattern.as_ref(), &config);
+            for key in citing.keys_of(path) {
+                scan_thread(
+                    &mut found,
+                    &key,
+                    &store,
+                    &eligibility,
+                    pattern.as_ref(),
+                    &config,
+                )?;
+            }
+        }
+        Scope::Window(_) => {}
+    }
+    found.subjects.truncate(limits.max_subjects);
+    let seconds = config
+        .timeout_secs
+        .unwrap_or(TOTAL_SECONDS)
+        .min(limits.seconds)
+        .min(TOTAL_SECONDS);
+    Ok(Some(Prepared {
+        window: scope.label(),
+        config,
+        subjects: found.subjects,
+        schemes,
+        seconds,
+    }))
+}
+
+fn scan_thread(
+    found: &mut Found,
+    key: &str,
+    store: &Store,
+    eligibility: &Eligibility,
+    pattern: Option<&Regex>,
+    config: &ContextSourceConfig,
+) -> Result<()> {
+    for record in store.thread_records(key)? {
+        if eligibility.admits(&record) {
+            for text in [
+                Some(record.text.as_str()),
+                record.title.as_deref(),
+                record.url.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                found.scan(text, pattern, &config.link_prefixes);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The web issue URL of a GitHub item pointer, including a comment or review pointer.
+#[must_use]
+pub fn github_link(pointer: &str) -> Option<String> {
+    let (repository, suffix) = pointer.strip_prefix("github:")?.split_once('#')?;
+    let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
+    let number = suffix.get(..digits)?;
+    let (owner, repo) = repository.split_once('/')?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') || number.is_empty() {
+        return None;
+    }
+    Some(format!("https://github.com/{repository}/issues/{number}"))
+}
+
 /// The subjects of one window: what the key pattern matches and the web addresses under a link
 /// prefix, in the window's messages (less those the deployment excludes, and, when `only` names
 /// the messages of the page an answer lists, less every other) and then in the `tracked_by` of
@@ -330,6 +500,27 @@ struct Found {
 }
 
 impl Found {
+    fn document(
+        &mut self,
+        document: &Doc,
+        schemes: &Schemes,
+        pattern: Option<&Regex>,
+        config: &ContextSourceConfig,
+    ) {
+        self.scan(&document.raw, pattern, &config.link_prefixes);
+        for pointer in cited_pointers(document, schemes) {
+            if let Some(link) = github_link(&pointer) {
+                if config
+                    .link_prefixes
+                    .iter()
+                    .any(|prefix| link.starts_with(prefix))
+                {
+                    self.add(&link);
+                }
+            }
+        }
+    }
+
     fn scan(&mut self, text: &str, pattern: Option<&Regex>, prefixes: &[String]) {
         if !prefixes.is_empty() {
             for word in text.split(|c: char| {

@@ -305,7 +305,7 @@ impl Client {
         Ok(answer.page)
     }
 
-    /// Reads what the server's context source says about one window.
+    /// Reads what the server's context source says about one window, thread or record.
     ///
     /// # Errors
     ///
@@ -314,17 +314,23 @@ impl Client {
     /// is no error: the answer says it is `unavailable`.
     pub fn context(
         &self,
-        window: &str,
+        scope: crate::context_source::ScopeRef<'_>,
         limits: crate::context_source::Limits,
     ) -> Result<crate::context_source::WindowContext> {
-        let path = format!(
-            "{}?max_subjects={}&seconds={}",
-            protocol::context_path(window),
-            limits.max_subjects,
-            limits.seconds
-        );
-        let response = self
-            .get(&path)
+        let path = match scope {
+            crate::context_source::ScopeRef::Window(window) => protocol::context_path(window),
+            _ => protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+        };
+        let request = self.get(&path).query(&[
+            ("max_subjects", limits.max_subjects.to_string()),
+            ("seconds", limits.seconds.to_string()),
+        ]);
+        let request = match scope {
+            crate::context_source::ScopeRef::Thread(key) => request.query(&[("thread", key)]),
+            crate::context_source::ScopeRef::Record(path) => request.query(&[("record", path)]),
+            crate::context_source::ScopeRef::Window(_) => request,
+        };
+        let response = request
             .send()
             .with_context(|| format!("asking {}{path}", self.base))?;
         let status = response.status();
@@ -587,8 +593,8 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
             let page = client()?.marker_page(window, ends_at, &session)?;
             report_marker_page(&page, cli.json, sink).map(Some)
         }
-        Remote::Context { window, limits } => {
-            let answer = client()?.context(window, limits)?;
+        Remote::Context { scope, limits } => {
+            let answer = client()?.context(scope, limits)?;
             output::emit(
                 sink,
                 cli.json,
