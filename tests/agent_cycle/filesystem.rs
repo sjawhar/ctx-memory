@@ -203,6 +203,7 @@ impl CycleRig {
             .env("ANTHROPIC_API_KEY", "not-a-key")
             .env("CTX_EXECUTION", "ctx-agent-test-1")
             .env_remove("CLOUD_RUN_EXECUTION")
+            .env_remove("CLOUD_RUN_TASK_ATTEMPT")
             .env_remove("CLOUD_RUN_JOB")
             .env_remove("CTX_LEASE_BUCKET")
             .env_remove("CTX_RUN_CYCLE_LEASED")
@@ -872,7 +873,7 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
         "the fresh session does not start on the retry's reason alone"
     );
     ensure!(
-        has("-retry\"") && has("session_dir=\"$CTX_DATA_DIR/agent-sessions/$execution-retry\""),
+        has("-retry\"") && has("session_dir=\"$CTX_DATA_DIR/agent-sessions/$run_name-retry\""),
         "the retry does not open its own transcript directory"
     );
     Ok(())
@@ -1508,9 +1509,9 @@ fn the_cycle_takes_its_execution_name_from_ctx_execution_else_cloud_run() -> Res
             }
             Ok((output, named))
         };
-    // The longest name a session id still fits with `-retry`, and one of every kind of character
-    // a name may hold, are taken as they are.
-    let longest = "a".repeat(122);
+    // The longest name a session id still fits with a later attempt's `.a99` and `-retry`, and one
+    // of every kind of character a name may hold, are taken as they are.
+    let longest = "a".repeat(118);
     let cases = [
         (Some("cycle-own"), Some("cycle-cloud-run"), "cycle-own"),
         (None, Some("cycle-fallback"), "cycle-fallback"),
@@ -1555,19 +1556,85 @@ fn the_cycle_takes_its_execution_name_from_ctx_execution_else_cloud_run() -> Res
     Ok(())
 }
 
+/// Cloud Run runs a failed execution's task again under the same execution name, as attempt 1, 2,
+/// … (`CLOUD_RUN_TASK_ATTEMPT`). Each attempt names its sessions, its transcripts and its
+/// requests apart from every other: the first attempt (0, or unset) with the execution's name, a
+/// later one N with `<execution>.a<N>`, which no other execution's name can be, since a name holds
+/// no `.`. An attempt that is not a whole number up to 99, written plainly, is refused.
+#[test]
+fn each_task_attempt_names_its_sessions_apart() -> Result<()> {
+    let rig = CycleRig::new("execution-attempt")?;
+    rig.pretend_root()?;
+    let calls = rig.record_sessions()?;
+    let sessions = rig.data.join("agent-sessions");
+    let longest = "a".repeat(118);
+    let longest_later = format!("{longest}.a99");
+    let mut result = Ok(());
+    for (name, attempt, expected) in [
+        ("cycle-1", None, "cycle-1"),
+        ("cycle-1", Some(""), "cycle-1"),
+        ("cycle-1", Some("0"), "cycle-1"),
+        ("cycle-1", Some("3"), "cycle-1.a3"),
+        (longest.as_str(), Some("99"), longest_later.as_str()),
+    ] {
+        let output = rig
+            .command()?
+            .env("CTX_EXECUTION", name)
+            .envs(attempt.map(|attempt| ("CLOUD_RUN_TASK_ATTEMPT", attempt)))
+            .output()
+            .context("running run-cycle.sh")?;
+        let named = std::fs::read_to_string(&calls).unwrap_or_default();
+        if calls.exists() {
+            std::fs::remove_file(&calls)?;
+        }
+        let checked = (|| -> Result<()> {
+            assert_refused(&rig, &output, "can write")?;
+            ensure!(
+                !named.is_empty() && named.lines().all(|session| session == expected),
+                "the cycle's requests named {named:?}, not {expected:?}"
+            );
+            ensure!(
+                sessions.join(expected).is_dir(),
+                "the cycle made no transcript directory named {expected:?}"
+            );
+            Ok(())
+        })()
+        .with_context(|| format!("CTX_EXECUTION={name:?} CLOUD_RUN_TASK_ATTEMPT={attempt:?}"));
+        result = result.and(checked);
+    }
+    for attempt in ["x", "-1", "100", "01", "1 ", "2.0"] {
+        let output = rig
+            .command()?
+            .env("CLOUD_RUN_TASK_ATTEMPT", attempt)
+            .output()
+            .context("running run-cycle.sh with a bad attempt")?;
+        let named = std::fs::read_to_string(&calls).unwrap_or_default();
+        result = result.and_then(|()| {
+            assert_refused(&rig, &output, "CLOUD_RUN_TASK_ATTEMPT")?;
+            ensure!(
+                named.is_empty(),
+                "a refused attempt still called ctx: {named:?}"
+            );
+            Ok(())
+        });
+    }
+    rig.remove()?;
+    result
+}
+
 /// The execution's name is a directory root makes and gives away on the share, and the session
 /// every request names, so it is one plain name: letters, digits, `_` and `-`, starting with a
-/// letter or digit, short enough that its retry's `-retry` still fits the 128 characters a
-/// session id may hold. The runner keeps `<name>.events.json` and `<name>.context.json` beside
-/// that directory and gives a retry `<name>-retry`, so a name holds no `.` and does not end in
-/// `-retry`: it would be another execution's file or retry. Anything else is refused before
-/// anything is touched, in one line, whatever the name holds.
+/// letter or digit, short enough that a later attempt's `.a99` and its retry's `-retry` still fit
+/// the 128 characters a session id may hold. The runner keeps `<name>.events.json` and
+/// `<name>.context.json` beside that directory and gives a retry `<name>-retry`, so a name holds
+/// no `.` and does not end in `-retry`: it would be another execution's file or retry. Anything
+/// else is refused before anything is touched, in one line, whatever the name holds.
 #[test]
 fn the_cycle_refuses_an_execution_name_that_is_not_one_plain_name() -> Result<()> {
     let rig = CycleRig::new("execution-name-bad")?;
     rig.pretend_root()?;
     let calls = rig.nothing_pending()?;
-    let long = "a".repeat(123);
+    let long = "a".repeat(119);
     let mut result = Ok(());
     for name in [
         "../escape",

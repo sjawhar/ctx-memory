@@ -94,9 +94,13 @@
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
 #                        as CTX_SESSION, every commit the session makes and every request this
 #                        execution sends the server: letters, digits, '_' and '-', starting with a
-#                        letter or digit, not ending in -retry, at most 122 characters. Unset or
+#                        letter or digit, not ending in -retry, at most 118 characters. Unset or
 #                        empty, the name is CLOUD_RUN_EXECUTION, which Cloud Run gives each
 #                        execution
+#   CLOUD_RUN_TASK_ATTEMPT
+#                        which attempt of the execution's task this is, 0 for the first, as Cloud
+#                        Run sets it; unset or empty is 0. A later attempt N names its sessions
+#                        "<execution>.a<N>…". A whole number from 0 to 99
 #   CTX_LEASE_BUCKET     the Cloud Storage bucket of the run's lease (`ctx lease run`). Optional
 #                        on a machine that runs one copy; on Cloud Run (CLOUD_RUN_JOB set) the
 #                        runner does not start without it
@@ -121,8 +125,7 @@ refuse() {
 # The execution's name is CTX_EXECUTION, which the deployment sets, or, where that is unset or
 # empty, CLOUD_RUN_EXECUTION, which Cloud Run sets. This script, as root, makes a directory of
 # that name on the share and hands it to the session, and every request carries it as the
-# session's id, so it is one plain name, and short enough that the retry's "<name>-retry" still
-# fits the 128 characters a session id may hold. Beside that directory this script keeps
+# session's id, so it is one plain name. Beside that directory this script keeps
 # "<name>.events.json" and "<name>.context.json", and a retry is "<name>-retry", so a name holds
 # no '.' and does not end in -retry: it would be another execution's file or retry.
 execution="${CTX_EXECUTION:-${CLOUD_RUN_EXECUTION:-}}"
@@ -134,8 +137,24 @@ case "$execution" in
 	refuse "CTX_EXECUTION (on Cloud Run, CLOUD_RUN_EXECUTION) must be one name of letters, digits, '_' and '-' that starts with a letter or digit and does not end in -retry: '$(printf %s "$execution" | tr -c 'A-Za-z0-9_-' '?')'"
 	;;
 esac
-[ "${#execution}" -le 122 ] ||
-	refuse "CTX_EXECUTION (on Cloud Run, CLOUD_RUN_EXECUTION) must be at most 122 characters, so its retry's name fits a session id: '$execution'"
+# Cloud Run runs a failed execution's task again under the same execution name, as task attempt
+# 1, 2, … (CLOUD_RUN_TASK_ATTEMPT; 0, or unset, for the first). Each attempt names what it keeps
+# on the share and what it sends apart from every other attempt, in run_name: the first attempt
+# with the execution's name, a later attempt N with "<name>.a<N>", which no execution's name can
+# be, since a name holds no '.'. So no attempt meets an earlier one's transcript, capture, status,
+# end or termination marker, or result at its own sessions' names. Its sessions are run_name
+# (a cycle's or a pass's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker)
+# and run_name.r<R>x[r] (a cross-thread step), the names contract.jq's session_name takes; the
+# longest, "<name>.a99-retry", fits the 128 characters a session id may hold.
+task_attempt="${CLOUD_RUN_TASK_ATTEMPT:-0}"
+case "$task_attempt" in
+[0-9] | [1-9][0-9]) ;;
+*) refuse "CLOUD_RUN_TASK_ATTEMPT must be a whole number from 0 to 99, written without a leading zero: '$(printf %s "$task_attempt" | tr -c '0-9' '?')'" ;;
+esac
+[ "${#execution}" -le 118 ] ||
+	refuse "CTX_EXECUTION (on Cloud Run, CLOUD_RUN_EXECUTION) must be at most 118 characters, so a later attempt's retry's name fits a session id: '$execution'"
+run_name="$execution"
+[ "$task_attempt" -eq 0 ] || run_name="$execution.a$task_attempt"
 # The window cap is optional, and a positive whole number when it is set: 0, and any leading-zero
 # spelling of it such as 00, hands the session a cycle with nothing to handle (the `ctx` CLI reads
 # `00` as zero), and a cycle with no cap is spelled by leaving it unset.
@@ -350,11 +369,11 @@ done
 # last write, names its session in the server's request log, and every record the session writes
 # is committed with a `Session:` trailer; ctx takes both from CTX_SESSION. Without it they would
 # carry omp's own session id or the user, and a request or a record could not be traced back to
-# the session that sent it, whose JSONL is under the execution's name. The runner's own requests
-# carry the execution's name; each session's, its own (start_session), which start_session sets in
+# the session that sent it, whose JSONL is under the run's name. The runner's own requests carry
+# the run's name, run_name; each session's, its own (start_session), which start_session sets in
 # the session's subshell alone.
 # shellcheck disable=SC2031
-export CTX_SESSION="$execution"
+export CTX_SESSION="$run_name"
 
 # The server answers a cheap read, quickly, before anything else here runs. A copy that has
 # just started can hold its tree for minutes: the deployment's held it for 157 s on 2026-11-01
@@ -493,7 +512,7 @@ fi
 # maintenance pass whose session is refused starts a second one in its own directory; that refused
 # attempt is sealed before the retry starts (below), and this trap seals the directory of
 # whichever attempt is current when the script exits.
-session_dir="$CTX_DATA_DIR/agent-sessions/$execution"
+session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
 running_sessions=
 running_summaries=
@@ -818,7 +837,7 @@ nonce="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 # this file, which root writes beside the transcript directories, closed to the session's writes,
 # and the prompt names as quoted material. A read that fails leaves `unavailable` in the file, and
 # the cycle goes on without context: context is optional, and the cycle never fails for it.
-context_file="$CTX_DATA_DIR/agent-sessions/$execution.context.json"
+context_file="$CTX_DATA_DIR/agent-sessions/$run_name.context.json"
 # The cycle's bounds for context, across all its windows and both of its sessions together: the
 # context source's time, the subjects sent to it, and the size of each file. A read gets what is
 # left of the first two, and a window past either gets `unavailable`. The budget is set once
@@ -1060,7 +1079,7 @@ if [ -n "$retry_reason" ]; then
 	if ! seal_session "$session_dir"; then
 		refuse "could not seal $session_dir"
 	fi
-	session_dir="$CTX_DATA_DIR/agent-sessions/$execution-retry"
+	session_dir="$CTX_DATA_DIR/agent-sessions/$run_name-retry"
 	# The retry's requests, records and ledger lines carry its own transcript's name, so each
 	# traces back to the session that sent it: start_session gives the session that name in
 	# CTX_SESSION, and pass_listed_windows writes its ledger lines under it.
@@ -1091,7 +1110,7 @@ if [ -n "$retry_reason" ]; then
 	# read's status.
 	retry_ready=1
 	if [ -z "$pass" ]; then
-		context_file="$CTX_DATA_DIR/agent-sessions/$execution-retry.context.json"
+		context_file="$CTX_DATA_DIR/agent-sessions/$run_name-retry.context.json"
 		refuse_unreadable_windows "$marker_window"
 		if pending="$(ctx pending --json ${CTX_CYCLE_MAX_WINDOWS:+--limit "$CTX_CYCLE_MAX_WINDOWS"})"; then
 			validate_pending "$pending"

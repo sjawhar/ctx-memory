@@ -5,8 +5,9 @@
 # in one cross-thread session, and moves the marker past the windows whose every thread is done;
 # replay and release run the same state and ledger rules. It starts and judges sessions with
 # sessions.sh and writes the ledger and moves the marker with ledger.sh. The settings and state it
-# reads beyond its own (runner_lib, execution, nonce, pending) are the entrypoint's, set before it
+# reads beyond its own (runner_lib, run_name, nonce, pending) are the entrypoint's, set before it
 # calls these functions, which a check of this file alone cannot see; so it leaves SC2154 out.
+# Its sessions are named after the run: run_name.r<R>w<K> and run_name.r<R>x[r].
 
 # A thread run's limits, in minutes unless named otherwise: the whole run, a worker session at
 # most, the time kept back for the cross-thread step, the least a new round's workers need, the
@@ -305,7 +306,7 @@ run_thread_round() {
 	round_context_seconds_left=300
 	worker_index=1
 	while [ "$worker_index" -le "$(printf '%s' "$assignments" | jq length)" ]; do
-		worker_dir="$CTX_DATA_DIR/agent-sessions/$execution.r${round}w$worker_index"
+		worker_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}w$worker_index"
 		printf '%s' "$assignments" | jq -c --argjson index "$((worker_index-1))" --argjson replay "${replay_mode:-false}" '{replay:$replay,threads:.[$index]}' >"$worker_dir.threads.json"
 		chown 0:0 "$worker_dir.threads.json"
 		chmod 0644 "$worker_dir.threads.json"
@@ -506,7 +507,7 @@ sweep_findings() {
 
 run_cross_thread() {
 	acknowledged_notes='[]'
-	cross_dir="$CTX_DATA_DIR/agent-sessions/$execution.r${round}x"
+	cross_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}x"
 	cross_rules="$(ctx rules --json)" || return 1
 	cycle_log="$(printf '%s' "$cross_rules" | jq -c '.data.cycle_log//null')" || return 1
 	if [ "${replay_mode:-false}" = true ] ||
@@ -615,7 +616,7 @@ release_thread() {
 	released_result="$(printf '%s' "$released" | jq -c -L "$runner_lib" --arg reason "$2" '
 		include "contract";
 		{done:[{thread:.thread_key,dispositions:[{reason:released_reason($reason),pointers:.new_pointers}]}]}')"
-	write_dispositions threads "$execution" "$(thread_dispositions "$pending" "$released_result")"
+	write_dispositions threads "$run_name" "$(thread_dispositions "$pending" "$released_result")"
 	save_thread_state
 	echo "run-cycle: released thread $1 as $2; the next cycle may pass its window"
 }

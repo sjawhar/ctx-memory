@@ -346,8 +346,9 @@ CTX_DATA_DIR="$VERDICT_DIR/data"
 runner_lib='{runner_lib}'
 ledger_dir="$CTX_DATA_DIR/dispositions"
 execution=ctx-agent-test-1
-CTX_SESSION="$execution"
-session_dir="$CTX_DATA_DIR/agent-sessions/$execution"
+run_name="$execution"
+CTX_SESSION="$run_name"
+session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
 nonce=0123456789abcdef0123456789abcdef
 prompt='The prompt the script sets before its mode selection.'

@@ -5,9 +5,21 @@ fail() { echo "thread-report: $*" >&2; exit 1; }
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || fail 'usage: thread-report.sh <sessions_dir> [<execution>]'
 dir="$1"
 execution="${2-}"
-if [ -n "$execution" ]; then set -- "$dir"/"$execution".*.result.json; else set -- "$dir"/*.result.json; fi
-[ -f "$1" ] || fail "no session results in $dir for '$execution'"
-results="$(jq -sc 'if length>0 and all(.[]; (.threads|type)=="array" and (.started|type)=="number" and (.ended|type)=="number" and .ended>=.started and (.turns|type)=="number" and ((.cost|type)=="number" or .cost==null)) then . else error("invalid session results") end' "$@")" || fail 'could not read session results'
+# With an execution, its sessions' results in every task attempt of it, as the runner's
+# contract.jq names them (session_name), and no other execution's. The library is the directory
+# lib beside this script, as beside run-cycle.sh.
+case "$0" in
+*/*) library="${0%/*}/lib" ;;
+*) library=lib ;;
+esac
+set -- "$dir"/*.result.json
+results='[]'
+if [ -f "$1" ]; then
+    results="$(jq -sc -L "$library" --arg execution "$execution" 'include "contract";
+        map(select($execution == "" or (.session | session_name($execution))))' "$@")" || fail 'could not read session results'
+fi
+[ "$results" != '[]' ] || fail "no session results in $dir for '$execution'"
+results="$(printf '%s' "$results" | jq -c 'if all(.[]; (.threads|type)=="array" and (.started|type)=="number" and (.ended|type)=="number" and .ended>=.started and (.turns|type)=="number" and ((.cost|type)=="number" or .cost==null)) then . else error("invalid session results") end')" || fail 'could not read session results'
 missing="$(printf '%s' "$results" | jq -r '.[]|select(.cost==null)|if (.threads|length)>0 then .threads[] else "<no threads in session \(.session)>" end')"
 if [ -n "$missing" ]; then
     printf '%s\n' "$missing" | while IFS= read -r key; do echo "thread-report: no cost for thread $key" >&2; done
