@@ -13,7 +13,7 @@ use crate::source::{
 };
 
 use super::super::content_net::{self, Hit};
-use super::api::{DriveApi, Permissions};
+use super::api::{Corpus, DriveApi, Permissions};
 use super::records::{file_timestamp, record_from_file, required_file_string, Bounds, Place, Read};
 use super::DriveConfig;
 
@@ -30,6 +30,11 @@ const REFERENCE_MIMES: [&str; 2] = [
 /// several runs, a page at a time: the cursor names the page the next run starts at.
 pub(super) const MAX_CHANGED_FILES: usize = 500;
 
+/// The stream one shared drive is read on, so each drive keeps its own changes cursor.
+pub(super) fn shared_stream(drive: &str) -> String {
+    format!("shared-drive:{drive}")
+}
+
 fn fetch_streams(config: &DriveConfig) -> Vec<String> {
     let mut streams = Vec::new();
     if config.changes {
@@ -38,6 +43,12 @@ fn fetch_streams(config: &DriveConfig) -> Vec<String> {
     if config.meet {
         streams.push(STREAM_MEET.to_owned());
     }
+    streams.extend(
+        config
+            .shared_drives
+            .iter()
+            .map(|drive| shared_stream(drive)),
+    );
     streams
 }
 
@@ -246,7 +257,11 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
         _ => BTreeSet::new(),
     };
     if config.changes {
-        let collected = collect_changes(request, config, api, &covered);
+        let feed = Feed {
+            corpus: Corpus::User,
+            stream: STREAM_CHANGES,
+        };
+        let collected = collect_changes(request, config, api, &covered, feed);
         super::emit_stream(
             STREAM_CHANGES,
             collected.map(|c| (c.warnings, c.records, c.cursor)),
@@ -260,20 +275,42 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
             sink,
         )?;
     }
+    for drive in &config.shared_drives {
+        let stream = shared_stream(drive);
+        let feed = Feed {
+            corpus: Corpus::Drive(drive),
+            stream: &stream,
+        };
+        let collected = collect_changes(request, config, api, &covered, feed);
+        super::emit_stream(
+            &stream,
+            collected.map(|c| (c.warnings, c.records, c.cursor)),
+            sink,
+        )?;
+    }
     Ok(())
 }
 
-/// Follows the changes feed when the cursor is a changes token, or lists by time when it names a
-/// time or this is the first fetch.
+/// Which body of files one changes stream reads, and the stream it is read on: the user's own
+/// corpus on `drive`, and one shared drive on its own stream.
+#[derive(Clone, Copy)]
+struct Feed<'a> {
+    corpus: Corpus<'a>,
+    stream: &'a str,
+}
+
+/// Follows the feed's changes when its cursor is a changes token, or lists by time when it
+/// names a time or this is the feed's first fetch.
 fn collect_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
     covered: &BTreeSet<String>,
+    feed: Feed<'_>,
 ) -> Result<Collected> {
-    let Some(cursor) = request.cursors.get(STREAM_CHANGES).map(String::as_str) else {
+    let Some(cursor) = request.cursors.get(feed.stream).map(String::as_str) else {
         let start = window_start(None, request.window_end, request.backfill_hours)?;
-        return list_changes(request, config, api, covered, start, None);
+        return list_changes(request, config, api, covered, feed, start, None);
     };
     if let Some(slice) = SliceCursor::parse(cursor) {
         return list_changes(
@@ -281,6 +318,7 @@ fn collect_changes<C: DriveApi + ?Sized>(
             config,
             api,
             covered,
+            feed,
             slice.through,
             Some(slice.token),
         );
@@ -288,14 +326,16 @@ fn collect_changes<C: DriveApi + ?Sized>(
     let (token, stored_through) = match TokenCursor::parse(cursor) {
         // A bare time, which an earlier build wrote, carries no token yet.
         TokenCursor::Time(time) => {
-            return list_changes(request, config, api, covered, time, None);
+            return list_changes(request, config, api, covered, feed, time, None);
         }
         TokenCursor::Token {
             token,
             stored_through,
         } => (token, stored_through),
     };
-    if let Some(collected) = follow_changes(request, config, api, covered, token, stored_through)? {
+    if let Some(collected) =
+        follow_changes(request, config, api, covered, feed, token, stored_through)?
+    {
         return Ok(collected);
     }
     // Drive refused the token, so the feed it opened is gone. Only the time the cursor carries
@@ -306,7 +346,7 @@ fn collect_changes<C: DriveApi + ?Sized>(
             "Drive refused changes token {token}, and the cursor names no time through which Drive is stored; set the cursor to the RFC 3339 time to list from"
         );
     };
-    let mut collected = list_changes(request, config, api, covered, stored_through, None)?;
+    let mut collected = list_changes(request, config, api, covered, feed, stored_through, None)?;
     collected.warnings.insert(
         0,
         format!(
@@ -331,6 +371,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
     config: &DriveConfig,
     api: &C,
     covered: &BTreeSet<String>,
+    feed: Feed<'_>,
     token: &str,
     stored_through: Option<DateTime<Utc>>,
 ) -> Result<Option<Collected>> {
@@ -344,7 +385,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
     let mut page_token = token.to_owned();
     let mut read = 0_usize;
     loop {
-        let Some(page) = api.changes(&page_token)? else {
+        let Some(page) = api.changes(feed.corpus, &page_token)? else {
             if page_token == token {
                 return Ok(None);
             }
@@ -353,14 +394,17 @@ fn follow_changes<C: DriveApi + ?Sized>(
         let bounds = Bounds::read_now(request.window_end);
         let mut held = 0_usize;
         for file in &page.files {
-            if is_reference(file) || has_parent_in(file, covered) {
+            if is_reference(file)
+                || has_parent_in(file, covered)
+                || left_to_its_drive(file, config, feed.corpus)
+            {
                 continue;
             }
             if bounds.place(file_timestamp(file, "modifiedTime")?) == Place::After {
                 held += 1;
                 continue;
             }
-            collected.read(file, STREAM_CHANGES, request, api, config, bounds)?;
+            collected.read(file, feed.stream, request, api, config, bounds)?;
             read += 1;
         }
         if held > 0 {
@@ -408,13 +452,14 @@ fn list_changes<C: DriveApi + ?Sized>(
     config: &DriveConfig,
     api: &C,
     covered: &BTreeSet<String>,
+    feed: Feed<'_>,
     start: DateTime<Utc>,
     carried: Option<&str>,
 ) -> Result<Collected> {
     let end = slice_end(start, request.window_end);
     let token = match carried {
         Some(carried) => carried.to_owned(),
-        None => api.start_page_token()?,
+        None => api.start_page_token(feed.corpus)?,
     };
     let mut collected = Collected::default();
     let files = if end < request.window_end {
@@ -424,15 +469,18 @@ fn list_changes<C: DriveApi + ?Sized>(
             end.to_rfc3339_opts(SecondsFormat::Secs, true)
         ));
         collected.cursor = slice_cursor(None, end, &token);
-        api.files(&window_query(start, end))?
+        api.files(feed.corpus, &window_query(start, end))?
     } else {
         collected.cursor = token_cursor(&token, request.window_end);
-        api.files(&since_query(start))?
+        api.files(feed.corpus, &since_query(start))?
     };
     let bounds = Bounds::read_now(request.window_end);
     let mut after_window = 0_usize;
     for file in &files {
-        if is_reference(file) || has_parent_in(file, covered) {
+        if is_reference(file)
+            || has_parent_in(file, covered)
+            || left_to_its_drive(file, config, feed.corpus)
+        {
             continue;
         }
         // Only the listing with no upper bound names such a file.
@@ -440,7 +488,7 @@ fn list_changes<C: DriveApi + ?Sized>(
             after_window += 1;
             continue;
         }
-        collected.read(file, STREAM_CHANGES, request, api, config, bounds)?;
+        collected.read(file, feed.stream, request, api, config, bounds)?;
     }
     if after_window > 0 {
         collected.warnings.push(format!(
@@ -471,10 +519,13 @@ fn collect_meet<C: DriveApi + ?Sized>(
         cursor: end.to_rfc3339_opts(SecondsFormat::Secs, true),
         ..Collected::default()
     };
-    let folders = api.files(&format!(
-        "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-        quoted(&config.meet_folder)
-    ))?;
+    let folders = api.files(
+        Corpus::User,
+        &format!(
+            "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+            quoted(&config.meet_folder)
+        ),
+    )?;
     if folders.is_empty() {
         // Nothing of this window was read, so the cursor must not move past it: a folder that
         // is missing because Drive answered thinly would otherwise cost the whole window.
@@ -492,11 +543,14 @@ fn collect_meet<C: DriveApi + ?Sized>(
     for folder in &folders {
         let id = required_file_string(folder, "id")?;
         collected.covered_parents.insert(id.to_owned());
-        let entries = api.files(&format!(
-            "'{}' in parents and {}",
-            quoted(id),
-            window_query(start, end)
-        ))?;
+        let entries = api.files(
+            Corpus::User,
+            &format!(
+                "'{}' in parents and {}",
+                quoted(id),
+                window_query(start, end)
+            ),
+        )?;
         let bounds = Bounds::read_now(request.window_end);
         for entry in &entries {
             if is_folder(entry) {
@@ -526,7 +580,10 @@ fn collect_meeting_folder<C: DriveApi + ?Sized>(
 ) -> Result<()> {
     let id = required_file_string(folder, "id")?;
     collected.covered_parents.insert(id.to_owned());
-    let files = api.files(&format!("'{}' in parents and trashed = false", quoted(id)))?;
+    let files = api.files(
+        Corpus::User,
+        &format!("'{}' in parents and trashed = false", quoted(id)),
+    )?;
     let bounds = Bounds::read_now(request.window_end);
     for file in &files {
         if is_reference(file) {
@@ -535,6 +592,21 @@ fn collect_meeting_folder<C: DriveApi + ?Sized>(
         collected.read(file, STREAM_MEET, request, api, config, bounds)?;
     }
     Ok(())
+}
+
+/// Whether the user's own feed leaves this file to the stream of the shared drive it is in,
+/// which the configuration follows: one file is read on one stream alone.
+fn left_to_its_drive(file: &Value, config: &DriveConfig, corpus: Corpus<'_>) -> bool {
+    corpus == Corpus::User
+        && file
+            .get("driveId")
+            .and_then(Value::as_str)
+            .is_some_and(|drive| {
+                config
+                    .shared_drives
+                    .iter()
+                    .any(|followed| followed == drive)
+            })
 }
 
 /// A folder or a shortcut points at content rather than holding it.

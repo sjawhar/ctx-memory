@@ -85,6 +85,10 @@ struct DriveConfig {
     /// Follow Meet transcripts and notes.
     #[serde(default = "enabled")]
     meet: bool,
+    /// Shared drives to follow, by id: each one is a stream of its own, read through that
+    /// drive's changes feed, and the `drive` stream leaves its files to it.
+    #[serde(default)]
+    shared_drives: Vec<String>,
     #[serde(default = "default_meet_folder")]
     meet_folder: String,
     #[serde(default = "default_export_bytes")]
@@ -140,6 +144,17 @@ fn parse_config(value: &Value) -> Result<DriveConfig> {
     }
     if config.max_export_bytes == 0 {
         bail!("Drive source max_export_bytes must be greater than zero");
+    }
+    for drive in &config.shared_drives {
+        let well_formed = !drive.is_empty()
+            && drive
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if !well_formed {
+            bail!(
+                "Drive source shared_drives holds {drive:?}, which is not a shared drive's id: an id is letters, digits, underscores and dashes, such as 0AExampleSharedDrive"
+            );
+        }
     }
     Ok(config)
 }

@@ -33,14 +33,21 @@ pub(super) enum Permissions {
     Refused,
 }
 
+/// Which body of files a call reads: everything the credential can see, or one shared drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Corpus<'a> {
+    User,
+    Drive(&'a str),
+}
+
 pub(super) trait DriveApi {
-    /// The changes token a first fetch starts from.
-    fn start_page_token(&self) -> Result<String>;
-    /// The page of changes `page_token` opens, and where the feed continues after it, or `None`
-    /// when Drive refuses the token.
-    fn changes(&self, page_token: &str) -> Result<Option<Changes>>;
-    /// Files matching a Drive query.
-    fn files(&self, query: &str) -> Result<Vec<Value>>;
+    /// The changes token a first fetch of `corpus` starts from.
+    fn start_page_token(&self, corpus: Corpus<'_>) -> Result<String>;
+    /// The page of `corpus`'s changes `page_token` opens, and where the feed continues after
+    /// it, or `None` when Drive refuses the token.
+    fn changes(&self, corpus: Corpus<'_>, page_token: &str) -> Result<Option<Changes>>;
+    /// Files of `corpus` matching a Drive query.
+    fn files(&self, corpus: Corpus<'_>, query: &str) -> Result<Vec<Value>>;
     /// The text export of one file, or Drive's refusal to make it.
     fn export(&self, id: &str, mime: &str, limit: usize) -> Result<Text>;
     /// The permissions on the file, or the shared drive, `id` names: what a listing leaves out
@@ -61,14 +68,17 @@ impl GoogleDriveApi {
 }
 
 impl DriveApi for GoogleDriveApi {
-    fn start_page_token(&self) -> Result<String> {
-        let response = self.google.get(
-            "drive/v3/changes/startPageToken",
-            &[
-                ("supportsAllDrives", "true".to_owned()),
-                ("includeItemsFromAllDrives", "true".to_owned()),
-            ],
-        )?;
+    fn start_page_token(&self, corpus: Corpus<'_>) -> Result<String> {
+        let mut parameters = vec![
+            ("supportsAllDrives", "true".to_owned()),
+            ("includeItemsFromAllDrives", "true".to_owned()),
+        ];
+        if let Corpus::Drive(drive) = corpus {
+            parameters.push(("driveId", drive.to_owned()));
+        }
+        let response = self
+            .google
+            .get("drive/v3/changes/startPageToken", &parameters)?;
         response
             .get("startPageToken")
             .and_then(Value::as_str)
@@ -77,18 +87,19 @@ impl DriveApi for GoogleDriveApi {
             .ok_or_else(|| anyhow!("the Drive changes start has no startPageToken"))
     }
 
-    fn changes(&self, page_token: &str) -> Result<Option<Changes>> {
-        let (status, page) = self.google.reply(
-            "drive/v3/changes",
-            &[
-                ("pageToken", page_token.to_owned()),
-                ("pageSize", google::page_size().to_string()),
-                ("fields", CHANGE_FIELDS.to_owned()),
-                ("includeRemoved", "false".to_owned()),
-                ("supportsAllDrives", "true".to_owned()),
-                ("includeItemsFromAllDrives", "true".to_owned()),
-            ],
-        )?;
+    fn changes(&self, corpus: Corpus<'_>, page_token: &str) -> Result<Option<Changes>> {
+        let mut parameters = vec![
+            ("pageToken", page_token.to_owned()),
+            ("pageSize", google::page_size().to_string()),
+            ("fields", CHANGE_FIELDS.to_owned()),
+            ("includeRemoved", "false".to_owned()),
+            ("supportsAllDrives", "true".to_owned()),
+            ("includeItemsFromAllDrives", "true".to_owned()),
+        ];
+        if let Corpus::Drive(drive) = corpus {
+            parameters.push(("driveId", drive.to_owned()));
+        }
+        let (status, page) = self.google.reply("drive/v3/changes", &parameters)?;
         // Drive answers a token it does not accept with 400 `invalid` at `pageToken`.
         if google::invalid_parameter(status, &page, "pageToken") {
             return Ok(None);
@@ -127,19 +138,24 @@ impl DriveApi for GoogleDriveApi {
         }))
     }
 
-    fn files(&self, query: &str) -> Result<Vec<Value>> {
-        let pages = self.google.paginate(
-            "drive/v3/files",
-            &[
-                ("q", query.to_owned()),
-                ("pageSize", google::page_size().to_string()),
-                ("fields", FILE_FIELDS.to_owned()),
-                ("supportsAllDrives", "true".to_owned()),
-                ("includeItemsFromAllDrives", "true".to_owned()),
-                ("corpora", "user".to_owned()),
-            ],
-            "files",
-        )?;
+    fn files(&self, corpus: Corpus<'_>, query: &str) -> Result<Vec<Value>> {
+        let mut parameters = vec![
+            ("q", query.to_owned()),
+            ("pageSize", google::page_size().to_string()),
+            ("fields", FILE_FIELDS.to_owned()),
+            ("supportsAllDrives", "true".to_owned()),
+            ("includeItemsFromAllDrives", "true".to_owned()),
+        ];
+        match corpus {
+            Corpus::User => parameters.push(("corpora", "user".to_owned())),
+            Corpus::Drive(drive) => {
+                parameters.push(("corpora", "drive".to_owned()));
+                parameters.push(("driveId", drive.to_owned()));
+            }
+        }
+        let pages = self
+            .google
+            .paginate("drive/v3/files", &parameters, "files")?;
         Ok(pages.items)
     }
 
