@@ -23,6 +23,7 @@ enum Readiness {
     PageDenied,
     OtherMintRefusal,
     RefreshedMintFallback,
+    PartialMintFallback,
 }
 
 fn check_run(name: &str, required: bool, at: &str) -> Value {
@@ -247,7 +248,10 @@ fn mint_readiness(api: &support::fake_http::FakeHttp, case: Readiness) -> Result
         json!({"metadata":"read", "contents":"read", "issues":"read", "pull_requests":"read"});
     let fallback = matches!(
         case,
-        Readiness::MintFallback | Readiness::MintFallbackDenied | Readiness::RefreshedMintFallback
+        Readiness::MintFallback
+            | Readiness::MintFallbackDenied
+            | Readiness::RefreshedMintFallback
+            | Readiness::PartialMintFallback
     );
     if !fallback {
         permissions.as_object_mut().context("permissions")?.extend([
@@ -255,11 +259,17 @@ fn mint_readiness(api: &support::fake_http::FakeHttp, case: Readiness) -> Result
             ("statuses".into(), json!("read")),
         ]);
     }
+    if matches!(case, Readiness::PartialMintFallback) {
+        permissions
+            .as_object_mut()
+            .context("permissions")?
+            .insert("checks".into(), json!("read"));
+    }
     let success = json!({"token":"ghs_fixture",
         "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
         "permissions": permissions});
     let refusal = json!({"message":"The permissions requested are not granted to this installation.",
-        "errors":[{"resource":"AccessToken", "field":"permissions[statuses]", "code":"invalid"}]});
+        "documentation_url":"https://docs.github.com/rest/apps/apps#create-an-installation-access-token-for-an-app"});
     if matches!(case, Readiness::RefreshedMintFallback) {
         let first = json!({"token":"ghs_fixture",
             "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(2)).to_rfc3339(),
@@ -275,7 +285,8 @@ fn mint_readiness(api: &support::fake_http::FakeHttp, case: Readiness) -> Result
         api.json(path, 201, &success.to_string())?;
     }
     if matches!(case, Readiness::OtherMintRefusal) {
-        api.json(path, 422, r#"{"message":"Validation Failed","errors":[{"field":"repositories","code":"invalid"}]}"#)?;
+        api.json(path, 422, &refusal.to_string())?;
+        api.then_json(path, 422, r#"{"message":"Validation Failed","errors":[{"field":"repositories","code":"invalid"}]}"#)?;
     }
     Ok(())
 }
@@ -340,7 +351,7 @@ fn the_real_cli_permission_refusal_falls_back_but_never_marks_ready() -> Result<
     let log = std::fs::read_to_string(fixture.path("out/fill-1.log"))?;
     assert_eq!(
         log.lines()
-            .filter(|l| l.contains("token mint lacks permissions: statuses"))
+            .filter(|l| l.contains("token mint lacks permissions: checks, statuses"))
             .count(),
         1,
         "{log}"
@@ -508,10 +519,10 @@ fn the_real_cli_unreadable_context_continuation_is_unknown() -> Result<()> {
 }
 
 #[test]
-fn the_real_cli_unrelated_mint_refusal_is_not_retried_with_fewer_permissions() -> Result<()> {
+fn the_real_cli_unrelated_base_mint_refusal_is_not_retried_again() -> Result<()> {
     let (_, output, api) = readiness_fill(Readiness::OtherMintRefusal)?;
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
-    assert_eq!(api.hits("/app/installations/1000002/access_tokens")?, 1);
+    assert_eq!(api.hits("/app/installations/1000002/access_tokens")?, 2);
     Ok(())
 }
 
@@ -532,10 +543,32 @@ fn the_real_cli_reports_a_permission_refusal_after_an_earlier_successful_mint() 
     );
     assert_eq!(
         log.lines()
-            .filter(|l| l.contains("token mint lacks permissions: statuses"))
+            .filter(|l| l.contains("token mint lacks permissions: checks, statuses"))
             .count(),
         1,
         "{log}"
     );
+    Ok(())
+}
+
+#[test]
+fn the_real_cli_reports_missing_optional_permissions_from_grants_not_error_text() -> Result<()> {
+    let (fixture, output, api) = readiness_fill(Readiness::PartialMintFallback)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert_eq!(api.hits("/app/installations/1000002/access_tokens")?, 2);
+    let log = std::fs::read_to_string(fixture.path("out/fill-1.log"))?;
+    let missing: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("token mint lacks permissions:"))
+        .collect();
+    assert_eq!(missing.len(), 1, "{log}");
+    assert!(
+        missing
+            .first()
+            .is_some_and(|line| line.ends_with("permissions: statuses")),
+        "{log}"
+    );
+    assert!(log.contains("\"checks\":\"read\""), "{log}");
+    assert!(!log.contains("ghs_fixture"), "{log}");
     Ok(())
 }

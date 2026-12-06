@@ -356,28 +356,15 @@ impl std::fmt::Display for Unauthorized {
 impl std::error::Error for Unauthorized {}
 
 #[derive(Debug)]
-struct PermissionRefusal(Vec<&'static str>);
+struct OptionalPermissionsRefused;
 
-impl std::fmt::Display for PermissionRefusal {
+impl std::fmt::Display for OptionalPermissionsRefused {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(out, "token permissions not granted: {}", self.0.join(", "))
+        out.write_str("token mint with optional permissions returned HTTP 422")
     }
 }
 
-impl std::error::Error for PermissionRefusal {}
-
-fn refused_permissions(detail: &str) -> Vec<&'static str> {
-    let words: BTreeSet<&str> = detail
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .collect();
-    if !words.contains("permissions") {
-        return Vec::new();
-    }
-    ["statuses", "checks"]
-        .into_iter()
-        .filter(|permission| words.contains(permission))
-        .collect()
-}
+impl std::error::Error for OptionalPermissionsRefused {}
 
 /// The GitHub App this program acts as.
 pub struct App {
@@ -505,13 +492,15 @@ impl App {
             );
             return Err(if throttled(status, &headers) {
                 refusal.context(Throttled)
+            } else if status == StatusCode::UNPROCESSABLE_ENTITY
+                && request
+                    .permissions
+                    .keys()
+                    .any(|name| matches!(name.as_str(), "checks" | "statuses"))
+            {
+                refusal.context(OptionalPermissionsRefused)
             } else {
-                let missing = refused_permissions(&detail);
-                if status == StatusCode::UNPROCESSABLE_ENTITY && !missing.is_empty() {
-                    refusal.context(PermissionRefusal(missing))
-                } else {
-                    refusal
-                }
+                refusal
             });
         }
         // The answer holds the token, so its refusal is built without serde's message.
@@ -694,14 +683,31 @@ impl GithubClient {
                         minted
                     }
                     Err(error) => {
-                        let Some(missing) = error.downcast_ref::<PermissionRefusal>() else {
+                        if !error.is::<OptionalPermissionsRefused>() {
                             return Err(error);
-                        };
+                        }
+                        let minted =
+                            app.installation_token(installation, &TokenRequest::base_read_only())?;
                         if reported_missing.borrow_mut().insert(installation) {
-                            eprintln!("github: installation {installation}: token mint lacks permissions: {}", missing.0.join(", "));
+                            let missing = minted.permissions.as_ref().map_or_else(
+                                || "unknown (response omitted permissions)".to_owned(),
+                                |granted| {
+                                    ["checks", "statuses"]
+                                        .into_iter()
+                                        .filter(|name| {
+                                            !matches!(
+                                                granted.get(*name).map(String::as_str),
+                                                Some("read" | "write" | "admin")
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                },
+                            );
+                            eprintln!("github: installation {installation}: token mint lacks permissions: {missing}");
                         }
                         limited.borrow_mut().insert(installation);
-                        app.installation_token(installation, &TokenRequest::base_read_only())?
+                        minted
                     }
                 };
                 if reported.borrow_mut().insert(installation) {
