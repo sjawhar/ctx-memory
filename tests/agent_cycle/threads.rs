@@ -190,18 +190,21 @@ impl Harness {
         std::fs::read_to_string(self.root.join("calls")).unwrap_or_default()
     }
 
-    pub(super) fn run(&self, body: &str) -> Result<Output> {
+    fn command(&self, body: &str) -> Result<Command> {
         let functions = FUNCTIONS
             .iter()
             .map(|name| script_function(name))
             .collect::<Result<Vec<_>>>()?
             .join("\n");
-        Command::new("sh")
-            .args(["-eu", "-c"])
+        let mut command = Command::new("sh");
+        command.args(["-eu", "-c"])
             .arg(format!("{functions}\n{THREAD_PRELUDE}\n{body}\n"))
-            .env("TEST_ROOT", &self.root)
-            .output()
-            .context("running thread runner functions")
+            .env("TEST_ROOT", &self.root);
+        Ok(command)
+    }
+
+    pub(super) fn run(&self, body: &str) -> Result<Output> {
+        self.command(body)?.output().context("running thread runner functions")
     }
 
     fn json(&self, body: &str) -> Result<Value> {
@@ -1242,5 +1245,58 @@ fn a_new_delivery_at_a_handled_pointer_reopens_its_thread_while_unchanged_eviden
     let state = h.get("data/agent-sessions/thread-state.json")?;
     assert!(state.pointer("/handled/A/delivered").and_then(Value::as_array).is_some_and(|v| v.contains(&json!({"pointer":"A/0","window":"w2","version":"edited"}))));
     assert!(!h.calls().contains("marker advance"));
+    Ok(())
+}
+
+#[test]
+fn interrupting_two_live_workers_waits_for_exit_and_reassigns_unfinished_threads_on_restart() -> Result<()> {
+    use crate::fixtures::write_executable;
+    use std::process::Stdio;
+    let h = Harness::new("thread-process-interruption")?;
+    h.put("pending", &answer(&[("w1",None)], &[thread("A",1,&["w1"]),thread("B",1,&["w1"])]))?;
+    let bin = h.root.join("bin");
+    std::fs::create_dir(&bin)?;
+    write_executable(&bin.join("setpriv"), "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n")?;
+    write_executable(&bin.join("omp"), r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+trap 'touch "$dir.exited"; exit 143' TERM INT HUP
+echo "$$" > "$dir.live"
+while [ ! -f "$TEST_ROOT/release" ]; do sleep 0.02; done
+result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
+jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}]}}'
+touch "$dir.exited"
+"#)?;
+    let definitions = ["start_session","wait_sessions","terminate_sessions","seal_session","seal_opened_sessions","summarize_events"]
+        .iter().map(|n| script_function(n)).collect::<Result<Vec<_>>>()?.join("\n");
+    let body = format!("{definitions}\nagent_group=0\nrunner_root=\"$TEST_ROOT\"\nCTX_MODEL=example/model\nCTX_THREADS_PER_SESSION=1\nrun_threads");
+    let mut command = h.command(&body)?;
+    command.env("PATH",format!("{}:{}",bin.display(),std::env::var("PATH")?))
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = command.spawn()?;
+    let deadline = std::time::Instant::now()+std::time::Duration::from_secs(15);
+    while !(1..=2).all(|n| h.root.join(format!("data/agent-sessions/trial-test.r1w{n}.live")).exists()) {
+        ensure!(std::time::Instant::now()<deadline,"workers did not rendezvous");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    ensure!(Command::new("kill").args(["-TERM",&child.id().to_string()]).status()?.success());
+    let out = child.wait_with_output()?;
+    assert!(!out.status.success(), "{}",String::from_utf8_lossy(&out.stderr));
+    for n in 1..=2 {
+        let dir=h.root.join(format!("data/agent-sessions/trial-test.r1w{n}"));
+        assert!(dir.with_extension(format!("r1w{n}.exited")).exists() || std::path::PathBuf::from(format!("{}.exited",dir.display())).exists());
+        assert!(dir.join("events.jsonl").exists(),"session was not sealed after exit");
+        let pid=std::fs::read_to_string(format!("{}.live",dir.display()))?;
+        assert!(!Command::new("kill").args(["-0",pid.trim()]).stderr(Stdio::null()).status()?.success(),"worker still lives after sealing");
+    }
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(h.get("data/agent-sessions/thread-state.json")?["failed"],json!({}));
+    h.put("release",&json!(true))?;
+    let out=command.output()?;
+    ensure!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    assert!(h.calls().contains("marker advance w1"));
     Ok(())
 }

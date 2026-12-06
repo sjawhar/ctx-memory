@@ -2906,6 +2906,12 @@ fn parallel_session_fixture(long: bool) -> Result<(PathBuf, std::process::Output
         r#"#!/bin/sh
 printf '%s\n' "$CTX_SESSION" >> "$SESSION_TEST_ROOT/started"
 date +%s%N > "$SESSION_TEST_ROOT/$CTX_SESSION.start"
+attempt=0
+while [ ! -f "$SESSION_TEST_ROOT/d1.start" ] || [ ! -f "$SESSION_TEST_ROOT/d2.start" ]; do
+    attempt=$((attempt+1))
+    [ "$attempt" -lt 500 ] || exit 9
+    sleep 0.02
+done
 case "$SESSION_TEST_LONG:$CTX_SESSION" in true:d1) sleep 3;; true:d2) sleep 1;; *) sleep 0.2;; esac
 date +%s%N > "$SESSION_TEST_ROOT/$CTX_SESSION.end"
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$CTX_SESSION"
@@ -2972,7 +2978,7 @@ test -z "$running_sessions"
 
 #[test]
 fn the_runner_starts_two_sessions_at_once_and_waits_for_both() -> Result<()> {
-    let (root, output, elapsed) = parallel_session_fixture(false)?;
+    let (root, output, _) = parallel_session_fixture(false)?;
     ensure!(
         output.status.success(),
         "{}",
@@ -2986,10 +2992,6 @@ fn the_runner_starts_two_sessions_at_once_and_waits_for_both() -> Result<()> {
         );
         assert!(root.join(name).join(".started").is_file());
     }
-    assert!(
-        elapsed < std::time::Duration::from_millis(390),
-        "the sessions ran one after the other: {elapsed:?}"
-    );
     remove_scratch(&root)
 }
 
