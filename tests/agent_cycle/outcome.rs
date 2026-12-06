@@ -276,6 +276,23 @@ fn session_cleanup_functions() -> Result<String> {
     .map(|functions| functions.join("\n"))
 }
 
+/// The stand-in for `run_session`: it leaves the session's events in the capture beside its
+/// transcript directory, installs the termination trap `start_session` installs, and sends the
+/// runner that signal as the first session ends when `term-session` is there.
+const SESSION_STAND_IN: &str = r#"run_session() {
+	trap terminate_sessions TERM INT HUP
+	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
+	echo "$attempt" >"$VERDICT_DIR/sessions"
+	if [ ! -f "$VERDICT_DIR/events-$attempt" ]; then
+		echo "the runner started session $attempt, which this test did not expect" >&2
+		return 99
+	fi
+	cp "$VERDICT_DIR/events-$attempt" "$session_dir.events.json"
+	cp "$VERDICT_DIR/status-$attempt" "$session_dir.status"
+	if [ "$attempt" = 1 ] && [ -f "$VERDICT_DIR/term-session" ]; then kill -TERM $$; fi
+	return "$(cat "$VERDICT_DIR/status-$attempt")"
+}"#;
+
 fn run_after_launch(
     dir: &Path,
     pass: Option<&str>,
@@ -332,19 +349,7 @@ as_agent_user() {{ case "$*" in *"test -w "*context.json | *"test -w "*dispositi
 chown() {{ :; }}
 timeout() {{ shift; "$@"; }}
 {ctx}
-run_session() {{
-	trap terminate_sessions TERM INT HUP
-	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
-	echo "$attempt" >"$VERDICT_DIR/sessions"
-	if [ ! -f "$VERDICT_DIR/events-$attempt" ]; then
-		echo "the runner started session $attempt, which this test did not expect" >&2
-		return 99
-	fi
-	cp "$VERDICT_DIR/events-$attempt" "$session_dir.events.json"
-	cp "$VERDICT_DIR/status-$attempt" "$session_dir.status"
-	if [ "$attempt" = 1 ] && [ -f "$VERDICT_DIR/term-session" ]; then kill -TERM $$; fi
-	return "$(cat "$VERDICT_DIR/status-$attempt")"
-}}
+{session_stand_in}
 "#,
         refuse = script_function("refuse")?,
         validate_pending = script_function("validate_pending")?,
@@ -363,6 +368,7 @@ run_session() {{
         refuse_unreadable_windows = script_function("refuse_unreadable_windows")?,
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),
+        session_stand_in = SESSION_STAND_IN,
         pass = pass.unwrap_or_default(),
     );
     let output = Command::new("sh")
@@ -1272,7 +1278,7 @@ fn a_termination_after_a_refused_session_starts_no_fresh_session() -> Result<()>
             outcome.stderr
         );
         ensure!(
-            (term_at == "pending") == !outcome.lines_saying(FRESH_SESSION).is_empty(),
+            (term_at == "pending") != outcome.lines_saying(FRESH_SESSION).is_empty(),
             "{term_at}: {}{}",
             outcome.stdout,
             outcome.stderr
