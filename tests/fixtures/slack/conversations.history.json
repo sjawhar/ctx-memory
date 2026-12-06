@@ -1,0 +1,189 @@
+{
+  "ok": true,
+  "has_more": true,
+  "pin_count": 0,
+  "channel_actions_ts": null,
+  "channel_actions_count": 0,
+  "response_metadata": {
+    "next_cursor": "redacted"
+  },
+  "messages": [
+    {
+      "user": "redacted",
+      "type": "redacted",
+      "ts": "redacted",
+      "client_msg_id": "redacted",
+      "text": "redacted",
+      "team": "redacted",
+      "thread_ts": "redacted",
+      "reply_count": 1,
+      "reply_users_count": 1,
+      "latest_reply": "redacted",
+      "reply_users": [
+        "redacted"
+      ],
+      "is_locked": false,
+      "subscribed": false,
+      "blocks": [
+        {
+          "type": "redacted",
+          "block_id": "redacted",
+          "elements": [
+            {
+              "type": "redacted",
+              "elements": [
+                {
+                  "type": "redacted",
+                  "user_id": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "user": "redacted",
+      "type": "redacted",
+      "ts": "redacted",
+      "bot_id": "redacted",
+      "app_id": "redacted",
+      "text": "redacted",
+      "team": "redacted",
+      "bot_profile": {
+        "id": "redacted",
+        "deleted": false,
+        "name": "redacted",
+        "updated": 1792174154,
+        "app_id": "redacted",
+        "user_id": "redacted",
+        "icons": {
+          "image_36": "redacted",
+          "image_48": "redacted",
+          "image_72": "redacted"
+        },
+        "team_id": "redacted"
+      },
+      "blocks": [
+        {
+          "type": "redacted",
+          "block_id": "redacted",
+          "elements": [
+            {
+              "type": "redacted",
+              "elements": [
+                {
+                  "type": "redacted",
+                  "text": "redacted",
+                  "style": {
+                    "italic": true
+                  }
+                },
+                {
+                  "type": "redacted",
+                  "url": "redacted",
+                  "text": "redacted",
+                  "style": {
+                    "italic": true
+                  }
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted",
+                  "style": {
+                    "italic": true
+                  }
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "user_id": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "url": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "url": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "url": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted",
+                  "style": {
+                    "code": true
+                  }
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "url": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted",
+                  "style": {
+                    "code": true
+                  }
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted",
+                  "style": {
+                    "code": true
+                  }
+                },
+                {
+                  "type": "redacted",
+                  "text": "redacted"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

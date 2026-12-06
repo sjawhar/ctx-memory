@@ -13,7 +13,40 @@ use serde_json::Value;
 use crate::api::client;
 use crate::credentials::{self, Secret};
 
-const SLACK_API: &str = "https://slack.com/api";
+const DEFAULT_API_BASE: &str = "https://slack.com/api";
+
+/// The environment variable that redirects the Slack source's Web API calls.
+pub const API_BASE_VAR: &str = "CTX_SLACK_API_BASE";
+
+/// The configured Web API base address, or Slack's own.
+///
+/// # Errors
+///
+/// Returns an error when [`API_BASE_VAR`] is set to a value that is not Unicode.
+pub fn api_base() -> Result<String> {
+    match std::env::var(API_BASE_VAR) {
+        Ok(value) => Ok(api_base_from(Some(value))),
+        Err(std::env::VarError::NotPresent) => Ok(api_base_from(None)),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{API_BASE_VAR} is set to a value that is not Unicode")
+        }
+    }
+}
+
+fn api_base_from(value: Option<String>) -> String {
+    let Some(mut base) = value else {
+        return DEFAULT_API_BASE.to_owned();
+    };
+    base.truncate(base.trim_end().len());
+    let leading = base.len() - base.trim_start().len();
+    base.replace_range(..leading, "");
+    if base.is_empty() {
+        base.push_str(DEFAULT_API_BASE);
+        return base;
+    }
+    base.truncate(base.trim_end_matches('/').len());
+    base
+}
 
 /// Where the browser authorizes `ctx slack login`: Slack's OAuth v2 page, which installs the
 /// ctx-memory app for the signed-in user (`docs/sources.md`, "Slack source").
@@ -66,12 +99,12 @@ fn lost_sign_in(error: &str) -> Option<&'static str> {
 }
 
 impl<'a> SlackClient<'a> {
+    /// Build a client that calls Slack's own Web API address, `https://slack.com/api`. It does not
+    /// read [`API_BASE_VAR`]: `SlackSource` reads that setting and builds its client with
+    /// [`SlackClient::with_api`].
     #[must_use]
     pub const fn new(token: &'a str) -> Self {
-        Self {
-            token,
-            api: SLACK_API,
-        }
+        Self::with_api(token, DEFAULT_API_BASE)
     }
 
     /// Build a client that uses `api` as the Slack API base URL.
@@ -733,6 +766,27 @@ mod tests {
     use serde_json::json;
 
     type RecordingApi = (String, Arc<Mutex<Vec<String>>>, JoinHandle<Result<()>>);
+
+    #[test]
+    fn the_web_api_base_is_slacks_own_address_unless_the_setting_names_another() {
+        for (value, expected) in [
+            (None, "https://slack.com/api"),
+            (Some(""), "https://slack.com/api"),
+            (Some("   "), "https://slack.com/api"),
+            (Some("http://127.0.0.1:9"), "http://127.0.0.1:9"),
+            (Some(" http://127.0.0.1:9/ "), "http://127.0.0.1:9"),
+            (
+                Some("https://slack.example/api//"),
+                "https://slack.example/api",
+            ),
+        ] {
+            assert_eq!(
+                api_base_from(value.map(str::to_owned)),
+                expected,
+                "{value:?}"
+            );
+        }
+    }
 
     fn fake_api(responses: Vec<String>) -> Result<(String, JoinHandle<Result<()>>)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;

@@ -562,17 +562,10 @@ fn a_first_reply_is_looked_for_only_within_the_thread_poll_horizon() -> Result<(
     Ok(())
 }
 
-fn stream_cursor(messages: &[Message], channel: &str) -> Option<String> {
-    messages.iter().find_map(|message| match message {
-        Message::StreamEnd { stream, cursor, .. } if stream == channel => cursor.clone(),
-        _ => None,
-    })
-}
-
 #[test]
 fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_longer() -> Result<()> {
-    // A message nobody had answered is read again for 48 hours after it is posted; a thread
-    // with replies is followed for `thread_poll_days` after its last reply.
+    // History reaches 48 hours before the cursor to discover first replies. Indexed threads
+    // qualify while their last reply is within `thread_poll_days` before that cursor.
     let root = scratch("first-reply-48h")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let channel = "C0EXAMPLE01".to_owned();
@@ -617,7 +610,7 @@ fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_long
 
     assert_eq!(
         *api.history_calls.borrow(),
-        vec![(channel.clone(), end - Duration::hours(48), end)]
+        vec![(channel.clone(), end - Duration::hours(49), end)]
     );
     let fetched: Vec<&str> = records(&messages)
         .iter()
@@ -629,7 +622,7 @@ fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_long
     assert!(fetched
         .iter()
         .any(|pointer| pointer.ends_with(&replies[2].1)));
-    // The cost: a first reply more than 48 hours after its message is not read.
+    // A parent outside the history interval is not discovered unless its thread is indexed.
     assert!(!fetched
         .iter()
         .any(|pointer| pointer.ends_with(&replies[1].1)));
@@ -677,7 +670,7 @@ fn a_long_gap_in_a_channel_is_read_one_slice_at_a_time() -> Result<()> {
     );
     assert_eq!(
         *api.history_calls.borrow(),
-        vec![(channel.clone(), start, slice_end)]
+        vec![(channel.clone(), start - Duration::hours(48), slice_end)]
     );
     Ok(())
 }

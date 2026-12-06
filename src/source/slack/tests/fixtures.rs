@@ -166,6 +166,16 @@ impl SlackApi for FakeSlackApi {
     }
 }
 
+/// A thread as `conversations.replies` answers it: the parent, then each reply in order.
+pub(super) fn thread<S: AsRef<str>>(parent: &str, replies: &[S]) -> Vec<Value> {
+    let mut messages = Vec::with_capacity(replies.len() + 1);
+    messages.push(json!({"ts": parent, "text": "parent"}));
+    for reply in replies {
+        messages.push(json!({"ts": reply.as_ref(), "thread_ts": parent, "text": "reply"}));
+    }
+    messages
+}
+
 pub(super) fn scratch(label: &str) -> Result<std::path::PathBuf> {
     let sequence = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
@@ -251,6 +261,13 @@ pub(super) fn warnings(messages: &[Message]) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+pub(super) fn stream_cursor(messages: &[Message], channel: &str) -> Option<String> {
+    messages.iter().find_map(|message| match message {
+        Message::StreamEnd { stream, cursor, .. } if stream == channel => cursor.clone(),
+        _ => None,
+    })
 }
 
 pub(super) fn write_index(root: &Path, index: &ThreadIndex) -> Result<()> {

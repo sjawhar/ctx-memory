@@ -10,7 +10,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::slack::SlackClient;
+use crate::api::slack::{api_base, SlackClient};
 
 use super::{Message, Request, Source};
 use auth::{fetch_authenticator, load_credential};
@@ -27,7 +27,7 @@ pub struct SlackSource {
 }
 
 impl SlackSource {
-    /// Creates a Slack source using Slack's production API endpoint.
+    /// Creates a Slack source using `CTX_SLACK_API_BASE`, or Slack's own address when unset.
     #[must_use]
     pub const fn new() -> Self {
         Self { api: None }
@@ -50,12 +50,19 @@ impl Default for SlackSource {
 
 impl Source for SlackSource {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()> {
+        let environment_api;
+        let api = if let Some(api) = self.api.as_deref() {
+            api
+        } else {
+            environment_api = api_base()?;
+            &environment_api
+        };
         match request {
             Request::Fetch(request) => {
                 let config = parse_config(&request.config)?;
                 let credential = load_credential()?;
                 let auth = fetch_authenticator(credential, Utc::now());
-                run_fetch(request, &config, self.api.as_deref(), &auth, sink)
+                run_fetch(request, &config, api, &auth, sink)
             }
             Request::Resolve(request) => {
                 let config = parse_config(&request.config)?;
@@ -64,13 +71,8 @@ impl Source for SlackSource {
                 // credential (contract C6), so another holder is not raced here.
                 let credential = load_credential()?;
                 let token = credential.access();
-                if let Some(api) = &self.api {
-                    let client = SlackClient::with_api(token, api);
-                    resolve_with_api(request, &config, &client, sink)
-                } else {
-                    let client = SlackClient::new(token);
-                    resolve_with_api(request, &config, &client, sink)
-                }
+                let client = SlackClient::with_api(token, api);
+                resolve_with_api(request, &config, &client, sink)
             }
         }
     }

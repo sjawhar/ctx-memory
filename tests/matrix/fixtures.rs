@@ -15,7 +15,8 @@ use ctx_memory::source::{
 };
 use serde_json::{json, Value};
 
-use crate::support::fake_matrix::{decode, FakeMatrix, TOKEN};
+use crate::support::fake_http::decode;
+use crate::support::fake_matrix::{FakeMatrix, TOKEN};
 
 /// Environment variables are process-wide, so these checks take turns.
 static ENVIRONMENT: Mutex<()> = Mutex::new(());
