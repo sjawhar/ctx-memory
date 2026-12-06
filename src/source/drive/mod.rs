@@ -11,7 +11,11 @@
 //! next run lists that file in its own window. A file dated later than any clock has reached
 //! ([`crate::source::latest_believable`]) is stored at the window end with a warning, so a wrong date
 //! cannot hold the cursor. The `meet` stream follows the Meet artifacts folder, whose cursor is
-//! a timestamp.
+//! a timestamp. Each shared drive in `shared_drives` is a stream of its own, `shared-drive:<id>`,
+//! followed through that drive's changes feed with the `drive` stream's cursor forms. The Meet
+//! folder is read first, then each shared drive, then the `drive` stream: a shared drive's feed
+//! leaves to the `meet` stream a file it stored for the window, and the `drive` stream leaves
+//! such a file to whichever of them stored it.
 //!
 //! A Doc, Sheet or Slides file is stored as its exported text, capped at `max_export_bytes`; any
 //! other file is stored as metadata with a warning, so one large recording cannot stall a fetch.

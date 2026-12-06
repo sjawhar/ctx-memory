@@ -400,7 +400,7 @@ fn a_meet_artifact_changed_after_the_window_holds_the_shared_drives_cursor() -> 
         DRIVE,
         "2026-10-25T18:30:00Z",
     );
-    let api = FakeDriveApi {
+    let mut api = FakeDriveApi {
         files: vec![
             (
                 "name =".to_owned(),
@@ -431,7 +431,7 @@ fn a_meet_artifact_changed_after_the_window_holds_the_shared_drives_cursor() -> 
         ..FakeDriveApi::default()
     };
     let cursor = stream();
-    let request = request(
+    let mut request = request(
         json!({"changes": false, "shared_drives": [DRIVE]}),
         Some((&cursor, "tok-5@2026-10-25T16:00:00Z")),
     )?;
@@ -459,6 +459,24 @@ fn a_meet_artifact_changed_after_the_window_holds_the_shared_drives_cursor() -> 
             .any(|warning| warning.contains("changed after the window ended")),
         "{:?}",
         warnings(&messages)
+    );
+    api.files.clear();
+    request.window_end += chrono::Duration::hours(1);
+    request.cursors.insert(
+        cursor.clone(),
+        stream_cursor(&messages, &cursor).context("the held shared cursor")?,
+    );
+    let next = run_fetch(&api, &request)?;
+    let stored = records(&next);
+    let [record] = stored.as_slice() else {
+        bail!("expected the held artifact alone: {next:?}");
+    };
+    assert_eq!(record.pointer, "drive:doc-late");
+    assert_eq!(record.stream, cursor);
+    assert!(!record.context);
+    assert_eq!(
+        stream_cursor(&next, &cursor).as_deref(),
+        Some("tok-6@2026-10-25T19:00:00Z")
     );
     Ok(())
 }
@@ -584,4 +602,102 @@ fn shared_drives_refuses_an_id_that_is_not_one() -> Result<()> {
     );
     parse_config(&json!({"shared_drives": [DRIVE]}))?;
     Ok(())
+}
+
+fn assert_older_meet_copy_does_not_hide_a_newer_revision(listing: bool) -> Result<()> {
+    let old = document_in("doc-revised", "Orchard notes", DRIVE);
+    let newer = document_in_at(
+        "doc-revised",
+        "Orchard notes revised",
+        DRIVE,
+        "2026-10-25T18:30:00Z",
+    );
+    let mut api = FakeDriveApi {
+        start_page_token: "shared-start".to_owned(),
+        files: vec![
+            (
+                "name =".to_owned(),
+                vec![json!({
+                    "id": "meet-root", "mimeType": "application/vnd.google-apps.folder"
+                })],
+            ),
+            ("'meet-root' in parents".to_owned(), vec![old]),
+        ],
+        drive_files: vec![(
+            DRIVE.to_owned(),
+            "modifiedTime >".to_owned(),
+            vec![newer.clone()],
+        )],
+        pages: BTreeMap::from([(
+            format!("drive={DRIVE} tok-5"),
+            Changes {
+                files: vec![newer],
+                next_page_token: "tok-6".to_owned(),
+                more: false,
+            },
+        )]),
+        exports: BTreeMap::from([(
+            "doc-revised".to_owned(),
+            ("earlier notes".to_owned(), false),
+        )]),
+        ..FakeDriveApi::default()
+    };
+    let cursor = stream();
+    let mut request = request(
+        json!({"changes": false, "shared_drives": [DRIVE]}),
+        (!listing).then_some((cursor.as_str(), "tok-5@2026-10-25T16:00:00Z")),
+    )?;
+    let first = run_fetch(&api, &request)?;
+    let stored = records(&first);
+    let [record] = stored.as_slice() else {
+        bail!("expected only the older Meet copy: {first:?}");
+    };
+    assert_eq!(record.stream, STREAM_MEET);
+    assert_eq!(record.text, "earlier notes");
+    assert_eq!(record.ts, request.window_end - chrono::Duration::hours(1));
+    assert!(!record.context);
+    let held = if listing {
+        "2026-10-25T18:00:00Z#shared-start"
+    } else {
+        "tok-5@2026-10-25T16:00:00Z"
+    };
+    assert_eq!(stream_cursor(&first, &cursor).as_deref(), Some(held));
+
+    api.files.clear();
+    api.exports.insert(
+        "doc-revised".to_owned(),
+        ("revised notes".to_owned(), false),
+    );
+    request.window_end += chrono::Duration::hours(1);
+    request.cursors.insert(cursor.clone(), held.to_owned());
+    let next = run_fetch(&api, &request)?;
+    let stored = records(&next);
+    let [record] = stored.as_slice() else {
+        bail!("expected only the newer shared copy: {next:?}");
+    };
+    assert_eq!(record.pointer, "drive:doc-revised");
+    assert_eq!(record.stream, cursor);
+    assert_eq!(record.text, "revised notes");
+    assert_eq!(record.title.as_deref(), Some("Orchard notes revised"));
+    assert_eq!(
+        record.ts,
+        request.window_end - chrono::Duration::minutes(30)
+    );
+    assert!(!record.context);
+    let advanced = if listing { "shared-start" } else { "tok-6" };
+    assert_eq!(
+        stream_cursor(&next, &cursor),
+        Some(format!("{advanced}@2026-10-25T19:00:00Z")),
+    );
+    Ok(())
+}
+
+#[test]
+fn an_older_meet_copy_does_not_hide_a_newer_feed_revision() -> Result<()> {
+    assert_older_meet_copy_does_not_hide_a_newer_revision(false)
+}
+
+#[test]
+fn an_older_meet_copy_does_not_hide_a_newer_listing_revision() -> Result<()> {
+    assert_older_meet_copy_does_not_hide_a_newer_revision(true)
 }

@@ -33,10 +33,13 @@ pub(super) enum Permissions {
     Refused,
 }
 
-/// Which body of files a call reads: everything the credential can see, or one shared drive.
+/// Which body of files a call reads: the credential's user corpus, or one shared drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Corpus<'a> {
+    /// Files visible to the credential: no `driveId`, and a listing of `corpora=user`.
     User,
+    /// The shared drive whose id this is: a call with that `driveId`, and a listing of
+    /// `corpora=drive`.
     Drive(&'a str),
 }
 
@@ -161,8 +164,8 @@ impl DriveApi for GoogleDriveApi {
             ("fields", FILE_FIELDS.to_owned()),
             ("supportsAllDrives", "true".to_owned()),
             ("includeItemsFromAllDrives", "true".to_owned()),
+            ("corpora", corpus.corpora().to_owned()),
         ];
-        parameters.push(("corpora", corpus.corpora().to_owned()));
         parameters.extend(corpus.drive_id());
         let pages = self
             .google

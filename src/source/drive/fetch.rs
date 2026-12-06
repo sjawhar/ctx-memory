@@ -1,5 +1,6 @@
 //! Drive feed and backfill fetching.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context as _, Result};
@@ -269,10 +270,9 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
         .shared_drives
         .iter()
         .map(|drive| {
-            let stream = shared_stream(drive);
-            let feed = Feed::shared(drive, &stream);
-            let collected = collect_changes(request, config, api, &covered, feed);
-            (stream, collected)
+            let feed = Feed::shared(drive);
+            let collected = collect_changes(request, config, api, &covered, &feed);
+            (feed, collected)
         })
         .collect::<Vec<_>>();
     covered.extend(
@@ -283,9 +283,9 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     );
     if config.changes {
         let feed = Feed::user();
-        let collected = collect_changes(request, config, api, &covered, feed);
+        let collected = collect_changes(request, config, api, &covered, &feed);
         super::emit_stream(
-            STREAM_CHANGES,
+            &feed.stream,
             collected.map(|c| (c.warnings, c.records, c.cursor)),
             sink,
         )?;
@@ -297,9 +297,9 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
             sink,
         )?;
     }
-    for (stream, collected) in shared {
+    for (feed, collected) in shared {
         super::emit_stream(
-            &stream,
+            &feed.stream,
             collected.map(|c| (c.warnings, c.records, c.cursor)),
             sink,
         )?;
@@ -307,13 +307,13 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     Ok(())
 }
 
-/// Which body of files one changes stream reads, and the stream it is read on. Only
-/// [`Feed::user`] and [`Feed::shared`] pair the two: the user's own corpus on
-/// [`STREAM_CHANGES`], and one shared drive on the stream [`shared_stream`] made for it.
-#[derive(Clone, Copy)]
+/// Which body of files one changes stream reads, and the stream it is read on: the user's own
+/// corpus on [`STREAM_CHANGES`] ([`Feed::user`]), or one shared drive on the stream
+/// [`shared_stream`] names for it ([`Feed::shared`]). Each constructor derives the stream from
+/// the corpus, so no drive is read on another's stream, whose cursor would open its feed.
 struct Feed<'a> {
     corpus: Corpus<'a>,
-    stream: &'a str,
+    stream: Cow<'a, str>,
 }
 
 impl<'a> Feed<'a> {
@@ -321,29 +321,23 @@ impl<'a> Feed<'a> {
     const fn user() -> Self {
         Self {
             corpus: Corpus::User,
-            stream: STREAM_CHANGES,
+            stream: Cow::Borrowed(STREAM_CHANGES),
         }
     }
 
-    /// One shared drive, read on `stream`, the name [`shared_stream`] made for that drive. A
-    /// drive read on another's stream would follow its feed from the other's cursor.
-    fn shared(drive: &'a str, stream: &'a str) -> Self {
-        debug_assert_eq!(stream.strip_prefix("shared-drive:"), Some(drive));
+    /// One shared drive, read on its own stream, so it keeps a cursor of its own.
+    fn shared(drive: &'a str) -> Self {
         Self {
             corpus: Corpus::Drive(drive),
-            stream,
+            stream: Cow::Owned(shared_stream(drive)),
         }
     }
 }
 
-/// Whether this feed leaves `file` to another: an entry that points at content instead of
-/// holding it, or a file another stream already stored for this window.
-fn skips(file: &Value, covered: &BTreeSet<&str>) -> bool {
-    is_reference(file)
-        || file
-            .get("id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| covered.contains(id))
+fn is_covered(file: &Value, covered: &BTreeSet<&str>) -> bool {
+    file.get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| covered.contains(id))
 }
 
 /// Follows the feed's changes when its cursor is a changes token, or lists by time when it
@@ -353,9 +347,9 @@ fn collect_changes<C: DriveApi + ?Sized>(
     config: &DriveConfig,
     api: &C,
     covered: &BTreeSet<&str>,
-    feed: Feed<'_>,
+    feed: &Feed<'_>,
 ) -> Result<Collected> {
-    let Some(cursor) = request.cursors.get(feed.stream).map(String::as_str) else {
+    let Some(cursor) = request.cursors.get(&*feed.stream).map(String::as_str) else {
         let start = window_start(None, request.window_end, request.backfill_hours)?;
         return list_changes(request, config, api, covered, feed, start, None);
     };
@@ -418,7 +412,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
     config: &DriveConfig,
     api: &C,
     covered: &BTreeSet<&str>,
-    feed: Feed<'_>,
+    feed: &Feed<'_>,
     token: &str,
     stored_through: Option<DateTime<Utc>>,
 ) -> Result<Option<Collected>> {
@@ -441,14 +435,17 @@ fn follow_changes<C: DriveApi + ?Sized>(
         let bounds = Bounds::read_now(request.window_end);
         let mut held = 0_usize;
         for file in &page.files {
-            if skips(file, covered) {
+            if is_reference(file) {
                 continue;
             }
             if bounds.place(file_timestamp(file, "modifiedTime")?) == Place::After {
                 held += 1;
                 continue;
             }
-            collected.read(file, feed.stream, request, api, config, bounds)?;
+            if is_covered(file, covered) {
+                continue;
+            }
+            collected.read(file, &feed.stream, request, api, config, bounds)?;
             read += 1;
         }
         if held > 0 {
@@ -496,7 +493,7 @@ fn list_changes<C: DriveApi + ?Sized>(
     config: &DriveConfig,
     api: &C,
     covered: &BTreeSet<&str>,
-    feed: Feed<'_>,
+    feed: &Feed<'_>,
     start: DateTime<Utc>,
     carried: Option<&str>,
 ) -> Result<Collected> {
@@ -521,7 +518,7 @@ fn list_changes<C: DriveApi + ?Sized>(
     let bounds = Bounds::read_now(request.window_end);
     let mut after_window = 0_usize;
     for file in &files {
-        if skips(file, covered) {
+        if is_reference(file) {
             continue;
         }
         // Only the listing with no upper bound names such a file.
@@ -529,7 +526,10 @@ fn list_changes<C: DriveApi + ?Sized>(
             after_window += 1;
             continue;
         }
-        collected.read(file, feed.stream, request, api, config, bounds)?;
+        if is_covered(file, covered) {
+            continue;
+        }
+        collected.read(file, &feed.stream, request, api, config, bounds)?;
     }
     if after_window > 0 {
         collected.warnings.push(format!(

@@ -738,6 +738,10 @@ fn a_drive_fetch_declares_verbatim_and_cite_verify_checks_its_quote() -> Result<
     Ok(())
 }
 
+/// The one shared drive these tests follow, and the stream the source reads it on.
+const SHARED_DRIVE: &str = "0AEXAMPLEDRIVE";
+const SHARED_DRIVE_STREAM: &str = "shared-drive:0AEXAMPLEDRIVE";
+
 fn assert_shared_drive_outcome(
     outcome: &SourceOutcome,
     pointer: &str,
@@ -749,12 +753,12 @@ fn assert_shared_drive_outcome(
         anyhow::bail!("expected one shared-drive document: {outcome:?}");
     };
     assert_eq!(record.pointer, pointer);
-    assert_eq!(record.stream, "shared-drive:0AEXAMPLEDRIVE");
+    assert_eq!(record.stream, SHARED_DRIVE_STREAM);
     assert!(record.text.contains(text), "{}", record.text);
     assert_eq!(
         outcome
             .streams
-            .get("shared-drive:0AEXAMPLEDRIVE")
+            .get(SHARED_DRIVE_STREAM)
             .and_then(|stream| stream.cursor.as_deref()),
         Some(cursor)
     );
@@ -799,23 +803,23 @@ fn a_configured_shared_drive_is_listed_then_followed_with_its_own_http_cursor() 
     server.use_in_environment("ya29.drive-test");
     let spec = source_spec(
         "drive",
-        "changes = false\nmeet = false\nshared_drives = [\"0AEXAMPLEDRIVE\"]\n",
+        &format!("changes = false\nmeet = false\nshared_drives = [\"{SHARED_DRIVE}\"]\n"),
     )?;
-    let config = json!({ "changes": false, "meet": false, "shared_drives": ["0AEXAMPLEDRIVE"] });
+    let config = json!({ "changes": false, "meet": false, "shared_drives": [SHARED_DRIVE] });
     let source = source::open(&spec, "drive")?;
     let request = fetch_request(&root, "drive", "drive", config.clone())?;
     let first = run_conformance(source.as_ref(), &request);
     let first_calls = server.requests()?.len();
     let cursor = first
         .streams
-        .get("shared-drive:0AEXAMPLEDRIVE")
+        .get(SHARED_DRIVE_STREAM)
         .and_then(|stream| stream.cursor.clone())
         .unwrap_or_default();
     let request = fetch_from(
         &root,
         "drive",
         config,
-        &[("shared-drive:0AEXAMPLEDRIVE", &cursor)],
+        &[(SHARED_DRIVE_STREAM, &cursor)],
         "2026-10-25T19:00:00Z",
         24,
     )?;
@@ -839,22 +843,23 @@ fn a_configured_shared_drive_is_listed_then_followed_with_its_own_http_cursor() 
     let (first_requests, later_requests) = requests
         .split_at_checked(first_calls)
         .context("the recording holds both fetches")?;
+    let drive_id = format!("driveId={SHARED_DRIVE}");
     let start = first_requests
         .iter()
         .find(|request| request.contains("/changes/startPageToken"))
         .context("the shared drive took a start token")?;
-    assert!(start.contains("driveId=0AEXAMPLEDRIVE"), "{start}");
+    assert!(start.contains(&drive_id), "{start}");
     let listing = first_requests
         .iter()
         .find(|request| request.contains("/drive/v3/files?"))
         .context("the shared drive listed its files")?;
     assert!(listing.contains("corpora=drive"), "{listing}");
-    assert!(listing.contains("driveId=0AEXAMPLEDRIVE"), "{listing}");
+    assert!(listing.contains(&drive_id), "{listing}");
     let changes = later_requests
         .iter()
         .find(|request| request.contains("/drive/v3/changes?"))
         .context("the later fetch followed changes")?;
-    assert!(changes.contains("driveId=0AEXAMPLEDRIVE"), "{changes}");
+    assert!(changes.contains(&drive_id), "{changes}");
     assert!(changes.contains("pageToken=shared-start"), "{changes}");
     assert!(
         !later_requests
