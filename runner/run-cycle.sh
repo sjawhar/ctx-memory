@@ -139,10 +139,13 @@ session_is_live() {
 		[ -n "$(find "$1/.started" -maxdepth 0 -type f -user 0 -mmin "-$SESSION_MINUTES" -print)" ]
 }
 
+# The termination trap. It records that the run must stop, also when no session runs, so a
+# thread run starts no further context read, session or round; and it passes the signal to every
+# running session.
 terminate_sessions() {
+	run_terminated=1
 	while read -r terminating_pid terminating_dir; do
 		[ -n "$terminating_pid" ] || continue
-		run_terminated=1
 		: >"$terminating_dir.terminated"
 		kill -TERM "$terminating_pid" 2>/dev/null || :
 	done <<EOF
@@ -1829,6 +1832,7 @@ report_blocked_threads() {
 write_thread_context() {
 	thread_context='{"threads":[]}'
 	for context_key in $(jq -r '.threads[].thread_key' "$1"); do
+		[ -z "${run_terminated-}" ] || return 1
 		context_entry=
 		if [ "$round_context_seconds_left" -gt 0 ]; then
 			context_seconds=20
@@ -2218,6 +2222,7 @@ run_threads() {
 	run_started="$(date +%s)"
 	round=1
 	while [ "$round" -le "$MAX_ROUNDS" ]; do
+		[ -z "${run_terminated-}" ] || return 1
 		left=$((RUN_MINUTES*60-($(date +%s)-run_started)))
 		worker_minutes=$((left/60-CROSS_MINUTES))
 		[ "$worker_minutes" -le "$WORKER_MINUTES" ] || worker_minutes="$WORKER_MINUTES"

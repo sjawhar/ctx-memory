@@ -1429,6 +1429,85 @@ touch "$dir.exited"
     Ok(())
 }
 
+/// A termination signal can arrive while no session runs: after a round's workers end, or after
+/// its cross-thread session ends. The run must record it there, start no further session and
+/// begin no further round.
+#[test]
+fn a_termination_between_sessions_starts_no_further_session_or_round() -> Result<()> {
+    let definitions = script_function("terminate_sessions")?;
+    for (after, wanted) in [
+        ("r1w1", vec!["start trial-test.r1w1"]),
+        ("r1x", vec!["start trial-test.r1w1", "start trial-test.r1x"]),
+    ] {
+        let h = Harness::new("thread-termination-between-sessions")?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
+        h.put(
+            "pending-answers",
+            &json!([answer(&[("w2", None)], &[thread("B", 1, &["w2"])])]),
+        )?;
+        h.put("answers",&json!([{"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]},{"written":["decisions/x.md"]}]))?;
+        std::fs::write(
+            h.root.join("after-session"),
+            format!("#!/bin/sh\ncase \"$1\" in *.{after}) ;; *) exit 0 ;; esac\n: > \"$TEST_ROOT/termed\"\nkill -TERM \"$RUNNER_PID\"\n"),
+        )?;
+        let out = h.run(&format!(
+            "{definitions}\nRUNNER_PID=$$; export RUNNER_PID\nrunning_sessions=\ntrap terminate_sessions TERM INT HUP\nrun_threads"
+        ))?;
+        let calls = h.calls();
+        let starts: Vec<_> = calls.lines().filter(|l| l.starts_with("start ")).collect();
+        assert!(h.root.join("termed").exists(), "{after}: {calls}");
+        assert_eq!(starts, wanted, "{after}: {calls}");
+        assert!(!calls.contains("pending"), "{after}: {calls}");
+        assert!(!out.status.success(), "{after}: {calls}");
+        if after == "r1w1" {
+            assert!(!calls.contains("marker advance"), "{calls}");
+        }
+    }
+    Ok(())
+}
+
+/// A termination signal that arrives while the runner reads a worker's context stops the run
+/// before the next context read, so it ends within the 30 seconds its supervisor allows instead of
+/// reading on for the rest of the round's 300-second context budget.
+#[test]
+fn a_termination_during_context_reads_stops_before_the_next_read_and_starts_no_session(
+) -> Result<()> {
+    let h = Harness::new("thread-termination-context")?;
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None)],
+            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
+        ),
+    )?;
+    let definitions = script_function("terminate_sessions")?;
+    let out = h.run(&format!(
+        r#"{definitions}
+RUNNER_PID=$$; export RUNNER_PID
+running_sessions=
+trap terminate_sessions TERM INT HUP
+timeout() {{
+    shift
+    if [ ! -f "$TEST_ROOT/termed" ]; then : > "$TEST_ROOT/termed"; kill -TERM "$RUNNER_PID"; fi
+    "$@"
+}}
+run_threads"#
+    ))?;
+    let calls = h.calls();
+    assert!(h.root.join("termed").exists(), "{calls}");
+    assert_eq!(
+        calls.lines().filter(|l| l.contains(" context ")).count(),
+        1,
+        "{calls}"
+    );
+    assert!(!calls.contains("start "), "{calls}");
+    assert!(!out.status.success(), "{calls}");
+    Ok(())
+}
+
 #[test]
 fn thread_context_falls_back_for_failed_malformed_spent_and_oversized_answers() -> Result<()> {
     for mode in ["failed", "malformed", "spent", "oversized"] {
