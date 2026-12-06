@@ -531,3 +531,90 @@ fn eligible_counts_every_window_from_one() -> Result<()> {
         .all(|window| window.get("kept") == Some(&serde_json::json!(1))));
     Ok(())
 }
+
+/// Runs `ctx` on `tree` with `root`'s state and data directories, whatever its exit code.
+fn ctx_output(tree: &Path, root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
+    binary()
+        .arg("--memory")
+        .arg(tree)
+        .args(arguments)
+        .env("CTX_STATE_DIR", root.join("state"))
+        .env("CTX_DATA_DIR", root.join("data"))
+        .env_remove("CTX_EXCLUDE")
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_LEASE_BUCKET")
+        .env_remove("CLOUD_RUN_JOB")
+        .output()
+        .context("running ctx")
+}
+
+/// A tree whose sources are `sources`, written as `ctx.toml` tables.
+fn tree_with(root: &Path, sources: &str) -> Result<PathBuf> {
+    let tree = root.join("tree");
+    std::fs::create_dir(&tree)?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        format!("version = 1\nid = \"example\"\n\n{sources}"),
+    )?;
+    Ok(tree)
+}
+
+/// The rule reads `github_notification_rule` alone of a Gmail source's settings: a setting the
+/// Gmail source does not know fails that source's fetch, not every read of the windows, while
+/// a rule it cannot read still refuses.
+#[test]
+fn the_rule_reads_only_the_notification_rule_of_a_gmail_source() -> Result<()> {
+    let github = "[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n";
+    for (gmail, readable) in [
+        (
+            "github_notification_rule = \"eligible-only\"\nnot_a_gmail_setting = 1\n",
+            true,
+        ),
+        ("github_notification_rule = \"some\"\n", false),
+    ] {
+        let root = scratch()?;
+        let tree = tree_with(
+            &root,
+            &format!("{github}\n[[sources]]\nid = \"mail\"\nkind = \"gmail\"\n{gmail}"),
+        )?;
+        eligible_window(&root, ELIGIBLE_WINDOWS[0], &RULED_MESSAGES)?;
+        let pending = ctx_output(&tree, &root, &["pending"]);
+        remove_scratch(&root)?;
+        let pending = pending?;
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&pending.stdout),
+            String::from_utf8_lossy(&pending.stderr)
+        );
+        assert_eq!(pending.status.success(), readable, "{gmail}: {printed}");
+        if !readable {
+            assert!(printed.contains("source mail"), "{printed}");
+        }
+    }
+    Ok(())
+}
+
+/// `ctx fetch --watch-waiting` refuses a `person_login` the rule refuses, before it writes a
+/// watch list.
+#[test]
+fn watch_waiting_refuses_an_empty_person_login() -> Result<()> {
+    let root = scratch()?;
+    let tree = tree_with(
+        &root,
+        "[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"\"\n",
+    )?;
+    eligible_window(&root, ELIGIBLE_WINDOWS[0], &RULED_MESSAGES)?;
+    let fetched = ctx_output(
+        &tree,
+        &root,
+        &["fetch", "--source", "github", "--watch-waiting"],
+    );
+    let watch = root.join("data/sources/github/watch.json").exists();
+    remove_scratch(&root)?;
+    let fetched = fetched?;
+    let printed = String::from_utf8_lossy(&fetched.stderr);
+    assert!(!fetched.status.success(), "{printed}");
+    assert!(printed.contains("person_login must not be empty"), "{printed}");
+    assert!(!watch, "the refused seed wrote a watch list");
+    Ok(())
+}
