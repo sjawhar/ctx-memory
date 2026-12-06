@@ -41,7 +41,7 @@ mod validation;
 
 /// What one write did.
 enum Applied {
-    Committed(String),
+    Committed(Committed),
     Refused(Vec<Finding>),
     Conflict(String),
     /// This copy may not write: another copy holds the write lease.
@@ -498,9 +498,7 @@ fn answer_write(
     note: &Note,
 ) -> Response {
     match applied {
-        Ok(Applied::Committed(commit)) => {
-            (StatusCode::OK, Json(Committed { commit })).into_response()
-        }
+        Ok(Applied::Committed(committed)) => (StatusCode::OK, Json(committed)).into_response(),
         Ok(Applied::Refused(findings)) => {
             let kinds: Vec<&str> = findings
                 .iter()

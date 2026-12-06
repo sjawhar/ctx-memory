@@ -252,6 +252,7 @@ fn a_committed_write_keeps_its_bytes() -> Result<()> {
     same_bytes(
         &Committed {
             commit: commit.to_owned(),
+            changes: Vec::new(),
         },
         &old,
     )

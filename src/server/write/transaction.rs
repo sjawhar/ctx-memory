@@ -1,5 +1,6 @@
 //! The serialized write transaction and rollback protocol.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use anyhow::{anyhow, Context as _, Result};
 use crate::config::RULES_FILE;
 use crate::context::Context;
 use crate::git::{Access, Author, Push, Repo};
-use crate::protocol::Finding;
+use crate::protocol::{Committed, Finding, RecordChange};
 use crate::redact::one_line;
 use crate::tree::record_path;
 
@@ -354,7 +355,10 @@ fn attempt(
     // the commit the clone is on.
     if repo.uncommitted()?.is_empty() {
         *tree = candidate;
-        return Ok(Applied::Committed(before.to_owned()));
+        return Ok(Applied::Committed(Committed {
+            commit: before.to_owned(),
+            changes: record_content_changes(paths, ""),
+        }));
     }
 
     let author = Author {
@@ -363,6 +367,7 @@ fn attempt(
     };
     let message = commit_message(change, &paths, session);
     let mut commit = repo.commit(&paths, &message, &author)?;
+    let mut diff = record_diff(repo, before)?;
 
     // The lease is checked once more right before each push (`publish`): another copy may take
     // it over 30 seconds after the last check this copy passed, and a push is bounded to less
@@ -403,6 +408,7 @@ fn attempt(
             return Ok(Applied::Refused(findings));
         }
         commit = repo.head()?;
+        diff = record_diff(repo, "refs/remotes/origin/main")?;
         if let Some(why) = publish(shared, repo, retries)? {
             repo.reset_to(before)?;
             *tree = Context::open(root)?;
@@ -412,7 +418,43 @@ fn attempt(
     // The candidate is the published commit's tree: the write changed only the files it names,
     // and the clone held nothing else the remote lacks.
     *tree = candidate;
-    Ok(Applied::Committed(commit))
+    Ok(Applied::Committed(Committed {
+        commit,
+        changes: record_content_changes(paths, &diff),
+    }))
+}
+
+fn record_diff(repo: &Repo, base: &str) -> Result<String> {
+    repo.run(&[
+        "diff",
+        "--raw",
+        "--abbrev=64",
+        "--no-renames",
+        "-z",
+        base,
+        "HEAD",
+        "--",
+    ])
+}
+
+fn record_content_changes(paths: Vec<String>, diff: &str) -> Vec<RecordChange> {
+    // Raw diff pairs each header with a NUL-separated path. Compare blob IDs, not modes.
+    let mut fields = diff.split_terminator('\0');
+    let modified: HashSet<&str> = std::iter::from_fn(|| Some((fields.next()?, fields.next()?)))
+        .filter_map(|(header, path)| {
+            let mut header = header.split_ascii_whitespace();
+            let before = header.nth(2)?;
+            let after = header.next()?;
+            (before != after).then_some(path)
+        })
+        .collect();
+    paths
+        .into_iter()
+        .map(|path| RecordChange {
+            changed: modified.contains(path.as_str()),
+            path,
+        })
+        .collect()
 }
 
 /// The message of the commit that publishes a write. Its subject names the one record it

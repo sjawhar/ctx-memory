@@ -383,6 +383,14 @@ fn a_put_that_changes_nothing_is_answered_with_the_commit_that_holds_it() -> Res
     assert_eq!(again.status, 200, "unexpected body: {}", again.body);
     assert_eq!(again.text("commit")?, first.text("commit")?);
     assert_eq!(
+        first.body.get("changes"),
+        Some(&serde_json::json!([{"path":"decisions/again.md","changed":true}]))
+    );
+    assert_eq!(
+        again.body.get("changes"),
+        Some(&serde_json::json!([{"path":"decisions/again.md","changed":false}]))
+    );
+    assert_eq!(
         again.text("commit")?,
         remote_head,
         "an unchanged put made a commit"
@@ -500,4 +508,29 @@ fn marker_advance_tells_a_bad_window_from_a_failed_write() -> Result<()> {
     assert_eq!(unknown.status, 400, "unexpected body: {}", unknown.body);
     assert_eq!(failed.status, 500, "unexpected body: {}", failed.body);
     Ok(())
+}
+
+#[test]
+fn a_put_rebased_over_the_same_reviewed_content_reports_no_change() -> Result<()> {
+    let tree = fixture_clone("put-rebased-unchanged")?;
+    fetch_window(&tree)?;
+    merge_during_the_push(&tree, "decisions/raced.md", &good_record())?;
+    let bare = remote_of(&tree)?;
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let reply = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body("decisions/raced.md", &good_record(), "same-review"),
+    )?;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        reply.body.get("changes"),
+        Some(&serde_json::json!([{"path":"decisions/raced.md","changed":false}]))
+    );
+    assert_eq!(
+        reply.text("commit")?,
+        git(&bare, &["rev-parse", "incoming"])?
+    );
+    drop(server);
+    remove_fixture(&tree)
 }

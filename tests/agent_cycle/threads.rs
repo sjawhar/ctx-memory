@@ -44,6 +44,7 @@ const FUNCTIONS: &[&str] = &[
     "release_thread",
     "session_refused",
     "shell_rule",
+    "record_changes",
     "refuse",
     "judge_session",
     "error_class_def",
@@ -147,7 +148,7 @@ start_session() {
     fi
     printf '%s' "$answer" | jq -c '. as $answer | .written[]? | . as $path |
         {type:"tool_execution_start",toolName:"ctx_record_put",toolCallId:$path,args:{records:[{path:$path}]}},
-        {type:"tool_execution_end",toolName:"ctx_record_put",toolCallId:$path,isError:($answer.write_error//false),result:{}}' > "$session_dir.events.json"
+        {type:"tool_execution_end",toolName:"ctx_record_put",toolCallId:$path,isError:($answer.write_error//false),result:{details:{changes:($answer.write_changes//[{path:$path,changed:true}]|map(select(.path==$path)))}}}' > "$session_dir.events.json"
     printf '%s\n' "$answer" | jq -c --slurpfile assignment "$session_dir.threads.json" '
       . as $answer
       | ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
@@ -1652,6 +1653,48 @@ maintenance_prompt revisit "$nonce" > "$TEST_ROOT/maintenance-prompt"
             !prompt.contains("Everything ctx resolve and ctx record show print"),
             "{name}: {prompt}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_worker_puts_write_no_cycle_entry_and_one_changed_put_writes_one() -> Result<()> {
+    for changed in [false, true] {
+        let h = Harness::new("thread-cycle-change-evidence")?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
+        h.put("rules", &json!({"data":{"cycle_log":"metrics/cycles.md"}}))?;
+        h.put("answers",&json!([{
+            "written":["decisions/same.md","decisions/edited.md"],
+            "write_changes":[{"path":"decisions/same.md","changed":false},{"path":"decisions/edited.md","changed":changed}]
+        },{}]))?;
+        std::fs::write(
+            h.root.join("after-session"),
+            r#"#!/bin/sh
+if [ -f "$1.round.json" ] && jq -e '.cycle_log != null' "$1.round.json" >/dev/null; then
+    printf '%s\n' 'cycle entry' >> "$TEST_ROOT/cycle-log"
+fi
+"#,
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = std::fs::read_to_string(h.root.join("cycle-log")).unwrap_or_default();
+        assert_eq!(log.lines().count(), usize::from(changed));
+        if changed {
+            let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+            assert_eq!(
+                round.pointer("/changes/trial-test.r1w1"),
+                Some(&json!([
+                    {"path":"decisions/edited.md","changed":true},{"path":"decisions/same.md","changed":false}
+                ]))
+            );
+        }
     }
     Ok(())
 }

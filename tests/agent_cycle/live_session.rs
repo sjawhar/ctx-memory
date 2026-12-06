@@ -881,9 +881,36 @@ fn calls_received(calls: &Path) -> Vec<(Vec<String>, Option<String>)> {
     received
 }
 
+fn record_cli_fixture(calls: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+call='{dir}'/$(ls '{dir}' | wc -l)
+mkdir "$call"
+i=0
+for arg in "$@"; do
+    printf '%s' "$arg" > "$call/$i"
+    i=$((i + 1))
+done
+[ "${{1-}}" != --json ] || shift
+[ "$2" = rm ] || cat > "$call/stdin"
+if grep -q REFUSE "$call/stdin" 2>/dev/null; then
+    printf 'refused %s\n  quote — the record holds REFUSE\n' "$4"
+    exit 1
+fi
+if [ "$2" = rm ]; then echo stored; exit 0; fi
+if [ "$3" = --batch ]; then
+    jq -c '{{data:{{commit:"stored",changes:[.[]|{{path,changed:(.path!="decisions/right.md")}}]}}}}' "$call/stdin"
+else
+    jq -nc --arg path "$4" '{{data:{{commit:"stored",changes:[{{path:$path,changed:true}}]}}}}'
+fi
+"#,
+        dir = calls.display()
+    )
+}
+
 /// The session writes no file, so a record reaches the server through `ctx_record_put`, the
-/// tool runner/ctx-record.ts adds: one record goes to `ctx record put -- <path> -` on standard
-/// input, several go to `ctx record put --batch -` as one JSON list, and no shell runs, so no
+/// tool runner/ctx-record.ts adds: one record goes to `ctx --json record put -- <path> -` on
+/// standard input, several go to `ctx --json record put --batch -`, and no shell runs, so no
 /// text in a record is refused or read as shell, nested bullets, ` - ` and `reboot` among them.
 /// A stand-in `ctx` keeps the arguments and standard input of each call; it refuses a record
 /// that holds `REFUSE`, as the server refuses one, with the report the CLI prints for a refused
@@ -899,13 +926,7 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
     std::fs::create_dir_all(&calls)?;
     std::fs::create_dir_all(&bin)?;
     // One directory per call: one file per argument, and the standard input.
-    write_executable(
-        &bin.join("ctx"),
-        &format!(
-            "#!/bin/sh\ncall='{dir}'/$(ls '{dir}' | wc -l)\nmkdir \"$call\"\ni=0\nfor arg in \"$@\"; do\n  printf '%s' \"$arg\" > \"$call/$i\"\n  i=$((i + 1))\ndone\n[ \"$2\" = rm ] || cat > \"$call/stdin\"\nif grep -q REFUSE \"$call/stdin\" 2>/dev/null; then printf 'refused %s\\n  quote — the record holds REFUSE\\n' \"$4\"; exit 1; fi\necho stored\n",
-            dir = calls.display()
-        ),
-    )?;
+    write_executable(&bin.join("ctx"), &record_cli_fixture(&calls))?;
     let record = "---\ntype: decision\ntitle: The probe's record\n---\n# Heading\n\n\
         Line with `code`, $HOME, #hash, a | pipe, a > redirect, & and; (parens) \\ backslash.\n\
         - a top-level bullet\n  - one nested bullet\n* a starred bullet\n\
@@ -951,15 +972,15 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
     };
     let expected = vec![
         (
-            words(&["record", "put", "--", "decisions/probe.md", "-"]),
+            words(&["--json", "record", "put", "--", "decisions/probe.md", "-"]),
             Some(record.to_owned()),
         ),
         (
-            words(&["record", "put", "--", "--help", "-"]),
+            words(&["--json", "record", "put", "--", "--help", "-"]),
             Some("REFUSE this one".to_owned()),
         ),
         (
-            words(&["record", "put", "--batch", "-"]),
+            words(&["--json", "record", "put", "--batch", "-"]),
             Some(pair.to_string()),
         ),
         (words(&["record", "rm", "--", "decisions/probe.md"]), None),
@@ -982,7 +1003,40 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
     );
     let (error, text) = result(3)?;
     ensure!(!error && text.contains("stored"), "the rm failed: {text}");
+    record_change_evidence_reaches_the_runner(&end.stdout)?;
     the_record_tool_calls_are_one_job_log_line_each(&end.stdout)
+}
+
+fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
+    use std::io::Write;
+    let function = crate::fixtures::script_function("record_changes")?;
+    let mut child = Command::new("sh")
+        .args(["-eu", "-c"])
+        .arg(format!("{function}\nrecord_changes /dev/stdin"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("record-change parser input")?
+        .write_all(events.as_bytes())?;
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "record-change parser exited {}",
+        out.status
+    );
+    let changes: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        changes,
+        json!([
+            {"path":"decisions/left.md","changed":true},
+            {"path":"decisions/probe.md","changed":true},
+            {"path":"decisions/right.md","changed":false}
+        ])
+    );
+    Ok(())
 }
 
 /// The job log run-cycle.sh makes of the live record session's events: one line for each record

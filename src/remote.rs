@@ -370,7 +370,7 @@ impl Client {
         }
         let committed: Committed = serde_json::from_value(value)
             .map_err(|_| anyhow!("the server answered without a commit"))?;
-        Ok(Written::Committed(committed.commit))
+        Ok(Written::Committed(committed))
     }
 
     fn post(&self, path: &str, body: &impl Serialize) -> Result<Value> {
@@ -497,7 +497,7 @@ fn read_answer(
 /// What a write did, as the client reports it.
 #[derive(Debug)]
 pub enum Written {
-    Committed(String),
+    Committed(Committed),
     Refused(Refused),
 }
 
@@ -776,13 +776,14 @@ fn report_write(
     sink: &mut Sink<'_>,
 ) -> Result<Outcome> {
     match written {
-        Written::Committed(commit) => {
-            let payload = json!({ "path": path, "commit": commit });
+        Written::Committed(committed) => {
+            let payload =
+                json!({ "path": path, "commit": committed.commit, "changes": committed.changes });
             output::emit(sink, json, command, &payload, |_, out| {
                 writeln!(
                     out,
                     "{} {}",
-                    output::printable(commit),
+                    output::printable(&committed.commit),
                     output::printable(path)
                 )
             })?;
@@ -820,11 +821,15 @@ fn report_batch(
     sink: &mut Sink<'_>,
 ) -> Result<Outcome> {
     match written {
-        Written::Committed(commit) => {
-            let payload = json!({ "paths": paths, "commit": commit });
+        Written::Committed(committed) => {
+            let payload =
+                json!({ "paths": paths, "commit": committed.commit, "changes": committed.changes });
             output::emit(sink, json, "record put", &payload, |_, out| {
                 for path in paths {
-                    let (commit, path) = (output::printable(commit), output::printable(path));
+                    let (commit, path) = (
+                        output::printable(&committed.commit),
+                        output::printable(path),
+                    );
                     writeln!(out, "{commit} {path}")?;
                 }
                 Ok(())

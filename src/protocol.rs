@@ -161,6 +161,16 @@ pub struct Finding {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Committed {
     pub commit: String,
+    /// Per-record content changes; older answers that name only a commit remain readable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<RecordChange>,
+}
+
+/// Whether one successfully written record changed its content.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RecordChange {
+    pub path: String,
+    pub changed: bool,
 }
 
 /// The answer to a write a check refused.

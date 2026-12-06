@@ -882,3 +882,43 @@ fn a_deferred_advance_to_newest_is_not_sent_again() -> Result<()> {
     assert!(!client.stderr.contains(SENT_AGAIN), "{}", client.stderr);
     Ok(())
 }
+
+#[test]
+fn put_json_preserves_per_record_change_evidence_and_text_keeps_the_old_shape() -> Result<()> {
+    for batch in [false, true] {
+        let server = FakeHttp::start()?;
+        let path = "decisions/cadence.md";
+        let changes = json!([{"path":path,"changed":!batch}]);
+        let route = if batch {
+            "/v1/records/put-batch"
+        } else {
+            "/v1/records/put"
+        };
+        server.json(
+            route,
+            200,
+            &json!({"commit":"c0ffee","changes":changes}).to_string(),
+        )?;
+        let input = if batch {
+            json!([{"path":path,"content":"a record"}]).to_string()
+        } else {
+            "a record".to_owned()
+        };
+        let args = if batch {
+            vec!["record", "put", "--batch", "-"]
+        } else {
+            vec!["record", "put", path, "-"]
+        };
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(&args);
+        let structured = run_client(&json_args, Some(&input), &[("CTX_SERVER", &server.url(""))])?;
+        assert_eq!(structured.exit_code, 0, "{}", structured.stderr);
+        let value: serde_json::Value = serde_json::from_str(&structured.stdout)?;
+        assert_eq!(value.pointer("/data/commit"), Some(&json!("c0ffee")));
+        assert_eq!(value.pointer("/data/changes"), Some(&changes));
+        let text = run_client(&args, Some(&input), &[("CTX_SERVER", &server.url(""))])?;
+        assert_eq!(text.exit_code, 0, "{}", text.stderr);
+        assert_eq!(text.stdout, format!("c0ffee {path}\n"));
+    }
+    Ok(())
+}
