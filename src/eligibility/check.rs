@@ -538,14 +538,14 @@ pub fn print_check(report: &CheckReport, out: &mut dyn Write) -> std::io::Result
         return Ok(());
     }
     for &check in &report.checks {
-        let found: Vec<&Finding> = report
+        let mut found = report
             .findings
             .iter()
             .filter(|finding| finding.check == check)
-            .collect();
+            .peekable();
         if report.not_checked.contains(&check) {
             writeln!(out, "{}: not checked (no list given)", check.name())?;
-        } else if found.is_empty() {
+        } else if found.peek().is_none() {
             writeln!(out, "{}: passed", check.name())?;
         } else {
             writeln!(out, "{}: failed", check.name())?;

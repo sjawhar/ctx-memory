@@ -175,27 +175,22 @@ pub fn report(context: &Context, selection: &Selection) -> Result<Report> {
     Ok(Report { windows })
 }
 
-/// `window`'s counts of `rows`, kept and dropped and by reason, with no rows listed.
 fn counts(window: &Window, rows: &[MessageReport]) -> WindowReport {
-    let kept = rows
-        .iter()
-        .filter(|row| row.verdict == Decision::Kept)
-        .count();
+    let (mut kept, mut dropped, mut unknown) = (0, 0, 0);
     let mut by_reason = BTreeMap::new();
     for row in rows {
+        match row.verdict {
+            Decision::Kept => kept += 1,
+            Decision::Dropped => dropped += 1,
+            Decision::Unknown => unknown += 1,
+        }
         *by_reason.entry(row.reason).or_insert(0) += 1;
     }
     WindowReport {
         window: window.id.to_string(),
         kept,
-        dropped: rows
-            .iter()
-            .filter(|row| row.verdict == Decision::Dropped)
-            .count(),
-        unknown: rows
-            .iter()
-            .filter(|row| row.verdict == Decision::Unknown)
-            .count(),
+        dropped,
+        unknown,
         by_reason,
         messages: None,
     }
@@ -238,7 +233,6 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
     Ok(())
 }
 
-/// One row as a rows file holds it, with its window.
 #[derive(Serialize)]
 struct RowLine<'a> {
     window: &'a str,
