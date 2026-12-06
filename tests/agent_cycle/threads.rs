@@ -47,6 +47,7 @@ const FUNCTIONS: &[&str] = &[
     "session_refused",
     "shell_rule",
     "record_changes",
+    "sweep_findings",
     "refuse",
     "judge_session",
     "error_class_def",
@@ -129,7 +130,11 @@ ctx() {
         if [ -f "$TEST_ROOT/missing-records" ] && jq -e --arg path "$3" 'index($path)!=null' "$TEST_ROOT/missing-records" >/dev/null; then return 1; fi
         printf '%s\n' '{"data":{}}' ;;
     *context*) printf '%s\n' '{"data":{"subjects":[],"items":[]}}' ;;
-    sweep*) if [ -f "$TEST_ROOT/sweep-fails" ]; then echo '{"data":{"findings":["planted"]}}'; return 1; fi ;;
+    sweep*)
+        if [ -f "$TEST_ROOT/sweep-fails" ]; then
+            if [ "$(cat "$TEST_ROOT/sweep-fails")" = true ]; then echo '{"data":{"findings":["planted"]}}'; else cat "$TEST_ROOT/sweep-fails"; fi
+            return 1
+        fi ;;
     *) printf '%s\n' '{"data":{}}' ;;
     esac
 }
@@ -1340,6 +1345,46 @@ fn a_worker_only_round_sweeps_and_a_finding_starts_repair_before_any_marker_move
         assert_eq!(h.calls().contains("start trial-test.r1x"), finding);
         assert_eq!(h.calls().contains("marker advance w1"), !finding);
     }
+    Ok(())
+}
+
+/// The job log holds no record text: a round sweep that finds problems is logged as one line that
+/// counts each kind of finding, never as the sweep's answer, whose negative findings quote the
+/// record (a real answer's shape below). The cross-thread step still starts, and its session runs
+/// the sweep itself.
+#[test]
+fn a_failed_round_sweep_logs_its_finding_counts_and_no_record_text() -> Result<()> {
+    let h = Harness::new("thread-sweep-privacy")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    h.put(
+        "sweep-fails",
+        &json!({"version":1,"command":"sweep","data":{"files":3,"gaps":[],"ambiguous":[],"stale":[],
+            "untiered":[],"unquoted":[],"negatives":[{"path":"decisions/diagnostic.md","line":4,
+            "snippet":"Nobody informed Alice about REVIEW_PRIVATE_MESSAGE_SNIPPET. "}],
+            "orphans":["decisions/diagnostic.md","index.md"],"rules_missing":false,
+            "rules_wrong_type":false,"rules_oversize":null,"ingest_notes_invalid":null,
+            "schema_violations":[],"frontmatter_invalid":[]}}),
+    )?;
+    h.put("answers", &json!([{},{"text":"repair did not finish"}]))?;
+    let out = h.run("run_thread_round 1")?;
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !log.contains("REVIEW_PRIVATE_MESSAGE_SNIPPET") && !log.contains("Nobody informed"),
+        "the job log holds the sweep's record text: {log}"
+    );
+    assert!(
+        log.lines().any(|line| line
+            == "run-cycle: round sweep found problems (negatives 1, orphans 2); starting the cross-thread step"),
+        "the job log does not count the sweep's findings: {log}"
+    );
+    assert!(h.calls().contains("start trial-test.r1x"), "{}", h.calls());
     Ok(())
 }
 

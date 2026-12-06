@@ -2162,6 +2162,20 @@ record_changes() {
 		| group_by(.path) | map({path:.[0].path,changed:any(.[];.changed)})' "$1"
 }
 
+# What `ctx sweep --json` answer $1 found, as `<kind> <count>` pairs separated by commas, for the
+# job log: each field of its data that holds findings (a list's length, a flag that is set, a value
+# that is not null; `files`, the count of files read, is no finding) under its own name. Never a
+# finding itself: a negative finding quotes the record's text.
+sweep_findings() {
+	printf '%s' "$1" | jq -r '
+		[(.data? | objects) // {} | to_entries[]
+			| select(.key != "files" and (.key | test("^[a-z][a-z0-9_]{0,63}$")))
+			| {key, count: (.value | if type == "array" then length elif . == null or . == false then 0 else 1 end)}
+			| select(.count > 0) | "\(.key) \(.count)"]
+		| if length > 0 then join(", ") else "no finding the runner could read" end' 2>/dev/null ||
+		echo "no finding the runner could read"
+}
+
 run_cross_thread() {
 	acknowledged_notes='[]'
 	cross_dir="$CTX_DATA_DIR/agent-sessions/$execution.r${round}x"
@@ -2173,8 +2187,7 @@ run_cross_thread() {
 	fi
 	if [ "$round_notes" = '[]' ] && [ "$cycle_log" = null ]; then
 		if round_sweep="$(ctx sweep --json)"; then return 0; fi
-		printf '%s\n' "$round_sweep" >&2
-		echo "run-cycle: round sweep found problems; starting the cross-thread step" >&2
+		echo "run-cycle: round sweep found problems ($(sweep_findings "$round_sweep")); starting the cross-thread step" >&2
 	fi
 	round_file="$cross_dir.round.json"
 	printf '%s\n' "$round_notes" "$round_outcomes" "$round_written" "$cycle_log" "$round_changes" | jq -cs \
