@@ -10,9 +10,10 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Serialize;
 
 use super::raw::{self, AccountsRaw, PendingRequestRaw, ReviewRequestRaw};
-use super::report::{rows, write_rows, MessageReport, Range};
+use super::report::{rows, window_records, write_rows, MessageReport, Range};
 use super::{AuthorKind, Decision, Eligibility, People, Reason, RequestKind};
 use crate::context::Context;
+use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::github::{RequestLine, RequestTo, RequestVerdict};
 
@@ -438,16 +439,13 @@ pub fn check(
             "no window at or after --from".to_owned(),
         ));
     }
+    let exclusion = Exclusion::configured(&context.config)?;
     let mut all = Vec::new();
     let mut written = Vec::new();
     let mut missing = None;
     for window in &selected {
-        let mut records: BTreeMap<String, Record> = window
-            .records()?
-            .into_iter()
-            .map(|sourced| (sourced.record.pointer.clone(), sourced.record))
-            .collect();
-        let judged = rows(context, window, &eligibility)?;
+        let mut records = window_records(window)?;
+        let judged = rows(window, &eligibility, &exclusion, &records)?;
         write_rows(&mut written, window.id.as_str(), &judged)?;
         for report in judged {
             let Some(record) = records.remove(&report.pointer) else {
