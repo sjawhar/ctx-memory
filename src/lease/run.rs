@@ -68,6 +68,18 @@ pub fn run(role: &str, held_status: u8, program: &[OsString]) -> Result<u8> {
     };
     let mut command = Command::new(first);
     command.args(arguments).process_group(0);
+    let previous = signals.previous;
+    // Only async-signal-safe calls run between fork and exec. The program must not inherit the
+    // supervisor's blocked signals: exec preserves the mask, even for a default signal action.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::sigprocmask(libc::SIG_SETMASK, &raw const previous, std::ptr::null_mut()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let child = command
         .spawn()
         .map_err(|error| anyhow!("starting {name}: {error}"))?;
@@ -152,20 +164,30 @@ fn supervise(mut child: Child, lease: Option<&Lease>, signals: &Signals) -> Ende
     let mut next_check = Instant::now() + interval;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ended::Exited(status),
+            Ok(Some(status)) => {
+                // A shell can exit on a signal while its commands still run. They must stop
+                // before the lease is returned and another copy starts beside them.
+                kill_group(pid);
+                return Ended::Exited(status);
+            }
             Ok(None) => {}
             Err(error) => {
                 return stop(&mut child, pid, signals, format!("waiting for it: {error}"))
             }
         }
-        let now = Instant::now();
-        if let Some(lease) = lease.filter(|_| now >= next_check) {
-            next_check = now + interval;
-            if let Err(error) = lease.check() {
-                return stop(&mut child, pid, signals, one_line(&format!("{error:#}")));
+        let wait = if let Some(lease) = lease {
+            let now = Instant::now();
+            if now >= next_check {
+                next_check = now + interval;
+                if let Err(error) = lease.check() {
+                    return stop(&mut child, pid, signals, one_line(&format!("{error:#}")));
+                }
             }
-        }
-        let wait = next_check.saturating_duration_since(now).min(POLL);
+            next_check.saturating_duration_since(now).min(POLL)
+        } else {
+            // No renewal deadline exists when the program runs without a lease.
+            POLL
+        };
         if let Some(signal) = signals.wait(wait) {
             if signal != libc::SIGCHLD {
                 send(pid, signal);
@@ -187,13 +209,17 @@ fn stop(child: &mut Child, pid: libc::pid_t, signals: &Signals, why: String) -> 
             }
         }
     }
+    kill_group(pid);
+    let _ = child.wait();
+    Ended::Lost(why)
+}
+
+fn kill_group(pid: libc::pid_t) {
     if pid > 0 {
         // The program leads its own process group (`process_group(0)`), so -pid names it and
         // everything it started that is still in it. A group already gone answers ESRCH.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
-    let _ = child.wait();
-    Ended::Lost(why)
 }
 
 fn child_pid(child: &Child) -> libc::pid_t {
@@ -217,16 +243,18 @@ fn exit_code(status: ExitStatus) -> u8 {
 }
 
 /// SIGTERM, SIGINT, SIGHUP and SIGCHLD, blocked in this thread and in every thread it starts
-/// from now on, and awaited with `sigtimedwait`. A child starts with an empty signal mask,
-/// because the standard library clears the mask before it runs the program.
+/// from now on, and awaited with `sigtimedwait`. The program's pre-exec hook restores the mask
+/// from before this supervisor blocked them.
 struct Signals {
     set: libc::sigset_t,
+    previous: libc::sigset_t,
 }
 
 impl Signals {
     fn block() -> Result<Self> {
         // A zeroed `sigset_t` is a valid value for `sigemptyset` to fill.
         let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
         // `set` is a valid `sigset_t` these calls fill.
         unsafe {
             libc::sigemptyset(&raw mut set);
@@ -234,16 +262,16 @@ impl Signals {
                 libc::sigaddset(&raw mut set, signal);
             }
         }
-        // `set` outlives the call, and the previous mask is not asked for.
+        // Both sets outlive the call; the original mask is restored in the child before exec.
         let failed =
-            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut()) };
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut previous) };
         if failed != 0 {
             bail!(
                 "blocking the signals passed on to the program: {}",
                 std::io::Error::from_raw_os_error(failed)
             );
         }
-        Ok(Self { set })
+        Ok(Self { set, previous })
     }
 
     /// The next of the blocked signals to arrive within `wait`, or `None` when none did.
@@ -261,5 +289,72 @@ impl Signals {
             )
         };
         (signal > 0).then_some(signal)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        // Blocking belongs to this invocation, not its caller or a later run on this thread.
+        unsafe {
+            libc::pthread_sigmask(
+                libc::SIG_SETMASK,
+                &raw const self.previous,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Signals;
+    use anyhow::Result;
+
+    #[test]
+    fn stopping_the_supervisor_restores_the_callers_signal_mask() -> Result<()> {
+        let mut initial: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let result =
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &raw mut initial) };
+        assert_eq!(result, 0, "reading this thread's initial signal mask");
+        let mut unblocked = initial;
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGCHLD] {
+            unsafe { libc::sigdelset(&raw mut unblocked, signal) };
+        }
+        let result = unsafe {
+            libc::pthread_sigmask(
+                libc::SIG_SETMASK,
+                &raw const unblocked,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0, "unblocking the supervised signals for this test");
+        let blocking = Signals::block()?;
+        let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let observing =
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &raw mut blocked) };
+        drop(blocking);
+        let mut after: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let observed =
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &raw mut after) };
+        let restored = unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const initial, std::ptr::null_mut())
+        };
+
+        assert_eq!(observing, 0, "reading the mask while the supervisor ran");
+        assert_eq!(observed, 0, "reading the mask left by the supervisor");
+        assert_eq!(restored, 0, "restoring this thread's original mask");
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGCHLD] {
+            assert_eq!(
+                unsafe { libc::sigismember(&raw const blocked, signal) },
+                1,
+                "control: signal {signal} was not blocked"
+            );
+            assert_eq!(
+                unsafe { libc::sigismember(&raw const after, signal) },
+                0,
+                "the supervisor left signal {signal} blocked"
+            );
+        }
+        Ok(())
     }
 }

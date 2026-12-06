@@ -32,6 +32,38 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn process_state(pid: &str) -> Result<Option<char>> {
+    let stat = match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("reading the test process state"),
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|field| field.chars().next())
+        .context("the test process stat has no state")?;
+    Ok(Some(state))
+}
+
+fn cpu_ticks(pid: &str) -> Result<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let mut fields = stat
+        .rsplit_once(')')
+        .context("the test process stat has no command")?
+        .1
+        .split_whitespace();
+    let user: u64 = fields
+        .nth(11)
+        .context("the test process stat has no user CPU time")?
+        .parse()?;
+    let system: u64 = fields
+        .next()
+        .context("the test process stat has no system CPU time")?
+        .parse()?;
+    Ok(user + system)
+}
+
 /// Waits until `path` exists, for at most `seconds`.
 fn wait_for(path: &Path, seconds: u64) -> Result<()> {
     let deadline = Instant::now() + Wait::from_secs(seconds);
@@ -198,6 +230,136 @@ fn lease_run_forwards_sigterm_to_the_program() -> Result<()> {
     assert!(
         object.is_none(),
         "the lease object outlived the run: {object:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn lease_run_does_not_leave_termination_signals_blocked_in_the_program() -> Result<()> {
+    let dir = scratch("lease-run-signal-mask")?;
+    let output = lease_run(
+        &dir,
+        &["ingest", "--", "sh", "-c", "kill -TERM $$; echo survived"],
+        &[],
+    )
+    .output()?;
+    remove(&dir)?;
+
+    assert_eq!(
+        output.status.code(),
+        Some(143),
+        "the program survived its own SIGTERM: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stdout.is_empty(), "the program ran past SIGTERM");
+    Ok(())
+}
+
+#[test]
+fn lease_run_stops_descendants_before_releasing_a_signalled_programs_lease() -> Result<()> {
+    let cloud = Cloud::start()?;
+    let dir = scratch("lease-run-descendant")?;
+    let child = lease_run(
+        &dir,
+        &[
+            "ingest",
+            "--",
+            "sh",
+            "-c",
+            "trap 'exit 143' TERM; sleep 300 >/dev/null 2>&1 & echo $! > descendant; echo $$ > pid; wait",
+        ],
+        &cloud.environment(),
+    )
+    .spawn()?;
+    wait_for(&dir.join("pid"), 30)?;
+    let descendant = std::fs::read_to_string(dir.join("descendant"))?;
+    assert!(
+        process_state(&descendant)?.is_some_and(|state| state != 'Z'),
+        "control: the program never started its descendant"
+    );
+    let signalled = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    let output = finish(child, 30, &dir)?;
+    let deadline = Instant::now() + Wait::from_secs(2);
+    let still_running = loop {
+        let running = process_state(&descendant)?.is_some_and(|state| state != 'Z');
+        if !running || Instant::now() >= deadline {
+            break running;
+        }
+        std::thread::sleep(Wait::from_millis(20));
+    };
+    if still_running {
+        Command::new("kill")
+            .args(["-KILL", descendant.trim()])
+            .status()?;
+    }
+    let object = cloud.storage.object("ingest")?;
+    remove(&dir)?;
+
+    assert!(signalled.success(), "the test did not signal ctx lease run");
+    assert_eq!(output.status.code(), Some(143), "{}", stderr_of(&output));
+    assert!(
+        object.is_none(),
+        "the stopped program's lease was not released"
+    );
+    assert!(
+        !still_running,
+        "the lease was released while a descendant of its program was still running"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unleased_program_still_waits_between_polls_after_the_renewal_interval() -> Result<()> {
+    let dir = scratch("lease-run-unleased-poll")?;
+    let child = lease_run(
+        &dir,
+        &["ingest", "--", "sh", "-c", "echo $$ > pid; exec sleep 300"],
+        &[],
+    )
+    .spawn()?;
+    wait_for(&dir.join("pid"), 30)?;
+    let pid = child.id().to_string();
+    assert!(
+        process_state(&pid)?.is_some(),
+        "control: the supervisor did not start"
+    );
+    std::thread::sleep(Wait::from_secs(31));
+    let mut control = Command::new("sh")
+        .args(["-c", "while :; do :; done"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let measured = (|| -> Result<(u64, u64)> {
+        let control_pid = control.id().to_string();
+        let control_start = cpu_ticks(&control_pid)?;
+        let supervisor_start = cpu_ticks(&pid)?;
+        std::thread::sleep(Wait::from_secs(2));
+        Ok((
+            cpu_ticks(&control_pid)? - control_start,
+            cpu_ticks(&pid)? - supervisor_start,
+        ))
+    })();
+    let stopped = control.kill();
+    let reaped = control.wait();
+    let signalled = Command::new("kill").args(["-TERM", &pid]).status()?;
+    let output = finish(child, 30, &dir)?;
+    remove(&dir)?;
+    stopped?;
+    reaped?;
+    let (control_ticks, supervisor_ticks) = measured?;
+
+    assert!(signalled.success(), "the test did not stop the supervisor");
+    assert_eq!(output.status.code(), Some(143), "{}", stderr_of(&output));
+    assert!(
+        control_ticks >= 4,
+        "UNKNOWN: the busy-process control used only {control_ticks} CPU ticks"
+    );
+    assert!(
+        supervisor_ticks <= (control_ticks / 10).max(2),
+        "the unleased supervisor busy-spun: {supervisor_ticks} CPU ticks versus the busy control's {control_ticks}"
     );
     Ok(())
 }
