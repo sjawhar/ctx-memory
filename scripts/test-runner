@@ -9,10 +9,17 @@
 # The session variables are unset too: Oh My Pi and Claude Code set theirs for every command
 # they run, cargo test among them, and a test's writes and requests name only a session the
 # test sets. A program `cargo run` starts is not a test, and passes through untouched.
+#
+# A test binary is told by its name, which cargo ends with `-` and a 16-digit hex hash, as it
+# does not end the binary `cargo run` starts. Cargo 1.100 moved test binaries from
+# `target/<profile>/deps/` to `target/<profile>/build/<package>/<hash>/out/`, so their directory
+# does not tell them apart.
 set -eu
 
-case "$1" in
-*/deps/*)
+hex='[0-9a-f]'
+hash="$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex$hex"
+case "${1##*/}" in
+*-$hash)
 	for name in CTX_SERVER CTX_SERVER_AUDIENCE CTX_IMPERSONATE_SA; do
 		value="$(printenv "$name" || :)"
 		if [ -n "$(printf '%s' "$value" | tr -d '[:space:]')" ]; then
