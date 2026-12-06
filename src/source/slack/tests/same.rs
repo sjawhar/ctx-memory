@@ -1,0 +1,243 @@
+//! Complete record comparisons with no hold, including both cursor-relative bands.
+
+use super::fixtures::*;
+use super::timeline::{cursor_differences, record_differences, Fetch, Post, RecordPair, Timeline};
+
+#[test]
+fn with_no_hold_a_fetch_reads_v0_3_13s_records_and_the_replies_counted_from_the_cursor(
+) -> Result<()> {
+    no_hold(30)
+}
+
+#[test]
+fn with_a_one_day_thread_poll_the_first_replies_are_counted_one_day_from_the_cursor(
+) -> Result<()> {
+    no_hold(1)
+}
+
+fn no_hold(thread_poll_days: u32) -> Result<()> {
+    let c = at("2026-10-01T00:00:00Z")?;
+    let w = c + Duration::minutes(15);
+    let w2 = c + Duration::minutes(30);
+    let poll = Duration::days(i64::from(thread_poll_days));
+    let h = Duration::hours(48).min(poll);
+    let channel = "C0EXAMPLE01";
+    let other = "C0EXAMPLE02";
+    let root = scratch(&format!("no-hold-{thread_poll_days}"))?;
+    write_index(
+        &root,
+        &BTreeMap::from([(
+            channel.to_owned(),
+            BTreeMap::from([
+                (slack_ts(c - Duration::days(40)), slack_ts(c - poll + Duration::minutes(6))),
+                (slack_ts(c - Duration::days(41)), slack_ts(c - poll - Duration::hours(2))),
+            ]),
+        )]),
+    )?;
+    let api = no_hold_timeline(c, h, poll);
+    let mut request = fetch_request(&root, c, vec![channel.to_owned()], Vec::new());
+    *request
+        .config
+        .get_mut("thread_poll_days")
+        .context("the request config sets thread_poll_days")? = json!(thread_poll_days);
+    let mut fetches: Vec<Fetch> = Vec::with_capacity(3);
+    for ((number, end), (window_end, from_cursor)) in [(1, c), (2, w), (3, w2)]
+        .into_iter()
+        .zip(expected_records(c, h, poll))
+    {
+        if number == 2 {
+            *request
+                .config
+                .get_mut("channels")
+                .context("the request config sets channels")? = json!([channel, other]);
+        }
+        if let Some(previous) = fetches.last() {
+            request.cursors = previous
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::StreamEnd {
+                        stream,
+                        cursor: Some(cursor),
+                        ..
+                    } => Some((stream.clone(), cursor.clone())),
+                    _ => None,
+                })
+                .collect();
+        }
+        request.window_end = end;
+        api.clock.set(request.window_end);
+        fetches.push(Fetch {
+            name: format!("fetch {number}"),
+            messages: fetch_messages(&request, &api)?,
+            window_end,
+            from_cursor,
+        });
+    }
+    std::fs::remove_dir_all(&root)?;
+
+    let mut reports = record_differences(&fetches);
+    reports.extend(cursor_differences(&fetches, channel, &[c, w, w2]));
+    reports.extend(history_differences(&api, c, h));
+    let expected_warning =
+        format!("1 tracked thread(s) idle over {thread_poll_days} days not polled");
+    for fetch in &fetches {
+        let actual = warnings(&fetch.messages);
+        if actual != [expected_warning.as_str()] {
+            reports.push(format!(
+                "{}: warnings expected [{expected_warning:?}], got {actual:?}",
+                fetch.name
+            ));
+        }
+    }
+    assert!(reports.is_empty(), "{}", reports.join("\n"));
+    Ok(())
+}
+
+fn expected_records(
+    c: DateTime<Utc>,
+    h: Duration,
+    poll: Duration,
+) -> [(Vec<RecordPair>, Vec<RecordPair>); 3] {
+    let boundary = c - h + Duration::minutes(5);
+    let s = c - Duration::days(40);
+    let recent = c - Duration::hours(2);
+    let w = c + Duration::minutes(15);
+    let one_day = poll == Duration::days(1);
+    let mut first = vec![(c - Duration::hours(1), false), (recent, false)];
+    if one_day {
+        first.extend([
+            (boundary, false),
+            (c - poll + Duration::minutes(6), false),
+            (s, true),
+        ]);
+    }
+    [
+        (first, Vec::new()),
+        (
+            vec![
+                (c + Duration::minutes(1), false),
+                (c + Duration::minutes(3), false),
+                (recent, true),
+                (w - Duration::hours(1), false),
+                (w - Duration::hours(2), false),
+                (w - h + Duration::hours(4), !one_day),
+            ],
+            vec![
+                (c + Duration::minutes(5), false),
+                (c + Duration::minutes(12), false),
+                (c + Duration::minutes(10), false),
+                (boundary, true),
+                (s, true),
+            ],
+        ),
+        (
+            vec![
+                (c + Duration::minutes(16), false),
+                (c + Duration::minutes(25), false),
+            ],
+            vec![
+                (c + Duration::minutes(20), false),
+                (c + Duration::minutes(22), false),
+                (boundary, true),
+                (s, true),
+            ],
+        ),
+    ]
+}
+
+fn history_differences(api: &Timeline, c: DateTime<Utc>, h: Duration) -> Vec<String> {
+    let w = c + Duration::minutes(15);
+    let w2 = c + Duration::minutes(30);
+    let mut reports = Vec::new();
+    let calls = api.history_calls.borrow();
+    for (name, channel, end, expected) in [
+        ("fetch 2", "C0EXAMPLE02", w, w - Duration::hours(24).max(h)),
+        ("fetch 2", "C0EXAMPLE01", w, c - h),
+        ("fetch 3", "C0EXAMPLE01", w2, w - h),
+    ] {
+        let actual: Vec<_> = calls
+            .iter()
+            .filter_map(|(called, oldest, latest)| {
+                (called == channel && *latest == end).then_some(*oldest)
+            })
+            .collect();
+        if actual != [expected] {
+            reports.push(format!(
+                "{name}: {channel} history oldest expected [{expected}], got {actual:?}"
+            ));
+        }
+    }
+    reports
+}
+
+fn no_hold_timeline(c: DateTime<Utc>, h: Duration, poll: Duration) -> Timeline {
+    let w = c + Duration::minutes(15);
+    Timeline::new(
+        c,
+        BTreeMap::from([
+            (
+                "C0EXAMPLE01".to_owned(),
+                vec![
+                    Post {
+                        ts: c - Duration::hours(1),
+                        replies: Vec::new(),
+                    },
+                    Post {
+                        ts: c + Duration::minutes(1),
+                        replies: Vec::new(),
+                    },
+                    Post {
+                        ts: c + Duration::minutes(16),
+                        replies: Vec::new(),
+                    },
+                    Post {
+                        ts: c - Duration::hours(2),
+                        replies: vec![c + Duration::minutes(3)],
+                    },
+                    Post {
+                        ts: c - h + Duration::minutes(5),
+                        replies: vec![
+                            c + Duration::minutes(5),
+                            c + Duration::minutes(12),
+                            c + Duration::minutes(20),
+                        ],
+                    },
+                    Post {
+                        ts: c - Duration::days(40),
+                        replies: vec![
+                            c - poll + Duration::minutes(6),
+                            c + Duration::minutes(10),
+                            c + Duration::minutes(22),
+                        ],
+                    },
+                    Post {
+                        ts: c - h - Duration::hours(1),
+                        replies: vec![c + Duration::minutes(7)],
+                    },
+                    Post {
+                        ts: c - Duration::days(41),
+                        replies: vec![c - poll - Duration::hours(2), c + Duration::minutes(8)],
+                    },
+                ],
+            ),
+            (
+                "C0EXAMPLE02".to_owned(),
+                vec![
+                    Post {
+                        ts: w - Duration::hours(1),
+                        replies: Vec::new(),
+                    },
+                    Post {
+                        ts: w - h + Duration::hours(4),
+                        replies: vec![w - Duration::hours(2)],
+                    },
+                    Post {
+                        ts: c + Duration::minutes(25),
+                        replies: Vec::new(),
+                    },
+                ],
+            ),
+        ]),
+    )
+}

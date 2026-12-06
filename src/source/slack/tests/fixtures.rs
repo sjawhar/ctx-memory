@@ -226,7 +226,10 @@ pub(super) fn fetch_request(
 
 /// Runs the fetch logic over explicit streams, the way the discovery step would hand them
 /// in. Discovery itself is covered by `discovers_public_channels_and_listed_private_only`.
-pub(super) fn fetch_messages(request: &FetchRequest, api: &FakeSlackApi) -> Result<Vec<Message>> {
+pub(super) fn fetch_messages<C: SlackApi + ?Sized>(
+    request: &FetchRequest,
+    api: &C,
+) -> Result<Vec<Message>> {
     let config = parse_config(&request.config)?;
     let streams = config.channels.clone();
     let mut messages = vec![Message::Hello {
