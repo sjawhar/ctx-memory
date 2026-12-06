@@ -3,8 +3,10 @@
 //! A scheduled job that a platform can start twice at once, such as the ingest cycle, runs its
 //! program under the lease of its role, so two copies never run beside each other. The program
 //! is started once the lease is taken, its renewal state is checked every second while it runs,
-//! and it is given up once the program has exited. A program whose lease is lost is stopped:
-//! SIGTERM, then SIGKILL to every process it started within 30 seconds and before lease takeover.
+//! and it is given up once the program has exited. A program whose lease another copy took over
+//! is killed at once, with every process it started, since the role is already that copy's. One
+//! whose lease went unrenewed too long is stopped: SIGTERM, then SIGKILL to every process it
+//! started within 30 seconds and before lease takeover.
 //!
 //! The signals that stop a job (SIGTERM, SIGINT, SIGHUP) are passed on to the program, which
 //! decides how it stops. They are blocked in every thread of this process and taken with
@@ -20,10 +22,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 
-use super::{bucket, holder_name, ChangedWhileTaken, HeldElsewhere, Lease};
+use super::{bucket, holder_name, ChangedWhileTaken, HeldElsewhere, Lease, TakenOver};
 use crate::redact::one_line;
 
-/// How long a program whose lease is lost has to stop after SIGTERM before it is killed.
+/// How long a program whose lease went unrenewed has to stop after SIGTERM before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(30);
 
 /// The longest a wait for a signal lasts, so a program's exit is seen even when its SIGCHLD is
@@ -181,13 +183,13 @@ fn supervise(mut child: Child, lease: Option<&Lease>, signals: &Signals) -> Ende
         }
         if let Some(lease) = lease {
             if let Err(error) = lease.check_local(STOP_GRACE + 2 * POLL) {
-                return stop(
-                    &mut child,
-                    pid,
-                    Some(lease),
-                    signals,
-                    one_line(&format!("{error:#}")),
-                );
+                let why = one_line(&format!("{error:#}"));
+                if error.downcast_ref::<TakenOver>().is_some() {
+                    // Another copy holds the role now: nothing the program does from here on is
+                    // this copy's to do, so it gets no grace to do it in.
+                    return kill(&mut child, pid, why);
+                }
+                return stop(&mut child, pid, Some(lease), signals, why);
             }
         }
         if let Some(signal) = signals.wait(POLL) {
@@ -198,9 +200,10 @@ fn supervise(mut child: Child, lease: Option<&Lease>, signals: &Signals) -> Ende
     }
 }
 
-/// Stops the program whose lease is lost: SIGTERM, and SIGKILL to its whole process group once
-/// it has exited or its shutdown budget has passed. The budget leaves room before takeover
-/// even when supervision was delayed. Signals that arrive meanwhile are still passed on.
+/// Stops the program whose lease went unrenewed too long, or that could not be waited for:
+/// SIGTERM, and SIGKILL to its whole process group once it has exited or its shutdown budget has
+/// passed. The budget leaves room before takeover even when supervision was delayed. Signals
+/// that arrive meanwhile are still passed on.
 fn stop(
     child: &mut Child,
     pid: libc::pid_t,
@@ -228,6 +231,13 @@ fn stop(
             }
         }
     }
+    kill_group(pid);
+    let _ = child.wait();
+    Ended::Lost(why)
+}
+
+/// Kills the program whose lease another copy took over, with its whole process group, at once.
+fn kill(child: &mut Child, pid: libc::pid_t, why: String) -> Ended {
     kill_group(pid);
     let _ = child.wait();
     Ended::Lost(why)

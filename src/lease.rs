@@ -120,7 +120,8 @@ struct State {
     generation: i64,
     /// When this copy last renewed, by its own clock.
     renewed_at: DateTime<Utc>,
-    /// Why this copy no longer holds the lease, once it does not.
+    /// Why this copy no longer holds the lease, once another copy took it over: a renewal's
+    /// write was refused.
     lost: Option<String>,
     /// Whether this copy has already given the lease up.
     released: bool,
@@ -207,6 +208,20 @@ impl std::fmt::Display for ChangedWhileTaken {
 }
 
 impl std::error::Error for ChangedWhileTaken {}
+
+/// Another copy took this copy's lease over: a renewal's write was refused, so the role is
+/// already another copy's. Typed, so `ctx lease run` kills its program at once instead of
+/// granting the shutdown grace that a lease which only went unrenewed gets.
+#[derive(Debug)]
+struct TakenOver(String);
+
+impl std::fmt::Display for TakenOver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TakenOver {}
 
 impl Lease {
     /// Takes the lease named `object` in `bucket`, or reports who holds it.
@@ -330,10 +345,11 @@ impl Lease {
     fn check_local(&self, reserve: Wait) -> Result<i64> {
         let state = self.held.state()?;
         if let Some(reason) = &state.lost {
-            bail!(
+            return Err(TakenOver(format!(
                 "this copy no longer holds the {} lease: {reason}",
                 self.held.object
-            );
+            ))
+            .into());
         }
         let (age, left) = self.held.renewal_age(&state);
         if left <= reserve {

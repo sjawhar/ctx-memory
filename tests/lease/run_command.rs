@@ -416,6 +416,98 @@ fn lease_run_stops_the_program_when_the_lease_is_lost() -> Result<()> {
     Ok(())
 }
 
+/// The program [`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`] runs, shaped
+/// like `run-cycle.sh`: a SIGTERM ends the session it waits for, and the script then goes on to
+/// write a disposition ledger line and move the marker, each a file in its directory.
+const WRITES_AFTER_TERM: &str = "trap 'kill -TERM \"$session\" 2>/dev/null || :' TERM; \
+    sleep 300 & session=$!; echo $$ > pid; \
+    wait \"$session\" || :; while kill -0 \"$session\" 2>/dev/null; do wait \"$session\" || :; done; \
+    echo '{\"pointer\":\"echo:C0EXAMPLE01/1\"}' >> ledger.jsonl; echo 'advance w1' >> moves";
+
+/// A renewal whose write Cloud Storage refused means another copy already holds the role, so
+/// nothing the program does after that is this copy's to do: it and everything it started are
+/// killed at once, with no shutdown grace in which a TERM trap writes a ledger line or moves the
+/// marker. The control: the same program, sent SIGTERM while its lease is held, writes both.
+#[test]
+fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<()> {
+    let cloud = Cloud::start()?;
+    let control_dir = scratch("lease-run-term-writes")?;
+    let control = lease_run(
+        &control_dir,
+        &["ingest", "--", "sh", "-c", WRITES_AFTER_TERM],
+        &cloud.environment(),
+    )
+    .spawn()?;
+    let signalled = (|| -> Result<()> {
+        wait_for(&control_dir.join("pid"), 30)?;
+        let status = Command::new("kill")
+            .args(["-TERM", &control.id().to_string()])
+            .status()?;
+        if !status.success() {
+            bail!("kill -TERM {} failed: {status}", control.id());
+        }
+        Ok(())
+    })();
+    let controlled = finish(
+        control,
+        if signalled.is_ok() { 30 } else { 0 },
+        &control_dir,
+    );
+    let control_wrote = (
+        control_dir.join("ledger.jsonl").exists(),
+        control_dir.join("moves").exists(),
+    );
+    remove(&control_dir)?;
+    signalled?;
+    let controlled = controlled?;
+    assert!(
+        control_wrote == (true, true),
+        "control: the program did not write after SIGTERM (ledger, moves): {control_wrote:?}; {}",
+        stderr_of(&controlled)
+    );
+
+    let dir = scratch("lease-run-taken-over")?;
+    let child = lease_run(
+        &dir,
+        &["ingest", "--", "sh", "-c", WRITES_AFTER_TERM],
+        &cloud.environment(),
+    )
+    .spawn()?;
+    let taken = (|| -> Result<Lease> {
+        wait_for(&dir.join("pid"), 30)?;
+        Lease::acquire_with(
+            BUCKET,
+            "ingest",
+            "ingest@takeover",
+            frozen(Utc::now() + Duration::seconds(121)),
+        )
+    })();
+    let finished = finish(child, if taken.is_ok() { 45 } else { 0 }, &dir);
+    std::thread::sleep(Wait::from_millis(200));
+    let wrote = (
+        dir.join("ledger.jsonl").exists(),
+        dir.join("moves").exists(),
+    );
+    let pid = std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
+    let running = process_state(&pid)?.is_some_and(|state| state != 'Z');
+    remove(&dir)?;
+    let takeover = taken?;
+    let output = finished?;
+    takeover.check()?;
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("lease: lost the ingest lease") && stderr.contains("taken over"),
+        "the line naming the takeover is missing: {stderr}"
+    );
+    assert!(
+        wrote == (false, false),
+        "the program wrote after another copy took its lease (ledger, moves): {wrote:?}"
+    );
+    assert!(!running, "the program outlived the lease it ran under");
+    Ok(())
+}
+
 #[test]
 fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -490,15 +582,44 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
     Ok(())
 }
 
+/// A lease that goes unrenewed for 88 seconds gets its program SIGTERM and the shutdown grace;
+/// a program that ignores the SIGTERM is killed with its descendant once the grace ends. Every
+/// renewal here fails with a 503, which is not a refused write, so the lease is lost by age even
+/// though another copy takes it over meanwhile. A refused write gets no grace at all
+/// ([`a_taken_over_lease_kills_the_program_before_its_term_trap_writes`]).
 #[test]
 fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::support::fake_http::{self, Response};
+
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-force-kill")?;
+    let writes = AtomicUsize::new(0);
+    let storage = cloud.storage.url();
+    let client = reqwest::blocking::Client::new();
+    let endpoint = fake_http::serve("lease storage that fails renewals", move |request, _| {
+        if request.method == "POST" && writes.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Response::json(503, r#"{"error":"renewal unavailable"}"#));
+        }
+        let response = client
+            .request(
+                request.method.parse()?,
+                format!("{storage}{}", request.target),
+            )
+            .header("Authorization", "Bearer test")
+            .body(request.body.clone())
+            .send()?;
+        Ok(Response::json(response.status().as_u16(), response.text()?))
+    })?;
+    let mut environment = cloud.environment();
+    environment.retain(|(key, _)| key != "CTX_STORAGE_URL");
+    environment.push(("CTX_STORAGE_URL".to_owned(), format!("http://{endpoint}")));
     let child = lease_run(
         &dir,
         &["ingest", "--", "sh", "-c",
             "trap 'echo term > term' TERM; sh -c 'trap \"\" TERM; echo $$ > descendant; while :; do echo alive >> activity; sleep 0.05; done' & echo $$ > pid; while :; do wait; sleep 0.1; done"],
-        &cloud.environment(),
+        &environment,
     ).spawn()?;
     wait_for(&dir.join("descendant"), 30)?;
     wait_for(&dir.join("activity"), 30)?;
@@ -516,7 +637,7 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
         "ingest@takeover",
         frozen(Utc::now() + Duration::seconds(121)),
     )?;
-    let terminated = wait_for(&dir.join("term"), 35);
+    let terminated = wait_for(&dir.join("term"), 100);
     let started = Instant::now();
     let output = finish(child, if terminated.is_ok() { 32 } else { 0 }, &dir)?;
     terminated?;
