@@ -5,7 +5,7 @@
 #
 # It never writes --share and copies no window: each window of the copy is a real directory of
 # symbolic links to the share's files, and every file a fetch writes is the copy's own. It needs
-# bash, env, cp, ln, mkdir, du and cat, and the `ctx` that CTX_BIN names (default `ctx`).
+# bash, env, cp, ln, mkdir, rm, du and cat, and the `ctx` that CTX_BIN names (default `ctx`).
 #
 # Usage: eligibility-check --share <data dir> --from <window id> --tree <tree dir>
 #          --config <ctx.toml> --work <local dir> --out <dir> [--github-source <id>]
@@ -135,9 +135,14 @@ if [ "$fill" -eq 1 ]; then
 	requests="$out/requests.jsonl"
 	: >"$requests"
 	# The first fetch seeds the watch list: from the windows after the marker, or with the
-	# items --seed names, which `ctx fetch --watch-items` reads.
+	# items --seed names, which `ctx fetch --watch-items` reads. A seed replaces the list the
+	# copy took from the share, so the check reads the seed's items alone; the share's own list
+	# is never touched.
 	seeding=(--watch-waiting)
-	[ -z "$seed" ] || seeding=(--watch-items "$seed")
+	if [ -n "$seed" ]; then
+		seeding=(--watch-items "$seed")
+		rm -f "$work/data/sources/$source_id/watch.json"
+	fi
 	run=1
 	while :; do
 		log="$out/fill-$run.log"

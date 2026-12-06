@@ -480,6 +480,56 @@ fn the_negative_seed_writes_only_the_listed_items() -> Result<()> {
 }
 
 #[test]
+fn the_seed_replaces_a_watch_list_copied_from_the_share() -> Result<()> {
+    let shared = "{\"version\":1,\"items\":{\"github:example-org/old\":[9]}}\n";
+    // Control: a share with no watch list. Then a share whose list names another item.
+    for copied_list in [false, true] {
+        let fixture = Fixture::new(
+            if copied_list {
+                "seed-copied-list"
+            } else {
+                "seed-no-list"
+            },
+            true,
+        )?;
+        if copied_list {
+            std::fs::create_dir_all(fixture.path("share/sources/github"))?;
+            fixture.write("share/sources/github/watch.json", shared)?;
+        }
+        let seed = fixture.write("seed.txt", "github:example-org/tasks#58\n")?;
+        let log = fixture.path("calls.log");
+        let aside = fixture.path("watch-aside.json");
+        let watch = fixture.path("work/data/sources/github/watch.json");
+        let ctx = fake_ctx(
+            &fixture.root,
+            &log,
+            &format!(
+                "  if [ \"$n\" -eq 1 ]; then env -u CTX_CREDENTIAL_GITHUB_APP -u CTX_CREDENTIAL_GITHUB_APP_FILE -u CTX_SECRET_GITHUB_APP -u CTX_SECRET_GITHUB_TOKENS '{}' \"$@\" >/dev/null 2>&1; cat '{}' > '{}'; echo '{REQUEST_LINE}' >&2; fi",
+                env!("CARGO_BIN_EXE_ctx"),
+                watch.display(),
+                aside.display()
+            ),
+        )?;
+        let output = fixture.driver(&ctx, &["--seed", &seed.display().to_string()], None)?;
+        let copied: Value = serde_json::from_str(&std::fs::read_to_string(&aside)?)?;
+        assert_eq!(
+            copied,
+            json!({"version": 1, "items": {"github:example-org/tasks": [58]}}),
+            "copied_list={copied_list}"
+        );
+        if copied_list {
+            assert_eq!(
+                std::fs::read_to_string(fixture.path("share/sources/github/watch.json"))?,
+                shared,
+                "the share's list is never written"
+            );
+        }
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    }
+    Ok(())
+}
+
+#[test]
 fn an_unanswered_fact_query_makes_the_fill_unknown() -> Result<()> {
     let fixture = Fixture::new("driver-unknown", true)?;
     let log = fixture.path("calls.log");
