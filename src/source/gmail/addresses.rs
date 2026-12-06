@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn a_mailbox_list_is_read_as_rfc_5322_reads_it() {
         for (header, addresses) in [
-            ("Ada <Ada@Theorem.example>", vec!["ada@theorem.example"]),
+            ("Ada <Ada@Example.org>", vec!["ada@example.org"]),
             (
                 "\"Side, Out\" <out@partner.example>, b@c.example",
                 vec!["out@partner.example", "b@c.example"],

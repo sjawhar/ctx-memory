@@ -139,7 +139,7 @@ fn gmail_drops_mail_that_names_a_term_the_environment_excludes() -> Result<()> {
             config: json!({}),
             cursor: Some(("me", "850@2026-10-24T00:00:00Z")),
             variables: &[
-                ("CTX_EXCLUDE_REPOSITORIES", "theorem-labs/synth"),
+                ("CTX_EXCLUDE_REPOSITORIES", "example-org/synth"),
                 ("CTX_EXCLUDE_TERMS", "Project Falcon"),
             ],
             routes: vec![
@@ -155,7 +155,7 @@ fn gmail_drops_mail_that_names_a_term_the_environment_excludes() -> Result<()> {
                 ),
                 (
                     "/gmail/v1/users/me/messages/dddddddddddddddd",
-                    mail("dddddddddddddddd", "[theorem-labs/synth] CI failed"),
+                    mail("dddddddddddddddd", "[example-org/synth] CI failed"),
                 ),
                 (
                     "/gmail/v1/users/me/messages/eeeeeeeeeeeeeeee",
@@ -163,7 +163,7 @@ fn gmail_drops_mail_that_names_a_term_the_environment_excludes() -> Result<()> {
                 ),
                 (
                     "/gmail/v1/users/me/messages/aaaaaaaaaaaaaaaa",
-                    mail("aaaaaaaaaaaaaaaa", "[theorem-labs/public-repo] CI failed"),
+                    mail("aaaaaaaaaaaaaaaa", "[example-org/public-repo] CI failed"),
                 ),
             ],
         }

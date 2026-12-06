@@ -194,10 +194,10 @@ fn an_address_is_named_whole_in_any_case() -> Result<()> {
     )?;
     for text in [
         "outside@partner.example",
-        "\"Out Side\" <OUTSIDE@partner.example>, ada@theorem.example",
+        "\"Out Side\" <OUTSIDE@partner.example>, ada@example.org",
         "mailto:outside@partner.example",
         "B@X.example",
-        "\"'outside@partner.example' via Synth\" <synth@theorem.example>",
+        "\"'outside@partner.example' via Synth\" <synth@example.org>",
         "O'Brien <o'brien@partner.example>",
         "'o'brien@partner.example'",
     ] {
@@ -208,8 +208,8 @@ fn an_address_is_named_whole_in_any_case() -> Result<()> {
         "someone@partner.example",
         "notoutside@partner.example",
         "outside@partner.example.org",
-        "ada@theorem.example",
-        "\"'ada@theorem.example' via Synth\" <synth@theorem.example>",
+        "ada@example.org",
+        "\"'ada@example.org' via Synth\" <synth@example.org>",
         "brien@partner.example",
     ] {
         assert!(!addresses.names_address(text), "{text}");
@@ -259,16 +259,16 @@ fn a_term_is_matched_whole_in_any_case() -> Result<()> {
     let terms = ContentNet::build(
         &NetLists {
             terms: &[" Project  Falcon ".to_owned()],
-            repositories: &["theorem-labs/synth".to_owned()],
+            repositories: &["example-org/synth".to_owned()],
             ..NetLists::default()
         },
         &|_| Ok(None),
     )?;
     for text in [
-        "see theorem-labs/synth for the plan",
-        "https://github.com/Theorem-Labs/Synth/pull/3",
-        "git@github.com:theorem-labs/synth.git",
-        "theorem-labs/<b>synth</b>",
+        "see example-org/synth for the plan",
+        "https://github.com/Example-Org/Synth/pull/3",
+        "git@github.com:example-org/synth.git",
+        "example-org/<b>synth</b>",
         "the project falcon\nkickoff",
         "PROJECT FALCON",
         "<b>Project</b>&nbsp;Falcon",
@@ -277,10 +277,10 @@ fn a_term_is_matched_whole_in_any_case() -> Result<()> {
         assert_eq!(ContentNet::default().hit_in(text), None, "{text:?}");
     }
     for text in [
-        "theorem-labs/synth-proofs",
-        "theorem-labs/synthb",
-        "xtheorem-labs/synth",
-        "theorem-labs/public-repo",
+        "example-org/synth-proofs",
+        "example-org/synthb",
+        "xexample-org/synth",
+        "example-org/public-repo",
         "the synth repository",
         "Project Falconer",
         "Quarterly plan",
@@ -306,7 +306,7 @@ fn a_term_is_bounded_as_a_key_is_and_a_repository_more_strictly() -> Result<()> 
     let net = ContentNet::build(
         &NetLists {
             terms: &["Falcon".to_owned()],
-            repositories: &["theorem-labs/synth".to_owned()],
+            repositories: &["example-org/synth".to_owned()],
             ..NetLists::default()
         },
         &|_| Ok(None),
@@ -315,7 +315,7 @@ fn a_term_is_bounded_as_a_key_is_and_a_repository_more_strictly() -> Result<()> 
         "Falcon_plan_v2.docx",
         "Falcon-team sync",
         "the falcon.",
-        "theorem-labs/synth",
+        "example-org/synth",
     ] {
         assert_eq!(net.hit_in(text), Some(Hit::Term), "{text:?}");
         assert_eq!(ContentNet::default().hit_in(text), None, "{text:?}");
@@ -323,8 +323,8 @@ fn a_term_is_bounded_as_a_key_is_and_a_repository_more_strictly() -> Result<()> 
     for text in [
         "Falconer",
         "Falcons",
-        "theorem-labs/synth-proofs",
-        "theorem-labs/synth_tools",
+        "example-org/synth-proofs",
+        "example-org/synth_tools",
     ] {
         assert_eq!(net.hit_in(text), None, "{text:?}");
     }
@@ -408,10 +408,10 @@ fn a_block_tag_reads_as_a_line_break_and_an_inline_tag_as_nothing() -> Result<()
 fn a_repository_is_owner_slash_name_and_a_term_is_three_characters_or_more() -> Result<()> {
     for refused in [
         "rocq",
-        "theorem-labs/",
+        "example-org/",
         "/synth",
         "a/b/c",
-        "theorem labs/synth",
+        "example org/synth",
     ] {
         let lists = NetLists {
             repositories: &[refused.to_owned()],
@@ -434,9 +434,9 @@ fn a_repository_is_owner_slash_name_and_a_term_is_three_characters_or_more() -> 
     }
     let both = ContentNet::build(&NetLists::default(), &|_| Ok(None))?
         .with_terms(&[], Some(" Project Falcon ,, "))?
-        .with_repositories(&[], Some("theorem-labs/synth"))?;
+        .with_repositories(&[], Some("example-org/synth"))?;
     assert_eq!(both.hit_in("Project Falcon"), Some(Hit::Term));
-    assert_eq!(both.hit_in("theorem-labs/synth"), Some(Hit::Term));
+    assert_eq!(both.hit_in("example-org/synth"), Some(Hit::Term));
     assert!(both.has_text_net());
     Ok(())
 }
