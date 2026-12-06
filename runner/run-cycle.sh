@@ -217,6 +217,10 @@ if [ -z "${CTX_RUN_CYCLE_LEASED:-}" ]; then
 	[ -x "$self" ] || refuse "run-cycle.sh runs itself again under the $lease_role lease, so it must be executable: $0"
 	export CTX_RUN_CYCLE_LEASED="$lease_role"
 	exec ctx lease run "$lease_role" --held-status 0 -- "$self" "$@"
+elif [ "$CTX_RUN_CYCLE_LEASED" != "$lease_role" ]; then
+	refuse "CTX_RUN_CYCLE_LEASED must equal $lease_role when the parent holds the lease"
+else
+	printf 'run-cycle: parent holds the %s lease\n' "$lease_role"
 fi
 
 # The address goes into models.yml as it is, so it must be an http or https origin: a host of
@@ -1468,13 +1472,15 @@ passable_windows() {
 
 # The moves that take the marker as far as pending answer $1 lets it, with $2 the windows it may
 # pass, one a line: `advance <window>` or `page <window> <ends_at>`. It takes the longest run of
-# the answer's windows, oldest first, that the marker may all pass. When the last of them is listed
-# as a page that is not its last, the moves are an advance past the window before it, when there is
-# one, and that page's record; otherwise they are an advance past the last of them.
+# the answer's windows, oldest first, without crossing a non-final page. For that page, the
+# moves are an advance past the window before it, when there is one, and the page's record;
+# otherwise they are an advance past the last window.
 marker_action() {
 	printf '%s' "$1" | jq -r --argjson passable "$2" '
 		(reduce (.data.windows[]? | objects) as $window ({run: [], open: true};
-			if .open and ($window.window | IN($passable[])) then .run += [$window] else .open = false end)
+			if .open and ($window.window | IN($passable[])) then
+				.run += [$window] | .open = (($window.page | type) != "object" or $window.page.last != false)
+			else .open = false end)
 		| .run) as $run
 		| ($run | last) as $last
 		| if $last == null then empty

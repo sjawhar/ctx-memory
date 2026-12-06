@@ -4,7 +4,7 @@
 //! program under the lease of its role, so two copies never run beside each other. The program
 //! is started once the lease is taken, its renewal state is checked every second while it runs,
 //! and it is given up once the program has exited. A program whose lease is lost is stopped:
-//! SIGTERM, then, 30 seconds later, SIGKILL to every process it started.
+//! SIGTERM, then SIGKILL to every process it started within 30 seconds and before lease takeover.
 //!
 //! The signals that stop a job (SIGTERM, SIGINT, SIGHUP) are passed on to the program, which
 //! decides how it stops. They are blocked in every thread of this process and taken with
@@ -170,12 +170,24 @@ fn supervise(mut child: Child, lease: Option<&Lease>, signals: &Signals) -> Ende
             }
             Ok(None) => {}
             Err(error) => {
-                return stop(&mut child, pid, signals, format!("waiting for it: {error}"))
+                return stop(
+                    &mut child,
+                    pid,
+                    lease,
+                    signals,
+                    format!("waiting for it: {error}"),
+                )
             }
         }
         if let Some(lease) = lease {
-            if let Err(error) = lease.check_local(STOP_GRACE + POLL) {
-                return stop(&mut child, pid, signals, one_line(&format!("{error:#}")));
+            if let Err(error) = lease.check_local(STOP_GRACE + 2 * POLL) {
+                return stop(
+                    &mut child,
+                    pid,
+                    Some(lease),
+                    signals,
+                    one_line(&format!("{error:#}")),
+                );
             }
         }
         if let Some(signal) = signals.wait(POLL) {
@@ -187,15 +199,37 @@ fn supervise(mut child: Child, lease: Option<&Lease>, signals: &Signals) -> Ende
 }
 
 /// Stops the program whose lease is lost: SIGTERM, and SIGKILL to its whole process group once
-/// it has exited or [`STOP_GRACE`] has passed, so nothing it started runs on beside the copy
-/// that holds the lease now. Signals that arrive meanwhile are still passed on.
-fn stop(child: &mut Child, pid: libc::pid_t, signals: &Signals, why: String) -> Ended {
+/// it has exited or its shutdown budget has passed. The budget leaves room before takeover
+/// even when supervision was delayed. Signals that arrive meanwhile are still passed on.
+fn stop(
+    child: &mut Child,
+    pid: libc::pid_t,
+    lease: Option<&Lease>,
+    signals: &Signals,
+    why: String,
+) -> Ended {
     send(pid, libc::SIGTERM);
     let deadline = Instant::now() + STOP_GRACE;
-    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
-        if let Some(signal) =
-            signals.wait(POLL.min(deadline.saturating_duration_since(Instant::now())))
-        {
+    while matches!(child.try_wait(), Ok(None)) {
+        let mut remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(lease) = lease {
+            let until_takeover = lease
+                .held
+                .state()
+                .map(|state| {
+                    (chrono::Duration::seconds(super::TAKEOVER)
+                        - (lease.held.clock.now() - state.renewed_at))
+                        .to_std()
+                        .unwrap_or_default()
+                        .saturating_sub(2 * POLL)
+                })
+                .unwrap_or_default();
+            remaining = remaining.min(until_takeover);
+        }
+        if remaining.is_zero() {
+            break;
+        }
+        if let Some(signal) = signals.wait(POLL.min(remaining)) {
             if signal != libc::SIGCHLD {
                 send(pid, signal);
             }
@@ -366,7 +400,7 @@ mod tests {
         )?);
         held.set(State {
             generation: 1,
-            renewed_at: chrono::Utc::now() - chrono::Duration::seconds(89),
+            renewed_at: chrono::Utc::now() - chrono::Duration::seconds(88),
             lost: None,
             released: false,
         })?;
@@ -396,8 +430,104 @@ mod tests {
             .map_err(|_| anyhow::anyhow!("the supervisor panicked"))??;
         assert!(
             ended == Ok(true),
-            "the program was not stopped at renewal age 89 s, leaving its 30 s grace and polling latency inside the 120 s takeover: {ended:?} after {:?}",
+            "the program was not stopped at renewal age 88 s, leaving its 30 s grace and two polling intervals inside the 120 s takeover: {ended:?} after {:?}",
             started.elapsed()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_poll_shortens_the_stop_grace_before_takeover() -> Result<()> {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        use anyhow::{ensure, Context as _};
+
+        use crate::lease::{Clock, Held, Lease, State};
+
+        let now = chrono::Utc::now();
+        let age = Arc::new(AtomicI64::new(87));
+        let ticking = Arc::clone(&age);
+        let (sampled, readings) = mpsc::channel();
+        let mut held = Held::new("test-leases", "ingest", "holder", Clock::system())?;
+        held.set(State {
+            generation: 1,
+            renewed_at: now,
+            lost: None,
+            released: false,
+        })?;
+        held.clock = Clock::from_fn(move || {
+            let age = ticking.load(Ordering::SeqCst);
+            let _ = sampled.send(age);
+            now + chrono::Duration::seconds(age)
+        });
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "trap 'printf \"term\\n\"' TERM; printf 'ready\\n'; while :; do sleep 0.1; done",
+            ])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let pid = super::child_pid(&child);
+        let stdout = child
+            .stdout
+            .take()
+            .context("the child's stdout is absent")?;
+        let (observed, observations) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().take(2) {
+                let _ = observed.send(line);
+            }
+        });
+        let ready = observations.recv_timeout(Duration::from_secs(2));
+        if !matches!(&ready, Ok(Ok(line)) if line == "ready") {
+            super::kill_group(pid);
+            let _ = child.wait();
+            let _ = reader.join();
+            anyhow::bail!("the TERM-resistant child was not ready: {ready:?}");
+        }
+        let (send, receive) = mpsc::channel();
+        let supervisor = std::thread::spawn(move || -> Result<()> {
+            let signals = Signals::block()?;
+            let lease = Lease {
+                held: Arc::new(held),
+                renewal: None,
+            };
+            let ended = super::supervise(child, Some(&lease), &signals);
+            lease.forsake();
+            send.send(matches!(ended, super::Ended::Lost(_)))?;
+            Ok(())
+        });
+        let first = readings.recv_timeout(Duration::from_secs(2));
+        age.store(105, Ordering::SeqCst);
+        let terminated = observations.recv_timeout(Duration::from_secs(3));
+        age.store(119, Ordering::SeqCst);
+        let ended = receive.recv_timeout(Duration::from_secs(2));
+        if ended.is_err() {
+            super::kill_group(pid);
+        }
+        supervisor
+            .join()
+            .map_err(|_| anyhow::anyhow!("the supervisor panicked"))??;
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("the child observer panicked"))?;
+        ensure!(
+            first == Ok(87),
+            "the initial lease poll was not seen: {first:?}"
+        );
+        ensure!(
+            matches!(&terminated, Ok(Ok(line)) if line == "term"),
+            "the overdue poll did not send SIGTERM: {terminated:?}"
+        );
+        ensure!(
+            ended == Ok(true),
+            "the grace was not shortened when a slow poll left one second before takeover: {ended:?}"
         );
         Ok(())
     }
