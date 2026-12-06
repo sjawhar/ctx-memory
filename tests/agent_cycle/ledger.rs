@@ -877,3 +877,53 @@ fn every_disposition_the_runner_keeps_counts_as_complete_in_the_ledger() -> Resu
     );
     Ok(())
 }
+
+/// A pointer keeps the first disposition the runner can keep, so records are checked before a
+/// repeated pointer is dropped: a first naming that cites a record the server does not hold
+/// leaves the pointer to the valid naming after it, and is not a repetition. Control: with both
+/// namings valid, the first holds and the second is named as a repetition.
+#[test]
+fn a_valid_later_naming_survives_a_first_naming_of_a_missing_record() -> Result<()> {
+    let pending = pending_answer(&[(W1, 2)]);
+    for (first, repeated) in [("decisions/a.md", 1), ("decisions/missing.md", 0)] {
+        let result = json!({"windows": [{"window": W1, "dispositions": [
+            {"record": first, "pointers": [listed_pointer(W1, 1)]},
+            {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1), listed_pointer(W1, 2)]}
+        ]}]});
+        let verdict = after_one_session(
+            &reported(&result),
+            &Around {
+                pending: &[&pending],
+                records: &["decisions/a.md"],
+                ..Around::default()
+            },
+        )?;
+
+        let lines = ledger_lines(&verdict, W1)?;
+        ensure!(
+            ledger_pointers(&verdict, W1)? == [listed_pointer(W1, 1), listed_pointer(W1, 2)]
+                && lines
+                    .iter()
+                    .all(|line| line.get("record") == Some(&json!("decisions/a.md"))),
+            "first {first}: the ledger does not hold each pointer once, with a record the server \
+             holds: {lines:?}"
+        );
+        ensure!(
+            verdict.status.success()
+                && verdict.moves == [format!("marker advance {W1} (ledger 2)")],
+            "first {first}: the window was not passed ({}): {:?} {}",
+            verdict.status,
+            verdict.moves,
+            verdict.stderr
+        );
+        ensure!(
+            verdict
+                .lines_saying(&named_twice(W1, &listed_pointer(W1, 1)))
+                .len()
+                == repeated,
+            "first {first}: the repeated pointer was not named {repeated} time(s): {}",
+            verdict.stderr
+        );
+    }
+    Ok(())
+}
