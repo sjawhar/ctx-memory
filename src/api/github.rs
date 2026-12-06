@@ -8,7 +8,7 @@
 //! each installation's read-only token to a Secret Manager secret, which this program only reads.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -265,6 +265,11 @@ impl InstallationToken {
     }
 }
 
+/// The permissions the fetch token asks for beyond reading contents, issues and pull requests:
+/// review readiness reads check runs and commit statuses with them. An installation that does not
+/// grant them refuses the whole mint, and the fetch mints once more without them.
+const READINESS_PERMISSIONS: [&str; 2] = ["checks", "statuses"];
+
 /// What an installation token may do.
 #[derive(Debug, Serialize)]
 pub struct TokenRequest {
@@ -303,7 +308,7 @@ impl TokenRequest {
     #[must_use]
     pub fn read_only() -> Self {
         let mut request = Self::base_read_only();
-        for name in ["statuses", "checks"] {
+        for name in READINESS_PERMISSIONS {
             request
                 .permissions
                 .insert(name.to_owned(), "read".to_owned());
@@ -496,7 +501,7 @@ impl App {
                 && request
                     .permissions
                     .keys()
-                    .any(|name| matches!(name.as_str(), "checks" | "statuses"))
+                    .any(|name| READINESS_PERMISSIONS.contains(&name.as_str()))
             {
                 refusal.context(OptionalPermissionsRefused)
             } else {
@@ -611,14 +616,59 @@ enum Tokens {
     /// stale one.
     Minted {
         app: App,
-        held: RefCell<BTreeMap<u64, InstallationToken>>,
-        reported: RefCell<BTreeSet<u64>>,
-        reported_missing: RefCell<BTreeSet<u64>>,
-        limited: RefCell<BTreeSet<u64>>,
+        held: RefCell<BTreeMap<u64, Minted>>,
     },
     /// Read from the token secret, whose newest read is kept until the secret is read again:
     /// before each installation's fetch, and when GitHub refuses a token with `401`.
     Secret(RefCell<Option<InstallationTokens>>),
+}
+
+/// One installation's minted token, and what this run has said about its mints.
+struct Minted {
+    token: InstallationToken,
+    /// Whether the token was minted without [`READINESS_PERMISSIONS`], since GitHub refused them.
+    limited: bool,
+    /// Whether this run has reported which readiness permissions a mint lacked, which it does
+    /// once for each installation.
+    reported_missing: bool,
+}
+
+/// Mints `installation`'s read-only token with [`READINESS_PERMISSIONS`], and once more without
+/// them when GitHub refuses them, and answers the token and whether it lacks them. With
+/// `report_missing`, a token minted without them is reported in one line naming each one the
+/// installation did not grant.
+fn mint_read_only(
+    app: &App,
+    installation: u64,
+    report_missing: bool,
+) -> Result<(InstallationToken, bool)> {
+    let error = match app.installation_token(installation, &TokenRequest::read_only()) {
+        Ok(minted) => return Ok((minted, false)),
+        Err(error) => error,
+    };
+    if !error.is::<OptionalPermissionsRefused>() {
+        return Err(error);
+    }
+    let minted = app.installation_token(installation, &TokenRequest::base_read_only())?;
+    if report_missing {
+        let missing = minted.permissions.as_ref().map_or_else(
+            || "unknown (response omitted permissions)".to_owned(),
+            |granted| {
+                READINESS_PERMISSIONS
+                    .into_iter()
+                    .filter(|name| {
+                        !matches!(
+                            granted.get(*name).map(String::as_str),
+                            Some("read" | "write" | "admin")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        );
+        eprintln!("github: installation {installation}: token mint lacks permissions: {missing}");
+    }
+    Ok((minted, true))
 }
 
 impl GithubClient {
@@ -646,9 +696,6 @@ impl GithubClient {
             tokens: Tokens::Minted {
                 app,
                 held: RefCell::new(BTreeMap::new()),
-                reported: RefCell::new(BTreeSet::new()),
-                reported_missing: RefCell::new(BTreeSet::new()),
-                limited: RefCell::new(BTreeSet::new()),
             },
         }
     }
@@ -662,56 +709,22 @@ impl GithubClient {
     /// read or holds no token for the installation.
     fn token(&self, installation: u64) -> Result<String> {
         match &self.tokens {
-            Tokens::Minted {
-                app,
-                held,
-                reported,
-                reported_missing,
-                limited,
-            } => {
-                if let Some(token) = held
+            Tokens::Minted { app, held } => {
+                if let Some(minted) = held
                     .borrow()
                     .get(&installation)
-                    .filter(|token| token.usable())
+                    .filter(|minted| minted.token.usable())
                 {
-                    return Ok(token.token.clone());
+                    return Ok(minted.token.token.clone());
                 }
-                let minted = match app.installation_token(installation, &TokenRequest::read_only())
-                {
-                    Ok(minted) => {
-                        limited.borrow_mut().remove(&installation);
-                        minted
-                    }
-                    Err(error) => {
-                        if !error.is::<OptionalPermissionsRefused>() {
-                            return Err(error);
-                        }
-                        let minted =
-                            app.installation_token(installation, &TokenRequest::base_read_only())?;
-                        if reported_missing.borrow_mut().insert(installation) {
-                            let missing = minted.permissions.as_ref().map_or_else(
-                                || "unknown (response omitted permissions)".to_owned(),
-                                |granted| {
-                                    ["checks", "statuses"]
-                                        .into_iter()
-                                        .filter(|name| {
-                                            !matches!(
-                                                granted.get(*name).map(String::as_str),
-                                                Some("read" | "write" | "admin")
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                },
-                            );
-                            eprintln!("github: installation {installation}: token mint lacks permissions: {missing}");
-                        }
-                        limited.borrow_mut().insert(installation);
-                        minted
-                    }
-                };
-                if reported.borrow_mut().insert(installation) {
-                    let granted = minted.permissions.as_ref().map_or_else(
+                let previous = held
+                    .borrow()
+                    .get(&installation)
+                    .map(|minted| minted.reported_missing);
+                let reported_missing = previous.unwrap_or(false);
+                let (token, limited) = mint_read_only(app, installation, !reported_missing)?;
+                if previous.is_none() {
+                    let granted = token.permissions.as_ref().map_or_else(
                         || "unknown (response omitted permissions)".to_owned(),
                         |permissions| serde_json::to_string(permissions).unwrap_or_default(),
                     );
@@ -719,9 +732,16 @@ impl GithubClient {
                         "github: installation {installation}: token permissions granted: {granted}"
                     );
                 }
-                let token = minted.token.clone();
-                held.borrow_mut().insert(installation, minted);
-                Ok(token)
+                let secret = token.token.clone();
+                held.borrow_mut().insert(
+                    installation,
+                    Minted {
+                        token,
+                        limited,
+                        reported_missing: reported_missing || limited,
+                    },
+                );
+                Ok(secret)
             }
             Tokens::Secret(newest) => {
                 let mut newest = newest.borrow_mut();
@@ -738,7 +758,10 @@ impl GithubClient {
     #[must_use]
     pub fn readiness_limited(&self, installation: u64) -> bool {
         match &self.tokens {
-            Tokens::Minted { limited, .. } => limited.borrow().contains(&installation),
+            Tokens::Minted { held, .. } => held
+                .borrow()
+                .get(&installation)
+                .is_some_and(|minted| minted.limited),
             Tokens::Secret(_) => false,
         }
     }
