@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::github::{api_base, retry_after, Page, PageKind, Repo, Unauthorized};
+use crate::eligibility::raw::{self, PullFactsRaw};
 use crate::exclude::Exclusion;
 use crate::record::Record;
 
@@ -768,19 +769,20 @@ fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemF
         else {
             continue;
         };
-        let requests: Vec<Value> = item
-            .requests
-            .iter()
-            .map(super::pulls::PendingRequest::raw)
-            .collect();
-        fields.insert("draft".to_owned(), Value::Bool(item.draft));
-        fields.insert("head".to_owned(), json!(item.head));
-        fields.insert("review_decision".to_owned(), json!(item.review_decision));
-        fields.insert(
-            "classic_protection".to_owned(),
-            json!(item.classic_protection),
-        );
-        fields.insert("review_requests".to_owned(), Value::Array(requests));
+        let added = raw::write(&PullFactsRaw {
+            draft: item.draft,
+            head: item.head.clone(),
+            review_decision: item.review_decision.clone(),
+            classic_protection: item.classic_protection,
+            review_requests: item
+                .requests
+                .iter()
+                .map(super::pulls::PendingRequest::raw)
+                .collect(),
+        });
+        if let Value::Object(added) = added {
+            fields.extend(added);
+        }
     }
 }
 

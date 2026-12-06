@@ -9,8 +9,9 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Serialize;
 
+use super::raw::{self, AccountsRaw, PendingRequestRaw, ReviewRequestRaw};
 use super::report::{rows, write_rows, MessageReport, Range};
-use super::{AuthorKind, Decision, Eligibility, People, Reason};
+use super::{AuthorKind, Decision, Eligibility, People, Reason, RequestKind};
 use crate::context::Context;
 use crate::record::Record;
 use crate::source::github::{RequestLine, RequestTo, RequestVerdict};
@@ -181,16 +182,13 @@ fn is_kept(row: &Row) -> bool {
     row.report.verdict == Decision::Kept
 }
 
-/// Who wrote `row`, by the record's author and the account kind it carries, judged apart
-/// from the report's own answer.
+/// Who wrote `row`, by the record's author and the account kind it carries, whatever its
+/// label says: judged apart from the report's own answer.
 fn author_kind(row: &Row, people: &People) -> AuthorKind {
+    let accounts: AccountsRaw = raw::read(&row.record.raw);
     people.kind(
         row.record.author.as_deref(),
-        row.record
-            .raw
-            .get("author_type")
-            .or_else(|| row.record.raw.get("actor_type"))
-            .and_then(serde_json::Value::as_str),
+        accounts.author_type.or(accounts.actor_type).as_deref(),
     )
 }
 
@@ -318,17 +316,15 @@ fn request_findings(
 ) -> Vec<Finding> {
     rows.iter()
         .filter(|row| is_kept(row))
-        .filter(|row| {
-            row.record
-                .raw
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                == Some("ready")
-                || row.report.reason == Reason::ReviewRequestReady
-        })
         .filter_map(|row| {
+            let facts: ReviewRequestRaw = raw::read(&row.record.raw);
+            (facts.kind == Some(RequestKind::Ready)
+                || row.report.reason == Reason::ReviewRequestReady)
+                .then_some((row, facts))
+        })
+        .filter_map(|(row, facts)| {
             let (item, _) = row.report.pointer.split_once("/review-request/")?;
-            if let Some(why) = ready_exclusion(&row.record.raw, people.person()) {
+            if let Some(why) = ready_exclusion(&facts, people.person()) {
                 return Some(Finding {
                     check: Check::RequestsNotStored,
                     text: format!(
@@ -356,57 +352,44 @@ fn request_findings(
         .collect()
 }
 
-fn ready_exclusion(raw: &serde_json::Value, person: &str) -> Option<&'static str> {
-    let same_person = |value: Option<&serde_json::Value>| {
-        value
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|login| login.eq_ignore_ascii_case(person))
-    };
-    let Some(requests) = raw
-        .get("review_requests")
-        .and_then(serde_json::Value::as_array)
-    else {
+fn ready_exclusion(raw: &ReviewRequestRaw, person: &str) -> Option<&'static str> {
+    let same_person =
+        |login: Option<&str>| login.is_some_and(|login| login.eq_ignore_ascii_case(person));
+    let Some(requests) = &raw.review_requests else {
         return Some("unread-readiness-facts");
     };
-    let asks_person = |request: &&serde_json::Value| {
-        same_person(request.get("reviewer")) && request["team"] == false
+    let asks_person = |request: &&PendingRequestRaw| {
+        same_person(request.reviewer.as_deref()) && request.team == Some(false)
     };
     if !requests.iter().any(|request| asks_person(&request)) {
         return Some("team-request");
     }
-    if raw["as_code_owner"] != true
-        || raw["code_owner_required"] != true
+    if raw.as_code_owner != Some(true)
+        || raw.code_owner_required != Some(true)
         || !requests
             .iter()
             .filter(asks_person)
-            .any(|request| request["as_code_owner"] == true)
+            .any(|request| request.as_code_owner)
     {
         return Some("code-owner-not-required");
     }
     if requests
         .iter()
-        .any(|request| request["as_code_owner"] == true && !asks_person(&request))
+        .any(|request| request.as_code_owner && !asks_person(&request))
     {
         return Some("other-code-owner");
     }
-    let reviewed = raw
-        .get("reviews")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|reviews| {
-            reviews.iter().any(|review| {
-                review["state"] == "APPROVED"
-                    && review
-                        .get("author")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|author| !author.eq_ignore_ascii_case(person))
-                    && review
-                        .get("commit")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|commit| {
-                            Some(commit) == raw.get("head").and_then(serde_json::Value::as_str)
-                        })
-            })
-        });
+    let reviewed = raw.reviews.iter().flatten().any(|review| {
+        review.state.as_deref() == Some("APPROVED")
+            && review
+                .author
+                .as_deref()
+                .is_some_and(|author| !author.eq_ignore_ascii_case(person))
+            && review
+                .commit
+                .as_deref()
+                .is_some_and(|commit| Some(commit) == raw.head.as_deref())
+    });
     if !reviewed {
         return Some("unreviewed-head");
     }

@@ -14,6 +14,7 @@
 //! Without a `person_login` the rule is off and every message is kept.
 
 pub mod check;
+pub mod raw;
 pub mod report;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,7 @@ use crate::exclude::glob;
 use crate::record::Record;
 use crate::source::gmail::{notification_rule, NotificationRule};
 use crate::windows::Window;
+use raw::GithubRaw;
 
 /// How many windows' dropped sets one process keeps.
 pub const DROPPED_CACHE_WINDOWS: usize = 1024;
@@ -531,34 +533,42 @@ impl People {
 
 /// The verdict on a GitHub record; the first rule that matches decides.
 fn github_verdict(people: &People, record: &Record) -> Verdict {
-    let raw = &record.raw;
     let label = record.label.as_deref();
-    let author_type = raw_str(raw, "author_type").or_else(|| raw_str(raw, "actor_type"));
-    let author_kind = people.kind(record.author.as_deref(), author_type);
+    let raw = GithubRaw::read(label, &record.raw);
+    let author_kind = people.kind(record.author.as_deref(), raw.account_kind());
     let verdict = |reason| Verdict::new(reason, author_kind);
     if is_commit(&record.pointer) || label == Some("commit") {
         return verdict(Reason::Commit);
     }
-    if label == Some("review-request") {
-        // A request the record says was asked of someone else is not the person's, as when
-        // `person_login` changed after the window was fetched.
-        let asks_person = raw_str(raw, "requested").is_some_and(|login| people.is(login));
-        let kind = raw
-            .get("kind")
-            .and_then(|kind| RequestKind::deserialize(kind).ok());
-        return match kind {
-            Some(RequestKind::Ready) if asks_person => verdict(Reason::ReviewRequestReady),
-            Some(RequestKind::ByName)
-                if asks_person
-                    && people.is_person(raw_str(raw, "actor"), raw_str(raw, "actor_type")) =>
-            {
-                verdict(Reason::ReviewRequestByName)
-            }
-            _ => verdict(Reason::ReviewRequestNotEligible),
-        };
-    }
-    if label == Some("assigned") && raw_str(raw, "assignee").is_some_and(|login| people.is(login)) {
-        return verdict(Reason::Assigned);
+    match &raw {
+        GithubRaw::ReviewRequest(request) => {
+            // A request the record says was asked of someone else is not the person's, as when
+            // `person_login` changed after the window was fetched.
+            let asks_person = request
+                .requested
+                .as_deref()
+                .is_some_and(|login| people.is(login));
+            return match request.kind {
+                Some(RequestKind::Ready) if asks_person => verdict(Reason::ReviewRequestReady),
+                Some(RequestKind::ByName)
+                    if asks_person
+                        && people
+                            .is_person(request.actor.as_deref(), request.actor_type.as_deref()) =>
+                {
+                    verdict(Reason::ReviewRequestByName)
+                }
+                _ => verdict(Reason::ReviewRequestNotEligible),
+            };
+        }
+        GithubRaw::Assigned(assigned)
+            if assigned
+                .assignee
+                .as_deref()
+                .is_some_and(|login| people.is(login)) =>
+        {
+            return verdict(Reason::Assigned);
+        }
+        GithubRaw::Item(_) | GithubRaw::Assigned(_) | GithubRaw::Authored(_) => {}
     }
     if author_kind == AuthorKind::Person {
         return verdict(Reason::Person);
@@ -571,18 +581,10 @@ fn github_verdict(people: &People, record: &Record) -> Verdict {
     {
         return verdict(Reason::NamesPerson);
     }
-    if matches!(label, Some("issue" | "pull_request"))
-        && raw
-            .get("assignees")
-            .and_then(Value::as_array)
-            .is_some_and(|assignees| {
-                assignees
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|login| people.is(login))
-            })
-    {
-        return verdict(Reason::Assigned);
+    if let GithubRaw::Item(item) = &raw {
+        if item.assignees.iter().any(|login| people.is(login)) {
+            return verdict(Reason::Assigned);
+        }
     }
     if author_kind == AuthorKind::Bot {
         verdict(Reason::Bot)
@@ -625,10 +627,6 @@ fn is_commit(pointer: &str) -> bool {
             .next()
             .is_some_and(|repository| repository.contains('@'))
     })
-}
-
-fn raw_str<'a>(raw: &'a Value, field: &str) -> Option<&'a str> {
-    raw.get(field).and_then(Value::as_str)
 }
 
 /// A header of a mail the Gmail source stored whole, its name matched without regard to case.

@@ -22,6 +22,8 @@ use serde_json::{json, Map, Value};
 use anyhow::{bail, Context as _, Result};
 
 use crate::api::github::Repo;
+pub(super) use crate::eligibility::raw::ClassicProtection;
+use crate::eligibility::raw::PendingRequestRaw;
 use crate::eligibility::People;
 
 use super::events::UnreadReason;
@@ -80,13 +82,17 @@ pub(super) struct PendingRequest {
 }
 
 impl PendingRequest {
-    pub(super) fn raw(&self) -> Value {
+    pub(super) fn raw(&self) -> PendingRequestRaw {
         let (reviewer, team) = match &self.reviewer {
-            Reviewer::User(login) | Reviewer::Bot(login) => (Some(login), Some(false)),
-            Reviewer::Team(slug) => (Some(slug), Some(true)),
+            Reviewer::User(login) | Reviewer::Bot(login) => (Some(login.clone()), Some(false)),
+            Reviewer::Team(slug) => (Some(slug.clone()), Some(true)),
             Reviewer::Hidden => (None, None),
         };
-        json!({"reviewer": reviewer, "team": team, "as_code_owner": self.as_code_owner})
+        PendingRequestRaw {
+            reviewer,
+            team,
+            as_code_owner: self.as_code_owner,
+        }
     }
 }
 
@@ -140,15 +146,6 @@ pub(super) enum Completeness {
 pub(super) struct BranchRules {
     pub(super) code_owner: bool,
     pub(super) contexts: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum ClassicProtection {
-    NotApplicable,
-    Absent,
-    Present,
-    Unreadable,
 }
 
 /// A reviewer's latest opinion of a pull request.
