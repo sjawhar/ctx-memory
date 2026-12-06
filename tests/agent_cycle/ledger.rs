@@ -431,3 +431,123 @@ fn an_empty_window_is_passed_and_a_model_error_after_it_gets_no_retry() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn a_pending_answer_larger_than_one_argument_keeps_its_dispositions() -> Result<()> {
+    let mut pending: Value = serde_json::from_str(&pending_answer(&[(W1, 1)]))?;
+    pending
+        .pointer_mut("/data")
+        .and_then(Value::as_object_mut)
+        .context("the pending fixture has no data object")?
+        .insert(
+            "delta".to_owned(),
+            json!({"text": "x".repeat(23 * 1024 * 1024)}),
+        );
+    let pending = pending.to_string();
+    ensure!(pending.len() > 131_072 && pending.len() < 24 * 1024 * 1024);
+    let result = json!({"windows": [{"window": W1, "dispositions": [
+        {"reason": "nothing-new", "pointers": [listed_pointer(W1, 1)]}
+    ]}]});
+    let verdict = after_one_session(
+        &reported(&result),
+        &Around {
+            pending: &[&pending],
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        verdict.status.success() && verdict.moves == [format!("marker advance {W1} (ledger 1)")],
+        "a supported pending answer lost its disposition ({:?}): {}",
+        verdict.moves,
+        verdict.stderr
+    );
+    Ok(())
+}
+
+#[test]
+fn only_complete_dispositions_for_the_ledgers_window_count() -> Result<()> {
+    let pending = pending_answer(&[(W1, 1)]);
+    let complete = json!({
+        "pointer": listed_pointer(W1, 1), "window": W1, "at": "2026-11-01T01:30:00Z",
+        "disposition": "none", "reason": "nothing-new", "mode": "windows",
+        "session": "ctx-agent-earlier"
+    });
+    let mut invalid = Vec::new();
+    for key in ["window", "at", "disposition", "reason", "mode", "session"] {
+        let mut line = complete.clone();
+        line.as_object_mut()
+            .context("the fixture is not an object")?
+            .remove(key);
+        invalid.push((format!("missing {key}"), line));
+    }
+    for (key, value) in [
+        ("window", json!(W2)),
+        ("at", json!("not-a-time")),
+        ("mode", json!("other")),
+        ("session", json!("")),
+        ("reason", json!("")),
+        ("disposition", json!("unknown")),
+        ("pointer", json!(null)),
+    ] {
+        let mut line = complete.clone();
+        line.as_object_mut()
+            .context("the fixture is not an object")?
+            .insert(key.to_owned(), value);
+        invalid.push((format!("invalid {key}"), line));
+    }
+    let mut no_record = complete.clone();
+    no_record
+        .as_object_mut()
+        .context("the fixture is not an object")?
+        .insert("disposition".to_owned(), json!("record"));
+    no_record
+        .as_object_mut()
+        .context("the fixture is not an object")?
+        .remove("reason");
+    invalid.push(("missing record".to_owned(), no_record));
+    for (label, line) in invalid {
+        let ledger = format!("{line}\n");
+        let verdict = after_one_session(
+            &reported(&json!({"windows": []})),
+            &Around {
+                pending: &[&pending],
+                ledger: &[(W1, &ledger)],
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            verdict.status.code() == Some(1)
+                && verdict.moves.is_empty()
+                && verdict.stderr.contains(&format!(
+                    "window {W1}: ignoring incomplete disposition at line 1"
+                ))
+                && verdict.stderr.contains(&waiting_line(W1, 1, 1)),
+            "{label} counted as a complete disposition or had no warning: {:?} {}",
+            verdict.moves,
+            verdict.stderr
+        );
+    }
+    for disposition in [
+        complete,
+        json!({"pointer": listed_pointer(W1, 1), "window": W1, "at": "2026-11-01T01:30:00Z",
+            "disposition": "record", "record": "decisions/existing.md",
+            "mode": "threads", "session": "ctx-agent-earlier"}),
+    ] {
+        let ledger = format!("{disposition}\n");
+        let verdict = after_one_session(
+            &reported(&json!({"windows": []})),
+            &Around {
+                pending: &[&pending],
+                ledger: &[(W1, &ledger)],
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            verdict.status.success() && verdict.moves.len() == 1 && verdict.stderr.is_empty(),
+            "a complete disposition was not accepted: {:?} {}",
+            verdict.moves,
+            verdict.stderr
+        );
+    }
+    Ok(())
+}

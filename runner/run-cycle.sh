@@ -406,6 +406,21 @@ check_protocol() {
 
 check_protocol
 
+validate_pending() {
+	if ! invalid_windows="$(printf '%s' "$1" | jq -r '.data.windows[]
+		| select((.listed_pointers | type) != "array") | .window')"; then
+		refuse "could not read the windows in ctx pending"
+	fi
+	if [ -n "$invalid_windows" ]; then
+		while IFS= read -r invalid_window; do
+			echo "run-cycle: window $invalid_window: ctx pending did not give a listed_pointers array; starting no session" >&2
+		done <<EOF
+$invalid_windows
+EOF
+		exit 1
+	fi
+}
+
 # A cycle handles the pending windows, and exits 0 when there are none. A maintenance pass handles
 # no window, so it does not ask. The cap is passed here too, so this read is the size the session's
 # own read will be: an uncapped read of a long backlog is what the cap exists to avoid, and it can
@@ -421,6 +436,7 @@ if [ -z "$pass" ]; then
 	# ctx writes its JSON error envelope to stdout, so that capture also holds the reason a failed
 	# run has, and it is printed here rather than ending in a variable nobody reads.
 	if pending="$(ctx pending --json "$@")"; then
+		validate_pending "$pending"
 		windows="$(printf '%s' "$pending" | jq '.data.windows | length')"
 	else
 		status=$?
@@ -1339,9 +1355,14 @@ window_result() {
 		return 0
 		;;
 	esac
-	printf '%s' "${result_line#window-result }" | jq -cs --argjson pending "$2" '
+	{
+		printf '%s\n' "$2"
+		printf '%s\n' "${result_line#window-result }"
+	} | jq -cs '
 		def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 		def reason: type == "string" and IN("nothing-new", "not-a-record", "already-recorded");
+		.[0] as $pending | .[1:]
+		|
 		([$pending.data.windows[]? | objects
 			| select(.window | type == "string" and test("^[0-9A-Za-z-]{1,64}$"))
 			| {key: .window, value: [.listed_pointers[]? | strings]}] | from_entries) as $listed
@@ -1400,25 +1421,32 @@ write_dispositions() {
 	done
 }
 
-# How many pointers of JSON list $2 no line of window $1's ledger file names, among the lines that
-# parse. A window with no ledger file yet, or a name no ledger file could have, has a line for
-# none of them.
+# How many pointers of JSON list $2 have no complete disposition in window $1's ledger.
 undisposed() {
 	case "$1" in
 	"" | *[!0-9A-Za-z-]*) ledger_file=/dev/null ;;
 	*) ledger_file="$ledger_dir/$1.jsonl" ;;
 	esac
 	[ -f "$ledger_file" ] || ledger_file=/dev/null
-	jq -Rn --argjson wanted "$2" '
-		(reduce (inputs | fromjson? | objects | .pointer | strings) as $pointer ({}; .[$pointer] = true)) as $held
+	jq -Rnr --arg window "$1" --argjson wanted "$2" '
+		def nonempty: type == "string" and length > 0;
+		def complete:
+			try (type == "object" and (.pointer | nonempty) and .window == $window
+				and (.at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and (fromdateiso8601 | type == "number"))
+				and (.mode | IN("windows", "threads")) and (.session | nonempty)
+				and (if .disposition == "record" then
+					.record | type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$")
+				elif .disposition == "none" then
+					.reason | IN("nothing-new", "not-a-record", "already-recorded", "released:nothing-new", "released:not-a-record", "released:already-recorded")
+				else false end)) catch false;
+		(reduce inputs as $line ({};
+			(try ($line | fromjson) catch null) as $entry
+			| if ($entry | complete) then .[$entry.pointer] = true
+				else ("run-cycle: window \($window): ignoring incomplete disposition at line \(input_line_number)\n" | stderr | empty), . end)) as $held
 		| [$wanted[] | select($held[.] | not)] | length' "$ledger_file"
 }
 
-# Each window of pending answer $1, one line of compact JSON each: its id, how many messages the
-# answer lists of it (`listed`, the length of its `listed_pointers`), and how many of those have
-# no ledger line (`missing`, undisposed). A window that lists no message is missing none. The
-# server of this runner's protocol version names every window's listed pointers, as a list, so a
-# window entry without one is not a window of the answer and is left out.
+# Each validated window of pending answer $1, with its listed and undisposed message counts.
 window_gaps() {
 	printf '%s' "$1" | jq -c '.data.windows[]? | objects
 		| {window: (.window | strings), pointers: (.listed_pointers | arrays)}' |
@@ -1607,6 +1635,7 @@ if [ -n "$retry_reason" ]; then
 		context_file="$CTX_DATA_DIR/agent-sessions/$execution-retry.context.json"
 		refuse_unreadable_windows "$marker_window"
 		if pending="$(ctx pending --json ${CTX_CYCLE_MAX_WINDOWS:+--limit "$CTX_CYCLE_MAX_WINDOWS"})"; then
+			validate_pending "$pending"
 			prepare_context "$pending"
 			cycle_prompt
 		else
