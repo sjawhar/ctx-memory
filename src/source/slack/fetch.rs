@@ -23,9 +23,9 @@ use super::records::{
 };
 use super::SlackConfig;
 
-/// How long after it is posted a message nobody has answered is read again, so that its first
-/// reply is found and its thread followed. A first reply later than this is not read, and
-/// neither is the rest of that thread.
+/// History lookback from the cursor for first-reply discovery, capped by `thread_poll_days`.
+/// Without a cursor, the lookback counts from the window end.
+/// This bounds the history interval, not the delay between a parent and its first reply.
 const FIRST_REPLY_HOURS: i64 = 48;
 pub(super) const THREAD_INDEX_FILE: &str = "threads.json";
 
@@ -224,28 +224,30 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     let mut ends = Vec::with_capacity(streams.len());
 
     for channel in streams {
-        let result = window_start(
-            request.cursors.get(channel).map(String::as_str),
-            request.window_end,
-            request.backfill_hours,
-        )
-        .and_then(|start| {
-            let span = Span {
-                start,
-                end: slice_end(start, request.window_end),
-                window_end: request.window_end,
-            };
-            fetch_channel(
-                api,
-                channel,
-                span,
-                config,
-                &request.source.scheme,
-                &mut thread_index,
-                &mut names,
-            )
-            .map(|(records, skipped)| (records, skipped, span))
-        });
+        let cursor = request.cursors.get(channel).map(String::as_str);
+        let result =
+            window_start(cursor, request.window_end, request.backfill_hours).and_then(|start| {
+                let span = Span {
+                    start,
+                    end: slice_end(start, request.window_end),
+                    window_end: request.window_end,
+                    base: if cursor.is_some() {
+                        start
+                    } else {
+                        request.window_end
+                    },
+                };
+                fetch_channel(
+                    api,
+                    channel,
+                    span,
+                    config,
+                    &request.source.scheme,
+                    &mut thread_index,
+                    &mut names,
+                )
+                .map(|(records, skipped)| (records, skipped, span))
+            });
         match result {
             Ok((records, skipped, span)) => {
                 skipped_threads += skipped;
@@ -305,12 +307,14 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
 /// The times one channel's fetch reads between.
 #[derive(Clone, Copy)]
 struct Span {
-    /// The channel's cursor: messages after it are emitted.
+    /// The channel's cursor or backfill start: messages after it are emitted.
     start: DateTime<Utc>,
     /// The end of this run's slice: messages up to it are emitted, and the cursor moves to it.
     end: DateTime<Utc>,
-    /// The window's end, which the thread and first-reply horizons count back from.
+    /// The window's end, used to warn when this slice leaves more history to read.
     window_end: DateTime<Utc>,
+    /// The time both horizons count back from: the cursor, or the window end without one.
+    base: DateTime<Utc>,
 }
 
 fn fetch_channel<C: SlackApi + ?Sized>(
@@ -324,14 +328,13 @@ fn fetch_channel<C: SlackApi + ?Sized>(
 ) -> Result<(Vec<Record>, usize)> {
     let Span { start, end, .. } = span;
     let label = names.channel_label(api, channel)?;
-    let horizon = span.window_end - Duration::days(i64::from(config.thread_poll_days));
-    // A thread reply is not in the channel's history unless it was also sent to the channel,
-    // and a message nobody had answered when it was read carries no `latest_reply` to track its
-    // thread by. Reading the history back `FIRST_REPLY_HOURS` shows each such message again
-    // with the `latest_reply` its first reply gave it; a thread with replies is then followed
-    // through the index for `thread_poll_days` after its last reply. Only messages inside the
-    // cursor's window are emitted.
-    let first_reply_horizon = (span.window_end - Duration::hours(FIRST_REPLY_HOURS)).max(horizon);
+    let horizon = span.base - Duration::days(i64::from(config.thread_poll_days));
+    // A reply usually does not appear in channel history. Read history back from the cursor,
+    // or the window end without one, to discover parents that now carry a first `latest_reply`.
+    // Cap this lookback at `thread_poll_days`. It bounds discovery, not parent-to-reply delay.
+    // Indexed threads qualify separately when their latest reply meets the same base's thread
+    // horizon. Emit only messages in (start, end], plus parents needed as context.
+    let first_reply_horizon = (span.base - Duration::hours(FIRST_REPLY_HOURS)).max(horizon);
     let history = api
         .history(channel, start.min(first_reply_horizon), end)
         .with_context(|| format!("reading Slack history for {channel}"))?;
