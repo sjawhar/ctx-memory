@@ -226,12 +226,19 @@ for run in A B C; do
     if ! "$script_dir/thread-report.sh" "$scratch/runner-data/agent-sessions" "trial-$run" >"$out/report-$run.tsv"; then
         echo "thread-trial: run $run has an incomplete cost report" >&2; trial_status=1
     fi
-    set -- "$scratch/runner-data/agent-sessions/trial-$run".*.result.json
+    # The run's session results in every task attempt of it, as the runner's contract.jq names
+    # execution trial-$run's sessions (session_name), and no other run's.
+    results='[]'
+    set -- "$scratch/runner-data/agent-sessions"/*.result.json
     if [ -f "$1" ]; then
-        stats="$(jq -sc --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" '
+        results="$(jq -sc -L "$script_dir/lib" --arg execution "trial-$run" 'include "contract";
+            map(select(.session | session_name($execution)))' "$@")"
+    fi
+    if [ "$results" != '[]' ]; then
+        stats="$(printf '%s' "$results" | jq -c --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" '
             {exit:$exit,threads:([.[].threads[]]|unique|length),done:([.[]|select(.kind!="cross")|.done[].thread]|unique|length),
-            cost:(if any(.[];.cost==null) then null else [.[].cost]|add end),wall_seconds:($ended-$started)}' "$@")"
-        missing="$(jq -rn --rawfile keys "$scratch/threads" '[inputs|.threads[]]|unique as $seen|$keys|split("\n")[]|select(length>0)|select(IN($seen[])|not)' "$@")"
+            cost:(if any(.[];.cost==null) then null else [.[].cost]|add end),wall_seconds:($ended-$started)}')"
+        missing="$(printf '%s' "$results" | jq -r --rawfile keys "$scratch/threads" '[.[].threads[]]|unique as $seen|$keys|split("\n")[]|select(length>0)|select(IN($seen[])|not)')"
     else
         stats="$(jq -nc --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" '{exit:$exit,threads:0,done:0,cost:null,wall_seconds:($ended-$started)}')"
         missing="$(cat "$scratch/threads")"
@@ -247,6 +254,14 @@ jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjs
     '{base:$base,runs:($runs+{W:$w}),second_run_commits:$commits}' >"$out/summary.json"
 printf 'path\tstatus_base\tstatus_after_W\tstatus_after_B\tstatus_after_C\tchanged_B\tchanged_C\tcites_own_thread\n' >"$out/records.tsv"
 if [ -n "$records" ]; then
+    # Run B's cross-thread round files, one path a line: each <session>.round.json whose session
+    # is one of execution trial-B's (contract.jq's session_name), in any task attempt of it.
+    set -- "$scratch"/runner-data/agent-sessions/*.round.json
+    b_rounds=
+    if [ -f "$1" ]; then
+        b_rounds="$(jq -rn -L "$script_dir/lib" --arg execution trial-B 'include "contract";
+            $ARGS.positional[] | select(sub(".*/"; "") | rtrimstr(".round.json") | session_name($execution))' --args "$@")"
+    fi
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
         original="$(record_at "$scratch/tree.git" "$base" "$record")"
@@ -262,10 +277,10 @@ if [ -n "$records" ]; then
         while IFS= read -r pointer; do
             keys="$(ctx thread --json "$pointer")"
             if printf '%s' "$keys" | jq -e --slurpfile own "$scratch/own-keys.json" 'any(.data.threads[];.thread_key|IN($own[0].data.threads[].thread_key))' >/dev/null; then own=y; fi
-            for round_file in "$scratch"/runner-data/agent-sessions/trial-B.*.round.json; do
-                [ -f "$round_file" ] || continue
-                if jq -e --arg record "$record" --arg pointer "$pointer" 'any(.notes[];.record==$record and .pointer==$pointer)' "$round_file" >/dev/null; then own=y; fi
-            done
+            printf '%s\n' "$b_rounds" | while IFS= read -r round_file; do
+                [ -n "$round_file" ] || continue
+                if jq -e --arg record "$record" --arg pointer "$pointer" 'any(.notes[];.record==$record and .pointer==$pointer)' "$round_file" >/dev/null; then echo y; fi
+            done | grep -q y && own=y
         done <"$scratch/added-pointers"
         changed_b=n changed_c=n
         git --git-dir="$scratch/tree.git" diff --quiet "$base" "$head_b" -- "$record" || changed_b=y
