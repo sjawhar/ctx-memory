@@ -333,7 +333,7 @@ pub(super) fn is_rules_page(path: &str) -> bool {
 }
 
 pub(super) fn ingest_notes_path(context: &Context) -> Option<String> {
-    crate::tree::record_path(context.tree.rules()?.front.extra_str("ingest_notes")?).ok()
+    context.tree.ingest_notes()?.ok().map(|doc| doc.rel.to_string_lossy().into_owned())
 }
 
 /// One finding for each kind of credential a write carries, in each place the write would

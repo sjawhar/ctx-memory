@@ -86,6 +86,7 @@ pub struct Findings {
     pub rules_missing: bool,
     pub rules_wrong_type: bool,
     pub rules_oversize: Option<usize>,
+    pub ingest_notes_invalid: Option<String>,
     pub schema_violations: Vec<SchemaViolation>,
     pub frontmatter_invalid: Vec<InvalidFront>,
 }
@@ -104,6 +105,7 @@ impl Findings {
             && !self.rules_missing
             && !self.rules_wrong_type
             && self.rules_oversize.is_none()
+            && self.ingest_notes_invalid.is_none()
             && self.schema_violations.is_empty()
             && self.frontmatter_invalid.is_empty()
     }
@@ -419,6 +421,7 @@ pub fn run(tree: &Tree) -> Result<Findings> {
         rules_missing,
         rules_wrong_type,
         rules_oversize,
+        ingest_notes_invalid: tree.ingest_notes().and_then(Result::err).map(|error| format!("{error:#}")),
         schema_violations,
         frontmatter_invalid,
     })
@@ -549,6 +552,10 @@ fn print_rules_findings(findings: &Findings, out: &mut dyn Write) -> std::io::Re
             "{}",
             format!("RULES — rules.md exceeds 8192 bytes ({bytes})").bold()
         )?;
+        writeln!(out)?;
+    }
+    if let Some(why) = &findings.ingest_notes_invalid {
+        writeln!(out, "{}", format!("RULES — invalid ingest_notes: {}", printable(why)).bold())?;
         writeln!(out)?;
     }
     if !findings.schema_violations.is_empty() {

@@ -118,15 +118,15 @@ fn a_write_is_refused_while_the_rules_page_is_broken() -> Result<()> {
 
 #[test]
 fn the_ingest_notes_the_rules_page_names_are_refused_like_the_rules_page() -> Result<()> {
-    ingest_notes_guard(false)
+    ingest_notes_guard(false, "notes//ingest.md")
 }
 
 #[test]
 fn ingest_notes_protection_uses_the_rules_pulled_for_the_write() -> Result<()> {
-    ingest_notes_guard(true)
+    ingest_notes_guard(true, "notes//ingest.md")
 }
 
-fn ingest_notes_guard(after_start: bool) -> Result<()> {
+fn ingest_notes_guard(after_start: bool, configured: &str) -> Result<()> {
     let tree = fixture_clone("ingest-notes-guard")?;
     fetch_window(&tree)?;
     let early = if after_start {
@@ -138,7 +138,7 @@ fn ingest_notes_guard(after_start: bool) -> Result<()> {
     std::fs::write(tree.join("notes/ingest.md"), good_record())?;
     std::fs::write(
         tree.join("rules.md"),
-        "---\ntype: rules\ningest_notes: notes//ingest.md\n---\n# Rules\n",
+        format!("---\ntype: rules\ningest_notes: {configured}\n---\n# Rules\n"),
     )?;
     git(&tree, &["add", "-A"])?;
     commit(&tree, "configure ingest notes")?;
@@ -180,7 +180,7 @@ fn ingest_notes_guard(after_start: bool) -> Result<()> {
     assert_eq!(other.status, 200, "{}", other.body);
     assert_eq!(
         rules_json.pointer("/data/ingest_notes"),
-        Some(&json!("notes//ingest.md"))
+        Some(&json!(configured))
     );
     Ok(())
 }
@@ -207,5 +207,33 @@ fn a_reviewed_rules_change_during_push_protects_newly_named_notes_after_rebase()
     assert_eq!(usable.status,200,"{}",usable.body);
     drop(server);
     assert_eq!(git(&tree,&["status","--porcelain"])?,"");
+    remove_fixture(&tree)
+}
+
+#[test]
+fn a_dot_relative_ingest_notes_path_protects_the_record_it_names() -> Result<()> {
+    ingest_notes_guard(false,"./notes/ingest.md")
+}
+
+#[test]
+fn an_invalid_stored_ingest_notes_path_warns_once_per_write_without_stopping_ingest() -> Result<()> {
+    let tree=fixture_clone("notes-invalid-stored")?;
+    fetch_window(&tree)?;
+    std::fs::write(tree.join("rules.md"),"---\ntype: rules\ningest_notes: ../outside.md\n---\n# Rules\n")?;
+    git(&tree,&["add","rules.md"])?;
+    commit(&tree,"store unresolved notes setting")?;
+    git(&tree,&["push","--quiet","origin","main"])?;
+    let log=tree.parent().unwrap().join("server-stderr");
+    let server=Server::start_with_stderr(&tree,&[],std::fs::File::create(&log)?)?;
+    for path in ["decisions/first.md","decisions/second.md"] {
+        let reply=server.post_as("ada@example.com","/v1/records/put",&put_body(path,&good_record(),"invalid-stored-setting"))?;
+        assert_eq!(reply.status,200,"{}",reply.body);
+    }
+    let rules=server.command(&["rules","--json"])?;
+    let value:serde_json::Value=serde_json::from_str(rules.text("stdout")?)?;
+    assert_eq!(value.pointer("/data/ingest_notes_status"),Some(&json!("invalid")),"{value}");
+    drop(server);
+    let text=std::fs::read_to_string(log)?;
+    assert_eq!(text.lines().filter(|line| line.contains("warning:")&&line.contains("ingest_notes")).count(),2,"{text}");
     remove_fixture(&tree)
 }

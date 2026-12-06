@@ -212,6 +212,15 @@ fn protect_ingest_notes(context: &Context, edits: &[Edit<'_>]) -> Result<(), App
     Ok(())
 }
 
+fn warn_ingest_notes(context: &Context) -> bool {
+    if let Some(Err(error)) = context.tree.ingest_notes() {
+        eprintln!("warning: invalid ingest_notes setting: {}", one_line(&format!("{error:#}")));
+        true
+    } else {
+        false
+    }
+}
+
 /// The files `change` writes, each path made a record path, and the findings that refuse a
 /// path no file can have. A path this server never writes, a batch that names one path twice
 /// and a batch that names none are the caller's error.
@@ -328,6 +337,7 @@ fn attempt(
         apply_to_disk(absolute, edit)?;
     }
     let mut candidate = Context::open(root)?;
+    let warned_ingest_notes = warn_ingest_notes(&candidate);
     protect_ingest_notes(&candidate, edits)?;
 
     let findings = check(&candidate, edits)?;
@@ -377,6 +387,9 @@ fn attempt(
             return Ok(Applied::Conflict(why));
         }
         candidate = Context::open(root)?;
+        if !warned_ingest_notes {
+            warn_ingest_notes(&candidate);
+        }
         protect_ingest_notes(&candidate, edits)?;
         let findings = check(&candidate, edits)?;
         if !findings.is_empty() {
