@@ -33,7 +33,9 @@ pub(super) use super::super::{
     emit_resolve_hello, parse_config, run_fetch, Message, PrivateChannels, Request, SlackSource,
     Source,
 };
-pub(super) use crate::api::slack::{AppCredential, AppKind, ClaudeCodeCredential, SlackCredential};
+pub(super) use crate::api::slack::{
+    AppCredential, AppKind, ClaudeCodeCredential, SlackCredential, SlackFailure,
+};
 pub(super) use crate::record::Record;
 
 pub(super) type RecordingApi = (String, Arc<Mutex<Vec<String>>>, JoinHandle<Result<()>>);
@@ -118,7 +120,7 @@ impl SlackApi for FakeSlackApi {
             .borrow_mut()
             .push((channel.to_owned(), oldest, latest));
         if let Some(error) = self.history_errors.get(channel) {
-            bail!("slack conversations.history: {error:?}");
+            return Err(SlackFailure::new("conversations.history", error).into());
         }
         if let Some(path) = &self.corrupt_index {
             if let Some(parent) = path.parent() {
@@ -150,7 +152,7 @@ impl SlackApi for FakeSlackApi {
     fn channel_info(&self, channel: &str) -> Result<Value> {
         self.channel_calls.borrow_mut().push(channel.to_owned());
         if let Some(error) = self.channel_errors.get(channel) {
-            bail!("slack conversations.info: {error:?}");
+            return Err(SlackFailure::new("conversations.info", error).into());
         }
         Ok(self
             .channels
@@ -162,7 +164,7 @@ impl SlackApi for FakeSlackApi {
     fn user_info(&self, user: &str) -> Result<Option<Value>> {
         self.user_calls.borrow_mut().push(user.to_owned());
         if let Some(error) = self.user_errors.get(user) {
-            bail!("slack users.info: {error:?}");
+            return Err(SlackFailure::new("users.info", error).into());
         }
         Ok(self.users.get(user).cloned().flatten())
     }
@@ -170,7 +172,7 @@ impl SlackApi for FakeSlackApi {
     fn list_conversations(&self, types: &str, exclude_archived: bool) -> Result<Vec<Value>> {
         self.list_types.borrow_mut().push(types.to_owned());
         if let Some(error) = &self.list_error {
-            bail!("slack conversations.list: {error:?}");
+            return Err(SlackFailure::new("conversations.list", error).into());
         }
         let wanted: Vec<&str> = types.split(',').collect();
         Ok(self
@@ -288,5 +290,148 @@ pub(super) fn write_index(root: &Path, index: &ThreadIndex) -> Result<()> {
     let state = root.join("state");
     std::fs::create_dir_all(&state)?;
     std::fs::write(state.join(THREAD_INDEX_FILE), serde_json::to_string(index)?)?;
+    Ok(())
+}
+
+/// A Slack whose direct message, group direct message and private channel each carry `text`,
+/// sent at `sent`.
+pub(super) fn api_saying(text: &str, sent: &str) -> FakeSlackApi {
+    let said = |channel: &str| {
+        (
+            channel.to_owned(),
+            vec![json!({"ts": sent, "user": "U0ADA00001", "text": text})],
+        )
+    };
+    FakeSlackApi {
+        conversations: vec![
+            json!({"id": "C0PUBLIC01", "is_private": false, "is_member": true}),
+            json!({"id": "G0PRIVATE1", "is_private": true, "is_member": true}),
+            json!({"id": "D0DIRECT01", "is_im": true, "user": "U0ADA00001"}),
+            json!({"id": "G0GROUPDM1", "is_private": true, "is_mpim": true, "is_member": true}),
+        ],
+        channels: BTreeMap::from([
+            (
+                "C0PUBLIC01".to_owned(),
+                json!({"id": "C0PUBLIC01", "name": "general"}),
+            ),
+            (
+                "G0PRIVATE1".to_owned(),
+                json!({"id": "G0PRIVATE1", "name": "plans", "is_private": true}),
+            ),
+            (
+                "D0DIRECT01".to_owned(),
+                json!({"id": "D0DIRECT01", "is_im": true, "user": "U0ADA00001"}),
+            ),
+            (
+                "G0GROUPDM1".to_owned(),
+                json!({"id": "G0GROUPDM1", "name": "mpdm-ada--grace", "is_private": true, "is_mpim": true}),
+            ),
+        ]),
+        histories: BTreeMap::from([
+            said("C0PUBLIC01"),
+            said("G0PRIVATE1"),
+            said("D0DIRECT01"),
+            said("G0GROUPDM1"),
+        ]),
+        users: BTreeMap::from([(
+            "U0ADA00001".to_owned(),
+            Some(json!({"profile": {"display_name": "Ada Lovelace"}})),
+        )]),
+        ..Default::default()
+    }
+}
+
+/// A fetch of every conversation the person is in, with the net's lists `excluding` names.
+pub(super) fn fetch_request_excluding(
+    root: &Path,
+    end: DateTime<Utc>,
+    excluding: &Value,
+) -> Result<FetchRequest> {
+    let mut request = fetch_request(root, end, Vec::new(), Vec::new());
+    let config = request
+        .config
+        .as_object_mut()
+        .context("the fetch request's configuration is an object")?;
+    config.insert("direct_messages".to_owned(), json!(true));
+    config.insert("private_channels".to_owned(), json!("member"));
+    for (name, value) in excluding
+        .as_object()
+        .context("the exclusion lists are an object")?
+    {
+        config.insert(name.clone(), value.clone());
+    }
+    Ok(request)
+}
+
+/// Fetches every conversation the configuration reads, with the content net its lists make and
+/// nothing from the environment, as the fetch process builds it.
+pub(super) fn fetch_net(request: &FetchRequest, api: &FakeSlackApi) -> Result<Vec<Message>> {
+    let mut config = parse_config(&request.config)?;
+    config.net = ContentNet::build(&config.exclusions.net_lists(), &|_| Ok(None))?;
+    let (streams, _warnings) = discover_streams(api, &config, false)?;
+    let mut messages = Vec::new();
+    fetch_with_api(request, &config, &streams, api, &mut |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    Ok(messages)
+}
+
+pub(super) fn resolve_net(
+    config: &Value,
+    pointer: &str,
+    api: &FakeSlackApi,
+) -> Result<Vec<Message>> {
+    let request = ResolveRequest {
+        protocol: PROTOCOL_VERSION,
+        source: SourceRef {
+            id: "slack".to_owned(),
+            kind: "slack".to_owned(),
+            scheme: "slack".to_owned(),
+        },
+        config: config.clone(),
+        pointers: vec![pointer.to_owned()],
+        state_dir: std::env::temp_dir(),
+    };
+    let mut config = parse_config(&request.config)?;
+    config.net = ContentNet::build(&config.exclusions.net_lists(), &|_| Ok(None))?;
+    let mut messages = Vec::new();
+    resolve_with_api(&request, &config, api, &mut |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    Ok(messages)
+}
+
+pub(super) fn pointers(messages: &[Message]) -> Vec<String> {
+    let mut stored = records(messages)
+        .iter()
+        .map(|record| record.pointer.clone())
+        .collect::<Vec<_>>();
+    stored.sort();
+    stored
+}
+
+pub(super) fn assert_successful_window(messages: &[Message], stream: &str) -> Result<()> {
+    let ends = messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message, Message::StreamEnd { stream: ended, .. } if ended == stream
+            )
+        })
+        .collect::<Vec<_>>();
+    let [Message::StreamEnd {
+        status,
+        cursor,
+        error,
+        ..
+    }] = ends.as_slice()
+    else {
+        bail!("expected one stream end for {stream}: {messages:?}");
+    };
+    assert_eq!(*status, StreamStatus::Ok, "{messages:?}");
+    assert_eq!(cursor.as_deref(), Some("2026-10-25T18:00:00Z"));
+    assert!(error.is_none(), "{messages:?}");
     Ok(())
 }

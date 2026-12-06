@@ -168,10 +168,17 @@ fn unavailable_configured_conversations_remain_errors() -> Result<()> {
             .context("configured missing stream")?;
         assert_eq!(missing.status, StreamStatus::Error);
         assert!(missing.cursor.is_none());
-        assert!(missing
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("channel_not_found")));
+        let context = if method == "info" {
+            format!("reading Slack channel {MISSING}")
+        } else {
+            format!("reading Slack history for {MISSING}")
+        };
+        assert_eq!(
+            missing.error.as_deref(),
+            Some(
+                format!("{context}: slack conversations.{method}: \"channel_not_found\"").as_str()
+            )
+        );
         assert!(outcome.warnings.is_empty(), "{outcome:?}");
     }
     Ok(())

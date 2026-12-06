@@ -10,6 +10,7 @@
 //! fetch and on a resolve alike, and the drop is logged to standard error by its pointer.
 
 mod auth;
+mod content;
 mod fetch;
 mod records;
 mod serve;
@@ -63,14 +64,14 @@ impl Source for SlackSource {
         match request {
             Request::Fetch(request) => {
                 let mut config = parse_config(&request.config)?;
-                config.net = ContentNet::configured(&config.net_lists())?;
+                config.net = ContentNet::configured(&config.exclusions.net_lists())?;
                 let credential = load_credential()?;
                 let auth = fetch_authenticator(credential, Utc::now());
                 run_fetch(request, &config, self.api.as_deref(), &auth, sink)
             }
             Request::Resolve(request) => {
                 let mut config = parse_config(&request.config)?;
-                config.net = ContentNet::configured(&config.net_lists())?;
+                config.net = ContentNet::configured(&config.exclusions.net_lists())?;
                 emit_resolve_hello(request, sink)?;
                 // A live resolve never rotates the token: only the fetch job renews the Slack
                 // credential (contract C6), so another holder is not raced here.
@@ -106,29 +107,33 @@ struct SlackConfig {
     direct_messages: bool,
     #[serde(default)]
     private_channels: PrivateChannels,
-    #[serde(default)]
-    exclude_keys: Vec<String>,
-    #[serde(default)]
-    exclude_terms: Vec<String>,
-    #[serde(default)]
-    exclude_repositories: Vec<String>,
-    /// Addresses of the content net: a message whose text names one is never stored. A Slack
-    /// message carries no address of its own, so the text is where one shows.
-    #[serde(default)]
-    exclude_emails: Vec<String>,
+    #[serde(flatten)]
+    exclusions: Exclusions,
     #[serde(skip)]
     net: ContentNet,
     #[serde(default = "default_thread_poll_days")]
     thread_poll_days: u32,
 }
 
-impl SlackConfig {
+#[derive(Deserialize)]
+struct Exclusions {
+    #[serde(default, rename = "exclude_keys")]
+    keys: Vec<String>,
+    #[serde(default, rename = "exclude_terms")]
+    terms: Vec<String>,
+    #[serde(default, rename = "exclude_repositories")]
+    repositories: Vec<String>,
+    #[serde(default, rename = "exclude_emails")]
+    addresses: Vec<String>,
+}
+
+impl Exclusions {
     fn net_lists(&self) -> NetLists<'_> {
         NetLists {
-            keys: &self.exclude_keys,
-            terms: &self.exclude_terms,
-            repositories: &self.exclude_repositories,
-            addresses: &self.exclude_emails,
+            keys: &self.keys,
+            terms: &self.terms,
+            repositories: &self.repositories,
+            addresses: &self.addresses,
         }
     }
 }

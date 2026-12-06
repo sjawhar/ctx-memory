@@ -213,6 +213,22 @@ fn private_channels_takes_listed_or_member() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn shared_exclusion_settings_still_reject_unknown_source_fields() -> Result<()> {
+    assert!(parse_config(&json!({"workspace": "example-org", "exclude_key": ["SYNTH"]})).is_err());
+    let config = parse_config(&json!({
+        "workspace": "example-org", "exclude_keys": ["SYNTH"],
+        "exclude_terms": ["Falcon"], "exclude_repositories": ["example-org/private"],
+        "exclude_emails": ["partner@outside.example"]
+    }))?;
+    let lists = config.exclusions.net_lists();
+    assert_eq!(lists.keys, ["SYNTH"]);
+    assert_eq!(lists.terms, ["Falcon"]);
+    assert_eq!(lists.repositories, ["example-org/private"]);
+    assert_eq!(lists.addresses, ["partner@outside.example"]);
+    Ok(())
+}
+
 /// A Slack with one direct message from Ada, whose conversation Slack answers for as an IM.
 fn direct_message_api(sent: &str) -> FakeSlackApi {
     FakeSlackApi {
@@ -359,6 +375,10 @@ fn a_missing_scope_answer_names_the_scopes_and_the_login() -> Result<()> {
     ] {
         assert!(error.contains(named), "{named}: {error}");
     }
+    assert_eq!(
+        error,
+        "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app (slack/app-manifest.yaml) and run ctx slack login: slack conversations.list: \"missing_scope\""
+    );
     Ok(())
 }
 

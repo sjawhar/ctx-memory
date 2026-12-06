@@ -404,6 +404,89 @@ fn a_message_stored_before_mentions_were_named_is_served_with_the_name() -> Resu
     Ok(())
 }
 
+#[test]
+fn serving_a_mention_never_constructs_excluded_content() -> Result<()> {
+    for (name, setting) in [
+        ("SYNTH-12", "exclude_keys = [\"SYNTH\"]"),
+        ("Falcon", "exclude_terms = [\"Falcon looks like\"]"),
+        (
+            "partner@outside.example",
+            "exclude_emails = [\"partner@outside.example\"]",
+        ),
+    ] {
+        for excluded in [false, true] {
+            assert_served_net(name, setting, excluded)?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_served_net(name: &str, setting: &str, excluded: bool) -> Result<()> {
+    let root = scratch("served-net")?;
+    fixture(
+        &root,
+        Some(name),
+        &[
+            ASKED_STORED,
+            "cc @U0EXAMPLED looks like you reviewed his PRs",
+        ],
+    )?;
+    if excluded {
+        let path = root.join("tree/ctx.toml");
+        write(
+            &path,
+            &format!("{}\n{setting}\n", fs::read_to_string(&path)?),
+        )?;
+    }
+    let records = root.join(format!("data/windows/{WINDOW}/records.jsonl"));
+    let written = fs::read(&records)?;
+    let expected = if excluded {
+        ASKED_STORED.to_owned()
+    } else {
+        ASKED_STORED.replace("@U0EXAMPLEA", &format!("@{name}"))
+    };
+    let resolved = data(&ctx(&root, &["--content-net", "resolve", ASKED])?)?;
+    assert!(
+        text_at(&resolved, "/results/0/text")?.contains(&expected),
+        "{setting}, excluded={excluded}: {resolved}"
+    );
+    for (command, arguments) in [
+        ("pending", vec!["--content-net", "pending"]),
+        ("delta", vec!["--content-net", "delta", "--window", WINDOW]),
+    ] {
+        let answer = data(&ctx(&root, &arguments)?)?;
+        let delta = if command == "pending" {
+            answer.get("delta").context("pending lists a delta")?
+        } else {
+            &answer
+        };
+        for path in ["/new_messages/0/excerpt", "/unreviewed/0/replies/0/excerpt"] {
+            assert_eq!(
+                text_at(delta, path)?,
+                expected,
+                "{setting}, excluded={excluded}, {command}"
+            );
+        }
+    }
+    let verified = data(&ctx(&root, &["--content-net", "cite", "verify"])?)?;
+    let broken = verified
+        .get("broken")
+        .and_then(Value::as_array)
+        .context("quote verification lists broken quotes")?;
+    assert_eq!(broken.len(), 1, "{verified}");
+    assert_eq!(
+        broken
+            .first()
+            .and_then(|entry| entry.get("file"))
+            .and_then(Value::as_str),
+        Some("questions/quote-1.md"),
+        "{verified}"
+    );
+    assert_eq!(stored(&root, ASKED)?, ASKED_STORED);
+    assert_eq!(fs::read(&records)?, written);
+    remove_scratch(&root)
+}
+
 /// A quote's mention holds only as a spelling of the person the message mentions there: as
 /// ctx served it, by a name the store holds for that id, by the id, or as Slack wrote it. A
 /// quote that changes only the id, or only the first name, of the person does not hold, and

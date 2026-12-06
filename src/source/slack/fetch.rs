@@ -8,19 +8,19 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::Value;
 
-use crate::api::slack::{html_unescape, SlackClient};
+use crate::api::slack::{SlackClient, SlackFailure};
 use crate::atomic::write_replace;
 use crate::record::Record;
-use crate::source::content_net::{self, ContentNet, Hit};
+use crate::source::content_net;
 use crate::source::{
     slice_end, window_start, FetchRequest, Message, Op, ResolveRequest, StreamStatus,
     MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::auth::SlackAuth;
+use super::content::{net_hit, visit_mentions};
 use super::records::{
-    apply_scheme, is_timestamp, mentions, message_timestamp, record_from_message, slack_timestamp,
-    Mention,
+    apply_scheme, is_timestamp, message_timestamp, record_from_message, slack_timestamp, Mention,
 };
 use super::{PrivateChannels, SlackConfig};
 
@@ -29,7 +29,6 @@ use super::{PrivateChannels, SlackConfig};
 /// neither is the rest of that thread.
 const FIRST_REPLY_HOURS: i64 = 48;
 pub(super) const THREAD_INDEX_FILE: &str = "threads.json";
-const INLINE_OBJECT_REPLACEMENT: char = '\u{fffc}';
 
 pub(super) trait SlackApi {
     fn history(
@@ -80,21 +79,31 @@ impl SlackApi for SlackClient<'_> {
     }
 }
 
+fn slack_failure(error: &anyhow::Error) -> Option<&SlackFailure> {
+    error.downcast_ref::<SlackFailure>().or_else(|| {
+        error
+            .downcast_ref::<LookupFailure>()
+            .and_then(|failure| failure.slack.as_ref())
+    })
+}
+
 fn is_absent_user(error: &anyhow::Error) -> bool {
-    matches!(
-        error.to_string().as_str(),
-        r#"slack users.info: "user_not_found""# | r#"slack users.info: "users_not_found""#
-    )
+    slack_failure(error).is_some_and(|failure| {
+        failure.method == "users.info"
+            && matches!(failure.code.as_str(), "user_not_found" | "users_not_found")
+    })
 }
 
 fn is_missing_scope(error: &anyhow::Error) -> bool {
-    error.to_string() == r#"slack conversations.list: "missing_scope""#
+    slack_failure(error).is_some_and(|failure| {
+        failure.method == "conversations.list" && failure.code == "missing_scope"
+    })
 }
 
-/// Whether a failed `conversations.info` lookup, as `Names` keeps it, says Slack does not
-/// know the channel, as it says of a private channel the user is not in.
-fn is_absent_channel(error: &str) -> bool {
-    error == r#"slack conversations.info: "channel_not_found""#
+fn is_absent_channel(error: &LookupFailure) -> bool {
+    error.slack.as_ref().is_some_and(|failure| {
+        failure.method == "conversations.info" && failure.code == "channel_not_found"
+    })
 }
 
 /// Resolves the token, discovers the streams, and fetches them.
@@ -372,12 +381,11 @@ fn unavailable_discovered_channel(
         .channels
         .iter()
         .any(|configured| configured == channel)
-        && error.chain().any(|cause| {
+        && slack_failure(error).is_some_and(|failure| {
             matches!(
-                cause.to_string().as_str(),
-                r#"slack conversations.info: "channel_not_found""#
-                    | r#"slack conversations.history: "channel_not_found""#
-            )
+                failure.method.as_str(),
+                "conversations.info" | "conversations.history"
+            ) && failure.code == "channel_not_found"
         })
 }
 
@@ -562,312 +570,6 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
     Ok(())
 }
 
-/// Why the content net withholds `record`: a key, a term or a repository anything it stores
-/// names, or an excluded address its text names, including text in attachments and blocks.
-/// Slack writes an address as `<mailto:ada@example.com|ada@example.com>`, so the bar between
-/// the two reads as a separator here, as the brackets and the colon already do. Backticks
-/// delimit inline code and code blocks, where Slack does not turn an address into a link.
-/// Raw attachment and block strings still carry Slack's HTML escapes, which are decoded once
-/// before checking an address, just as the message renderer decodes its text.
-pub(super) fn net_hit(
-    net: &ContentNet,
-    record: &Record,
-    names: &BTreeMap<String, String>,
-) -> Option<Hit> {
-    if net.is_empty() {
-        return None;
-    }
-    net.hit_in_record(record)
-        .or_else(|| text_hit(net, &record.text))
-        .or_else(|| visible_hit(net, &record.raw, names))
-        .or_else(|| payload_hit(net, &record.raw, names))
-}
-
-fn names_prose_address(net: &ContentNet, text: &str) -> bool {
-    text.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '|' | '`' | '<' | '>' | ',' | ';' | ':' | '"' | '(' | ')' | '[' | ']' | '{' | '}'
-            )
-    })
-    .any(|token| {
-        net.names_address(
-            token
-                .trim_start_matches(['“', '‘', '«'])
-                .trim_end_matches(['.', '!', '?', '\'', '…', '”', '’', '»']),
-        )
-    })
-}
-
-fn text_hit(net: &ContentNet, text: &str) -> Option<Hit> {
-    net.hit_in(text)
-        .or_else(|| (net.has_addresses() && names_prose_address(net, text)).then_some(Hit::Address))
-}
-
-fn decoded_text_hit(
-    net: &ContentNet,
-    text: &str,
-    mrkdwn: bool,
-    names: &BTreeMap<String, String>,
-) -> Option<Hit> {
-    let decoded = text.contains('&').then(|| html_unescape(text));
-    let raw_hit = text_hit(net, decoded.as_deref().unwrap_or(text));
-    if raw_hit.is_some() || !mrkdwn || !text.contains(['*', '_', '~', '`', '<', '>']) {
-        return raw_hit;
-    }
-    // Parse Slack's control sequences before decoding literal angle brackets into text.
-    let mut visible = String::with_capacity(text.len());
-    append_mrkdwn(text, names, &mut visible);
-    text_hit(net, &visible)
-}
-
-fn visible_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>) -> Option<Hit> {
-    match value {
-        Value::String(text) => decoded_text_hit(net, text, false, names),
-        Value::Array(items) => items.iter().find_map(|item| visible_hit(net, item, names)),
-        Value::Object(fields) => match fields.get("type").and_then(Value::as_str) {
-            Some("plain_text" | "text" | "link") => fields
-                .values()
-                .find_map(|value| visible_hit(net, value, names)),
-            Some("rich_text_section" | "rich_text_quote" | "rich_text_preformatted") => {
-                let mut visible = String::new();
-                if let Some(elements) = fields.get("elements").and_then(Value::as_array) {
-                    for element in elements {
-                        append_rich_element(element, names, &mut visible);
-                    }
-                }
-                text_hit(net, &visible).or_else(|| {
-                    fields
-                        .values()
-                        .find_map(|value| visible_hit(net, value, names))
-                })
-            }
-            _ => fields.iter().find_map(|(name, value)| match value {
-                Value::String(text) => decoded_text_hit(
-                    net,
-                    text,
-                    matches!(name.as_str(), "text" | "pretext" | "fallback"),
-                    names,
-                ),
-                _ => visible_hit(net, value, names),
-            }),
-        },
-        Value::Null | Value::Bool(_) | Value::Number(_) => None,
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum PayloadTextContext {
-    Literal,
-    Text,
-    Attachment,
-    AttachmentFields,
-}
-
-impl PayloadTextContext {
-    fn child(self, name: &str) -> Self {
-        match name {
-            "text" | "pretext" | "fallback" | "title" | "alt_text" | "footer" => Self::Text,
-            "attachments" => Self::Attachment,
-            "fields" if self == Self::Attachment => Self::AttachmentFields,
-            "value" if self == Self::AttachmentFields => Self::Text,
-            _ => Self::Literal,
-        }
-    }
-}
-
-fn payload_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>) -> Option<Hit> {
-    let mut strings = Vec::new();
-    let mut text = Vec::new();
-    payload_hit_in(
-        net,
-        value,
-        names,
-        PayloadTextContext::Literal,
-        &mut strings,
-        &mut text,
-    )
-}
-
-fn payload_hit_in<'a>(
-    net: &ContentNet,
-    value: &'a Value,
-    names: &BTreeMap<String, String>,
-    field: PayloadTextContext,
-    strings: &mut Vec<&'a str>,
-    text: &mut Vec<&'a str>,
-) -> Option<Hit> {
-    let strings_start = strings.len();
-    let text_start = text.len();
-    match value {
-        Value::String(string) => {
-            strings.push(string);
-            if field == PayloadTextContext::Text {
-                text.push(string);
-            }
-            return None;
-        }
-        Value::Array(items) => {
-            for item in items {
-                if let Some(hit) = payload_hit_in(net, item, names, field, strings, text) {
-                    return Some(hit);
-                }
-            }
-        }
-        Value::Object(fields) => {
-            for (name, value) in fields {
-                if let Some(hit) =
-                    payload_hit_in(net, value, names, field.child(name), strings, text)
-                {
-                    return Some(hit);
-                }
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => return None,
-    }
-    for (parts, mrkdwn) in [
-        (strings.split_at(strings_start).1, false),
-        (text.split_at(text_start).1, true),
-    ] {
-        if parts.is_empty() {
-            continue;
-        }
-        if let [part] = parts {
-            if let Some(hit) = decoded_text_hit(net, part, mrkdwn, names) {
-                return Some(hit);
-            }
-            continue;
-        }
-        for separator in ["\n", ""] {
-            if let Some(hit) = decoded_text_hit(net, &parts.join(separator), mrkdwn, names) {
-                return Some(hit);
-            }
-        }
-    }
-    None
-}
-
-fn rich_mention(value: &Value) -> Option<Mention<'_>> {
-    match value.get("type").and_then(Value::as_str) {
-        Some("user") => Some(Mention::User {
-            id: value.get("user_id")?.as_str()?,
-            label: None,
-        }),
-        Some("channel") => Some(Mention::Channel {
-            id: value.get("channel_id")?.as_str()?,
-            label: None,
-        }),
-        _ => None,
-    }
-}
-
-fn append_rich_element(element: &Value, names: &BTreeMap<String, String>, visible: &mut String) {
-    if let Some(text) = element
-        .get("text")
-        .or_else(|| element.get("url"))
-        .and_then(Value::as_str)
-    {
-        append_decoded(text, visible);
-        return;
-    }
-    let resolved = match rich_mention(element) {
-        Some(Mention::User { id, .. }) => names.get(id).map(|name| ('@', name)),
-        Some(Mention::Channel { id, .. }) => names.get(id).map(|name| ('#', name)),
-        _ => None,
-    };
-    if let Some((sigil, name)) = resolved {
-        visible.push(sigil);
-        visible.push_str(name);
-    } else {
-        visible.push(INLINE_OBJECT_REPLACEMENT);
-    }
-}
-
-fn visit_mentions<'a>(
-    value: &'a Value,
-    field: PayloadTextContext,
-    visit: &mut impl FnMut(Mention<'a>),
-) {
-    match value {
-        Value::String(text) if field == PayloadTextContext::Text => mentions(text).for_each(visit),
-        Value::Array(items) => {
-            for item in items {
-                visit_mentions(item, field, visit);
-            }
-        }
-        Value::Object(fields) => {
-            if let Some(mention) = rich_mention(value) {
-                visit(mention);
-            }
-            for (name, value) in fields
-                .iter()
-                .filter(|(name, _)| name.as_str() != "metadata")
-            {
-                visit_mentions(value, field.child(name), visit);
-            }
-        }
-        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-fn append_decoded(text: &str, visible: &mut String) {
-    if text.contains('&') {
-        visible.push_str(&html_unescape(text));
-    } else {
-        visible.push_str(text);
-    }
-}
-
-fn append_mrkdwn(mut text: &str, names: &BTreeMap<String, String>, visible: &mut String) {
-    while let Some(index) = text.find(['*', '_', '~', '`', '<', '>']) {
-        let (before, suffix) = text.split_at(index);
-        append_decoded(before, visible);
-        let Some(marker) = suffix.chars().next() else {
-            break;
-        };
-        if marker == '>' {
-            if !visible.is_empty() && !visible.ends_with('\n') {
-                visible.push(marker);
-            }
-            text = suffix.strip_prefix(marker).unwrap_or(suffix);
-            continue;
-        }
-        let delimiter = match marker {
-            '`' if suffix.starts_with("```") => "```",
-            '`' => "`",
-            '*' => "*",
-            '_' => "_",
-            '~' => "~",
-            '<' => "<",
-            _ => break,
-        };
-        let after_open = suffix.strip_prefix(delimiter).unwrap_or(suffix);
-        let close = if marker == '<' { ">" } else { delimiter };
-        if let Some((inside, after_close)) = after_open.split_once(close) {
-            match marker {
-                '`' => append_decoded(inside, visible),
-                '<' => {
-                    if let Some(mention) = Mention::parse(inside) {
-                        mention.render(names, visible);
-                    } else {
-                        append_decoded(
-                            inside.split_once('|').map_or(inside, |(_, label)| label),
-                            visible,
-                        );
-                    }
-                }
-                _ => append_mrkdwn(inside, names, visible),
-            }
-            text = after_close;
-        } else {
-            visible.push_str(delimiter);
-            text = after_open;
-        }
-    }
-    append_decoded(text, visible);
-}
-
 fn parse_pointer<'a>(
     pointer: &'a str,
     scheme: &str,
@@ -921,6 +623,29 @@ fn resolve_messages<C: SlackApi + ?Sized>(
         .collect())
 }
 
+#[derive(Clone, Debug)]
+struct LookupFailure {
+    diagnostic: String,
+    slack: Option<SlackFailure>,
+}
+
+impl From<anyhow::Error> for LookupFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            slack: slack_failure(&error).cloned(),
+            diagnostic: format!("{error:#}"),
+        }
+    }
+}
+
+impl std::fmt::Display for LookupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.diagnostic)
+    }
+}
+
+impl std::error::Error for LookupFailure {}
+
 /// What one fetch or resolve run has learned from Slack about the ids in the messages it
 /// read: the name of each person who wrote or is mentioned in one, of each channel it reads,
 /// and of each channel a message mentions without a name. Slack is asked about each id once
@@ -935,7 +660,7 @@ struct Names<'r> {
     /// name, and a private channel this run does not read.
     unnamed: BTreeSet<String>,
     /// Each id whose lookup failed, with the error.
-    failed: BTreeMap<String, String>,
+    failed: BTreeMap<String, LookupFailure>,
     failed_mentions_in_sent_records: BTreeSet<String>,
     direct_message_users: BTreeMap<String, String>,
 }
@@ -970,7 +695,8 @@ impl<'r> Names<'r> {
         if let Some(person) = self.direct_message_users.get(channel).cloned() {
             self.look_up_user(api, &person);
             if let Some(error) = self.failed.get(&person) {
-                bail!("reading Slack user {person}: {error}");
+                return Err(anyhow!(error.clone()))
+                    .with_context(|| format!("reading Slack user {person}"));
             }
             return Ok(format!(
                 "@{}",
@@ -997,18 +723,15 @@ impl<'r> Names<'r> {
             if let Some(author) = message.get("user").and_then(Value::as_str) {
                 self.look_up_user(api, author);
                 if let Some(error) = self.failed.get(author) {
-                    bail!("reading Slack user {author}: {error}");
+                    return Err(anyhow!(error.clone()))
+                        .with_context(|| format!("reading Slack user {author}"));
                 }
             }
-            visit_mentions(
-                message,
-                PayloadTextContext::Literal,
-                &mut |mention| match mention {
-                    Mention::User { id, .. } => self.look_up_user(api, id),
-                    Mention::Channel { id, label: None } => self.look_up_channel(api, id),
-                    Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => {}
-                },
-            );
+            visit_mentions(message, &mut |mention| match mention {
+                Mention::User { id, .. } => self.look_up_user(api, id),
+                Mention::Channel { id, label: None } => self.look_up_channel(api, id),
+                Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => {}
+            });
         }
         Ok(())
     }
@@ -1017,7 +740,7 @@ impl<'r> Names<'r> {
         if self.failed.is_empty() {
             return;
         }
-        visit_mentions(&record.raw, PayloadTextContext::Literal, &mut |mention| {
+        visit_mentions(&record.raw, &mut |mention| {
             let Some((_, id)) = mention.named() else {
                 return;
             };
@@ -1045,7 +768,7 @@ impl<'r> Names<'r> {
                 }
             },
             Err(error) => {
-                self.failed.insert(id.to_owned(), format!("{error:#}"));
+                self.failed.insert(id.to_owned(), error.into());
             }
         }
     }
@@ -1077,7 +800,7 @@ impl<'r> Names<'r> {
                 }
             }
             Err(error) => {
-                self.failed.insert(id.to_owned(), format!("{error:#}"));
+                self.failed.insert(id.to_owned(), error.into());
             }
         }
     }
@@ -1174,4 +897,72 @@ pub(super) fn write_thread_index(state_dir: &Path, index: &ThreadIndex) -> Resul
     let text = serde_json::to_string(&merged)
         .with_context(|| format!("serializing {}", path.display()))?;
     write_replace(&path, text.as_bytes())
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn a_scope_diagnostic_is_not_a_structured_slack_failure() {
+        let error = anyhow!(r#"slack conversations.list: "missing_scope""#);
+        assert!(!is_missing_scope(&error));
+    }
+
+    #[test]
+    fn an_unavailable_diagnostic_is_not_a_structured_slack_failure() -> Result<()> {
+        let config = super::super::parse_config(&serde_json::json!({"workspace": "example-org"}))?;
+        for method in ["conversations.info", "conversations.history"] {
+            let error =
+                anyhow!("slack {method}: \"channel_not_found\"").context("reading a channel");
+            assert!(
+                !unavailable_discovered_channel(&error, "D0MISSING1", &config),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn structured_failures_select_only_the_matching_method_and_code() -> Result<()> {
+        let mut config =
+            super::super::parse_config(&serde_json::json!({"workspace": "example-org"}))?;
+        for (method, code, scope, absent) in [
+            ("conversations.list", "missing_scope", true, false),
+            ("conversations.info", "channel_not_found", false, true),
+            ("conversations.history", "channel_not_found", false, true),
+            ("users.info", "channel_not_found", false, false),
+            ("conversations.list", "channel_not_found", false, false),
+            ("conversations.info", "missing_scope", false, false),
+            (
+                "conversations.info",
+                "channel_not_found_in_proxy_response",
+                false,
+                false,
+            ),
+        ] {
+            let failure = LookupFailure::from(
+                anyhow!(SlackFailure::new(method, code)).context("outer context"),
+            );
+            assert_eq!(
+                failure.to_string(),
+                format!("outer context: slack {method}: {code:?}")
+            );
+            let error = anyhow!(failure).context("reading a channel");
+            assert_eq!(is_missing_scope(&error), scope, "{error:#}");
+            assert_eq!(
+                unavailable_discovered_channel(&error, "D0MISSING1", &config),
+                absent,
+                "{error:#}"
+            );
+            config.channels.push("D0MISSING1".to_owned());
+            assert!(!unavailable_discovered_channel(
+                &error,
+                "D0MISSING1",
+                &config
+            ));
+            config.channels.clear();
+        }
+        Ok(())
+    }
 }

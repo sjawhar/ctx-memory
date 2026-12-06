@@ -289,7 +289,7 @@ fn serving<T>(
         );
     }
     let store = Store::load(data, context.state()?)?;
-    let mentions = Mentions::new(&store, schemes);
+    let mentions = Mentions::new(&store, &context.config.sources)?;
     work(
         data,
         &Serving {
