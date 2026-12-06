@@ -855,3 +855,33 @@ fn resolve_without_thread_and_cite_verify_keep_their_reading() -> Result<()> {
     assert_eq!(verify(&tree, &root.join("state"))?.status.code(), Some(0));
     remove_scratch(&root)
 }
+
+#[test]
+fn thread_newest_counts_only_eligible_messages_even_when_an_ineligible_message_is_last() -> Result<()> {
+    let root=scratch("thread-newest-eligible")?;
+    let tree=thread_fixture(&root,8,true)?;
+    let out=thread_run(&tree,&root.join("state"),&["--json","resolve","--thread","--newest","2","github:example-org/widgets#42"])?;
+    assert_eq!(out.status.code(),Some(0),"{out:?}");
+    let value=data(&out)?;
+    assert_eq!(value.pointer("/results/0/omitted_messages"),Some(&serde_json::json!(1)));
+    let text=value.pointer("/results/0/text").and_then(Value::as_str).context("resolved text")?;
+    assert!(text.contains("#42/comment/4")&&text.contains("#42/comment/7"),"{text}");
+    assert!(!text.contains("#42/comment/1")&&!text.contains("#42/comment/8"),"{text}");
+    remove_scratch(&root)
+}
+
+#[test]
+fn cite_verify_accepts_a_stored_bot_quote_that_thread_resolve_excludes() -> Result<()> {
+    let root=scratch("bot-quote-eligible")?;
+    let tree=thread_fixture(&root,3,true)?;
+    fs::write(tree.join("decisions/example.md"),"---\ntype: decision\nstatus: open\nsource: github:example-org/widgets#42/comment/2\ntier: 1\nquote: a different message with no settling words\n---\nA decision.\n")?;
+    let verified=verify(&tree,&root.join("state"))?;
+    assert_eq!(verified.status.code(),Some(0),"{verified:?}");
+    assert_eq!(checked(&verified)?,1);
+    let resolved=thread_run(&tree,&root.join("state"),&["--json","resolve","--thread","github:example-org/widgets#42"])?;
+    assert_eq!(resolved.status.code(),Some(0),"{resolved:?}");
+    let value=data(&resolved)?;
+    let text=value.pointer("/results/0/text").and_then(Value::as_str).context("resolved text")?;
+    assert!(!text.contains("#42/comment/2")&&!text.contains("build-bot"),"{text}");
+    remove_scratch(&root)
+}
