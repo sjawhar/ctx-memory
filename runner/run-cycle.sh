@@ -1874,7 +1874,7 @@ Name every new pointer of each done thread exactly once. Replay threads give dis
 notes without for. Prefer a record disposition when an item citing this thread holds part of a new \
 message; still emit every other-record note. Otherwise handed_on names the first target in source \
 order. Every note must be acknowledged before its origin windows pass; all notes for a handed-on \
-pointer must be acknowledged before its ledger line. Omit for for context-only changes. Threads \
+pointer must be acknowledged before its ledger line. A source-backed note with no assigned new pointer omits for. Threads \
 not fully handled must not appear in done."
 }
 
