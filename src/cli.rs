@@ -211,6 +211,11 @@ pub struct FetchArgs {
         conflicts_with = "replay"
     )]
     source: Vec<String>,
+    /// Before reading the sources, add each issue and pull request that a window after the
+    /// marker names to the GitHub source's watch list, so this fetch and the next read their
+    /// review requests and assignments.
+    #[arg(long, conflicts_with = "replay")]
+    watch_waiting: bool,
     /// Deliver again, as new messages in new windows, the messages a cohort file lists, one line
     /// each: the window that first delivered it, a tab, and its pointer, sorted by window, then
     /// pointer. Each run takes the next whole windows of the file, writes one window for each
@@ -1031,6 +1036,7 @@ fn run_fetch_command(run: &mut Run<'_, '_>, arguments: &FetchArgs) -> Result<Out
             &FetchOptions {
                 window_end: arguments.window_end.unwrap_or_else(Utc::now),
                 only: arguments.source.clone(),
+                watch_waiting: arguments.watch_waiting,
             },
         ),
     }

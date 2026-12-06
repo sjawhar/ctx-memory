@@ -21,6 +21,7 @@ use crate::record::Record;
 use crate::redact::one_line;
 use crate::render;
 use crate::replay::{self, Taken};
+use crate::source::github::{github_item, seed_watch};
 use crate::source::{
     self, FetchRequest, Request as SourceRequest, Session, SourceOutcome, SourceRef, StreamResult,
     StreamStatus,
@@ -35,6 +36,8 @@ use crate::windows::{
 pub struct FetchOptions {
     pub window_end: DateTime<Utc>,
     pub only: Vec<String>,
+    /// Seed the GitHub watch list from the windows after the marker before the sources run.
+    pub watch_waiting: bool,
 }
 
 /// The published window, source results, and cursor movement from a fetch execution.
@@ -58,6 +61,10 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let state = context.state()?;
     let data = context.data()?;
     validate_selection(&context.config.sources, &options.only)?;
+    if options.watch_waiting {
+        let (items, windows) = seed_from_waiting(context, data)?;
+        eprintln!("ctx fetch: watch: seeded {items} item(s) from {windows} window(s)");
+    }
     let exclusion = Exclusion::configured(&context.config)?;
     let eligibility = Eligibility::configured(&context.config)?;
 
@@ -144,6 +151,42 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         errored,
         cursors,
     })
+}
+
+/// Adds each issue and pull request the windows after the marker name to the watch list of
+/// every GitHub source that names a `person_login`, so its fact reads bring back the review
+/// requests and assignments those windows were fetched without; returns how many items were
+/// new to a list, and how many windows were read.
+///
+/// # Errors
+///
+/// Returns an error when no GitHub source names a `person_login`, or the marker, a window or a
+/// watch list cannot be read or written.
+fn seed_from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
+    let ruled: Vec<&SourceConfig> = context
+        .config
+        .sources
+        .iter()
+        .filter(|spec| spec.kind == "github" && spec.settings.contains_key("person_login"))
+        .collect();
+    if ruled.is_empty() {
+        bail!("--watch-waiting needs a github source with person_login");
+    }
+    let (_, held) = crate::marker::held(data)?;
+    let waiting = windows::after(&data.windows(), held.as_ref())?;
+    let mut items: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for window in &waiting {
+        for sourced in window.records()? {
+            if let Some((stream, number)) = github_item(&sourced.record.pointer) {
+                items.entry(stream).or_default().insert(number);
+            }
+        }
+    }
+    let mut added = 0;
+    for spec in ruled {
+        added += seed_watch(&data.source_state(&spec.id), &items)?;
+    }
+    Ok((added, waiting.len()))
 }
 
 /// What the fetch job's disk holds once its index is open, as one line: the bytes of the
