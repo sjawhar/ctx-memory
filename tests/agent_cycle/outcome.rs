@@ -8,6 +8,7 @@
 //! real one leaves omp's stdout and status. The events are in the shape the pinned omp writes
 //! them; `live_session.rs` runs the same reading over that omp's own output.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 
@@ -29,11 +30,17 @@ pub(crate) struct Verdict {
     pub(crate) stderr: String,
     /// What the runner wrote to standard output: its line about how each session exited, and the
     /// line that starts a fresh session.
-    stdout: String,
+    pub(crate) stdout: String,
     /// How many sessions the runner started.
     pub(crate) sessions: usize,
     /// What the retry's transcript directory keeps as `events.jsonl` once the runner is done.
     retry_kept: String,
+    /// Each `ctx marker advance` and `ctx marker page` the runner ran, one line each:
+    /// `marker advance <window>` or `marker page <window> <ends_at>`, then the number of lines
+    /// the disposition ledger held when it ran.
+    pub(crate) moves: Vec<String>,
+    /// The disposition ledger once the runner is done: each window's file by window id.
+    pub(crate) ledger: BTreeMap<String, String>,
 }
 
 impl Verdict {
@@ -75,46 +82,51 @@ fn runner_verdict_moving_marker(
 }
 
 /// The window the marker holds before the runner's sessions start.
-const MARKER_BEFORE: &str = "20261101T000000Z-0000";
+pub(crate) const MARKER_BEFORE: &str = "20261101T000000Z-0000";
 
 /// The one window the runner's own `ctx pending` read lists when a test names none, with one new
 /// message.
-const FIRST_PENDING: &str = "20261101T010000Z-0001";
+pub(crate) const FIRST_PENDING: &str = "20261101T010000Z-0001";
 
 /// What a test sets up around the runner's sessions. The default: the marker holds
 /// [`MARKER_BEFORE`] throughout, every `ctx pending` read lists [`FIRST_PENDING`], and nothing is
 /// beside the retry's transcript directory.
 #[derive(Default)]
-struct Around<'a> {
+pub(crate) struct Around<'a> {
     /// Where the marker is once a session has run: `(session, window)`, 1 for the first session,
     /// as a session that ran `ctx marker advance` leaves it, and 0 for where it is before the
     /// first session. A later entry wins, and an empty window is no marker at all, as on a tree
     /// no cycle has handled.
-    marker_moves: &'a [(usize, &'a str)],
+    pub(crate) marker_moves: &'a [(usize, &'a str)],
     /// The page recorded of the window after the marker once a session has run:
     /// `(session, window, worked)`, as a session that ran `ctx marker page` leaves it, and 0 for
     /// the page recorded before the first session. A later entry wins, and `ctx marker show`
     /// carries it as its `page`.
-    page_moves: &'a [(usize, &'a str, usize)],
+    pub(crate) page_moves: &'a [(usize, &'a str, usize)],
     /// What `ctx pending --json` answers: the first entry before the first session (the read the
     /// runner hands the session), the second once one session has run (the retry's read). A read
     /// past the last entry answers the first, and an empty entry is a read that fails.
-    pending: &'a [&'a str],
+    pub(crate) pending: &'a [&'a str],
     /// Every `ctx marker show` fails, with status 3, once a session has run.
-    marker_read_fails: bool,
+    pub(crate) marker_read_fails: bool,
     /// Every `ctx marker show` answers, with status 0, text that is not JSON once a session has
     /// run.
-    marker_unreadable: bool,
-    /// What `ctx rules --json` answers: a rules page that names no cycle log when `None`, and a
-    /// read that fails when empty.
-    rules: Option<&'a str>,
+    pub(crate) marker_unreadable: bool,
     /// A capture beside the retry's transcript directory when the runner starts, as an earlier
     /// attempt of the same execution whose capture no seal could move leaves it.
-    old_retry_capture: Option<&'a str>,
+    pub(crate) old_retry_capture: Option<&'a str>,
+    /// The record paths `ctx record show` answers for; it refuses every other path.
+    pub(crate) records: &'a [&'a str],
+    /// Ledger files on the share when the runner starts: `(window, lines)`.
+    pub(crate) ledger: &'a [(&'a str, &'a str)],
 }
 
 /// Runs the post-session code with what `around` sets up.
-fn verdict(pass: Option<&str>, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<Verdict> {
+pub(crate) fn verdict(
+    pass: Option<&str>,
+    attempts: &[Attempt<'_>],
+    around: &Around<'_>,
+) -> Result<Verdict> {
     let script = runner("run-cycle.sh")?;
     let lines: Vec<&str> = script.lines().collect();
     let launch = lines
@@ -142,7 +154,7 @@ fn verdict(pass: Option<&str>, attempts: &[Attempt<'_>], around: &Around<'_>) ->
 
 /// A `ctx pending --json` answer listing `windows`, each `(window id, new messages)`, in the
 /// shape the CLI prints it.
-fn pending_answer(windows: &[(&str, usize)]) -> String {
+pub(crate) fn pending_answer(windows: &[(&str, usize)]) -> String {
     let windows: Vec<Listed<'_>> = windows
         .iter()
         .map(|&(window, new_messages)| (window, new_messages, None))
@@ -153,24 +165,39 @@ fn pending_answer(windows: &[(&str, usize)]) -> String {
 /// One window a `ctx pending` answer lists: its id, its new messages, and, when it is listed as
 /// a page, `(worked, through)`: the messages earlier pages hold, and those and the ones this page
 /// lists.
-type Listed<'a> = (&'a str, usize, Option<(usize, usize)>);
+pub(crate) type Listed<'a> = (&'a str, usize, Option<(usize, usize)>);
 
-/// [`pending_answer`] whose windows may each be listed as a page.
-fn paged_answer(windows: &[Listed<'_>]) -> String {
+/// The pointer of new message `n` (1 for the oldest) of `window` in the answers these tests build.
+pub(crate) fn listed_pointer(window: &str, n: usize) -> String {
+    format!("echo:C0EXAMPLE01/{window}.{n}")
+}
+
+/// [`pending_answer`] whose windows may each be listed as a page. Each window lists the pointers
+/// of the messages the answer holds of it, as `listed_pointers`, and a page names its last as
+/// `ends_at`.
+pub(crate) fn paged_answer(windows: &[Listed<'_>]) -> String {
     let windows: Vec<Value> = windows
         .iter()
         .map(|&(window, new_messages, page)| {
+            let (first, through) =
+                page.map_or((1, new_messages), |(worked, through)| (worked + 1, through));
+            let listed: Vec<String> = (first..=through)
+                .map(|n| listed_pointer(window, n))
+                .collect();
             let mut entry = json!({
                 "window": window, "dir": format!("windows/{window}"),
                 "window_end": "2026-11-01T01:00:00Z", "status": "ok",
                 "new_messages": new_messages,
-                "listed_messages": page.map_or(new_messages, |(worked, through)| through - worked)
+                "listed_messages": listed.len(),
+                "listed_pointers": listed
             });
             if let (Some((worked, through)), Some(fields)) = (page, entry.as_object_mut()) {
-                fields.insert(
-                    "page".to_owned(),
-                    json!({"worked": worked, "through": through, "last": through == new_messages}),
-                );
+                let mut view =
+                    json!({"worked": worked, "through": through, "last": through == new_messages});
+                if let (true, Some(view)) = (through > worked, view.as_object_mut()) {
+                    view.insert("ends_at".to_owned(), json!(listed_pointer(window, through)));
+                }
+                fields.insert("page".to_owned(), view);
             }
             entry
         })
@@ -212,8 +239,11 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
     if around.marker_unreadable {
         std::fs::write(dir.join("marker-unreadable"), "")?;
     }
-    if let Some(rules) = around.rules {
-        std::fs::write(dir.join("rules"), rules)?;
+    std::fs::write(dir.join("records"), around.records.join("\n") + "\n")?;
+    let ledger = dir.join("data/dispositions");
+    std::fs::create_dir_all(&ledger)?;
+    for (window, lines) in around.ledger {
+        std::fs::write(ledger.join(format!("{window}.jsonl")), lines)?;
     }
     let first_pending = pending_answer(&[(FIRST_PENDING, 1)]);
     let reads = if around.pending.is_empty() {
@@ -264,7 +294,9 @@ AGENT_USER=ctx-agent
 pass='{pass}'
 windows=1
 CTX_DATA_DIR="$VERDICT_DIR/data"
+ledger_dir="$CTX_DATA_DIR/dispositions"
 execution=ctx-agent-test-1
+CTX_SESSION="$execution"
 session_dir="$CTX_DATA_DIR/agent-sessions/$execution"
 mkdir -p "$session_dir"
 nonce=0123456789abcdef0123456789abcdef
@@ -273,7 +305,7 @@ CONTEXT_BYTES=49152
 context_seconds_left=60
 context_subjects_left=30
 pending="$(cat "$VERDICT_DIR/pending-0")"
-as_agent_user() {{ case "$*" in *context.json*) return 1 ;; esac; }}
+as_agent_user() {{ case "$*" in *"test -w "*context.json | *"test -w "*dispositions) return 1 ;; esac; }}
 chown() {{ :; }}
 timeout() {{ shift; "$@"; }}
 {ctx}
@@ -316,6 +348,7 @@ run_session() {{
         .trim()
         .parse()
         .unwrap_or(0);
+    let ledger = ledger_files(&dir.join("data/dispositions"))?;
     Ok(Verdict {
         status: output.status,
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -325,22 +358,72 @@ run_session() {{
             dir.join("data/agent-sessions/ctx-agent-test-1-retry/events.jsonl"),
         )
         .unwrap_or_default(),
+        moves: std::fs::read_to_string(dir.join("moves"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+        ledger,
     })
+}
+
+/// Each ledger file in `dir` by its window id, what it holds once the runner is done.
+fn ledger_files(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut ledger = BTreeMap::new();
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return Ok(ledger);
+    };
+    for file in files {
+        let path = file?.path();
+        if let Some(window) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl"))
+        {
+            ledger.insert(window.to_owned(), std::fs::read_to_string(&path)?);
+        }
+    }
+    Ok(ledger)
 }
 
 /// The `ctx` the runner's post-session code calls, as a shell function. `ctx pending` answers
 /// what `pending-<sessions run so far>` holds (`pending-0` when there is no such file; an empty
-/// file fails the read). `ctx rules` answers what the `rules` file holds (a page that names no
-/// cycle log when there is none; an empty file fails the read). `ctx marker show` answers
-/// [`MARKER_BEFORE`], or what `marker-0` names, until a session whose `marker-<session>` names the
-/// window it moved the marker to has run (an empty name is no marker), with the page that the
-/// newest `page-<session>` so far records, `<window> <worked>`; once a session has run, it
-/// fails when `marker-fails` is there and answers text that is not JSON when `marker-unreadable`
-/// is there.
+/// file fails the read). `ctx record show <path>` answers for the paths the `records` file lists,
+/// and refuses every other one. `ctx marker advance` and
+/// `ctx marker page` note the move in `moves`, with how many lines the ledger held, and move the
+/// marker or its page. `ctx marker show` answers [`MARKER_BEFORE`], or what `marker-0` names, until
+/// a session whose `marker-<session>` names the window it moved the marker to has run (an empty
+/// name is no marker), or the runner moved it, with the page that the newest `page-<session>` so
+/// far records, `<window> <worked>`; once a session has run, it fails when `marker-fails` is there
+/// and answers text that is not JSON when `marker-unreadable` is there.
 fn ctx_stand_in() -> String {
     format!(
         r#"ctx() {{
 	ran="$(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0)"
+	[ "$1" != --json ] || shift
+	case "$1 $2" in
+	"record show")
+		if grep -qxF -- "$3" "$VERDICT_DIR/records"; then
+			printf '%s\n' '{{"version":1,"command":"record show","data":{{"path":"x","text":""}}}}'
+			return 0
+		fi
+		printf '%s\n' '{{"error":"no record at that path"}}'
+		return 2
+		;;
+	"marker advance" | "marker page")
+		held="$(cat "$CTX_DATA_DIR"/dispositions/*.jsonl 2>/dev/null | wc -l | tr -d ' ')"
+		if [ "$2" = advance ]; then
+			printf 'marker advance %s (ledger %s)\n' "$3" "$held" >>"$VERDICT_DIR/moves"
+			printf '%s' "$3" >"$VERDICT_DIR/runner-marker-$ran"
+			: >"$VERDICT_DIR/runner-page-$ran"
+		else
+			printf 'marker page %s %s (ledger %s)\n' "$3" "$4" "$held" >>"$VERDICT_DIR/moves"
+			printf '%s 1' "$3" >"$VERDICT_DIR/runner-page-$ran"
+		fi
+		printf '%s\n' '{{"version":1,"command":"marker","data":{{}}}}'
+		return 0
+		;;
+	esac
 	case "$*" in
 	*pending*)
 		answer="$VERDICT_DIR/pending-$ran"
@@ -350,17 +433,6 @@ fn ctx_stand_in() -> String {
 			return 1
 		fi
 		cat "$answer"
-		return
-		;;
-	*rules*)
-		if [ ! -f "$VERDICT_DIR/rules" ]; then
-			printf '%s\n' '{{"version":1,"command":"rules","data":{{"path":"rules.md","cycle_log":null}}}}'
-		elif [ ! -s "$VERDICT_DIR/rules" ]; then
-			printf '%s\n' '{{"error":"the server could not be reached"}}'
-			return 1
-		else
-			cat "$VERDICT_DIR/rules"
-		fi
 		return
 		;;
 	esac
@@ -375,6 +447,8 @@ fn ctx_stand_in() -> String {
 	while [ "$session" -le "$ran" ]; do
 		[ ! -f "$VERDICT_DIR/marker-$session" ] || marker="$(cat "$VERDICT_DIR/marker-$session")"
 		[ ! -f "$VERDICT_DIR/page-$session" ] || page="$(cat "$VERDICT_DIR/page-$session")"
+		[ ! -f "$VERDICT_DIR/runner-marker-$session" ] || marker="$(cat "$VERDICT_DIR/runner-marker-$session")"
+		[ ! -f "$VERDICT_DIR/runner-page-$session" ] || page="$(cat "$VERDICT_DIR/runner-page-$session")"
 		session=$((session + 1))
 	done
 	if [ -n "$page" ]; then
@@ -389,23 +463,13 @@ fn ctx_stand_in() -> String {
     )
 }
 
-/// A `ctx rules --json` answer whose rules page names `cycle_log` as its cycle log (none when
-/// `None`), in the shape the CLI prints it.
-fn rules_naming(cycle_log: Option<&str>) -> String {
-    json!({
-        "version": 1, "command": "rules",
-        "data": {"path": "rules.md", "bytes": 0, "text": "", "cycle_log": cycle_log, "schemas": []}
-    })
-    .to_string()
-}
-
 /// omp's stdout for a session whose messages are `messages`, one event per line, as the pinned
 /// release writes it: its header, a `message_start` and a `message_end` for each message, and
 /// `agent_end`. omp starts each assistant message with an empty body and a placeholder
 /// `stopReason` of "stop", so only its `message_end` says how that turn ended. An entry that is
 /// an event of its own, with a `type` (a tool's `tool_execution_start` or `tool_execution_end`),
 /// is written as it is, where it stands, and is not one of the messages.
-fn events(messages: &[Value]) -> String {
+pub(crate) fn events(messages: &[Value]) -> String {
     let mut lines = vec![
         json!({"type": "session", "version": 3, "id": "test-session"}),
         json!({"type": "agent_start"}),
@@ -441,7 +505,7 @@ fn events(messages: &[Value]) -> String {
     stdout
 }
 
-fn prompt() -> Value {
+pub(crate) fn prompt() -> Value {
     json!({"role": "user", "content": [{"type": "text", "text": "Run one ingest cycle."}]})
 }
 
@@ -494,6 +558,26 @@ fn finished(text: &str) -> String {
         tool_result("toolu_0", "Tree rules", false),
         answer(text),
     ])
+}
+
+/// `text` and, as its last line, the window-result line that gives the one message
+/// [`FIRST_PENDING`] lists in the default `ctx pending` answer a disposition.
+pub(crate) fn disposed(text: &str) -> String {
+    let result = json!({"windows": [{"window": FIRST_PENDING, "dispositions": [
+        {"reason": "nothing-new", "pointers": [listed_pointer(FIRST_PENDING, 1)]}
+    ]}]});
+    format!("{text}\n\nwindow-result {result}")
+}
+
+/// A cycle's session that finished: [`finished`], with the window-result line of [`disposed`].
+fn finished_cycle(text: &str) -> String {
+    finished(&disposed(text))
+}
+
+/// A `ctx pending` answer that lists one window with no new message, which a session finishes
+/// with nothing to report.
+fn nothing_listed() -> String {
+    pending_answer(&[(FIRST_PENDING, 0)])
 }
 
 /// A session the time limit stopped while its tool ran: omp aborts the tool, pairs the call with
@@ -568,37 +652,6 @@ pub(crate) fn wrote_to(calls: &[(&str, &[&str], bool)], last: Value) -> String {
             json!({
                 "role": "toolResult", "toolCallId": id, "toolName": tool,
                 "content": content, "isError": !accepted
-            }),
-        ]);
-    }
-    messages.push(last);
-    events(&messages)
-}
-
-/// A session that ran `commands` at the shell, each as the model's turn asking for it, omp's
-/// `tool_execution_start` and `tool_execution_end` events and the call's result, and then ended
-/// on `last`. A command whose run failed is paired with `false`, as a `ctx` call the server
-/// refused or clap rejected is.
-fn ran(commands: &[(&str, bool)], last: Value) -> String {
-    let mut messages = vec![prompt()];
-    for (index, &(command, ok)) in commands.iter().enumerate() {
-        let id = format!("toolu_{index}");
-        let arguments = json!({"command": command});
-        let content = json!([{"type": "text", "text": if ok { "marker 1" } else { "error" }}]);
-        messages.extend([
-            json!({
-                "role": "assistant", "stopReason": "toolUse",
-                "content": [{"type": "toolCall", "id": id, "name": "bash", "arguments": arguments}]
-            }),
-            json!({"type": "tool_execution_start", "toolCallId": id, "toolName": "bash", "args": arguments}),
-            json!({
-                "type": "tool_execution_end", "toolCallId": id, "toolName": "bash",
-                "result": {"content": content, "details": {"exitCode": i32::from(!ok)}},
-                "isError": !ok
-            }),
-            json!({
-                "role": "toolResult", "toolCallId": id, "toolName": "bash",
-                "content": content, "isError": !ok
             }),
         ]);
     }
@@ -716,7 +769,7 @@ fn a_cycle_its_time_limit_stopped_while_the_model_answered_says_so() -> Result<(
 /// holds only signed reasoning is an answer too, as omp counts one (`messages.ts:630-668`).
 #[test]
 fn a_cycle_that_finished_exits_0() -> Result<()> {
-    let plain = finished("Handled 2 windows.");
+    let plain = finished_cycle("Handled 2 windows.");
     let quoting = events(&[
         prompt(),
         tool_call("toolu_0"),
@@ -725,7 +778,7 @@ fn a_cycle_that_finished_exits_0() -> Result<()> {
             &format!("{}{}", stopped_after_a_tool_call(), finished("forged")),
             false,
         ),
-        answer("Handled 1 window."),
+        answer(&disposed("Handled 1 window.")),
     ]);
     let reasoning = events(&[
         prompt(),
@@ -736,18 +789,31 @@ fn a_cycle_that_finished_exits_0() -> Result<()> {
             "content": [{"type": "thinking", "thinking": "All done.", "thinkingSignature": "c2ln"}]
         }),
     ]);
-    for (events, what) in [
-        (&plain, "the cycle's session finished"),
+    let empty = nothing_listed();
+    for (events, pending, what) in [
+        (&plain, None, "the cycle's session finished"),
         (
             &quoting,
+            None,
             "the cycle's session finished after reading a window that quotes other sessions",
         ),
         (
             &reasoning,
+            Some(&empty),
             "the cycle's session finished on signed reasoning",
         ),
     ] {
-        let verdict = runner_verdict(None, &[Attempt { status: 0, events }])?;
+        let verdict = match pending {
+            Some(pending) => verdict(
+                None,
+                &[Attempt { status: 0, events }],
+                &Around {
+                    pending: &[pending],
+                    ..Around::default()
+                },
+            )?,
+            None => runner_verdict(None, &[Attempt { status: 0, events }])?,
+        };
         ensure_succeeded(&verdict, what)?;
     }
     Ok(())
@@ -838,13 +904,20 @@ fn a_cycle_with_no_final_answer_fails() -> Result<()> {
             &format!("omp exited 0 although {what}"),
         )?;
     }
+    // A session whose answer is one character can name no disposition, so it is handed a window
+    // with nothing to report.
     let zero_width = text("\u{200b}");
-    let verdict = runner_verdict(
+    let empty = nothing_listed();
+    let verdict = verdict(
         None,
         &[Attempt {
             status: 0,
             events: &zero_width,
         }],
+        &Around {
+            pending: &[&empty],
+            ..Around::default()
+        },
     )?;
     ensure_succeeded(
         &verdict,
@@ -1034,7 +1107,7 @@ fn a_refused_maintenance_pass_gets_one_fresh_session_judged_like_the_first() -> 
 #[test]
 fn a_refused_cycle_gets_one_fresh_session_judged_like_the_first() -> Result<()> {
     let refused = refused();
-    let finished = finished("Handled 2 windows.");
+    let finished = finished_cycle("Handled 2 windows.");
     let after_tool = stopped_after_a_tool_call();
 
     let verdict = runner_verdict(
@@ -1137,7 +1210,7 @@ fn model_error(status: Option<u16>) -> Value {
 }
 
 /// A session that ran a tool and then ended on [`model_error`].
-fn ended_on_a_model_error(status: Option<u16>) -> String {
+pub(crate) fn ended_on_a_model_error(status: Option<u16>) -> String {
     events(&[
         prompt(),
         tool_call("toolu_0"),
@@ -1180,7 +1253,7 @@ fn model_error_line(verdict: &Verdict) -> Result<String> {
 /// second model error is the cycle's outcome, with status 1 and no third session.
 #[test]
 fn a_cycle_that_ended_on_a_model_error_gets_one_fresh_session() -> Result<()> {
-    let finished = finished("Handled 2 windows.");
+    let finished = finished_cycle("Handled 2 windows.");
     let after_tool = stopped_after_a_tool_call();
     let unclassified = ended_on_a_model_error(None);
     let overloaded = ended_on_a_model_error(Some(529));
@@ -1291,7 +1364,7 @@ fn a_cycle_that_ended_on_a_model_error_gets_one_fresh_session() -> Result<()> {
 #[test]
 fn a_refusal_still_takes_the_refusal_path() -> Result<()> {
     let refused = refused();
-    let finished = finished("Handled 2 windows.");
+    let finished = finished_cycle("Handled 2 windows.");
     let verdict = runner_verdict(
         None,
         &[
@@ -1314,68 +1387,6 @@ fn a_refusal_still_takes_the_refusal_path() -> Result<()> {
         verdict.stderr
     );
     Ok(())
-}
-
-/// A model error after the session moved the marker past every window it was handed leaves no
-/// window for a fresh session, so there is none, and the cycle fails on the error. One that left a
-/// window it was handed unpassed gets its fresh session, which starts at that window.
-#[test]
-fn a_model_error_after_the_marker_passed_every_window_gets_no_retry() -> Result<()> {
-    let handed = pending_answer(&[(FIRST, 4), (SECOND, 0)]);
-    let wrote_then_errored = wrote(&[("ctx_record_put", true)], model_error(Some(500)));
-    let wrote_and_finished = wrote(&[("ctx_record_put", true)], answer("Handled 1 window."));
-    let attempts = [
-        Attempt {
-            status: 1,
-            events: &wrote_then_errored,
-        },
-        Attempt {
-            status: 0,
-            events: &wrote_and_finished,
-        },
-    ];
-
-    let passed_all = verdict(
-        None,
-        &attempts,
-        &Around {
-            pending: &[&handed],
-            marker_moves: &[(1, SECOND)],
-            ..Around::default()
-        },
-    )?;
-    ensure!(
-        passed_all.sessions == 1
-            && passed_all.status.code() == Some(1)
-            && passed_all.lines_saying(FRESH_SESSION).is_empty(),
-        "a cycle whose marker passed every window it was handed before a model error was retried, \
-         or did not fail with status 1 ({} sessions, {}): {}",
-        passed_all.sessions,
-        passed_all.status,
-        passed_all.stderr
-    );
-
-    let passed_some = verdict(
-        None,
-        &attempts,
-        &Around {
-            pending: &[&handed],
-            marker_moves: &[(1, FIRST)],
-            ..Around::default()
-        },
-    )?;
-    ensure!(
-        passed_some.sessions == 2,
-        "a cycle a model error ended with a window left did not get its fresh session ({} \
-         sessions): {}",
-        passed_some.sessions,
-        passed_some.stderr
-    );
-    ensure_succeeded(
-        &passed_some,
-        "the fresh session of a cycle a model error ended with a window left finished",
-    )?;
-    model_error_line(&passed_some).map(|_| ())
 }
 
 /// A maintenance pass a model error ended gets one fresh session, as a refused pass does: it moves
@@ -1421,7 +1432,7 @@ fn a_maintenance_pass_that_ended_on_a_model_error_gets_one_fresh_session() -> Re
 #[test]
 fn a_retry_keeps_the_capture_an_earlier_attempt_left_beside_its_directory() -> Result<()> {
     let refused = refused();
-    let finished = finished("Handled 2 windows.");
+    let finished = finished_cycle("Handled 2 windows.");
     let old = "{\"type\":\"agent_end\",\"note\":\"the earlier attempt's events\"}\n";
     let verdict = verdict(
         None,
@@ -1450,703 +1461,14 @@ fn a_retry_keeps_the_capture_an_earlier_attempt_left_beside_its_directory() -> R
     Ok(())
 }
 
-/// What the line a cycle that skipped windows fails with says.
-const SKIPPED: &str = "wrote no record";
-
-/// Three windows after [`MARKER_BEFORE`], oldest first.
+/// Two windows after [`MARKER_BEFORE`], oldest first.
 const FIRST: &str = "20261102T080000Z-0001";
 const SECOND: &str = "20261102T090000Z-0002";
-const THIRD: &str = "20261102T100000Z-0003";
-
-/// How many record writes the server accepted in the session whose omp stdout is `events`, less
-/// those that wrote only `cycle_log` (no cycle log when empty), as `run-cycle.sh` counts them: its
-/// `record_writes` function, run by `sh` over the capture.
-pub(crate) fn record_writes(events: &str, cycle_log: &str) -> Result<usize> {
-    let dir = scratch("record-writes")?;
-    let capture = dir.join("events.json");
-    std::fs::write(&capture, events)?;
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "set -eu\n{}\nrecord_writes \"$1\" \"$2\"",
-            script_function("record_writes")?
-        ))
-        .arg("sh")
-        .arg(&capture)
-        .arg(cycle_log)
-        .output();
-    remove_scratch(&dir)?;
-    let output = output.context("running run-cycle.sh's record_writes")?;
-    ensure!(
-        output.status.success(),
-        "record_writes failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)?
-        .trim()
-        .parse()
-        .context("record_writes printed no number")
-}
-
-/// What the session whose omp stdout is `events` declared it wrote no record for, as
-/// `run-cycle.sh` reads it: its `declared_no_records` function, run by `sh` over the capture, one
-/// `<window id> <reason>` line each.
-fn declared_no_records(events: &str) -> Result<Vec<String>> {
-    let dir = scratch("declared-no-records")?;
-    let capture = dir.join("events.json");
-    std::fs::write(&capture, events)?;
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "set -eu\n{}\ndeclared_no_records \"$1\"",
-            script_function("declared_no_records")?
-        ))
-        .arg("sh")
-        .arg(&capture)
-        .output();
-    remove_scratch(&dir)?;
-    let output = output.context("running run-cycle.sh's declared_no_records")?;
-    ensure!(
-        output.status.success(),
-        "declared_no_records failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(String::from_utf8(output.stdout)?
-        .lines()
-        .map(str::to_owned)
-        .collect())
-}
-
-/// What the runner reads as a declaration, command by command. The parser decides which windows
-/// the guard excuses, so each shape it must take, and each it must refuse, is pinned here: a
-/// window that is not declared is one the cycle is failed for, and a declaration read off a call
-/// that did more than the one `ctx` command the policy admits would let one command's word
-/// excuse another command's silent move.
-#[test]
-fn the_runner_reads_a_declaration_only_from_one_plain_ctx_command_that_ran() -> Result<()> {
-    for (command, ok, declared, what) in [
-        (
-            format!("ctx marker advance {FIRST} --no-records nothing-new"),
-            true,
-            Some(format!("{FIRST} nothing-new")),
-            "an advance with the reason after the window",
-        ),
-        (
-            format!("ctx marker advance --no-records already-recorded '{FIRST}'"),
-            true,
-            Some(format!("{FIRST} already-recorded")),
-            "the reason before a quoted window",
-        ),
-        (
-            format!("ctx marker advance {FIRST} --no-records=not-a-record"),
-            true,
-            Some(format!("{FIRST} not-a-record")),
-            "the reason given as one word",
-        ),
-        (
-            format!("ctx marker advance {FIRST} --no-records='nothing-new'"),
-            true,
-            Some(format!("{FIRST} nothing-new")),
-            "a quoted reason given as one word",
-        ),
-        (
-            format!("ctx marker page {FIRST} 'slack:C0/1700000000.000006' --no-records nothing-new"),
-            true,
-            Some(format!("{FIRST} nothing-new")),
-            "a page record with a quoted pointer",
-        ),
-        (
-            format!("ctx marker page {FIRST} 'matrix:!room:example.org/$event' --no-records nothing-new"),
-            true,
-            Some(format!("{FIRST} nothing-new")),
-            "a page record whose Matrix pointer holds a dollar sign",
-        ),
-        (
-            format!("ctx marker advance --memory /tmp/tree {FIRST} --no-records nothing-new"),
-            true,
-            Some(format!("{FIRST} nothing-new")),
-            "a global flag that takes a value before the window",
-        ),
-        (
-            format!("ctx marker advance {FIRST}"),
-            true,
-            None,
-            "a plain advance declares nothing",
-        ),
-        (
-            format!("ctx marker advance {FIRST} --no-records it-was-only-noise"),
-            true,
-            None,
-            "a word ctx does not take is no reason",
-        ),
-        (
-            format!("ctx marker advance {FIRST} --no-records nothing-new"),
-            false,
-            None,
-            "a call that failed declares nothing",
-        ),
-        (
-            format!("ctx marker advance {FIRST}\nctx marker advance {SECOND} --no-records nothing-new"),
-            true,
-            None,
-            "two commands in one call declare nothing, so neither excuses the other",
-        ),
-        (
-            format!("ctx marker advance {FIRST} && ctx marker advance {SECOND} --no-records nothing-new"),
-            true,
-            None,
-            "commands joined by an operator declare nothing",
-        ),
-        (
-            format!("ctx pending --json --limit 1 # {FIRST} --no-records nothing-new"),
-            true,
-            None,
-            "another ctx command declares nothing, whatever it holds",
-        ),
-    ] {
-        let events = ran(&[(&command, ok)], answer("Handled the windows."));
-        let read = declared_no_records(&events)?;
-        match declared {
-            Some(line) => ensure!(
-                read == vec![line.clone()],
-                "{what}: the runner read {read:?}, not [{line:?}]"
-            ),
-            None => ensure!(read.is_empty(), "{what}: the runner read {read:?}"),
-        }
-    }
-    Ok(())
-}
-
-/// A session that moves the marker past a window with new messages, and writes no record in the
-/// whole cycle, has skipped that window for good: no later cycle reads it again. A session did
-/// exactly that on a real sample, moving the marker past five windows that held new messages
-/// with no record written, and still ended on its final answer, so omp and the runner reported a
-/// success. The runner reads the marker once the cycle is over and fails it, in one line that
-/// names each window the marker passed that held new messages: not an empty one it passed, nor
-/// one still pending. A session that also failed otherwise, at its time limit, still has them
-/// named, since the marker it moved stands.
-#[test]
-fn a_cycle_that_moved_the_marker_past_new_messages_without_a_record_fails() -> Result<()> {
-    let pending = pending_answer(&[(FIRST, 4), (SECOND, 0), (THIRD, 2)]);
-    let around = Around {
-        marker_moves: &[(1, SECOND)],
-        pending: &[&pending],
-        ..Around::default()
-    };
-    let finished = finished("Handled 2 windows.");
-    let skipped = verdict(
-        None,
-        &[Attempt {
-            status: 0,
-            events: &finished,
-        }],
-        &around,
-    )?;
-    ensure_failed_saying(
-        &skipped,
-        SKIPPED,
-        "the session moved the marker past a window with new messages and wrote no record",
-    )?;
-    let line = skipped.lines_saying(SKIPPED).concat();
-    ensure!(
-        line.contains(FIRST) && !line.contains(SECOND) && !line.contains(THIRD),
-        "the line does not name exactly the window with new messages the marker passed: {line}"
-    );
-
-    let cut_short = stopped_after_a_tool_call();
-    let stopped = verdict(
-        None,
-        &[Attempt {
-            status: 0,
-            events: &cut_short,
-        }],
-        &around,
-    )?;
-    ensure_failed_saying(&stopped, TIME_LIMIT, "the time limit stopped the session")?;
-    ensure_failed_saying(
-        &stopped,
-        SKIPPED,
-        "the time limit stopped a session that had moved the marker past new messages unwritten",
-    )
-}
-
-/// A record the cycle wrote, put or removed, is the session working its windows, so the marker
-/// may pass windows with new messages; so may a session that wrote nothing when each window it
-/// passed was empty, or that moved no marker. A write the server refused wrote nothing.
-#[test]
-fn only_a_cycle_that_wrote_nothing_past_new_messages_fails_for_skipping() -> Result<()> {
-    let held = pending_answer(&[(FIRST, 4), (SECOND, 0)]);
-    let empty_first = pending_answer(&[(FIRST, 0), (SECOND, 3)]);
-    let put = wrote(&[("ctx_record_put", true)], answer("Handled 2 windows."));
-    let removed = wrote(
-        &[("ctx_record_put", false), ("ctx_record_rm", true)],
-        answer("Handled 2 windows."),
-    );
-    let refused_write = wrote(&[("ctx_record_put", false)], answer("Handled 2 windows."));
-    let nothing = finished("Handled the windows.");
-    for (events, pending, moves, skipped, what) in [
-        (
-            &put,
-            &held,
-            &[(1, SECOND)][..],
-            false,
-            "the session wrote a record",
-        ),
-        (
-            &removed,
-            &held,
-            &[(1, SECOND)][..],
-            false,
-            "the session removed a record after a refused write",
-        ),
-        (
-            &nothing,
-            &empty_first,
-            &[(1, FIRST)][..],
-            false,
-            "the marker passed only an empty window",
-        ),
-        (
-            &nothing,
-            &held,
-            &[][..],
-            false,
-            "the session moved no marker",
-        ),
-        (
-            &refused_write,
-            &held,
-            &[(1, SECOND)][..],
-            true,
-            "the session's only write was refused",
-        ),
-    ] {
-        let verdict = verdict(
-            None,
-            &[Attempt { status: 0, events }],
-            &Around {
-                marker_moves: moves,
-                pending: &[pending],
-                ..Around::default()
-            },
-        )?;
-        if skipped {
-            ensure_failed_saying(&verdict, SKIPPED, what)?;
-        } else {
-            ensure_succeeded(&verdict, what)?;
-        }
-    }
-    Ok(())
-}
-
-/// What the line naming the windows a cycle declared it needed no record for says.
-const DECLARED: &str = "declared that it needed no record";
-
-/// Some windows hold new messages no record would keep: a greeting, a one-line question to an
-/// assistant. A session says so as it passes such a window, with `ctx marker advance <window>
-/// --no-records <reason>`, and the cycle passes: the declaration, which the runner reads from
-/// the session's own event capture, tells what the guard alone cannot, a window nothing in which
-/// needed a record from one the session never read. The cycle's log names each declared window
-/// and the word it was declared with, and nothing of the session's prose.
-#[test]
-fn a_cycle_that_declared_its_windows_needed_no_record_passes() -> Result<()> {
-    let pending = pending_answer(&[(FIRST, 1), (SECOND, 3)]);
-    let declared = ran(
-        &[
-            (
-                &format!("ctx marker advance {FIRST} --no-records nothing-new"),
-                true,
-            ),
-            (
-                &format!("ctx marker advance '{SECOND}' --no-records already-recorded"),
-                true,
-            ),
-        ],
-        answer("Handled 2 windows; neither needed a record."),
-    );
-    let verdict = verdict(
-        None,
-        &[Attempt {
-            status: 0,
-            events: &declared,
-        }],
-        &Around {
-            marker_moves: &[(1, SECOND)],
-            pending: &[&pending],
-            ..Around::default()
-        },
-    )?;
-    ensure_succeeded(
-        &verdict,
-        "the session declared that both windows it passed needed no record",
-    )?;
-    let line = verdict.lines_saying(DECLARED).concat();
-    ensure!(
-        line.contains(&format!("{FIRST} (nothing-new)"))
-            && line.contains(&format!("{SECOND} (already-recorded)")),
-        "the cycle does not log what it declared and why: {line}"
-    );
-    Ok(())
-}
-
-/// A declaration is the session's word about the window it passed, so it excuses that window and
-/// no other: a cycle that declared one of the two windows it passed, that declared a window it
-/// was never handed, or whose declaring call failed, still fails, and the line names the windows
-/// left undeclared alone.
-#[test]
-fn a_cycle_that_declared_only_some_of_what_it_passed_fails_for_the_rest() -> Result<()> {
-    let pending = pending_answer(&[(FIRST, 1), (SECOND, 3)]);
-    let one_of_two = ran(
-        &[(
-            &format!("ctx marker advance {FIRST} --no-records nothing-new"),
-            true,
-        )],
-        answer("Handled 2 windows."),
-    );
-    let another_window = ran(
-        &[(
-            &format!("ctx marker advance {THIRD} --no-records nothing-new"),
-            true,
-        )],
-        answer("Handled 2 windows."),
-    );
-    let call_failed = ran(
-        &[(
-            &format!("ctx marker advance {FIRST} --no-records nothing-new"),
-            false,
-        )],
-        answer("Handled 2 windows."),
-    );
-    let unknown_word = ran(
-        &[(
-            &format!("ctx marker advance {FIRST} --no-records it-was-only-noise"),
-            true,
-        )],
-        answer("Handled 2 windows."),
-    );
-    for (events, named, not_named, what) in [
-        (
-            &one_of_two,
-            SECOND,
-            Some(FIRST),
-            "the session declared one of the two windows it passed",
-        ),
-        (
-            &another_window,
-            FIRST,
-            None,
-            "the session declared a window this cycle was not handed",
-        ),
-        (
-            &call_failed,
-            FIRST,
-            None,
-            "the declaring call failed, so it declared nothing",
-        ),
-        (
-            &unknown_word,
-            FIRST,
-            None,
-            "the declaration named no reason ctx takes",
-        ),
-    ] {
-        let verdict = verdict(
-            None,
-            &[Attempt { status: 0, events }],
-            &Around {
-                marker_moves: &[(1, SECOND)],
-                pending: &[&pending],
-                ..Around::default()
-            },
-        )?;
-        ensure_failed_saying(&verdict, SKIPPED, what)?;
-        let line = verdict.lines_saying(SKIPPED).concat();
-        ensure!(
-            line.contains(named) && not_named.is_none_or(|window| !line.contains(window)),
-            "{what}, yet the line does not name the undeclared windows alone: {line}"
-        );
-        ensure!(
-            !verdict.lines_saying(DECLARED).concat().contains(THIRD),
-            "{what}, yet the cycle logs a declaration of a window it was never handed: {}",
-            verdict.lines_saying(DECLARED).concat()
-        );
-    }
-    Ok(())
-}
-
-/// A page a cycle recorded moves past its messages as a marker move does, and a declaration on
-/// `ctx marker page` covers the page the same way `ctx marker advance`'s covers a window.
-#[test]
-fn a_declared_page_is_no_skip() -> Result<()> {
-    // The runner's read lists the second page of a window of ten: messages 4 to 6.
-    let second_page = paged_answer(&[(FIRST, 10, Some((3, 6)))]);
-    let declared = ran(
-        &[(
-            &format!("ctx marker page {FIRST} 'slack:C0EXAMPLE01/1700000000.000006' --no-records not-a-record"),
-            true,
-        )],
-        answer("Handled one page; it needed no record."),
-    );
-    let silent = ran(
-        &[(
-            &format!("ctx marker page {FIRST} 'slack:C0EXAMPLE01/1700000000.000006'"),
-            true,
-        )],
-        answer("Handled one page."),
-    );
-    for (events, skipped, what) in [
-        (
-            &declared,
-            false,
-            "the session declared that the page it recorded needed no record",
-        ),
-        (
-            &silent,
-            true,
-            "the session recorded the page and declared nothing",
-        ),
-    ] {
-        let verdict = verdict(
-            None,
-            &[Attempt { status: 0, events }],
-            &Around {
-                page_moves: &[(0, FIRST, 3), (1, FIRST, 6)],
-                pending: &[&second_page],
-                ..Around::default()
-            },
-        )?;
-        if skipped {
-            ensure_failed_saying(&verdict, SKIPPED, what)?;
-        } else {
-            ensure_succeeded(&verdict, what)?;
-        }
-    }
-    Ok(())
-}
-
-/// A cycle that records a page of a window has moved past that page's messages as surely as one
-/// that moves the marker past a window: no later cycle lists them again. So the runner counts a
-/// recorded page as progress past those messages. A cycle that recorded one and wrote no record
-/// fails, in the one line that names the windows skipped, with the window and the messages its
-/// pages moved past; a cycle that wrote a record, or recorded no new page, does not.
-#[test]
-fn a_cycle_that_recorded_a_page_without_a_record_fails() -> Result<()> {
-    // The runner's read lists the second page of a window of ten: messages 4 to 6.
-    let second_page = paged_answer(&[(FIRST, 10, Some((3, 6)))]);
-    let nothing = finished("Handled one page.");
-    let put = wrote(&[("ctx_record_put", true)], answer("Handled one page."));
-    for (events, pages, skipped, what) in [
-        (
-            &nothing,
-            &[(0, FIRST, 3), (1, FIRST, 6)][..],
-            true,
-            "the session recorded a page and wrote no record",
-        ),
-        (
-            &put,
-            &[(0, FIRST, 3), (1, FIRST, 6)][..],
-            false,
-            "the session recorded a page after writing a record",
-        ),
-        (
-            &nothing,
-            &[(0, FIRST, 3)][..],
-            false,
-            "the session recorded no page and moved no marker",
-        ),
-    ] {
-        let verdict = verdict(
-            None,
-            &[Attempt { status: 0, events }],
-            &Around {
-                page_moves: pages,
-                pending: &[&second_page],
-                ..Around::default()
-            },
-        )?;
-        if skipped {
-            ensure_failed_saying(&verdict, SKIPPED, what)?;
-            let line = verdict.lines_saying(SKIPPED).concat();
-            ensure!(
-                line.contains(&format!(
-                    "{FIRST} (messages 4 to 6 of 10 new, recorded as pages)"
-                )),
-                "{what}, yet the line does not name the window and the messages its page moved \
-                 past: {line}"
-            );
-        } else {
-            ensure_succeeded(&verdict, what)?;
-        }
-    }
-    Ok(())
-}
-
-/// A cycle that moves the marker past a window its recorded pages already held whole has passed
-/// no message, so writing nothing is no skip; one that moves it past a window whose earlier pages
-/// were recorded passed only the messages after them, and the line names those.
-#[test]
-fn the_marker_passing_recorded_pages_counts_only_the_messages_after_them() -> Result<()> {
-    let nothing = finished("Handled the window.");
-    for (pending, skipped, what) in [
-        (
-            paged_answer(&[(FIRST, 7, Some((7, 7)))]),
-            None,
-            "the marker passed a window every message of which a recorded page held",
-        ),
-        (
-            paged_answer(&[(FIRST, 7, Some((3, 7)))]),
-            Some(format!("{FIRST} (messages 4 to 7 of 7 new)")),
-            "the marker passed the last page of a window and nothing was written",
-        ),
-    ] {
-        let verdict = verdict(
-            None,
-            &[Attempt {
-                status: 0,
-                events: &nothing,
-            }],
-            &Around {
-                marker_moves: &[(1, FIRST)],
-                pending: &[&pending],
-                ..Around::default()
-            },
-        )?;
-        match skipped {
-            Some(named) => {
-                ensure_failed_saying(&verdict, SKIPPED, what)?;
-                let line = verdict.lines_saying(SKIPPED).concat();
-                ensure!(
-                    line.contains(&named),
-                    "{what}, yet the line does not name {named}: {line}"
-                );
-            }
-            None => ensure_succeeded(&verdict, what)?,
-        }
-    }
-    Ok(())
-}
-
-/// The pages a refused session and its retry recorded are one cycle's: the messages named run
-/// from the first read's page on, through the page the retry recorded last, and an empty window
-/// the marker passed on the way is not named.
-#[test]
-fn a_refused_cycle_is_judged_for_pages_across_both_sessions() -> Result<()> {
-    let first_read = paged_answer(&[(FIRST, 0, None), (SECOND, 9, Some((0, 3)))]);
-    let retry_read = paged_answer(&[(SECOND, 9, Some((3, 6)))]);
-    let refused = refused();
-    let finished = finished("Handled two pages.");
-    let verdict = verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-            Attempt {
-                status: 0,
-                events: &finished,
-            },
-        ],
-        &Around {
-            marker_moves: &[(1, FIRST)],
-            page_moves: &[(1, SECOND, 3), (2, SECOND, 6)],
-            pending: &[&first_read, &retry_read],
-            ..Around::default()
-        },
-    )?;
-    ensure!(
-        verdict.sessions == 2,
-        "a refused cycle did not get its fresh session: {}",
-        verdict.stderr
-    );
-    ensure_failed_saying(
-        &verdict,
-        SKIPPED,
-        "neither session wrote a record, and both recorded a page",
-    )?;
-    let line = verdict.lines_saying(SKIPPED).concat();
-    ensure!(
-        line.contains(&format!(
-            "{SECOND} (messages 1 to 6 of 9 new, recorded as pages)"
-        )) && !line.contains(FIRST),
-        "the line does not name the pages both sessions recorded, and only them: {line}"
-    );
-    Ok(())
-}
-
-/// A refused cycle's two sessions are one cycle: the windows the marker passed are those either
-/// session's `ctx pending` read listed, and a record either session wrote counts for the cycle.
-#[test]
-fn a_refused_cycle_is_judged_for_skipped_windows_across_both_sessions() -> Result<()> {
-    let first_read = pending_answer(&[(FIRST, 4), (SECOND, 0)]);
-    let retry_read = pending_answer(&[(SECOND, 0), (THIRD, 2)]);
-    let around = Around {
-        marker_moves: &[(1, FIRST), (2, THIRD)],
-        pending: &[&first_read, &retry_read],
-        ..Around::default()
-    };
-    let finished = finished("Handled 2 windows.");
-    let refused = refused();
-    let unwritten = verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-            Attempt {
-                status: 0,
-                events: &finished,
-            },
-        ],
-        &around,
-    )?;
-    ensure!(
-        unwritten.sessions == 2,
-        "a refused cycle did not get its fresh session: {}",
-        unwritten.stderr
-    );
-    ensure_failed_saying(
-        &unwritten,
-        SKIPPED,
-        "neither session wrote a record, and the marker passed windows with new messages",
-    )?;
-    let line = unwritten.lines_saying(SKIPPED).concat();
-    ensure!(
-        line.contains(FIRST) && line.contains(THIRD) && !line.contains(SECOND),
-        "the line does not name each window with new messages either session passed: {line}"
-    );
-
-    let wrote_then_refused = wrote(&[("ctx_record_put", true)], refusal());
-    let written = verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &wrote_then_refused,
-            },
-            Attempt {
-                status: 0,
-                events: &finished,
-            },
-        ],
-        &around,
-    )?;
-    ensure!(
-        written.sessions == 2,
-        "a refused cycle did not get its fresh session: {}",
-        written.stderr
-    );
-    ensure_succeeded(
-        &written,
-        "the refused session wrote a record before the fresh one finished",
-    )
-}
 
 /// A refused cycle whose retry cannot read what is pending starts no fresh session: the runner
 /// cannot tell which windows that session would be handed. The cycle fails with the read's
-/// status, and a window with new messages that the first session's read listed and the marker
-/// passed, with nothing written, is still named.
+/// status, and the window with new messages the first session's read listed, which no ledger
+/// line covers, is named as waiting; the empty window after it is not.
 #[test]
 fn a_refused_cycle_whose_retry_cannot_read_pending_starts_no_fresh_session() -> Result<()> {
     let first_read = pending_answer(&[(FIRST, 4), (SECOND, 0)]);
@@ -2165,7 +1487,6 @@ fn a_refused_cycle_whose_retry_cannot_read_pending_starts_no_fresh_session() -> 
             },
         ],
         &Around {
-            marker_moves: &[(1, FIRST), (2, SECOND)],
             pending: &[&first_read, ""],
             ..Around::default()
         },
@@ -2181,15 +1502,17 @@ fn a_refused_cycle_whose_retry_cannot_read_pending_starts_no_fresh_session() -> 
         "the retry started after its pending read failed, or did not say why it did not: {}",
         verdict.stderr
     );
-    ensure_failed_saying(
-        &verdict,
-        SKIPPED,
-        "the first session passed a window with new messages and neither session wrote a record",
-    )?;
-    let line = verdict.lines_saying(SKIPPED).concat();
+    let waiting = verdict.lines_saying("the marker waits before it");
     ensure!(
-        line.contains(FIRST) && !line.contains(SECOND),
-        "the line does not name the window the first session's read listed with new messages: {line}"
+        waiting.len() == 1 && waiting.concat().contains(FIRST),
+        "the window the first session's read listed with new messages is not named as waiting, \
+         alone: {waiting:?}"
+    );
+    ensure!(
+        verdict.status.code() == Some(1) && verdict.moves.is_empty(),
+        "the cycle did not fail with the read's status, or moved the marker: {} {:?}",
+        verdict.status,
+        verdict.moves
     );
     Ok(())
 }
@@ -2258,145 +1581,5 @@ fn a_cycle_whose_marker_answer_cannot_be_read_fails_saying_so() -> Result<()> {
         "the runner did not exit 1: {}",
         verdict.status
     );
-    Ok(())
-}
-
-/// On a tree no cycle has handled the marker is null. A session that moved it nowhere passed no
-/// window, so the cycle succeeds; one that moved it past a window with new messages, with nothing
-/// written, fails naming that window.
-#[test]
-fn a_cycle_on_a_tree_with_no_marker_is_judged_by_where_the_marker_ends() -> Result<()> {
-    let pending = pending_answer(&[(FIRST, 4)]);
-    let nothing = finished("Handled 1 window.");
-    for (moves, skipped, what) in [
-        (
-            &[(0, "")][..],
-            false,
-            "the session left a tree with no marker without one",
-        ),
-        (
-            &[(0, ""), (1, FIRST)][..],
-            true,
-            "the session moved a tree's first marker past a window with new messages",
-        ),
-    ] {
-        let verdict = verdict(
-            None,
-            &[Attempt {
-                status: 0,
-                events: &nothing,
-            }],
-            &Around {
-                marker_moves: moves,
-                pending: &[&pending],
-                ..Around::default()
-            },
-        )?;
-        if skipped {
-            ensure_failed_saying(&verdict, FIRST, what)?;
-        } else {
-            ensure_succeeded(&verdict, what)?;
-            ensure!(
-                verdict.lines_saying(SKIPPED).is_empty(),
-                "{what}, yet the runner names skipped windows: {}",
-                verdict.stderr
-            );
-        }
-    }
-    Ok(())
-}
-
-/// A rules page that names a cycle log has the cycle write an entry there every cycle (the ingest
-/// skill's step 7), so a write to the cycle log says nothing about the windows. A cycle whose only
-/// accepted writes put or remove the cycle log is judged as one that wrote nothing, and fails when
-/// the marker passed a window with new messages. A write to any other record, alone or in one
-/// batch with the log, still counts; so does a write to that path in a tree whose rules page names
-/// no cycle log, or whose rules page the runner could not read, which it says in one line.
-#[test]
-fn writes_to_the_cycle_log_alone_do_not_count_as_records_written() -> Result<()> {
-    const LOG: &str = "logs/cycles.md";
-    let pending = pending_answer(&[(FIRST, 4)]);
-    let named = rules_naming(Some(LOG));
-    let unnamed = rules_naming(None);
-    let done = || answer("Handled 1 window.");
-    let only_log = wrote_to(
-        &[
-            ("ctx_record_put", &[LOG][..], true),
-            ("ctx_record_put", &[LOG][..], true),
-        ],
-        done(),
-    );
-    let removed_log = wrote_to(&[("ctx_record_rm", &[LOG][..], true)], done());
-    let log_and_record = wrote_to(
-        &[
-            ("ctx_record_put", &[LOG][..], true),
-            ("ctx_record_put", &["decisions/a.md"][..], true),
-        ],
-        done(),
-    );
-    let batch = wrote_to(
-        &[("ctx_record_put", &[LOG, "decisions/a.md"][..], true)],
-        done(),
-    );
-    for (events, rules, skipped, what) in [
-        (
-            &only_log,
-            named.as_str(),
-            true,
-            "the cycle wrote only its cycle log",
-        ),
-        (
-            &removed_log,
-            named.as_str(),
-            true,
-            "the cycle only removed its cycle log",
-        ),
-        (
-            &log_and_record,
-            named.as_str(),
-            false,
-            "the cycle wrote its cycle log and a record",
-        ),
-        (
-            &batch,
-            named.as_str(),
-            false,
-            "the cycle wrote its cycle log and a record in one batch",
-        ),
-        (
-            &only_log,
-            unnamed.as_str(),
-            false,
-            "the rules page names no cycle log",
-        ),
-        (
-            &only_log,
-            "",
-            false,
-            "the runner could not read the rules page",
-        ),
-    ] {
-        let verdict = verdict(
-            None,
-            &[Attempt { status: 0, events }],
-            &Around {
-                marker_moves: &[(1, FIRST)],
-                pending: &[&pending],
-                rules: Some(rules),
-                ..Around::default()
-            },
-        )?;
-        if skipped {
-            ensure_failed_saying(&verdict, SKIPPED, what)?;
-        } else {
-            ensure_succeeded(&verdict, what)?;
-        }
-        let unread = verdict.lines_saying("could not read the cycle log").len();
-        ensure!(
-            unread == usize::from(rules.is_empty()),
-            "{what}, and the runner said {unread} time(s) that it could not read the cycle log: {}",
-            verdict.stderr
-        );
-    }
     Ok(())
 }

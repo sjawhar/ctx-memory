@@ -10,6 +10,11 @@
 //! starts the new server copy before the old one stops, and Cloud Scheduler can start a fetch
 //! while the last one still runs. A small Cloud Storage object is the arbiter.
 //!
+//! A scheduled job that must never run beside a second copy of itself takes a role of its own
+//! for as long as its program runs ([`run`], `ctx lease run <role> -- <program>`): the ingest
+//! cycle takes `ingest`, and each maintenance pass `maintain-<pass>`, so a pass never waits on a
+//! cycle.
+//!
 //! `embeddings/` on the share is the one thing several writers share without a lease: the
 //! fetch job, the server and any machine that searches or reads a delta each add the vectors
 //! they compute. Each file holds the vector one model gives one text, is named by that text's
@@ -43,6 +48,9 @@ use serde_json::json;
 
 use crate::credentials;
 use crate::redact::one_line;
+
+mod run;
+pub use run::run;
 
 /// Google's Cloud Storage JSON API.
 const STORAGE_API: &str = "https://storage.googleapis.com";
@@ -153,6 +161,12 @@ pub struct HeldElsewhere {
 }
 
 impl HeldElsewhere {
+    /// The copy that holds the lease, by the name it took it under.
+    #[must_use]
+    pub fn holder(&self) -> &str {
+        &self.holder
+    }
+
     /// Whole seconds until this copy may take the lease over, rounded up, from 1 to 120. A
     /// holder whose clock runs ahead of this copy's reads as renewed in the future; the answer
     /// is then the whole takeover window, never more.

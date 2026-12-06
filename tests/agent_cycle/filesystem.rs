@@ -9,12 +9,13 @@ use anyhow::{ensure, Context as _, Result};
 use crate::fixtures::{
     remove_scratch, repo, runner, scratch, script_function, write_executable, EXAMPLE_MODEL,
 };
-use crate::outcome::{answer, wrote};
+use crate::outcome::{answer, listed_pointer, pending_answer, wrote};
 
 /// Stand-ins for what `run-cycle.sh` calls, so the script runs on a machine without the
 /// image: `ctx` reports one pending window and `omp` records that it was started. The model
 /// provider file is the runner's example, in a directory closed to the session's user, as an
-/// image installs its own.
+/// image installs its own, and so are the policy and the record tools, in the directory
+/// `CTX_RUNNER_ROOT` names.
 struct CycleRig {
     root: PathBuf,
     bin: PathBuf,
@@ -56,6 +57,7 @@ impl CycleRig {
         std::fs::write(&models, runner("models.example.yml")?)?;
         std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o444))?;
         std::fs::set_permissions(root.join("opt"), std::fs::Permissions::from_mode(0o555))?;
+        make_runner_root(&root.join("runner"))?;
         let omp_log = root.join("omp-started");
         write_ctx(
             &bin,
@@ -120,10 +122,17 @@ impl CycleRig {
     }
 
     /// Closes the share to writes the way the deployment does, leaving only this cycle's
-    /// transcript directory open.
+    /// transcript directory open. The disposition ledger is there, closed, as the runner leaves it.
     fn lock_share(&self) -> Result<()> {
         std::fs::create_dir_all(self.data.join("agent-sessions/ctx-agent-test-1"))?;
-        for dir in ["windows/w1", "windows", "agent-sessions", ""] {
+        std::fs::create_dir_all(self.data.join("dispositions"))?;
+        for dir in [
+            "windows/w1",
+            "windows",
+            "agent-sessions",
+            "dispositions",
+            "",
+        ] {
             std::fs::set_permissions(self.data.join(dir), std::fs::Permissions::from_mode(0o555))?;
         }
         Ok(())
@@ -186,9 +195,13 @@ impl CycleRig {
             .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
             .env("CTX_MODELS_FILE", &self.models)
             .env("CTX_MODEL", EXAMPLE_MODEL)
+            .env("CTX_RUNNER_ROOT", self.root.join("runner"))
             .env("ANTHROPIC_API_KEY", "not-a-key")
             .env("CTX_EXECUTION", "ctx-agent-test-1")
             .env_remove("CLOUD_RUN_EXECUTION")
+            .env_remove("CLOUD_RUN_JOB")
+            .env_remove("CTX_LEASE_BUCKET")
+            .env_remove("CTX_RUN_CYCLE_LEASED")
             .env("XDG_DATA_HOME", self.xdg("data"))
             .env("XDG_STATE_HOME", self.xdg("state"))
             .env("XDG_CACHE_HOME", self.xdg("cache"));
@@ -258,7 +271,8 @@ impl CycleRig {
             &format!("KEY_FILE='{}'", key_file.display()),
         );
         let copy = self.root.join("run-cycle.sh");
-        std::fs::write(&copy, script)?;
+        // Executable, as the image installs it: the runner runs itself again under its lease.
+        write_executable(&copy, &script)?;
         // The provider file names the key file the runner writes, so it moves with it.
         self.replace_models(
             &runner("models.example.yml")?
@@ -318,18 +332,52 @@ fn protocol_answer(client: u32, server: u32) -> String {
 /// Writes `script` to `bin` as the `ctx` stand-in, answering `ctx protocol` before anything in
 /// it as a server and a client of one release do, so a stand-in written for what the runner
 /// does after its check of the protocol versions gets there. That call is not one `script`
-/// records.
+/// records, and neither is `ctx lease run` ([`leased_stand_in`]).
 fn write_ctx(bin: &std::path::Path, script: &str) -> Result<()> {
     let (shebang, rest) = script
         .split_once('\n')
         .context("a ctx stand-in starts with its #! line")?;
     write_executable(
         &bin.join("ctx"),
-        &format!(
-            "{shebang}\nif [ \"$1\" = protocol ]; then printf '%s\\n' '{}'; exit 0; fi\n{rest}",
-            protocol_answer(1, 1)
-        ),
+        &leased_stand_in(
+            bin,
+            &format!(
+                "{shebang}\nif [ \"$1\" = protocol ]; then printf '%s\\n' '{}'; exit 0; fi\n{rest}",
+                protocol_answer(1, 1)
+            ),
+        )?,
     )
+}
+
+/// `script`, a `ctx` stand-in in `bin`, that first answers `ctx lease run <role> … -- <command…>`
+/// the way the real one does when it takes the lease: it notes `<role>` in `lease-roles` beside
+/// `bin`, one line a run, and runs the command in its place.
+fn leased_stand_in(bin: &std::path::Path, script: &str) -> Result<String> {
+    let (shebang, rest) = script
+        .split_once('\n')
+        .context("a ctx stand-in starts with its #! line")?;
+    let roles = bin
+        .parent()
+        .context("the stand-ins' directory has a parent")?
+        .join("lease-roles");
+    Ok(format!(
+        "{shebang}\nif [ \"$1\" = lease ] && [ \"$2\" = run ]; then\n\
+         printf '%s\\n' \"$3\" >> '{}'\n\
+         while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\nfi\n{rest}",
+        roles.display()
+    ))
+}
+
+/// Copies the runner's `policy.yml` and `ctx-record.ts` into `dir`, closed to writes as the image
+/// keeps `/opt/ctx-memory`, for `CTX_RUNNER_ROOT` to name.
+fn make_runner_root(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for file in ["policy.yml", "ctx-record.ts"] {
+        std::fs::write(dir.join(file), runner(file)?)?;
+        std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o444))?;
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))?;
+    Ok(())
 }
 
 fn assert_refused(rig: &CycleRig, output: &std::process::Output, reason: &str) -> Result<()> {
@@ -642,6 +690,7 @@ fn the_cycle_refuses_a_session_user_that_can_write_the_share() -> Result<()> {
 
 /// The session's transcript is the record of what it did; the script stays to give it back
 /// to root once omp exits, rather than handing its process to omp, and seals it however it exits.
+/// Its one `exec` runs the script itself again under its lease, before anything else is done.
 #[test]
 fn the_cycle_seals_its_transcript_after_the_session() -> Result<()> {
     let script = runner("run-cycle.sh")?;
@@ -650,9 +699,14 @@ fn the_cycle_seals_its_transcript_after_the_session() -> Result<()> {
         .map(str::trim)
         .filter(|line| !line.starts_with('#'))
         .collect();
+    let execs: Vec<&&str> = code
+        .iter()
+        .filter(|line| line.starts_with("exec "))
+        .collect();
     ensure!(
-        !code.iter().any(|line| line.starts_with("exec ")),
-        "run-cycle.sh still execs, so nothing runs after the session to seal its transcript"
+        execs == [&"exec ctx lease run \"$lease_role\" --held-status 0 -- \"$self\" \"$@\""],
+        "run-cycle.sh execs something other than itself under its lease, so nothing may run \
+         after the session to seal its transcript: {execs:?}"
     );
     ensure!(
         script_function("seal_session")?.contains("chown -R 0:0 \"$1\""),
@@ -744,10 +798,10 @@ fn sealing_moves_the_event_capture_into_the_transcript() -> Result<()> {
 /// transcript sealing is: a run that reaches omp needs a locked share this pretend-root harness
 /// cannot build. What the retry decides is run in `outcome.rs`. The invariants the retry rests on:
 /// omp is started from a function, so the same launch serves both attempts; the retry fires only
-/// on a non-zero exit, never for a pass that moved the marker, and only when the session's own
+/// on a non-zero exit, never for a session that moved the marker, and only when the session's own
 /// transcript shows a model refusal, or a last turn that stopped with an error while a window the
-/// session was handed is still unpassed; it starts over in its own directory; and it is one retry,
-/// not a loop, so a second refusal or error is the outcome.
+/// session was handed still waits, or a pass's; it starts over in its own directory; and it is one
+/// retry, not a loop, so a second refusal or error is the outcome.
 #[test]
 fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
     let script = runner("run-cycle.sh")?;
@@ -804,7 +858,9 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
             .iter()
             .any(|line| line.contains("session_refused \"$session_dir.events.json\""))
             && decision.iter().any(|line| {
-                line.contains("[ \"$stop\" = error ]") && line.contains("! marker_passed_every_window")
+                line.contains("[ \"$stop\" = error ]")
+                    && line.contains("[ -n \"$windows_waiting\" ]")
+                    && line.contains("[ -n \"$pass\" ]")
             }),
         "the retry is not decided by a refusal, or by a model error with a window left, under that \
          guard"
@@ -878,16 +934,15 @@ fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Resul
     Ok(())
 }
 
-/// A maintenance pass handles no window and moves no marker; `run-cycle.sh` enforces that rather
-/// than trusting the pass's instructions. Read from the script, like the retry: the enforcement
-/// runs after the session, which this pretend-root harness cannot reach (it writes the model key
-/// to `/run/ctx-agent`, root's). The invariants: the marker is read before and after a pass, the
-/// two are compared, a move fails the job, and all of it is a pass alone, so a cycle (which moves
-/// the marker per window) is untouched. A cycle reads the marker once after its sessions, into a
-/// variable of its own, to find the windows it skipped (`outcome.rs` runs that check), once after
-/// a first session a model error ended, to tell whether a window is left for a fresh one, and,
-/// through one function (`read_marker_window`), before its first session and after each, to
-/// check the windows after the marker and those it passed.
+/// No session moves the marker or records a page: a maintenance pass handles no window, and a
+/// cycle's runner moves the marker itself once the session has ended. `run-cycle.sh` enforces
+/// that rather than trusting the session's instructions or the policy alone. Read from the
+/// script, like the retry: the enforcement runs after the session, which this pretend-root
+/// harness cannot reach (it writes the model key to `/run/ctx-agent`, root's); `outcome.rs` and
+/// `ledger.rs` run it. The invariants: the marker is read right before each session and again
+/// after it, the two are compared, and a change fails the job; the runner reads it once more,
+/// through one function (`read_marker_window`), before its first session and after it moves the
+/// marker, to check the windows after the marker and those it passed.
 #[test]
 fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
     let script = runner("run-cycle.sh")?;
@@ -896,46 +951,42 @@ fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
         .map(str::trim)
         .filter(|line| !line.starts_with('#'))
         .collect();
-    let has = |needle: &str| code.iter().any(|line| line.contains(needle));
+    let count = |needle: &str| code.iter().filter(|line| line.contains(needle)).count();
 
     ensure!(
-        code.iter()
-            .filter(|line| line.contains("=\"$(ctx marker show --json)\""))
-            .count()
-            == 5,
-        "run-cycle.sh must read the marker into a variable before and after the pass, after a \
-         session a model error ended, after the cycle, and in read_marker_window, and nowhere \
-         else"
+        count("=\"$(ctx marker show --json)\"") == 3,
+        "run-cycle.sh must read the marker into a variable before a session, after it, and in \
+         read_marker_window, and nowhere else"
     );
     ensure!(
-        has("marker_before=\"$(ctx marker show --json)\"")
-            && has("marker_after=\"$(ctx marker show --json)\"")
-            && has("marker_now=\"$(ctx marker show --json)\"")
-            && has("cycle_marker=\"$(ctx marker show --json)\"")
+        script_function("read_marker_before")?
+            .contains("marker_before=\"$(ctx marker show --json)\"")
+            && script_function("check_session_marker")?
+                .contains("marker_after=\"$(ctx marker show --json)\"")
             && script_function("read_marker_window")?
                 .contains("marker_read=\"$(ctx marker show --json)\""),
-        "run-cycle.sh does not capture the marker on each side of the pass, after a model error, \
-         after the cycle and in read_marker_window"
+        "run-cycle.sh does not capture the marker on each side of a session and in \
+         read_marker_window"
     );
-    let compared = code
-        .iter()
-        .find(|line| line.contains("\"$marker_before\" != \"$marker_after\""))
-        .context("run-cycle.sh never compares the marker before and after the pass")?;
-    let moved = code
-        .iter()
-        .position(|line| line == compared)
-        .context("locating the marker comparison")?;
+    let check = script_function("check_session_marker")?;
+    let compared = check
+        .lines()
+        .position(|line| line.contains("\"$marker_now\" != "))
+        .context("run-cycle.sh never compares the marker before and after a session")?;
     ensure!(
-        code.get(moved + 1..moved + 3)
-            .is_some_and(|lines| lines.iter().any(|line| line.contains("status=1"))),
-        "a pass that moved the marker does not fail the job"
+        check
+            .lines()
+            .skip(compared)
+            .take(8)
+            .any(|line| line.contains("status=1")),
+        "a session that moved the marker does not fail the job"
     );
     ensure!(
-        code.iter()
-            .filter(|line| *line == &"if [ -n \"$pass\" ]; then")
-            .count()
-            >= 2,
-        "the marker reads are not both guarded by a maintenance pass"
+        count("read_marker_before") == 3
+            && count("check_session_marker \"after the") == 2
+            && script_function("pass_listed_windows")?.contains("check_session_marker \"$1\"")
+            && count("pass_listed_windows \"after the") == 2,
+        "the marker is not read before and checked after each of the two sessions"
     );
     Ok(())
 }
@@ -995,9 +1046,12 @@ fn the_runner_waits_for_the_server_before_it_starts_a_session() -> Result<()> {
             .context("running the wait for the server")
     };
     // A server that answers, and one that never does: `exec`, so the stand-in is the process
-    // the probe's timeout stops, with nothing left holding the read open behind it.
+    // the probe's timeout stops, with nothing left holding the read open behind it. The wait
+    // reads the clock in whole seconds, once for its deadline and once before each probe, so a
+    // 1-second wait can find its deadline passed before its first probe when a second turns over
+    // between the two reads; a 2-second wait with 1-second probes always makes its first.
     let answered = run("#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n", "5", "30")?;
-    let hung = run("#!/bin/sh\nexec sleep 30\n", "1", "1")?;
+    let hung = run("#!/bin/sh\nexec sleep 30\n", "1", "2")?;
     remove_scratch(&root)?;
 
     ensure!(
@@ -1044,14 +1098,17 @@ fn the_runner_starts_no_session_while_the_server_speaks_another_protocol() -> Re
     let status = rig.root.join("protocol-status");
     write_executable(
         &rig.bin.join("ctx"),
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
-             if [ \"$1\" = protocol ]; then cat '{answer}'; exit \"$(cat '{status}')\"; fi\n\
-             printf '%s\\n' '{{\"ok\":true,\"data\":{{\"windows\":[]}}}}'\n",
-            calls = calls.display(),
-            answer = answer.display(),
-            status = status.display()
-        ),
+        &leased_stand_in(
+            &rig.bin,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
+                 if [ \"$1\" = protocol ]; then cat '{answer}'; exit \"$(cat '{status}')\"; fi\n\
+                 printf '%s\\n' '{{\"ok\":true,\"data\":{{\"windows\":[]}}}}'\n",
+                calls = calls.display(),
+                answer = answer.display(),
+                status = status.display()
+            ),
+        )?,
     )?;
     let run = |said: &str, code: u8| -> Result<(std::process::Output, String)> {
         std::fs::write(&answer, format!("{said}\n"))?;
@@ -1148,6 +1205,192 @@ fn the_runner_refuses_a_window_cap_that_is_not_a_positive_number() -> Result<()>
     }
     rig.remove()?;
     result
+}
+
+/// One run of each role at a time: the runner runs itself again under `ctx lease run`, a cycle
+/// under the `ingest` lease and a maintenance pass under `maintain-<pass>`, so a pass never waits
+/// on a cycle and two copies of either never run at once.
+#[test]
+fn the_runner_runs_under_the_ingest_lease_and_a_pass_under_its_own() -> Result<()> {
+    let rig = CycleRig::new("lease-roles")?;
+    rig.pretend_root()?;
+    rig.nothing_pending()?;
+    let cycle = rig.run()?;
+    let pass = rig
+        .command()?
+        .args(["maintain", "waiting-on"])
+        .output()
+        .context("running run-cycle.sh maintain waiting-on")?;
+    let roles = std::fs::read_to_string(rig.root.join("lease-roles")).unwrap_or_default();
+    rig.remove()?;
+    ensure!(
+        roles == "ingest\nmaintain-waiting-on\n",
+        "the cycle and the pass did not each take their own lease: {roles:?}; cycle: {}; pass: {}",
+        String::from_utf8_lossy(&cycle.stderr),
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    ensure!(
+        cycle.status.success(),
+        "the leased cycle with nothing pending did not stop cleanly: {}",
+        String::from_utf8_lossy(&cycle.stderr)
+    );
+    Ok(())
+}
+
+/// The session's policy and record tools are the ones in the directory `CTX_RUNNER_ROOT` names,
+/// so one image can hold two releases' runners, each loading its own.
+#[test]
+fn the_runner_takes_its_policy_and_record_tools_from_ctx_runner_root() -> Result<()> {
+    let rig = CycleRig::new("runner-root")?;
+    rig.pretend_root()?;
+    let other = rig.root.join("opt2");
+    make_runner_root(&other)?;
+    let other_text = other.to_str().context("the scratch path is not UTF-8")?;
+    let output = rig.run_through_the_session_with(
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}' ;;\n\
+         *) printf '%s\\n' '{\"ok\":true}' ;;\nesac\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            rig.omp_log.display()
+        ),
+        &[("CTX_RUNNER_ROOT", other_text)],
+    )?;
+    let omp_args = std::fs::read_to_string(&rig.omp_log).unwrap_or_default();
+    rig.remove()?;
+    ensure!(
+        omp_args.contains(&format!("--config {other_text}/policy.yml "))
+            && omp_args.contains(&format!("--trusted-extension {other_text}/ctx-record.ts ")),
+        "omp was not started with the policy and record tools of {other_text}: {omp_args:?}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// `CTX_RUNNER_ROOT` names what the session loads before it runs, so the session must not be
+/// able to change it for the next one: like the provider file, the directory, the two files in
+/// it and every directory above them are closed to the session's user, and the path is absolute
+/// and holds no symbolic link, so the files checked are the files loaded.
+#[test]
+fn the_runner_refuses_a_runner_root_the_session_user_can_change() -> Result<()> {
+    let rig = CycleRig::new("runner-root-writable")?;
+    rig.pretend_root()?;
+    let runner_root = rig.root.join("runner");
+    let set_mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    set_mode(&runner_root, 0o775)?;
+    let group_writable = rig.run()?;
+    set_mode(&runner_root, 0o555)?;
+    set_mode(&runner_root.join("policy.yml"), 0o664)?;
+    let policy_writable = rig.run()?;
+    set_mode(&runner_root.join("policy.yml"), 0o444)?;
+    let relative = rig.command()?.env("CTX_RUNNER_ROOT", "runner").output()?;
+    let link = rig.root.join("runner-link");
+    std::os::unix::fs::symlink(&runner_root, &link)?;
+    let linked = rig.command()?.env("CTX_RUNNER_ROOT", &link).output()?;
+    let result = assert_refused(&rig, &group_writable, "on the way to CTX_RUNNER_ROOT")
+        .context("a group-writable CTX_RUNNER_ROOT")
+        .and_then(|()| {
+            assert_refused(&rig, &policy_writable, "on the way to CTX_RUNNER_ROOT")
+                .context("a group-writable policy.yml")
+        })
+        .and_then(|()| {
+            assert_refused(&rig, &relative, "CTX_RUNNER_ROOT must be an absolute path")
+                .context("a relative CTX_RUNNER_ROOT")
+        })
+        .and_then(|()| {
+            assert_refused(&rig, &linked, "with no symbolic link")
+                .context("a CTX_RUNNER_ROOT through a symbolic link")
+        });
+    rig.remove()?;
+    result
+}
+
+/// Cloud Run can start two executions of one job at once, and only the lease keeps one of them
+/// the only run, so on Cloud Run the runner does not start without a lease bucket. With one it
+/// takes its lease.
+#[test]
+fn the_runner_refuses_cloud_run_without_a_lease_bucket() -> Result<()> {
+    let rig = CycleRig::new("lease-cloud-run")?;
+    rig.pretend_root()?;
+    rig.nothing_pending()?;
+    let output = rig
+        .command()?
+        .env("CLOUD_RUN_JOB", "ctx-agent")
+        .output()
+        .context("running run-cycle.sh on Cloud Run with no lease bucket")?;
+    let roles_unleased = rig.root.join("lease-roles").exists();
+    let leased = rig
+        .command()?
+        .env("CLOUD_RUN_JOB", "ctx-agent")
+        .env("CTX_LEASE_BUCKET", "example-leases")
+        .output()
+        .context("running run-cycle.sh on Cloud Run with a lease bucket")?;
+    let roles = std::fs::read_to_string(rig.root.join("lease-roles")).unwrap_or_default();
+    let result = assert_refused(&rig, &output, "CTX_LEASE_BUCKET");
+    rig.remove()?;
+    result?;
+    ensure!(
+        !roles_unleased,
+        "the runner took a lease with no lease bucket"
+    );
+    ensure!(
+        leased.status.success() && roles == "ingest\n",
+        "the runner with a lease bucket did not take the ingest lease: {roles:?}; {}",
+        String::from_utf8_lossy(&leased.stderr)
+    );
+    Ok(())
+}
+
+/// The disposition ledger is the runner's record of what came of each message, and the marker
+/// moves only past what it covers: a session that could write a line in it could pass a window
+/// it never read. So a ledger directory the session's user can write starts no session, and one
+/// it cannot write lets the session start. The session user's answer for the ledger is the
+/// stand-in `setpriv`'s, as the kernel's is in the as-root test.
+#[test]
+fn a_ledger_directory_the_session_could_write_starts_no_session() -> Result<()> {
+    let run = |label: &str, writable: bool| -> Result<(std::process::Output, bool)> {
+        let rig = CycleRig::new(label)?;
+        rig.pretend_root()?;
+        write_executable(
+            &rig.bin.join("setpriv"),
+            &format!(
+                "#!/bin/sh\nwhile [ \"${{1#--}}\" != \"$1\" ]; do shift; done\n\
+                 case \"$1\" in\n\
+                 /usr/bin/test) if [ \"$2\" = -w ]; then case \"$3\" in \
+                 */agent-sessions/ctx-agent-test-1) exit 0 ;; */dispositions) exit {} ;; *) exit 1 ;; esac; fi ;;\n\
+                 find) exit 0 ;;\n\
+                 esac\nexec \"$@\"\n",
+                u8::from(!writable)
+            ),
+        )?;
+        let output = rig.run_with_stand_ins(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\"}]}}' ;;\n\
+             *) printf '%s\\n' '{\"ok\":true}' ;;\nesac\n",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                rig.omp_log.display()
+            ),
+        )?;
+        let started = rig.omp_started();
+        let refused = assert_refused(&rig, &output, "the disposition ledger");
+        rig.remove()?;
+        if writable {
+            refused?;
+        }
+        Ok((output, started))
+    };
+    let (_, started) = run("ledger-writable", true)?;
+    ensure!(!started, "a session started beside a ledger it could write");
+    let (closed, started) = run("ledger-closed", false)?;
+    ensure!(
+        started,
+        "a ledger the session cannot write stopped the session: {}",
+        String::from_utf8_lossy(&closed.stderr)
+    );
+    Ok(())
 }
 
 /// The execution's name is `CTX_EXECUTION`, which any platform can set, or, when that is unset
@@ -1774,71 +2017,108 @@ fn the_runner_reads_context_before_the_session_and_names_it_in_the_prompt() -> R
     Ok(())
 }
 
-/// The whole runner, through a stand-in session that moves the marker past the one pending window
-/// (`ctx marker advance`, as the session runs it) and ends on its final answer. The window held
-/// new messages, so a session that wrote no record skipped it for good: the cycle exits non-zero
-/// with one line naming it. The same session with one record written exits 0.
+/// The ledger lines of `window` in `rig`'s share, one string each.
+fn ledger_lines(rig: &CycleRig, window: &str) -> Vec<String> {
+    std::fs::read_to_string(
+        rig.data
+            .join("dispositions")
+            .join(format!("{window}.jsonl")),
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// The whole runner, through a stand-in session that ends on its final answer, whose last line
+/// reports a disposition for messages of the one pending window. The runner writes one ledger
+/// line for each, and moves the marker past the window only when every message the answer listed
+/// of it has one: a session that left one out fails the cycle with one line naming the window,
+/// and leaves the marker before it. A session that moved the marker itself fails the cycle too,
+/// whatever it reported.
 #[test]
-fn a_whole_cycle_that_skipped_a_window_unwritten_exits_non_zero() -> Result<()> {
+fn a_whole_cycle_passes_only_the_windows_its_ledger_covers() -> Result<()> {
     let window = "20261102T080000Z-0001";
-    let run = |label: &str, events: &str| -> Result<std::process::Output> {
+    let pointers: Vec<String> = (1..=3).map(|n| format!("echo:C0EXAMPLE01/{n}")).collect();
+    let run = |label: &str, reported: &[String], moves_itself: bool| {
         let rig = CycleRig::new(label)?;
         rig.pretend_root()?;
         let marker = rig.root.join("marker");
         let session = rig.root.join("session-events");
-        std::fs::write(&session, events)?;
+        let result = serde_json::json!({"windows": [{"window": window, "dispositions": [
+            {"reason": "nothing-new", "pointers": reported}
+        ]}]});
+        std::fs::write(
+            &session,
+            wrote(
+                &[("ctx_record_put", true)],
+                answer(&format!("Handled 1 window.\n\nwindow-result {result}")),
+            ),
+        )?;
+        let pending = serde_json::json!({"version": 1, "command": "pending", "data": {
+            "marker": null, "later_windows": 0, "windows": [{
+                "window": window, "dir": format!("windows/{window}"), "new_messages": 3,
+                "listed_messages": 3, "listed_pointers": pointers
+            }]
+        }});
         let output = rig.run_through_the_session(
             &format!(
-                "#!/bin/sh\ncase \"$*\" in\n\
-                 *pending*) printf '%s\\n' '{{\"version\":1,\"command\":\"pending\",\"data\":{{\"marker\":null,\"windows\":[{{\"window\":\"{window}\",\"dir\":\"windows/{window}\",\"new_messages\":3,\"listed_messages\":3}}],\"later_windows\":0}}}}' ;;\n\
-                 *'marker advance'*) printf '%s' \"$3\" > '{marker}'; printf '%s\\n' '{{\"version\":1,\"command\":\"marker advance\"}}' ;;\n\
+                "#!/bin/sh\n[ \"$1\" != --json ] || shift\ncase \"$*\" in\n\
+                 *pending*) printf '%s\\n' '{pending}' ;;\n\
+                 'marker advance '*) printf '%s' \"$3\" > '{marker}'; printf '%s\\n' '{{\"version\":1,\"command\":\"marker advance\"}}' ;;\n\
                  *marker*) if [ -f '{marker}' ]; then printf '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":{{\"version\":1,\"window\":\"%s\"}}}}}}\\n' \"$(cat '{marker}')\"; else printf '%s\\n' '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":null}}}}'; fi ;;\n\
                  *context*) printf '%s\\n' '{{\"version\":1,\"command\":\"context\",\"data\":{{\"window\":\"{window}\",\"subjects\":[],\"items\":[]}}}}' ;;\n\
                  *) printf '%s\\n' '{{\"version\":1}}' ;;\nesac\n",
                 marker = marker.display()
             ),
             &format!(
-                "#!/bin/sh\nctx marker advance {window} >/dev/null\ncat '{}'\n",
+                "#!/bin/sh\n{}cat '{}'\n",
+                if moves_itself {
+                    format!("ctx marker advance {window} >/dev/null\n")
+                } else {
+                    String::new()
+                },
                 session.display()
             ),
         )?;
         let moved = std::fs::read_to_string(&marker).unwrap_or_default();
+        let lines = ledger_lines(&rig, window);
         rig.remove()?;
-        ensure!(
-            moved == window,
-            "the stand-in session did not move the marker past {window}: {moved:?}; stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(output)
+        Ok::<_, anyhow::Error>((output, moved, lines))
     };
 
-    let skipped = run(
-        "skipped-window",
-        &wrote(
-            &[],
-            answer("Handled 1 window; nothing in it needed a record."),
-        ),
-    )?;
-    let stderr = String::from_utf8_lossy(&skipped.stderr);
-    let named: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.starts_with("run-cycle: ") && line.contains("wrote no record"))
-        .collect();
+    let (covered, moved, lines) = run("ledger-covered", &pointers, false)?;
     ensure!(
-        !skipped.status.success() && named.len() == 1 && named.concat().contains(window),
-        "the cycle that moved the marker past {window} unwritten did not fail with one line naming it ({}): {stderr}",
-        skipped.status
+        covered.status.success() && moved == window && lines.len() == 3,
+        "the cycle whose session gave each message a disposition did not pass the window with \
+         three ledger lines ({}, marker {moved:?}, {lines:?}): {}",
+        covered.status,
+        String::from_utf8_lossy(&covered.stderr)
     );
 
-    let written = run(
-        "written-window",
-        &wrote(&[("ctx_record_put", true)], answer("Handled 1 window.")),
-    )?;
+    let (short, moved, lines) = run("ledger-short", pointers.get(..2).unwrap_or_default(), false)?;
+    let stderr = String::from_utf8_lossy(&short.stderr);
+    let waiting = format!(
+        "run-cycle: window {window}: 1 of its 3 listed messages have no disposition; the marker waits before it"
+    );
     ensure!(
-        written.status.success(),
-        "the cycle that wrote a record for {window} did not exit 0 ({}): {}",
-        written.status,
-        String::from_utf8_lossy(&written.stderr)
+        !short.status.success()
+            && moved.is_empty()
+            && lines.len() == 2
+            && stderr.lines().filter(|line| *line == waiting).count() == 1,
+        "the cycle whose session left a message out passed the window, or did not say so once \
+         ({}, marker {moved:?}, {lines:?}): {stderr}",
+        short.status
+    );
+
+    let (moved_itself, _, lines) = run("ledger-session-moved", &pointers, true)?;
+    let stderr = String::from_utf8_lossy(&moved_itself.stderr);
+    ensure!(
+        !moved_itself.status.success()
+            && lines.is_empty()
+            && stderr.contains("the session moved the marker, which only the runner moves"),
+        "a session that moved the marker itself did not fail the cycle ({}, {lines:?}): {stderr}",
+        moved_itself.status
     );
     Ok(())
 }
@@ -1897,14 +2177,18 @@ fn real_tree(rig: &CycleRig, streams: usize, page_messages: usize) -> Result<Str
 }
 
 /// One cycle of the whole runner with the real `ctx` of [`real_tree`], through a stand-in
-/// session that does what the prompt tells it: it reads `ctx pending`, records the page it was
-/// handed with `ctx marker page`, or on the window's last page moves the marker past it, notes
-/// `<window> <through> <last>` in `cycles` beside the rig, and ends with `events`.
-fn page_cycle(rig: &CycleRig, events: &str) -> Result<std::process::Output> {
-    let session = rig.root.join("session-events");
-    std::fs::write(&session, events)?;
+/// session that does what the prompt tells it: it reads `ctx pending`, notes
+/// `<window> <through> <last>` in `cycles` beside the rig, and ends on a final answer whose
+/// last line gives the page's messages a disposition, all of them, or all but the last when
+/// `leave_one_out`. The runner then records the page, or moves the marker past the window.
+fn page_cycle(rig: &CycleRig, leave_one_out: bool) -> Result<std::process::Output> {
     let cycles = rig.root.join("cycles");
     let ctx = std::fs::read_to_string(rig.root.join("real-ctx"))?;
+    let reported = if leave_one_out {
+        ".listed_pointers[:-1]"
+    } else {
+        ".listed_pointers"
+    };
     rig.run_through_the_session(
         &ctx,
         &format!(
@@ -1912,37 +2196,35 @@ fn page_cycle(rig: &CycleRig, events: &str) -> Result<std::process::Output> {
              answer=\"$(ctx pending --json)\"\n\
              window=\"$(printf '%s' \"$answer\" | jq -r '.data.windows[0].window')\"\n\
              through=\"$(printf '%s' \"$answer\" | jq -r '.data.windows[0].page.through // 0')\"\n\
-             ends_at=\"$(printf '%s' \"$answer\" | jq -r '.data.windows[0].page.ends_at // empty')\"\n\
              last=\"$(printf '%s' \"$answer\" | jq -r '.data.windows[0] | if .page then .page.last else true end')\"\n\
-             if [ \"$last\" = true ]; then ctx marker advance \"$window\" >/dev/null; \
-             else ctx marker page \"$window\" \"$ends_at\" >/dev/null; fi\n\
              printf '%s %s %s\\n' \"$window\" \"$through\" \"$last\" >> '{cycles}'\n\
-             cat '{session}'\n",
+             result=\"$(printf '%s' \"$answer\" | jq -c '{{windows: [.data.windows[0] | {{window, dispositions: [{{reason: \"nothing-new\", pointers: {reported}}}]}}]}}')\"\n\
+             text=\"$(printf 'Handled one page.\\n\\nwindow-result %s' \"$result\")\"\n\
+             jq -nc --arg text \"$text\" '{{type: \"message_end\", message: {{role: \"assistant\", stopReason: \"stop\", content: [{{type: \"text\", text: $text}}]}}}}'\n",
             prompt = rig.omp_log.display(),
             cycles = cycles.display(),
-            session = session.display()
         ),
     )
 }
 
 /// The whole runner, cycle after cycle, over a real tree whose one window holds seven new
-/// messages and whose page is three: each cycle's session is handed the next page, records it
-/// (`ctx marker page`) after writing a record, and exits 0; the cycle handed the last page moves
-/// the marker past the window, and the cycle after it finds nothing pending. The prompt tells
-/// the session how to work a page. A cycle that records a page and writes nothing fails, with
-/// the one line that names what it moved past.
+/// messages and whose page is three: each cycle's session is handed the next page and reports a
+/// disposition for each of its messages, and the runner records the page; on the last page it
+/// moves the marker past the window, and the cycle after it finds nothing pending. The prompt
+/// tells the session how to report. A cycle whose session leaves a message of its page out fails
+/// with the one line that names the window, and the page is not recorded.
 #[test]
 fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
     let rig = CycleRig::new("pages-whole-run")?;
     rig.pretend_root()?;
     let window = real_tree(&rig, 7, 3)?;
-    let written = wrote(&[("ctx_record_put", true)], answer("Handled one page."));
     let mut outputs = Vec::new();
     for _ in 0..4 {
-        outputs.push(page_cycle(&rig, &written)?);
+        outputs.push(page_cycle(&rig, false)?);
     }
     let cycles = std::fs::read_to_string(rig.root.join("cycles")).unwrap_or_default();
     let prompt = std::fs::read_to_string(&rig.omp_log).unwrap_or_default();
+    let lines = ledger_lines(&rig, &window);
     let shown = Command::new("sh")
         .arg(rig.root.join("real-ctx"))
         .args(["--json", "marker", "show"])
@@ -1963,6 +2245,10 @@ fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
         cycles == format!("{window} 3 false\n{window} 6 false\n{window} 7 true\n"),
         "the cycles were not handed one page each, in order: {cycles:?}"
     );
+    ensure!(
+        lines.len() == 7,
+        "the ledger does not hold one line for each of the window's seven messages: {lines:?}"
+    );
     let after_the_last = outputs.last().context("no cycle ran")?;
     ensure!(
         String::from_utf8_lossy(&after_the_last.stdout).contains("no pending windows"),
@@ -1970,8 +2256,9 @@ fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
         String::from_utf8_lossy(&after_the_last.stderr)
     );
     ensure!(
-        prompt.contains("ctx marker page <window> '<page.ends_at>'"),
-        "the prompt does not tell the session how to record a page: {prompt}"
+        prompt.contains("window-result") && prompt.contains("Never run ctx marker advance"),
+        "the prompt does not tell the session to report its dispositions and leave the marker: \
+         {prompt}"
     );
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
     ensure!(
@@ -1983,27 +2270,28 @@ fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
         "the marker did not pass the window, or its pages outlived it: {shown}"
     );
 
-    let rig = CycleRig::new("pages-whole-run-unwritten")?;
+    let rig = CycleRig::new("pages-whole-run-short")?;
     rig.pretend_root()?;
     let window = real_tree(&rig, 7, 3)?;
-    let unwritten = page_cycle(
-        &rig,
-        &wrote(&[], answer("Nothing in this page needed a record.")),
-    )?;
+    let short = page_cycle(&rig, true)?;
+    let shown = Command::new("sh")
+        .arg(rig.root.join("real-ctx"))
+        .args(["--json", "marker", "show"])
+        .env("CTX_DATA_DIR", &rig.data)
+        .output()?;
     rig.remove()?;
-    let stderr = String::from_utf8_lossy(&unwritten.stderr);
-    let named: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.starts_with("run-cycle: ") && line.contains("wrote no record"))
-        .collect();
+    let stderr = String::from_utf8_lossy(&short.stderr);
+    let waiting = format!(
+        "run-cycle: window {window}: 1 of its 3 listed messages have no disposition; the marker waits before it"
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
     ensure!(
-        !unwritten.status.success()
-            && named.len() == 1
-            && named
-                .concat()
-                .contains(&format!("{window} (messages 1 to 3 of 7 new, recorded as pages)")),
-        "the cycle that recorded a page unwritten did not fail with one line naming it ({}): {stderr}",
-        unwritten.status
+        !short.status.success()
+            && stderr.lines().filter(|line| *line == waiting).count() == 1
+            && shown.pointer("/data/page").is_none(),
+        "the cycle that left a message of its page out did not fail naming the window once, or \
+         recorded the page ({}): {stderr}",
+        short.status
     );
     Ok(())
 }
@@ -2102,10 +2390,10 @@ struct RootCycle<'a> {
     /// The windows on the share when the cycle starts.
     windows: &'a [(&'a str, Shape)],
     /// A window a fetch publishes while the first session runs: it reaches the share when the
-    /// runner reads the rules page after that session.
+    /// runner first reads the marker after that session.
     later: Option<(&'a str, Shape)>,
-    /// Whether the session moves the marker past `later`: the marker holds it once it is there.
-    marker_passes_later: bool,
+    /// The windows every `ctx pending` read lists, each with one new message.
+    listed: &'a [&'a str],
     /// What `omp` writes to its standard output, and its exit status.
     events: &'a str,
     status: i32,
@@ -2114,9 +2402,22 @@ struct RootCycle<'a> {
 const READABLE: &str = "20261108T182845Z-0000";
 const UNREADABLE: &str = "20261108T190000Z-0000";
 
+/// A cycle's session that wrote a record and ended on a final answer reporting a disposition for
+/// the one message of each of `windows`.
+fn reported(windows: &[&str]) -> String {
+    let result = serde_json::json!({"windows": windows.iter().map(|window| serde_json::json!({
+        "window": window,
+        "dispositions": [{"reason": "nothing-new", "pointers": [listed_pointer(window, 1)]}]
+    })).collect::<Vec<_>>()});
+    wrote(
+        &[("ctx_record_put", true)],
+        answer(&format!("Handled the windows.\n\nwindow-result {result}")),
+    )
+}
+
 /// Runs the whole runner as root, with `ctx-agent` a real user, so `setpriv` really hands every
-/// check to that user: nothing pretends but `ctx`, which answers as `cycle` says, with every `ctx
-/// pending` read listing the first window, and `omp`. Returns the run and the share.
+/// check to that user: nothing pretends but `ctx`, which answers as `cycle` says and keeps the
+/// marker the runner moves, and `omp`. Returns the run and the share.
 fn run_as_root(label: &str, cycle: &RootCycle<'_>) -> Result<(std::process::Output, CycleRig)> {
     let rig = CycleRig::new(label)?;
     for (window, shape) in cycle.windows {
@@ -2130,37 +2431,23 @@ fn run_as_root(label: &str, cycle: &RootCycle<'_>) -> Result<(std::process::Outp
     rig.lock_share()?;
     rig.lock_home()?;
     rig.lock_xdg()?;
-    let listed = cycle
-        .windows
-        .first()
-        .map(|(window, _)| *window)
-        .or(cycle.later.map(|(window, _)| window))
-        .context("a cycle needs a window")?;
-    let pending = serde_json::json!({
-        "version": 1, "command": "pending",
-        "data": {"marker": null, "later_windows": 0, "windows": [{
-            "window": listed, "dir": format!("windows/{listed}"),
-            "window_end": "2026-11-08T19:00:00Z", "status": "ok",
-            "new_messages": 1, "listed_messages": 1
-        }]}
-    });
-    std::fs::write(rig.root.join("pending"), pending.to_string())?;
+    let listed: Vec<(&str, usize)> = cycle.listed.iter().map(|window| (*window, 1)).collect();
+    std::fs::write(rig.root.join("pending"), pending_answer(&listed))?;
     std::fs::write(rig.root.join("omp-events"), cycle.events)?;
     let root = rig.root.display();
     let windows = rig.data.join("windows");
     let windows = windows.display();
-    let passed = match (cycle.marker_passes_later, cycle.later) {
-        (true, Some((window, _))) => window,
-        _ => "",
-    };
+    let capture = rig.data.join("agent-sessions/ctx-agent-test-1.events.json");
+    let capture = capture.display();
     let output = rig.run_with_stand_ins(
         &format!(
-            "#!/bin/sh\ncase \"$*\" in\n\
+            "#!/bin/sh\n[ \"$1\" != --json ] || shift\n\
+             if [ -s '{capture}' ]; then for dir in '{root}/later/'*; do [ ! -d \"$dir\" ] || mv \"$dir\" '{windows}/'; done; fi\n\
+             case \"$*\" in\n\
              *pending*) cat '{root}/pending' ;;\n\
-             *rules*) for dir in '{root}/later/'*; do [ ! -d \"$dir\" ] || mv \"$dir\" '{windows}/'; done\n\
-             printf '%s\\n' '{{\"version\":1,\"command\":\"rules\",\"data\":{{\"path\":\"rules.md\",\"cycle_log\":null}}}}' ;;\n\
-             *marker*) if [ -n '{passed}' ] && [ -d '{windows}/{passed}' ]; then \
-             printf '%s\\n' '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":{{\"version\":1,\"window\":\"{passed}\"}}}}}}'; \
+             'marker advance '*) printf '%s' \"$3\" > '{root}/marker'; printf '%s\\n' '{{\"version\":1,\"command\":\"marker advance\"}}' ;;\n\
+             *marker*) if [ -f '{root}/marker' ]; then \
+             printf '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":{{\"version\":1,\"window\":\"%s\"}}}}}}\\n' \"$(cat '{root}/marker')\"; \
              else printf '%s\\n' '{{\"version\":1,\"command\":\"marker show\",\"data\":{{\"marker\":null}}}}'; fi ;;\n\
              *context*) printf '%s\\n' '{{\"version\":1,\"command\":\"context\",\"data\":{{\"subjects\":[],\"items\":[]}}}}' ;;\n\
              *) printf '%s\\n' '{{\"version\":1}}' ;;\nesac\n"
@@ -2203,9 +2490,9 @@ fn root_cycle(label: &str, cycle: &RootCycle<'_>) -> Result<(Option<i32>, String
 /// line that names the window and the file: one on the share when the cycle starts, whether its
 /// `records.jsonl` or its directory is closed, and one a fetch publishes while the first session
 /// runs, before the retry. The same window, its file opened to 0644 for others, starts the
-/// session. A window the session moved the marker past that it cannot read fails the cycle once
-/// the session is over, naming it. The session's user is a real second user, so each check is
-/// the kernel's, which the harness of [`CycleRig::pretend_root`] cannot give.
+/// session. A window the runner moved the marker past that the session's user cannot read fails
+/// the cycle once the session is over, naming it. The session's user is a real second user, so
+/// each check is the kernel's, which the harness of [`CycleRig::pretend_root`] cannot give.
 ///
 /// The test makes and removes the system user `ctx-agent`, so it runs as root only where
 /// `CI=true` or `CTX_TEST_THROWAWAY_MACHINE=1` says the machine is a throwaway one, such as a CI
@@ -2218,9 +2505,9 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
     let named = |window: &str, file: &str| {
         format!("run-cycle: window {window}: {file} is not readable by ctx-agent")
     };
-    let finished = wrote(&[], answer("Handled 1 window."));
+    let finished = reported(&[UNREADABLE]);
     let refused = crate::outcome::refused();
-    let written = wrote(&[("ctx_record_put", true)], answer("Handled 1 window."));
+    let written = reported(&[READABLE, UNREADABLE]);
 
     for (label, shape, file) in [
         (
@@ -2239,7 +2526,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
             &RootCycle {
                 windows: &[(UNREADABLE, shape)],
                 later: None,
-                marker_passes_later: false,
+                listed: &[UNREADABLE],
                 events: &finished,
                 status: 0,
             },
@@ -2258,7 +2545,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
         &RootCycle {
             windows: &[(UNREADABLE, Shape::RecordsOpened)],
             later: None,
-            marker_passes_later: false,
+            listed: &[UNREADABLE],
             events: &finished,
             status: 0,
         },
@@ -2274,7 +2561,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
         &RootCycle {
             windows: &[(READABLE, Shape::Open)],
             later: Some((UNREADABLE, Shape::RecordsClosed)),
-            marker_passes_later: false,
+            listed: &[READABLE],
             events: &refused,
             status: 1,
         },
@@ -2295,7 +2582,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
         &RootCycle {
             windows: &[(READABLE, Shape::Open)],
             later: Some((UNREADABLE, Shape::RecordsClosed)),
-            marker_passes_later: true,
+            listed: &[READABLE, UNREADABLE],
             events: &written,
             status: 0,
         },
@@ -2306,8 +2593,8 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
     );
     ensure!(
         code == Some(1) && started == (true, false) && said.lines().any(|line| line == passed),
-        "the cycle that moved the marker past a window ctx-agent cannot read did not fail \
-         naming it ({code:?}, sessions started: {started:?}): {said}"
+        "the cycle whose runner moved the marker past a window ctx-agent cannot read did not \
+         fail naming it ({code:?}, sessions started: {started:?}): {said}"
     );
     Ok(())
 }

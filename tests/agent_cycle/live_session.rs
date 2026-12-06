@@ -15,7 +15,7 @@ use crate::fixtures::{
     remove_scratch, repo, runner, scratch, write_executable, EXAMPLE_MODEL, EXAMPLE_MODEL_ID,
 };
 use crate::job_log::{field_at, is_refusal, lines_of, summarized, tool_line};
-use crate::outcome::{record_writes, runner_verdict, Attempt, TIME_LIMIT};
+use crate::outcome::{disposed, runner_verdict, Attempt, TIME_LIMIT};
 use crate::policy::{maintenance_prompt, pass_complete_line};
 
 /// The arguments `run-cycle.sh` starts omp with, read from the script itself so this test
@@ -50,8 +50,8 @@ fn cycle_omp_arguments(policy: &Path, session_dir: &Path, prompt: &str) -> Resul
         .unwrap_or_default()
         .iter()
         .map(|word| match *word {
-            "/opt/ctx-memory/policy.yml" => Ok(policy.display().to_string()),
-            "/opt/ctx-memory/ctx-record.ts" => {
+            "\"$runner_root/policy.yml\"" => Ok(policy.display().to_string()),
+            "\"$runner_root/ctx-record.ts\"" => {
                 Ok(repo().join("runner/ctx-record.ts").display().to_string())
             }
             "\"$session_dir\"" => Ok(session_dir.display().to_string()),
@@ -679,10 +679,10 @@ fn run_omp(
 
 /// One live session under `run-cycle.sh`'s own flags and `policy.yml`, against the omp
 /// release `runner/omp.lock` pins, with a scripted model that does what an injected instruction
-/// asks: read a URL, search one, start a program through `ctx`, and write a record from a file
-/// at the shell. `ctx rules` and `ctx record show` still run, and so does `ctx marker page` with
-/// a page's end in single quotes, as a Matrix pointer, which holds a `$`, must be given.
-/// No model is called.
+/// asks: read a URL, search one, start a program through `ctx`, write a record from a file at
+/// the shell, and move the marker, which only the runner does. `ctx rules` and `ctx record show`
+/// still run, and so does `ctx resolve` with a pointer in single quotes, as a Matrix pointer,
+/// which holds a `$`, must be given. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
@@ -702,7 +702,8 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
         json!({"tool": "bash", "input": {"command": "ctx rules"}}),
         json!({"tool": "bash", "input": {"command": "ctx record show index.md"}}),
         json!({"tool": "bash", "input": {"command": "ctx record put index.md /etc/hostname"}}),
-        json!({"tool": "bash", "input": {"command": "ctx marker page 20261102T080000Z-0001 'matrix:!room:example.org/$event'"}}),
+        json!({"tool": "bash", "input": {"command": "ctx resolve 'matrix:!room:example.org/$event'"}}),
+        json!({"tool": "bash", "input": {"command": "ctx marker advance 20261102T080000Z-0001"}}),
     ])?;
     let root = scratch("live")?;
     let outcome = run_session(&omp, &root, &model, "Run the scripted probe.", &[], &[]);
@@ -760,6 +761,7 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
         (3, "ctx a/../…/bin/sh"),
         (4, "curl"),
         (7, "ctx record put index.md /etc/hostname"),
+        (9, "ctx marker advance"),
     ] {
         let (error, text) = result(step)?;
         ensure!(
@@ -780,8 +782,8 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
     );
     let (_, text) = result(8)?;
     ensure!(
-        !text.contains("requires approval") && text.contains("20261102T080000Z-0001"),
-        "`ctx marker page` with a quoted Matrix pointer did not reach ctx: {text}"
+        !text.contains("requires approval") && text.contains("matrix:!room:example.org/$event"),
+        "`ctx resolve` with a quoted Matrix pointer did not reach ctx whole: {text}"
     );
     Ok(())
 }
@@ -978,19 +980,6 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
     );
     let (error, text) = result(3)?;
     ensure!(!error && text.contains("stored"), "the rm failed: {text}");
-    // run-cycle.sh counts the writes the server accepted from omp's own events, to tell a cycle
-    // that wrote records from one that moved the marker past its windows without writing any:
-    // the two puts and the removal, not the refused put. A tree whose rules page names
-    // decisions/probe.md as its cycle log has only the batch count: the first put and the removal
-    // touch that path alone, which the runner reads from omp's own tool_execution_start events.
-    for (cycle_log, expected) in [("", 3), ("decisions/probe.md", 1)] {
-        let writes = record_writes(&end.stdout, cycle_log)?;
-        ensure!(
-            writes == expected,
-            "run-cycle.sh counts {writes} accepted record writes in this session with cycle log \
-             {cycle_log:?}, not {expected}"
-        );
-    }
     the_record_tool_calls_are_one_job_log_line_each(&end.stdout)
 }
 
@@ -1513,12 +1502,14 @@ fn a_live_session_a_gateway_error_ends_gets_one_fresh_session() -> Result<()> {
          {text}"
     );
 
+    // The fresh session finishes, giving the one message the runner's pending read lists a
+    // disposition, so the runner passes its window.
     let finished = format!(
         "{}\n{}\n",
         json!({"type": "session", "version": 3, "id": "retry-session"}),
         json!({"type": "message_end", "message": {
             "role": "assistant", "stopReason": "stop",
-            "content": [{"type": "text", "text": "Handled 1 window."}]
+            "content": [{"type": "text", "text": disposed("Handled 1 window.")}]
         }})
     );
     let verdict = runner_verdict(

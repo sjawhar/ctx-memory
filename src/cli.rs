@@ -227,6 +227,11 @@ pub enum Command {
         #[command(subcommand)]
         command: SlackCommand,
     },
+    /// Hold a role's lease while a program runs.
+    Lease {
+        #[command(subcommand)]
+        command: LeaseCommand,
+    },
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
     /// Print the protocol version this ctx speaks to a server and, when a server is configured,
@@ -275,6 +280,25 @@ pub struct FetchArgs {
 pub enum SlackCommand {
     /// Sign in through the browser and save the Slack credential.
     Login,
+}
+
+#[derive(Subcommand)]
+pub enum LeaseCommand {
+    /// Run a program while this copy holds the lease of `role`, in the bucket
+    /// `CTX_LEASE_BUCKET` names (with no bucket the program runs with no lease). Signals that
+    /// stop a job are passed on to the program, and a program whose lease is lost is stopped.
+    /// Exits with the program's status, 128 plus the signal that ended it, `--held-status` when
+    /// another copy holds the lease, or 1 when the lease cannot be taken or is lost.
+    Run {
+        /// The role: a lowercase letter, then lowercase letters, digits and '-'.
+        role: String,
+        /// The status to exit with, starting nothing, when another copy holds the lease.
+        #[arg(long, value_name = "N", default_value_t = 3)]
+        held_status: u8,
+        /// The program and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "PROGRAM")]
+        program: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -351,26 +375,11 @@ pub enum MarkerCommand {
     /// Print the window the agent has handled up to, and the page of the window after it.
     Show,
     /// Move the marker to a completed window after the commit that handled it.
-    Advance {
-        window: String,
-        /// Declare that the window's new messages needed no record, and why, when the cycle
-        /// wrote none for them. The flag changes nothing the move does, reaches no server and
-        /// is stored nowhere: it is this session's own word about its own cycle, printed with
-        /// the answer and kept in the session's transcript, which the ingest runner reads
-        /// before it fails a cycle for skipping a window.
-        #[arg(long = "no-records", value_name = "REASON")]
-        no_records: Option<marker::NoRecords>,
-    },
+    Advance { window: String },
     /// Record that the agent has worked the window after the marker through the page `ctx
     /// pending` lists, after the commit that wrote its records: `ends_at` is the page's
     /// `page.ends_at`, the pointer of the message the page ends with.
-    Page {
-        window: String,
-        ends_at: String,
-        /// Declare that the page's new messages needed no record, and why, as on `advance`.
-        #[arg(long = "no-records", value_name = "REASON")]
-        no_records: Option<marker::NoRecords>,
-    },
+    Page { window: String, ends_at: String },
 }
 
 impl Command {
@@ -421,6 +430,9 @@ impl Command {
             Self::Slack {
                 command: SlackCommand::Login,
             } => "slack login".to_owned(),
+            Self::Lease {
+                command: LeaseCommand::Run { .. },
+            } => "lease run".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
             Self::Protocol => "protocol".to_owned(),
             Self::External(arguments) => arguments
@@ -481,23 +493,11 @@ impl Command {
                 command: RecordCommand::Rm { path },
             } => Remote::Rm { path },
             Self::Marker {
-                command: MarkerCommand::Advance { window, no_records },
-            } => Remote::MarkerAdvance {
-                window,
-                no_records: *no_records,
-            },
+                command: MarkerCommand::Advance { window },
+            } => Remote::MarkerAdvance { window },
             Self::Marker {
-                command:
-                    MarkerCommand::Page {
-                        window,
-                        ends_at,
-                        no_records,
-                    },
-            } => Remote::MarkerPage {
-                window,
-                ends_at,
-                no_records: *no_records,
-            },
+                command: MarkerCommand::Page { window, ends_at },
+            } => Remote::MarkerPage { window, ends_at },
             Self::Context {
                 window,
                 max_subjects,
@@ -517,6 +517,8 @@ impl Command {
             | Self::Cursor { .. }
             | Self::State { .. }
             | Self::Slack { .. }
+            // `lease run` takes a lease and runs a program on this machine.
+            | Self::Lease { .. }
             | Self::Serve(_)
             // Its check flags name files on the caller's machine, which a server must never
             // read as its own.
@@ -543,20 +545,10 @@ pub enum Remote<'a> {
     PutBatch { source: &'a str },
     /// `record rm`: `/v1/records/delete`.
     Rm { path: &'a str },
-    /// `marker advance`: `/v1/marker/advance`, under the server's write lease. The declaration
-    /// `--no-records` carries is the session's own, printed with the answer and never sent: the
-    /// route moves the marker the same way with or without it.
-    MarkerAdvance {
-        window: &'a str,
-        no_records: Option<marker::NoRecords>,
-    },
-    /// `marker page`: `/v1/marker/page`, under the server's write lease, with the same
-    /// declaration `marker advance` takes.
-    MarkerPage {
-        window: &'a str,
-        ends_at: &'a str,
-        no_records: Option<marker::NoRecords>,
-    },
+    /// `marker advance`: `/v1/marker/advance`, under the server's write lease.
+    MarkerAdvance { window: &'a str },
+    /// `marker page`: `/v1/marker/page`, under the server's write lease.
+    MarkerPage { window: &'a str, ends_at: &'a str },
     /// `context`: `GET /v1/windows/{id}/context`, which only the callers the tree's
     /// `[context_source]` names may read.
     Context {
@@ -668,22 +660,15 @@ struct MarkerShowPayload {
     page: Option<marker::Page>,
 }
 
-/// What `marker advance` answers: the marker it left, in the shape `marker show` carries it,
-/// and the declaration the caller made about the window it passed, which is the caller's own
-/// word and is stored nowhere ([`marker::NoRecords`]).
+/// What `marker advance` answers: the marker it left, in the shape `marker show` carries it.
 #[derive(Serialize)]
 struct MarkerAdvancePayload {
     marker: Option<Marker>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    no_records: Option<marker::NoRecords>,
 }
 
 #[derive(Serialize)]
 struct MarkerPagePayload {
     page: marker::Page,
-    /// The declaration `marker page --no-records` carried, as on `advance`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    no_records: Option<marker::NoRecords>,
 }
 
 #[derive(Serialize)]
@@ -727,6 +712,19 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
     } = &cli.command
     {
         return slack_login::run(sink, cli.json);
+    }
+
+    // `lease run` takes a lease and runs a program; it loads no tree and reaches no server.
+    if let Command::Lease {
+        command:
+            LeaseCommand::Run {
+                role,
+                held_status,
+                program,
+            },
+    } = &cli.command
+    {
+        return lease::run(role, *held_status, program).map(Outcome::Code);
     }
 
     if let Some(outcome) = remote::run(cli, sink)? {
@@ -892,6 +890,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Slack { .. } => Err(anyhow!(
             "slack login is dispatched before the tree commands"
         )),
+        Command::Lease { .. } => Err(anyhow!("lease run is dispatched before the tree commands")),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
         Command::External(_) => Err(anyhow!("external command dispatch failed")),
@@ -1303,7 +1302,7 @@ fn run_marker(run: &mut Run<'_, '_>, command: &MarkerCommand) -> Result<Outcome>
                     .map_or(Ok(()), |page| marker::print_page(page, out))
             })?;
         }
-        MarkerCommand::Advance { window, no_records } => {
+        MarkerCommand::Advance { window } => {
             // The marker is on the share, and the server moves it under its write lease. A
             // move made here takes that lease while it writes, and moves nothing while another
             // copy, such as a running server, holds it.
@@ -1314,18 +1313,12 @@ fn run_marker(run: &mut Run<'_, '_>, command: &MarkerCommand) -> Result<Outcome>
             give_back(lease, run.sink.err);
             let payload = MarkerAdvancePayload {
                 marker: Some(moved?),
-                no_records: *no_records,
             };
             run.emit("marker advance", &payload, |payload, out| {
-                marker::print(payload.marker.as_ref(), out)?;
-                marker::print_no_records(payload.no_records, out)
+                marker::print(payload.marker.as_ref(), out)
             })?;
         }
-        MarkerCommand::Page {
-            window,
-            ends_at,
-            no_records,
-        } => {
+        MarkerCommand::Page { window, ends_at } => {
             // The page record is on the share beside the marker, and the server writes it under
             // its write lease, as it moves the marker.
             let lease = lease::for_role("server").context(
@@ -1333,13 +1326,9 @@ fn run_marker(run: &mut Run<'_, '_>, command: &MarkerCommand) -> Result<Outcome>
             )?;
             let recorded = marker::page(run.context, window, ends_at, &session_id::caller());
             give_back(lease, run.sink.err);
-            let payload = MarkerPagePayload {
-                page: recorded?,
-                no_records: *no_records,
-            };
+            let payload = MarkerPagePayload { page: recorded? };
             run.emit("marker page", &payload, |payload, out| {
-                marker::print_page(&payload.page, out)?;
-                marker::print_no_records(payload.no_records, out)
+                marker::print_page(&payload.page, out)
             })?;
         }
     }
