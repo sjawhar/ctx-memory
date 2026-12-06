@@ -99,9 +99,9 @@ fn lost_sign_in(error: &str) -> Option<&'static str> {
 }
 
 impl<'a> SlackClient<'a> {
-    /// Build a client that calls Slack's own Web API address, `https://slack.com/api`, as v0.3.13
-    /// does. It does not read [`API_BASE_VAR`]: `SlackSource` reads that setting and builds its
-    /// client with [`SlackClient::with_api`].
+    /// Build a client that calls Slack's own Web API address, `https://slack.com/api`. It does not
+    /// read [`API_BASE_VAR`]: `SlackSource` reads that setting and builds its client with
+    /// [`SlackClient::with_api`].
     #[must_use]
     pub const fn new(token: &'a str) -> Self {
         Self::with_api(token, DEFAULT_API_BASE)
