@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::fixtures::{good_record, merge_during_the_push, put_body};
+use crate::fixtures::{good_record, install_hook, merge_during_the_push, put_body};
 use crate::support::{commit, fetch_window, fixture_clone, git, remote_of, remove_fixture, Server};
 
 const PUT: &str = "/v1/records/put";
@@ -235,6 +235,206 @@ fn a_record_a_merge_changes_during_the_push_is_stale_after_the_rebase() -> Resul
     Ok(())
 }
 
+/// A guarded record whose name starts with whitespace, ASCII or not, is found stale after a
+/// rebase as any other is: git names it with that whitespace, and nothing trims it away.
+#[test]
+fn a_guarded_path_starting_with_whitespace_is_stale_after_a_rebase() -> Result<()> {
+    for (label, path) in [
+        ("space", " decisions/g.md"),
+        ("unicode-space", "\u{2003}decisions/g.md"),
+    ] {
+        let tree = fixture_clone(&format!("guard-rebase-{label}"))?;
+        fetch_window(&tree)?;
+        let bare = remote_of(&tree)?;
+        let read = good_record();
+        let merged = format!("{read}\nA person added this line.\n");
+        let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+        let created = server.post_as("ada@example.com", PUT, &guarded(path, &read, "absent"))?;
+        merge_during_the_push(&tree, path, &merged)?;
+        let answer = server.post_as(
+            "ada@example.com",
+            PUT,
+            &guarded(path, &titled("A newer cadence"), &sha256(&read)),
+        )?;
+        let read_again = shown(&server, path);
+        drop(server);
+        let held = on_main(&bare, path);
+        remove_fixture(&tree)?;
+
+        assert_eq!(created.status, 200, "unexpected body: {}", created.body);
+        assert_eq!(answer.status, 409, "{path:?}: {}", answer.body);
+        assert_eq!(answer.field("code")?, &json!("stale_record"));
+        assert_eq!(answer.field("paths")?, &json!([path]));
+        assert_eq!(held? + "\n", merged);
+        assert_eq!(read_again?, (merged.clone(), sha256(&merged)));
+    }
+    Ok(())
+}
+
+/// A batch that a rebase finds stale, with or without a conflict, leaves nothing of itself: the
+/// clone is on the newer `main`, holds no uncommitted file and no new record, and the server
+/// serves the merged text, so the writer's retry lands and publishes none of the stale batch.
+#[test]
+fn a_stale_rebased_batch_keeps_only_the_new_main_and_can_be_retried() -> Result<()> {
+    for conflict in [false, true] {
+        let tree = fixture_clone(if conflict {
+            "guard-batch-rebase-conflict"
+        } else {
+            "guard-batch-rebase-clean"
+        })?;
+        fetch_window(&tree)?;
+        let bare = remote_of(&tree)?;
+        let read = good_record();
+        let merged = if conflict {
+            titled("A title a person chose")
+        } else {
+            format!("{read}\nA person added this line.\n")
+        };
+        let other = titled("The other record");
+        let new = titled("A new record");
+        let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+        let created = server.post_as(
+            "ada@example.com",
+            BATCH,
+            &json!({
+                "records": [
+                    { "path": PATH, "content": read, "expect_sha256": "absent" },
+                    { "path": "decisions/h.md", "content": other, "expect_sha256": "absent" },
+                ],
+            }),
+        )?;
+        assert_eq!(created.status, 200, "unexpected body: {}", created.body);
+        merge_during_the_push(&tree, PATH, &merged)?;
+        let batch = json!({
+            "records": [
+                { "path": "decisions/new.md", "content": new, "expect_sha256": "absent" },
+                { "path": "decisions/h.md", "content": titled("Rewritten other"),
+                    "expect_sha256": sha256(&other) },
+                { "path": PATH, "content": titled("A title the writer chose"),
+                    "expect_sha256": sha256(&read) },
+            ],
+        });
+        let answer = server.post_as("ada@example.com", BATCH, &batch)?;
+        let read_again = shown(&server, PATH);
+        let other_again = shown(&server, "decisions/h.md");
+        let stale_head = git(&tree, &["rev-parse", "HEAD"])?;
+        let merged_head = git(&bare, &["rev-parse", "main"])?;
+        let uncommitted = git(&tree, &["status", "--porcelain"])?;
+        let new_on_disk = tree.join("decisions/new.md").exists();
+        let listing = git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
+        let retried = server.post_as(
+            "ada@example.com",
+            PUT,
+            &guarded(
+                PATH,
+                &format!("{merged}\nThe writer retried.\n"),
+                &sha256(&merged),
+            ),
+        )?;
+        drop(server);
+        let other_on_main = on_main(&bare, "decisions/h.md");
+        remove_fixture(&tree)?;
+
+        assert_eq!(answer.status, 409, "unexpected body: {}", answer.body);
+        assert_eq!(answer.field("code")?, &json!("stale_record"));
+        assert_eq!(answer.field("paths")?, &json!([PATH]));
+        assert_eq!(read_again?, (merged.clone(), sha256(&merged)));
+        assert_eq!(other_again?, (other.clone(), sha256(&other)));
+        assert_eq!(
+            stale_head, merged_head,
+            "the clone was not reset to newer main"
+        );
+        assert!(
+            uncommitted.is_empty(),
+            "a stale batch left work: {uncommitted}"
+        );
+        assert!(!new_on_disk, "a stale batch left a new record");
+        assert!(!listing.lines().any(|path| path == "decisions/new.md"));
+        assert_eq!(retried.status, 200, "unexpected body: {}", retried.body);
+        assert_eq!(
+            other_on_main? + "\n",
+            other,
+            "a retry published the stale batch"
+        );
+    }
+    Ok(())
+}
+
+/// A guarded record that a second merge changes while the server pushes its rebased write is
+/// stale too, and the clone ends on the newest `main`, which the writer reads again.
+#[test]
+fn a_guarded_record_changed_during_the_second_push_is_stale() -> Result<()> {
+    let tree = fixture_clone("guard-second-push")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let read = good_record();
+    let merged = format!("{read}\nA person added this line.\n");
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let created = server.post_as("ada@example.com", PUT, &guarded(PATH, &read, "absent"))?;
+    assert_eq!(created.status, 200, "unexpected body: {}", created.body);
+    merge_during_the_push(&tree, "decisions/other.md", &titled("An unrelated merge"))?;
+    let other = tree
+        .parent()
+        .context("the fixture has a root")?
+        .join("other");
+    std::fs::write(other.join(PATH), &merged)?;
+    git(&other, &["add", "."])?;
+    commit(&other, "a second pull request someone merged")?;
+    git(
+        &bare,
+        &[
+            "fetch",
+            "--quiet",
+            other
+                .to_str()
+                .context("the fixture path is not valid UTF-8")?,
+            "HEAD:refs/heads/second",
+        ],
+    )?;
+    let newest = git(&bare, &["rev-parse", "second"])?;
+    install_hook(
+        &bare,
+        "pre-receive",
+        "#!/bin/sh\n\
+         if [ ! -f \"$GIT_DIR/raced-first\" ]; then\n\
+             touch \"$GIT_DIR/raced-first\"\n\
+             incoming=refs/heads/incoming\n\
+         elif [ ! -f \"$GIT_DIR/raced-second\" ]; then\n\
+             touch \"$GIT_DIR/raced-second\"\n\
+             incoming=refs/heads/second\n\
+         else\n\
+             exit 0\n\
+         fi\n\
+         unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n\
+         git update-ref refs/heads/main \"$incoming\"\n\
+         echo 'main moved on' >&2\n\
+         exit 1\n",
+    )?;
+    let answer = server.post_as(
+        "ada@example.com",
+        PUT,
+        &guarded(PATH, &titled("The writer's title"), &sha256(&read)),
+    )?;
+    let read_again = shown(&server, PATH);
+    let local_commit = git(&tree, &["rev-parse", "HEAD"])?;
+    drop(server);
+    let remote_head = git(&bare, &["rev-parse", "main"])?;
+    let held = on_main(&bare, PATH);
+    remove_fixture(&tree)?;
+
+    assert_eq!(answer.status, 409, "unexpected body: {}", answer.body);
+    assert_eq!(answer.field("code")?, &json!("stale_record"));
+    assert_eq!(answer.field("paths")?, &json!([PATH]));
+    assert_eq!(
+        local_commit, newest,
+        "the clone was not reset to the latest main"
+    );
+    assert_eq!(remote_head, newest, "a stale write moved main");
+    assert_eq!(held? + "\n", merged);
+    assert_eq!(read_again?, (merged.clone(), sha256(&merged)));
+    Ok(())
+}
+
 /// A merge that rewrites the line the guarded put rewrites makes the rebase conflict. The
 /// writer read neither text, so it is told its record is stale, which it acts on by reading
 /// again, rather than that it lost a race.
@@ -394,5 +594,57 @@ fn two_writers_of_one_record_lose_no_update() -> Result<()> {
     assert_eq!(stale_b.field("code")?, &json!("stale_record"));
     assert_eq!(wrote_b.status, 200, "unexpected body: {}", wrote_b.body);
     assert_eq!(held? + "\n", format!("{start}Line A.\nLine B.\n"));
+    Ok(())
+}
+
+/// Two guarded puts of one record that read one text and arrive together: one lands, the other
+/// is stale, and the clone keeps nothing of the loser.
+#[test]
+fn concurrent_guarded_puts_to_one_record_publish_only_one_update() -> Result<()> {
+    let tree = fixture_clone("guard-concurrent")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let read = good_record();
+    let server = Server::start(&tree, &[])?;
+    let created = server.post_as("ada@example.com", PUT, &guarded(PATH, &read, "absent"))?;
+    assert_eq!(created.status, 200, "unexpected body: {}", created.body);
+    let expect = sha256(&read);
+    let first = format!("{read}\nWriter A.\n");
+    let second = format!("{read}\nWriter B.\n");
+    let ready = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| -> Result<_> {
+        let a = scope.spawn(|| {
+            ready.wait();
+            server.post_as("ada@example.com", PUT, &guarded(PATH, &first, &expect))
+        });
+        let b = scope.spawn(|| {
+            ready.wait();
+            server.post_as("grace@example.com", PUT, &guarded(PATH, &second, &expect))
+        });
+        Ok((
+            a.join()
+                .map_err(|_| anyhow::anyhow!("writer A panicked"))??,
+            b.join()
+                .map_err(|_| anyhow::anyhow!("writer B panicked"))??,
+        ))
+    })?;
+    let held = on_main(&bare, PATH);
+    let read_again = shown(&server, PATH);
+    drop(server);
+    let uncommitted = git(&tree, &["status", "--porcelain"])?;
+    remove_fixture(&tree)?;
+
+    let (winner, stale, text) = if a.status == 200 {
+        (&a, &b, &first)
+    } else {
+        (&b, &a, &second)
+    };
+    assert_eq!(winner.status, 200, "unexpected body: {}", winner.body);
+    assert_eq!(stale.status, 409, "unexpected body: {}", stale.body);
+    assert_eq!(stale.field("code")?, &json!("stale_record"));
+    assert_eq!(stale.field("paths")?, &json!([PATH]));
+    assert_eq!(held? + "\n", *text);
+    assert_eq!(read_again?, (text.clone(), sha256(text)));
+    assert!(uncommitted.is_empty(), "the loser left work: {uncommitted}");
     Ok(())
 }

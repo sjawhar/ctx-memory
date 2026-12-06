@@ -595,11 +595,23 @@ impl Repo {
             "--",
         ];
         arguments.extend(paths.iter().map(String::as_str));
-        let changed = self.run(&arguments)?;
-        let changed: Vec<&str> = changed.split('\0').collect();
+        // `-z` delimits names, not lines: leading whitespace belongs to the first path,
+        // so `run`'s trimming would hide a changed record whose name starts with it.
+        let output = self
+            .command(&arguments)
+            .output()
+            .context("comparing guarded record paths")?;
+        if !output.status.success() {
+            bail!(
+                "git {} failed: {}",
+                arguments.join(" "),
+                self.reason(&output.stdout, &output.stderr)
+            );
+        }
+        let changed: Vec<&[u8]> = output.stdout.split(|byte| *byte == b'\0').collect();
         Ok(paths
             .iter()
-            .filter(|path| changed.contains(&path.as_str()))
+            .filter(|path| changed.contains(&path.as_bytes()))
             .cloned()
             .collect())
     }
