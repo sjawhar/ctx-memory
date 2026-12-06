@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# The Rust version this repository builds with, and the check that no workflow names another.
+#
+# Usage: scripts/rust-version
+#            Print the version rust-toolchain.toml names.
+#        scripts/rust-version check [file...]
+#            Fail when a workflow names a Rust toolchain other than that version, or installs one
+#            with an action. With no argument, every workflow in .github/workflows and every
+#            composite action at .github/actions/<name>/action.yml is checked.
+#
+# rust-toolchain.toml is the one place the version is named: rustup reads it for each cargo run in
+# a checkout, ci.yml installs what it names, and release.yml reads it here. A workflow that named a
+# toolchain of its own, a channel or another release, would lint, test or build with a compiler
+# that local runs and the other workflows do not use. README.md, "The Rust version", says how to
+# move to another version.
+#
+# What the check reads as naming a Rust toolchain, in a comment too:
+#   - a channel (stable, beta, nightly) or a 1.x version, with any date or host after it
+#     (nightly-2026-01-01, 1.99.1-x86_64-unknown-linux-gnu), on a line about Rust (one with a word
+#     that starts with rust, cargo, clippy, toolchain or msrv, in any case, or one that continues
+#     such a line after a backslash), as an entry of a build matrix (a list item or a key's value
+#     inside a matrix: block), or as the value of a key that holds "channel". Prose on a line
+#     about Rust that gives a 1.x version, of Rust or of another program, reads as naming a
+#     toolchain too: give that version some other way.
+#   - a toolchain that cargo +, rustup default, run, override set or install, or
+#     --default-toolchain take from a variable or an input ("$TC", ${{ inputs.rust }}): the file
+#     applies by itself, so any such argument picks a second toolchain;
+#   - a rust image whose tag is no exact version (rust:latest, rust:1-alpine3.24), or that has no
+#     tag (container: rust), on a line that names an image (image, container or docker) or that
+#     continues such a line after a backslash;
+#   - a rust image pinned by digest (rust@sha256:...) anywhere but release.yml's RUST_ALPINE line,
+#     the one image the release checks against the file;
+#   - an image that brings a Rust of its own for musl builds (clux/muslrust,
+#     messense/rust-musl-cross), with any tag, on a line that names an image;
+#   - an action whose name has a word that starts with rust or toolchain (such as
+#     dtolnay/rust-toolchain, actions-rs/toolchain or houseabsolute/actions-rust-cross), other
+#     than Swatinem/rust-cache, whatever its inputs say: which toolchain it installs is up to its
+#     inputs and its own defaults, which this check cannot see, so the workflows install the
+#     file's toolchain with rustup.
+# A value read from elsewhere, such as ${{ needs.version.outputs.rust }} or "$RUST_VERSION", names
+# none outside the commands above. Neither does a version joined to another name, such as v1.2.3,
+# ubuntu-24.04 or just@1.36.0 (but rust-1.98.0 and rust@1.98.0 do), nor a package pin such as
+# numpy==1.26.4.
+set -euo pipefail
+shopt -s nullglob
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+# The version rust-toolchain.toml names. It must be one release, such as 1.99.1: a channel such as
+# stable moves to each new Rust release by itself.
+version() {
+	local channel
+	channel="$(sed -n "s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*[\"']\([^\"']*\)[\"'].*$/\1/p" "$root/rust-toolchain.toml")"
+	if ! [[ $channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+		echo "rust-version: rust-toolchain.toml must name one Rust release, such as channel = \"1.99.1\", not '$channel'" >&2
+		return 1
+	fi
+	printf '%s\n' "$channel"
+}
+
+# The channel of a toolchain name: stable, beta, nightly or a version, without the date or the
+# host that can follow it (nightly-2026-01-01, 1.99.1-x86_64-unknown-linux-gnu). For a name that
+# is no toolchain, it prints nothing.
+channel_of() {
+	if [[ $1 =~ ^(stable|beta|nightly|[0-9]+\.[0-9]+(\.[0-9]+)?)(-.+)?$ ]]; then
+		printf '%s\n' "${BASH_REMATCH[1]}"
+	fi
+}
+
+# Each Rust toolchain a workflow names, as <line>:<name>, and each action that installs one, as
+# <line>:uses <action>, in the forms the header lists. bash reads the file itself, so a file it
+# cannot read fails the check rather than name nothing.
+names() {
+	local file=$1 n=0 line rest prefix token action about_rust about_images in_matrix
+	local matrix_indent='' continued='' rust_continued=''
+	# The rightmost channel or 1.x version on a line, the text before it, and what can follow it:
+	# a date or host, then a character no name holds or a full stop.
+	local name='^(.*[^[:alnum:]_.]|)((stable|beta|nightly|1\.[0-9]+(\.[0-9]+)?)(-[[:alnum:]_.-]+)?)([^[:alnum:]_.].*|\.([^[:alnum:]_].*)?|)$'
+	# A version joined by - or @ to a name other than rust, or a package pin, is not Rust's.
+	local joined='[-@]$'
+	local rust_joined='(^|[^[:alpha:]])rust[-@]$'
+	local pin='[=<>~!]=["'\'']?$'
+	# A word that makes a line about Rust, and one that makes it name an image.
+	local rust='(^|[^[:alpha:]])(rust|cargo|clippy|toolchain|msrv)'
+	local images='(^|[^[:alpha:]])(image|container|docker)'
+	# A matrix: block holds the lines after it that are indented deeper; a line with matrix: in
+	# the middle opens none, but its own text is the matrix's. Comment lines and blank lines
+	# neither end the block nor count as its entries.
+	local matrix_block='^([[:space:]]*)matrix:'
+	local matrix_inline='[^[:alnum:]_-]matrix:'
+	local content='^([[:space:]]*)[^[:space:]#]'
+	local comment='^[[:space:]]*#'
+	# What comes right before a matrix entry ("- ", "[", "," or "key: ") or a channel's value,
+	# and an opening quote.
+	local entry='(^[[:space:]]*-[[:space:]]+|[[,][[:space:]]*|:[[:space:]]+)["'\'']?$'
+	local channel='channel[[:alnum:]_-]*:[[:space:]]+["'\'']?$'
+	local tagged='(^|[^[:alnum:]_.-])rust:([[:alnum:]][[:alnum:]_.-]*)(.*)$'
+	local untagged='((image|container):[[:space:]]+|docker://|docker[[:space:]]+(run|pull|create)[^#]*[[:space:]])["'\'']?([^[:space:]"'\'']*/)?rust(["'\''[:space:]]|$)'
+	# On a line that continues a docker command, the image can be any word.
+	local untagged_word='(^|[[:space:]])["'\'']?([^[:space:]"'\'']*/)?rust(["'\''[:space:]]|$)'
+	local continues='\\[[:space:]]*$'
+	# The one rust image release.yml may pin, and any other rust image pinned by digest.
+	local digest='(^|[^[:alnum:]_.-])rust@sha256:'
+	local release_image='^[[:space:]]*RUST_ALPINE:[[:space:]]+rust@sha256:[0-9a-f]{64}[[:space:]]*$'
+	# A toolchain argument read from a variable or an input, after cargo +, a rustup command that
+	# takes a toolchain (past its other arguments), or --default-toolchain.
+	local from_variable='((^|[^[:alnum:]_-])(cargo[[:space:]]+["'\'']?\+|rustup[[:space:]]+(default|run|override[[:space:]]+set|(toolchain[[:space:]]+)?install)[[:space:]]+([^$[:space:];&|]+[[:space:]]+)*)|--default-toolchain[[:space:]=]+)["'\'']?\$'
+	# A musl image with a Rust of its own, by its name and any tag after it.
+	local musl_image='(^|[^[:alnum:]_.-])(([^[:space:]"'\'']*/)?(muslrust|rust-musl-cross)(:[^[:space:]"'\'']*)?)(["'\''[:space:]]|$)'
+	local uses='uses:[[:space:]]*["'\'']?(([^@[:space:]"'\'']*[^[:alpha:]@[:space:]"'\''])?(rust|toolchain)[^@[:space:]"'\'']*)@'
+	while IFS= read -r line || [[ -n $line ]]; do
+		n=$((n + 1))
+		about_rust=$rust_continued about_images=$continued in_matrix=''
+		if [[ -n $matrix_indent && $line =~ $content ]]; then
+			if ((${#BASH_REMATCH[1]} <= matrix_indent)); then
+				matrix_indent=''
+			fi
+		fi
+		if [[ $line =~ $matrix_block ]]; then
+			matrix_indent=${#BASH_REMATCH[1]}
+			in_matrix=1
+		elif [[ -n $matrix_indent || $line =~ $matrix_inline ]]; then
+			in_matrix=1
+		fi
+		if [[ $line =~ $comment ]]; then
+			in_matrix=''
+		fi
+		# Words and action names match in any case. nocasematch changes every [[ ]] test, so it
+		# is on only for these.
+		shopt -s nocasematch
+		if [[ $line =~ $rust ]]; then
+			about_rust=1
+		fi
+		if [[ $line =~ $images ]]; then
+			about_images=1
+		fi
+		if [[ $line =~ $uses ]]; then
+			action=${BASH_REMATCH[1]}
+			if [[ $action != swatinem/rust-cache ]]; then
+				printf '%s:uses %s\n' "$n" "$action"
+			fi
+		fi
+		if [[ -n $about_images && $line =~ $untagged || -n $continued && $line =~ $untagged_word ]]; then
+			printf '%s:rust with no tag, the newest release\n' "$n"
+		fi
+		if [[ $line =~ $from_variable ]]; then
+			printf '%s:variable\n' "$n"
+		fi
+		if [[ -n $about_images && $line =~ $musl_image ]]; then
+			printf '%s:image %s\n' "$n" "${BASH_REMATCH[2]}"
+		fi
+		shopt -u nocasematch
+		if [[ $line =~ $digest ]] && ! [[ ${file##*/} == release.yml && $line =~ $release_image ]]; then
+			printf '%s:digest\n' "$n"
+		fi
+		continued='' rust_continued=''
+		if [[ $line =~ $continues ]]; then
+			if [[ -n $about_images ]]; then
+				continued=1
+			fi
+			if [[ -n $about_rust ]]; then
+				rust_continued=1
+			fi
+		fi
+		rest=$line
+		while [[ $rest =~ $name ]]; do
+			prefix=${BASH_REMATCH[1]}
+			token=${BASH_REMATCH[2]}
+			rest=$prefix
+			if [[ $prefix =~ $joined && ! $prefix =~ $rust_joined || $prefix =~ $pin ]]; then
+				continue
+			fi
+			if [[ -n $about_rust || $prefix =~ $channel || -n $in_matrix && $prefix =~ $entry ]]; then
+				printf '%s:%s\n' "$n" "$token"
+			fi
+		done
+		rest=$line
+		while [[ -n $about_images && $rest =~ $tagged ]]; do
+			token=${BASH_REMATCH[2]}
+			rest=${BASH_REMATCH[3]}
+			# A tag that is a version is read above; one that is no version floats.
+			if [[ -z $(channel_of "$token") ]]; then
+				printf '%s:rust:%s\n' "$n" "$token"
+			fi
+		done
+	done <"$file"
+}
+
+check() {
+	local want file shown found n name lines=0 mentions=0 wrong=0
+	local -a files
+	want="$(version)"
+	if (($# > 0)); then
+		files=("$@")
+	else
+		files=("$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml
+			"$root"/.github/actions/*/action.yml "$root"/.github/actions/*/action.yaml)
+	fi
+	# A check that read no workflow has not passed.
+	if ((${#files[@]} == 0)); then
+		echo "rust-version: found no workflow to check in $root/.github" >&2
+		return 1
+	fi
+	for file in "${files[@]}"; do
+		if [[ ! -f $file ]]; then
+			echo "rust-version: $file is not a file" >&2
+			return 1
+		fi
+		shown=${file#"$root"/}
+		found="$(names "$file")"
+		lines=$((lines + $(wc -l <"$file")))
+		while IFS=: read -r n name; do
+			[[ -n $n ]] || continue
+			mentions=$((mentions + 1))
+			case $name in
+			"uses "*)
+				echo "$shown:$n: ${name#uses } installs Rust; install rust-toolchain.toml's toolchain with rustup instead" >&2
+				wrong=$((wrong + 1))
+				;;
+			variable)
+				echo "$shown:$n: gives cargo or rustup a toolchain from a variable or an input; rust-toolchain.toml's applies without one" >&2
+				wrong=$((wrong + 1))
+				;;
+			digest)
+				echo "$shown:$n: pins a rust image by digest; only release.yml's RUST_ALPINE may, because the release checks its Rust against rust-toolchain.toml" >&2
+				wrong=$((wrong + 1))
+				;;
+			"image "*)
+				echo "$shown:$n: uses the ${name#image } image, which brings a Rust of its own; build in RUST_ALPINE or install rust-toolchain.toml's toolchain with rustup instead" >&2
+				wrong=$((wrong + 1))
+				;;
+			*)
+				if [[ $(channel_of "$name") != "$want" ]]; then
+					echo "$shown:$n: names Rust $name, but rust-toolchain.toml names $want" >&2
+					wrong=$((wrong + 1))
+				fi
+				;;
+			esac
+		done <<<"$found"
+	done
+	if ((wrong > 0)); then
+		echo "rust-version: $wrong of $mentions Rust toolchain mentions in the ${#files[@]} files read are not rust-toolchain.toml's $want; read the version from the file instead (README.md, \"The Rust version\")" >&2
+		return 1
+	fi
+	echo "rust-version: the ${#files[@]} files read, $lines lines, name no Rust toolchain but rust-toolchain.toml's $want ($mentions mentions)"
+}
+
+case "${1-}" in
+"") version ;;
+check)
+	shift
+	check "$@"
+	;;
+*)
+	echo "usage: scripts/rust-version [check [file...]]" >&2
+	exit 2
+	;;
+esac
