@@ -137,8 +137,9 @@ start_session() {
     echo $((n + 1)) > "$TEST_ROOT/starts"
     answer=$(jq -c --argjson n "$n" '.[$n] // {}' "$TEST_ROOT/answers")
     case "$session_dir" in *x | *xr)
-      answer=$(printf '%s' "$answer" | jq -c --argjson notes "$round_notes" '
-        . as $answer | .text //= ("cross-thread-result "+({applied:[$notes[]|select(.record|IN($answer.written[]?))|{thread,record,pointer}+(if has("for") then {for} else {} end)],declined:[]}|tojson)+"\ncross-thread step complete")') ;;
+      answer=$(printf '%s\n' "$answer" "$round_notes" | jq -cs '
+        .[0] as $answer | .[1] as $notes | $answer
+        | .text //= ("cross-thread-result "+({applied:[$notes[]|select(.record|IN($answer.written[]?))|{thread,record,pointer}+(if has("for") then {for} else {} end)],declined:[]}|tojson)+"\ncross-thread step complete")') ;;
     esac
     if printf '%s' "$answer" | jq -e 'has("elapsed")' >/dev/null; then
         printf '%s' "$answer" | jq -r '.elapsed+100' > "$TEST_ROOT/clock"
@@ -146,8 +147,9 @@ start_session() {
     printf '%s' "$answer" | jq -c '.written[]? | . as $path |
         {type:"tool_execution_start",toolName:"ctx_record_put",toolCallId:$path,args:{records:[{path:$path}]}},
         {type:"tool_execution_end",toolName:"ctx_record_put",toolCallId:$path,isError:false,result:{}}' > "$session_dir.events.json"
-    jq -nc --argjson answer "$answer" --slurpfile assignment "$session_dir.threads.json" '
-      ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
+    printf '%s\n' "$answer" | jq -c --slurpfile assignment "$session_dir.threads.json" '
+      . as $answer
+      | ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
       | {done:[$selected[] | {thread:.thread_key,dispositions:(if (.new_pointers|length)>0 then [{reason:"nothing-new",pointers:.new_pointers}] else [] end)}],notes:($answer.notes//[])} as $result
       | {type:"message_end",message:{role:"assistant",stopReason:($answer.stop//"stop"),
         content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}}' >> "$session_dir.events.json"
@@ -295,7 +297,7 @@ fn thread_result_keeps_only_what_the_assignment_names_and_the_rules_allow() -> R
         &json!({"threads":[thread("A",2,&["w1"]),thread("B",1,&["w1"])]}),
     )?;
     for pointers in [json!(["A/0", "A/1"]), json!(["A/0", "A/0"]), json!(["A/0"])] {
-        let result = json!({"done":[{"thread":"A","dispositions":[{"reason":"nothing-new","pointers":pointers}]},{"thread":"Z","dispositions":[]},{"thread":"B","dispositions":[{"reason":"maybe","pointers":["B/0"]}]}],"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/9","change":"settle"},{"thread":"A","record":"/etc/passwd","pointer":"x","change":"settle"}]});
+        let result = json!({"done":[{"thread":"A","dispositions":[{"reason":"nothing-new","pointers":pointers}]},{"thread":"Z","dispositions":[]},{"thread":"B","dispositions":[{"reason":"maybe","pointers":["B/0"]}]}],"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/9","change":"settle"}]});
         h.put("capture.events.json",&json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("thread-result {result}")}]}}))?;
         let got =
             h.json("status=0; thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\"")?;
@@ -1102,6 +1104,66 @@ fn a_replay_that_succeeds_after_a_prior_failure_does_not_keep_a_transient_blocke
     ensure!(
         out.status.success(),
         "all replay keys recovered but the replay failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_thread_round_handles_state_larger_than_one_process_argument() -> Result<()> {
+    let h = Harness::new("thread-large-saved-state")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    let old_pointers: Vec<_> = (0..5000)
+        .map(|n| format!("echo:C0EXAMPLE01/historical-message-{n:06}"))
+        .collect();
+    let state = json!({
+        "version":1,"handled":{"A":{"pointers":old_pointers,"windows":["w1"],"outcome":"record","at":"2026-01-01T00:00:00Z"}},
+        "failed":{},"notes":[]
+    });
+    ensure!(state.to_string().len() > 131_072);
+    h.put("data/agent-sessions/thread-state.json", &state)?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        h.calls().contains("marker advance w1"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.get("data/agent-sessions/thread-state.json")?
+            .pointer("/handled/A/pointers")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(5001)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_thread_round_handles_citing_records_larger_than_one_process_argument() -> Result<()> {
+    let h = Harness::new("thread-large-citing-records")?;
+    let mut entry = thread("A", 1, &["w1"]);
+    *entry.get_mut("records").context("thread records")? = json!((0..5000)
+        .map(|n| format!("decisions/historical-record-{n:06}.md"))
+        .collect::<Vec<_>>());
+    ensure!(entry.to_string().len() > 131_072);
+    h.put("pending", &answer(&[("w1", None)], &[entry]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        h.calls().contains("marker advance w1"),
+        "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(())

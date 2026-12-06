@@ -391,3 +391,45 @@ fn a_malformed_note_cannot_be_discarded_while_its_origin_window_passes() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn a_round_handles_worker_notes_larger_than_one_process_argument() -> Result<()> {
+    let h = fixture("notes-large-result")?;
+    let notes: Vec<_> = (0..400)
+        .map(|n| {
+            json!({
+                "thread":KEY,"record":"decisions/x.md",
+                "pointer":format!("echo:proof/{}/{n}", "x".repeat(500)),"change":"update"
+            })
+        })
+        .collect();
+    let applied: Vec<_> = notes
+        .iter()
+        .map(|note| json!({"thread":KEY,"record":"decisions/x.md","pointer":note.get("pointer")}))
+        .collect();
+    let result = worker(
+        json!({"record":"decisions/own.md","pointers":[NEW]}),
+        &notes,
+    );
+    ensure!(result.to_string().len() > 131_072);
+    h.put(
+        "answers",
+        &json!([result, cross(applied, vec![], &["decisions/x.md"])]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        h.calls().contains("marker advance w1"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.get("data/agent-sessions/thread-state.json")?.get("notes"),
+        Some(&json!([]))
+    );
+    Ok(())
+}

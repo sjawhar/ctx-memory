@@ -1487,15 +1487,15 @@ drop_missing_records() {
 			missing="$(printf '%s' "$missing" | jq -c --arg record "$record" '. + [$record]')"
 		fi
 	done
-	printf '%s' "$1" | jq -c --argjson missing "$missing" '
-		.windows |= map(.dispositions |= map(select((.record // "") | IN($missing[]) | not)))'
+	printf '%s\n' "$1" "$missing" | jq -cs '
+		.[1] as $missing | .[0] | .windows |= map(.dispositions |= map(select((.record // "") | IN($missing[]) | not)))'
 }
 
 # Appends to the ledger the lines of result $3 (window_result's shape, less what
 # drop_missing_records left out), one for each pointer of each disposition, as session $2
 # reported them in mode $1, `windows` or `threads`, with each window's lines in one write to its
-# own file. `at` is when the runner writes the line. It refuses before it writes anything when
-# the session's user can write the ledger directory.
+# own file. Retried thread workers keep the first complete line for each pointer; an incomplete
+# line does not cover it. Refuses before writing when the session's user can write the directory.
 write_dispositions() {
 	if as_agent_user /usr/bin/test -w "$ledger_dir"; then
 		refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
@@ -1521,7 +1521,8 @@ write_dispositions() {
 	done
 }
 
-# How many pointers of JSON list $2 have no complete disposition in window $1's ledger.
+# How many pointers of JSON list $2 have no complete disposition in window $1's ledger,
+# or those pointers themselves when $3 is "pointers".
 undisposed() {
 	case "$1" in
 	"" | *[!0-9A-Za-z-]*) ledger_file=/dev/null ;;
@@ -1564,8 +1565,8 @@ window_gaps() {
 # The windows of pending answer $1 the marker may pass, as a JSON list of ids: each whose listed
 # messages all have a ledger line (window_gaps).
 passable_windows() {
-	printf '%s' "$1" | jq -c --argjson completed "${2-null}" --argjson state "${thread_state:-"{}"}" '
-		. as $pending | .data.windows[] | .window as $window
+	printf '%s\n' "$1" "${thread_state:-"{}"}" "${2-null}" | jq -cs '
+		.[1] as $state | .[2] as $completed | .[0] as $pending | $pending.data.windows[] | .window as $window
 		| select(all($state.notes[]?; .ack != null or (.windows | index($window) | not)))
 		| select($completed == null or all($pending.data.threads[]? | select(.windows | index($window)); .thread_key | IN($completed[])))
 		| {window,listed_pointers}' |
@@ -1583,8 +1584,9 @@ passable_windows() {
 # as a page that is not its last, the moves are an advance past the window before it, when there is
 # one, and that page's record; otherwise they are an advance past the last of them.
 marker_action() {
-	printf '%s' "$1" | jq -r --argjson passable "$2" '
-		(reduce (.data.windows[]? | objects) as $window ({run: [], open: true};
+	printf '%s\n' "$1" "$2" | jq -rs '
+		.[1] as $passable | .[0]
+		| (reduce (.data.windows[]? | objects) as $window ({run: [], open: true};
 			if .open and ($window.window | IN($passable[])) then .run += [$window] else .open = false end)
 		| .run) as $run
 		| ($run | last) as $last
@@ -1654,8 +1656,9 @@ pass_listed_windows() {
 }
 
 assign_threads() {
-	jq -nc --argjson threads "$1" --argjson workers "$2" --argjson per "$3" \
-		--argjson cap "$4" --argjson failed "$5" '
+	printf '%s\n' "$1" "$5" | jq -cs --argjson workers "$2" --argjson per "$3" --argjson cap "$4" '
+		.[0] as $threads | .[1] as $failed
+		|
 		def failures: $failed[.thread_key] | if type == "number" then . else .count // 0 end;
 		($threads | map(select(failures == 1)) | sort_by(.thread_key) | .[:$workers] | map({threads:[.],alone:true})) as $isolated
 		| reduce ($threads | map(select(failures == 0)) | sort_by(-(.new_pointers|length),.thread_key)[]) as $t ($isolated;
@@ -1710,14 +1713,15 @@ thread_result() {
 
 drop_missing_thread_records() {
 	thread_filtered="$(drop_missing_records "$(printf '%s' "$1" | jq -c '{windows:[.done[]|{window:.thread,dispositions}]}')")" || return 1
-	printf '%s' "$1" | jq -c --argjson filtered "$thread_filtered" '
-		.done |= map(. as $entry | select(any($filtered.windows[];
+	printf '%s\n' "$1" "$thread_filtered" | jq -cs '
+		.[1] as $filtered | .[0] | .done |= map(. as $entry | select(any($filtered.windows[];
 			.window == $entry.thread and .dispositions == $entry.dispositions)))'
 }
 
 thread_dispositions() {
-	printf '%s' "$1" | jq -c --argjson result "$2" --argjson state "${thread_state:-"{}"}" '
-		{windows:[.data.windows[] as $w | {window:$w.window,dispositions:[
+	printf '%s\n' "$1" "$2" "${thread_state:-"{}"}" | jq -cs '
+		.[1] as $result | .[2] as $state | .[0]
+		| {windows:[.data.windows[] as $w | {window:$w.window,dispositions:[
 			$result.done[] | .thread as $key | .dispositions[] | select(has("handed_on")|not) | . as $d
 			| .pointers |= map(. as $p | select(IN($w.listed_pointers[]))
 				| select(($d|has("record")) or all($state.notes[]?; .thread!=$key or .for!=$p)))
@@ -1761,8 +1765,9 @@ prune_thread_state() {
 }
 
 done_thread_keys() {
-	printf '%s' "$1" | jq -c --argjson state "$thread_state" '
-		[.data.threads[]? | . as $t | select($state.handled|has($t.thread_key))
+	printf '%s\n' "$1" "$thread_state" | jq -cs '
+		.[1] as $state | .[0]
+		| [.data.threads[]? | . as $t | select($state.handled|has($t.thread_key))
 			| select(all($state.notes[]?; .thread!=$t.thread_key or .ack!=null))
 			| select(all(.new_pointers[]; IN($state.handled[$t.thread_key].pointers[])))
 			| .thread_key]'
@@ -1770,9 +1775,9 @@ done_thread_keys() {
 
 update_thread_state() {
 	state_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	thread_state="$(printf '%s' "$thread_state" | jq -c --slurpfile assignment "$2" \
-		--argjson result "$3" --arg session "$1" --arg stop "$4" --arg at "$state_at" '
-		reduce $assignment[0].threads[] as $t (.;
+	thread_state="$(printf '%s\n' "$thread_state" "$3" | jq -cs --slurpfile assignment "$2" \
+		--arg session "$1" --arg stop "$4" --arg at "$state_at" '
+		.[1] as $result | .[0] | reduce $assignment[0].threads[] as $t (.;
 			($result.done | map(select(.thread==$t.thread_key)) | first) as $done
 			| if $done != null then
 				.handled[$t.thread_key] = {
@@ -1788,8 +1793,8 @@ update_thread_state() {
 }
 
 merge_thread_notes() {
-	thread_state="$(printf '%s' "$thread_state" | jq -c --slurpfile assignment "$1" --argjson result "$2" '
-		reduce $result.notes[] as $note (.;
+	thread_state="$(printf '%s\n' "$thread_state" "$2" | jq -cs --slurpfile assignment "$1" '
+		.[1] as $result | .[0] | reduce $result.notes[] as $note (.;
 			($assignment[0].threads|map(select(.thread_key==$note.thread))|first|.windows) as $windows
 			| ([.notes|to_entries[]|select([.value.thread,.value.record,.value.pointer,.value.for]==[$note.thread,$note.record,$note.pointer,$note.for])|.key]|first) as $index
 			| if $index==null then .notes+=[$note+{windows:$windows}]
@@ -1797,11 +1802,11 @@ merge_thread_notes() {
 }
 
 report_blocked_threads() {
-	new_blocked="$(printf '%s' "$thread_state" | jq -c --argjson reported "${reported_blocked:-[]}" '
-		[.failed|to_entries[]|select(.value.count>=2)|select(.key|IN($reported[])|not)]')"
+	new_blocked="$(printf '%s\n' "$thread_state" "${reported_blocked:-[]}" | jq -cs '
+		.[1] as $reported | [.[0].failed|to_entries[]|select(.value.count>=2)|select(.key|IN($reported[])|not)]')"
 	printf '%s' "$new_blocked" | jq -r '.[] |
 		"run-cycle: thread blocked: \(.key) in window \(.value.window), failed \(.value.count) times since \(.value.since); the marker waits before that window"' >&2
-	reported_blocked="$(printf '%s' "$new_blocked" | jq -c --argjson before "${reported_blocked:-[]}" '$before+map(.key)|unique')"
+	reported_blocked="$(printf '%s\n' "$new_blocked" "${reported_blocked:-[]}" | jq -cs '.[1]+(.[0]|map(.key))|unique')"
 }
 
 write_thread_context() {
@@ -1820,7 +1825,7 @@ write_thread_context() {
 			round_context_seconds_left=$((round_context_seconds_left - ($(date +%s) - context_start)))
 		fi
 		[ -n "$context_entry" ] || context_entry="$(jq -nc --arg key "$context_key" '{thread_key:$key,subjects:[],items:[],unavailable:"context unavailable"}')"
-		thread_context="$(printf '%s' "$thread_context" | jq -c --argjson entry "$context_entry" '.threads+=[$entry]')"
+		thread_context="$(printf '%s\n' "$thread_context" "$context_entry" | jq -cs '.[1] as $entry | .[0] | .threads+=[$entry]')"
 	done
 	if [ "${#thread_context}" -ge 98304 ]; then
 		thread_context="$(printf '%s' "$thread_context" | jq -c '.threads|=map(.items=[]|.unavailable="context items exceeded the file limit")')"
@@ -1860,14 +1865,14 @@ not fully handled must not appear in done."
 write_session_result() {
 	result_end="$(date +%s)"
 	result_start="$(stat -c %Y "$1/.started")"
-	jq -Rnc --arg session "${1##*/}" --arg kind "${4-worker}" \
+	{ printf '%s\n' "$3"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "${4-worker}" \
 		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$status" \
-		--slurpfile assignment "$2" --argjson result "$3" '
-		[inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
+		--slurpfile assignment "$2" '
+		(input|fromjson) as $result
+		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
 		| {session:$session,kind:$kind,threads:[$assignment[0].threads[].thread_key],
 			started:$started,ended:$ended,status:$status,done:$result.done,
-			cost:([$turns[].usage.cost.total|numbers]|if length>0 then add else null end),turns:($turns|length)}' \
-		"$1.events.json" >"$1.result.json"
+			cost:([$turns[].usage.cost.total|numbers]|if length>0 then add else null end),turns:($turns|length)}' >"$1.result.json"
 	chown 0:0 "$1.result.json"
 	chmod 0644 "$1.result.json"
 }
@@ -1883,10 +1888,10 @@ run_thread_round() {
 	round_notes='[]'
 	round_written='{}'
 	round_outcomes='[]'
-	assignment_failures="$(printf '%s' "$thread_state" | jq -c --argjson base "${replay_base_failed:-"{}"}" '
-		.failed | with_entries(.value.count = ([0, (.value.count - ($base[.key].count//0))]|max))')"
+	assignment_failures="$(printf '%s\n' "$thread_state" "${replay_base_failed:-"{}"}" | jq -cs '
+		.[1] as $base | .[0].failed | with_entries(.value.count = ([0, (.value.count - ($base[.key].count//0))]|max))')"
 	round_done="$(done_thread_keys "$pending")"
-	round_threads="$(printf '%s' "$pending" | jq -c --argjson completed "$round_done" '[.data.threads[]?|select(.thread_key|IN($completed[])|not)]')"
+	round_threads="$(printf '%s\n' "$pending" "$round_done" | jq -cs '.[1] as $completed | [.[0].data.threads[]?|select(.thread_key|IN($completed[])|not)]')"
 	assignments="$(assign_threads "$round_threads" "$CTX_INGEST_WORKERS" "$CTX_THREADS_PER_SESSION" "$MESSAGES_PER_SESSION" "$assignment_failures")"
 	round_assigned="$(printf '%s' "$assignments" | jq '[.[]|length]|add//0')"
 	echo "run-cycle: round $round: $round_assigned thread(s) to $(printf '%s' "$assignments" | jq length) session(s)" >&2
@@ -1931,19 +1936,20 @@ run_thread_round() {
 		merge_thread_notes "$worker_dir.threads.json" "$worker_result" || return 1
 		write_session_result "$worker_dir" "$worker_dir.threads.json" "$worker_result" || return 1
 		save_thread_state || return 1
-		round_written="$(printf '%s' "$round_written" | jq -c --arg session "${worker_dir##*/}" --argjson paths "$(record_writes --paths "$worker_dir.events.json")" '.[$session]=$paths')"
-		round_outcomes="$(printf '%s' "$round_outcomes" | jq -c --arg session "${worker_dir##*/}" --argjson result "$worker_result" '
-			.+[$result.done[]|{thread_key:.thread,session:$session,outcome:(if any(.dispositions[];has("record")) then "record" else "none" end)}]')"
+		round_written="$(printf '%s\n' "$round_written" "$(record_writes --paths "$worker_dir.events.json")" | jq -cs --arg session "${worker_dir##*/}" '.[0]+{($session):.[1]}')"
+		round_outcomes="$(printf '%s\n' "$round_outcomes" "$worker_result" | jq -cs --arg session "${worker_dir##*/}" '
+			.[0]+[.[1].done[]|{thread_key:.thread,session:$session,outcome:(if any(.dispositions[];has("record")) then "record" else "none" end)}]')"
 		round_completed=$((round_completed+$(printf '%s' "$worker_result" | jq '.done|length')))
 	done <<EOF
 $round_session_dirs
 EOF
-	round_notes="$(printf '%s' "$thread_state" | jq -c --argjson threads "$pending" --argjson failed "$assignment_failures" '
-		[.notes[] | select(.ack==null) | select(.thread|IN($threads.data.threads[].thread_key))
+	round_notes="$(printf '%s\n' "$thread_state" "$pending" "$assignment_failures" | jq -cs '
+		.[1] as $threads | .[2] as $failed | .[0]
+		| [.notes[] | select(.ack==null) | select(.thread|IN($threads.data.threads[].thread_key))
 			| select(($failed[.thread].count//0)<2) | del(.windows,.ack)]')"
 	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
 	if ! run_cross_thread; then
-		thread_state="$(printf '%s' "$thread_state" | jq -c --argjson before "$round_state_before" '.handled=$before.handled')"
+		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" | jq -cs '.[0].handled=.[1].handled | .[0]')"
 		save_thread_state
 		echo "run-cycle: the cross-thread step of round $round did not finish; no window of this round is passed" >&2
 		return 1
@@ -1973,8 +1979,8 @@ cross_result() {
 
 finalize_handoffs() {
 	handoff_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	thread_state="$(printf '%s' "$thread_state" | jq -c --argjson ack "$acknowledged_notes" '
-		.notes |= map(. as $note | ([$ack[]|select([.thread,.record,.pointer,.for]==[$note.thread,$note.record,$note.pointer,$note.for])]|first) as $ack
+	thread_state="$(printf '%s\n' "$thread_state" "$acknowledged_notes" | jq -cs '
+		.[1] as $ack | .[0] | .notes |= map(. as $note | ([$ack[]|select([.thread,.record,.pointer,.for]==[$note.thread,$note.record,$note.pointer,$note.for])]|first) as $ack
 			| if $ack==null then . else .ack=$ack end)')" || return 1
 	completed_handoffs="$(printf '%s' "$thread_state" | jq -c '
 		[.notes|group_by([.thread,.for])[]|select(all(.[];.ack!=null))]')" || return 1
@@ -1997,14 +2003,16 @@ finalize_handoffs() {
 $(printf '%s' "$handoff_windows" | jq -c '.windows[]')
 EOF
 		fi
-		thread_state="$(printf '%s' "$thread_state" | jq -c --argjson group "$handoff_group" '
-			.notes|=map(select([.thread,.for]!=[$group[0].thread,$group[0].for]))')" || return 1
+		thread_state="$(printf '%s\n' "$thread_state" "$handoff_group" | jq -cs '
+			.[1] as $group | .[0] | .notes|=map(select([.thread,.for]!=[$group[0].thread,$group[0].for]))')" || return 1
 	done <<EOF
 $(printf '%s' "$completed_handoffs" | jq -c '.[]')
 EOF
 	handoff_waiting="$(printf '%s' "$thread_state" | jq -c '[.notes[]|select(.ack==null)|.thread]|unique')"
-	thread_state="$(printf '%s' "$thread_state" | jq -c --argjson waiting "$handoff_waiting" \
-		--argjson considered "$round_notes" --argjson before "$round_state_before" --arg session "${cross_dir##*/}" --arg at "$handoff_at" '
+	thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" "$handoff_waiting" "$round_notes" |
+		jq -cs --arg session "${cross_dir##*/}" --arg at "$handoff_at" '
+		.[1] as $before | .[2] as $waiting | .[3] as $considered | .[0]
+		|
 		reduce ($considered|map(.thread)|unique[]) as $key (.;
 			if $key|IN($waiting[]) then
 				(if $before.handled|has($key) then .handled[$key]=$before.handled[$key] else del(.handled[$key]) end)
@@ -2014,15 +2022,15 @@ EOF
 			elif .handled|has($key) then del(.failed[$key]) else . end)')" || return 1
 	while IFS= read -r handoff_dir; do
 		[ -n "$handoff_dir" ] || continue
-		jq -c --argjson waiting "$handoff_waiting" '.done|=map(select(.thread|IN($waiting[])|not))' \
-			"$handoff_dir.result.json" >"$handoff_dir.result.json.final" &&
+		printf '%s\n' "$handoff_waiting" | jq -c --slurpfile result "$handoff_dir.result.json" '
+			. as $waiting | $result[0] | .done|=map(select(.thread|IN($waiting[])|not))' >"$handoff_dir.result.json.final" &&
 			chown 0:0 "$handoff_dir.result.json.final" && chmod 0644 "$handoff_dir.result.json.final" &&
 			mv -f "$handoff_dir.result.json.final" "$handoff_dir.result.json" || return 1
 	done <<EOF
 $round_session_dirs
 EOF
-	round_completed="$(done_thread_keys "$pending" | jq --argjson assignments "$assignments" '
-		[.[]|select(IN($assignments[][].thread_key))]|length')" || return 1
+	round_completed="$(printf '%s\n' "$(done_thread_keys "$pending")" "$assignments" | jq -s '
+		.[1] as $assignments | [.[0][]|select(IN($assignments[][].thread_key))]|length')" || return 1
 }
 
 cross_complete_line() {
@@ -2066,9 +2074,8 @@ run_cross_thread() {
 	cycle_log="$(printf '%s' "$cross_rules" | jq -c '.data.cycle_log//null')" || return 1
 	if [ "$round_notes" = '[]' ] && [ "$cycle_log" = null ]; then return 0; fi
 	round_file="$cross_dir.round.json"
-	jq -nc --argjson notes "$round_notes" --argjson threads "$round_outcomes" \
-		--argjson written "$round_written" --argjson cycle_log "$cycle_log" \
-		'{notes:$notes,threads:$threads,written:$written,cycle_log:$cycle_log}' >"$round_file" &&
+	printf '%s\n' "$round_notes" "$round_outcomes" "$round_written" "$cycle_log" | jq -cs \
+		'{notes:.[0],threads:.[1],written:.[2],cycle_log:.[3]}' >"$round_file" &&
 		chown 0:0 "$round_file" && chmod 0644 "$round_file" || return 1
 	if as_agent_user /usr/bin/test -w "$round_file"; then refuse "$AGENT_USER can rewrite $round_file"; fi
 	cross_minutes="$CROSS_MINUTES"
@@ -2079,8 +2086,9 @@ run_cross_thread() {
 	[ "$cross_minutes" -gt 0 ] || return 1
 	cross_attempt=0
 	while [ "$cross_attempt" -lt 2 ]; do
-		printf '%s' "$assignments" | jq -c --argjson pending "$pending" --argjson notes "$round_notes" '
-			{threads:((flatten+[$pending.data.threads[]|select(.thread_key|IN($notes[].thread))])|unique_by(.thread_key)),replay:true}' >"$cross_dir.threads.json" &&
+		printf '%s\n' "$assignments" "$pending" "$round_notes" | jq -cs '
+			.[1] as $pending | .[2] as $notes | .[0]
+			| {threads:((flatten+[$pending.data.threads[]|select(.thread_key|IN($notes[].thread))])|unique_by(.thread_key)),replay:true}' >"$cross_dir.threads.json" &&
 			chown 0:0 "$cross_dir.threads.json" && chmod 0644 "$cross_dir.threads.json" || return 1
 		cross_prompt "$round_file" "$nonce"
 		start_session "$cross_dir" "$cross_minutes" "$prompt" || return 1
@@ -2090,16 +2098,16 @@ run_cross_thread() {
 		check_session_marker "after the cross-thread step"
 		[ -z "$marker_moved" ] || return 1
 		if [ "$status" -eq 0 ]; then
-			acknowledged_notes="$(cross_result "$cross_dir" | jq -c --argjson notes "$round_notes" \
-				--argjson paths "$(record_writes --paths "$cross_dir.events.json")" '
-				def identity: [.thread,.record,.pointer,.for];
+			acknowledged_notes="$(printf '%s\n' "$(cross_result "$cross_dir")" "$round_notes" "$(record_writes --paths "$cross_dir.events.json")" | jq -cs '
+				.[1] as $notes | .[2] as $paths | .[0]
+				| def identity: [.thread,.record,.pointer,.for];
 				def named: . as $entry | any($notes[]; identity==($entry|identity));
 				([.applied[]?|objects|select(named)|select(.record|IN($paths[]))|{thread,record,pointer,disposition:"record"}+(if has("for") then {for} else {} end)]
 				+[.declined[]?|objects|select(named)|select(.reason|IN("nothing-new","not-a-record","already-recorded","unsupported","conflict"))|{thread,record,pointer,reason,disposition:"none"}+(if has("for") then {for} else {} end)])
 				| group_by(identity)|map(select(length==1)|.[0])')" || return 1
 			ack_existing="$(drop_missing_records "$(printf '%s' "$acknowledged_notes" | jq -c '{windows:[{window:"",dispositions:map({record,pointers:[]})}]}')")" || return 1
-			acknowledged_notes="$(printf '%s' "$acknowledged_notes" | jq -c --argjson existing "$ack_existing" '
-				map(select(.record|IN($existing.windows[].dispositions[].record)))')" || return 1
+			acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$ack_existing" | jq -cs '
+				.[1] as $existing | .[0] | map(select(.record|IN($existing.windows[].dispositions[].record)))')" || return 1
 			return 0
 		fi
 		if [ "$cross_attempt" -ne 0 ] || [ "$session_stop" != model ]; then return 1; fi
@@ -2139,7 +2147,7 @@ read_replay_threads() {
 			set -- "$@" "$replay_pointer"
 		done
 		replay_answer="$(ctx "$@")" || return 1
-		replay_entries="$(printf '%s' "$replay_entries" | jq -c --argjson answer "$replay_answer" '.+$answer.data.threads|unique_by(.thread_key)')"
+		replay_entries="$(printf '%s\n' "$replay_entries" "$replay_answer" | jq -cs '.[0]+.[1].data.threads|unique_by(.thread_key)')"
 		replay_offset=$((replay_offset+50))
 	done
 	pending="$(printf '%s' "$replay_entries" | jq -c '{data:{windows:[],threads:map(.+{new_pointers:[],windows:[]})}}')"
@@ -2152,8 +2160,8 @@ release_thread() {
 	released="$(printf '%s' "$pending" | jq -c --arg key "$1" '.data.threads[]|select(.thread_key==$key)')"
 	[ -n "$released" ] || refuse "the pending answer does not list thread $1"
 	released_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	thread_state="$(printf '%s' "$thread_state" | jq -c --argjson t "$released" --arg reason "$2" --arg at "$released_at" '
-		.handled[$t.thread_key]={pointers:$t.new_pointers,windows:$t.windows,outcome:("released:"+$reason),at:$at}
+	thread_state="$(printf '%s\n' "$thread_state" "$released" | jq -cs --arg reason "$2" --arg at "$released_at" '
+		.[1] as $t | .[0] | .handled[$t.thread_key]={pointers:$t.new_pointers,windows:$t.windows,outcome:("released:"+$reason),at:$at}
 		| del(.failed[$t.thread_key]) | .notes|=map(select(.thread!=$t.thread_key))')"
 	released_result="$(printf '%s' "$released" | jq -c --arg reason "$2" '{done:[{thread:.thread_key,dispositions:[{reason:("released:"+$reason),pointers:.new_pointers}]}]}')"
 	write_dispositions threads "$execution" "$(thread_dispositions "$pending" "$released_result")"
