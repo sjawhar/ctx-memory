@@ -26,6 +26,7 @@ const FUNCTIONS: &[&str] = &[
     "prune_thread_state",
     "done_thread_keys",
     "update_thread_state",
+    "drop_stale_notes",
     "merge_thread_notes",
     "report_blocked_threads",
     "write_thread_context",

@@ -1815,13 +1815,36 @@ update_thread_state() {
 			else . end)')"
 }
 
+# A note with for belongs to the delivered version of that pointer: the occurrences (window and
+# stored version, as handled state keeps them) its worker's assignment listed for it, which
+# merge_thread_notes stores on the note. Once the pending answer lists an occurrence of that
+# pointer the note was not emitted for, a later version was delivered and the thread runs again
+# for it, so the note is dropped and named on stderr: only the notes the new version's run emits
+# reach the cross-thread step and the ledger. A note without for has no version and stays.
+drop_stale_notes() {
+	stale_notes="$(printf '%s\n' "$thread_state" "$1" | jq -cs '
+		.[1].data.threads as $threads | [.[0].notes[] | select(has("for")) | . as $note
+			| select(any($threads[]?; .thread_key==$note.thread
+				and any(.delivered[]?; .pointer==$note.for and (IN($note.delivered[]?)|not))))]')" || return 1
+	[ "$stale_notes" != '[]' ] || return 0
+	printf '%s' "$stale_notes" | jq -r '.[] |
+		"run-cycle: thread \(.thread): dropped the note for \(.record) (pointer \(.pointer), for \(.for)), emitted for an earlier version of \(.for); only notes of its current version count"' >&2
+	thread_state="$(printf '%s\n' "$thread_state" "$stale_notes" | jq -cs '
+		.[1] as $stale | .[0] | .notes |= map(select(IN($stale[])|not))')"
+}
+
+# Adds worker result $2's notes to the state, each with its origin windows from assignment $1
+# and, for a note with for, the delivered occurrences of that pointer. A note the state already
+# holds is of the same version (drop_stale_notes removed older ones), so it keeps its
+# acknowledgement and gains the windows.
 merge_thread_notes() {
 	thread_state="$(printf '%s\n' "$thread_state" "$2" | jq -cs --slurpfile assignment "$1" '
 		.[1] as $result | .[0] | reduce $result.notes[] as $note (.;
-			($assignment[0].threads|map(select(.thread_key==$note.thread))|first|.windows) as $windows
+			($assignment[0].threads|map(select(.thread_key==$note.thread))|first) as $origin
 			| ([.notes|to_entries[]|select([.value.thread,.value.record,.value.pointer,.value.for]==[$note.thread,$note.record,$note.pointer,$note.for])|.key]|first) as $index
-			| if $index==null then .notes+=[$note+{windows:$windows}]
-				else .notes[$index].windows=((.notes[$index].windows+$windows)|unique) | del(.notes[$index].ack) end)')"
+			| if $index==null then .notes+=[$note+{windows:$origin.windows}
+					+(if $note|has("for") then {delivered:[$origin.delivered[]?|select(.pointer==$note.for)]} else {} end)]
+				else .notes[$index].windows=((.notes[$index].windows+$origin.windows)|unique) end)')"
 }
 
 report_blocked_threads() {
@@ -1908,6 +1931,7 @@ run_thread_round() {
 	read_marker_before
 	marker_window="$(printf '%s' "$marker_before" | jq -r '.data.marker.window//""')"
 	[ "${replay_mode:-false}" = true ] || prune_thread_state "$marker_window"
+	drop_stale_notes "$pending" || return 1
 	report_blocked_threads
 	round_failed_before="$(printf '%s' "$thread_state" | jq '[.failed[]|select(.count>=2)]|length')"
 	round_state_before="$thread_state"
@@ -1975,7 +1999,7 @@ EOF
 	round_notes="$(printf '%s\n' "$thread_state" "$pending" "$assignment_failures" | jq -cs '
 		.[1] as $threads | .[2] as $failed | .[0]
 		| [.notes[] | select(.ack==null) | select(.thread|IN($threads.data.threads[].thread_key))
-			| select(($failed[.thread].count//0)<2) | del(.windows,.ack)]')"
+			| select(($failed[.thread].count//0)<2) | del(.windows,.ack,.delivered)]')"
 	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
 	if ! run_cross_thread; then
 		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" | jq -cs '.[0].handled=.[1].handled | .[0]')"
