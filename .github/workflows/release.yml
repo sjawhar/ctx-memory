@@ -18,6 +18,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - scripts/rust-version
       - package.json
       - "runner/**"
 
@@ -31,12 +32,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # The toolchain every target builds with. rust-toolchain.toml names the `stable` channel, which
-  # rustup would resolve to whatever is newest; RUSTUP_TOOLCHAIN outranks the file, so each build
-  # uses this version.
-  RUST_VERSION: "1.99.1"
   # rust:1.99.1-alpine3.24, pinned by the digest of its multi-platform index, so the x86_64 and
-  # aarch64 runners each pull their own platform of one image.
+  # aarch64 runners each pull their own platform of one image. Its Rust must be the version
+  # rust-toolchain.toml names, which the linux job checks before it builds; README.md, "The Rust
+  # version", says how to move both.
   RUST_ALPINE: rust@sha256:b1d5dd5a22a09404d3e798c0cf051b689077360374eb505fa5bb93c479693d87
 
 jobs:
@@ -46,6 +45,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      rust: ${{ steps.rust.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,6 +69,13 @@ jobs:
             exit 1
           fi
           printf 'version=%s\n' "$crate" >> "$GITHUB_OUTPUT"
+      # The toolchain every target builds with, from rust-toolchain.toml, the one place it is named.
+      - name: The Rust version rust-toolchain.toml names
+        id: rust
+        run: |
+          rust="$(scripts/rust-version)"
+          printf 'rust=%s\n' "$rust" >> "$GITHUB_OUTPUT"
+          echo "Rust $rust"
 
   ci:
     if: github.event_name == 'push'
@@ -93,10 +100,26 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
+    env:
+      RUST_VERSION: ${{ needs.version.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The image's default toolchain, read outside the checkout so rust-toolchain.toml plays no
+      # part, must be the version the file names. A change that moves the file and not
+      # RUST_ALPINE fails here, on its pull request, rather than build with another compiler.
+      - name: The image's Rust is rust-toolchain.toml's
+        run: |
+          image="$(docker run --rm "$RUST_ALPINE" rustc --version)"
+          read -r _ found _ <<< "$image"
+          if [ "$found" != "$RUST_VERSION" ]; then
+            echo "RUST_ALPINE has $image, but rust-toolchain.toml names $RUST_VERSION: set RUST_ALPINE to the digest of rust:$RUST_VERSION-alpine (README.md, \"The Rust version\")" >&2
+            exit 1
+          fi
+          echo "RUST_ALPINE has $image"
+      # RUSTUP_TOOLCHAIN names the file's version, which the step above checked is the image's own
+      # toolchain, so rustup runs it as it is rather than add the file's lint components to it.
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
@@ -144,12 +167,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          targets: ${{ env.TARGET }}
+      # rustup installs the toolchain rust-toolchain.toml names, and the build below runs it.
+      # --no-self-update keeps the runner's own rustup as it is.
+      - name: Install the Rust of rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "$TARGET"
+          rustup show active-toolchain
+          rustc --version
       - name: Build
-        run: RUSTUP_TOOLCHAIN="$RUST_VERSION" cargo build --release --locked --bin ctx --target "$TARGET"
+        run: cargo build --release --locked --bin ctx --target "$TARGET"
       - name: Check that it runs here
         env:
           VERSION: ${{ needs.version.outputs.version }}

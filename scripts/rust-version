@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# The Rust version this repository builds with, and the check that no workflow names another.
+#
+# Usage: scripts/rust-version
+#            Print the version rust-toolchain.toml names.
+#        scripts/rust-version check [workflow...]
+#            Fail when a workflow names a Rust toolchain other than that version. With no
+#            argument, every workflow in .github/workflows is checked.
+#
+# rust-toolchain.toml is the one place the version is named: rustup reads it for each cargo run in
+# a checkout, ci.yml installs what it names, and release.yml reads it here. A workflow that named a
+# toolchain of its own, a channel or another release, would lint, test or build with a compiler
+# that local runs and the other workflows do not use. README.md, "The Rust version", says how to
+# move to another version.
+#
+# A workflow names a toolchain where it writes one out, in a comment too:
+#   - the tag of a rust image (rust:1.99.1-alpine3.24, rust:latest);
+#   - the value of toolchain, RUSTUP_TOOLCHAIN or RUST_VERSION (toolchain: nightly);
+#   - +<toolchain> after cargo, rustc, rustup, rustdoc or rustfmt, and --toolchain <toolchain>;
+#   - a toolchain on a rustup command line (rustup default 1.98.0);
+#   - the branch of dtolnay/rust-toolchain, whose name is the toolchain it installs when no
+#     toolchain input names one (@stable, or @<commit> # stable).
+# A value read from elsewhere, such as ${{ needs.version.outputs.rust }} or "$RUST_VERSION", names
+# none.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+# The version rust-toolchain.toml names. It must be one release, such as 1.99.1: a channel such as
+# stable moves to each new Rust release by itself.
+version() {
+	local channel
+	channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' "$root/rust-toolchain.toml")"
+	if ! [[ $channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+		echo "rust-version: rust-toolchain.toml must name one Rust release, such as channel = \"1.99.1\", not '$channel'" >&2
+		return 1
+	fi
+	printf '%s\n' "$channel"
+}
+
+# The channel of a toolchain name: stable, beta, nightly or a version, without the date or the
+# host that can follow it (nightly-2026-01-01, 1.99.1-x86_64-unknown-linux-gnu). For a name that
+# is no toolchain, it prints nothing.
+channel_of() {
+	if [[ $1 =~ ^(stable|beta|nightly|[0-9]+\.[0-9]+(\.[0-9]+)?)(-.+)?$ ]]; then
+		printf '%s\n' "${BASH_REMATCH[1]}"
+	fi
+}
+
+# grep, for which exit status 1, no line matched, is a result and not a failure.
+match() {
+	grep "$@" || (($? == 1))
+}
+
+# Each toolchain a workflow names, as <line>:<name>, in the forms the header lists. The searches
+# are joined by && because set -e does not reach into the command substitution that calls this,
+# and a search that failed must fail the check rather than find nothing.
+names() {
+	local file=$1 n text ref comment word
+	local -a words
+	{
+		match -noE '(^|[^[:alnum:]_.-])rust:[[:alnum:]_.-]+' "$file" |
+			sed -E 's/^([0-9]+):.*rust:/\1:/' &&
+			match -noE "(^|[^\$[:alnum:]_{])(toolchain|RUSTUP_TOOLCHAIN|RUST_VERSION)[[:space:]]*[:=][[:space:]]*[\"']?[[:alnum:]_.-]+" "$file" |
+			sed -E "s/^([0-9]+):.*[:=][[:space:]]*[\"']?/\1:/" &&
+			match -noE '(cargo|rustc|rustup|rustdoc|rustfmt)[[:space:]]+\+[[:alnum:]_.-]+|--toolchain[[:space:]=]+[[:alnum:]_.-]+' "$file" |
+			sed -E 's/^([0-9]+):.*[+[:space:]=]/\1:/' &&
+			match -nE '(^|[^[:alnum:]_.-])rustup[[:space:]]' "$file" | while IFS=: read -r n text; do
+			read -ra words <<<"$text"
+			for word in "${words[@]}"; do
+				word=${word//[\"\']/}
+				if [[ -n $(channel_of "$word") ]]; then
+					printf '%s:%s\n' "$n" "$word"
+				fi
+			done
+			done &&
+			match -noE 'dtolnay/rust-toolchain@[[:alnum:]_.-]+([[:space:]]+#[[:space:]]*[[:alnum:]_.-]+)?' "$file" |
+			while IFS=: read -r n text; do
+				ref=${text#*@}
+				ref=${ref%%[[:space:]]*}
+				comment=""
+				if [[ $text == *"#"* ]]; then
+					comment=${text##*#}
+					comment=${comment//[[:space:]]/}
+				fi
+				# A commit pins one branch of the action, and the comment beside it names which.
+				if [[ $ref =~ ^[0-9a-f]{40}$ && -n $comment ]]; then
+					ref=$comment
+				fi
+				if [[ -n $(channel_of "$ref") ]]; then
+					printf '%s:%s\n' "$n" "$ref"
+				fi
+			done
+	} | sort -t: -k1,1n -k2,2 -u
+}
+
+check() {
+	local want file shown found n name mentions=0 wrong=0
+	local -a files
+	want="$(version)"
+	if (($# > 0)); then
+		files=("$@")
+	else
+		shopt -s nullglob
+		files=("$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml)
+		shopt -u nullglob
+	fi
+	# A check that read no workflow has not passed.
+	if ((${#files[@]} == 0)); then
+		echo "rust-version: found no workflow to check in $root/.github/workflows" >&2
+		return 1
+	fi
+	for file in "${files[@]}"; do
+		if [[ ! -f $file ]]; then
+			echo "rust-version: $file is not a file" >&2
+			return 1
+		fi
+		shown=${file#"$root"/}
+		found="$(names "$file")"
+		while IFS=: read -r n name; do
+			[[ -n $n ]] || continue
+			mentions=$((mentions + 1))
+			if [[ $(channel_of "$name") != "$want" ]]; then
+				echo "$shown:$n: names Rust $name, but rust-toolchain.toml names $want" >&2
+				wrong=$((wrong + 1))
+			fi
+		done <<<"$found"
+	done
+	if ((wrong > 0)); then
+		echo "rust-version: $wrong of the $mentions Rust toolchains ${#files[@]} workflows name are not rust-toolchain.toml's $want; read the version from the file instead (README.md, \"The Rust version\")" >&2
+		return 1
+	fi
+	echo "rust-version: ${#files[@]} workflows name no Rust toolchain but rust-toolchain.toml's $want ($mentions named)"
+}
+
+case "${1-}" in
+"") version ;;
+check)
+	shift
+	check "$@"
+	;;
+*)
+	echo "usage: scripts/rust-version [check [workflow...]]" >&2
+	exit 2
+	;;
+esac

@@ -272,6 +272,23 @@ Unknown commands use the same convention: `ctx report ...` runs `ctx-report` fro
 
 Two agent skills ship with the package: [skills/ctx-memory/SKILL.md](skills/ctx-memory/SKILL.md) is the reading and writing protocol, and [skills/ctx-memory-ingest/SKILL.md](skills/ctx-memory-ingest/SKILL.md) is the ingest cycle. The reasoning behind their rules is in [docs/method.md](docs/method.md).
 
+## The Rust version
+
+[`rust-toolchain.toml`](rust-toolchain.toml) is the one place the Rust version is named. rustup reads it for every `cargo` run in a checkout, CI installs what it names, and the release workflow builds every target with it. No workflow names a version of its own: [`scripts/rust-version`](scripts/rust-version) prints the file's version, and `scripts/rust-version check`, which CI runs, fails when a workflow names another. The Linux release builds run inside the `rust` Alpine image that `RUST_ALPINE` in [`.github/workflows/release.yml`](.github/workflows/release.yml) pins by digest, and the release workflow fails when that image's Rust is not the file's version.
+
+To move to another Rust release, change both in one commit:
+
+1. Set `channel` in `rust-toolchain.toml` to the new version, such as `"1.100.1"`.
+2. Set `RUST_ALPINE` to the digest of that version's Alpine image, and the tag in the comment above it to the image's tag:
+
+   ```bash
+   docker buildx imagetools inspect rust:1.100.1-alpine3.24 --format '{{json .Manifest}}' | jq -r .digest
+   ```
+
+3. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; rustup installs the new version for them on first use. Fix what the new compiler finds in the same pull request.
+
+The pull request runs CI and the release builds (`release.yml` runs on a change to `rust-toolchain.toml`), so a version the code does not build with, or an image that is not the file's version, fails before it merges.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
