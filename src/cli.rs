@@ -158,7 +158,8 @@ pub enum Command {
         #[command(subcommand)]
         command: MarkerCommand,
     },
-    /// Resolve citation pointers from the local store.
+    /// Resolve citation pointers from the local store. Exits 1 when a pointer is invalid or
+    /// names no configured source.
     Resolve {
         #[arg(long)]
         thread: bool,
@@ -1297,11 +1298,17 @@ fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], thread: bool) -> Resu
         results: resolve::resolve(run.context, pointers, thread)?,
     };
     let source_errors = payload.results.iter().any(|result| result.source_error);
+    let unresolvable = payload
+        .results
+        .iter()
+        .any(|result| result.pointer.is_none());
     run.emit("resolve", &payload, |payload, out| {
         resolve::print_resolved(&payload.results, out)
     })?;
     Ok(if source_errors {
         Outcome::SourceErrors
+    } else if unresolvable {
+        Outcome::StructuralDefects
     } else {
         Outcome::Pass
     })

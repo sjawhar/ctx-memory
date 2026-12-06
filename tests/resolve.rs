@@ -469,6 +469,35 @@ fn a_read_never_writes_the_shared_data_directory() -> Result<()> {
     Ok(())
 }
 
+/// A pointer no configured source can own is a caller's mistake, and the exit says so; a
+/// stored one still exits 0.
+#[test]
+fn resolve_exits_one_for_an_unresolvable_pointer_and_zero_for_a_stored_one() -> Result<()> {
+    let root = scratch("resolve-exit")?;
+    let tree = tree(&root, "the first text")?;
+    let state = root.join("state");
+    sources(&root)?;
+    window(
+        &root,
+        "20261025T120000Z-0000",
+        "2026-10-25T12:00:00Z",
+        "the first text",
+    )?;
+    let stored = resolve(&tree, &state, "echo:C0EXAMPLE01/1", true)?;
+    let invalid = resolve(&tree, &state, "not-a-pointer", true)?;
+    remove_scratch(&root)?;
+    assert_eq!(stored.status.code(), Some(0));
+    assert_eq!(invalid.status.code(), Some(1));
+    let printed: Value = serde_json::from_slice(&invalid.stdout)?;
+    assert_eq!(
+        printed
+            .pointer("/data/results/0/error")
+            .and_then(Value::as_str),
+        Some("invalid or unregistered pointer")
+    );
+    Ok(())
+}
+
 /// A message whose text would drive a terminal: it sets the window title (`OSC 0`, ended by
 /// `BEL`), clears the screen (`CSI 2J`), returns the carriage and backs over a character, and
 /// starts a sequence with the one-character C1 `CSI` (U+009B). Written with JSON escapes, as a
