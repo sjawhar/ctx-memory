@@ -701,3 +701,146 @@ fn an_older_meet_copy_does_not_hide_a_newer_feed_revision() -> Result<()> {
 fn an_older_meet_copy_does_not_hide_a_newer_listing_revision() -> Result<()> {
     assert_older_meet_copy_does_not_hide_a_newer_revision(true)
 }
+
+#[test]
+fn a_newer_in_window_revision_replaces_older_cross_stream_coverage() -> Result<()> {
+    for (listing, newest_on_user) in [(false, false), (true, false), (false, true), (true, true)] {
+        let older = document_in_at(
+            "doc-revised",
+            "Earlier notes",
+            DRIVE,
+            "2026-10-25T16:30:00Z",
+        );
+        let newer = document_in_at(
+            "doc-revised",
+            "Revised notes",
+            DRIVE,
+            "2026-10-25T17:30:00Z",
+        );
+        let api = FakeDriveApi {
+            changes: Changes {
+                files: vec![document_in_at(
+                    "doc-revised",
+                    "Latest user notes",
+                    DRIVE,
+                    "2026-10-25T17:45:00Z",
+                )],
+                next_page_token: "user-next".to_owned(),
+                more: false,
+            },
+            start_page_token: "shared-start".to_owned(),
+            files: vec![
+                (
+                    "name =".to_owned(),
+                    vec![json!({
+                        "id": "meet-root", "mimeType": "application/vnd.google-apps.folder"
+                    })],
+                ),
+                ("'meet-root' in parents".to_owned(), vec![older]),
+            ],
+            drive_files: vec![(
+                DRIVE.to_owned(),
+                "modifiedTime >".to_owned(),
+                vec![newer.clone()],
+            )],
+            pages: BTreeMap::from([(
+                format!("drive={DRIVE} tok-5"),
+                Changes {
+                    files: vec![newer],
+                    next_page_token: "tok-6".to_owned(),
+                    more: false,
+                },
+            )]),
+            exports: BTreeMap::from([("doc-revised".to_owned(), ("the notes".to_owned(), false))]),
+            ..FakeDriveApi::default()
+        };
+        let cursor = stream();
+        let mut request = request(
+            json!({"changes": newest_on_user, "shared_drives": [DRIVE]}),
+            (!listing).then_some((cursor.as_str(), "tok-5@2026-10-25T16:00:00Z")),
+        )?;
+        request.cursors.insert(
+            STREAM_CHANGES.to_owned(),
+            "user-old@2026-10-25T16:00:00Z".to_owned(),
+        );
+        let messages = run_fetch(&api, &request)?;
+        let stored = records(&messages);
+        let [record] = stored.as_slice() else {
+            bail!("one latest revision must be stored, not {messages:?}");
+        };
+        let (title, owner, modified) = if newest_on_user {
+            ("Latest user notes", STREAM_CHANGES, "2026-10-25T17:45:00Z")
+        } else {
+            ("Revised notes", cursor.as_str(), "2026-10-25T17:30:00Z")
+        };
+        assert_eq!(record.title.as_deref(), Some(title), "{messages:?}");
+        assert_eq!(record.stream, owner);
+        assert_eq!(record.raw.get("modifiedTime"), Some(&json!(modified)));
+        assert!(!record.context);
+        let token = if listing { "shared-start" } else { "tok-6" };
+        assert_eq!(
+            stream_cursor(&messages, &cursor),
+            Some(format!("{token}@2026-10-25T18:00:00Z"))
+        );
+        if newest_on_user {
+            assert_eq!(
+                stream_cursor(&messages, STREAM_CHANGES).as_deref(),
+                Some("user-next@2026-10-25T18:00:00Z")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn after_window_context_does_not_replace_a_stored_in_window_revision() -> Result<()> {
+    let api = FakeDriveApi {
+        files: vec![
+            (
+                "name =".to_owned(),
+                vec![json!({"id": "meet-root", "mimeType": "application/vnd.google-apps.folder"})],
+            ),
+            (
+                "'meet-root' in parents".to_owned(),
+                vec![json!({"id": "meeting", "mimeType": "application/vnd.google-apps.folder"})],
+            ),
+            (
+                "'meeting' in parents".to_owned(),
+                vec![document_in_at(
+                    "doc-revised",
+                    "Later context",
+                    DRIVE,
+                    "2026-10-25T18:30:00Z",
+                )],
+            ),
+        ],
+        pages: BTreeMap::from([(
+            format!("drive={DRIVE} tok-5"),
+            Changes {
+                files: vec![document_in("doc-revised", "Window notes", DRIVE)],
+                next_page_token: "tok-6".to_owned(),
+                more: false,
+            },
+        )]),
+        exports: BTreeMap::from([("doc-revised".to_owned(), ("the notes".to_owned(), false))]),
+        ..FakeDriveApi::default()
+    };
+    let cursor = stream();
+    let request = request(
+        json!({"changes": false, "shared_drives": [DRIVE]}),
+        Some((&cursor, "tok-5@2026-10-25T16:00:00Z")),
+    )?;
+    let messages = run_fetch(&api, &request)?;
+    let stored = records(&messages);
+    let [record] = stored.as_slice() else {
+        bail!("one in-window copy must be stored: {messages:?}");
+    };
+    assert_eq!(record.title.as_deref(), Some("Window notes"));
+    assert_eq!(record.stream, cursor);
+    assert!(!record.context);
+    assert_eq!(
+        stream_cursor(&messages, &cursor).as_deref(),
+        Some("tok-6@2026-10-25T18:00:00Z")
+    );
+    Ok(())
+}

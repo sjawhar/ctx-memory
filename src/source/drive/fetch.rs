@@ -1,7 +1,7 @@
 //! Drive feed and backfill fetching.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -96,15 +96,13 @@ struct Collected {
 const PEOPLE_FIELDS: [&str; 4] = ["owners", "lastModifyingUser", "sharingUser", "permissions"];
 
 impl Collected {
-    /// The ids of the files this stream stored for the window, which another stream then
-    /// leaves to it. A context record is not one of them: its file changed after the window
-    /// ended, so no window stores that change yet, and a feed that names the change must hold
-    /// its cursor at it rather than take this record for the whole file.
-    fn stored_file_ids(&self) -> impl Iterator<Item = &str> {
+    /// The files and revisions this stream stored for the window. A context record does not
+    /// cover a change: a feed that names it must still hold its cursor.
+    fn stored_files(&self) -> impl Iterator<Item = (&str, &Record)> {
         self.records
             .iter()
             .filter(|record| !record.context)
-            .filter_map(|record| record.pointer.split_once(':').map(|(_, id)| id))
+            .filter_map(|record| record.pointer.split_once(':').map(|(_, id)| (id, record)))
     }
 
     /// Reads `file` into a record of `stream` and keeps it, with the warnings reading it raised,
@@ -260,13 +258,13 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
-    let meet = config.meet.then(|| collect_meet(request, config, api));
+    let mut meet = config.meet.then(|| collect_meet(request, config, api));
     let mut covered = meet
         .iter()
         .filter_map(|collected| collected.as_ref().ok())
-        .flat_map(Collected::stored_file_ids)
-        .collect::<BTreeSet<_>>();
-    let shared = config
+        .flat_map(Collected::stored_files)
+        .collect::<BTreeMap<_, _>>();
+    let mut shared = config
         .shared_drives
         .iter()
         .map(|drive| {
@@ -279,13 +277,20 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
         shared
             .iter()
             .filter_map(|(_, collected)| collected.as_ref().ok())
-            .flat_map(Collected::stored_file_ids),
+            .flat_map(Collected::stored_files),
     );
-    if config.changes {
-        let feed = Feed::user();
-        let collected = collect_changes(request, config, api, &covered, &feed);
+    let mut user = config
+        .changes
+        .then(|| collect_changes(request, config, api, &covered, &Feed::user()));
+    keep_latest_revisions(
+        meet.iter_mut()
+            .chain(shared.iter_mut().map(|(_, collected)| collected))
+            .chain(user.iter_mut())
+            .filter_map(|collected| collected.as_mut().ok()),
+    );
+    if let Some(collected) = user {
         super::emit_stream(
-            &feed.stream,
+            STREAM_CHANGES,
             collected.map(|c| (c.warnings, c.records, c.cursor)),
             sink,
         )?;
@@ -305,6 +310,37 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
         )?;
     }
     Ok(())
+}
+
+/// Keeps one revision per file, preferring in-window content to context, then newer dates.
+fn keep_latest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected>) {
+    let mut collections = collections.collect::<Vec<_>>();
+    let mut keep = Vec::new();
+    {
+        let mut latest = BTreeMap::<&str, ((bool, DateTime<Utc>), usize)>::new();
+        for record in collections.iter().flat_map(|collected| &collected.records) {
+            let index = keep.len();
+            keep.push(true);
+            let rank = (!record.context, record.ts);
+            if let Some((previous_rank, previous)) = latest.get_mut(record.pointer.as_str()) {
+                if rank > *previous_rank {
+                    if let Some(previous) = keep.get_mut(*previous) {
+                        *previous = false;
+                    }
+                    *previous_rank = rank;
+                    *previous = index;
+                } else if let Some(current) = keep.last_mut() {
+                    *current = false;
+                }
+            } else {
+                latest.insert(&record.pointer, (rank, index));
+            }
+        }
+    }
+    let mut keep = keep.into_iter();
+    for collected in &mut collections {
+        collected.records.retain(|_| keep.next() == Some(true));
+    }
 }
 
 /// Which body of files one changes stream reads, and the stream it is read on: the user's own
@@ -334,10 +370,11 @@ impl<'a> Feed<'a> {
     }
 }
 
-fn is_covered(file: &Value, covered: &BTreeSet<&str>) -> bool {
+fn is_covered(file: &Value, covered: &BTreeMap<&str, &Record>) -> bool {
     file.get("id")
         .and_then(Value::as_str)
-        .is_some_and(|id| covered.contains(id))
+        .and_then(|id| covered.get(id))
+        .is_some_and(|record| record.raw.get("modifiedTime") == file.get("modifiedTime"))
 }
 
 /// Follows the feed's changes when its cursor is a changes token, or lists by time when it
@@ -346,7 +383,7 @@ fn collect_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<&str>,
+    covered: &BTreeMap<&str, &Record>,
     feed: &Feed<'_>,
 ) -> Result<Collected> {
     let Some(cursor) = request.cursors.get(&*feed.stream).map(String::as_str) else {
@@ -411,7 +448,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<&str>,
+    covered: &BTreeMap<&str, &Record>,
     feed: &Feed<'_>,
     token: &str,
     stored_through: Option<DateTime<Utc>>,
@@ -492,7 +529,7 @@ fn list_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<&str>,
+    covered: &BTreeMap<&str, &Record>,
     feed: &Feed<'_>,
     start: DateTime<Utc>,
     carried: Option<&str>,
