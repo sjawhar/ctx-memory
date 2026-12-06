@@ -120,6 +120,72 @@ fn fetches_issues_prs_comments_reviews_and_default_branch_commits() -> Result<()
     Ok(())
 }
 
+/// The rule drops every commit, so a source under it reads none: no head, no history and no
+/// comparison, and the cursor names no head. Control: the same run without `person_login`
+/// reads the head and stores the commit.
+#[test]
+fn commits_are_not_read_while_the_rule_is_on() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "tasks");
+    let merge = commit("d56570d1234567", "2026-10-25T09:00:00Z");
+    let read_once = |ruled: bool| -> Result<(FakeGithub, SourceOutcome)> {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        fake.page(
+            &issues_url(&base, &subject, SINCE),
+            page(vec![issue(1, "2026-10-25T10:00:00Z")]),
+        );
+        fake.page(
+            &issue_comments_url(&base, &subject, 1),
+            page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+        );
+        branch_at(&fake, &subject, &merge);
+        fake.page(
+            &commits_url(&base, &subject, "d56570d1234567", SINCE),
+            page(vec![merge.clone()]),
+        );
+        let configured = GithubConfig {
+            person_login: ruled.then(|| "example-person".to_owned()),
+            ..config(vec![1], 600, 2000)
+        };
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+        let outcome = run(&fake, &request, &configured)?;
+        Ok((fake, outcome))
+    };
+    let (ruled, under_rule) = read_once(true)?;
+    let (unruled, without_rule) = read_once(false)?;
+
+    let commit_urls = |fake: &FakeGithub| -> Vec<String> {
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|url| {
+                *url == &head_url(&base, &subject)
+                    || url.contains("/commits")
+                    || url.contains("/compare/")
+            })
+            .cloned()
+            .collect()
+    };
+    assert_eq!(commit_urls(&ruled), Vec::<String>::new());
+    assert!(
+        pointers(&under_rule)
+            .iter()
+            .all(|pointer| !pointer.contains('@')),
+        "{:?}",
+        pointers(&under_rule)
+    );
+    assert_eq!(
+        cursor_of(&under_rule, &stream_id(&subject))?.as_deref(),
+        Some(WINDOW_END)
+    );
+    assert!(commit_urls(&unruled).contains(&head_url(&base, &subject)));
+    assert!(pointers(&without_rule).contains("github:example-org/tasks@d56570d1234567"));
+    Ok(())
+}
+
 #[test]
 fn stops_at_request_budget_and_names_only_what_it_finished() -> Result<()> {
     let base = api_base();

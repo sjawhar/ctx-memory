@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 
 use crate::api::github::{GithubClient, Listing, Page, Repo};
 use crate::credentials;
+use crate::eligibility::People;
 use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
@@ -47,6 +48,8 @@ pub(super) const EXCLUDE_REPOSITORY_IDS_ENV: &str = "CTX_GITHUB_EXCLUDE_REPOSITO
 const DEFAULT_REQUEST_BUDGET: u32 = 600;
 /// A run stops reading an installation once GitHub reports its `core` rate limit under this.
 const DEFAULT_RATE_FLOOR: u32 = 2000;
+/// How many GraphQL fact queries one run may send under the eligibility rule.
+const DEFAULT_FACTS_QUERIES: u32 = 60;
 /// How many repositories one pre-pass query asks about.
 const ACTIVITY_BATCH: usize = 50;
 /// What the pre-pass asks about each repository: the newest change to an issue, to a pull
@@ -156,12 +159,37 @@ struct GithubConfig {
     /// The person whose work the eligibility rule keeps ([`crate::eligibility`]); the rule is
     /// off while it is unset.
     #[serde(default)]
-    #[allow(dead_code)]
     person_login: Option<String>,
     /// Logins that are agents, `*` standing for any run of characters.
     #[serde(default)]
-    #[allow(dead_code)]
     agent_logins: Vec<String>,
+    /// GraphQL fact queries one run may send under the eligibility rule.
+    #[serde(default = "default_facts_queries")]
+    facts_query_budget: u32,
+}
+
+/// What the source does under the eligibility rule: whose review requests and assignments it
+/// reads, and how many fact queries one run may send for them.
+pub(super) struct SourceRule {
+    #[allow(dead_code)]
+    pub(super) people: People,
+    #[allow(dead_code)]
+    pub(super) facts_query_budget: u32,
+}
+
+impl GithubConfig {
+    /// The eligibility rule this source runs under, when `person_login` names a person.
+    fn rule(&self) -> Result<Option<SourceRule>> {
+        self.person_login
+            .as_deref()
+            .map(|person| {
+                Ok(SourceRule {
+                    people: People::new(person, &self.agent_logins)?,
+                    facts_query_budget: self.facts_query_budget,
+                })
+            })
+            .transpose()
+    }
 }
 
 const fn default_budget() -> u32 {
@@ -170,6 +198,10 @@ const fn default_budget() -> u32 {
 
 const fn default_floor() -> u32 {
     DEFAULT_RATE_FLOOR
+}
+
+const fn default_facts_queries() -> u32 {
+    DEFAULT_FACTS_QUERIES
 }
 
 fn parse_config(value: &Value) -> Result<GithubConfig> {
@@ -181,6 +213,7 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
             exclude_repository_ids: Vec::new(),
             person_login: None,
             agent_logins: Vec::new(),
+            facts_query_budget: DEFAULT_FACTS_QUERIES,
         });
     }
     serde_json::from_value(value.clone()).context("parsing GitHub source configuration")
@@ -394,6 +427,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     }
     let unchanged = unchanged_repositories(&repos, request, &state, api, sink)?;
     let exclusion = Exclusion::new(&request.exclude)?;
+    let rule = config.rule()?;
     let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every repository in turn rather than the same ones first on every run. A
@@ -438,7 +472,15 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
                 .inspect(|()| reading = Some(*installation))
         };
         let collected = fresh.and_then(|()| {
-            collect_repo(*installation, repo, request, &exclusion, &mut governor, api)
+            collect_repo(
+                *installation,
+                repo,
+                request,
+                &exclusion,
+                rule.as_ref(),
+                &mut governor,
+                api,
+            )
         });
         match &collected {
             Ok(collected) if collected.stop.is_none() && collected.held == 0 => {

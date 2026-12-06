@@ -1,7 +1,7 @@
 //! GitHub API item conversion and URL construction.
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::api::client;
 use crate::api::github::Repo;
@@ -32,6 +32,8 @@ struct Parts {
     title: Option<String>,
     url: Option<String>,
     text: String,
+    /// What the eligibility rule judges by beyond the record's own fields.
+    raw: Value,
 }
 
 fn record(parts: Parts, repo: &Repo) -> Record {
@@ -48,7 +50,7 @@ fn record(parts: Parts, repo: &Repo) -> Record {
         text: parts.text,
         aliases: Vec::new(),
         context: false,
-        raw: Value::Null,
+        raw: parts.raw,
     }
 }
 
@@ -77,6 +79,19 @@ pub(super) fn issue_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) 
             title: str_field(item, "title"),
             url: str_field(item, "html_url"),
             text: body_text(item),
+            raw: json!({
+                "author_type": author_type(item),
+                "state": item.get("state").cloned().unwrap_or(Value::Null),
+                "assignees": item
+                    .get("assignees")
+                    .and_then(Value::as_array)
+                    .map_or_else(Vec::new, |assignees| {
+                        assignees
+                            .iter()
+                            .filter_map(|assignee| assignee.get("login").and_then(Value::as_str))
+                            .collect()
+                    }),
+            }),
         },
         repo,
     )))
@@ -107,6 +122,7 @@ pub(super) fn comment_built(
             title: None,
             url: str_field(item, "html_url"),
             text: body_text(item),
+            raw: json!({"author_type": author_type(item)}),
         },
         repo,
     )))
@@ -137,6 +153,7 @@ pub(super) fn review_built(
             title: None,
             url: str_field(item, "html_url"),
             text: body_text(item),
+            raw: json!({"author_type": author_type(item)}),
         },
         repo,
     )))
@@ -170,6 +187,7 @@ pub(super) fn review_comment_built(
             title: None,
             url: str_field(item, "html_url"),
             text: body_text(item),
+            raw: json!({"author_type": author_type(item)}),
         },
         repo,
     )))
@@ -201,6 +219,7 @@ pub(super) fn commit_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>)
             title: None,
             url: str_field(item, "html_url"),
             text: message,
+            raw: Value::Null,
         },
         repo,
     )))
@@ -246,6 +265,15 @@ fn author_login(item: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|login| !login.is_empty())
         .map(str::to_owned)
+}
+
+/// GitHub's kind of the account that wrote an item (`User`, `Bot`, …), or `null`.
+fn author_type(item: &Value) -> Value {
+    item.get("user")
+        .and_then(|user| user.get("type"))
+        .filter(|kind| kind.is_string())
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// A commit's author: the GitHub account, or the name git recorded.

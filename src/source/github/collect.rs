@@ -17,7 +17,7 @@ use super::records::{
     issue_built, issue_comments_url, issues_url, item_time, pull_review_comments_url,
     pull_reviews_url, review_built, review_comment_built, stream_id, Built, PAGE_SIZE,
 };
-use super::{FetchRequest, GithubApi};
+use super::{FetchRequest, GithubApi, SourceRule};
 
 /// One stream's records, warnings, and the cursor that follows them.
 pub(super) struct Collected {
@@ -33,12 +33,13 @@ pub(super) struct Collected {
 /// and pull request with their follow-ups (`github:<owner>/<repo>#…`), or every commit
 /// (`github:<owner>/<repo>@…`) — is not read at all: the fetch would drop all of it, and a
 /// repository whose agents commit thousands of times an hour would spend the run's budget on
-/// it.
+/// it. Under the eligibility rule no commit is read either, since the rule drops every one.
 pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     installation: u64,
     repo: &Repo,
     request: &FetchRequest,
     exclusion: &Exclusion,
+    rule: Option<&SourceRule>,
     governor: &mut Governor,
     api: &C,
 ) -> Result<Collected> {
@@ -125,7 +126,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
 
     // Phase three: the default branch's commits, once every issue is stored.
     let held_before_commits = collected.held;
-    let commits = if exclusion.covers(&format!("{stream}@")) {
+    let commits = if rule.is_some() || exclusion.covers(&format!("{stream}@")) {
         Commits::default()
     } else {
         read_commits(&base, repo, &position, window_end, &mut reader)?
