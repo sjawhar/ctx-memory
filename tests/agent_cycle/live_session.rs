@@ -12,16 +12,17 @@ use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::fixtures::{
-    remove_scratch, repo, runner, scratch, write_executable, EXAMPLE_MODEL, EXAMPLE_MODEL_ID,
+    remove_scratch, repo, runner, runner_code, scratch, write_executable, EXAMPLE_MODEL,
+    EXAMPLE_MODEL_ID,
 };
 use crate::job_log::{field_at, is_refusal, lines_of, summarized, tool_line};
 use crate::outcome::{disposed, runner_verdict, Attempt, TIME_LIMIT};
 use crate::policy::{maintenance_prompt, pass_complete_line};
 
-/// The arguments `run-cycle.sh` starts omp with, read from the script itself so this test
-/// cannot drift from it, with the container's paths replaced by this machine's.
+/// The arguments the runner starts omp with, read from its code so this test cannot drift from it,
+/// with the container's paths replaced by this machine's.
 fn cycle_omp_arguments(policy: &Path, session_dir: &Path, prompt: &str) -> Result<Vec<String>> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let mut block = String::new();
     let mut started = false;
     for line in script.lines().map(str::trim) {

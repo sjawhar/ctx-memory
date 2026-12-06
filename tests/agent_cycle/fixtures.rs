@@ -60,26 +60,64 @@ pub(super) fn install_runner(dir: &Path, script: &str) -> Result<()> {
     Ok(())
 }
 
-/// The shell function `name` of `runner/run-cycle.sh`, from its `name() {` line to the first line
-/// that is `}`, so a test can run the script's own code with `sh`.
-pub(super) fn script_function(name: &str) -> Result<String> {
-    let script = runner("run-cycle.sh")?;
-    let opening = format!("{name}() {{");
-    let mut function = Vec::new();
-    for line in script
-        .lines()
-        .skip_while(|line| !line.starts_with(&opening))
-    {
-        function.push(line);
-        if line == "}" {
-            break;
+/// The runner's shell code, each file as `(name, text)`: `run-cycle.sh`, then each shell file of
+/// its library (`lib/<name>.sh`) in the order `RUNNER_LIBRARY` names them.
+pub(super) fn runner_scripts() -> Result<Vec<(String, String)>> {
+    let mut scripts = vec![("run-cycle.sh".to_owned(), runner("run-cycle.sh")?)];
+    for name in runner_library()? {
+        if name.ends_with(".sh") {
+            let text = runner(&format!("lib/{name}"))?;
+            scripts.push((format!("lib/{name}"), text));
         }
     }
+    Ok(scripts)
+}
+
+/// The whole of the runner's shell code, `run-cycle.sh` and its library's shell files one after
+/// the other, for a test that reads what the runner does from its text.
+pub(super) fn runner_code() -> Result<String> {
+    Ok(runner_scripts()?
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// The shell function `name` of the runner (`run-cycle.sh` or a shell file of its library), from
+/// its `name() {` line to the first line that is `}`, so a test can run the script's own code with
+/// `sh`. A name the runner defines in more than one place is an error.
+pub(super) fn script_function(name: &str) -> Result<String> {
+    let opening = format!("{name}() {{");
+    let mut found = Vec::new();
+    for (file, script) in runner_scripts()? {
+        let mut function = Vec::new();
+        for line in script
+            .lines()
+            .skip_while(|line| !line.starts_with(&opening))
+        {
+            function.push(line);
+            if line == "}" {
+                break;
+            }
+        }
+        if function.is_empty() {
+            continue;
+        }
+        ensure!(
+            function.last() == Some(&"}"),
+            "{file}'s {name} function does not end"
+        );
+        found.push((file, function.join("\n")));
+    }
     ensure!(
-        function.last() == Some(&"}"),
-        "run-cycle.sh has no {name} function"
+        found.len() <= 1,
+        "the runner defines {name} in {:?}",
+        found.iter().map(|(file, _)| file).collect::<Vec<_>>()
     );
-    Ok(function.join("\n"))
+    found
+        .pop()
+        .map(|(_, function)| function)
+        .with_context(|| format!("the runner has no {name} function"))
 }
 
 /// The maintenance passes `runner/run-cycle.sh` runs, as its `MAINTENANCE_PASSES` names them.

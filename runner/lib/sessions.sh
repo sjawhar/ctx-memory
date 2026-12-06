@@ -1,0 +1,453 @@
+# shellcheck shell=sh disable=SC2154
+# The ingest runner's session lifecycle, which run-cycle.sh sources from the directory lib beside
+# it after its checks: starting an omp session as the session's user, following its event stream
+# into the job log, waiting for it, judging how it ended, sealing its transcript back to root, and
+# passing a termination signal to every session still running. It reads the settings the
+# entrypoint checked (AGENT_USER, agent_group, runner_root, CTX_MODEL, CTX_DATA_DIR) and keeps the
+# sessions it started in running_sessions, running_summaries and opened_sessions. A check of this
+# file alone cannot see the entrypoint's assignments, so it leaves SC2154 out.
+
+# Gives transcript directory $1 back to root, closed to writes, and moves into it the capture of
+# its session's stdout that run_session left beside it, $1.events.json: omp's full event stream,
+# which the job log holds only in summary. The capture becomes events.jsonl in the directory, or
+# events.<n>.jsonl when an earlier attempt of the same execution left one there. It is moved, not
+# written, and only once the directory is root's, so nothing the session left at that name is
+# written through. A capture that cannot be moved stays beside the directory, root's, and fails
+# the seal like a directory that cannot be sealed; a later run moves it (below).
+seal_session() {
+	if ! { chown -R 0:0 "$1" && chmod -R go-w "$1"; }; then
+		return 1
+	fi
+	[ -e "$1.events.json" ] || return 0
+	kept="$1/events.jsonl"
+	kept_count=1
+	while [ -e "$kept" ] || [ -L "$kept" ]; do
+		kept="$1/events.$kept_count.jsonl"
+		kept_count=$((kept_count + 1))
+	done
+	if ! mv -- "$1.events.json" "$kept"; then
+		echo "run-cycle: could not move $1.events.json into $1; it stays beside it" >&2
+		return 1
+	fi
+}
+
+# Whether transcript directory $1 belongs to a session that may still run: its root-owned start
+# stamp is younger than the windows-mode time limit, the entrypoint's SESSION_MINUTES.
+session_is_live() {
+	# shellcheck disable=SC2153
+	[ -f "$1/.started" ] && [ ! -L "$1/.started" ] &&
+		[ -n "$(find "$1/.started" -maxdepth 0 -type f -user 0 -mmin "-$SESSION_MINUTES" -print)" ]
+}
+
+# The termination trap, which the first start_session installs. It records that the run must
+# stop, also when no session runs, and every later session start checks that record: no thread
+# worker, cross-thread session or fresh session of a cycle or pass starts after the signal, and a
+# thread run starts no further context read or round. It also passes the signal to every running
+# session. Before the first session no trap is set, and the signal ends the script itself.
+terminate_sessions() {
+	# Read by the run's later steps in the entrypoint and threads.sh.
+	# shellcheck disable=SC2034
+	run_terminated=1
+	while read -r terminating_pid terminating_dir; do
+		[ -n "$terminating_pid" ] || continue
+		: >"$terminating_dir.terminated"
+		kill -TERM "$terminating_pid" 2>/dev/null || :
+	done <<EOF
+${running_sessions-}
+EOF
+}
+
+seal_opened_sessions() {
+	terminate_sessions
+	[ -z "${running_sessions-}" ] || wait_sessions
+	seal_failed=0
+	while IFS= read -r opened_dir; do
+		[ -n "$opened_dir" ] || continue
+		if ! seal_session "$opened_dir"; then
+			echo "run-cycle: could not seal $opened_dir" >&2
+			seal_failed=1
+		fi
+	done <<EOF
+${opened_sessions-}
+EOF
+	[ "$seal_failed" -eq 0 ]
+}
+
+# The class of a model turn that ended in an error, as a jq definition: `error_class` reads a message
+# omp wrote and answers one word of a fixed list, so the job log can say why the model stopped
+# without holding the error's prose, which can quote the request. A status omp recorded decides
+# first: 529 overloaded, 429 rate_limited, 408 and 504 timeout, another 5xx server_error, another
+# 4xx other (a request the provider rejected, which fails the same way again). Without one, the
+# first class whose words the error message holds, in this order: overloaded (overloaded, 529,
+# capacity), rate_limited (rate limit, too many requests, 429), timeout (timed out, timeout,
+# deadline exceeded, stream stall), connection (a reset, refused or closed socket or connection, a
+# network failure, a stream that ended early), server_error (a 5xx code, a server, internal or API
+# error, an unavailable service, a bad gateway); else other. summarize_events and the retry's
+# `run-cycle:` line both use it.
+error_class_def() {
+	# The text is a jq program, whose $names are jq's, not the shell's.
+	# shellcheck disable=SC2016
+	printf '%s\n' '
+		def error_class:
+			(.errorStatus | if type == "number" then . else null end) as $status
+			| (.errorMessage | if type == "string" then . else "" end) as $text
+			| if $status == 529 then "overloaded"
+			elif $status == 429 then "rate_limited"
+			elif $status == 408 or $status == 504 then "timeout"
+			elif $status != null and $status >= 500 and $status < 600 then "server_error"
+			elif $status != null and $status >= 400 and $status < 500 then "other"
+			elif ($text | test("overloaded|\\b529\\b|capacity"; "i")) then "overloaded"
+			elif ($text | test("rate.?limit|too many requests|\\b429\\b"; "i")) then "rate_limited"
+			elif ($text | test("timed? ?out|timeout|deadline exceeded|stream stall"; "i")) then "timeout"
+			elif ($text | test("econnreset|econnrefused|epipe|socket|connection|network|fetch failed|other side closed|hang up|stream ended before|terminated"; "i")) then "connection"
+			elif ($text | test("\\b5[0-9][0-9]\\b|server.?error|internal.?error|api_error|service.?unavailable|bad gateway"; "i")) then "server_error"
+			else "other" end;'
+}
+
+# The job log's lines, from omp's event stream on standard input: one line of JSON for each event
+# it reports, written as that event arrives (docs/deployment.md, "What the job log holds").
+#   - A tool call, when it ends: "type":"tool_call", the tool, the ctx subcommand and the record
+#     paths it names, how it ended ("result": ok, refused with the kinds of the findings that
+#     refused it, exit-<code>, timeout, denied, error, or unfinished for a call still open when the
+#     stream ends) and how long it took.
+#   - A model turn, when the model's message ends: "type":"message_end", as omp names the event, so
+#     a log query or alert that read omp's own events still matches, with the stop reason, the
+#     error's status and id, the error's class for a turn that ended in an error other than a
+#     refusal (error_class_def), the type and category of the provider's stop details (a refusal's
+#     among them), the number of tool calls it asked for and its token use.
+# No line holds a record's text, a quote, a search query, an error's or a refusal's prose, or
+# anything a message or a tool's output said. Only fields of a fixed shape are copied: a record path
+# where a command takes one (the record tools' paths, and the arguments of `ctx record show` and
+# `ctx cite verify` when the whole command is that one simple command of plain words; anything
+# more, an operator, a comment, a heredoc or a quoted piece of a word, withholds them all) and only
+# in a record path's shape, a read's path only under CTX_DATA_DIR or skill://,
+# a refused write by the kinds of its findings in the server's own vocabulary (a finding's detail
+# can quote the record; an unknown kind reads "other"), names and numbers. A line lists at most 50
+# paths and 50 kinds, counting the rest, so it stays under about 17 KB, far under the about 100 KB
+# at which Cloud Logging stops reading a line as JSON. An event the program cannot read is passed
+# over.
+summarize_events() {
+	jq -nRc --unbuffered --arg session "${1-${CTX_SESSION-}}" --arg data "${CTX_DATA_DIR-}" "$(error_class_def)"'
+		def name_shaped: type == "string" and test("^[A-Za-z][A-Za-z0-9_-]{0,63}$");
+		def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
+		def shown: if record_path then . else "(withheld)" end;
+		def listed($name; $limit): length as $all
+			| {($name): .[:$limit]} + (if $all > $limit then {($name + "_omitted"): ($all - $limit)} else {} end);
+		def read_path: if . == null then null
+			elif type == "string" and test("^[A-Za-z0-9_./:@+,=~-]{1,300}$")
+				and (startswith("skill://") or (($data | rtrimstr("/")) as $root | $root != "" and startswith($root + "/")))
+			then . else "(withheld)" end;
+		def unquoted: if test("^\u0027[^\u0027]*\u0027$") or test("^\"[^\"]*\"$") then .[1:-1] else . end;
+		def simple_arguments: test("\\A([ \t]+(--?[a-z][a-z-]*|[A-Za-z0-9_./-]+|\u0027[A-Za-z0-9_./-]+\u0027|\"[A-Za-z0-9_./-]+\"))*[ \t]*\\z");
+		def positional: [splits("[ \t]+") | select(length > 0) | select(startswith("-") | not) | unquoted];
+		def shell_call:
+			((.command? | strings) // "") as $command
+			| (($command | capture("\\A[ \t]*ctx[ \t]+(?<verb>[a-z][a-z-]{0,31})(?<rest>(\\s[\\s\\S]*)?)\\z")) // null) as $parsed
+			| if $parsed == null then {}
+			else
+				(if $parsed.verb == "record" or $parsed.verb == "cite" or $parsed.verb == "marker" then
+					(($parsed.rest | capture("\\A[ \t]+(?<object>[a-z][a-z-]{0,31})(?<rest>(\\s[\\s\\S]*)?)\\z")) // null)
+				else null end) as $sub
+				| (if $sub != null then "\($parsed.verb) \($sub.object)" else $parsed.verb end) as $name
+				| (if $sub != null then $sub.rest else $parsed.rest end) as $rest
+				| {command: $name}
+					+ (if ($name == "record show" or $name == "cite verify") and ($rest | simple_arguments | not) then
+						{paths: ["(withheld)"]}
+					elif $name == "record show" then
+						($rest | positional) as $args
+						| {paths: (if ($args | length) == 1 then [$args[0] | shown] elif $args == [] then [] else ["(withheld)"] end)}
+					elif $name == "cite verify" then [$rest | positional | .[] | shown] | listed("paths"; 50)
+					else {} end)
+			end;
+		def call_facts($tool):
+			if $tool == "bash" then shell_call
+			elif $tool == "ctx_record_put" then {command: "record put"} + ([.records[]? | .path? | shown] | listed("paths"; 50))
+			elif $tool == "ctx_record_rm" then {command: "record rm", paths: [.path? | shown]}
+			elif $tool == "read" or $tool == "grep" or $tool == "glob" then {path: (.path? | read_path)}
+			else {} end;
+		def known_kinds: ["quote", "unchecked", "not-a-record", "credential", "gap", "ambiguous", "schema",
+			"frontmatter-invalid", "untiered", "unquoted", "negative", "rules-missing", "rules-wrong-type",
+			"rules-oversize"];
+		# A finding line of the CLI report is "  <kind> — <detail>", or "  <path>: <kind> — <detail>" in
+		# a batch, where the path can hold ": " and " — " itself: the kind is the first word shaped as
+		# a kind that starts the line or follows a ": ", and is followed by " — ". jq reads raw
+		# input in pieces and turns a character split across two of them into U+FFFD replacement
+		# characters (jq 1.7.1 and 1.8.1 alike), so a run of those stands for the dash.
+		def finding_kind:
+			select(startswith("  ")) | .[2:] | gsub("\ufffd+"; "—")
+			| capture("^(?:.*?: )??(?<kind>[a-z][a-z0-9-]{0,63}) — ").kind
+			| . as $kind | if any(known_kinds[]; . == $kind) then $kind else "other" end;
+		def outcome:
+			if .isError != true then {result: "ok"}
+			else
+				([.result.content[]? | select(.type? == "text") | .text | strings] | join("\n")) as $text
+				| if (.toolName == "ctx_record_put" or .toolName == "ctx_record_rm")
+					and ($text | test("(^|\n)(Error: )?refused ")) then
+					{result: "refused"} + ([$text | split("\n")[] | finding_kind] | listed("refusals"; 50))
+				elif (.result.details.exitCode? | type) == "number" then {result: "exit-\(.result.details.exitCode)"}
+				elif .result.details.timedOut? == true then {result: "timeout"}
+				elif ($text | startswith("Tool \"")) and ($text | contains("requires approval")) then {result: "denied"}
+				else {result: "error"}
+					+ (($text | capture("the server answered (?<status>[0-9]{3})") | {status: (.status | tonumber)}) // {})
+				end
+			end;
+		def tool_line($call; $outcome; $time):
+			{type: "tool_call", severity: (if $outcome.result == "ok" then "INFO" else "WARNING" end),
+				session: $session, tool: ($call.tool | if name_shaped then . else "(other)" end)}
+			+ $call.facts + $outcome
+			+ {duration_ms: (if ($call.started | type) == "number" then (($time - $call.started) * 1000 | floor) else null end)}
+			| if any(.refusals[]?; . == "credential") then .paths |= map("(withheld)") else . end;
+		def turn_line($message):
+			{type: "message_end",
+				severity: (if $message.stopReason == "stop" or $message.stopReason == "toolUse" then "INFO" else "WARNING" end),
+				session: $session,
+				message: ({role: "assistant", stopReason: ($message.stopReason | if name_shaped then . else null end)}
+					+ ($message | {errorStatus, errorId} | with_entries(select(.value | type == "number")))
+					+ (if $message.stopReason == "error"
+						and ((($message.stopDetails | objects | .type) // null) != "refusal") then
+						{errorClass: ($message | error_class)}
+					else {} end)
+					+ (if ($message.stopDetails | type) == "object" then
+						{stopDetails: ($message.stopDetails | {type, category} | with_entries(select(.value != null))
+							| map_values(if name_shaped then . else "(withheld)" end))}
+					else {} end)),
+				tool_calls: ([$message.content[]? | select(.type? == "toolCall")] | length)}
+			+ (if ($message.usage | type) == "object" then
+				{usage: ($message.usage | {input, output, cacheRead, cacheWrite} | with_entries(select(.value | type == "number")))}
+				+ (($message.usage.cost.total? | numbers | {cost: .}) // {})
+			else {} end);
+		foreach ((inputs | fromjson? | objects), null) as $event ({calls: {}, lines: []};
+			. as $state
+			| try (
+				now as $time
+				| .lines = []
+				| if $event == null then
+					.lines = [.calls[] | tool_line(.; {result: "unfinished"}; $time)] | .calls = {}
+				elif $event.type == "tool_execution_start" then
+					.calls[$event.toolCallId | tostring] =
+						{tool: $event.toolName, facts: ($event.args | call_facts($event.toolName)), started: $time}
+				elif $event.type == "tool_execution_end" then
+					($event.toolCallId | tostring) as $id
+					| (.calls[$id] // {tool: $event.toolName, facts: {}, started: null}) as $call
+					| .lines = [tool_line($call; $event | outcome; $time)]
+					| del(.calls[$id])
+				elif $event.type == "message_end" and $event.message.role? == "assistant" then
+					.lines = [turn_line($event.message)]
+				else . end)
+			catch ($state | .lines = []);
+			.lines[])'
+}
+
+# --approval-mode write with policy.yml: the ctx subcommands the cycle runs are the only programs
+# the session can start, every other command keeps the exec tier and a headless session cannot
+# approve one. --tools loads no tool that runs code, reaches the network, spawns a subagent or
+# writes a file: omp's own state under HOME (agent.db, whose stored keys may be `!commands` it
+# runs) is the session's user's, and omp's approval rules cannot keep a write tool to a directory
+# (tools/approval.ts:366-408 at the pinned release), so the session gets no write tool at all.
+# --trusted-extension loads runner/ctx-record.ts from root's CTX_RUNNER_ROOT, and no other
+# extension: its two tools hand records to `ctx record put` on standard input, or a path to
+# `ctx record rm`, with no shell, and they are the cycle's only writes.
+# --no-lsp: without it, the first write or edit that checks a file reads a language-server
+# config (lsp.json, .omp/lsp.yml, …) from the session's directory and its home, files the session
+# can write, and starts the program it names, outside every approval rule (lsp/writethrough.ts:435,
+# lsp/config.ts:441-483, tools/write.ts:684-699 at the pinned release). The flag sets the session's
+# enableLsp off (main.ts:1978-1979), which that path checks before it reads any config; the
+# lsp.enabled setting stops it too at the pinned release, and the flag holds whatever a settings
+# layer says.
+# --model: the deployment's CTX_MODEL, one model of the provider in CTX_MODELS_FILE, which omp
+# splits at the first slash and sends as the request's model as that file lists it.
+# Sessions keep separate captures and statuses; the caller starts its whole group before waiting.
+start_session() {
+	session_dir="$1"
+	session_minutes="$2"
+	prompt="$3"
+	mkdir -p "$session_dir"
+	if [ -e "$session_dir.events.json" ]; then
+		seal_session "$session_dir" || return 1
+	fi
+	rm -f "$session_dir/.started"
+	: >"$session_dir/.started"
+	chmod 0644 "$session_dir/.started"
+	chown "$AGENT_USER" "$session_dir"
+	opened_sessions="${opened_sessions-}
+$session_dir"
+	event_log="$session_dir.events.json"
+	: >"$event_log"
+	set -- setpriv --reuid="$AGENT_USER" --regid="$agent_group" --init-groups --no-new-privs \
+		omp -p \
+		--mode json \
+		--no-title \
+		--approval-mode write \
+		--config "$runner_root/policy.yml" \
+		--tools bash,read,grep,glob,todo,ctx_record_put,ctx_record_rm \
+		--trusted-extension "$runner_root/ctx-record.ts" \
+		--no-lsp \
+		--model "$CTX_MODEL" \
+		--session-dir "$session_dir" \
+		--max-time "${session_minutes}m" \
+		"$prompt"
+
+	export CTX_SESSION="${session_dir##*/}"
+	(
+		session_child=
+		trap '[ -z "$session_child" ] || kill -TERM "$session_child" 2>/dev/null || :' TERM INT HUP
+		"$@" &
+		session_child=$!
+		child_status=0
+		wait "$session_child" || child_status=$?
+		while kill -0 "$session_child" 2>/dev/null; do
+			wait "$session_child" || child_status=$?
+		done
+		date +%s >"$session_dir.ended"
+		chmod 0644 "$session_dir.ended"
+		exit "$child_status"
+	) >"$event_log" &
+	session_pid=$!
+	trap terminate_sessions TERM INT HUP
+	trap seal_opened_sessions EXIT
+	# tail follows the capture from its first line, and once the session is gone it reads what the
+	# session wrote last and stops (--pid). The share is a network filesystem, where tail polls the
+	# file rather than being told it grew, so it looks every tenth of a second. omp writes the
+	# capture itself, so a summary that stops or falls behind costs job-log lines, never an event
+	# of the capture, and never holds up the session.
+	tail -n +1 -s 0.1 -f --pid="$session_pid" "$event_log" | summarize_events "$CTX_SESSION" &
+	running_summaries="${running_summaries-}
+$!"
+	running_sessions="${running_sessions-}
+$session_pid $session_dir"
+}
+
+wait_sessions() {
+	while read -r running_pid waiting_dir; do
+		[ -n "$running_pid" ] || continue
+		session_status=0
+		wait "$running_pid" || session_status=$?
+		while kill -0 "$running_pid" 2>/dev/null; do
+			session_status=0
+			wait "$running_pid" || session_status=$?
+		done
+		printf '%s\n' "$session_status" >"$waiting_dir.status"
+		chmod 0644 "$waiting_dir.status"
+	done <<EOF
+${running_sessions-}
+EOF
+	while IFS= read -r summary_pid; do
+		[ -n "$summary_pid" ] || continue
+		wait "$summary_pid" || :
+		while kill -0 "$summary_pid" 2>/dev/null; do
+			wait "$summary_pid" || :
+		done
+	done <<EOF
+${running_summaries-}
+EOF
+	running_sessions=
+	running_summaries=
+}
+
+run_session() {
+	start_session "$session_dir" "$SESSION_MINUTES" "$prompt" && wait_sessions || return "$?"
+	return "$(cat "$session_dir.status")"
+}
+
+# Whether the session whose captured stdout is in $1 was stopped by a model refusal rather than by
+# anything this deployment can fix. A refusal is the model's own stop, an event omp writes to its
+# stdout: a stopDetails object whose type is "refusal". The object names its category and
+# explanation before its type, so the pattern reaches the type across them; it holds the real
+# quotes and brace of the event, which a window's text does not — that reaches a tool result
+# JSON-escaped (`\"`). The refusals seen in production are Anthropic's reasoning_extraction
+# classifier, which has no fallback model; a refusal omp records some other way reads here as no
+# refusal, and the cycle then fails as it would have without this check.
+session_refused() {
+	grep -qE '"stopDetails":\{.*"type":"refusal"' "$1"
+}
+
+# The last message the model sent in the session whose captured stdout is in $1, as one line of
+# JSON, or `null` when it sent none. omp writes each message to its stdout once it is complete, as
+# a message_end event, and the model's messages are the ones whose role is "assistant"; the
+# message_start before each carries a placeholder stop reason, not the turn's. A window's text
+# reaches the capture only as a string inside an event, never as an event of its own. A line that
+# is not JSON is passed over rather than end the read.
+last_model_message() {
+	jq -Rnc 'reduce (inputs | fromjson? | select(.type? == "message_end" and .message.role? == "assistant") | .message) as $message (null; $message)' "$1"
+}
+
+# The last line that is not blank of the final answer in model message $1, as last_model_message
+# prints one, with Markdown emphasis and backticks taken off both ends.
+last_answer_line() {
+	printf '%s' "$1" | jq -r '[.content[]? | select(.type? == "text") | .text] | join("")' |
+		sed -e 's/^[[:space:]*_`]*//' -e 's/[[:space:]*_`]*$//' -e '/^$/d' | tail -n 1
+}
+
+# Whether the session that just ended, whose exit status is in status and whose captured stdout
+# is $session_dir.events.json, finished its work; when it did not, status becomes non-zero and one
+# line on standard error says why. omp's status alone does not say it: when the time limit
+# (--max-time) passes while a tool runs, the pinned omp aborts the tool, ends the session without
+# the model's final answer and exits 0 (agent-loop.ts:1906-1909, print-mode.ts:608-614,698-699 at
+# the pinned release), and it exits 0 as well when the model keeps answering with nothing past
+# omp's retries (session/turn-recovery.ts:1695-1748). So the session finished only when the
+# model's last message is a final answer: stop reason "stop", no tool call, and output omp itself
+# counts as an answer rather than an empty stop (session/messages.ts:615-668): text, or a
+# reasoning signature, that is not blank by JavaScript's String.trim(), whose whitespace set the
+# class in `filled` spells out so jq and jaq agree on it, U+FEFF among it; or an image, redacted
+# reasoning or a server tool's block. A maintenance pass finished only when that message also
+# ends with the pass's completion line; the line may carry Markdown emphasis. The time limit is
+# named by the two ways omp records it: a last message that still asks for a tool (omp's own test
+# for a run that ended mid-tool-use, agent-session.ts:6561-6570) in a session omp reports as a
+# success, or one aborted with "Deadline exceeded" while the model answered, where omp exits 1.
+judge_session() {
+	session_dir="$1"
+	completion_line="$2"
+	status="$(cat "$session_dir.status")"
+	session_stop=model
+	if [ -e "$session_dir.terminated" ]; then
+		session_stop=terminated
+		[ "$status" -ne 0 ] || status=1
+		return 0
+	fi
+	message="$(last_model_message "$session_dir.events.json")" || message=null
+	stop="$(printf '%s' "$message" | jq -r '.stopReason // ""')" || stop=
+	error="$(printf '%s' "$message" | jq -r '.errorMessage // ""')" || error=
+	calls="$(printf '%s' "$message" | jq '[.content[]? | select(.type? == "toolCall")] | length')" || calls=0
+	if { [ "$status" -eq 0 ] && [ "$calls" -gt 0 ]; } ||
+		{ [ "$stop" = aborted ] && [ "$error" = "Deadline exceeded" ]; }; then
+		echo "run-cycle: the session stopped at its $SESSION_MINUTES-minute time limit before it finished" >&2
+		session_stop=time-limit
+		[ "$status" -ne 0 ] || status=1
+		return
+	fi
+	# Any other non-zero status is omp's own failure, which its status already reports.
+	[ "$status" -eq 0 ] || return 0
+	case "$stop" in
+	stop)
+		answered="$(printf '%s' "$message" | jq '
+			def filled: type == "string" and test("[^\u0009-\u000D\u0020\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]");
+			any(.content[]?;
+				(.type? == "text" and (.text | filled))
+				or (.type? == "thinking" and (.thinkingSignature | filled))
+				or .type? == "image" or .type? == "redactedThinking" or .type? == "anthropicServerTool")')" ||
+			answered=false
+		if [ "$answered" != true ]; then
+			echo "run-cycle: the session exited 0 but did not finish: the model's last message is empty" >&2
+			status=1
+			return
+		fi
+		;;
+	"")
+		echo "run-cycle: the session exited 0 but did not finish: the model sent no message" >&2
+		status=1
+		return
+		;;
+	*)
+		echo "run-cycle: the session exited 0 but did not finish: the model's last turn stopped with '$stop', not a final answer" >&2
+		status=1
+		return
+		;;
+	esac
+	session_stop=finished
+	[ -n "$completion_line" ] || return 0
+	last_line="$(last_answer_line "$message")" || last_line=
+	if [ "$last_line" != "$completion_line" ]; then
+		echo "run-cycle: the $pass maintenance pass ended without its completion report: its last message does not end with '$completion_line'" >&2
+		status=1
+	fi
+}

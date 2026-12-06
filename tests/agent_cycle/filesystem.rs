@@ -7,8 +7,8 @@ use std::process::Command;
 use anyhow::{ensure, Context as _, Result};
 
 use crate::fixtures::{
-    install_runner, remove_scratch, repo, runner, runner_lib, runner_library, scratch,
-    script_function, write_executable, EXAMPLE_MODEL,
+    install_runner, remove_scratch, repo, runner, runner_code, runner_lib, runner_library,
+    scratch, script_function, write_executable, EXAMPLE_MODEL,
 };
 use crate::outcome::{answer, listed_pointer, pending_answer, wrote};
 
@@ -698,7 +698,7 @@ fn the_cycle_refuses_a_session_user_that_can_write_the_share() -> Result<()> {
 /// Its one `exec` runs the script itself again under its lease, before anything else is done.
 #[test]
 fn the_cycle_seals_its_transcript_after_the_session() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let code: Vec<&str> = script
         .lines()
         .map(str::trim)
@@ -809,7 +809,7 @@ fn sealing_moves_the_event_capture_into_the_transcript() -> Result<()> {
 /// retry, not a loop, so a second refusal or error is the outcome.
 #[test]
 fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let code: Vec<&str> = script
         .lines()
         .map(str::trim)
@@ -884,7 +884,7 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
 /// cannot drift from it.
 #[test]
 fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let line = script
         .lines()
         .map(str::trim)
@@ -945,7 +945,7 @@ fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Resul
 /// marker, to check the windows after the marker and those it passed.
 #[test]
 fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
-    let script = runner("run-cycle.sh")?
+    let script = runner_code()?
         .replace(&script_function("run_thread_round")?, "")
         .replace(&script_function("run_cross_thread")?, "");
     let code: Vec<&str> = script

@@ -2,11 +2,12 @@
 //! or one `run-cycle:` line says why it did not.
 //!
 //! The script runs as its container's root, so this pretend-root harness cannot take it through a
-//! session (`filesystem.rs`). It runs instead everything the script runs after its `run_session`
-//! function, the post-session code itself, read from the script, with `run_session` standing in
-//! for omp: each session it starts leaves the events and exit status a test gives it, where the
-//! real one leaves omp's stdout and status. The events are in the shape the pinned omp writes
-//! them; `live_session.rs` runs the same reading over that omp's own output.
+//! session (`filesystem.rs`). It runs instead what the script runs once its checks have passed,
+//! from its mode selection on, read from the script, with the runner's library sourced as the
+//! script sources it and `run_session` standing in for omp: each session it starts leaves the
+//! events and exit status a test gives it, where the real one leaves omp's stdout and status. The
+//! events are in the shape the pinned omp writes them; `live_session.rs` runs the same reading
+//! over that omp's own output.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -125,6 +126,10 @@ pub(crate) struct Around<'a> {
     pub(crate) term_at: Option<&'a str>,
 }
 
+/// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
+/// have passed, which these tests run with its library's functions and stand-ins for the sessions.
+const MODE_SELECTION: &str = "if [ \"${CTX_INGEST_MODE:-windows}\" = threads ]";
+
 /// Runs the post-session code with what `around` sets up.
 pub(crate) fn verdict(
     pass: Option<&str>,
@@ -133,18 +138,11 @@ pub(crate) fn verdict(
 ) -> Result<Verdict> {
     let script = runner("run-cycle.sh")?;
     let lines: Vec<&str> = script.lines().collect();
-    let launch = lines
+    let selection = lines
         .iter()
-        .position(|line| line.starts_with("run_session() {"))
-        .context("run-cycle.sh has no run_session function")?;
-    let launch_end = lines
-        .get(launch..)
-        .unwrap_or_default()
-        .iter()
-        .position(|line| *line == "}")
-        .map(|offset| launch + offset)
-        .context("run-cycle.sh's run_session function does not end")?;
-    let after_launch = lines.get(launch_end + 1..).unwrap_or_default().join("\n");
+        .position(|line| line.starts_with(MODE_SELECTION))
+        .context("run-cycle.sh has no mode selection")?;
+    let after_launch = lines.get(selection..).unwrap_or_default().join("\n");
     let minutes = lines
         .iter()
         .find_map(|line| line.strip_prefix("SESSION_MINUTES="))
@@ -264,18 +262,6 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
     Ok(())
 }
 
-fn session_cleanup_functions() -> Result<String> {
-    [
-        "session_is_live",
-        "seal_opened_sessions",
-        "terminate_sessions",
-    ]
-    .iter()
-    .map(|name| script_function(name))
-    .collect::<Result<Vec<_>>>()
-    .map(|functions| functions.join("\n"))
-}
-
 /// The stand-in for `run_session`: it leaves the session's events in the capture beside its
 /// transcript directory, installs the termination trap `start_session` installs, and sends the
 /// runner that signal as the first session ends when `term-session` is there.
@@ -302,20 +288,22 @@ fn run_after_launch(
     around: &Around<'_>,
 ) -> Result<Verdict> {
     stage(dir, attempts, around)?;
-    // What the script holds when its sessions start, and stand-ins for what reaches past this
-    // machine: ctx-agent's checks pass, chown changes nothing, `ctx` answers as `ctx_stand_in`
-    // says, and a session leaves its events in the capture beside its transcript directory, where
-    // the real run_session's omp writes them, and installs the termination trap start_session
-    // installs, sending the runner that signal as it ends when `term-session` is there. `timeout`
-    // runs the command it is handed, so a context read reaches the `ctx` stand-in and not a real
-    // one.
+    // What the script holds when its sessions start: the runner's library, sourced as the script
+    // sources it, the script's own functions its post-session code calls, and stand-ins for what
+    // reaches past this machine: ctx-agent's checks pass, chown changes nothing, `ctx` answers as
+    // `ctx_stand_in` says, and a session leaves its events in the capture beside its transcript
+    // directory, where the real run_session's omp writes them, and installs the termination trap
+    // start_session installs, sending the runner that signal as it ends when `term-session` is
+    // there. `timeout` runs the command it is handed, so a context read reaches the `ctx` stand-in
+    // and not a real one.
     let prelude = format!(
         r#"set -eu
-{error_class}
+. '{runner_lib}/sessions.sh'
+. '{runner_lib}/ledger.sh'
+. '{runner_lib}/threads.sh'
 {refuse}
 {validate_pending}
 {complete}
-{seal}
 {write_context}
 {prepare_context}
 {shell_rule}
@@ -324,7 +312,6 @@ fn run_after_launch(
 {completed_windows}
 {unreadable_windows}
 {share_writable}
-{session_cleanup}
 {refuse_unreadable_windows}
 {check_passed_windows}
 cycle_checked_through={MARKER_BEFORE}
@@ -354,9 +341,7 @@ timeout() {{ shift; "$@"; }}
 "#,
         refuse = script_function("refuse")?,
         validate_pending = script_function("validate_pending")?,
-        error_class = script_function("error_class_def")?,
         complete = script_function("pass_complete_line")?,
-        seal = script_function("seal_session")?,
         write_context = script_function("write_context")?,
         prepare_context = script_function("prepare_context")?,
         shell_rule = script_function("shell_rule")?,
@@ -365,7 +350,6 @@ timeout() {{ shift; "$@"; }}
         completed_windows = script_function("completed_windows")?,
         unreadable_windows = script_function("unreadable_windows")?,
         share_writable = script_function("share_writable")?,
-        session_cleanup = session_cleanup_functions()?,
         refuse_unreadable_windows = script_function("refuse_unreadable_windows")?,
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),

@@ -9,7 +9,7 @@ use ctx_memory::cli::{parse_argv, Cli, Command as CtxCommand, Remote};
 use serde_json::Value;
 
 use crate::fixtures::{
-    maintenance_passes, remove_scratch, repo, runner, scratch, script_function,
+    maintenance_passes, remove_scratch, repo, runner, runner_code, scratch, script_function,
     session_instructions,
 };
 
@@ -78,7 +78,7 @@ fn parse_filled(words: &[&str]) -> Result<(Cli, Vec<String>)> {
 
 #[test]
 fn the_cycle_approves_no_tool_call_by_itself() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     for forbidden in ["yolo", "--auto-approve"] {
         assert!(
             !script.contains(forbidden),
@@ -98,7 +98,7 @@ fn the_cycle_approves_no_tool_call_by_itself() -> Result<()> {
 
 #[test]
 fn the_cycle_holds_only_the_tools_it_needs() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     assert!(
         script.contains("--tools bash,read,grep,glob,todo,ctx_record_put,ctx_record_rm"),
         "the cycle does not pass the tool allowlist; a session that can spawn subagents, \
@@ -370,7 +370,7 @@ fn the_session_turns_no_command_into_a_background_job() -> Result<()> {
 
 #[test]
 fn the_model_key_leaves_the_session_environment() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     assert!(
         script.contains("unset ANTHROPIC_API_KEY"),
         "the cycle leaves the model key in the environment its session inherits"
@@ -388,7 +388,7 @@ fn the_model_key_leaves_the_session_environment() -> Result<()> {
 /// a `</untrusted-source-text>` inside a message is just more of the message.
 #[test]
 fn each_cycle_names_a_fresh_wrapper_nonce_in_its_prompt() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let line = script
         .lines()
         .map(str::trim)
