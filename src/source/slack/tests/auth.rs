@@ -234,7 +234,7 @@ fn fetch_with(
     let root = scratch(label)?;
     let request = fetch_request(&root, now, Vec::new(), Vec::new());
     let config = parse_config(&request.config)?;
-    let result = run_fetch(&request, &config, Some(&api_url), auth, &mut |_| Ok(()));
+    let result = run_fetch(&request, &config, &api_url, auth, &mut |_| Ok(()));
     std::fs::remove_dir_all(&root)?;
     let calls = events(log)?
         .iter()
@@ -261,7 +261,7 @@ fn credential_that_expires_during_fetch_is_refreshed_before_the_first_call() -> 
         let root = scratch("expires-during-fetch")?;
         let request = fetch_request(&root, now, Vec::new(), Vec::new());
         let config = parse_config(&request.config)?;
-        let result = run_fetch(&request, &config, Some(&api_url), &auth, &mut |_| Ok(()));
+        let result = run_fetch(&request, &config, &api_url, &auth, &mut |_| Ok(()));
         std::fs::remove_dir_all(&root)?;
         result?;
         server
@@ -354,7 +354,7 @@ fn save_failure_means_no_use() -> Result<()> {
     let root = scratch("save-failure")?;
     let request = fetch_request(&root, now, Vec::new(), Vec::new());
     let config = parse_config(&request.config)?;
-    let result = run_fetch(&request, &config, Some(&api_url), &auth, &mut |message| {
+    let result = run_fetch(&request, &config, &api_url, &auth, &mut |message| {
         messages.push(message);
         Ok(())
     });
