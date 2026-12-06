@@ -6,13 +6,22 @@ fail() { echo "thread-report: $*" >&2; exit 1; }
 dir="$1"
 execution="${2-}"
 # With an execution, its sessions' results in every task attempt of it, as the runner's
-# contract.jq names them (session_name), and no other execution's. The library is the directory
-# lib beside this script, as beside run-cycle.sh.
+# contract.jq names them (session_name), and no other execution's. Only the files that begin with
+# the execution's name are read, so the report does not grow with the other executions a
+# long-lived share holds; session_name drops another execution whose name begins the same way. The
+# library is the directory lib beside this script, as beside run-cycle.sh.
 case "$0" in
 */*) library="${0%/*}/lib" ;;
 *) library=lib ;;
 esac
-set -- "$dir"/*.result.json
+if [ -n "$execution" ]; then
+    case "$execution" in
+    [!A-Za-z0-9]* | *[!A-Za-z0-9_-]*) fail "not an execution name: '$execution'" ;;
+    esac
+    set -- "$dir/$execution"*.result.json
+else
+    set -- "$dir"/*.result.json
+fi
 results='[]'
 if [ -f "$1" ]; then
     results="$(jq -sc -L "$library" --arg execution "$execution" 'include "contract";

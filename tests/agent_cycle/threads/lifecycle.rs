@@ -517,6 +517,47 @@ fn the_thread_report_reads_every_attempt_of_its_execution() -> Result<()> {
     Ok(())
 }
 
+/// thread-report.sh reads the results of the execution it is given, however many other
+/// executions' results the directory holds: a share a schedule runs on gains several a run, and
+/// 30,000 of them pass the command-line limit for one jq call. An execution whose name begins
+/// another's still reports only its own results.
+#[test]
+fn the_thread_report_reads_its_execution_among_thirty_thousand_others() -> Result<()> {
+    let h = Harness::new("thread-report-scale")?;
+    let dir = h.root.join("agent-sessions-of-a-long-running-share");
+    std::fs::create_dir(&dir)?;
+    let result = |session: &str| {
+        json!({"session":session,"kind":"worker","threads":["k"],"started":1,"ended":2,"status":0,
+            "done":[],"cost":0.5,"turns":1})
+        .to_string()
+    };
+    for i in 0..30_000 {
+        let session = format!("ctx-agent-execution-{i}.r1w1");
+        std::fs::write(dir.join(format!("{session}.result.json")), result(&session))?;
+    }
+    for session in ["ctx-agent-target.r1w1", "ctx-agent-target2.r1w1"] {
+        std::fs::write(dir.join(format!("{session}.result.json")), result(session))?;
+    }
+    let out = Command::new("sh")
+        .arg(crate::fixtures::repo().join("runner/thread-report.sh"))
+        .arg(&dir)
+        .arg("ctx-agent-target")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{stderr}");
+    let rows = String::from_utf8(out.stdout)?;
+    assert_eq!(
+        rows.lines().collect::<Vec<_>>(),
+        [
+            "thread_key\tsession\toutcome\tcost_usd\twall_seconds\tturns",
+            "k\tctx-agent-target.r1w1\tnot-done\t0.5\t1\t1",
+            "total\t\t\t0.5\t1\t1"
+        ],
+        "{rows}"
+    );
+    Ok(())
+}
+
 /// Each session's requests and commits carry its own name in `CTX_SESSION`, and the runner's own
 /// requests carry the execution's: the marker move after a round's workers is the runner's, not
 /// the last worker's.
