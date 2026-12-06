@@ -32,6 +32,14 @@ const FUNCTIONS: &[&str] = &[
     "write_session_result",
     "run_thread_round",
     "run_threads",
+    "cross_complete_line",
+    "cross_prompt",
+    "record_writes",
+    "run_cross_thread",
+    "read_thread_pending",
+    "read_replay_threads",
+    "release_thread",
+    "session_refused",
     "shell_rule",
     "refuse",
     "judge_session",
@@ -102,6 +110,8 @@ MAX_ROUNDS=9
 MESSAGES_PER_SESSION=150
 CTX_INGEST_WORKERS=4
 CTX_THREADS_PER_SESSION=8
+replay_file=
+replay_mode=false
 worker_minutes=25
 pass=
 status=0
@@ -118,11 +128,21 @@ as_agent_user() { return 1; }
 chown() { :; }
 timeout() { shift; "$@"; }
 check_passed_windows() { :; }
+date() {
+    if [ "$*" = +%s ]; then cat "$TEST_ROOT/clock" 2>/dev/null || echo 100; else command date "$@"; fi
+}
 ctx() {
     printf '%s\n' "$*" >> "$TEST_ROOT/calls"
     [ "${1-}" != --json ] || shift
     case "$*" in
-    *pending*) cat "$TEST_ROOT/pending" ;;
+    *pending*)
+        if [ -f "$TEST_ROOT/pending-answers" ]; then
+            q=$(cat "$TEST_ROOT/reads" 2>/dev/null || echo 0)
+            echo $((q+1)) > "$TEST_ROOT/reads"
+            jq -c --argjson n "$q" '.[$n] // {"data":{"windows":[],"threads":[]}}' "$TEST_ROOT/pending-answers"
+        else cat "$TEST_ROOT/pending"; fi ;;
+    'thread '*) cat "$TEST_ROOT/thread-answer" ;;
+    'rules '*) if [ -f "$TEST_ROOT/rules" ]; then cat "$TEST_ROOT/rules"; else echo '{"data":{"cycle_log":null}}'; fi ;;
     *'marker show'*) cat "$TEST_ROOT/marker" ;;
     'marker advance '*) jq -n --arg w "$3" '{data:{marker:{window:$w}}}' > "$TEST_ROOT/marker" ;;
     'marker page '*) jq -n --arg w "$3" --arg p "$4" '{data:{marker:{window:$w,page:{ends_at:$p}}}}' > "$TEST_ROOT/marker" ;;
@@ -139,11 +159,18 @@ start_session() {
     n=$(cat "$TEST_ROOT/starts" 2>/dev/null || echo 0)
     echo $((n + 1)) > "$TEST_ROOT/starts"
     answer=$(jq -c --argjson n "$n" '.[$n] // {}' "$TEST_ROOT/answers")
+    case "$session_dir" in *x | *xr) answer=$(printf '%s' "$answer" | jq -c '.text //= "cross-thread step complete"') ;; esac
+    if printf '%s' "$answer" | jq -e 'has("elapsed")' >/dev/null; then
+        printf '%s' "$answer" | jq -r '.elapsed+100' > "$TEST_ROOT/clock"
+    fi
+    printf '%s' "$answer" | jq -c '.written[]? | . as $path |
+        {type:"tool_execution_start",toolName:"ctx_record_put",toolCallId:$path,args:{records:[{path:$path}]}},
+        {type:"tool_execution_end",toolName:"ctx_record_put",toolCallId:$path,isError:false,result:{}}' > "$session_dir.events.json"
     jq -nc --argjson answer "$answer" --slurpfile assignment "$session_dir.threads.json" '
       ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
       | {done:[$selected[] | {thread:.thread_key,dispositions:(if (.new_pointers|length)>0 then [{reason:"nothing-new",pointers:.new_pointers}] else [] end)}],notes:($answer.notes//[])} as $result
       | {type:"message_end",message:{role:"assistant",stopReason:($answer.stop//"stop"),
-        content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}}' > "$session_dir.events.json"
+        content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}}' >> "$session_dir.events.json"
     printf '%s\n' "$answer" | jq -r '.exit // 0' > "$session_dir.status"
     if [ "$(printf '%s' "$answer" | jq -r '.moves_marker // false')" = true ]; then
         printf '%s\n' '{"data":{"marker":{"window":"w9"}}}' > "$TEST_ROOT/marker"
@@ -581,6 +608,297 @@ fn the_worker_prompt_names_its_files_the_nonce_the_shell_rule_and_the_result_lin
         "Run one ctx command alone per shell call",
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_cross_thread_step_runs_once_after_the_workers_and_before_the_marker_moves() -> Result<()> {
+    let h = Harness::new("thread-cross-order")?;
+    stage_round(&h)?;
+    h.put("answers",&json!([{"notes":[{"record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1"}]},{"notes":[{"record":"decisions/y.md","pointer":"echo:C0EXAMPLE02/1"}]},{}]))?;
+    let out = h.run("CTX_THREADS_PER_SESSION=2; run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = h.calls();
+    let cross = calls.find("start trial-test.r1x").context("cross start")?;
+    ensure!(calls.find("start trial-test.r1w2").context("worker2")? < cross);
+    ensure!(cross < calls.find("marker advance").context("marker")?);
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r1x.round.json")?,
+            "/notes"
+        )?
+        .as_array()
+        .map(Vec::len),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn no_window_is_passed_when_the_cross_thread_step_does_not_finish() -> Result<()> {
+    let h = Harness::new("thread-cross-incomplete")?;
+    stage_round(&h)?;
+    h.put("answers",&json!([{"notes":[{"record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1"}]},{"text":"unfinished"}]))?;
+    let out = h.run("run_thread_round 1")?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no window of this round is passed"));
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(
+        field(&h.get("data/agent-sessions/thread-state.json")?, "/handled")?,
+        &json!({})
+    );
+    Ok(())
+}
+
+#[test]
+fn a_round_with_no_notes_and_no_cycle_log_starts_no_cross_session() -> Result<()> {
+    let h = Harness::new("thread-cross-empty")?;
+    stage_round(&h)?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(out.status.success());
+    assert!(!h.calls().contains("start trial-test.r1x"));
+    Ok(())
+}
+
+#[test]
+fn the_cross_thread_step_adds_a_ledger_line_for_each_note_it_applied() -> Result<()> {
+    let h = Harness::new("thread-cross-ledger")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("echo:C0EXAMPLE01", 2, &["w1"])]),
+    )?;
+    h.put("answers",&json!([{"notes":[{"record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/0"},{"record":"decisions/y.md","pointer":"echo:C0EXAMPLE01/1"}]},{"written":["decisions/x.md"]}]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = std::fs::read_to_string(h.root.join("data/dispositions/w1.jsonl"))?;
+    let records = lines
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let cross: Vec<_> = records
+        .iter()
+        .filter(|r| r.get("session") == Some(&json!("trial-test.r1x")))
+        .collect();
+    assert_eq!(cross.len(), 1);
+    assert_eq!(
+        cross.first().and_then(|r| r.get("record")),
+        Some(&json!("decisions/x.md"))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_run_starts_another_round_while_threads_wait_and_time_is_left() -> Result<()> {
+    let h = Harness::new("thread-round-loop")?;
+    let first = answer(&[("w1", None)], &[thread("A", 1, &["w1"])]);
+    h.put("pending", &first)?;
+    h.put(
+        "pending-answers",
+        &json!([
+            first,
+            answer(&[("w2", None)], &[thread("B", 1, &["w2"])]),
+            answer(&[], &[])
+        ]),
+    )?;
+    let out = h.run("pending=; run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.calls()
+            .lines()
+            .filter(|c| c.starts_with("start "))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn no_round_starts_without_ten_worker_minutes_left() -> Result<()> {
+    let h = Harness::new("thread-round-budget")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([{"elapsed":1560}]))?;
+    let out = h.run("run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.calls()
+            .lines()
+            .filter(|c| c.starts_with("start "))
+            .count(),
+        1
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("worker minutes"));
+    Ok(())
+}
+
+#[test]
+fn a_thread_done_in_an_earlier_round_is_not_assigned_again() -> Result<()> {
+    let h = Harness::new("thread-round-handled")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([{"done":["B","C"]},{}]))?;
+    let out = h.run("run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r2w1.threads.json")?,
+            "/threads"
+        )?
+        .as_array()
+        .map(Vec::len),
+        Some(1)
+    );
+    assert!(h
+        .get("data/agent-sessions/trial-test.r2w1.threads.json")?
+        .to_string()
+        .contains("\"A\""));
+    Ok(())
+}
+
+fn replay_fixture(h: &Harness) -> Result<PathBuf> {
+    let path = h.root.join("replay.txt");
+    std::fs::write(
+        &path,
+        "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE01/record\necho:C0EXAMPLE02/record\n",
+    )?;
+    h.put("thread-answer",&json!({"data":{"threads":[{"thread_key":"echo:C0EXAMPLE01","records":[],"stored_messages":2},{"thread_key":"echo:C0EXAMPLE02","records":[],"stored_messages":1}]}}))?;
+    Ok(path)
+}
+
+#[test]
+fn replay_runs_the_listed_threads_and_moves_no_marker() -> Result<()> {
+    let h = Harness::new("thread-replay")?;
+    let file = replay_fixture(&h)?;
+    let out = h.run(&format!(
+        "replay_file='{}'; read_replay_threads \"$replay_file\"; run_threads",
+        file.display()
+    ))?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"));
+    assert!(!h.calls().contains("pending"));
+    let assigned = h.get("data/agent-sessions/trial-test.r1w1.threads.json")?;
+    assert_eq!(assigned.get("replay"), Some(&json!(true)));
+    assert_eq!(
+        field(&assigned, "/threads")?.as_array().map(Vec::len),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_refuses_a_threads_file_with_a_line_that_is_not_a_pointer() -> Result<()> {
+    let h = Harness::new("thread-replay-bad")?;
+    let file = h.root.join("replay.txt");
+    std::fs::write(&file, "echo:C0EXAMPLE01/record\nnot a pointer\n")?;
+    let out = h.run(&format!("read_replay_threads '{}'", file.display()))?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pointer"));
+    assert!(!h.calls().contains("start "));
+    Ok(())
+}
+
+#[test]
+fn release_records_its_reason_and_lets_the_next_cycle_pass_the_window() -> Result<()> {
+    let h = Harness::new("thread-release")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 2, &["w1"])]),
+    )?;
+    let out=h.run("release_thread A nothing-new; marker_action \"$pending\" \"$(passable_windows \"$pending\" \"$(done_thread_keys \"$pending\")\")\"")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("advance w1"));
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/thread-state.json")?,
+            "/handled/A/outcome"
+        )?,
+        &json!("released:nothing-new")
+    );
+    assert!(!h.calls().contains("start "));
+    Ok(())
+}
+
+#[test]
+fn release_refuses_a_key_the_pending_answer_does_not_list_and_a_reason_not_in_the_list(
+) -> Result<()> {
+    let h = Harness::new("thread-release-bad")?;
+    stage_round(&h)?;
+    for command in ["release_thread Z nothing-new", "release_thread A maybe"] {
+        assert!(!h.run(command)?.status.success());
+    }
+    assert!(!h.calls().contains("start "));
+    Ok(())
+}
+
+#[test]
+fn a_replay_that_handles_a_blocked_key_unblocks_it() -> Result<()> {
+    let h = Harness::new("thread-replay-unblock")?;
+    let file = replay_fixture(&h)?;
+    h.put("data/agent-sessions/thread-state.json",&json!({"version":1,"handled":{},"failed":{"echo:C0EXAMPLE01":{"count":2,"window":"w1","since":"2026-01-01T00:00:00Z","sessions":["earlier"]}}}))?;
+    let out = h.run(&format!(
+        "replay_file='{}'; read_replay_threads \"$replay_file\"; run_threads",
+        file.display()
+    ))?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        field(&h.get("data/agent-sessions/thread-state.json")?, "/failed")?,
+        &json!({})
+    );
+    Ok(())
+}
+
+#[test]
+fn a_model_error_in_the_cross_thread_step_gets_only_one_fresh_session() -> Result<()> {
+    for (last, success) in [("stop", true), ("error", false)] {
+        let h = Harness::new("thread-cross-retry")?;
+        stage_round(&h)?;
+        h.put("answers",&json!([{"notes":[{"record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1"}]},{"stop":"error"},{"stop":last}]))?;
+        let out = h.run("run_thread_round 1")?;
+        assert_eq!(
+            out.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            h.calls()
+                .lines()
+                .filter(|c| c.starts_with("start trial-test.r1x"))
+                .count(),
+            2
+        );
+        assert_eq!(h.calls().contains("marker advance"), success);
     }
     Ok(())
 }

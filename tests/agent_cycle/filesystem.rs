@@ -945,7 +945,9 @@ fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Resul
 /// marker, to check the windows after the marker and those it passed.
 #[test]
 fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
-    let script = runner("run-cycle.sh")?.replace(&script_function("run_thread_round")?, "");
+    let script = runner("run-cycle.sh")?
+        .replace(&script_function("run_thread_round")?, "")
+        .replace(&script_function("run_cross_thread")?, "");
     let code: Vec<&str> = script
         .lines()
         .map(str::trim)
@@ -3070,6 +3072,78 @@ fn a_run_starts_beside_a_live_session_of_another_run_as_root() -> Result<()> {
     assert_eq!(
         std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&sibling)?),
         0
+    );
+    rig.remove()
+}
+
+#[test]
+fn the_whole_runner_in_thread_mode_works_two_windows() -> Result<()> {
+    let rig = CycleRig::new("threads-whole-run")?;
+    rig.pretend_root()?;
+    let first = real_tree(&rig, 2, 500)?;
+    let config = rig.root.join("tree/ctx.toml");
+    let text = std::fs::read_to_string(&config)?;
+    std::fs::write(
+        &config,
+        text.replace("\"C0EXAMPLE02\"", "\"C0EXAMPLE02\", \"C0EXAMPLE03\""),
+    )?;
+    let fetched = Command::new("sh")
+        .arg(rig.root.join("real-ctx"))
+        .args(["--json", "fetch", "--window-end", "2026-11-02T09:00:00Z"])
+        .env("CTX_DATA_DIR", &rig.data)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                repo().join("tests/fixtures").display(),
+                std::env::var("PATH")?
+            ),
+        )
+        .output()?;
+    ensure!(
+        fetched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let fetched: serde_json::Value = serde_json::from_slice(&fetched.stdout)?;
+    let second = fetched
+        .pointer("/data/window")
+        .and_then(serde_json::Value::as_str)
+        .context("second window")?;
+    let omp = r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
+jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
+"#;
+    let out = rig.run_through_the_session_with(
+        &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+        omp,
+        &[
+            ("CTX_INGEST_MODE", "threads"),
+            ("CTX_THREADS_PER_SESSION", "1"),
+        ],
+    )?;
+    ensure!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(!ledger_lines(&rig, &first).is_empty());
+    ensure!(!ledger_lines(&rig, second).is_empty());
+    let shown = Command::new("sh")
+        .arg(rig.root.join("real-ctx"))
+        .args(["--json", "marker", "show"])
+        .env("CTX_DATA_DIR", &rig.data)
+        .output()?;
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(
+        shown.pointer("/data/marker/window"),
+        Some(&serde_json::json!(second))
     );
     rig.remove()
 }
