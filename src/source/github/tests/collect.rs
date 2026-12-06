@@ -1,6 +1,19 @@
 //! GitHub collection and request-governance tests.
 
 use super::fixtures::*;
+
+#[test]
+fn the_eligibility_keys_parse() -> Result<()> {
+    let config = parse_config(&json!({
+        "person_login": "example-person",
+        "agent_logins": ["*-agent"],
+    }))?;
+    assert_eq!(config.person_login.as_deref(), Some("example-person"));
+    assert_eq!(config.agent_logins, vec!["*-agent".to_owned()]);
+    assert!(parse_config(&json!({"person": "example-person"})).is_err());
+    Ok(())
+}
+
 #[test]
 fn fetches_issues_prs_comments_reviews_and_default_branch_commits() -> Result<()> {
     let base = api_base();

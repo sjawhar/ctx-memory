@@ -21,8 +21,8 @@ pub(super) use super::super::records::{
     pull_reviews_url, stream_id,
 };
 pub(super) use super::super::{
-    declared_list_ids, excluded_repositories, fetch_with_api, installations, Excluded, GithubApi,
-    GithubConfig, Request, PROTOCOL_VERSION,
+    declared_list_ids, excluded_repositories, fetch_with_api, installations, parse_config,
+    Excluded, GithubApi, GithubConfig, Request, PROTOCOL_VERSION,
 };
 
 pub(super) const WINDOW_END: &str = "2026-10-27T00:00:00Z";
@@ -286,6 +286,8 @@ pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> Github
         request_budget: budget,
         rate_limit_floor: floor,
         exclude_repository_ids: Vec::new(),
+        person_login: None,
+        agent_logins: Vec::new(),
     }
 }
 

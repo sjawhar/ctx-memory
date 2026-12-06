@@ -153,6 +153,15 @@ struct GithubConfig {
     /// GitHub's ids of repositories never read, whatever GitHub calls them now.
     #[serde(default)]
     exclude_repository_ids: Vec<u64>,
+    /// The person whose work the eligibility rule keeps ([`crate::eligibility`]); the rule is
+    /// off while it is unset.
+    #[serde(default)]
+    #[allow(dead_code)]
+    person_login: Option<String>,
+    /// Logins that are agents, `*` standing for any run of characters.
+    #[serde(default)]
+    #[allow(dead_code)]
+    agent_logins: Vec<String>,
 }
 
 const fn default_budget() -> u32 {
@@ -170,6 +179,8 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
             request_budget: DEFAULT_REQUEST_BUDGET,
             rate_limit_floor: DEFAULT_RATE_FLOOR,
             exclude_repository_ids: Vec::new(),
+            person_login: None,
+            agent_logins: Vec::new(),
         });
     }
     serde_json::from_value(value.clone()).context("parsing GitHub source configuration")

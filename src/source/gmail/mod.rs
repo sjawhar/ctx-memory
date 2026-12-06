@@ -99,6 +99,20 @@ struct GmailConfig {
     /// Addresses of the content net: mail from, to, cc or reply-to one is never stored.
     #[serde(default)]
     exclude_emails: Vec<String>,
+    /// Which of GitHub's notification mail is stored. The fetch reads it through the
+    /// eligibility rule ([`crate::eligibility`]), not this source.
+    #[serde(default, rename = "github_notification_rule")]
+    _github_notification_rule: NotificationRule,
+}
+
+/// Which of GitHub's notification mail a Gmail source stores: all of it, or only what names or
+/// needs the person of the tree's GitHub source.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationRule {
+    #[default]
+    All,
+    EligibleOnly,
 }
 
 impl GmailConfig {
