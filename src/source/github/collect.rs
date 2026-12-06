@@ -28,6 +28,7 @@ use super::records::{
     pull_review_comments_url, pull_reviews_url, review_built, review_comment_built,
     review_request_built, stream_id, Built, PAGE_SIZE,
 };
+use super::states::CheckState;
 use super::watch::Watch;
 use super::{FetchRequest, GithubApi, SourceRule};
 
@@ -689,8 +690,7 @@ fn read_required_statuses<C: GithubApi + ?Sized>(
         head.required
             .push(statuses.remove(name).unwrap_or_else(|| RequiredCheck {
                 name: name.clone(),
-                status: "PENDING".to_owned(),
-                conclusion: None,
+                state: CheckState::Pending,
                 completed: None,
             }));
     }
@@ -698,24 +698,22 @@ fn read_required_statuses<C: GithubApi + ?Sized>(
 }
 
 fn commit_status(status: &Value, name: &str) -> Result<RequiredCheck, Wait> {
-    let (state, conclusion) = match status.get("state").and_then(Value::as_str) {
-        Some("pending") => ("PENDING", None),
-        Some("success") => ("COMPLETED", Some("SUCCESS")),
-        Some("failure" | "error") => ("COMPLETED", Some("FAILURE")),
-        _ => return Err(Wait::RequiredStatuses),
-    };
+    let state = status
+        .get("state")
+        .and_then(Value::as_str)
+        .and_then(CheckState::from_commit_status)
+        .ok_or(Wait::RequiredStatuses)?;
     let completed = status
         .get("updated_at")
         .and_then(Value::as_str)
         .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
         .map(|at| at.with_timezone(&Utc));
-    if state == "COMPLETED" && completed.is_none() {
+    if state.completed() && completed.is_none() {
         return Err(Wait::RequiredStatuses);
     }
     Ok(RequiredCheck {
         name: name.to_owned(),
-        status: state.to_owned(),
-        conclusion: conclusion.map(str::to_owned),
+        state,
         completed,
     })
 }
@@ -772,7 +770,10 @@ fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemF
         let added = raw::write(&PullFactsRaw {
             draft: item.draft,
             head: item.head.clone(),
-            review_decision: item.review_decision.clone(),
+            review_decision: item
+                .review_decision
+                .as_ref()
+                .map(|decision| decision.as_str().to_owned()),
             classic_protection: item.classic_protection,
             review_requests: item
                 .requests
@@ -810,7 +811,7 @@ fn log_requests(stream: &str, item: &ItemFacts, found: &Kind) {
                 .as_ref()
                 .into_iter()
                 .flat_map(|head| &head.required)
-                .filter(|check| check.status == "PENDING")
+                .filter(|check| check.state == CheckState::Pending)
                 .map(|check| Cow::Borrowed(check.name.as_str()))
                 .collect(),
         });

@@ -27,6 +27,7 @@ use crate::eligibility::raw::PendingRequestRaw;
 use crate::eligibility::People;
 
 use super::events::UnreadReason;
+use super::states::{AccountKind, CheckState, ReviewDecision, ReviewState};
 
 /// How many items one query asks about.
 pub(super) const ITEMS_PER_QUERY: usize = 10;
@@ -50,11 +51,11 @@ const CHECK_FIELDS: &str = "pageInfo { hasNextPage hasPreviousPage endCursor } n
     ... on CheckRun { name status conclusion completedAt isRequired(pullRequestNumber: $i0) } \
     ... on StatusContext { context state createdAt isRequired(pullRequestNumber: $i0) } }";
 
-/// A login as REST spells it, and GitHub's kind of account (`User`, `Bot`, …).
+/// A login as REST spells it, and GitHub's kind of account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Login {
     pub(super) login: String,
-    pub(super) kind: String,
+    pub(super) kind: AccountKind,
 }
 
 /// Who a review is asked of.
@@ -128,7 +129,7 @@ pub(super) struct ItemFacts {
     pub(super) classic_protection: ClassicProtection,
     pub(super) completeness: Completeness,
     pub(super) read_head: Option<HeadFacts>,
-    pub(super) review_decision: Option<String>,
+    pub(super) review_decision: Option<ReviewDecision>,
     pub(super) author: Option<Login>,
     pub(super) assignees: Vec<String>,
     pub(super) requests: Vec<PendingRequest>,
@@ -152,7 +153,7 @@ pub(super) struct BranchRules {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HeadReview {
     pub(super) author: Login,
-    pub(super) state: String,
+    pub(super) state: ReviewState,
     pub(super) commit: Option<String>,
     pub(super) at: Option<DateTime<Utc>>,
 }
@@ -161,8 +162,7 @@ pub(super) struct HeadReview {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RequiredCheck {
     pub(super) name: String,
-    pub(super) status: String,
-    pub(super) conclusion: Option<String>,
+    pub(super) state: CheckState,
     pub(super) completed: Option<DateTime<Utc>>,
 }
 
@@ -553,7 +553,8 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
             Completeness::Incomplete(Wait::IncompleteFacts)
         },
         read_head: None,
-        review_decision: optional_text(node, "reviewDecision"),
+        review_decision: optional_text(node, "reviewDecision")
+            .map(|decision| ReviewDecision::parse(&decision)),
         author: node.get("author").and_then(login),
         assignees: nodes(node, "assignees")
             .filter_map(|assignee| assignee.get("login").and_then(Value::as_str))
@@ -613,7 +614,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         .filter_map(|review| {
             Some(HeadReview {
                 author: review.get("author").and_then(login)?,
-                state: review.get("state").and_then(Value::as_str)?.to_owned(),
+                state: ReviewState::parse(review.get("state").and_then(Value::as_str)?),
                 commit: review
                     .pointer("/commit/oid")
                     .and_then(Value::as_str)
@@ -651,7 +652,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
                 .count()
         && required
             .iter()
-            .all(|check| check.completed.is_some() || check.status != "COMPLETED")
+            .all(|check| check.completed.is_some() || !check.state.completed())
         && on_head
         && rollup.is_some_and(|rollup| complete(rollup, "contexts"))
         && !contexts.is_empty()
@@ -675,25 +676,17 @@ fn required_check(context: &Value) -> Option<RequiredCheck> {
     match context.get("__typename").and_then(Value::as_str)? {
         "CheckRun" => Some(RequiredCheck {
             name: context.get("name")?.as_str()?.to_owned(),
-            status: context.get("status")?.as_str()?.to_owned(),
-            conclusion: optional_text(context, "conclusion"),
+            state: CheckState::from_check_run(
+                context.get("status")?.as_str()?,
+                context.get("conclusion").and_then(Value::as_str),
+            ),
             completed: time(context, "completedAt").ok(),
         }),
-        "StatusContext" => {
-            let state = context.get("state")?.as_str()?;
-            if !matches!(
-                state,
-                "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED"
-            ) {
-                return None;
-            }
-            Some(RequiredCheck {
-                name: context.get("context")?.as_str()?.to_owned(),
-                status: "COMPLETED".to_owned(),
-                conclusion: Some(state.to_owned()),
-                completed: time(context, "createdAt").ok(),
-            })
-        }
+        "StatusContext" => Some(RequiredCheck {
+            name: context.get("context")?.as_str()?.to_owned(),
+            state: CheckState::from_status_context(context.get("state")?.as_str()?)?,
+            completed: time(context, "createdAt").ok(),
+        }),
         _ => None,
     }
 }
@@ -701,16 +694,13 @@ fn required_check(context: &Value) -> Option<RequiredCheck> {
 /// A GraphQL actor or author as REST spells it: a bot's login ends in `[bot]`.
 fn login(actor: &Value) -> Option<Login> {
     let name = actor.get("login").and_then(Value::as_str)?;
-    let kind = actor.get("__typename").and_then(Value::as_str)?;
-    let login = if kind == "Bot" && !name.to_ascii_lowercase().ends_with("[bot]") {
+    let kind = AccountKind::parse(actor.get("__typename").and_then(Value::as_str)?);
+    let login = if kind == AccountKind::Bot && !name.to_ascii_lowercase().ends_with("[bot]") {
         format!("{name}[bot]")
     } else {
         name.to_owned()
     };
-    Some(Login {
-        login,
-        kind: kind.to_owned(),
-    })
+    Some(Login { login, kind })
 }
 
 fn reviewer(node: &Value) -> Option<Reviewer> {
@@ -789,10 +779,10 @@ pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
         && item.rules.as_ref().is_some_and(|rules| rules.code_owner)
         && item.open
         && !item.draft
-        && matches!(
-            item.review_decision.as_deref(),
-            Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED")
-        )
+        && item
+            .review_decision
+            .as_ref()
+            .is_some_and(ReviewDecision::awaits_review)
         && only_owner_request(item, person)
 }
 
@@ -829,7 +819,7 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
         let Some(actor) = event.actor.as_ref() else {
             return Kind::UnreadFacts;
         };
-        return if people.is_person(Some(&actor.login), Some(&actor.kind)) {
+        return if people.is_person(Some(&actor.login), Some(actor.kind.as_str())) {
             Kind::ByName(event)
         } else {
             Kind::NotEligible(event)
@@ -868,9 +858,9 @@ fn code_owner_kind(
     if !only_owner_request(item, person) {
         return waiting(Wait::OtherCodeOwner);
     }
-    match item.review_decision.as_deref() {
-        Some("APPROVED") => return waiting(Wait::Approved),
-        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED") => {}
+    match &item.review_decision {
+        Some(ReviewDecision::Approved) => return waiting(Wait::Approved),
+        Some(decision) if decision.awaits_review() => {}
         _ => return waiting(Wait::IncompleteFacts),
     }
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
@@ -893,16 +883,14 @@ fn code_owner_kind(
     {
         return waiting(Wait::RequiredStatuses);
     }
-    if head.required.iter().any(|check| check.status == "PENDING") {
+    if head
+        .required
+        .iter()
+        .any(|check| check.state == CheckState::Pending)
+    {
         return waiting(Wait::RequiredCheckPending);
     }
-    let passed = head.required.iter().all(|check| {
-        check.status == "COMPLETED"
-            && matches!(
-                check.conclusion.as_deref(),
-                Some("SUCCESS" | "NEUTRAL" | "SKIPPED")
-            )
-    });
+    let passed = head.required.iter().all(|check| check.state.passed());
     if !passed {
         return waiting(Wait::Checks);
     }
@@ -910,7 +898,7 @@ fn code_owner_kind(
         .reviews
         .iter()
         .filter(|review| {
-            review.state == "APPROVED"
+            review.state == ReviewState::Approved
                 && review.commit.as_deref() == Some(head.head.as_str())
                 && !review.author.login.eq_ignore_ascii_case(person)
         })
@@ -919,7 +907,8 @@ fn code_owner_kind(
         return waiting(Wait::UnreviewedHead);
     }
     if head.reviews.iter().any(|review| {
-        review.state == "CHANGES_REQUESTED" && !review.author.login.eq_ignore_ascii_case(person)
+        review.state == ReviewState::ChangesRequested
+            && !review.author.login.eq_ignore_ascii_case(person)
     }) {
         return waiting(Wait::ChangesRequested);
     }

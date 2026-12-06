@@ -299,7 +299,10 @@ pub(super) fn review_request_built(
             raw: raw::write(&ReviewRequestRaw {
                 kind: Some(request_kind),
                 actor: event.actor.as_ref().map(|actor| actor.login.clone()),
-                actor_type: event.actor.as_ref().map(|actor| actor.kind.clone()),
+                actor_type: event
+                    .actor
+                    .as_ref()
+                    .map(|actor| actor.kind.as_str().to_owned()),
                 requested: Some(person.to_owned()),
                 as_code_owner: Some(as_code_owner),
                 head: item.head.clone(),
@@ -316,7 +319,7 @@ pub(super) fn review_request_built(
                         .iter()
                         .map(|review| ReviewRaw {
                             author: Some(review.author.login.clone()),
-                            state: Some(review.state.clone()),
+                            state: Some(review.state.as_str().to_owned()),
                             commit: review.commit.clone(),
                         })
                         .collect()
@@ -362,7 +365,10 @@ pub(super) fn assigned_built(
             raw: raw::write(&AssignedRaw {
                 assignee: Some(person.to_owned()),
                 actor: event.actor.as_ref().map(|actor| actor.login.clone()),
-                actor_type: event.actor.as_ref().map(|actor| actor.kind.clone()),
+                actor_type: event
+                    .actor
+                    .as_ref()
+                    .map(|actor| actor.kind.as_str().to_owned()),
             }),
         },
         repo,

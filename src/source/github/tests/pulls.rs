@@ -7,6 +7,7 @@ use super::super::pulls::{
     heads_query, items_query, kind, needs_head, parse_heads, parse_items, watched, HeadFacts,
     ItemFacts, Kind, Login, Wait, ITEMS_PER_QUERY,
 };
+use super::super::states::AccountKind;
 
 const PERSON: &str = "example-person";
 const HEAD: &str = "1111111111111111111111111111111111111111";
@@ -170,7 +171,7 @@ fn a_ready_change_of_an_agent_author_needs_the_person() -> Result<()> {
         event.actor,
         Some(Login {
             login: "example-implementer[bot]".to_owned(),
-            kind: "Bot".to_owned(),
+            kind: AccountKind::Bot,
         })
     );
     Ok(())
@@ -378,7 +379,7 @@ fn a_graphql_bot_actor_is_spelled_as_rest_spells_it() -> Result<()> {
     let item = item_of(&ready_pull())?;
     let expected = Some(Login {
         login: "example-implementer[bot]".to_owned(),
-        kind: "Bot".to_owned(),
+        kind: AccountKind::Bot,
     });
     assert_eq!(item.author, expected);
     assert_eq!(
