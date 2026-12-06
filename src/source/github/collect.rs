@@ -298,6 +298,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 facts.watch.forget(&stream, *number);
                 continue;
             };
+            warn_hidden_reviewers(&mut followed, &stream, &item);
             item.read_head = heads.remove(number);
             let found = kind(&item, item.read_head.as_ref(), people);
             log_requests(&stream, &item, &found);
@@ -323,6 +324,20 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         ));
     }
     followed
+}
+
+fn warn_hidden_reviewers(followed: &mut Followed, stream: &str, item: &ItemFacts) {
+    let hidden = item
+        .requests
+        .iter()
+        .filter(|request| request.reviewer == Reviewer::Hidden)
+        .count();
+    if hidden > 0 {
+        followed.warnings.push(format!(
+            "{stream}#{}: GitHub returned {hidden} pending review request(s) with a hidden reviewer",
+            item.number
+        ));
+    }
 }
 
 fn read_branch_rules<C: GithubApi + ?Sized>(
@@ -484,13 +499,7 @@ fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemF
         let requests: Vec<Value> = item
             .requests
             .iter()
-            .map(|request| {
-                let (reviewer, team) = match &request.reviewer {
-                    Reviewer::User(login) | Reviewer::Bot(login) => (login, false),
-                    Reviewer::Team(slug) => (slug, true),
-                };
-                json!({"reviewer": reviewer, "team": team, "as_code_owner": request.as_code_owner})
-            })
+            .map(super::pulls::PendingRequest::raw)
             .collect();
         fields.insert("draft".to_owned(), Value::Bool(item.draft));
         fields.insert("head".to_owned(), json!(item.head));

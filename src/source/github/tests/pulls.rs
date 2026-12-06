@@ -604,3 +604,158 @@ fn an_unread_actor_type_cannot_turn_an_automated_request_into_a_persons_request(
     assert_eq!(found, Kind::UnreadFacts);
     Ok(())
 }
+
+#[test]
+fn a_hidden_reviewer_preserves_every_item_in_a_ten_item_answer() -> Result<()> {
+    let numbers: Vec<u64> = (58..68).collect();
+    let mut aliases = serde_json::Map::new();
+    for (index, number) in numbers.iter().enumerate() {
+        let mut item = with(ready_pull(), "number", json!(number));
+        if *number == 58 {
+            item.pointer_mut("/reviewRequests/nodes")
+                .and_then(Value::as_array_mut)
+                .context("pending requests")?
+                .push(json!({"asCodeOwner": true, "requestedReviewer": null}));
+        }
+        aliases.insert(format!("i{index}"), item);
+    }
+    let items = parse_items(&json!({"data": {"repository": aliases}}), &numbers)?;
+    assert_eq!(items.len(), ITEMS_PER_QUERY);
+    for (number, item) in numbers.iter().zip(items) {
+        let item = item.context("the answer retains the item's facts")?;
+        assert_eq!(item.number, *number);
+        assert_eq!(item.head.as_deref(), Some(HEAD));
+        assert_eq!(item.request_events.len(), 1);
+        assert_eq!(item.requests.len(), if *number == 58 { 2 } else { 1 });
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hidden_code_owner_reviewer_waits_but_a_visible_only_owner_is_ready() -> Result<()> {
+    let mut item = ready_pull();
+    item.pointer_mut("/reviewRequests/nodes")
+        .and_then(Value::as_array_mut)
+        .context("pending requests")?
+        .push(json!({"asCodeOwner": true, "requestedReviewer": null}));
+    let (found, needs) = judged(&item, Some(&ready_head()))?;
+    assert_eq!(
+        why(&found).map(Wait::name),
+        Some("hidden-code-owner-reviewer"),
+        "{found:?}"
+    );
+    assert!(!needs);
+    let (control, needs) = judged(&ready_pull(), Some(&ready_head()))?;
+    assert!(matches!(control, Kind::Ready { .. }), "{control:?}");
+    assert!(needs);
+    Ok(())
+}
+
+#[test]
+fn a_hidden_non_owner_reviewer_does_not_block_readiness_or_a_persons_direct_request() -> Result<()>
+{
+    for direct in [false, true] {
+        let item = pull(
+            &actor("Bot", "example-implementer"),
+            vec![
+                user(PERSON, !direct),
+                json!({"asCodeOwner": direct, "requestedReviewer": null}),
+            ],
+            vec![asked(&actor("User", "ada"), REQUESTED)],
+        );
+        let (found, _) = judged(&item, Some(&ready_head()))?;
+        assert!(
+            if direct {
+                matches!(found, Kind::ByName(_))
+            } else {
+                matches!(found, Kind::Ready { .. })
+            },
+            "{found:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_pending_reviewers_still_fail_instead_of_becoming_hidden() {
+    for request in [
+        json!({}),
+        json!({"asCodeOwner": true}),
+        json!({"asCodeOwner": true, "requestedReviewer": {}}),
+        json!({"asCodeOwner": true, "requestedReviewer": 42}),
+        json!({"requestedReviewer": null}),
+        json!({"asCodeOwner": "true", "requestedReviewer": null}),
+        json!(true),
+    ] {
+        let item = pull(
+            &actor("Bot", "example-implementer"),
+            vec![request.clone()],
+            Vec::new(),
+        );
+        assert!(item_of(&item).is_err(), "{request}");
+    }
+}
+
+#[test]
+fn null_connection_nodes_preserve_known_facts_and_cannot_establish_readiness() -> Result<()> {
+    let mut wrongly_ready = Vec::new();
+    for connection in ["reviewRequests", "timelineItems"] {
+        let mut raw = ready_pull();
+        raw.pointer_mut(&format!("/{connection}/nodes"))
+            .and_then(Value::as_array_mut)
+            .context("item connection")?
+            .push(Value::Null);
+        let item = item_of(&raw)?;
+        assert_eq!(item.requests.len(), 1);
+        assert_eq!(item.request_events.len(), 1);
+        assert_eq!(item.head.as_deref(), Some(HEAD));
+        if kind(&item, Some(&head_of(&ready_head())?), &people()?) != Kind::UnreadFacts
+            || needs_head(&item, PERSON)
+        {
+            wrongly_ready.push(connection);
+        }
+    }
+    for path in [
+        "/latestOpinionatedReviews/nodes",
+        "/commits/nodes/0/commit/statusCheckRollup/contexts/nodes",
+    ] {
+        let mut raw = ready_head();
+        raw.pointer_mut(path)
+            .and_then(Value::as_array_mut)
+            .context("head connection")?
+            .push(Value::Null);
+        let facts = head_of(&raw)?;
+        assert_eq!(facts.reviews.len(), 1);
+        assert_eq!(facts.required.len(), 2);
+        if facts.complete
+            || why(&kind(&item_of(&ready_pull())?, Some(&facts), &people()?))
+                != Some(Wait::IncompleteFacts)
+        {
+            wrongly_ready.push(path);
+        }
+    }
+    assert!(wrongly_ready.is_empty(), "{wrongly_ready:?}");
+    Ok(())
+}
+
+#[test]
+fn a_null_review_event_reviewer_cannot_replace_the_known_request_event() -> Result<()> {
+    let item = pull(
+        &actor("Bot", "example-implementer"),
+        vec![user(PERSON, true)],
+        vec![
+            asked(&actor("Bot", "example-implementer"), REQUESTED),
+            json!({
+                "__typename": "ReviewRequestedEvent",
+                "createdAt": "2026-10-25T11:00:00Z",
+                "actor": actor("User", "ada"),
+                "requestedReviewer": null,
+            }),
+        ],
+    );
+    let facts = item_of(&item)?;
+    assert_eq!(facts.request_events.len(), 1);
+    let found = kind(&facts, Some(&head_of(&ready_head())?), &people()?);
+    assert!(matches!(found, Kind::Ready { .. }), "{found:?}");
+    Ok(())
+}

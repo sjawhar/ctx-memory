@@ -296,11 +296,7 @@ pub(super) fn review_request_built(
                 "as_code_owner": as_code_owner,
                 "head": item.head.as_deref(),
                 "code_owner_required": item.rules.as_ref().map(|rules| rules.code_owner),
-                "review_requests": item.requests.iter().map(|request| json!({
-                    "reviewer": match &request.reviewer { super::pulls::Reviewer::User(login) | super::pulls::Reviewer::Bot(login) | super::pulls::Reviewer::Team(login) => login },
-                    "team": matches!(request.reviewer, super::pulls::Reviewer::Team(_)),
-                    "as_code_owner": request.as_code_owner,
-                })).collect::<Vec<_>>(),
+                "review_requests": item.requests.iter().map(super::pulls::PendingRequest::raw).collect::<Vec<_>>(),
                 "reviews": item.read_head.as_ref().map(|head| head.reviews.iter().map(|review| json!({"author": review.author.login, "state": review.state, "commit": review.commit})).collect::<Vec<_>>()),
             }),
         },

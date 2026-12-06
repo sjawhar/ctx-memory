@@ -55,6 +55,8 @@ pub(super) enum Reviewer {
     User(String),
     Team(String),
     Bot(String),
+    /// GitHub returned no reviewer identity.
+    Hidden,
 }
 
 impl Reviewer {
@@ -69,6 +71,17 @@ impl Reviewer {
 pub(super) struct PendingRequest {
     pub(super) reviewer: Reviewer,
     pub(super) as_code_owner: bool,
+}
+
+impl PendingRequest {
+    pub(super) fn raw(&self) -> Value {
+        let (reviewer, team) = match &self.reviewer {
+            Reviewer::User(login) | Reviewer::Bot(login) => (Some(login), Some(false)),
+            Reviewer::Team(slug) => (Some(slug), Some(true)),
+            Reviewer::Hidden => (None, None),
+        };
+        json!({"reviewer": reviewer, "team": team, "as_code_owner": self.as_code_owner})
+    }
 }
 
 /// When a review was asked, by whom, of whom.
@@ -160,6 +173,7 @@ pub(super) enum Wait {
     Approved,
     /// Another code owner's review is pending too.
     OtherCodeOwner,
+    HiddenCodeOwnerReviewer,
     /// The run has no facts of the pull request's current head.
     NoHeadFacts,
     /// A required check has not passed.
@@ -181,6 +195,7 @@ impl Wait {
             Self::Draft => "draft",
             Self::Approved => "approved",
             Self::OtherCodeOwner => "other-code-owner",
+            Self::HiddenCodeOwnerReviewer => "hidden-code-owner-reviewer",
             Self::NoHeadFacts => "no-head-facts",
             Self::Checks => "checks",
             Self::UnreviewedHead => "unreviewed-head",
@@ -392,13 +407,15 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
             .collect(),
         requests: nodes(node, "reviewRequests")
             .map(|request| -> Result<PendingRequest> {
+                let requested = request
+                    .get("requestedReviewer")
+                    .context("no requestedReviewer")?;
                 Ok(PendingRequest {
-                    reviewer: reviewer(
-                        request
-                            .get("requestedReviewer")
-                            .context("no requestedReviewer")?,
-                    )
-                    .context("unknown requestedReviewer")?,
+                    reviewer: if requested.is_null() {
+                        Reviewer::Hidden
+                    } else {
+                        reviewer(requested).context("unknown requestedReviewer")?
+                    },
                     as_code_owner: request
                         .get("asCodeOwner")
                         .and_then(Value::as_bool)
@@ -655,6 +672,13 @@ fn code_owner_kind(
         Some("APPROVED") => return waiting(Wait::Approved),
         Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED") => {}
         _ => return waiting(Wait::IncompleteFacts),
+    }
+    if item
+        .requests
+        .iter()
+        .any(|request| request.as_code_owner && request.reviewer == Reviewer::Hidden)
+    {
+        return waiting(Wait::HiddenCodeOwnerReviewer);
     }
     if !only_owner_request(item, person) {
         return waiting(Wait::OtherCodeOwner);

@@ -868,3 +868,111 @@ fn readable_classic_protection_is_used_when_the_rules_endpoint_is_missing() -> R
     );
     Ok(())
 }
+
+#[test]
+fn a_hidden_reviewer_warns_once_without_poisoning_its_ten_item_query() -> Result<()> {
+    let fake = fake();
+    feed(&fake, (58..68).map(rest_pull).collect());
+    for number in 58..68 {
+        let mut item = owner_pull(number);
+        if number == 58 {
+            item.pointer_mut("/reviewRequests/nodes")
+                .and_then(Value::as_array_mut)
+                .context("pending requests")?
+                .extend([
+                    json!({"asCodeOwner": true, "requestedReviewer": null}),
+                    json!({"asCodeOwner": false, "requestedReviewer": null}),
+                ]);
+        }
+        knows(
+            &fake,
+            number,
+            item,
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+    }
+    let first = first_request()?;
+    let outcome = run(&fake, &first, &ruled(60))?;
+    let pulls = labelled(&outcome, "pull_request");
+    assert_eq!(pulls.len(), 10);
+    for number in 58..68 {
+        let pointer = format!("github:example-org/tasks#{number}");
+        let pull = pulls
+            .iter()
+            .find(|record| record.pointer == pointer)
+            .context("each item retains its facts")?;
+        assert_eq!(pull.raw.get("head"), Some(&json!(HEAD)), "{pointer}");
+    }
+    let hidden = pulls
+        .iter()
+        .find(|record| record.pointer == "github:example-org/tasks#58")
+        .context("item with hidden reviewer")?;
+    let pending = hidden
+        .raw
+        .get("review_requests")
+        .and_then(Value::as_array)
+        .context("stored pending requests")?;
+    assert_eq!(pending.len(), 3);
+    assert_eq!(
+        pending.get(1),
+        Some(&json!({"reviewer": null, "team": null, "as_code_owner": true}))
+    );
+    let requests = labelled(&outcome, "review-request");
+    assert_eq!(requests.len(), 9);
+    assert!(requests
+        .iter()
+        .all(|record| !record.pointer.starts_with("github:example-org/tasks#58/")));
+    let warnings = stream_warnings(&outcome);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings.first().context("hidden reviewer warning")?;
+    assert!(warning.contains("github:example-org/tasks#58"), "{warning}");
+    assert!(
+        warning.contains("2 pending review request(s) with a hidden reviewer"),
+        "{warning}"
+    );
+    let log = take_logged()?;
+    assert!(
+        log.iter().any(
+            |line| line.get("item") == Some(&json!("github:example-org/tasks#58"))
+                && line.get("verdict") == Some(&json!("waiting"))
+                && line.get("why") == Some(&json!("hidden-code-owner-reviewer"))
+        ),
+        "{log:?}"
+    );
+    assert_eq!(watched_numbers(&first)?.len(), 10);
+    assert_eq!(fake.fact_queries(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_persons_direct_request_keeps_hidden_code_owner_facts() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        fact_pull(
+            58,
+            "OPEN",
+            vec![
+                to_person(false),
+                json!({"asCodeOwner": true, "requestedReviewer": null}),
+            ],
+            vec![asked(&actor("User", "ada"))],
+        ),
+        None,
+    );
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    let requests = labelled(&outcome, "review-request");
+    let record = requests.first().context("direct request is kept")?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(record.raw.get("kind"), Some(&json!("by_name")));
+    assert_eq!(
+        record.raw.pointer("/review_requests/1"),
+        Some(&json!({
+            "reviewer": null, "team": null, "as_code_owner": true,
+        }))
+    );
+    assert_eq!(stream_warnings(&outcome).len(), 1);
+    Ok(())
+}
