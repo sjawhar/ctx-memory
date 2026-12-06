@@ -247,8 +247,7 @@ fn stop(
             }
             let until_takeover = lease
                 .until_takeover()
-                .map(|left| left.saturating_sub(2 * POLL))
-                .unwrap_or_default();
+                .map_or_default(|left| left.saturating_sub(2 * POLL));
             remaining = remaining.min(until_takeover);
         }
         if remaining.is_zero() {

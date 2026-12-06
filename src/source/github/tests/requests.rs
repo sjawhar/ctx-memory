@@ -202,8 +202,7 @@ pub(super) fn watched_numbers(request: &FetchRequest) -> Result<Vec<u64>> {
     Ok(watch_file(request)?
         .pointer("/items/github:example-org~1tasks")
         .and_then(Value::as_array)
-        .map(|numbers| numbers.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default())
+        .map_or_default(|numbers| numbers.iter().filter_map(Value::as_u64).collect()))
 }
 
 pub(super) fn requested_seconds() -> Result<i64> {

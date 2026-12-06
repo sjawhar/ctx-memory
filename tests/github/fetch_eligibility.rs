@@ -132,14 +132,13 @@ fn window(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
     let warnings = manifest
         .get("warnings")
         .and_then(Value::as_array)
-        .map(|warnings| {
+        .map_or_default(|warnings| {
             warnings
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     Ok((pointers, warnings))
 }
 
@@ -160,10 +159,7 @@ fn a_fetch_stores_only_eligible_github_messages() -> Result<()> {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let asked = served
-            .lock()
-            .map(|busy| busy.requests.clone())
-            .unwrap_or_default();
+        let asked = served.lock().map_or_default(|busy| busy.requests.clone());
         found.push((window?, asked));
     }
     let [((ruled, ruled_warnings), ruled_requests), ((unruled, _), unruled_requests)] =
