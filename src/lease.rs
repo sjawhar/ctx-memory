@@ -335,9 +335,8 @@ impl Lease {
                 self.held.object
             );
         }
-        let age = self.held.clock.now() - state.renewed_at;
-        let maximum_age = Duration::seconds(TAKEOVER) - Duration::from_std(reserve)?;
-        if age >= maximum_age {
+        let (age, left) = self.held.renewal_age(&state);
+        if left <= reserve {
             bail!(
                 "the {} lease has not been renewed for {} seconds; another copy may take it over after {TAKEOVER} seconds, so this copy stops writing",
                 self.held.object,
@@ -345,6 +344,17 @@ impl Lease {
             );
         }
         Ok(state.generation)
+    }
+
+    /// How long until another copy may take this lease over, by this copy's clock and its last
+    /// renewal: zero once it may.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lease state was poisoned.
+    pub fn until_takeover(&self) -> Result<Wait> {
+        let state = self.held.state()?;
+        Ok(self.held.renewal_age(&state).1)
     }
 
     /// Stops renewing the lease without giving it up, which a copy whose check failed does.
@@ -545,6 +555,16 @@ impl Held {
     fn set(&self, state: State) -> Result<()> {
         *self.state()? = state;
         Ok(())
+    }
+
+    /// The age of `state`'s last renewal by this copy's clock, read once, and how long is left
+    /// before another copy may take the lease over: zero once it may.
+    fn renewal_age(&self, state: &State) -> (Duration, Wait) {
+        let age = self.clock.now() - state.renewed_at;
+        let left = (Duration::seconds(TAKEOVER) - age)
+            .to_std()
+            .unwrap_or_default();
+        (age, left)
     }
 
     /// Waits for the next renewal, and reports whether the lease is stopping instead.

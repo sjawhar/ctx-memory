@@ -214,15 +214,8 @@ fn stop(
         let mut remaining = deadline.saturating_duration_since(Instant::now());
         if let Some(lease) = lease {
             let until_takeover = lease
-                .held
-                .state()
-                .map(|state| {
-                    (chrono::Duration::seconds(super::TAKEOVER)
-                        - (lease.held.clock.now() - state.renewed_at))
-                        .to_std()
-                        .unwrap_or_default()
-                        .saturating_sub(2 * POLL)
-                })
+                .until_takeover()
+                .map(|left| left.saturating_sub(2 * POLL))
                 .unwrap_or_default();
             remaining = remaining.min(until_takeover);
         }
