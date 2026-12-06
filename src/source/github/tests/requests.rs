@@ -860,6 +860,54 @@ fn branch_rule_reads_do_not_exceed_the_paid_rest_budget() -> Result<()> {
 }
 
 #[test]
+fn a_failed_ruleset_read_leaves_the_request_waiting() -> Result<()> {
+    let url = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    let forbidden = format!(
+        r#"GitHub answered 403 Forbidden {{"message":"Resource not accessible by integration"}}, to GET {url}"#
+    );
+    let bad_gateway = format!("GitHub answered 502 Bad Gateway <html>, to GET {url}");
+    for failure in [None, Some("403"), Some("5xx"), Some("network")] {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        knows(
+            &fake,
+            58,
+            owner_pull(58),
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+        match failure {
+            Some("403") => {
+                fake.failures.borrow_mut().insert(url.clone(), forbidden.clone());
+            }
+            Some("5xx") => {
+                fake.failures.borrow_mut().insert(url.clone(), bad_gateway.clone());
+            }
+            Some(_) => {
+                fake.no_answer.borrow_mut().insert(url.clone(), 3);
+            }
+            None => {}
+        }
+        let first = first_request()?;
+        let outcome = run(&fake, &first, &ruled(60))?;
+        let records = labelled(&outcome, "review-request").len();
+        let warned = stream_warnings(&outcome)
+            .iter()
+            .any(|warning| warning.contains("1 item(s); reason=unread-branch-rules"));
+        if failure.is_none() {
+            // The control: the same request with the ruleset read is ready.
+            assert_eq!((records, warned), (1, false), "{:?}", outcome.warnings);
+            continue;
+        }
+        assert_eq!((records, warned), (0, true), "{failure:?}: {:?}", outcome.warnings);
+        assert_eq!(watched_numbers(&first)?, vec![58], "{failure:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn readable_classic_protection_is_used_when_the_rules_endpoint_is_missing() -> Result<()> {
     let fake = fake();
     feed(&fake, vec![rest_pull(58)]);

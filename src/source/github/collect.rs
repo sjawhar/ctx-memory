@@ -450,10 +450,12 @@ fn branch_rules<C: GithubApi + ?Sized>(
         repo.name,
         crate::api::client::percent_encode(branch)
     );
+    // Only GitHub's `404` says the branch has no rules endpoint; a read that failed — refused,
+    // a server error, no answer — leaves the rules unread, and the request waits for them.
     let page = match reader.page(&url, 0, true) {
         Ok(Ok(page)) => page,
         Ok(Err(stop)) => return RulesRead::Incomplete(rest_wait(stop)),
-        Err(_) => return RulesRead::Unavailable,
+        Err(_) => return RulesRead::Incomplete(Wait::BranchRules),
     };
     if page.kind == PageKind::Missing {
         return RulesRead::Unavailable;

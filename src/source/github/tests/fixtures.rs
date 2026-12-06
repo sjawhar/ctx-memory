@@ -60,6 +60,9 @@ pub(super) struct FakeGithub {
     /// How many more requests for each URL GitHub refuses with `401`, as it refuses a token from
     /// the token secret that the minter has since replaced.
     pub(super) unauthorized: RefCell<BTreeMap<String, u32>>,
+    /// What GitHub answers to each URL it refuses with an HTTP status, as the client reports
+    /// that refusal: `GitHub answered <status> <body>, to GET <url>`.
+    pub(super) failures: RefCell<BTreeMap<String, String>>,
     /// For each time the source read the token secret again, how many reads it had sent then.
     pub(super) tokens_read_at: RefCell<Vec<usize>>,
     /// What the GraphQL API answers of each item (`owner/name#n`) to a fact query.
@@ -204,11 +207,21 @@ impl GithubApi for FakeGithub {
                     .context(Unauthorized),
             );
         }
-        self.pages
-            .borrow()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| anyhow!("no fake page for {url}"))
+        if let Some(failure) = self.failures.borrow().get(url) {
+            return Err(anyhow!("{failure}"));
+        }
+        if let Some(page) = self.pages.borrow().get(url) {
+            return Ok(page.clone());
+        }
+        // A ruleset read the test does not answer finds no rules endpoint (`404`), so the
+        // branch's classic protection rule decides.
+        if url.contains("/rules/branches/") {
+            return Ok(Page {
+                kind: PageKind::Missing,
+                ..Page::default()
+            });
+        }
+        Err(anyhow!("no fake page for {url}"))
     }
 
     fn graphql(&self, _installation: u64, request: &Value) -> Result<Value> {
