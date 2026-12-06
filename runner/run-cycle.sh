@@ -1958,6 +1958,7 @@ EOF
 		moves="$(marker_action "$pending" "$(passable_windows "$pending" "$(done_thread_keys "$pending")")")"
 		move_marker "$moves" >&2 || return 1
 		check_passed_windows "after the workers"
+		[ -z "$passed_unreadable" ] || return 1
 	fi
 	echo "run-cycle: round $round: $round_completed thread(s) done, $((round_assigned-round_completed)) not done; marker ${moves:-stays}" >&2
 }

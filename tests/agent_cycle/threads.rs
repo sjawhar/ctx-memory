@@ -1106,3 +1106,21 @@ fn a_replay_that_succeeds_after_a_prior_failure_does_not_keep_a_transient_blocke
     );
     Ok(())
 }
+
+#[test]
+fn a_thread_run_fails_when_its_passed_window_check_reports_an_unreadable_window() -> Result<()> {
+    let h = Harness::new("thread-passed-window-unreadable")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    h.put("pending-answers", &json!([answer(&[], &[])]))?;
+    let out = h.run("check_passed_windows() { passed_unreadable=1; }; run_threads")?;
+    assert!(h.calls().contains("marker advance w1"));
+    assert!(
+        !out.status.success(),
+        "the run ignored its unreadable-window report: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
