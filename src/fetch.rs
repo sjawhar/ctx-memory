@@ -392,8 +392,6 @@ pub fn replay(context: &Context, options: &ReplayOptions) -> Result<ReplayOutcom
     let mut progress = replay::load(&progress_path, &cohort.sha256)?;
     let exclusion = Exclusion::configured(&context.config)?;
     let store = Store::load(data, state)?;
-    // What the windows this store has not indexed yet delivered is what the store holds now too.
-    store.catch_up(data)?;
     let completed = windows::after(&data.windows(), None)?;
     if note_published(&completed, &cohort.sha256, &mut progress)? {
         check_lease(lease.as_ref(), "noting the replayed windows")?;

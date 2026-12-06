@@ -14,6 +14,13 @@ use crate::record::Record;
 
 static NEXT_WINDOW_SUFFIX: AtomicU16 = AtomicU16::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read a window's records, so a test can count the reads of
+    /// what it calls; each test runs on a thread of its own.
+    pub(crate) static RECORDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A collision-resistant identifier for one bounded fetch window.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -114,6 +121,8 @@ impl Window {
     ///
     /// Returns an error when the JSONL file cannot be read or one line is invalid.
     pub fn records(&self) -> Result<Vec<SourcedRecord>> {
+        #[cfg(test)]
+        RECORDS_READ.with(|read| read.set(read.get() + 1));
         let path = self.dir.join("records.jsonl");
         let file = fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let mut records = Vec::new();
