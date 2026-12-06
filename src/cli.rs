@@ -15,6 +15,7 @@ use crate::api::github;
 use crate::context::Context;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta;
+use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::fetch::{self, FetchOptions, ReplayOptions};
 use crate::git;
@@ -1122,7 +1123,7 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
         give_back(lease, run.sink.err);
         computed
     } else {
-        delta::read(&window, &exclusion)?.with_context(|| {
+        delta::read(&window, &exclusion, &Eligibility::configured(&context.config)?)?.with_context(|| {
             format!(
                 "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
                 window.id, window.id

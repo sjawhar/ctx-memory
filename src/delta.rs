@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 use crate::config::SourceConfig;
+use crate::eligibility::Eligibility;
 use crate::embed::{cosine, Embed, MEANING_THRESHOLD};
 use crate::exclude::Exclusion;
 use crate::index;
@@ -165,6 +166,18 @@ impl Delta {
         self.new_messages
             .retain(|message| !exclusion.matches(&message.pointer));
         self.retain_replies(|pointer| !exclusion.matches(pointer));
+    }
+
+    /// Leaves out every message `dropped` names, the pointers the eligibility rule refuses, and
+    /// every reply it names from the open flags, dropping a flag left with no reply, as
+    /// [`Delta::exclude`] does for an exclusion.
+    pub fn admit(&mut self, dropped: &BTreeSet<String>) {
+        if dropped.is_empty() {
+            return;
+        }
+        self.new_messages
+            .retain(|message| !dropped.contains(&message.pointer));
+        self.retain_replies(|pointer| !dropped.contains(pointer));
     }
 
     /// Holds a delta written before sources were held to [`MAX_POINTER_BYTES`] to it, as the
@@ -1106,7 +1119,9 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
 }
 
 /// Reads one window's durable delta, if it has been written, without the messages `exclusion`
-/// names, for an answer that hands its messages to an agent (`ctx pending`, `ctx delta`).
+/// names or `eligibility` refuses, for an answer that hands its messages to an agent
+/// (`ctx pending`, `ctx delta`). A window fetched before either existed is read this way, so
+/// its files are never rewritten.
 ///
 /// A message whose pointer is longer than [`MAX_POINTER_BYTES`], which only a delta written
 /// before sources were held to it can carry, is refused rather than left out: an answer
@@ -1114,14 +1129,23 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
 ///
 /// # Errors
 ///
-/// Returns an error when the delta cannot be read, decoded, or uses another format version,
-/// or lists a message whose pointer is past the bound.
-pub fn read(window: &Window, exclusion: &Exclusion) -> Result<Option<Delta>> {
+/// Returns an error when the delta or, under the rule, the window's records cannot be read or
+/// decoded, the delta uses another format version, or it lists a message whose pointer is past
+/// the bound.
+pub fn read(
+    window: &Window,
+    exclusion: &Exclusion,
+    eligibility: &Eligibility,
+) -> Result<Option<Delta>> {
     let Some(mut delta) = read_file(window)? else {
         return Ok(None);
     };
     // What the deployment excludes is not handed to an agent, so it is not refused either.
     delta.exclude(exclusion);
+    if !eligibility.is_off() {
+        let dropped = eligibility.dropped_in(window)?;
+        delta.admit(&dropped);
+    }
     if let Some(long) = delta
         .new_messages
         .iter()
