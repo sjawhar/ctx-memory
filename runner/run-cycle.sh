@@ -1502,10 +1502,16 @@ write_dispositions() {
 	fi
 	written_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	for window in $(printf '%s' "$3" | jq -r '.windows[].window'); do
-		lines="$(printf '%s' "$3" | jq -c --arg window "$window" --arg at "$written_at" \
+		unwritten=null
+		if [ "$1" = threads ]; then
+			wanted="$(printf '%s' "$3" | jq -c --arg window "$window" '[.windows[] | select(.window==$window) | .dispositions[].pointers[]] | unique')" || return 1
+			unwritten="$(undisposed "$window" "$wanted" pointers)" || return 1
+		fi
+		lines="$(printf '%s\n' "$3" "$unwritten" | jq -cs --arg window "$window" --arg at "$written_at" \
 			--arg mode "$1" --arg session "$2" '
-			.windows[] | select(.window == $window) | .dispositions[] as $disposition
+			.[1] as $unwritten | .[0] | .windows[] | select(.window == $window) | .dispositions[] as $disposition
 			| $disposition.pointers[]
+			| select($unwritten==null or IN($unwritten[]))
 			| {pointer: ., window: $window, at: $at}
 				+ (if $disposition.record then {disposition: "record", record: $disposition.record}
 					else {disposition: "none", reason: $disposition.reason} end)
@@ -1522,8 +1528,9 @@ undisposed() {
 	*) ledger_file="$ledger_dir/$1.jsonl" ;;
 	esac
 	[ -f "$ledger_file" ] || ledger_file=/dev/null
-	jq -Rnr --arg window "$1" --argjson wanted "$2" '
-		def nonempty: type == "string" and length > 0;
+	printf '%s' "$2" | jq -Rnr --arg window "$1" --slurpfile wanted /dev/stdin --arg output "${3-count}" '
+		$wanted[0] as $wanted
+		| def nonempty: type == "string" and length > 0;
 		def complete:
 			try (type == "object" and (.pointer | nonempty) and .window == $window
 				and (.at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and (fromdateiso8601 | type == "number"))
@@ -1537,7 +1544,7 @@ undisposed() {
 			(try ($line | fromjson) catch null) as $entry
 			| if ($entry | complete) then .[$entry.pointer] = true
 				else ("run-cycle: window \($window): ignoring incomplete disposition at line \(input_line_number)\n" | stderr | empty), . end)) as $held
-		| [$wanted[] | select($held[.] | not)] | length' "$ledger_file"
+		| [$wanted[] | select($held[.] | not)] | if $output=="pointers" then . else length end' "$ledger_file"
 }
 
 # Each validated window of pending answer $1, with its listed and undisposed message counts.

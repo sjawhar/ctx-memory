@@ -329,3 +329,36 @@ fn cross_declines_accept_exactly_the_five_supported_reasons() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn retrying_a_thread_with_an_unacknowledged_note_keeps_one_ledger_line_per_pointer() -> Result<()> {
+    let h = fixture("notes-retry-ledger-once")?;
+    let result = worker(
+        json!({"record":"decisions/own.md","pointers":[NEW]}),
+        &[note("decisions/x.md", false)],
+    );
+    let applied = json!({"thread":KEY,"record":"decisions/x.md","pointer":PROOF});
+    h.put(
+        "answers",
+        &json!([
+            result,
+            cross(vec![], vec![], &[]),
+            result,
+            cross(vec![applied], vec![], &["decisions/x.md"])
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1; run_thread_round 2")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ledger = json_output(&h, "jq -sc . \"$ledger_dir/w1.jsonl\"")?;
+    assert_eq!(ledger.as_array().map(Vec::len), Some(1), "{ledger}");
+    assert_eq!(
+        ledger.pointer("/0/record"),
+        Some(&json!("decisions/own.md"))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
