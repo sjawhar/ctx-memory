@@ -840,17 +840,20 @@ impl Store {
 
     /// The thread key of the newest stored version of a message.
     ///
+    /// A thread view asks this of every message an answer lists and every pointer a record
+    /// cites, so the statement is prepared once per connection.
+    ///
     /// # Errors
     ///
     /// Returns an error when SQLite cannot read.
     pub fn thread_key_of(&self, pointer: &str) -> Result<Option<String>> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT thread_key FROM record WHERE pointer = ?1
                  ORDER BY last_seen DESC, rowid DESC LIMIT 1",
-                [pointer],
-                |row| row.get(0),
             )
+            .context("preparing the thread-key lookup")?
+            .query_row([pointer], |row| row.get(0))
             .optional()
             .context("reading a message's thread key")
     }

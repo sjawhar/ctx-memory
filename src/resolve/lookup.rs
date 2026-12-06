@@ -1,5 +1,7 @@
 //! Local and live cited-pointer lookup.
 
+use std::num::NonZeroUsize;
+
 use anyhow::{anyhow, Context as _, Result};
 use chrono::Utc;
 
@@ -16,7 +18,7 @@ pub(super) struct ResolvedText {
     pub(super) text: Option<String>,
     pub(super) verbatim: bool,
     pub(super) source_error: Option<String>,
-    pub(super) omitted_messages: Option<usize>,
+    pub(super) omitted_messages: Option<NonZeroUsize>,
 }
 
 /// What every lookup reads: the run's context, the local store, the configured schemes, and
@@ -30,11 +32,17 @@ pub(super) struct Lookup<'a> {
     pub(super) eligibility: &'a Eligibility,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Reach {
+/// How much of a pointer's conversation a lookup reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The message the pointer names, or a Gmail thread pointer's whole thread.
     One,
+    /// The message and the replies stored under it, every version, whatever the eligibility
+    /// rule says: what a citation check reads.
     Replies,
-    Thread { newest: Option<usize> },
+    /// Every message stored under the pointer's thread key that the eligibility rule keeps,
+    /// oldest first; with `newest`, only that many of the newest.
+    Thread { newest: Option<NonZeroUsize> },
 }
 
 #[derive(Clone, Copy)]
@@ -235,9 +243,9 @@ pub(super) fn resolve_local(
     eligibility: &Eligibility,
     pointer: &Pointer,
     reach: Reach,
-) -> Result<(Option<String>, Option<usize>)> {
+) -> Result<(Option<String>, Option<NonZeroUsize>)> {
     let (mut records, omitted) = local_records(store, schemes, eligibility, pointer, reach)?;
-    if records.is_empty() && omitted.is_none() {
+    if records.is_empty() {
         return Ok((None, omitted));
     }
     for record in &mut records {
@@ -255,19 +263,17 @@ pub(super) fn local_records(
     eligibility: &Eligibility,
     pointer: &Pointer,
     reach: Reach,
-) -> Result<(Vec<crate::record::Record>, Option<usize>)> {
+) -> Result<(Vec<crate::record::Record>, Option<NonZeroUsize>)> {
     if let Reach::Thread { newest } = reach {
-        let pointer = pointer.to_string();
-        let key = store
-            .thread_key_of(&pointer)?
-            .unwrap_or_else(|| crate::thread::key(&pointer, None));
+        let key = crate::thread::key_in(store, &pointer.to_string(), None)?;
         let mut records = store.thread_records(&key)?;
         records.retain(|record| eligibility.admits(record));
-        let omitted = newest.map_or(0, |limit| records.len().saturating_sub(limit));
-        if omitted > 0 {
-            records.drain(..omitted);
+        let omitted =
+            newest.and_then(|limit| NonZeroUsize::new(records.len().saturating_sub(limit.get())));
+        if let Some(omitted) = omitted {
+            records.drain(..omitted.get());
         }
-        return Ok((records, (omitted > 0).then_some(omitted)));
+        return Ok((records, omitted));
     }
     let is_gmail_thread = pointer.scheme == "gmail" && pointer.locator.starts_with("thread/");
     if matches!(reach, Reach::One) && !is_gmail_thread {

@@ -774,6 +774,31 @@ fn resolve_thread_newest_bounds_a_long_thread() -> Result<()> {
     remove_scratch(&root)
 }
 
+/// `--newest 0` would keep no message and still claim to answer, so it is a usage error.
+#[test]
+fn resolve_thread_newest_refuses_zero() -> Result<()> {
+    let root = scratch("github-newest-zero")?;
+    let tree = thread_fixture(&root, 2, false)?;
+    let newest = |count: &str| {
+        thread_run(
+            &tree,
+            &root.join("state"),
+            &[
+                "resolve",
+                "--thread",
+                "--newest",
+                count,
+                "github:example-org/widgets#42",
+            ],
+        )
+    };
+    let zero = newest("0")?;
+    assert_eq!(zero.status.code(), Some(2), "{zero:?}");
+    let one = newest("1")?;
+    assert_eq!(one.status.code(), Some(0), "control: {one:?}");
+    remove_scratch(&root)
+}
+
 #[test]
 fn resolve_thread_leaves_out_messages_the_eligibility_rule_refuses() -> Result<()> {
     let root = scratch("github-eligible")?;

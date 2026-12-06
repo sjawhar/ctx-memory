@@ -514,19 +514,15 @@ pub fn pending(context: &Context, limit: Option<usize>, threads: bool) -> Result
                         .collect::<std::collections::BTreeMap<_, _>>()
                 })
                 .unwrap_or_default();
-            let listed = pending
-                .windows
-                .iter()
-                .map(|window| {
-                    let messages = window
-                        .listed_pointers
-                        .iter()
-                        .filter_map(|pointer| messages.get(pointer.as_str()).copied().cloned())
-                        .collect();
-                    (window.window.clone(), messages)
+            let listed = pending.windows.iter().flat_map(|window| {
+                window.listed_pointers.iter().filter_map(|pointer| {
+                    messages
+                        .get(pointer.as_str())
+                        .map(|message| (window.window.as_str(), *message))
                 })
-                .collect::<Vec<_>>();
-            pending.threads = Some(thread::view(&listed, &citing, &store, serving.eligibility)?);
+            });
+            let threads = thread::view(listed, &citing, &store, serving.eligibility)?;
+            pending.threads = Some(threads);
         }
         Ok(pending)
     })

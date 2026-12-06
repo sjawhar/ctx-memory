@@ -625,6 +625,31 @@ fn scoped_context_admits_github_links_only_under_a_configured_prefix() -> Result
     remove_fixture(&tree)
 }
 
+/// A record scope names the record however its path is spelled, as every other record read
+/// does: `decisions//x.md` is `decisions/x.md`.
+#[test]
+fn a_record_context_takes_the_records_path_in_any_spelling_the_tree_accepts() -> Result<()> {
+    let (tree, request) = scoped_fixture("context-record-spelling")?;
+    let local = support::ctx_local(&tree, &["context", "--record", "decisions//x.md"])?;
+    assert_eq!(local.exit_code, 0, "{}", local.stderr);
+    let sent: Value = serde_json::from_str(&std::fs::read_to_string(&request)?)?;
+    assert_eq!(
+        sent.get("subjects"),
+        Some(&serde_json::json!([
+            "https://github.com/example-org/widgets/issues/42",
+            "ACME-7"
+        ]))
+    );
+    let thread = support::ctx_local(&tree, &["--json", "thread", "--record", "decisions//x.md"])?;
+    assert_eq!(thread.exit_code, 0, "{}", thread.stderr);
+    assert!(
+        thread.stdout.contains("github:example-org/widgets#42"),
+        "{}",
+        thread.stdout
+    );
+    remove_fixture(&tree)
+}
+
 #[test]
 fn scoped_context_refuses_malformed_scopes_and_missing_records() -> Result<()> {
     let (tree, request) = scoped_fixture("context-scope-errors")?;

@@ -7,6 +7,7 @@ mod quotes;
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
@@ -21,7 +22,8 @@ use crate::source::slack::{slack_schemes, Mentions};
 use crate::store::Store;
 use crate::tree::{Doc, Tree};
 
-use lookup::{resolve_with_live, Lookup, Reach, ResolutionMode};
+pub use lookup::Reach;
+use lookup::{resolve_with_live, Lookup, ResolutionMode};
 use provenance::verify_pointers;
 use quotes::{quote_claims, refresh_quote_sources, verify_quotes};
 
@@ -32,8 +34,9 @@ pub struct Resolved {
     pub pointer: Option<String>,
     pub text: Option<String>,
     pub error: Option<String>,
+    /// The older messages of the thread `--newest` leaves out.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub omitted_messages: Option<usize>,
+    pub omitted_messages: Option<NonZeroUsize>,
     #[serde(skip)]
     pub source_error: bool,
 }
@@ -68,18 +71,14 @@ pub struct Verification {
     pub source_errors: bool,
 }
 
-/// Resolves `pointers` from the local store, then through each owning source's `resolve` operation.
+/// Resolves `pointers` from the local store, then through each owning source's `resolve`
+/// operation, each as far as `reach` goes.
 ///
 /// # Errors
 ///
 /// Returns an error when the context has no state directory, a configured source cannot run, or
 /// the local store cannot be opened, updated, or read.
-pub fn resolve(
-    context: &Context,
-    pointers: &[String],
-    thread: bool,
-    newest: Option<usize>,
-) -> Result<Vec<Resolved>> {
+pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<Vec<Resolved>> {
     let schemes = source::configured_schemes(&context.config.sources)?;
     let store = Store::load(context.data()?, context.state()?)?;
     let mentions = Mentions::new(&store, slack_schemes(&context.config.sources)?);
@@ -95,11 +94,6 @@ pub fn resolve(
         .iter()
         .map(|input| match schemes.parse(input) {
             Some(pointer) => {
-                let reach = if thread {
-                    Reach::Thread { newest }
-                } else {
-                    Reach::One
-                };
                 let resolved = resolve_with_live(lookup, &pointer, reach, ResolutionMode::Resolve)?;
                 let source_error = resolved.source_error;
                 Ok(Resolved {

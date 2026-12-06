@@ -314,22 +314,28 @@ impl Client {
     /// is no error: the answer says it is `unavailable`.
     pub fn context(
         &self,
-        scope: crate::context_source::ScopeRef<'_>,
+        scope: crate::context_source::Scope<&str>,
         limits: crate::context_source::Limits,
     ) -> Result<crate::context_source::WindowContext> {
-        let path = match scope {
-            crate::context_source::ScopeRef::Window(window) => protocol::context_path(window),
-            _ => protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+        use crate::context_source::Scope;
+        let (path, named) = match scope {
+            Scope::Window(window) => (protocol::context_path(window), None),
+            Scope::Thread(pointer) => (
+                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+                Some(("thread", pointer)),
+            ),
+            Scope::Record(record) => (
+                protocol::SCOPED_CONTEXT_ROUTE.to_owned(),
+                Some(("record", record)),
+            ),
         };
-        let request = self.get(&path).query(&[
+        let mut request = self.get(&path).query(&[
             ("max_subjects", limits.max_subjects.to_string()),
             ("seconds", limits.seconds.to_string()),
         ]);
-        let request = match scope {
-            crate::context_source::ScopeRef::Thread(key) => request.query(&[("thread", key)]),
-            crate::context_source::ScopeRef::Record(path) => request.query(&[("record", path)]),
-            crate::context_source::ScopeRef::Window(_) => request,
-        };
+        if let Some(named) = named {
+            request = request.query(&[named]);
+        }
         let response = request
             .send()
             .with_context(|| format!("asking {}{path}", self.base))?;

@@ -33,43 +33,42 @@ use crate::pointer::{is_web_address, Schemes};
 use crate::proc;
 use crate::redact::one_line;
 use crate::store::Store;
-use crate::thread::Citing;
+use crate::thread::{self, Citing};
 use crate::tree::Doc;
 use crate::tree::Tree;
 use crate::windows::{Window, WindowId};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Scope {
-    Window(String),
-    Thread(String),
-    Record(String),
+/// What one context read is about, named as its caller gave it: `Scope` owns the name and
+/// `Scope<&str>` borrows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope<S = String> {
+    /// A completed window's id.
+    Window(S),
+    /// A source pointer, whose stored thread is read.
+    Thread(S),
+    /// A record's path in the tree.
+    Record(S),
 }
 
-impl Scope {
+impl<S: AsRef<str>> Scope<S> {
+    /// The same scope, its name borrowed.
     #[must_use]
-    pub fn label(&self) -> String {
+    pub fn as_deref(&self) -> Scope<&str> {
         match self {
-            Self::Window(window) => window.clone(),
-            Self::Thread(key) => format!("thread:{key}"),
-            Self::Record(path) => format!("record:{path}"),
+            Self::Window(window) => Scope::Window(window.as_ref()),
+            Self::Thread(pointer) => Scope::Thread(pointer.as_ref()),
+            Self::Record(path) => Scope::Record(path.as_ref()),
         }
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScopeRef<'a> {
-    Window(&'a str),
-    Thread(&'a str),
-    Record(&'a str),
-}
-
-impl ScopeRef<'_> {
+    /// How the request to the program and the answer name the scope: a window by its id, a
+    /// thread or a record by its name after `thread:` or `record:`.
     #[must_use]
-    pub fn to_owned_scope(self) -> Scope {
-        match self {
-            Self::Window(window) => Scope::Window(window.to_owned()),
-            Self::Thread(key) => Scope::Thread(key.to_owned()),
-            Self::Record(path) => Scope::Record(path.to_owned()),
+    pub fn label(&self) -> String {
+        match self.as_deref() {
+            Scope::Window(window) => window.to_owned(),
+            Scope::Thread(pointer) => format!("thread:{pointer}"),
+            Scope::Record(path) => format!("record:{path}"),
         }
     }
 }
@@ -272,14 +271,30 @@ pub struct Prepared {
     pub seconds: u64,
 }
 
-/// Reads what asking for `window`'s context needs, while the tree is held, so the program
-/// itself runs without it. At most `limits.max_subjects` subjects are kept.
+/// Reads what asking for `scope`'s context needs, while the tree is held, so the program
+/// itself runs without it. At most `limits.max_subjects` subjects are kept. A window names the
+/// subjects of the messages an answer lists and of every open record's `tracked_by`; a thread,
+/// those of its stored messages the eligibility rule keeps and of the records that cite it; a
+/// record, its own and those of the threads it cites.
 ///
 /// # Errors
 ///
-/// Returns [`Refused`] when `window` is not a completed window id, and another error when the
-/// window's records or the data directory cannot be read.
+/// Returns [`Refused`] when `scope` names no completed window id or no registered pointer, or,
+/// where the tree has a context source, no window or record that exists, and another error
+/// when what it names cannot be read.
 pub fn prepare(
+    context: &crate::context::Context,
+    scope: Scope<&str>,
+    limits: Limits,
+) -> Result<Option<Prepared>> {
+    match scope {
+        Scope::Window(window) => prepare_window(context, window, limits),
+        Scope::Thread(pointer) => prepare_thread(context, pointer, limits),
+        Scope::Record(path) => prepare_record(context, path, limits),
+    }
+}
+
+fn prepare_window(
     context: &crate::context::Context,
     window: &str,
     limits: Limits,
@@ -299,144 +314,162 @@ pub fn prepare(
     let mut subjects = subjects(&config, &window, &context.tree, &exclusion, page.as_ref())?;
     subjects.truncate(limits.max_subjects);
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
-    let seconds = config
-        .timeout_secs
-        .unwrap_or(TOTAL_SECONDS)
-        .min(limits.seconds)
-        .min(TOTAL_SECONDS);
     Ok(Some(Prepared {
         window: id.as_str().to_owned(),
+        seconds: seconds(&config, limits),
         config,
         subjects,
         schemes,
-        seconds,
     }))
 }
 
-/// Prepares context from a window, an eligible stored thread, or a record and its threads.
-///
-/// # Errors
-///
-/// Returns an error for a malformed scope or when its records cannot be read.
-pub fn prepare_scope(
+fn prepare_thread(
     context: &crate::context::Context,
-    scope: &Scope,
+    pointer: &str,
     limits: Limits,
 ) -> Result<Option<Prepared>> {
-    if let Scope::Window(window) = scope {
-        return prepare(context, window, limits);
-    }
-    let Some(config) = context.config.context_source.clone() else {
+    let Some(cited) = Cited::load(context)? else {
         return Ok(None);
     };
-    let schemes = crate::source::configured_schemes(&context.config.sources)?;
-    let store = Store::load(context.data()?, context.state()?)?;
-    let eligibility = Eligibility::configured(&context.config)?;
-    let citing = Citing::build(&context.tree, &schemes, &store)?;
-    let pattern = config
-        .key_pattern
-        .as_deref()
-        .map(Regex::new)
-        .transpose()
-        .context("key_pattern")?;
+    let parsed = cited
+        .schemes
+        .parse(pointer)
+        .ok_or_else(|| Refused::Malformed(format!("invalid or unregistered pointer: {pointer}")))?;
+    let key = thread::key_in(&cited.store, &parsed.to_string(), None)?;
     let mut found = Found::default();
-    match scope {
-        Scope::Thread(pointer) => {
-            let pointer = schemes.parse(pointer).ok_or_else(|| {
-                Refused::Malformed(format!("invalid or unregistered pointer: {pointer}"))
-            })?;
-            let pointer = pointer.to_string();
-            let key = store
-                .thread_key_of(&pointer)?
-                .unwrap_or_else(|| crate::thread::key(&pointer, None));
-            scan_thread(
-                &mut found,
-                &key,
-                &store,
-                &eligibility,
-                pattern.as_ref(),
-                &config,
-            )?;
-            for path in citing.records(&key) {
-                if let Some(document) = context
-                    .tree
-                    .docs
-                    .iter()
-                    .find(|document| document.rel.to_string_lossy() == path)
-                {
-                    found.document(document, &schemes, pattern.as_ref(), &config);
-                }
-            }
+    cited.thread(&mut found, &key)?;
+    for path in cited.citing.records(&key) {
+        if let Some(document) = context
+            .tree
+            .docs
+            .iter()
+            .find(|document| document.rel.to_string_lossy() == path)
+        {
+            cited.document(&mut found, document);
         }
-        Scope::Record(path) => {
-            let document = context
-                .tree
-                .docs
-                .iter()
-                .find(|document| document.rel.to_string_lossy() == path.as_str())
-                .ok_or_else(|| Refused::Missing(format!("record {path} does not exist")))?;
-            found.document(document, &schemes, pattern.as_ref(), &config);
-            for key in citing.keys_of(path) {
-                scan_thread(
-                    &mut found,
-                    &key,
-                    &store,
-                    &eligibility,
-                    pattern.as_ref(),
-                    &config,
-                )?;
-            }
-        }
-        Scope::Window(_) => {}
     }
-    found.subjects.truncate(limits.max_subjects);
-    let seconds = config
+    Ok(Some(cited.prepared(Scope::Thread(pointer), found, limits)))
+}
+
+fn prepare_record(
+    context: &crate::context::Context,
+    path: &str,
+    limits: Limits,
+) -> Result<Option<Prepared>> {
+    let Some(cited) = Cited::load(context)? else {
+        return Ok(None);
+    };
+    let document = context
+        .tree
+        .record(path)
+        .map_err(|_| Refused::Missing(format!("record {path} does not exist")))?;
+    let mut found = Found::default();
+    cited.document(&mut found, document);
+    for key in cited.citing.keys_of(&document.rel.to_string_lossy()) {
+        cited.thread(&mut found, key)?;
+    }
+    Ok(Some(cited.prepared(Scope::Record(path), found, limits)))
+}
+
+/// The seconds one call may take: the tree's `timeout_secs`, at most what the caller has left.
+fn seconds(config: &ContextSourceConfig, limits: Limits) -> u64 {
+    config
         .timeout_secs
         .unwrap_or(TOTAL_SECONDS)
         .min(limits.seconds)
-        .min(TOTAL_SECONDS);
-    Ok(Some(Prepared {
-        window: scope.label(),
-        config,
-        subjects: found.subjects,
-        schemes,
-        seconds,
-    }))
+        .min(TOTAL_SECONDS)
 }
 
-fn scan_thread(
-    found: &mut Found,
-    key: &str,
-    store: &Store,
-    eligibility: &Eligibility,
-    pattern: Option<&Regex>,
-    config: &ContextSourceConfig,
-) -> Result<()> {
-    for record in store.thread_records(key)? {
-        if eligibility.admits(&record) {
-            for text in [
-                Some(record.text.as_str()),
-                record.title.as_deref(),
-                record.url.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                found.scan(text, pattern, &config.link_prefixes);
+/// What the context of a thread or a record reads beside the tree: the stored messages the
+/// eligibility rule keeps and the records that cite them.
+struct Cited {
+    config: ContextSourceConfig,
+    pattern: Option<Regex>,
+    schemes: Schemes,
+    store: Store,
+    eligibility: Eligibility,
+    citing: Citing,
+}
+
+impl Cited {
+    /// `None` when the tree has no context source.
+    fn load(context: &crate::context::Context) -> Result<Option<Self>> {
+        let Some(config) = context.config.context_source.clone() else {
+            return Ok(None);
+        };
+        let pattern = config
+            .key_pattern
+            .as_deref()
+            .map(Regex::new)
+            .transpose()
+            .context("key_pattern")?;
+        let schemes = crate::source::configured_schemes(&context.config.sources)?;
+        let store = Store::load(context.data()?, context.state()?)?;
+        let eligibility = Eligibility::configured(&context.config)?;
+        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        Ok(Some(Self {
+            config,
+            pattern,
+            schemes,
+            store,
+            eligibility,
+            citing,
+        }))
+    }
+
+    /// Scans the messages of the thread `key` that the eligibility rule keeps.
+    fn thread(&self, found: &mut Found, key: &str) -> Result<()> {
+        for record in self.store.thread_records(key)? {
+            if self.eligibility.admits(&record) {
+                for text in [
+                    Some(record.text.as_str()),
+                    record.title.as_deref(),
+                    record.url.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    found.scan(text, self.pattern.as_ref(), &self.config.link_prefixes);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans a record's text, and names the web address of each GitHub item it cites that is
+    /// under a link prefix.
+    fn document(&self, found: &mut Found, document: &Doc) {
+        let prefixes = &self.config.link_prefixes;
+        found.scan(&document.raw, self.pattern.as_ref(), prefixes);
+        for pointer in cited_pointers(document, &self.schemes) {
+            if let Some(link) = github_link(&pointer) {
+                if prefixes.iter().any(|prefix| link.starts_with(prefix)) {
+                    found.add(&link);
+                }
             }
         }
     }
-    Ok(())
+
+    fn prepared(self, scope: Scope<&str>, mut found: Found, limits: Limits) -> Prepared {
+        found.subjects.truncate(limits.max_subjects);
+        Prepared {
+            window: scope.label(),
+            seconds: seconds(&self.config, limits),
+            config: self.config,
+            subjects: found.subjects,
+            schemes: self.schemes,
+        }
+    }
 }
 
 /// The web issue URL of a GitHub item pointer, including a comment or review pointer.
 #[must_use]
 pub fn github_link(pointer: &str) -> Option<String> {
-    let (repository, suffix) = pointer.strip_prefix("github:")?.split_once('#')?;
-    let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
-    let number = suffix.get(..digits)?;
+    let (repository, number) = thread::github_item(pointer)?
+        .strip_prefix("github:")?
+        .split_once('#')?;
     let (owner, repo) = repository.split_once('/')?;
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') || number.is_empty() {
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
         return None;
     }
     Some(format!("https://github.com/{repository}/issues/{number}"))
@@ -500,27 +533,6 @@ struct Found {
 }
 
 impl Found {
-    fn document(
-        &mut self,
-        document: &Doc,
-        schemes: &Schemes,
-        pattern: Option<&Regex>,
-        config: &ContextSourceConfig,
-    ) {
-        self.scan(&document.raw, pattern, &config.link_prefixes);
-        for pointer in cited_pointers(document, schemes) {
-            if let Some(link) = github_link(&pointer) {
-                if config
-                    .link_prefixes
-                    .iter()
-                    .any(|prefix| link.starts_with(prefix))
-                {
-                    self.add(&link);
-                }
-            }
-        }
-    }
-
     fn scan(&mut self, text: &str, pattern: Option<&Regex>, prefixes: &[String]) {
         if !prefixes.is_empty() {
             for word in text.split(|c: char| {

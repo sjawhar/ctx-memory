@@ -1,5 +1,6 @@
 //! Thread keys for stored source messages.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
@@ -17,31 +18,52 @@ use crate::tree::Tree;
 /// The source's explicit thread, a GitHub item, or the message itself.
 #[must_use]
 pub fn key(pointer: &str, thread: Option<&str>) -> String {
-    if let Some(thread) = thread {
-        return thread.to_owned();
-    }
-    if let Some((_, suffix)) = pointer
-        .strip_prefix("github:")
-        .and_then(|item| item.split_once('#'))
-    {
-        let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            return pointer[..pointer.len() - suffix.len() + digits].to_owned();
-        }
-    }
-    pointer.to_owned()
+    thread
+        .or_else(|| github_item(pointer))
+        .unwrap_or(pointer)
+        .to_owned()
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// The `github:<owner>/<repo>#<n>` item a GitHub pointer names: the issue or pull request
+/// itself, or the item one of its comment, review or event forms belongs to. A commit, and a
+/// pointer of any other scheme, names none.
+pub(crate) fn github_item(pointer: &str) -> Option<&str> {
+    let (_, suffix) = pointer.strip_prefix("github:")?.split_once('#')?;
+    let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    pointer.get(..pointer.len() - suffix.len() + digits)
+}
+
+/// The thread key the store holds for `pointer`, or, for a message it does not hold, the key
+/// [`key`] derives from the pointer and its `thread`.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot read.
+pub fn key_in(store: &Store, pointer: &str, thread: Option<&str>) -> Result<String> {
+    Ok(store
+        .thread_key_of(pointer)?
+        .unwrap_or_else(|| key(pointer, thread)))
+}
+
+/// One thread with new messages in an answer.
+#[derive(Debug, Serialize)]
 pub struct ThreadView {
     pub thread_key: String,
+    /// The thread's messages the answer lists, each once, in the answer's order.
     pub new_pointers: Vec<String>,
+    /// The windows those messages are in, in the answer's order.
     pub windows: Vec<String>,
+    /// The records that cite a message of the thread, by path.
     pub records: Vec<String>,
+    /// The thread's stored messages the eligibility rule keeps.
     pub stored_messages: usize,
     pub streams: Vec<String>,
 }
 
+/// The thread a `ctx thread` input names: a pointer's own, or one a record cites.
 #[derive(Debug, Serialize)]
 pub struct ThreadInfo {
     pub input: String,
@@ -51,6 +73,7 @@ pub struct ThreadInfo {
     pub streams: Vec<String>,
 }
 
+/// Which records cite which threads, in both directions.
 pub struct Citing {
     records: BTreeMap<String, BTreeSet<String>>,
     keys: BTreeMap<String, BTreeSet<String>>,
@@ -70,9 +93,7 @@ impl Citing {
         for document in &tree.docs {
             let path = document.rel.to_string_lossy().into_owned();
             for pointer in cited_pointers(document, schemes) {
-                let key = store
-                    .thread_key_of(&pointer)?
-                    .unwrap_or_else(|| key(&pointer, None));
+                let key = key_in(store, &pointer, None)?;
                 citing
                     .records
                     .entry(key.clone())
@@ -84,18 +105,22 @@ impl Citing {
         Ok(citing)
     }
 
-    #[must_use]
-    pub fn records(&self, key: &str) -> Vec<String> {
+    /// The records that cite a message of the thread `key`, by path.
+    pub fn records<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> + 'a {
         self.records
             .get(key)
-            .map_or_else(Vec::new, |paths| paths.iter().cloned().collect())
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
     }
 
-    #[must_use]
-    pub fn keys_of(&self, path: &str) -> Vec<String> {
+    /// The thread keys of the messages the record at `path` cites.
+    pub fn keys_of<'a>(&'a self, path: &str) -> impl Iterator<Item = &'a str> + 'a {
         self.keys
             .get(path)
-            .map_or_else(Vec::new, |keys| keys.iter().cloned().collect())
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
     }
 }
 
@@ -111,46 +136,42 @@ fn stored(store: &Store, key: &str, eligibility: &Eligibility) -> Result<(usize,
     Ok((count, streams.into_iter().collect()))
 }
 
-/// Groups exactly the messages an answer lists, preserving their pointer and window order.
+/// Groups exactly the messages an answer lists, each with the window it is in, preserving
+/// their pointer and window order within each thread.
 ///
 /// # Errors
 ///
 /// Returns an error when the store cannot read a message or thread.
-pub fn view(
-    listed: &[(String, Vec<NewMessage>)],
+pub fn view<'a>(
+    listed: impl IntoIterator<Item = (&'a str, &'a NewMessage)>,
     citing: &Citing,
     store: &Store,
     eligibility: &Eligibility,
 ) -> Result<Vec<ThreadView>> {
-    let mut groups = BTreeMap::<String, (ThreadView, BTreeSet<String>)>::new();
-    for (window, messages) in listed {
-        for message in messages {
-            let key = store
-                .thread_key_of(&message.pointer)?
-                .unwrap_or_else(|| key(&message.pointer, message.thread.as_deref()));
-            let (thread, pointers) = match groups.entry(key.clone()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let (stored_messages, streams) = stored(store, &key, eligibility)?;
-                    entry.insert((
-                        ThreadView {
-                            records: citing.records(&key),
-                            thread_key: key,
-                            new_pointers: Vec::new(),
-                            windows: Vec::new(),
-                            stored_messages,
-                            streams,
-                        },
-                        BTreeSet::new(),
-                    ))
-                }
-            };
-            if pointers.insert(message.pointer.clone()) {
-                thread.new_pointers.push(message.pointer.clone());
+    let mut groups = BTreeMap::<String, (ThreadView, BTreeSet<&str>)>::new();
+    for (window, message) in listed {
+        let key = key_in(store, &message.pointer, message.thread.as_deref())?;
+        let (thread, pointers) = match groups.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let key = entry.key();
+                let (stored_messages, streams) = stored(store, key, eligibility)?;
+                let thread = ThreadView {
+                    thread_key: key.clone(),
+                    new_pointers: Vec::new(),
+                    windows: Vec::new(),
+                    records: citing.records(key).map(str::to_owned).collect(),
+                    stored_messages,
+                    streams,
+                };
+                entry.insert((thread, BTreeSet::new()))
             }
-            if thread.windows.last() != Some(window) {
-                thread.windows.push(window.clone());
-            }
+        };
+        if pointers.insert(&message.pointer) {
+            thread.new_pointers.push(message.pointer.clone());
+        }
+        if thread.windows.last().map(String::as_str) != Some(window) {
+            thread.windows.push(window.to_owned());
         }
     }
     Ok(groups.into_values().map(|(thread, _)| thread).collect())
@@ -175,26 +196,14 @@ pub fn inspect(
         let Some(pointer) = schemes.parse(input) else {
             bail!("invalid or unregistered pointer: {input}");
         };
-        let pointer = pointer.to_string();
-        let key = store
-            .thread_key_of(&pointer)?
-            .unwrap_or_else(|| key(&pointer, None));
-        inputs.push((input.clone(), key));
+        inputs.push((input.clone(), key_in(&store, &pointer.to_string(), None)?));
     }
     for path in records {
-        if !context
-            .tree
-            .docs
-            .iter()
-            .any(|doc| doc.rel.to_string_lossy() == path.as_str())
-        {
-            bail!("{path} is not a record of this tree");
-        }
+        let document = context.tree.record(path)?;
         inputs.extend(
             citing
-                .keys_of(path)
-                .into_iter()
-                .map(|key| (path.clone(), key)),
+                .keys_of(&document.rel.to_string_lossy())
+                .map(|key| (path.clone(), key.to_owned())),
         );
     }
     inputs
@@ -203,7 +212,7 @@ pub fn inspect(
             let (stored_messages, streams) = stored(&store, &thread_key, &eligibility)?;
             Ok(ThreadInfo {
                 input,
-                records: citing.records(&thread_key),
+                records: citing.records(&thread_key).map(str::to_owned).collect(),
                 thread_key,
                 stored_messages,
                 streams,

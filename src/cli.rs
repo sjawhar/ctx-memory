@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::api::github;
 use crate::context::Context;
-use crate::context_source::{Scope, ScopeRef};
+use crate::context_source::Scope;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta;
 use crate::eligibility::check::{
@@ -36,7 +36,7 @@ use crate::proc;
 use crate::records_schema;
 use crate::redact;
 use crate::remote;
-use crate::resolve::{self, Resolved};
+use crate::resolve::{self, Reach, Resolved};
 use crate::schema::today_utc;
 use crate::search;
 use crate::server;
@@ -189,7 +189,7 @@ pub enum Command {
         #[arg(long)]
         thread: bool,
         #[arg(long, requires = "thread", value_name = "N")]
-        newest: Option<usize>,
+        newest: Option<NonZeroUsize>,
         pointers: Vec<String>,
     },
     /// Verify citations in tree documents.
@@ -582,7 +582,7 @@ pub enum Remote<'a> {
     MarkerPage { window: &'a str, ends_at: &'a str },
     /// Context scoped to a window, thread or record, restricted to the tree's callers.
     Context {
-        scope: ScopeRef<'a>,
+        scope: Scope<&'a str>,
         limits: crate::context_source::Limits,
     },
     /// `protocol`: the client's own protocol version, and `GET /v1/protocol` for the server's,
@@ -903,9 +903,8 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             seconds,
         } => run_context(
             run,
-            &context_scope(window.as_deref(), thread.as_deref(), record.as_deref())
-                .context("context needs one window, thread or record")?
-                .to_owned_scope(),
+            context_scope(window.as_deref(), thread.as_deref(), record.as_deref())
+                .context("context needs one window, thread or record")?,
             crate::context_source::Limits::capped(*max_subjects, *seconds),
         ),
         Command::Marker { command } => run_marker(run, command),
@@ -913,7 +912,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             thread,
             newest,
             pointers,
-        } => run_resolve(run, pointers, *thread, *newest),
+        } => run_resolve(run, pointers, resolve_reach(*thread, *newest)),
         Command::Cite {
             command: CiteCommand::Verify { live, files },
         } => run_verify(run, files, *live),
@@ -1233,7 +1232,10 @@ fn run_delta(
         let schemes = source::configured_schemes(&context.config.sources)?;
         let citing = Citing::build(&context.tree, &schemes, &store)?;
         let threads = thread::view(
-            &[(window.id.to_string(), shown.new_messages.clone())],
+            shown
+                .new_messages
+                .iter()
+                .map(|message| (window.id.as_str(), message)),
             &citing,
             &store,
             &eligibility,
@@ -1287,20 +1289,20 @@ fn context_scope<'a>(
     window: Option<&'a str>,
     thread: Option<&'a str>,
     record: Option<&'a str>,
-) -> Option<ScopeRef<'a>> {
+) -> Option<Scope<&'a str>> {
     window
-        .map(ScopeRef::Window)
-        .or_else(|| thread.map(ScopeRef::Thread))
-        .or_else(|| record.map(ScopeRef::Record))
+        .map(Scope::Window)
+        .or_else(|| thread.map(Scope::Thread))
+        .or_else(|| record.map(Scope::Record))
 }
 
 /// Runs the context source locally for the selected scope.
 fn run_context(
     run: &mut Run<'_, '_>,
-    scope: &Scope,
+    scope: Scope<&str>,
     limits: crate::context_source::Limits,
 ) -> Result<Outcome> {
-    let payload = crate::context_source::prepare_scope(run.context, scope, limits)?.map_or_else(
+    let payload = crate::context_source::prepare(run.context, scope, limits)?.map_or_else(
         || crate::context_source::WindowContext::empty(&scope.label()),
         crate::context_source::read,
     );
@@ -1471,14 +1473,18 @@ fn run_dossier(run: &mut Run<'_, '_>, entity: &str) -> Result<Outcome> {
     Ok(Outcome::Pass)
 }
 
-fn run_resolve(
-    run: &mut Run<'_, '_>,
-    pointers: &[String],
-    thread: bool,
-    newest: Option<usize>,
-) -> Result<Outcome> {
+/// What `ctx resolve` reads of each pointer: clap takes `--newest` only with `--thread`.
+fn resolve_reach(thread: bool, newest: Option<NonZeroUsize>) -> Reach {
+    if thread {
+        Reach::Thread { newest }
+    } else {
+        Reach::One
+    }
+}
+
+fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], reach: Reach) -> Result<Outcome> {
     let payload = ResolvePayload {
-        results: resolve::resolve(run.context, pointers, thread, newest)?,
+        results: resolve::resolve(run.context, pointers, reach)?,
     };
     let source_errors = payload.results.iter().any(|result| result.source_error);
     let unresolvable = payload
@@ -1630,7 +1636,7 @@ fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Re
         let schemes = source::configured_schemes(&context.config.sources)?;
         let citing = Citing::build(&context.tree, &schemes, &store)?;
         for item in &mut items {
-            item.threads = Some(citing.keys_of(&item.path));
+            item.threads = Some(citing.keys_of(&item.path).map(str::to_owned).collect());
         }
     }
     let payload = OpenPayload { items };
