@@ -9,15 +9,21 @@
 //! started within 30 seconds and before lease takeover.
 //!
 //! The signals that stop a job (SIGTERM, SIGINT, SIGHUP) are passed on to the program, which
-//! decides how it stops. They are blocked in every thread of this process and taken with
-//! `sigtimedwait` in the one thread that waits for the program, so none of them can arrive
-//! between two steps and be lost. The kernel sends the first process of a container no signal
-//! that process has no handler for, and a blocked signal it waits for reaches it all the same.
+//! decides how it stops. They are blocked in every thread of this process, and a thread of their
+//! own takes each with `sigwait` and hands it to the thread that waits for the program, so none
+//! of them can arrive between two steps and be lost. `sigwait` is POSIX, so this works on Linux
+//! and macOS alike. The kernel sends the first process of a container no signal that process has
+//! no handler for, and a blocked signal it waits for reaches it all the same.
 
 use std::ffi::OsString;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::os::unix::thread::JoinHandleExt as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -300,11 +306,14 @@ fn exit_code(status: ExitStatus) -> u8 {
 }
 
 /// SIGTERM, SIGINT, SIGHUP and SIGCHLD, blocked in this thread and in every thread it starts
-/// from now on, and awaited with `sigtimedwait`. The program's pre-exec hook restores the mask
-/// from before this supervisor blocked them.
+/// from now on. A thread of their own takes each with `sigwait`, wherever it was sent, and hands
+/// it to [`Self::wait`]. The program's pre-exec hook restores the mask from before this
+/// supervisor blocked them.
 struct Signals {
-    set: libc::sigset_t,
     previous: libc::sigset_t,
+    received: Receiver<libc::c_int>,
+    stopping: Arc<AtomicBool>,
+    waiter: Option<JoinHandle<()>>,
 }
 
 impl Signals {
@@ -328,38 +337,77 @@ impl Signals {
                 std::io::Error::from_raw_os_error(failed)
             );
         }
-        Ok(Self { set, previous })
+        let (send, received) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopping);
+        // The thread starts with the signals blocked, as `sigwait` needs.
+        let waiter = std::thread::Builder::new()
+            .name("lease-signals".to_owned())
+            .spawn(move || loop {
+                let mut signal: libc::c_int = 0;
+                // `set` is this thread's copy of the blocked set.
+                if unsafe { libc::sigwait(&raw const set, &raw mut signal) } != 0 {
+                    break;
+                }
+                let _ = send.send(signal);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+            });
+        match waiter {
+            Ok(waiter) => Ok(Self {
+                previous,
+                received,
+                stopping,
+                waiter: Some(waiter),
+            }),
+            Err(error) => {
+                restore(&previous);
+                bail!("starting the thread that takes the program's signals: {error}")
+            }
+        }
     }
 
     /// The next of the blocked signals to arrive within `wait`, or `None` when none did.
     fn wait(&self, wait: Duration) -> Option<libc::c_int> {
-        let timeout = libc::timespec {
-            tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: libc::c_long::from(wait.subsec_nanos()),
-        };
-        // `self.set` is the blocked set, and no signal information is asked for.
-        let signal = unsafe {
-            libc::sigtimedwait(
-                &raw const self.set,
-                std::ptr::null_mut(),
-                &raw const timeout,
-            )
-        };
-        (signal > 0).then_some(signal)
+        match self.received.recv_timeout(wait) {
+            Ok(signal) => Some(signal),
+            Err(RecvTimeoutError::Timeout) => None,
+            // The thread that takes the signals is gone: wait out the time, so a caller that
+            // polls still polls once a `wait`.
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(wait);
+                None
+            }
+        }
     }
 }
 
 impl Drop for Signals {
     fn drop(&mut self) {
+        // The thread that takes the signals stops at the next one, which this sends it.
+        self.stopping.store(true, Ordering::Release);
+        if let Some(waiter) = self.waiter.take() {
+            // The thread is not joined yet, so its id still names it; one that has already
+            // stopped answers ESRCH, which changes nothing.
+            unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGCHLD) };
+            let _ = waiter.join();
+        }
         // Blocking belongs to this invocation, not its caller or a later run on this thread.
-        unsafe {
-            libc::pthread_sigmask(
-                libc::SIG_SETMASK,
-                &raw const self.previous,
-                std::ptr::null_mut(),
-            );
+        restore(&self.previous);
+        // A signal taken after the last wait is delivered as a pending one would have been once
+        // the mask was restored: SIGTERM, SIGINT or SIGHUP with the caller's handling.
+        for signal in self.received.try_iter() {
+            if signal != libc::SIGCHLD {
+                unsafe { libc::raise(signal) };
+            }
         }
     }
+}
+
+/// Sets this thread's signal mask back to `previous`.
+fn restore(previous: &libc::sigset_t) {
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, previous, std::ptr::null_mut()) };
 }
 
 #[cfg(test)]
