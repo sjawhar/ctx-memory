@@ -110,13 +110,17 @@ impl Fixture {
             "CTX_SECRET_SLACK_APP",
             "CTX_SERVER",
             "CTX_EXCLUDE",
+            "CTX_EMBED_MODEL",
             "CTX_LEASE_BUCKET",
             "CLOUD_RUN_JOB",
         ] {
             command.env_remove(name);
         }
-        // Remove inherited spellings first. Every non-loopback HTTP(S) request is recorded,
-        // never forwarded, including CONNECT when old code still calls slack.com.
+        for variable in ctx_memory::source::EXCLUSION_VARIABLES {
+            command.env_remove(variable);
+        }
+        // Remove inherited spellings first. Every non-loopback HTTP(S) request, CONNECT
+        // included, is recorded and never forwarded.
         for (name, _) in std::env::vars_os() {
             if name
                 .to_string_lossy()
@@ -161,7 +165,7 @@ impl Fixture {
 
     pub fn fetch(&self, end: DateTime<Utc>) -> Result<Window> {
         self.slack.clock(end)?;
-        let before = self.slack.requests()?.len();
+        let before = self.slack.request_count()?;
         let output = self.run(&["fetch", "--window-end", &rfc3339(end)])?;
         assert_success(&output);
         let envelope = stdout_json(&output)?;
@@ -170,7 +174,7 @@ impl Fixture {
             .and_then(Value::as_str)
             .context("the fetch names its published window")?;
         let mut window = self.window(id)?;
-        window.requests = self.slack.requests()?.into_iter().skip(before).collect();
+        window.requests = self.slack.requests_since(before)?;
         assert_eq!(
             window.manifest.get("exit_status").and_then(Value::as_str),
             Some("ok")

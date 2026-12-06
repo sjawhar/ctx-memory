@@ -569,6 +569,19 @@ fn stream_cursor(messages: &[Message], channel: &str) -> Option<String> {
     })
 }
 
+/// Asserts that `messages` hold as many records as `expected` has pairs and, for each
+/// `(timestamp, context)` pair, a record whose pointer ends with the timestamp and whose
+/// context flag is the one given.
+fn assert_records(messages: &[Message], expected: &[(&str, bool)]) {
+    let fetched = records(messages);
+    assert_eq!(fetched.len(), expected.len());
+    for &(timestamp, context) in expected {
+        assert!(fetched
+            .iter()
+            .any(|record| record.pointer.ends_with(timestamp) && record.context == context));
+    }
+}
+
 #[test]
 fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_longer() -> Result<()> {
     // History reaches 48 hours before the cursor to discover first replies. Indexed threads
@@ -746,18 +759,15 @@ fn a_stream_with_no_cursor_counts_both_horizons_from_the_window_end() -> Result<
                 (channel.clone(), discovered.clone()),
             ]
         );
-        let fetched = records(&messages);
-        assert_eq!(fetched.len(), 4);
-        for (timestamp, context) in [
-            (&discovered, true),
-            (&tracked, true),
-            (&first_reply, false),
-            (&tracked_reply, false),
-        ] {
-            assert!(fetched
-                .iter()
-                .any(|record| record.pointer.ends_with(timestamp) && record.context == context));
-        }
+        assert_records(
+            &messages,
+            &[
+                (&discovered, true),
+                (&tracked, true),
+                (&first_reply, false),
+                (&tracked_reply, false),
+            ],
+        );
         assert_eq!(
             warnings(&messages),
             vec!["1 tracked thread(s) idle over 30 days not polled"]
@@ -840,19 +850,16 @@ fn a_stream_with_a_cursor_counts_both_horizons_from_the_cursor() -> Result<()> {
             (channel.clone(), boundary.clone()),
         ]
     );
-    let fetched = records(&messages);
-    assert_eq!(fetched.len(), 5);
-    for (timestamp, context) in [
-        (&boundary, true),
-        (&tracked, true),
-        (&first_reply, false),
-        (&tracked_reply, false),
-        (&at_end, false),
-    ] {
-        assert!(fetched
-            .iter()
-            .any(|record| record.pointer.ends_with(timestamp) && record.context == context));
-    }
+    assert_records(
+        &messages,
+        &[
+            (&boundary, true),
+            (&tracked, true),
+            (&first_reply, false),
+            (&tracked_reply, false),
+            (&at_end, false),
+        ],
+    );
     assert_eq!(
         warnings(&messages),
         vec!["1 tracked thread(s) idle over 30 days not polled"]
@@ -932,18 +939,15 @@ fn a_thread_poll_shorter_than_48_hours_reads_back_that_long_from_the_cursor() ->
             (channel.clone(), boundary.clone()),
         ]
     );
-    let fetched = records(&messages);
-    assert_eq!(fetched.len(), 4);
-    for (timestamp, context) in [
-        (&boundary, true),
-        (&tracked, true),
-        (&first_reply, false),
-        (&tracked_reply, false),
-    ] {
-        assert!(fetched
-            .iter()
-            .any(|record| record.pointer.ends_with(timestamp) && record.context == context));
-    }
+    assert_records(
+        &messages,
+        &[
+            (&boundary, true),
+            (&tracked, true),
+            (&first_reply, false),
+            (&tracked_reply, false),
+        ],
+    );
     assert_eq!(
         warnings(&messages),
         vec!["1 tracked thread(s) idle over 1 days not polled"]
@@ -999,18 +1003,15 @@ fn after_a_long_hold_each_slice_counts_its_horizons_from_its_own_start() -> Resu
         .zip(discovered_replies.iter().zip(&tracked_replies))
     {
         let messages = fetch_messages(&request, &api)?;
-        let fetched = records(&messages);
-        assert_eq!(fetched.len(), 4);
-        for (timestamp, context) in [
-            (&discovered, true),
-            (&tracked, true),
-            (discovered_reply, false),
-            (tracked_reply, false),
-        ] {
-            assert!(fetched
-                .iter()
-                .any(|record| record.pointer.ends_with(timestamp) && record.context == context));
-        }
+        assert_records(
+            &messages,
+            &[
+                (&discovered, true),
+                (&tracked, true),
+                (discovered_reply, false),
+                (tracked_reply, false),
+            ],
+        );
         let next = stream_cursor(&messages, &channel).context("the slice ends successfully")?;
         assert_eq!(
             next,
@@ -1128,18 +1129,15 @@ fn a_hold_with_a_one_day_thread_poll_reads_first_replies_back_one_day_from_the_h
             (channel.clone(), parent.clone()),
         ]
     );
-    let fetched = records(&messages);
-    assert_eq!(fetched.len(), 4);
-    for (timestamp, context) in [
-        (&parent, true),
-        (&boundary, true),
-        (&reply, false),
-        (&boundary_reply, false),
-    ] {
-        assert!(fetched
-            .iter()
-            .any(|record| record.pointer.ends_with(timestamp) && record.context == context));
-    }
+    assert_records(
+        &messages,
+        &[
+            (&parent, true),
+            (&boundary, true),
+            (&reply, false),
+            (&boundary_reply, false),
+        ],
+    );
     assert_eq!(warnings(&messages), [] as [&str; 0]);
     assert_eq!(
         stream_cursor(&messages, &channel),

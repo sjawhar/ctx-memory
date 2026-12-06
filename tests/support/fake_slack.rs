@@ -167,6 +167,16 @@ impl FakeSlack {
         Ok(self.lock()?.requests.clone())
     }
 
+    /// How many requests the stand-in has recorded.
+    pub fn request_count(&self) -> Result<usize> {
+        Ok(self.lock()?.requests.len())
+    }
+
+    /// The requests recorded after the first `start`, none when `start` is past the last.
+    pub fn requests_since(&self, start: usize) -> Result<Vec<Recorded>> {
+        Ok(self.lock()?.requests.iter().skip(start).cloned().collect())
+    }
+
     /// Rejects unexpected calls even when a caller treated their 404 as a nonfatal error.
     pub fn assert_expected_requests(&self) -> Result<()> {
         for request in self.requests()? {

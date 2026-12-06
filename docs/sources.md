@@ -190,7 +190,7 @@ A fetch reads the public channels the signed-in user belongs to, discovered from
 
 Each channel's cursor is an RFC 3339 timestamp. A thread reply appears in channel history only if it was also sent to the channel. A fetch therefore discovers threads through history and follows known threads through an index.
 
-Let H be the shorter of 48 hours and `thread_poll_days`. With a cursor C, history starts at C minus H and ends at the slice end. Without a cursor, history starts at the earlier of the backfill start and the window end minus H. Both horizons count from the window end when the channel has no cursor, as in v0.3.13.
+Let H be the shorter of 48 hours and `thread_poll_days`. With a cursor C, history starts at C minus H and ends at the slice end. Without a cursor, history starts at the earlier of the backfill start and the window end minus H. Both horizons count from the window end when the channel has no cursor.
 
 Each fetch reads at most seven days after the cursor or backfill start. It emits messages after that start, through the slice end, plus any parent needed as context for an emitted reply. The next fetch starts at the preceding slice end. Fetches after a hold process one slice per run and lose no reply that fetches without a hold would read.
 

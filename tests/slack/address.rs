@@ -4,7 +4,9 @@ use anyhow::Result;
 use chrono::Duration;
 use serde_json::Value;
 
-use crate::fixtures::{assert_absent, assert_success, origin, stdout_json, Fixture, CHANNEL};
+use crate::fixtures::{
+    assert_absent, assert_success, origin, pointer, stdout_json, Fixture, CHANNEL,
+};
 use crate::support::fake_matrix::query;
 use crate::support::fake_slack::TOKEN;
 
@@ -39,8 +41,8 @@ fn every_web_api_call_of_a_fetch_and_a_live_resolve_reaches_the_base_address() -
     let window = fixture.fetch(end)?;
     assert_absent(std::slice::from_ref(&window), CHANNEL, &m2);
     fixture.slack.clock(end + Duration::hours(2))?;
-    let before = fixture.slack.requests()?.len();
-    let resolved = fixture.run(&["resolve", &crate::fixtures::pointer(CHANNEL, &m2)])?;
+    let before = fixture.slack.request_count()?;
+    let resolved = fixture.run(&["resolve", &pointer(CHANNEL, &m2)])?;
     assert_success(&resolved);
     let printed = stdout_json(&resolved)?;
     assert!(
