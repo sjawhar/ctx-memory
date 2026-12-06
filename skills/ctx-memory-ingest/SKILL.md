@@ -140,7 +140,7 @@ last message is `window-result` and a space, then compact JSON, alone on that li
 
 A message you leave out keeps its window waiting: the runner moves the marker past no window,
 nor any after it, while one of its listed messages has no disposition, and the next cycle
-reads that window again. A window that names one pointer twice is read as giving none, and a
+reads that window again. A pointer named twice keeps only its first disposition, and a
 disposition naming a record the server does not hold counts for nothing.
 
 ## When a cycle fails

@@ -1349,9 +1349,10 @@ check_session_marker() {
 # `window-result <compact JSON>` in that shape. What is kept: the windows the answer lists, the
 # pointers of each disposition that the answer lists for its window (`listed_pointers`), and a
 # disposition that names either a path of a record path's shape or one of the three reasons. The
-# entries that name one window are read as that window's one list of dispositions, and a window
-# that names one pointer twice, in one entry or across them, is dropped whole, since which of
-# its dispositions holds is not known. A missing or malformed line answers {"windows":[]}.
+# entries that name one window are read as that window's one list of dispositions, in order, and
+# a pointer named twice, in one entry or across them, keeps the first disposition that names it:
+# each later naming is left out, with one line on standard error, `run-cycle: window <id>: pointer
+# named twice: <pointer>`. A missing or malformed line answers {"windows":[]}.
 window_result() {
 	result_message="$(last_model_message "$1.events.json")" || result_message=null
 	result_line="$(last_answer_line "$result_message")" || result_line=
@@ -1362,19 +1363,31 @@ window_result() {
 		return 0
 		;;
 	esac
-	{
+	reported_windows="$({
 		printf '%s\n' "$2"
 		printf '%s\n' "${result_line#window-result }"
 	} | jq -cs '
 		def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 		def reason: type == "string" and IN("nothing-new", "not-a-record", "already-recorded");
+		# One window, its pointers each kept in the first of its dispositions that names it, and
+		# each later naming of a pointer as {window, pointer} in `repeated`.
+		def first_dispositions:
+			.window as $window
+			| reduce .dispositions[] as $disposition ({seen: {}, dispositions: [], repeated: []};
+				(reduce $disposition.pointers[] as $pointer ({seen: .seen, pointers: [], repeated: .repeated};
+					if .seen | has($pointer) then .repeated += [{window: $window, pointer: $pointer}]
+					else .seen[$pointer] = true | .pointers += [$pointer] end)) as $named
+				| .seen = $named.seen | .repeated = $named.repeated
+				| if ($named.pointers | length) > 0 then .dispositions += [$disposition + {pointers: $named.pointers}]
+					else . end)
+			| {window: $window, dispositions, repeated};
 		.[0] as $pending | .[1:]
 		|
 		([$pending.data.windows[]? | objects
 			| select(.window | type == "string" and test("^[0-9A-Za-z-]{1,64}$"))
 			| {key: .window, value: [.listed_pointers[]? | strings]}] | from_entries) as $listed
 		| if length != 1 then {windows: []} else .[0] end
-		| {windows: [[.windows[]? | objects
+		| [[.windows[]? | objects
 			| .window as $window
 			| select(($window | type) == "string" and ($listed | has($window)))
 			| $listed[$window] as $allowed
@@ -1386,8 +1399,12 @@ window_result() {
 				| select(.pointers | length > 0)]}]
 			| group_by(.window)[]
 			| {window: .[0].window, dispositions: map(.dispositions[])}
-			| select([.dispositions[].pointers[]] as $named | ($named | length) == ($named | unique | length))]}' 2>/dev/null ||
-		printf '%s\n' '{"windows":[]}'
+			| first_dispositions] as $windows
+		| {windows: [$windows[] | {window, dispositions}], repeated: [$windows[].repeated[]]}' 2>/dev/null)" ||
+		reported_windows='{"windows":[],"repeated":[]}'
+	printf '%s' "$reported_windows" |
+		jq -r '.repeated[] | "run-cycle: window \(.window): pointer named twice: \(.pointer)"' >&2
+	printf '%s' "$reported_windows" | jq -c '{windows}'
 }
 
 # Result $1, in window_result's shape, without each disposition whose record the server does not

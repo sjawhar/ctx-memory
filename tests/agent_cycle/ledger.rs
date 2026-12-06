@@ -337,8 +337,16 @@ fn the_runner_never_moves_the_marker_past_a_pointer_without_a_line() -> Result<(
     Ok(())
 }
 
+/// The one `run-cycle:` line saying `window` named `pointer` twice.
+fn named_twice(window: &str, pointer: &str) -> String {
+    format!("run-cycle: window {window}: pointer named twice: {pointer}")
+}
+
+/// A message that carries two items is the natural place for a session to name one pointer under
+/// two dispositions. The pointer keeps the first, the line says so, and the rest of the window's
+/// dispositions stand, so the window is passed.
 #[test]
-fn a_window_that_names_a_pointer_twice_is_dropped_whole() -> Result<()> {
+fn a_pointer_named_twice_in_a_window_keeps_its_first_disposition() -> Result<()> {
     let pending = pending_answer(&[(W1, 2)]);
     let result = json!({"windows": [{"window": W1, "dispositions": [
         {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1), listed_pointer(W1, 2)]},
@@ -353,24 +361,39 @@ fn a_window_that_names_a_pointer_twice_is_dropped_whole() -> Result<()> {
         },
     )?;
 
+    let lines = ledger_lines(&verdict, W1)?;
     ensure!(
-        ledger_pointers(&verdict, W1)?.is_empty() && verdict.moves.is_empty(),
-        "a window whose dispositions disagree reached the ledger: {:?} {:?}",
-        verdict.ledger,
-        verdict.moves
+        ledger_pointers(&verdict, W1)? == [listed_pointer(W1, 1), listed_pointer(W1, 2)]
+            && lines
+                .iter()
+                .all(|line| line.get("record") == Some(&json!("decisions/a.md"))),
+        "the window's ledger does not hold each pointer once, with its first disposition: {lines:?}"
     );
     ensure!(
-        verdict.stderr.contains(&waiting_line(W1, 2, 2)),
-        "{}",
+        verdict.status.success() && verdict.moves == [format!("marker advance {W1} (ledger 2)")],
+        "the window was not passed on its first dispositions ({}): {:?} {}",
+        verdict.status,
+        verdict.moves,
+        verdict.stderr
+    );
+    ensure!(
+        verdict
+            .lines_saying(&named_twice(W1, &listed_pointer(W1, 2)))
+            .len()
+            == 1,
+        "the repeated pointer was not named once: {}",
         verdict.stderr
     );
     Ok(())
 }
 
+/// Entries that name one window are that window's one list of dispositions, so a pointer named in
+/// two of them keeps the disposition of the first, as one named twice in a single disposition is
+/// kept once; each repetition is named.
 #[test]
-fn repeated_window_entries_with_conflicting_dispositions_are_dropped_whole() -> Result<()> {
+fn repeated_window_entries_keep_the_first_disposition_of_each_pointer() -> Result<()> {
     let pending = pending_answer(&[(W1, 1)]);
-    let result = json!({"windows": [
+    let across = json!({"windows": [
         {"window": W1, "dispositions": [
             {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1)]}
         ]},
@@ -378,27 +401,43 @@ fn repeated_window_entries_with_conflicting_dispositions_are_dropped_whole() -> 
             {"reason": "nothing-new", "pointers": [listed_pointer(W1, 1)]}
         ]}
     ]});
-    let verdict = after_one_session(
-        &reported(&result),
-        &Around {
-            pending: &[&pending],
-            records: &["decisions/a.md"],
-            ..Around::default()
-        },
-    )?;
+    let within = json!({"windows": [{"window": W1, "dispositions": [
+        {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1), listed_pointer(W1, 1)]}
+    ]}]});
+    for (label, result) in [("across entries", across), ("in one disposition", within)] {
+        let verdict = after_one_session(
+            &reported(&result),
+            &Around {
+                pending: &[&pending],
+                records: &["decisions/a.md"],
+                ..Around::default()
+            },
+        )?;
 
-    ensure!(
-        ledger_pointers(&verdict, W1)?.is_empty() && verdict.moves.is_empty(),
-        "conflicting dispositions in repeated entries reached the ledger or marker: {:?} {:?}",
-        verdict.ledger,
-        verdict.moves
-    );
-    ensure!(
-        verdict.stderr.contains(&waiting_line(W1, 1, 1)),
-        "{}",
-        verdict.stderr
-    );
-    ensure!(verdict.status.code() == Some(1), "{}", verdict.status);
+        let lines = ledger_lines(&verdict, W1)?;
+        ensure!(
+            lines.len() == 1
+                && lines.first().and_then(|line| line.get("record"))
+                    == Some(&json!("decisions/a.md")),
+            "{label}: the pointer did not keep its first disposition alone: {lines:?}"
+        );
+        ensure!(
+            verdict.status.success()
+                && verdict.moves == [format!("marker advance {W1} (ledger 1)")],
+            "{label}: the window was not passed ({}): {:?} {}",
+            verdict.status,
+            verdict.moves,
+            verdict.stderr
+        );
+        ensure!(
+            verdict
+                .lines_saying(&named_twice(W1, &listed_pointer(W1, 1)))
+                .len()
+                == 1,
+            "{label}: the repeated pointer was not named once: {}",
+            verdict.stderr
+        );
+    }
     Ok(())
 }
 
