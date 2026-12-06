@@ -230,7 +230,6 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                 let span = Span {
                     start,
                     end: slice_end(start, request.window_end),
-                    window_end: request.window_end,
                     base: if cursor.is_some() {
                         start
                     } else {
@@ -252,7 +251,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
             Ok((records, skipped, span)) => {
                 skipped_threads += skipped;
                 let end = span.end.to_rfc3339_opts(SecondsFormat::Secs, true);
-                if span.end < span.window_end {
+                if span.end < request.window_end {
                     sink(Message::Warning {
                         stream: Some(channel.clone()),
                         message: format!(
@@ -311,8 +310,6 @@ struct Span {
     start: DateTime<Utc>,
     /// The end of this run's slice: messages up to it are emitted, and the cursor moves to it.
     end: DateTime<Utc>,
-    /// The window's end, used to warn when this slice leaves more history to read.
-    window_end: DateTime<Utc>,
     /// The time both horizons count back from: the cursor, or the window end without one.
     base: DateTime<Utc>,
 }

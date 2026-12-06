@@ -10,8 +10,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use super::fake_http::{self, Recorded, Response};
-use super::fake_matrix::query;
+use super::fake_http::{self, query, Recorded, Response};
 
 pub const TOKEN: &str = "slack-fixture-access-token";
 pub const USER: &str = "U0EXAMPLE01";

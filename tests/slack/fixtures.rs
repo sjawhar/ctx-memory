@@ -11,8 +11,7 @@ use ctx_memory::windows::SourcedRecord;
 use serde_json::{json, Value};
 
 use crate::support;
-use crate::support::fake_http::{FakeHttp, Recorded};
-use crate::support::fake_matrix::query;
+use crate::support::fake_http::{query, FakeHttp, Recorded};
 use crate::support::fake_slack::{timestamp, FakeSlack, TOKEN};
 
 pub const CHANNEL: &str = "C0EXAMPLE01";
@@ -109,6 +108,7 @@ impl Fixture {
             "CTX_SECRET_SLACK",
             "CTX_SECRET_SLACK_APP",
             "CTX_SERVER",
+            "CTX_MEMORY_REMOTE",
             "CTX_EXCLUDE",
             "CTX_EMBED_MODEL",
             "CTX_LEASE_BUCKET",

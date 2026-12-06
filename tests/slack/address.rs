@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::fixtures::{
     assert_absent, assert_success, origin, pointer, stdout_json, Fixture, CHANNEL,
 };
-use crate::support::fake_matrix::query;
+use crate::support::fake_http::query;
 use crate::support::fake_slack::TOKEN;
 
 const WEB_API_METHODS: [&str; 5] = [

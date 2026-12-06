@@ -11,7 +11,8 @@ use crate::fixtures::{
     room_reads, scratch, texts, touched, untouched, warnings, Fetch, ALICE, BANK, BOB, BOOKS,
     CODES, FAMILY,
 };
-use crate::support::fake_matrix::{query, FakeMatrix};
+use crate::support::fake_http::query;
+use crate::support::fake_matrix::FakeMatrix;
 
 /// The state the source keeps for the next run.
 fn stored_state(dir: &std::path::Path) -> Result<serde_json::Value> {
