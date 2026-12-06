@@ -770,3 +770,22 @@ fn literal_metadata_values_are_not_attachment_field_mrkdwn() -> Result<()> {
         false,
     )
 }
+
+#[test]
+fn a_separator_heavy_address_span_is_decided_in_linear_time() -> Result<()> {
+    let net =
+        ContentNet::default().with_addresses(&["partner@outside.example".to_owned()], None)?;
+    let text = format!("{}aa@x", "a/".repeat(19_998));
+    assert_eq!(text.len(), 40_000);
+    let hit = super::super::content::text_hit;
+    assert!(hit(&net, "PARTNER@outside.example").is_some());
+    assert!(hit(&ContentNet::default(), &text).is_none());
+    let started = std::time::Instant::now();
+    assert!(hit(&net, &text).is_none());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "40,000-character address span took {elapsed:?}"
+    );
+    Ok(())
+}

@@ -460,7 +460,9 @@ impl ContentNet {
 
     /// Whether `address`, one address alone, is an excluded one, in any case.
     pub(super) fn is_excluded_address(&self, address: &str) -> bool {
-        self.addresses.contains(&address.to_ascii_lowercase())
+        self.addresses
+            .iter()
+            .any(|excluded| excluded.eq_ignore_ascii_case(address))
     }
 }
 

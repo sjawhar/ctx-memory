@@ -65,8 +65,11 @@ fn names_prose_address(net: &ContentNet, text: &str) -> bool {
             .find(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-'))
             .map_or(text.len(), |index| at + 1 + index);
         text.get(start..end).is_some_and(|address| {
+            let address = address.trim_end_matches('.');
             let names = |address: &str| {
-                net.names_address(address.trim_start_matches(['‘', '’']).trim_end_matches('.'))
+                let address = address.trim_start_matches(['‘', '’']);
+                net.is_excluded_address(address)
+                    || net.is_excluded_address(address.trim_matches('\''))
             };
             names(address)
                 || address
