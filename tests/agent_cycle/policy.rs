@@ -177,8 +177,6 @@ fn the_shell_admits_only_the_ctx_subcommands_the_cycle_needs() -> Result<()> {
     let expected: BTreeSet<String> = [
         "cite verify",
         "dossier",
-        "marker advance",
-        "marker page",
         "open",
         "pending",
         "record show",
@@ -194,6 +192,19 @@ fn the_shell_admits_only_the_ctx_subcommands_the_cycle_needs() -> Result<()> {
         subcommands, expected,
         "the policy admits a different set of subcommands than the cycle needs"
     );
+    // The runner moves the marker once the session has ended, past what the disposition ledger
+    // covers; a session's own move would pass messages no ledger line covers.
+    for probe in [
+        "ctx marker advance 20261101T010000Z-0001",
+        "ctx marker page 20261101T010000Z-0001 'echo:C0EXAMPLE01/1'",
+    ] {
+        for pattern in &allowed {
+            ensure!(
+                !admits(pattern, probe)?,
+                "the allow `{pattern}` admits `{probe}`, a move only the runner makes"
+            );
+        }
+    }
 
     for probe in [
         "ctx a/../../../bin/sh /workspace/x.sh",
