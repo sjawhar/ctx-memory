@@ -85,8 +85,6 @@ struct Collected {
     records: Vec<Record>,
     warnings: Vec<String>,
     cursor: String,
-    /// Folders this stream already read, which another stream must not repeat.
-    covered_parents: BTreeSet<String>,
     /// The addresses holding a permission on each shared drive this stream asked about, or
     /// `None` when Drive refused to list them: each drive is asked once a stream.
     drive_members: BTreeMap<String, Option<Vec<String>>>,
@@ -97,6 +95,12 @@ struct Collected {
 const PEOPLE_FIELDS: [&str; 4] = ["owners", "lastModifyingUser", "sharingUser", "permissions"];
 
 impl Collected {
+    fn file_ids(&self) -> impl Iterator<Item = &str> {
+        self.records
+            .iter()
+            .filter_map(|record| record.pointer.split_once(':').map(|(_, id)| id))
+    }
+
     /// Reads `file` into a record of `stream` and keeps it, with the warnings reading it raised,
     /// unless the content net (`config.net`) withholds it: then neither is kept, so the window
     /// holds nothing of the file, not even a warning naming it, and the drop is logged by its
@@ -250,12 +254,31 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
-    // Meet runs first: the folders it read are the ones the changes stream must not repeat.
     let meet = config.meet.then(|| collect_meet(request, config, api));
-    let covered = match meet.as_ref() {
-        Some(Ok(collected)) => collected.covered_parents.clone(),
-        _ => BTreeSet::new(),
-    };
+    let mut covered = meet
+        .iter()
+        .filter_map(|collected| collected.as_ref().ok())
+        .flat_map(Collected::file_ids)
+        .collect::<BTreeSet<_>>();
+    let shared = config
+        .shared_drives
+        .iter()
+        .map(|drive| {
+            let stream = shared_stream(drive);
+            let feed = Feed {
+                corpus: Corpus::Drive(drive),
+                stream: &stream,
+            };
+            let collected = collect_changes(request, config, api, &covered, feed);
+            (stream, collected)
+        })
+        .collect::<Vec<_>>();
+    covered.extend(
+        shared
+            .iter()
+            .filter_map(|(_, collected)| collected.as_ref().ok())
+            .flat_map(Collected::file_ids),
+    );
     if config.changes {
         let feed = Feed {
             corpus: Corpus::User,
@@ -275,13 +298,7 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
             sink,
         )?;
     }
-    for drive in &config.shared_drives {
-        let stream = shared_stream(drive);
-        let feed = Feed {
-            corpus: Corpus::Drive(drive),
-            stream: &stream,
-        };
-        let collected = collect_changes(request, config, api, &covered, feed);
+    for (stream, collected) in shared {
         super::emit_stream(
             &stream,
             collected.map(|c| (c.warnings, c.records, c.cursor)),
@@ -299,13 +316,21 @@ struct Feed<'a> {
     stream: &'a str,
 }
 
+fn skips(file: &Value, covered: &BTreeSet<&str>) -> bool {
+    is_reference(file)
+        || file
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| covered.contains(id))
+}
+
 /// Follows the feed's changes when its cursor is a changes token, or lists by time when it
 /// names a time or this is the feed's first fetch.
 fn collect_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<String>,
+    covered: &BTreeSet<&str>,
     feed: Feed<'_>,
 ) -> Result<Collected> {
     let Some(cursor) = request.cursors.get(feed.stream).map(String::as_str) else {
@@ -370,7 +395,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<String>,
+    covered: &BTreeSet<&str>,
     feed: Feed<'_>,
     token: &str,
     stored_through: Option<DateTime<Utc>>,
@@ -394,10 +419,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
         let bounds = Bounds::read_now(request.window_end);
         let mut held = 0_usize;
         for file in &page.files {
-            if is_reference(file)
-                || has_parent_in(file, covered)
-                || left_to_its_drive(file, config, feed.corpus)
-            {
+            if skips(file, covered) {
                 continue;
             }
             if bounds.place(file_timestamp(file, "modifiedTime")?) == Place::After {
@@ -451,7 +473,7 @@ fn list_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<String>,
+    covered: &BTreeSet<&str>,
     feed: Feed<'_>,
     start: DateTime<Utc>,
     carried: Option<&str>,
@@ -477,10 +499,7 @@ fn list_changes<C: DriveApi + ?Sized>(
     let bounds = Bounds::read_now(request.window_end);
     let mut after_window = 0_usize;
     for file in &files {
-        if is_reference(file)
-            || has_parent_in(file, covered)
-            || left_to_its_drive(file, config, feed.corpus)
-        {
+        if skips(file, covered) {
             continue;
         }
         // Only the listing with no upper bound names such a file.
@@ -542,7 +561,6 @@ fn collect_meet<C: DriveApi + ?Sized>(
     }
     for folder in &folders {
         let id = required_file_string(folder, "id")?;
-        collected.covered_parents.insert(id.to_owned());
         let entries = api.files(
             Corpus::User,
             &format!(
@@ -579,7 +597,6 @@ fn collect_meeting_folder<C: DriveApi + ?Sized>(
     collected: &mut Collected,
 ) -> Result<()> {
     let id = required_file_string(folder, "id")?;
-    collected.covered_parents.insert(id.to_owned());
     let files = api.files(
         Corpus::User,
         &format!("'{}' in parents and trashed = false", quoted(id)),
@@ -594,21 +611,6 @@ fn collect_meeting_folder<C: DriveApi + ?Sized>(
     Ok(())
 }
 
-/// Whether the user's own feed leaves this file to the stream of the shared drive it is in,
-/// which the configuration follows: one file is read on one stream alone.
-fn left_to_its_drive(file: &Value, config: &DriveConfig, corpus: Corpus<'_>) -> bool {
-    corpus == Corpus::User
-        && file
-            .get("driveId")
-            .and_then(Value::as_str)
-            .is_some_and(|drive| {
-                config
-                    .shared_drives
-                    .iter()
-                    .any(|followed| followed == drive)
-            })
-}
-
 /// A folder or a shortcut points at content rather than holding it.
 fn is_reference(file: &Value) -> bool {
     file.get("mimeType")
@@ -618,18 +620,6 @@ fn is_reference(file: &Value) -> bool {
 
 fn is_folder(file: &Value) -> bool {
     file.get("mimeType").and_then(Value::as_str) == Some("application/vnd.google-apps.folder")
-}
-
-/// Whether another stream already read the folder this file sits in.
-fn has_parent_in(file: &Value, covered: &BTreeSet<String>) -> bool {
-    file.get("parents")
-        .and_then(Value::as_array)
-        .is_some_and(|parents| {
-            parents
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|parent| covered.contains(parent))
-        })
 }
 
 /// Quotes one value inside a Drive query string.

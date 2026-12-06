@@ -58,7 +58,11 @@ fn a_shared_drive_is_followed_through_its_own_changes_feed() -> Result<()> {
         pages: BTreeMap::from([(
             format!("drive={DRIVE} tok-5"),
             Changes {
-                files: vec![document_in("doc-transcript", "Ghost Wispr session", DRIVE)],
+                files: vec![document_in(
+                    "doc-transcript",
+                    "Orchard planning session",
+                    DRIVE,
+                )],
                 next_page_token: "tok-6".to_owned(),
                 more: false,
             },
@@ -100,6 +104,50 @@ fn a_shared_drive_is_followed_through_its_own_changes_feed() -> Result<()> {
         stream_cursor(&messages, &stream()),
         Some("tok-6@2026-10-25T18:00:00Z".to_owned())
     );
+    Ok(())
+}
+
+/// A drive the configuration names twice is one stream, read once: a stream ended twice fails
+/// the whole Drive fetch (`Session::accept`).
+#[test]
+fn a_shared_drive_named_twice_is_one_stream_read_once() -> Result<()> {
+    let api = FakeDriveApi {
+        pages: BTreeMap::from([(
+            format!("drive={DRIVE} tok-5"),
+            Changes {
+                files: vec![document_in(
+                    "doc-transcript",
+                    "Orchard planning session",
+                    DRIVE,
+                )],
+                next_page_token: "tok-6".to_owned(),
+                more: false,
+            },
+        )]),
+        exports: BTreeMap::from([(
+            "doc-transcript".to_owned(),
+            ("the session as it was spoken".to_owned(), false),
+        )]),
+        ..FakeDriveApi::default()
+    };
+    let cursor = stream();
+    let request = request(
+        json!({"changes": false, "meet": false, "shared_drives": [DRIVE, DRIVE]}),
+        Some((&cursor, "tok-5@2026-10-25T16:00:00Z")),
+    )?;
+
+    let messages = run_fetch(&api, &request)?;
+
+    let Some(Message::Hello { streams, .. }) = messages.first() else {
+        bail!("the fetch did not start with its hello: {messages:?}");
+    };
+    assert_eq!(streams, &[stream()]);
+    let ends = messages
+        .iter()
+        .filter(|message| matches!(message, Message::StreamEnd { stream: ended, .. } if *ended == stream()))
+        .count();
+    assert_eq!(ends, 1, "{messages:?}");
+    assert_eq!(pointers(&messages), ["drive:doc-transcript".to_owned()]);
     Ok(())
 }
 
@@ -146,6 +194,12 @@ fn a_shared_drives_first_fetch_takes_its_start_token_and_lists_it_by_time() -> R
 #[test]
 fn the_user_feed_leaves_a_followed_shared_drives_file_to_its_own_stream() -> Result<()> {
     let api = FakeDriveApi {
+        start_page_token: "shared-start".to_owned(),
+        drive_files: vec![(
+            DRIVE.to_owned(),
+            "modifiedTime >".to_owned(),
+            vec![document_in("doc-shared", "Shared plan", DRIVE)],
+        )],
         changes: Changes {
             files: vec![
                 document_in("doc-shared", "Shared plan", DRIVE),
@@ -167,16 +221,28 @@ fn the_user_feed_leaves_a_followed_shared_drives_file_to_its_own_stream() -> Res
 
     let messages = run_fetch(&api, &request)?;
 
-    let stored = records(&messages)
-        .into_iter()
-        .filter(|record| record.stream == STREAM_CHANGES)
-        .map(|record| record.pointer)
-        .collect::<Vec<_>>();
-    assert_eq!(stored, ["drive:doc-own".to_owned()]);
-    assert!(
-        !pointers(&messages).contains(&"drive:doc-shared".to_owned()),
-        "{:?}",
-        pointers(&messages)
+    let stored = records(&messages);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    for (pointer, wanted_stream) in [
+        ("drive:doc-shared", stream()),
+        ("drive:doc-own", STREAM_CHANGES.to_owned()),
+    ] {
+        let matching = stored
+            .iter()
+            .filter(|record| record.pointer == pointer)
+            .collect::<Vec<_>>();
+        let [record] = matching.as_slice() else {
+            bail!("expected one copy of {pointer}: {stored:?}");
+        };
+        assert_eq!(record.stream, wanted_stream);
+    }
+    assert_eq!(
+        stream_cursor(&messages, STREAM_CHANGES).as_deref(),
+        Some("token-2@2026-10-25T18:00:00Z")
+    );
+    assert_eq!(
+        stream_cursor(&messages, &stream()).as_deref(),
+        Some("shared-start@2026-10-25T18:00:00Z")
     );
     Ok(())
 }
@@ -226,6 +292,202 @@ fn a_shared_drive_file_that_names_an_excluded_key_is_withheld() -> Result<()> {
             assert!(logged.is_empty(), "{logged:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn enabling_a_shared_drive_keeps_queued_changes_older_than_its_backfill() -> Result<()> {
+    let mut queued = document_in("doc-queued", "An earlier plan", DRIVE);
+    *queued
+        .get_mut("modifiedTime")
+        .context("the file has a modified time")? = json!("2026-10-20T17:00:00Z");
+    let api = FakeDriveApi {
+        start_page_token: "shared-start".to_owned(),
+        changes: Changes {
+            files: vec![queued],
+            next_page_token: "user-next".to_owned(),
+            more: false,
+        },
+        exports: BTreeMap::from([("doc-queued".to_owned(), ("queued words".to_owned(), false))]),
+        ..FakeDriveApi::default()
+    };
+    let request = request(
+        json!({"meet": false, "shared_drives": [DRIVE]}),
+        Some((STREAM_CHANGES, "user-old@2026-10-19T18:00:00Z")),
+    )?;
+    let messages = run_fetch(&api, &request)?;
+    let stored = records(&messages);
+    let [record] = stored.as_slice() else {
+        bail!("expected the queued document: {messages:?}");
+    };
+    assert_eq!(record.pointer, "drive:doc-queued");
+    assert_eq!(record.stream, STREAM_CHANGES);
+    assert_eq!(
+        stream_cursor(&messages, STREAM_CHANGES).as_deref(),
+        Some("user-next@2026-10-25T18:00:00Z")
+    );
+    assert_eq!(
+        stream_cursor(&messages, &stream()).as_deref(),
+        Some("shared-start@2026-10-25T18:00:00Z")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_shared_drive_keeps_a_transcript_the_user_corpus_did_not_list() -> Result<()> {
+    let mut transcript = document_in("doc-unaccessed", "Orchard discussion", DRIVE);
+    transcript
+        .as_object_mut()
+        .context("the transcript is an object")?
+        .insert("parents".to_owned(), json!(["meeting-folder"]));
+    let api = FakeDriveApi {
+        start_page_token: "shared-start".to_owned(),
+        files: vec![
+            (
+                "name =".to_owned(),
+                vec![json!({
+                    "id": "meet-root", "mimeType": "application/vnd.google-apps.folder"
+                })],
+            ),
+            (
+                "'meet-root' in parents".to_owned(),
+                vec![json!({
+                    "id": "meeting-folder", "mimeType": "application/vnd.google-apps.folder"
+                })],
+            ),
+        ],
+        drive_files: vec![(
+            DRIVE.to_owned(),
+            "modifiedTime >".to_owned(),
+            vec![transcript],
+        )],
+        exports: BTreeMap::from([(
+            "doc-unaccessed".to_owned(),
+            ("the whole discussion".to_owned(), false),
+        )]),
+        ..FakeDriveApi::default()
+    };
+    let request = request(json!({"changes": false, "shared_drives": [DRIVE]}), None)?;
+    let messages = run_fetch(&api, &request)?;
+    let stored = records(&messages);
+    let [record] = stored.as_slice() else {
+        bail!("expected the shared transcript: {messages:?}");
+    };
+    assert_eq!(record.pointer, "drive:doc-unaccessed");
+    assert_eq!(record.stream, stream());
+    assert_eq!(
+        stream_cursor(&messages, &stream()).as_deref(),
+        Some("shared-start@2026-10-25T18:00:00Z")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_shared_drive_does_not_advance_or_stop_another_drives_cursor() -> Result<()> {
+    let other = "0BEXAMPLEDRIVE";
+    for recover in [true, false] {
+        let api = FakeDriveApi {
+            pages: BTreeMap::from([
+                (
+                    format!("drive={DRIVE} first-old"),
+                    Changes {
+                        files: vec![document_in("doc-failed", "First plan", DRIVE)],
+                        next_page_token: "first-next".to_owned(),
+                        more: false,
+                    },
+                ),
+                (
+                    format!("drive={other} second-old"),
+                    Changes {
+                        files: vec![document_in("doc-ok", "Second plan", other)],
+                        next_page_token: "second-next".to_owned(),
+                        more: false,
+                    },
+                ),
+            ]),
+            refused_tokens: if recover {
+                BTreeSet::from([format!("drive={DRIVE} first-old")])
+            } else {
+                BTreeSet::new()
+            },
+            start_page_token: "first-recovered".to_owned(),
+            drive_files: vec![(
+                DRIVE.to_owned(),
+                "modifiedTime >".to_owned(),
+                vec![document_in("doc-failed", "First plan", DRIVE)],
+            )],
+            failed: BTreeMap::from([("doc-failed".to_owned(), "export unavailable".to_owned())]),
+            exports: BTreeMap::from([("doc-ok".to_owned(), ("second words".to_owned(), false))]),
+            ..FakeDriveApi::default()
+        };
+        let mut request = request(
+            json!({"changes": false, "meet": false, "shared_drives": [DRIVE, other]}),
+            None,
+        )?;
+        request.cursors = BTreeMap::from([
+            (stream(), "first-old@2026-10-25T16:00:00Z".to_owned()),
+            (
+                format!("shared-drive:{other}"),
+                "second-old@2026-10-25T15:00:00Z".to_owned(),
+            ),
+        ]);
+        let messages = run_fetch(&api, &request)?;
+        assert_eq!(pointers(&messages), ["drive:doc-ok"]);
+        assert_eq!(stream_cursor(&messages, &stream()), None);
+        assert!(messages.iter().any(|message| matches!(
+            message, Message::StreamEnd { stream: ended, status: StreamStatus::Error, cursor: None, .. }
+                if ended == &stream()
+        )), "{messages:?}");
+        assert_eq!(
+            stream_cursor(&messages, &format!("shared-drive:{other}")).as_deref(),
+            Some("second-next@2026-10-25T18:00:00Z")
+        );
+        let calls = api.calls.borrow();
+        assert!(
+            calls.contains(&format!("changes drive={DRIVE} first-old")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&format!("changes drive={other} second-old")),
+            "{calls:?}"
+        );
+        if recover {
+            assert!(
+                calls.contains(&format!("start_page_token drive={DRIVE}")),
+                "{calls:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_shared_drive_leaves_its_queued_user_feed_file_readable() -> Result<()> {
+    let api = FakeDriveApi {
+        changes: Changes {
+            files: vec![document_in("doc-queued", "Queued plan", DRIVE)],
+            next_page_token: "user-next".to_owned(),
+            more: false,
+        },
+        refused_tokens: BTreeSet::from([format!("drive={DRIVE} lost")]),
+        exports: BTreeMap::from([("doc-queued".to_owned(), ("queued words".to_owned(), false))]),
+        ..FakeDriveApi::default()
+    };
+    let mut request = request(
+        json!({"meet": false, "shared_drives": [DRIVE]}),
+        Some((STREAM_CHANGES, "user-old")),
+    )?;
+    request.cursors.insert(stream(), "lost".to_owned());
+    let messages = run_fetch(&api, &request)?;
+    assert_eq!(pointers(&messages), ["drive:doc-queued"]);
+    assert_eq!(
+        records(&messages)
+            .first()
+            .context("the queued file is stored")?
+            .stream,
+        STREAM_CHANGES
+    );
+    assert_eq!(stream_cursor(&messages, &stream()), None);
     Ok(())
 }
 

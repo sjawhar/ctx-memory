@@ -27,6 +27,8 @@ mod api;
 mod fetch;
 mod records;
 
+use std::collections::BTreeSet;
+
 use anyhow::{bail, Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
@@ -85,10 +87,9 @@ struct DriveConfig {
     /// Follow Meet transcripts and notes.
     #[serde(default = "enabled")]
     meet: bool,
-    /// Shared drives to follow, by id: each one is a stream of its own, read through that
-    /// drive's changes feed, and the `drive` stream leaves its files to it.
+    /// Shared drives to follow, each once through its own changes feed.
     #[serde(default)]
-    shared_drives: Vec<String>,
+    shared_drives: BTreeSet<String>,
     #[serde(default = "default_meet_folder")]
     meet_folder: String,
     #[serde(default = "default_export_bytes")]
