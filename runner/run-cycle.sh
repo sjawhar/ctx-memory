@@ -1499,16 +1499,23 @@ window_result() {
 		printf '%s\n' '{"windows":[]}'
 }
 
-# Result $1, in window_result's shape, without each disposition whose record the server does not
-# hold: `ctx record show <path>` is asked once for each path, and one that does not exit 0 names no
-# record, so the messages it was given for have no disposition yet.
-drop_missing_records() {
+# The record paths of JSON list $1 that the server does not hold, as a JSON list: `ctx record show
+# <path>` is asked once for each distinct path, in sorted order, and one that does not exit 0 names
+# no record. Each kind of result filters its own entries against this list.
+missing_records() {
 	missing='[]'
-	for record in $(printf '%s' "$1" | jq -r '[.windows[].dispositions[].record | strings] | unique[]'); do
+	for record in $(printf '%s' "$1" | jq -r '[.[] | strings] | unique[]'); do
 		if ! ctx record show "$record" --json >/dev/null 2>&1; then
 			missing="$(printf '%s' "$missing" | jq -c --arg record "$record" '. + [$record]')"
 		fi
 	done
+	printf '%s\n' "$missing"
+}
+
+# Result $1, in window_result's shape, without each disposition whose record the server does not
+# hold (missing_records), so the messages it was given for have no disposition yet.
+drop_missing_records() {
+	missing="$(missing_records "$(printf '%s' "$1" | jq -c '[.windows[].dispositions[].record]')")"
 	printf '%s\n' "$1" "$missing" | jq -cs '
 		.[1] as $missing | .[0] | .windows |= map(.dispositions |= map(select((.record // "") | IN($missing[]) | not)))'
 }
@@ -1733,11 +1740,12 @@ thread_result() {
 		printf '%s\n' '{"done":[],"notes":[]}'
 }
 
+# Worker result $1 without each done thread one of whose record dispositions names a record the
+# server does not hold (missing_records): that thread is not done.
 drop_missing_thread_records() {
-	thread_filtered="$(drop_missing_records "$(printf '%s' "$1" | jq -c '{windows:[.done[]|{window:.thread,dispositions}]}')")" || return 1
-	printf '%s\n' "$1" "$thread_filtered" | jq -cs '
-		.[1] as $filtered | .[0] | .done |= map(. as $entry | select(any($filtered.windows[];
-			.window == $entry.thread and .dispositions == $entry.dispositions)))'
+	thread_missing="$(missing_records "$(printf '%s' "$1" | jq -c '[.done[].dispositions[].record]')")" || return 1
+	printf '%s\n' "$1" "$thread_missing" | jq -cs '
+		.[1] as $missing | .[0] | .done |= map(select(all(.dispositions[]; (.record // "") | IN($missing[]) | not)))'
 }
 
 thread_dispositions() {
@@ -2176,9 +2184,9 @@ run_cross_thread() {
 				([.applied[]?|objects|select(named)|select(.record|IN($paths[]))|{thread,record,pointer,disposition:"record"}+(if has("for") then {for} else {} end)]
 				+[.declined[]?|objects|select(named)|select(.reason|IN("nothing-new","not-a-record","already-recorded","unsupported","conflict"))|{thread,record,pointer,reason,disposition:"none"}+(if has("for") then {for} else {} end)])
 				| group_by(identity)|map(select(length==1)|.[0])')" || return 1
-			ack_existing="$(drop_missing_records "$(printf '%s' "$acknowledged_notes" | jq -c '{windows:[{window:"",dispositions:map({record,pointers:[]})}]}')")" || return 1
-			acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$ack_existing" | jq -cs '
-				.[1] as $existing | .[0] | map(select(.record|IN($existing.windows[].dispositions[].record)))')" || return 1
+			ack_missing="$(missing_records "$(printf '%s' "$acknowledged_notes" | jq -c 'map(.record)')")" || return 1
+			acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$ack_missing" | jq -cs '
+				.[1] as $missing | .[0] | map(select(.record | IN($missing[]) | not))')" || return 1
 			return 0
 		fi
 		if [ "$cross_attempt" -ne 0 ] || [ "$session_stop" != model ]; then return 1; fi

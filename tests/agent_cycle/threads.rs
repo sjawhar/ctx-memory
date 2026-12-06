@@ -19,6 +19,7 @@ const FUNCTIONS: &[&str] = &[
     "marker_action",
     "write_dispositions",
     "drop_missing_records",
+    "missing_records",
     "last_model_message",
     "last_answer_line",
     "load_thread_state",
@@ -399,6 +400,47 @@ fn a_done_thread_without_its_ledger_lines_keeps_its_window_waiting() -> Result<(
         h.json("passable_windows \"$pending\" '[\"A\"]'")?,
         json!([])
     );
+    Ok(())
+}
+
+/// A done thread whose record disposition names a record the server does not hold is not done:
+/// it gets no ledger line, its window waits and its failure counts. The same result with the
+/// record held passes the window, so the check is what holds it back.
+#[test]
+fn a_done_thread_whose_record_the_server_does_not_hold_is_not_done() -> Result<()> {
+    for held in [true, false] {
+        let h = Harness::new("thread-done-missing-record")?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
+        if !held {
+            h.put("missing-records", &json!(["decisions/gone.md"]))?;
+        }
+        let result = json!({"done":[{"thread":"A","dispositions":[{"record":"decisions/gone.md","pointers":["A/0"]}]}],"notes":[]});
+        h.put(
+            "answers",
+            &json!([{ "text": format!("thread-result {result}") }]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(h.calls().contains("marker advance w1"), held, "{held}");
+        assert_eq!(
+            h.root.join("data/dispositions/w1.jsonl").exists(),
+            held,
+            "{held}"
+        );
+        let state = h.get("data/agent-sessions/thread-state.json")?;
+        assert_eq!(
+            state.pointer("/failed/A/count").and_then(Value::as_u64),
+            (!held).then_some(1),
+            "{state}"
+        );
+    }
     Ok(())
 }
 
