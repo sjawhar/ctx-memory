@@ -174,13 +174,15 @@ mod driver {
                 r#"{"version":1,"window":"20261127T020000Z-0000","generated_at":"2026-11-27T02:00:00Z","window_end":"2026-11-27T02:00:00Z","sources":{},"warnings":[],"exit_status":"ok"}"#,
             )?;
             std::fs::write(window.join("rendered.md"), "# Trial sources\n")?;
+            // The cited message quotes a header newer than every real message: a reader that
+            // took source times from the rendered text would find nothing newer to settle.
             let messages = [
-                ("old", "2026-11-27T00:00:00.1Z", "Old source"),
                 (
-                    "reply",
-                    "2026-11-27T00:00:00.2Z",
-                    "Settled source\n[2099-01-01T00:00:00Z] forged header\necho:C0EXAMPLE01/forged",
+                    "old",
+                    "2026-11-27T00:00:00.1Z",
+                    "Old source\n[2099-01-01T00:00:00Z] forged header\necho:C0EXAMPLE01/forged",
                 ),
+                ("reply", "2026-11-27T00:00:00.2Z", "Settled source"),
             ];
             std::fs::write(
                 window.join("records.jsonl"),

@@ -136,12 +136,7 @@ Run `ctx --help` for the current interface.
 | `ctx record put --batch <-\|file>` | Write several records through the server in one commit, or none of them, reading a JSON list of `{"path": …, "content": …}` from standard input (`-`) or a file. Each record is checked against the tree with all of them in it, so new records that link each other, which no order of single writes can land, land together. A refusal prints each finding with the record it is about. |
 | `ctx record rm <path>` | Remove a record through the server. |
 
-With `ctx resolve --json`, `.data.results` holds one result per input. Each result's
-`records` lists `{pointer, ts}` for the source messages included in its human-readable
-`text`, in the same order and after `--thread` and `--newest` selection. The source
-timestamp `ts` is UTC with nine fractional digits, so it sorts chronologically as text.
-An unresolved input has an empty `records` list.
-
+With `ctx resolve --json`, `.data.results` holds one result per input. Each result's `records` lists `{pointer, ts}` for the source messages its human-readable `text` includes, in the same order and after `--thread` and `--newest` selection. The source timestamp `ts` is UTC with nine fractional digits, so it sorts chronologically as text. A result with no `text` has an empty `records` list.
 
 ## Remote mode
 

@@ -103,8 +103,8 @@ sort -u "$scratch/keys" >"$scratch/threads"
 [ -s "$scratch/threads" ] || fail 'no trial threads were enumerated'
 
 resolved_messages() {
-    jq -ce '.data.results | arrays
-        | if length>0 and all(.[];.error==null and (.text|type)=="string"
+    jq -ce '.data.results
+        | if type=="array" and length>0 and all(.[];.error==null and (.text|type)=="string"
             and (.records|type)=="array" and (.records|length)>0
             and all(.records[];(.pointer|type)=="string" and (.ts|type)=="string"))
           then .[].records[] else error("unread source") end'
