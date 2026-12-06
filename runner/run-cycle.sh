@@ -2081,7 +2081,11 @@ run_cross_thread() {
 		{ [ "$round_notes" = '[]' ] && [ "$(printf '%s' "$round_written" | jq '[.[][]]|length')" -eq 0 ]; }; then
 		cycle_log=null
 	fi
-	if [ "$round_notes" = '[]' ] && [ "$cycle_log" = null ]; then return 0; fi
+	if [ "$round_notes" = '[]' ] && [ "$cycle_log" = null ]; then
+		if round_sweep="$(ctx sweep --json)"; then return 0; fi
+		printf '%s\n' "$round_sweep" >&2
+		echo "run-cycle: round sweep found problems; starting the cross-thread step" >&2
+	fi
 	round_file="$cross_dir.round.json"
 	printf '%s\n' "$round_notes" "$round_outcomes" "$round_written" "$cycle_log" | jq -cs \
 		'{notes:.[0],threads:.[1],written:.[2],cycle_log:.[3]}' >"$round_file" &&

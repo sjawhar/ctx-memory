@@ -125,6 +125,7 @@ ctx() {
         if [ -f "$TEST_ROOT/missing-records" ] && jq -e --arg path "$3" 'index($path)!=null' "$TEST_ROOT/missing-records" >/dev/null; then return 1; fi
         printf '%s\n' '{"data":{}}' ;;
     *context*) printf '%s\n' '{"data":{"subjects":[],"items":[]}}' ;;
+    sweep*) if [ -f "$TEST_ROOT/sweep-fails" ]; then echo '{"data":{"findings":["planted"]}}'; return 1; fi ;;
     *) printf '%s\n' '{"data":{}}' ;;
     esac
 }
@@ -1202,6 +1203,24 @@ fn replay_and_unchanged_rounds_write_no_cycle_log_but_a_changed_round_does() -> 
         let round = h.root.join("data/agent-sessions/trial-test.r1x.round.json");
         let log = if round.exists() { h.get("data/agent-sessions/trial-test.r1x.round.json")?.get("cycle_log").cloned() } else { None };
         assert_eq!(log.filter(|v| !v.is_null()), wants_log.then(|| json!("metrics/cycles.md")), "replay={replay}, written={written}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_worker_only_round_sweeps_and_a_finding_starts_repair_before_any_marker_move() -> Result<()> {
+    for finding in [true, false] {
+        let h = Harness::new("thread-worker-sweep")?;
+        h.put("pending", &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]))?;
+        if finding {
+            h.put("sweep-fails", &json!(true))?;
+        }
+        h.put("answers", &json!([{},{"text":"repair did not finish"}]))?;
+        let out = h.run("run_thread_round 1")?;
+        assert_eq!(out.status.success(), !finding, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(h.calls().contains("sweep"), "{}", h.calls());
+        assert_eq!(h.calls().contains("start trial-test.r1x"), finding);
+        assert_eq!(h.calls().contains("marker advance w1"), !finding);
     }
     Ok(())
 }
