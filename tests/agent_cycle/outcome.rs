@@ -15,7 +15,7 @@ use std::process::{Command, ExitStatus};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, runner, scratch, script_function};
+use crate::fixtures::{ledger_constants, remove_scratch, runner, scratch, script_function};
 use crate::policy::pass_complete_line;
 
 /// One session the runner starts: omp's exit status and what omp wrote to its stdout.
@@ -273,6 +273,7 @@ fn run_after_launch(
     // context read reaches the `ctx` stand-in and not a real one.
     let prelude = format!(
         r#"set -eu
+{constants}
 {error_class}
 {refuse}
 {validate_pending}
@@ -308,7 +309,7 @@ context_subjects_left=30
 pending="$(cat "$VERDICT_DIR/pending-0")"
 as_agent_user() {{ case "$*" in *"test -w "*context.json | *"test -w "*dispositions) return 1 ;; esac; }}
 chown() {{ :; }}
-timeout() {{ shift; "$@"; }}
+timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
 {ctx}
 run_session() {{
 	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
@@ -321,6 +322,7 @@ run_session() {{
 	return "$(cat "$VERDICT_DIR/status-$attempt")"
 }}
 "#,
+        constants = ledger_constants()?,
         refuse = script_function("refuse")?,
         validate_pending = script_function("validate_pending")?,
         error_class = script_function("error_class_def")?,

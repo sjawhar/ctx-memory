@@ -55,6 +55,9 @@ for ((n = 0; n < count; n++)); do
 
 	tier=$((n % 4 + 1))
 	price=$((100 + n % 900))
+	# The format has eight conversions for the eight arguments; shellcheck 0.11 counts seven in a
+	# format string that spans lines (SC2183), and printf repeats no part of the record.
+	# shellcheck disable=SC2183
 	printf -- '---
 type: decision
 status: open
