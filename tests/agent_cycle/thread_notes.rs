@@ -50,6 +50,18 @@ fn state_count(h: &Harness) -> Result<Option<u64>> {
         .pointer("/failed/echo:C0EXAMPLE01/count")
         .and_then(Value::as_u64))
 }
+fn delivered(windows: &[&str], version: &str) -> Result<Value> {
+    let mut entry = thread(KEY, 1, windows);
+    let occurrences = windows
+        .iter()
+        .map(|window| json!({"pointer":NEW,"window":window,"version":version}))
+        .collect();
+    entry
+        .as_object_mut()
+        .context("thread entry")?
+        .insert("delivered".to_owned(), Value::Array(occurrences));
+    Ok(entry)
+}
 
 #[test]
 fn every_note_holds_its_window_even_when_the_worker_already_recorded_its_own_item() -> Result<()> {
@@ -132,6 +144,86 @@ fn a_handed_on_pointer_waits_for_every_note_and_keeps_partial_acks_across_runs()
     assert_eq!(ledger.as_array().map(Vec::len), Some(1));
     assert_eq!(ledger.pointer("/0/pointer"), Some(&json!(NEW)));
     assert_eq!(ledger.pointer("/0/record"), Some(&json!("decisions/x.md")));
+    Ok(())
+}
+
+/// An acknowledgement answers the note one worker emitted. When the message at a handed-on
+/// pointer is edited and the new version's worker emits the same notes again, the cross-thread
+/// step must get every one of them again, or the marker passes the new version's windows on the
+/// old version's acknowledgement.
+#[test]
+fn a_note_emitted_again_after_a_same_pointer_edit_reaches_the_cross_step_again() -> Result<()> {
+    let h = Harness::new("notes-same-pointer-edit")?;
+    let handed = worker(
+        json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+        &[note("decisions/x.md", true), note("decisions/y.md", true)],
+    );
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[delivered(&["w1"], "v1")?]),
+    )?;
+    h.put("answers", &json!([handed, {"written":["decisions/x.md"]}]))?;
+    let first = h.run("run_thread_round 1")?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"));
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    let acked: Vec<_> = state
+        .get("notes")
+        .and_then(Value::as_array)
+        .context("saved notes")?
+        .iter()
+        .map(|n| {
+            (
+                n.get("record").and_then(Value::as_str),
+                n.get("ack").is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        acked,
+        [
+            (Some("decisions/x.md"), true),
+            (Some("decisions/y.md"), false)
+        ]
+    );
+
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None), ("w2", None)],
+            &[delivered(&["w1", "w2"], "v2")?],
+        ),
+    )?;
+    h.put("starts", &json!(0))?;
+    h.put(
+        "answers",
+        &json!([handed, {"written":["decisions/x.md","decisions/y.md"]}]),
+    )?;
+    let second = h.run("run_thread_round 2")?;
+    ensure!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let round = h.get("data/agent-sessions/trial-test.r2x.round.json")?;
+    let sent: Vec<_> = round
+        .get("notes")
+        .and_then(Value::as_array)
+        .context("round notes")?
+        .iter()
+        .filter_map(|n| n.get("record").and_then(Value::as_str))
+        .collect();
+    assert!(
+        sent.contains(&"decisions/x.md"),
+        "the new version's note for decisions/x.md never reached the cross step: {sent:?}; {}",
+        h.calls()
+    );
+    assert_eq!(sent, ["decisions/x.md", "decisions/y.md"]);
+    assert!(h.calls().contains("marker advance w2"), "{}", h.calls());
     Ok(())
 }
 

@@ -1815,7 +1815,7 @@ merge_thread_notes() {
 			($assignment[0].threads|map(select(.thread_key==$note.thread))|first|.windows) as $windows
 			| ([.notes|to_entries[]|select([.value.thread,.value.record,.value.pointer,.value.for]==[$note.thread,$note.record,$note.pointer,$note.for])|.key]|first) as $index
 			| if $index==null then .notes+=[$note+{windows:$windows}]
-				else .notes[$index].windows=((.notes[$index].windows+$windows)|unique) end)')"
+				else .notes[$index].windows=((.notes[$index].windows+$windows)|unique) | del(.notes[$index].ack) end)')"
 }
 
 report_blocked_threads() {
