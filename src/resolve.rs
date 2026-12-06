@@ -33,12 +33,30 @@ pub struct Resolved {
     pub input: String,
     pub pointer: Option<String>,
     pub text: Option<String>,
+    /// The source identity and timestamp of each message included in `text`, in the same order.
+    pub records: Vec<ResolvedRecord>,
     pub error: Option<String>,
     /// The older messages of the thread `--newest` leaves out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub omitted_messages: Option<NonZeroUsize>,
     #[serde(skip)]
     pub source_error: bool,
+}
+
+/// One source message selected by a resolve, independent of its human-readable rendering.
+#[derive(Debug, Serialize)]
+pub struct ResolvedRecord {
+    pub pointer: String,
+    /// UTC with fixed nanosecond precision, so ordered timestamps also sort as strings.
+    #[serde(serialize_with = "serialize_source_time")]
+    pub ts: chrono::DateTime<chrono::Utc>,
+}
+
+fn serialize_source_time<S: serde::Serializer>(
+    timestamp: &chrono::DateTime<chrono::Utc>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_str(&timestamp.format("%Y-%m-%dT%H:%M:%S%.9fZ"))
 }
 
 /// A citation whose target or quoted text cannot be verified locally.
@@ -100,6 +118,7 @@ pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<V
                     input: input.clone(),
                     pointer: Some(pointer.to_string()),
                     text: resolved.text,
+                    records: resolved.records,
                     error: source_error.clone(),
                     omitted_messages: resolved.omitted_messages,
                     source_error: source_error.is_some(),
@@ -109,6 +128,7 @@ pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<V
                 input: input.clone(),
                 pointer: None,
                 text: None,
+                records: Vec::new(),
                 error: Some("invalid or unregistered pointer".to_owned()),
                 source_error: false,
                 omitted_messages: None,

@@ -103,11 +103,11 @@ sort -u "$scratch/keys" >"$scratch/threads"
 [ -s "$scratch/threads" ] || fail 'no trial threads were enumerated'
 
 resolved_messages() {
-    jq -ce 'def norm: sub("\\+00:00$";"Z") | rtrimstr("Z") | split(".")
-            | .[0]+"."+(((.[1]//"")+"000000000")[:9])+"Z";
-        .data | arrays | if length>0 and all(.[];.error==null and (.text|type)=="string") then . else error("unread source") end
-        | .[].text | capture("\\[(?<ts>[0-9]{4}-[0-9T:.+Z-]+)\\][^\\n]*\\n(?<pointer>[a-z][a-z0-9+.-]*:[^\\n]+)";"g")
-        | .ts |= norm'
+    jq -ce '.data.results | arrays
+        | if length>0 and all(.[];.error==null and (.text|type)=="string"
+            and (.records|type)=="array" and (.records|length)>0
+            and all(.records[];(.pointer|type)=="string" and (.ts|type)=="string"))
+          then .[].records[] else error("unread source") end'
 }
 w_summary='{"exit":null,"cycles":0,"windows":0,"cost":null}'
 w_head="$base"

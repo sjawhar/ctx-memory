@@ -14,8 +14,11 @@ use crate::source::slack::Mentions;
 use crate::source::{self, Request as SourceRequest, ResolveRequest, Session, SourceRef};
 use crate::store::Store;
 
+use super::ResolvedRecord;
+
 pub(super) struct ResolvedText {
     pub(super) text: Option<String>,
+    pub(super) records: Vec<ResolvedRecord>,
     pub(super) verbatim: bool,
     pub(super) source_error: Option<String>,
     pub(super) omitted_messages: Option<NonZeroUsize>,
@@ -145,8 +148,11 @@ pub(super) fn resolve_with_live(
         mentions,
         eligibility,
     } = lookup;
-    let (text, omitted_messages) =
-        resolve_local(store, schemes, mentions, eligibility, pointer, reach)?;
+    let Local {
+        text,
+        records,
+        omitted_messages,
+    } = resolve_local(store, schemes, mentions, eligibility, pointer, reach, mode)?;
     let live = mode.live();
     let needs_verbatim = mode.needs_verbatim();
     let force_live = mode.force_live();
@@ -171,6 +177,7 @@ pub(super) fn resolve_with_live(
     if (text.is_some() && !needs_verbatim_hello && !force_live) || !live {
         return Ok(ResolvedText {
             text,
+            records,
             verbatim: source_verbatim.unwrap_or(default_verbatim),
             source_error: None,
             omitted_messages,
@@ -179,6 +186,7 @@ pub(super) fn resolve_with_live(
     let Some(source) = source else {
         return Ok(ResolvedText {
             text: None,
+            records: Vec::new(),
             verbatim: default_verbatim,
             source_error: None,
             omitted_messages: None,
@@ -188,6 +196,7 @@ pub(super) fn resolve_with_live(
     if let Some(error) = outcome.error.as_deref() {
         return Ok(ResolvedText {
             text: None,
+            records: Vec::new(),
             verbatim: source_verbatim.unwrap_or(default_verbatim),
             source_error: Some(format!("source {} resolve failed: {error}", source.id)),
             omitted_messages: None,
@@ -197,10 +206,14 @@ pub(super) fn resolve_with_live(
     // A read keeps its evidence on this machine: the shared data directory has one writer, the
     // fetch job, and a rebuild of this machine's index replays what is kept here.
     store.put_resolved(&source.id, Some(verbatim), &outcome.records, Utc::now())?;
-    let (text, omitted_messages) =
-        resolve_local(store, schemes, mentions, eligibility, pointer, reach)?;
+    let Local {
+        text,
+        records,
+        omitted_messages,
+    } = resolve_local(store, schemes, mentions, eligibility, pointer, reach, mode)?;
     Ok(ResolvedText {
         text,
+        records,
         verbatim,
         source_error: None,
         omitted_messages,
@@ -234,27 +247,51 @@ fn resolve_from_source(
     Ok(session.finish(run))
 }
 
+struct Local {
+    text: Option<String>,
+    records: Vec<ResolvedRecord>,
+    omitted_messages: Option<NonZeroUsize>,
+}
+
 /// The text `ctx resolve` prints for `pointer`, or its thread: each stored record as a reader
 /// reads it, a Slack message with the people it mentions named ([`Mentions`]).
-pub(super) fn resolve_local(
+fn resolve_local(
     store: &Store,
     schemes: &Schemes,
     mentions: &Mentions<'_>,
     eligibility: &Eligibility,
     pointer: &Pointer,
     reach: Reach,
-) -> Result<(Option<String>, Option<NonZeroUsize>)> {
+    mode: ResolutionMode,
+) -> Result<Local> {
     let (mut records, omitted) = local_records(store, schemes, eligibility, pointer, reach)?;
     if records.is_empty() {
-        return Ok((None, omitted));
+        return Ok(Local {
+            text: None,
+            records: Vec::new(),
+            omitted_messages: omitted,
+        });
     }
     for record in &mut records {
         mentions.serve(record)?;
     }
-    Ok((
-        Some(records.iter().map(render).collect::<Vec<_>>().join("\n\n")),
-        omitted,
-    ))
+    let text = Some(records.iter().map(render).collect::<Vec<_>>().join("\n\n"));
+    let records = if matches!(mode, ResolutionMode::Resolve) {
+        records
+            .into_iter()
+            .map(|record| ResolvedRecord {
+                pointer: record.pointer,
+                ts: record.ts,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Local {
+        text,
+        records,
+        omitted_messages: omitted,
+    })
 }
 
 pub(super) fn local_records(

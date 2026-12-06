@@ -136,6 +136,13 @@ Run `ctx --help` for the current interface.
 | `ctx record put --batch <-\|file>` | Write several records through the server in one commit, or none of them, reading a JSON list of `{"path": …, "content": …}` from standard input (`-`) or a file. Each record is checked against the tree with all of them in it, so new records that link each other, which no order of single writes can land, land together. A refusal prints each finding with the record it is about. |
 | `ctx record rm <path>` | Remove a record through the server. |
 
+With `ctx resolve --json`, `.data.results` holds one result per input. Each result's
+`records` lists `{pointer, ts}` for the source messages included in its human-readable
+`text`, in the same order and after `--thread` and `--newest` selection. The source
+timestamp `ts` is UTC with nine fractional digits, so it sorts chronologically as text.
+An unresolved input has an empty `records` list.
+
+
 ## Remote mode
 
 One `ctx serve` process can be the only writer of a tree. It keeps the tree and its index in memory, answers read commands, and writes records itself: it pulls `main`, writes the file, checks it the way `ctx sweep` and `ctx cite verify` check it, commits it under the caller's own name and pushes it. A write that would add a finding to its own path is refused and nothing is committed; reachability is not checked per write, because a record and the page that links it are often two separate writes, so `ctx sweep` reports orphans over the whole tree instead. A batch (`/v1/records/put-batch`) is one write: its records are written together, each is checked against the tree with all of them in it, and one commit holds them all, or a refusal names each finding's record and nothing is committed. A write that carries something with the shape of a credential — an Anthropic API key, a model gateway key, a GitHub, Slack or Google OAuth token, a private key — in a put's content, or in the record path or session of a put or a delete, is refused with `422` before anything is written, with a `credential` finding that names the kind and never repeats the credential (one in the path shows as `[redacted]`); a marker advance or a page record whose session holds one is refused with `400`.

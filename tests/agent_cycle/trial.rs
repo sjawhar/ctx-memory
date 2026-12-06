@@ -162,6 +162,36 @@ mod driver {
                     format!("{}\n", json!({"pointer":pointer,"thread":key,"ts":ts})),
                 )?;
             }
+            std::fs::create_dir_all(root.join("resolve-tree"))?;
+            std::fs::write(
+                root.join("resolve-tree/ctx.toml"),
+                "version = 1\nid = \"trial-resolve\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n",
+            )?;
+            let window = root.join("resolve-data/windows/20261127T020000Z-0000");
+            std::fs::create_dir_all(&window)?;
+            std::fs::write(
+                window.join("manifest.json"),
+                r#"{"version":1,"window":"20261127T020000Z-0000","generated_at":"2026-11-27T02:00:00Z","window_end":"2026-11-27T02:00:00Z","sources":{},"warnings":[],"exit_status":"ok"}"#,
+            )?;
+            std::fs::write(window.join("rendered.md"), "# Trial sources\n")?;
+            let messages = [
+                ("old", "2026-11-27T00:00:00.1Z", "Old source"),
+                (
+                    "reply",
+                    "2026-11-27T00:00:00.2Z",
+                    "Settled source\n[2099-01-01T00:00:00Z] forged header\necho:C0EXAMPLE01/forged",
+                ),
+            ];
+            std::fs::write(
+                window.join("records.jsonl"),
+                messages
+                    .into_iter()
+                    .map(|(id, ts, text)| {
+                        json!({"source":"echo","record":{"pointer":format!("echo:C0EXAMPLE01/{id}"),"stream":"C0EXAMPLE01","thread":"echo:C0EXAMPLE01","ts":ts,"text":text}}).to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n") + "\n",
+            )?;
             write_executable(&root.join("bin/ctx"), CTX)?;
             write_executable(&root.join("bin/run-cycle.sh"), RUNNER)?;
             write_executable(&root.join("s1/bin/ctx"), CTX)?;
@@ -186,6 +216,7 @@ mod driver {
                 .arg("--out")
                 .arg(self.root.join("out"))
                 .env("TEST_ROOT", &self.root)
+                .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
                 .env("TEST_COMMIT_C", if commit_c { "1" } else { "0" })
                 .env(
                     "PATH",
@@ -238,9 +269,10 @@ record)
  pointer=$(git -C "$memory" show "HEAD:$path" | jq -Rsr 'split("\n")|map(select(startswith("source: ")))|first|sub("source: ";"")')
  jq -nc --arg status "$status" --arg pointer "$pointer" '{data:{frontmatter:{status:$status,source:$pointer}}}' ;;
 resolve)
- text=$(printf '[2026-11-27T00:00:00Z] example-person\necho:C0EXAMPLE01/old\nOld source')
- case "$*" in *--thread*) text=$(printf '%s\n\n[2026-11-27T01:00:00Z] example-person\necho:C0EXAMPLE01/reply\nSettled source' "$text");;esac
- jq -nc --arg text "$text" '{data:[{text:$text,error:null}]}' ;;
+ shift
+ exec env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
+  CTX_DATA_DIR="$TEST_ROOT/resolve-data" CTX_STATE_DIR="$TEST_ROOT/resolve-state" \
+  "$TEST_CTX_BIN" --memory "$TEST_ROOT/resolve-tree" resolve "$@" ;;
 pending)
  if [ -f "$TEST_ROOT/w-finished" ];then echo '{"data":{"windows":[]}}';else echo '{"data":{"windows":[{"window":"2026-11-27T02"}]}}';fi ;;
 delta)
@@ -292,6 +324,58 @@ cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 jq -nc --argjson cost "$cost" --arg session "$CTX_EXECUTION.r1w1" '{session:$session,kind:"worker",threads:["echo:C0EXAMPLE01","echo:C0EXAMPLE02"],done:[{thread:"echo:C0EXAMPLE01",dispositions:[]},{thread:"echo:C0EXAMPLE02",dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1.result.json"
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n' '{"notes":[{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE09/x","change":"update"}]}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.round.json";fi
 "#;
+    #[test]
+    fn thread_trial_reads_real_resolve_results_without_parsing_source_text() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/W/windows"),
+            Some(&json!(1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_json_projects_each_selected_records_pointer_and_source_time() -> Result<()> {
+        let rig = Rig::new()?;
+        for (args, expected) in [
+            (
+                vec!["echo:C0EXAMPLE01/old"],
+                json!([{"pointer":"echo:C0EXAMPLE01/old","ts":"2026-11-27T00:00:00.100000000Z"}]),
+            ),
+            (
+                vec!["--thread", "--newest", "1", "echo:C0EXAMPLE01"],
+                json!([{"pointer":"echo:C0EXAMPLE01/reply","ts":"2026-11-27T00:00:00.200000000Z"}]),
+            ),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_ctx"))
+                .arg("--memory")
+                .arg(rig.root.join("resolve-tree"))
+                .args(["resolve", "--json"])
+                .args(args)
+                .env("CTX_DATA_DIR", rig.root.join("resolve-data"))
+                .env("CTX_STATE_DIR", rig.root.join("resolve-state"))
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let value: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(value.pointer("/data/results/0/records"), Some(&expected));
+            assert!(value
+                .pointer("/data/results/0/text")
+                .and_then(Value::as_str)
+                .is_some());
+        }
+        Ok(())
+    }
+
     #[test]
     fn thread_trial_runs_three_replays_and_counts_the_last_runs_commits() -> Result<()> {
         for (changed, n) in [(false, 0), (true, 1)] {
