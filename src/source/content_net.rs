@@ -2,15 +2,17 @@
 //! out, by the project's key or by a term of it, or because a person outside it takes part in
 //! them, by address.
 //!
-//! A project's own items carry no pointer a pattern could name: a mail, a document or a meeting
-//! about it lives in a mailbox, a drive or a calendar shared with everything else. What marks it
-//! is its key in the text: an issue of the project, `<KEY>-<number>`, or a link into it,
-//! `dispatch://<KEY>` or a Dispatch web link `/projects/<KEY>`; a term of it, such as one of its
-//! repositories as `owner/name` or its name; or an address of a person only that project shares
-//! with. The Gmail, Drive and Calendar sources each drop an item that the net names, before it
-//! is a record, and log the drop to standard error by reason and pointer ([`withheld`]). An item
-//! about the project that names no key, term or link, and that no excluded address takes part
-//! in, is not caught.
+//! A project's own items carry no pointer a pattern could name: a mail, a message, a document
+//! or a meeting about it lives in a mailbox, a workspace, a drive or a calendar shared with
+//! everything else. What marks it is its key in the text: an issue of the project,
+//! `<KEY>-<number>`, or a link into it, `dispatch://<KEY>` or a Dispatch web link
+//! `/projects/<KEY>`; a term of it, such as one of its repositories as `owner/name` or its
+//! name; or an address of a person only that project shares with. The Gmail, Slack, Drive and
+//! Calendar sources each drop an item that the net names, before it is a record, and log the
+//! drop to standard error by reason and pointer ([`withheld`]). A Slack message carries no
+//! address of its own, so an address is read in its text, where Slack writes one as
+//! `<mailto:ada@example.com|ada@example.com>`. An item about the project that names no key,
+//! term or link, and that no excluded address takes part in, is not caught.
 //!
 //! The net, and every other exclusion setting of a source (List-IDs, repository ids), is
 //! refused unless `--content-net` turned them on ([`enable`]): only a ctx that applies them

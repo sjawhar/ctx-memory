@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::api::slack::SlackClient;
 use crate::atomic::write_replace;
 use crate::record::Record;
+use crate::source::content_net::{self, ContentNet, Hit};
 use crate::source::{
     slice_end, window_start, FetchRequest, Message, Op, ResolveRequest, StreamStatus,
     MAX_SLICE_DAYS, PROTOCOL_VERSION,
@@ -294,6 +295,10 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     })?;
                 }
                 for record in records {
+                    if let Some(hit) = net_hit(&config.net, &record) {
+                        content_net::withheld(&hit, &record.pointer);
+                        continue;
+                    }
                     sink(Message::Record(Box::new(record)))?;
                 }
                 ends.push(Message::StreamEnd {
@@ -501,6 +506,10 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
         let mut record =
             record_from_message(&message, &channel, &label, names.named(), &config.workspace)?;
         apply_scheme(&mut record, &request.source.scheme);
+        if let Some(hit) = net_hit(&config.net, &record) {
+            content_net::withheld(&hit, &record.pointer);
+            continue;
+        }
         sink(Message::Record(Box::new(record)))?;
     }
     if let Some(warning) = names.warning() {
@@ -510,6 +519,17 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
         })?;
     }
     Ok(())
+}
+
+/// Why the content net withholds `record`: a key, a term or a repository anything it stores
+/// names, or an excluded address its text names. Slack writes an address in a message as
+/// `<mailto:ada@example.com|ada@example.com>`, so the bar between the two reads as a
+/// separator here, as the brackets and the colon already do.
+pub(super) fn net_hit(net: &ContentNet, record: &Record) -> Option<Hit> {
+    net.hit_in_record(record).or_else(|| {
+        (net.has_addresses() && net.names_address(&record.text.replace('|', " ")))
+            .then_some(Hit::Address)
+    })
 }
 
 fn parse_pointer<'a>(

@@ -1,4 +1,13 @@
 //! Built-in Slack source.
+//!
+//! A fetch reads the public channels the signed-in user is in, the private channels `channels`
+//! lists or, with `private_channels = "member"`, every private channel they are in, and, with
+//! `direct_messages`, their direct and group direct messages. A resolve answers only for a
+//! conversation that same discovery names.
+//!
+//! A message whose record names a key, a term or a repository of the content net
+//! ([`super::content_net`]), or whose text names an excluded address, is never stored, on a
+//! fetch and on a resolve alike, and the drop is logged to standard error by its pointer.
 
 mod auth;
 mod fetch;
@@ -12,6 +21,7 @@ use serde_json::Value;
 
 use crate::api::slack::SlackClient;
 
+use super::content_net::{ContentNet, NetLists};
 use super::{Message, Request, Source};
 use auth::{fetch_authenticator, load_credential};
 use fetch::{emit_resolve_hello, resolve_with_api, run_fetch};
@@ -52,13 +62,15 @@ impl Source for SlackSource {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()> {
         match request {
             Request::Fetch(request) => {
-                let config = parse_config(&request.config)?;
+                let mut config = parse_config(&request.config)?;
+                config.net = ContentNet::configured(&config.net_lists())?;
                 let credential = load_credential()?;
                 let auth = fetch_authenticator(credential, Utc::now());
                 run_fetch(request, &config, self.api.as_deref(), &auth, sink)
             }
             Request::Resolve(request) => {
-                let config = parse_config(&request.config)?;
+                let mut config = parse_config(&request.config)?;
+                config.net = ContentNet::configured(&config.net_lists())?;
                 emit_resolve_hello(request, sink)?;
                 // A live resolve never rotates the token: only the fetch job renews the Slack
                 // credential (contract C6), so another holder is not raced here.
@@ -101,8 +113,37 @@ struct SlackConfig {
     direct_messages: bool,
     #[serde(default)]
     private_channels: PrivateChannels,
+    /// Keys of the content net: a message whose text names one is never stored.
+    #[serde(default)]
+    exclude_keys: Vec<String>,
+    /// Terms of the content net: a message whose text names one whole is never stored.
+    #[serde(default)]
+    exclude_terms: Vec<String>,
+    /// Repositories of the content net, `owner/name`: a message whose text names one is never
+    /// stored.
+    #[serde(default)]
+    exclude_repositories: Vec<String>,
+    /// Addresses of the content net: a message whose text names one is never stored. A Slack
+    /// message carries no address of its own, so the text is where one shows.
+    #[serde(default)]
+    exclude_emails: Vec<String>,
+    /// The net these lists and their variables make, built by the process that runs the
+    /// fetch or the resolve, after the configuration is read.
+    #[serde(skip)]
+    net: ContentNet,
     #[serde(default = "default_thread_poll_days")]
     thread_poll_days: u32,
+}
+
+impl SlackConfig {
+    fn net_lists(&self) -> NetLists<'_> {
+        NetLists {
+            keys: &self.exclude_keys,
+            terms: &self.exclude_terms,
+            repositories: &self.exclude_repositories,
+            addresses: &self.exclude_emails,
+        }
+    }
 }
 
 const fn default_thread_poll_days() -> u32 {

@@ -13,9 +13,7 @@ pub(super) use anyhow::{anyhow, bail, Context as _, Result};
 pub(super) use chrono::{DateTime, Duration, SecondsFormat, Utc};
 pub(super) use serde_json::{json, Value};
 
-pub(super) use crate::api::slack::{AppCredential, AppKind, ClaudeCodeCredential, SlackCredential};
-pub(super) use crate::record::Record;
-
+pub(super) use super::super::super::content_net::ContentNet;
 pub(super) use super::super::super::{
     DiscoveredStream, FetchRequest, Op, ResolveRequest, SourceRef, StreamStatus, PROTOCOL_VERSION,
 };
@@ -32,6 +30,8 @@ pub(super) use super::super::{
     emit_resolve_hello, parse_config, run_fetch, Message, PrivateChannels, Request, SlackSource,
     Source,
 };
+pub(super) use crate::api::slack::{AppCredential, AppKind, ClaudeCodeCredential, SlackCredential};
+pub(super) use crate::record::Record;
 
 pub(super) type RecordingApi = (String, Arc<Mutex<Vec<String>>>, JoinHandle<Result<()>>);
 
