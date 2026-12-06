@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -1169,6 +1169,28 @@ pub fn read(
     }
     delta.bound_pointers();
     Ok(Some(delta))
+}
+
+/// Reads one window's durable delta as [`read`] does, for a caller that cannot go on without one.
+///
+/// # Errors
+///
+/// As [`read`], and when the window has no delta yet.
+pub fn read_required(
+    window: &Window,
+    exclusion: &Exclusion,
+    eligibility: &Eligibility,
+) -> Result<Delta> {
+    read(window, exclusion, eligibility)?.ok_or_else(|| {
+        anyhow!(
+            concat!(
+                "window {} has no delta; `ctx delta --window {} --write` computes one where the ",
+                "fetch lease can be taken"
+            ),
+            window.id,
+            window.id
+        )
+    })
 }
 
 /// Reads one window's durable delta, if it has been written, as the file holds it.

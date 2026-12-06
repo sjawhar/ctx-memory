@@ -1167,12 +1167,8 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
         delta::write(&window, &snapshot, &computed)?;
         give_back(lease, run.sink.err);
     }
-    let mut shown = delta::read(&window, &exclusion, &Eligibility::configured(&context.config)?)?.with_context(|| {
-        format!(
-            "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
-            window.id, window.id
-        )
-    })?;
+    let eligibility = Eligibility::configured(&context.config)?;
+    let mut shown = delta::read_required(&window, &exclusion, &eligibility)?;
     // A delta quotes each new message, which a Slack message serves with the people it
     // mentions named by the names the store holds, whatever the window's file says.
     let slack = slack_schemes(&context.config.sources)?;
