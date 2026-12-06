@@ -503,17 +503,13 @@ pub fn pending(context: &Context, limit: Option<usize>, threads: bool) -> Result
             let store = Store::load(data, context.state()?)?;
             let schemes = crate::source::configured_schemes(&context.config.sources)?;
             let citing = Citing::build(&context.tree, &schemes, &store)?;
-            let messages = pending
-                .delta
-                .as_ref()
-                .map(|delta| {
-                    delta
-                        .new_messages
-                        .iter()
-                        .map(|message| (message.pointer.as_str(), message))
-                        .collect::<std::collections::BTreeMap<_, _>>()
-                })
-                .unwrap_or_default();
+            let messages = pending.delta.as_ref().map_or_default(|delta| {
+                delta
+                    .new_messages
+                    .iter()
+                    .map(|message| (message.pointer.as_str(), message))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            });
             let listed = pending.windows.iter().flat_map(|window| {
                 window.listed_pointers.iter().filter_map(|pointer| {
                     messages

@@ -791,7 +791,7 @@ fn pairs(value: &Value, path: &str, first: &str, second: &str) -> Vec<(String, S
     value
         .pointer(path)
         .and_then(Value::as_array)
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .map(|item| {
@@ -805,7 +805,6 @@ fn pairs(value: &Value, path: &str, first: &str, second: &str) -> Vec<(String, S
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Each answer `ctx pending` gives while it lists window `id` a page at a time, oldest page
