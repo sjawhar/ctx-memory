@@ -432,6 +432,74 @@ mod tests {
     use super::Signals;
     use anyhow::Result;
 
+    /// A signal the waiting thread took after the last wait is raised once when the supervisor
+    /// stops, in the stopping thread; one that `wait` already handed over is not raised again.
+    /// It clears the raised signal with `sigtimedwait`, which only Linux has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_taken_after_the_last_wait_is_raised_once_on_drop() -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let seen = std::thread::spawn(|| -> Result<Vec<(bool, bool)>> {
+            let mut hup: libc::sigset_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigemptyset(&raw mut hup);
+                libc::sigaddset(&raw mut hup, libc::SIGHUP);
+            }
+            // This thread blocks SIGHUP itself, so a re-raised SIGHUP stays pending, where the
+            // test can see it, instead of ending the test process.
+            anyhow::ensure!(
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &raw const hup, std::ptr::null_mut())
+                } == 0,
+                "blocking SIGHUP in the test thread"
+            );
+            let pending = || {
+                let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+                unsafe { libc::sigpending(&raw mut set) };
+                unsafe { libc::sigismember(&raw const set, libc::SIGHUP) == 1 }
+            };
+            let take = || {
+                let none = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                unsafe {
+                    libc::sigtimedwait(&raw const hup, std::ptr::null_mut(), &raw const none)
+                };
+            };
+            let mut seen = Vec::new();
+            for read_before_drop in [false, true] {
+                let before = pending();
+                let signals = Signals::block()?;
+                let thread = signals
+                    .waiter
+                    .as_ref()
+                    .map(|(_, thread)| *thread)
+                    .ok_or_else(|| anyhow::anyhow!("no waiting thread"))?;
+                unsafe { libc::pthread_kill(thread, libc::SIGHUP) };
+                if read_before_drop {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while signals.wait(Duration::from_millis(100)) != Some(libc::SIGHUP) {
+                        anyhow::ensure!(Instant::now() < deadline, "wait never handed SIGHUP over");
+                    }
+                } else {
+                    // Time for the waiting thread to take SIGHUP and hand it over.
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                drop(signals);
+                seen.push((before, pending()));
+                take();
+            }
+            Ok(seen)
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("the test thread panicked"))??;
+        // (taken after the last wait, handed over by wait): (pending before, pending after drop)
+        anyhow::ensure!(seen == [(false, true), (false, false)], "{seen:?}");
+        Ok(())
+    }
+
     #[test]
     fn stopping_the_supervisor_restores_the_callers_signal_mask() -> Result<()> {
         let mut initial: libc::sigset_t = unsafe { std::mem::zeroed() };
