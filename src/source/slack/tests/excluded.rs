@@ -664,12 +664,35 @@ fn assert_payload_filter(payload: &Value, exclusions: &Value, withheld: bool) ->
         assert!(pointers(&fetched).is_empty(), "{payload}: {fetched:?}");
         assert!(pointers(&resolved).is_empty(), "{payload}: {resolved:?}");
         assert_eq!(logged.len(), 5, "{payload}: {logged:?}");
-        assert!(
-            logged
-                .iter()
-                .all(|line| line.contains(r#""event":"withheld""#)),
-            "{logged:?}"
-        );
+        let key = exclusions
+            .pointer("/exclude_keys/0")
+            .and_then(Value::as_str);
+        let reason = if key.is_some() {
+            "private-content-net"
+        } else if exclusions.get("exclude_emails").is_some() {
+            "private-address"
+        } else {
+            "private-term"
+        };
+        for (line, channel) in logged.iter().zip([
+            "C0PUBLIC01",
+            "D0DIRECT01",
+            "G0GROUPDM1",
+            "G0PRIVATE1",
+            "D0DIRECT01",
+        ]) {
+            let mut expected = json!({
+                "event": "withheld", "reason": reason,
+                "pointer": format!("slack:{channel}/{sent}"),
+            });
+            if let Some(key) = key {
+                expected
+                    .as_object_mut()
+                    .context("a log object")?
+                    .insert("key".to_owned(), json!(key));
+            }
+            assert_eq!(serde_json::from_str::<Value>(line)?, expected, "{payload}");
+        }
     } else {
         assert_eq!(records(&fetched).len(), 4, "{payload}: {fetched:?}");
         assert_eq!(pointers(&resolved), [pointer], "{payload}");
@@ -1163,5 +1186,129 @@ fn formatting_only_matches_log_only_the_reason_key_and_pointer() -> Result<()> {
         }
     }
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn attachment_field_values_cannot_hide_formatted_excluded_content() -> Result<()> {
+    for (value, exclusions) in [
+        ("*SYNTH*-12", json!({"exclude_keys": ["SYNTH"]})),
+        (
+            "*Falcon* _Launch_",
+            json!({"exclude_terms": ["Falcon Launch"]}),
+        ),
+        (
+            "*partner*@outside.example",
+            json!({"exclude_emails": ["partner@outside.example"]}),
+        ),
+    ] {
+        let payload = json!({"attachments": [{
+            "mrkdwn_in": ["fields"],
+            "fields": [{"title": "Status", "value": value, "short": false}]
+        }]});
+        assert_payload_filter(&payload, &exclusions, true)?;
+        assert_payload_filter(&payload, &json!({}), false)?;
+        assert_payload_filter(&payload, &json!({"exclude_terms": ["Unrelated"]}), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn literal_metadata_values_are_not_attachment_field_mrkdwn() -> Result<()> {
+    assert_payload_filter(
+        &json!({"metadata": {
+            "event_type": "reference",
+            "event_payload": {"value": "SY_NT_H-12"}
+        }}),
+        &json!({"exclude_keys": ["SYNTH"]}),
+        false,
+    )
+}
+
+#[test]
+fn mentions_in_ids_and_urls_do_not_make_name_lookup_requests() -> Result<()> {
+    let root = scratch("metadata-mentions")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let mut api = api_saying("Hello <@U0GRACE001>", &sent);
+    let blocks = (0..50)
+        .map(|index| {
+            json!({
+                "type": "image",
+                "block_id": format!("<@U9{index:08}>"),
+                "image_url": format!("https://example.org/<@U8{index:08}>"),
+                "alt_text": "A diagram"
+            })
+        })
+        .collect::<Vec<_>>();
+    for messages in api.histories.values_mut() {
+        messages
+            .first_mut()
+            .context("one message per conversation")?
+            .as_object_mut()
+            .context("a message is an object")?
+            .insert("blocks".to_owned(), json!(blocks));
+    }
+    let request = fetch_request_excluding(&root, end, &json!({}))?;
+    let fetched = fetch_net(&request, &api)?;
+    let resolved = resolve_net(&request.config, &format!("slack:D0DIRECT01/{sent}"), &api)?;
+    std::fs::remove_dir_all(root)?;
+    assert_eq!(records(&fetched).len(), 4);
+    assert_eq!(records(&resolved).len(), 1);
+    let calls = api.user_calls.borrow();
+    assert!(calls.iter().any(|id| id == "U0GRACE001"), "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|id| !id.starts_with("U9") && !id.starts_with("U8")),
+        "{calls:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn application_metadata_does_not_discover_mentions() -> Result<()> {
+    let root = scratch("application-metadata-mentions")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let mut api = api_saying("Hello <@U0GRACE001>", &sent);
+    api.users.insert(
+        "U0GRACE001".to_owned(),
+        Some(json!({"profile": {"display_name": "Grace Hopper"}})),
+    );
+    let metadata = json!({
+        "event_type": "reference",
+        "event_payload": {
+            "text": "<@U9METADATA>",
+            "value": "<@U8METADATA>",
+            "nested": {"type": "user", "user_id": "U7METADATA"}
+        }
+    });
+    for messages in api.histories.values_mut() {
+        messages
+            .first_mut()
+            .context("one message")?
+            .as_object_mut()
+            .context("a message object")?
+            .insert("metadata".to_owned(), metadata.clone());
+    }
+    let request = fetch_request_excluding(&root, end, &json!({}))?;
+    let fetched = fetch_net(&request, &api)?;
+    let resolved = resolve_net(&request.config, &format!("slack:D0DIRECT01/{sent}"), &api)?;
+    std::fs::remove_dir_all(root)?;
+    assert_eq!(records(&fetched).len(), 4);
+    assert_eq!(records(&resolved).len(), 1);
+    for record in records(&fetched).into_iter().chain(records(&resolved)) {
+        assert_eq!(record.text, "Hello @Grace Hopper");
+        assert_eq!(record.raw.get("metadata"), Some(&metadata));
+    }
+    let calls = api.user_calls.borrow();
+    assert!(calls.iter().any(|id| id == "U0GRACE001"), "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|id| id == "U0ADA00001" || id == "U0GRACE001"),
+        "{calls:?}"
+    );
     Ok(())
 }

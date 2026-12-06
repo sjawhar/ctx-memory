@@ -627,17 +627,46 @@ fn visible_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>
     }
 }
 
+/// Whether a payload string is display text or literal metadata. Attachment field values
+/// are text only beneath an attachment's `fields`, not arbitrary application metadata.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PayloadField {
+    Literal,
+    Text,
+    Attachment,
+    AttachmentFields,
+}
+
+impl PayloadField {
+    fn child(self, name: &str) -> Self {
+        match name {
+            "text" | "pretext" | "fallback" | "title" | "alt_text" | "footer" => Self::Text,
+            "attachments" => Self::Attachment,
+            "fields" if self == Self::Attachment => Self::AttachmentFields,
+            "value" if self == Self::AttachmentFields => Self::Text,
+            _ => Self::Literal,
+        }
+    }
+}
+
 fn payload_hit(net: &ContentNet, value: &Value, names: &BTreeMap<String, String>) -> Option<Hit> {
     let mut strings = Vec::new();
     let mut text = Vec::new();
-    payload_hit_in(net, value, names, false, &mut strings, &mut text)
+    payload_hit_in(
+        net,
+        value,
+        names,
+        PayloadField::Literal,
+        &mut strings,
+        &mut text,
+    )
 }
 
 fn payload_hit_in<'a>(
     net: &ContentNet,
     value: &'a Value,
     names: &BTreeMap<String, String>,
-    text_field: bool,
+    field: PayloadField,
     strings: &mut Vec<&'a str>,
     text: &mut Vec<&'a str>,
 ) -> Option<Hit> {
@@ -646,31 +675,23 @@ fn payload_hit_in<'a>(
     match value {
         Value::String(string) => {
             strings.push(string);
-            if text_field {
+            if field == PayloadField::Text {
                 text.push(string);
             }
             return None;
         }
         Value::Array(items) => {
             for item in items {
-                if let Some(hit) = payload_hit_in(net, item, names, text_field, strings, text) {
+                if let Some(hit) = payload_hit_in(net, item, names, field, strings, text) {
                     return Some(hit);
                 }
             }
         }
         Value::Object(fields) => {
             for (name, value) in fields {
-                if let Some(hit) = payload_hit_in(
-                    net,
-                    value,
-                    names,
-                    matches!(
-                        name.as_str(),
-                        "text" | "pretext" | "fallback" | "title" | "alt_text" | "footer"
-                    ),
-                    strings,
-                    text,
-                ) {
+                if let Some(hit) =
+                    payload_hit_in(net, value, names, field.child(name), strings, text)
+                {
                     return Some(hit);
                 }
             }
@@ -730,23 +751,26 @@ fn append_rich_element(element: &Value, names: &BTreeMap<String, String>, visibl
     }
 }
 
-fn visit_mentions<'a>(value: &'a Value, visit: &mut impl FnMut(Mention<'a>)) {
+fn visit_mentions<'a>(value: &'a Value, field: PayloadField, visit: &mut impl FnMut(Mention<'a>)) {
     match value {
-        Value::String(text) => mentions(text).for_each(visit),
+        Value::String(text) if field == PayloadField::Text => mentions(text).for_each(visit),
         Value::Array(items) => {
             for item in items {
-                visit_mentions(item, visit);
+                visit_mentions(item, field, visit);
             }
         }
         Value::Object(fields) => {
             if let Some(mention) = rich_mention(value) {
                 visit(mention);
             }
-            for value in fields.values() {
-                visit_mentions(value, visit);
+            for (name, value) in fields
+                .iter()
+                .filter(|(name, _)| name.as_str() != "metadata")
+            {
+                visit_mentions(value, field.child(name), visit);
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -944,7 +968,7 @@ impl<'r> Names<'r> {
                     bail!("reading Slack user {author}: {error}");
                 }
             }
-            visit_mentions(message, &mut |mention| {
+            visit_mentions(message, PayloadField::Literal, &mut |mention| {
                 let id = match mention {
                     Mention::User { id, .. } => {
                         self.look_up_user(api, id);
