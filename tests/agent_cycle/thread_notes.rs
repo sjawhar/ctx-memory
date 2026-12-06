@@ -503,7 +503,7 @@ fn a_note_with_an_origin_outside_the_assignment_is_refused() -> Result<()> {
     h.put("capture.events.json",&json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("thread-result {result}")}]}}))?;
     let got = json_output(
         &h,
-        "status=0; thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\"",
+        "thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0",
     )?;
     assert_eq!(got.get("notes"), Some(&json!([])));
     Ok(())
@@ -517,7 +517,7 @@ fn a_note_cannot_complete_a_pointer_outside_its_origin_thread() -> Result<()> {
     h.put("capture.events.json",&json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("thread-result {result}")}]}}))?;
     let got = json_output(
         &h,
-        "status=0; thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\"",
+        "thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0",
     )?;
     assert_eq!(got.get("notes"), Some(&json!([])));
     Ok(())

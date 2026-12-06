@@ -273,8 +273,8 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 		echo "the runner started session $attempt, which this test did not expect" >&2
 		return 99
 	fi
-	cp "$VERDICT_DIR/events-$attempt" "$session_dir.events.json"
-	cp "$VERDICT_DIR/status-$attempt" "$session_dir.status"
+	cp "$VERDICT_DIR/events-$attempt" "$1.events.json"
+	cp "$VERDICT_DIR/status-$attempt" "$1.status"
 	if [ "$attempt" = 1 ] && [ -f "$VERDICT_DIR/term-session" ]; then kill -TERM $$; fi
 	return "$(cat "$VERDICT_DIR/status-$attempt")"
 }"#;
@@ -328,6 +328,7 @@ CTX_SESSION="$execution"
 session_dir="$CTX_DATA_DIR/agent-sessions/$execution"
 mkdir -p "$session_dir"
 nonce=0123456789abcdef0123456789abcdef
+prompt='The prompt the script sets before its mode selection.'
 context_prompt=
 CONTEXT_BYTES=49152
 context_seconds_left=60

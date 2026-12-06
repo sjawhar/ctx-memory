@@ -996,9 +996,11 @@ else
 fi
 read_marker_before
 status=0
-run_session || status=$?
+run_session "$session_dir" "$SESSION_MINUTES" "$prompt" || status=$?
 echo "run-cycle: the session exited with status $status; sealing $session_dir"
-judge_session "$session_dir" "${pass:+$(pass_complete_line "$pass")}"
+verdict="$(judge_session "$session_dir" "${pass:+$(pass_complete_line "$pass")}")"
+status="$(printf '%s' "$verdict" | jq '.status')"
+stop="$(printf '%s' "$verdict" | jq -r '.stop_reason')"
 # The windows the first session was handed, passed now, before anything else can stop the cycle
 # and leave them waiting.
 if [ -n "$pass" ]; then
@@ -1007,10 +1009,10 @@ else
 	pass_listed_windows "after the session"
 fi
 
-# The class and HTTP status of the model error that ended the session, in fields of a fixed shape
-# (error_class_def) and never the error's prose: the last model message, as judge_session read it.
+# The class and HTTP status of the model error that ended the session whose capture is $1, in
+# fields of a fixed shape (error_class_def) and never the error's prose: its last model message.
 model_error_fields() {
-	printf '%s' "$message" | jq -r "$(error_class_def)"'
+	{ last_model_message "$1" || echo null; } | jq -r "$(error_class_def)"'
 		"errorClass \(error_class)"
 		+ (if (.errorStatus | type) == "number" then ", errorStatus \(.errorStatus | floor)" else "" end)' ||
 		echo "errorClass other"
@@ -1037,7 +1039,7 @@ if [ "$status" -ne 0 ] && [ -z "$marker_moved" ]; then
 	if session_refused "$session_dir.events.json"; then
 		retry_reason="was stopped by a model refusal"
 	elif [ "$stop" = error ] && { [ -n "$pass" ] || [ -n "$windows_waiting" ]; }; then
-		retry_reason="ended on a model error ($(model_error_fields))"
+		retry_reason="ended on a model error ($(model_error_fields "$session_dir.events.json"))"
 	fi
 fi
 # A termination signal the trap start_session installed has recorded (terminate_sessions) starts
@@ -1105,9 +1107,10 @@ if [ -n "$retry_reason" ]; then
 			echo "run-cycle: the run received a termination signal; starting no fresh session" >&2
 		else
 			status=0
-			run_session || status=$?
+			run_session "$session_dir" "$SESSION_MINUTES" "$prompt" || status=$?
 			echo "run-cycle: the second session exited with status $status; sealing $session_dir"
-			judge_session "$session_dir" "${pass:+$(pass_complete_line "$pass")}"
+			verdict="$(judge_session "$session_dir" "${pass:+$(pass_complete_line "$pass")}")"
+			status="$(printf '%s' "$verdict" | jq '.status')"
 			if [ -n "$pass" ]; then
 				check_session_marker "after the second session"
 			else

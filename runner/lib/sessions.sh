@@ -256,22 +256,24 @@ summarize_events() {
 # layer says.
 # --model: the deployment's CTX_MODEL, one model of the provider in CTX_MODELS_FILE, which omp
 # splits at the first slash and sends as the request's model as that file lists it.
+# Starts session $1, a transcript directory, with time limit $2 in minutes and prompt $3, in the
+# background. Its capture is $1.events.json; wait_sessions leaves its exit status in $1.status.
 # Sessions keep separate captures and statuses; the caller starts its whole group before waiting.
 start_session() {
-	session_dir="$1"
-	session_minutes="$2"
-	prompt="$3"
-	mkdir -p "$session_dir"
-	if [ -e "$session_dir.events.json" ]; then
-		seal_session "$session_dir" || return 1
+	start_dir="$1"
+	start_minutes="$2"
+	start_prompt="$3"
+	mkdir -p "$start_dir"
+	if [ -e "$start_dir.events.json" ]; then
+		seal_session "$start_dir" || return 1
 	fi
-	rm -f "$session_dir/.started"
-	: >"$session_dir/.started"
-	chmod 0644 "$session_dir/.started"
-	chown "$AGENT_USER" "$session_dir"
+	rm -f "$start_dir/.started"
+	: >"$start_dir/.started"
+	chmod 0644 "$start_dir/.started"
+	chown "$AGENT_USER" "$start_dir"
 	opened_sessions="${opened_sessions-}
-$session_dir"
-	event_log="$session_dir.events.json"
+$start_dir"
+	event_log="$start_dir.events.json"
 	: >"$event_log"
 	set -- setpriv --reuid="$AGENT_USER" --regid="$agent_group" --init-groups --no-new-privs \
 		omp -p \
@@ -283,11 +285,11 @@ $session_dir"
 		--trusted-extension "$runner_root/ctx-record.ts" \
 		--no-lsp \
 		--model "$CTX_MODEL" \
-		--session-dir "$session_dir" \
-		--max-time "${session_minutes}m" \
-		"$prompt"
+		--session-dir "$start_dir" \
+		--max-time "${start_minutes}m" \
+		"$start_prompt"
 
-	export CTX_SESSION="${session_dir##*/}"
+	export CTX_SESSION="${start_dir##*/}"
 	(
 		session_child=
 		trap '[ -z "$session_child" ] || kill -TERM "$session_child" 2>/dev/null || :' TERM INT HUP
@@ -298,8 +300,8 @@ $session_dir"
 		while kill -0 "$session_child" 2>/dev/null; do
 			wait "$session_child" || child_status=$?
 		done
-		date +%s >"$session_dir.ended"
-		chmod 0644 "$session_dir.ended"
+		date +%s >"$start_dir.ended"
+		chmod 0644 "$start_dir.ended"
 		exit "$child_status"
 	) >"$event_log" &
 	session_pid=$!
@@ -314,7 +316,7 @@ $session_dir"
 	running_summaries="${running_summaries-}
 $!"
 	running_sessions="${running_sessions-}
-$session_pid $session_dir"
+$session_pid $start_dir"
 }
 
 wait_sessions() {
@@ -344,9 +346,11 @@ EOF
 	running_summaries=
 }
 
+# Runs session $1 with time limit $2 and prompt $3 (start_session) and waits for it; answers its
+# exit status.
 run_session() {
-	start_session "$session_dir" "$SESSION_MINUTES" "$prompt" && wait_sessions || return "$?"
-	return "$(cat "$session_dir.status")"
+	start_session "$1" "$2" "$3" && wait_sessions || return "$?"
+	return "$(cat "$1.status")"
 }
 
 # Whether the session whose captured stdout is in $1 was stopped by a model refusal rather than by
@@ -378,76 +382,76 @@ last_answer_line() {
 		sed -e 's/^[[:space:]*_`]*//' -e 's/[[:space:]*_`]*$//' -e '/^$/d' | tail -n 1
 }
 
-# Whether the session that just ended, whose exit status is in status and whose captured stdout
-# is $session_dir.events.json, finished its work; when it did not, status becomes non-zero and one
-# line on standard error says why. omp's status alone does not say it: when the time limit
-# (--max-time) passes while a tool runs, the pinned omp aborts the tool, ends the session without
-# the model's final answer and exits 0 (agent-loop.ts:1906-1909, print-mode.ts:608-614,698-699 at
-# the pinned release), and it exits 0 as well when the model keeps answering with nothing past
-# omp's retries (session/turn-recovery.ts:1695-1748). So the session finished only when the
-# model's last message is a final answer: stop reason "stop", no tool call, and output omp itself
-# counts as an answer rather than an empty stop (session/messages.ts:615-668): text, or a
-# reasoning signature, that is not blank by JavaScript's String.trim(), whose whitespace set the
-# class in `filled` spells out so jq and jaq agree on it, U+FEFF among it; or an image, redacted
-# reasoning or a server tool's block. A maintenance pass finished only when that message also
-# ends with the pass's completion line; the line may carry Markdown emphasis. The time limit is
-# named by the two ways omp records it: a last message that still asks for a tool (omp's own test
-# for a run that ended mid-tool-use, agent-session.ts:6561-6570) in a session omp reports as a
-# success, or one aborted with "Deadline exceeded" while the model answered, where omp exits 1.
+# How session $1 ended, as one line of JSON on standard output, {"status": <n>, "stop": <word>,
+# "stop_reason": <text>}, with one line on standard error that says why when it did not finish
+# its work. "status" is the exit status the session counts as: omp's ($1.status, wait_sessions'),
+# or non-zero when the session did not finish. "stop" says how it stopped: "finished" for a
+# session that finished its work, "terminated" for one the runner stopped on a termination signal
+# (terminate_sessions marked it $1.terminated), "time-limit" for one its time limit stopped, and
+# "model" for any other end, a model refusal or error, an empty or missing answer, or omp's own
+# failure. "stop_reason" is the stop reason of the model's last message, "" when there is none.
+# $2 is the line a maintenance pass's last message must end with, and empty for any other session.
+#
+# omp's status alone does not say whether the session finished: when the time limit (--max-time)
+# passes while a tool runs, the pinned omp aborts the tool, ends the session without the model's
+# final answer and exits 0 (agent-loop.ts:1906-1909, print-mode.ts:608-614,698-699 at the pinned
+# release), and it exits 0 as well when the model keeps answering with nothing past omp's retries
+# (session/turn-recovery.ts:1695-1748). So the session finished only when the model's last
+# message is a final answer: stop reason "stop", no tool call, and output omp itself counts as an
+# answer rather than an empty stop (session/messages.ts:615-668): text, or a reasoning signature,
+# that is not blank by JavaScript's String.trim(), whose whitespace set the class in `filled`
+# spells out so jq and jaq agree on it, U+FEFF among it; or an image, redacted reasoning or a
+# server tool's block. A maintenance pass finished only when that message also ends with the
+# pass's completion line; the line may carry Markdown emphasis. The time limit is named by the two
+# ways omp records it: a last message that still asks for a tool (omp's own test for a run that
+# ended mid-tool-use, agent-session.ts:6561-6570) in a session omp reports as a success, or one
+# aborted with "Deadline exceeded" while the model answered, where omp exits 1. A status file
+# that holds no number counts as a failure, status 1.
 judge_session() {
-	session_dir="$1"
-	completion_line="$2"
-	status="$(cat "$session_dir.status")"
-	session_stop=model
-	if [ -e "$session_dir.terminated" ]; then
-		session_stop=terminated
-		[ "$status" -ne 0 ] || status=1
-		return 0
-	fi
-	message="$(last_model_message "$session_dir.events.json")" || message=null
-	stop="$(printf '%s' "$message" | jq -r '.stopReason // ""')" || stop=
-	error="$(printf '%s' "$message" | jq -r '.errorMessage // ""')" || error=
-	calls="$(printf '%s' "$message" | jq '[.content[]? | select(.type? == "toolCall")] | length')" || calls=0
-	if { [ "$status" -eq 0 ] && [ "$calls" -gt 0 ]; } ||
-		{ [ "$stop" = aborted ] && [ "$error" = "Deadline exceeded" ]; }; then
-		echo "run-cycle: the session stopped at its $SESSION_MINUTES-minute time limit before it finished" >&2
-		session_stop=time-limit
-		[ "$status" -ne 0 ] || status=1
-		return
-	fi
-	# Any other non-zero status is omp's own failure, which its status already reports.
-	[ "$status" -eq 0 ] || return 0
-	case "$stop" in
-	stop)
-		answered="$(printf '%s' "$message" | jq '
+	judged_status="$(cat "$1.status" 2>/dev/null)" || judged_status=
+	case "$judged_status" in
+	"" | *[!0-9]*) judged_status=1 ;;
+	esac
+	judged_stop=model
+	judged_reason=
+	if [ -e "$1.terminated" ]; then
+		judged_stop=terminated
+		[ "$judged_status" -ne 0 ] || judged_status=1
+	else
+		judged_message="$(last_model_message "$1.events.json")" || judged_message=null
+		judged_reason="$(printf '%s' "$judged_message" | jq -r '.stopReason // ""')" || judged_reason=
+		judged_error="$(printf '%s' "$judged_message" | jq -r '.errorMessage // ""')" || judged_error=
+		judged_calls="$(printf '%s' "$judged_message" | jq '[.content[]? | select(.type? == "toolCall")] | length')" || judged_calls=0
+		if { [ "$judged_status" -eq 0 ] && [ "$judged_calls" -gt 0 ]; } ||
+			{ [ "$judged_reason" = aborted ] && [ "$judged_error" = "Deadline exceeded" ]; }; then
+			echo "run-cycle: the session stopped at its $SESSION_MINUTES-minute time limit before it finished" >&2
+			judged_stop=time-limit
+			[ "$judged_status" -ne 0 ] || judged_status=1
+		elif [ "$judged_status" -ne 0 ]; then
+			# Any other non-zero status is omp's own failure, which its status already reports.
+			:
+		elif [ -z "$judged_reason" ]; then
+			echo "run-cycle: the session exited 0 but did not finish: the model sent no message" >&2
+			judged_status=1
+		elif [ "$judged_reason" != stop ]; then
+			echo "run-cycle: the session exited 0 but did not finish: the model's last turn stopped with '$judged_reason', not a final answer" >&2
+			judged_status=1
+		elif [ "$(printf '%s' "$judged_message" | jq '
 			def filled: type == "string" and test("[^\u0009-\u000D\u0020\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]");
 			any(.content[]?;
 				(.type? == "text" and (.text | filled))
 				or (.type? == "thinking" and (.thinkingSignature | filled))
-				or .type? == "image" or .type? == "redactedThinking" or .type? == "anthropicServerTool")')" ||
-			answered=false
-		if [ "$answered" != true ]; then
+				or .type? == "image" or .type? == "redactedThinking" or .type? == "anthropicServerTool")')" != true ]; then
 			echo "run-cycle: the session exited 0 but did not finish: the model's last message is empty" >&2
-			status=1
-			return
+			judged_status=1
+		else
+			judged_stop=finished
+			if [ -n "$2" ] && [ "$(last_answer_line "$judged_message")" != "$2" ]; then
+				echo "run-cycle: the $pass maintenance pass ended without its completion report: its last message does not end with '$2'" >&2
+				judged_status=1
+			fi
 		fi
-		;;
-	"")
-		echo "run-cycle: the session exited 0 but did not finish: the model sent no message" >&2
-		status=1
-		return
-		;;
-	*)
-		echo "run-cycle: the session exited 0 but did not finish: the model's last turn stopped with '$stop', not a final answer" >&2
-		status=1
-		return
-		;;
-	esac
-	session_stop=finished
-	[ -n "$completion_line" ] || return 0
-	last_line="$(last_answer_line "$message")" || last_line=
-	if [ "$last_line" != "$completion_line" ]; then
-		echo "run-cycle: the $pass maintenance pass ended without its completion report: its last message does not end with '$completion_line'" >&2
-		status=1
 	fi
+	jq -nc --argjson status "$judged_status" --arg stop "$judged_stop" --arg reason "$judged_reason" \
+		'{status: $status, stop: $stop, stop_reason: $reason}'
 }

@@ -830,7 +830,7 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
     );
     ensure!(
         code.iter()
-            .filter(|line| line.contains("run_session || status="))
+            .filter(|line| line.contains("run_session \"$session_dir\"") && line.contains("|| status="))
             .count()
             == 2,
         "run-cycle.sh must run exactly two sessions at most: the cycle and its one retry"
@@ -3035,8 +3035,7 @@ start_session "$SESSION_TEST_ROOT/d2" 25 p2
 wait_sessions
 for d in d1 d2; do
     printf '%s\n' '{{"threads":[]}}' > "$SESSION_TEST_ROOT/$d.threads.json"
-    status=$(cat "$SESSION_TEST_ROOT/$d.status")
-    write_session_result "$SESSION_TEST_ROOT/$d" "$SESSION_TEST_ROOT/$d.threads.json" '{{"done":[],"notes":[]}}'
+    write_session_result "$SESSION_TEST_ROOT/$d" "$SESSION_TEST_ROOT/$d.threads.json" '{{"done":[],"notes":[]}}' "$(cat "$SESSION_TEST_ROOT/$d.status")"
 done
 test -f "$SESSION_TEST_ROOT/d1.events.json"
 test -f "$SESSION_TEST_ROOT/d2.events.json"

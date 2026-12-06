@@ -864,7 +864,7 @@ fn run_session_with_stand_ins(root: &Path) -> Result<Streamed> {
     .collect::<Result<Vec<_>>>()?
     .join("\n");
     let script = format!(
-        "set -eu\n{classes}\n{summarize}\n{dependencies}\n{run}\nchown() {{ :; }}\nAGENT_USER=ctx-agent\nagent_group=0\nrunner_root=/opt/ctx-memory\nCTX_MODEL=anthropic/example-model\nSESSION_MINUTES=50\nprompt='Run the probe.'\nsession_dir=\"$1/data/agent-sessions/{SESSION}\"\nstatus=0\nrun_session >\"$1/job.log\" || status=$?\nexit \"$status\"\n",
+        "set -eu\n{classes}\n{summarize}\n{dependencies}\n{run}\nchown() {{ :; }}\nAGENT_USER=ctx-agent\nagent_group=0\nrunner_root=/opt/ctx-memory\nCTX_MODEL=anthropic/example-model\nSESSION_MINUTES=50\nprompt='Run the probe.'\nsession_dir=\"$1/data/agent-sessions/{SESSION}\"\nstatus=0\nrun_session \"$session_dir\" \"$SESSION_MINUTES\" \"$prompt\" >\"$1/job.log\" || status=$?\nexit \"$status\"\n",
         classes = script_function("error_class_def")?,
         summarize = script_function("summarize_events")?,
         run = script_function("run_session")?,

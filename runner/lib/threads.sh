@@ -34,8 +34,11 @@ assign_threads() {
 		| map(.threads)'
 }
 
+# What worker session $1 reported for assignment file $2 in its thread-result line, kept to what
+# the assignment names and the rules allow, as {"done":[…],"notes":[…]}; nothing when its status,
+# $3 (judge_session's), is not 0.
 thread_result() {
-	if [ "$status" -ne 0 ]; then
+	if [ "$3" -ne 0 ]; then
 		printf '%s\n' '{"done":[],"notes":[]}'
 		return 0
 	fi
@@ -251,11 +254,14 @@ pointer must be acknowledged before its ledger line. A source-backed note with n
 not fully handled must not appear in done."
 }
 
+# Writes $1.result.json, the result of session $1 that thread-report.sh reads: the thread keys of
+# assignment file $2, its start and end times, status $4 (judge_session's), the done entries of
+# result $3, its cost and its model turns, with $5 its kind, worker when it is left out.
 write_session_result() {
 	result_end="$(cat "$1.ended")"
 	result_start="$(stat -c %Y "$1/.started")"
-	{ printf '%s\n' "$3"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "${4-worker}" \
-		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$status" \
+	{ printf '%s\n' "$3"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "${5-worker}" \
+		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$4" \
 		--slurpfile assignment "$2" '
 		(input|fromjson) as $result
 		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
@@ -310,6 +316,8 @@ run_thread_round() {
 		worker_index=$((worker_index+1))
 	done
 	wait_sessions || return 1
+	# check_session_marker (ledger.sh) fails status when a session moved the marker.
+	# shellcheck disable=SC2034
 	status=0
 	marker_moved=
 	check_session_marker "after the workers"
@@ -320,13 +328,15 @@ run_thread_round() {
 	round_completed=0
 	while IFS= read -r worker_dir; do
 		[ -n "$worker_dir" ] || continue
-		judge_session "$worker_dir" ""
-		worker_result="$(thread_result "$worker_dir" "$worker_dir.threads.json")"
+		worker_verdict="$(judge_session "$worker_dir" "")"
+		worker_status="$(printf '%s' "$worker_verdict" | jq '.status')"
+		last_stop="$(printf '%s' "$worker_verdict" | jq -r '.stop')"
+		worker_result="$(thread_result "$worker_dir" "$worker_dir.threads.json" "$worker_status")"
 		worker_result="$(drop_missing_thread_records "$worker_result")"
 		write_dispositions threads "${worker_dir##*/}" "$(thread_dispositions "$pending" "$worker_result")" || return 1
-		update_thread_state "${worker_dir##*/}" "$worker_dir.threads.json" "$worker_result" "$session_stop" || return 1
+		update_thread_state "${worker_dir##*/}" "$worker_dir.threads.json" "$worker_result" "$last_stop" || return 1
 		merge_thread_notes "$worker_dir.threads.json" "$worker_result" || return 1
-		write_session_result "$worker_dir" "$worker_dir.threads.json" "$worker_result" || return 1
+		write_session_result "$worker_dir" "$worker_dir.threads.json" "$worker_result" "$worker_status" || return 1
 		save_thread_state || return 1
 		worker_changes="$(record_changes "$worker_dir.events.json")"
 		round_changes="$(printf '%s\n' "$round_changes" "$worker_changes" | jq -cs --arg session "${worker_dir##*/}" '.[0]+{($session):.[1]}')"
@@ -344,7 +354,9 @@ EOF
 	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
 	if ! run_cross_thread; then
 		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" | jq -cs '.[0].handled=.[1].handled | .[0]')"
-		if [ "${session_stop-}" != terminated ] && [ -z "${run_terminated-}" ]; then
+		# last_stop: how the last session the run judged stopped, the cross-thread step's when it
+		# judged one, else the last worker's.
+		if [ "${last_stop-}" != terminated ] && [ -z "${run_terminated-}" ]; then
 			finalize_handoffs || return 1
 		fi
 		save_thread_state
@@ -518,11 +530,13 @@ run_cross_thread() {
 		[ -z "${run_terminated-}" ] || return 1
 		start_session "$cross_dir" "$cross_minutes" "$prompt" || return 1
 		wait_sessions || return 1
-		judge_session "$cross_dir" "$(cross_complete_line)"
-		write_session_result "$cross_dir" "$cross_dir.threads.json" '{"done":[],"notes":[]}' cross
+		cross_verdict="$(judge_session "$cross_dir" "$(cross_complete_line)")"
+		cross_status="$(printf '%s' "$cross_verdict" | jq '.status')"
+		last_stop="$(printf '%s' "$cross_verdict" | jq -r '.stop')"
+		write_session_result "$cross_dir" "$cross_dir.threads.json" '{"done":[],"notes":[]}' "$cross_status" cross
 		check_session_marker "after the cross-thread step"
 		[ -z "$marker_moved" ] || return 1
-		if [ "$status" -eq 0 ]; then
+		if [ "$cross_status" -eq 0 ]; then
 			acknowledged_notes="$(printf '%s\n' "$(cross_result "$cross_dir")" "$round_notes" "$(record_writes --paths "$cross_dir.events.json")" | jq -cs -L "$runner_lib" '
 				include "contract";
 				.[1] as $notes | .[2] as $paths | .[0]
@@ -535,7 +549,7 @@ run_cross_thread() {
 				.[1] as $missing | .[0] | map(select(.record | IN($missing[]) | not))')" || return 1
 			return 0
 		fi
-		if [ "$cross_attempt" -ne 0 ] || [ "$session_stop" != model ]; then return 1; fi
+		if [ "$cross_attempt" -ne 0 ] || [ "$last_stop" != model ]; then return 1; fi
 		if [ -n "${run_started-}" ]; then
 			cross_left=$(((RUN_MINUTES*60-($(date +%s)-run_started))/60))
 			[ "$cross_left" -ge "$cross_minutes" ] || cross_minutes="$cross_left"
