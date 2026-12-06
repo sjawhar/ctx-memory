@@ -1,14 +1,12 @@
 //! GitHub repository collection and request governance.
 
-use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::api::github::{api_base, retry_after, Page, PageKind, Repo, Unauthorized};
 use crate::eligibility::raw::{self, PullFactsRaw};
@@ -16,7 +14,7 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
-use super::events::{Unread, UnreadReason};
+use super::events::{RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use super::pulls::{
     append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
     parse_items, watched, BranchRules, Completeness, HeadFacts, ItemFacts, Kind, RequiredCheck,
@@ -38,6 +36,8 @@ pub(super) struct Collected {
     pub(super) warnings: Vec<String>,
     /// The facts the stream's reads left unread, each one a warning too.
     pub(super) unread: Vec<Unread>,
+    /// What became of each pending review request the stream's fact reads found.
+    pub(super) requests: Vec<RequestLine>,
     pub(super) held: usize,
     pub(super) cursor: String,
     /// Why the stream stopped before it read everything it planned, when it did.
@@ -51,6 +51,7 @@ impl Collected {
             records: Vec::new(),
             warnings: Vec::new(),
             unread: Vec::new(),
+            requests: Vec::new(),
             held: 0,
             cursor,
             stop: None,
@@ -157,6 +158,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         collected.records.extend(followed.records);
         collected.warnings.extend(followed.warnings);
         collected.unread.extend(followed.unread);
+        collected.requests.extend(followed.requests);
     }
     if let Some(stop) = stop {
         // The feed resumes after the last issue the run finished. An issue changed after the
@@ -270,6 +272,7 @@ pub(super) struct Followed {
     pub(super) facts: BTreeMap<u64, ItemFacts>,
     pub(super) warnings: Vec<String>,
     pub(super) unread: Vec<Unread>,
+    pub(super) requests: Vec<RequestLine>,
 }
 
 /// Reads the facts of `numbers`, then of each item the watch list holds for the repository
@@ -367,7 +370,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             if let Some(reason) = unread_reason(&item, &found) {
                 *gaps.entry(reason).or_default() += 1;
             }
-            log_requests(&stream, &item, &found);
+            request_lines(&stream, &item, &found, &mut followed.requests);
             followed
                 .records
                 .extend(item_records(&item, &found, repo, person, window_end));
@@ -787,142 +790,46 @@ fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemF
     }
 }
 
-/// Logs each pending review request of an item whose facts were read: the person's, with the
-/// verdict on it, and each team's, which never needs the person.
-fn log_requests(stream: &str, item: &ItemFacts, found: &Kind) {
+/// The lines of each pending review request of an item whose facts were read: the person's,
+/// with the verdict on it, and each team's, which never needs the person.
+fn request_lines(stream: &str, item: &ItemFacts, found: &Kind, lines: &mut Vec<RequestLine>) {
     let name = format!("{stream}#{}", item.number);
     let person = match found {
         Kind::None => None,
-        Kind::ByName(_) => Some((RequestVerdict::ByName, "by-name")),
-        Kind::Ready { .. } => Some((RequestVerdict::Ready, "ready")),
-        Kind::UnreadFacts => Some((RequestVerdict::Waiting, "incomplete-facts")),
-        Kind::Waiting { why, .. } => Some((RequestVerdict::Waiting, why.name())),
-        Kind::NoRequestEvent => Some((RequestVerdict::Waiting, "no-request-event")),
-        Kind::NotEligible(_) => Some((RequestVerdict::NotEligible, "agent-request")),
+        Kind::ByName(_) => Some((RequestVerdict::ByName, Why::ByName)),
+        Kind::Ready { .. } => Some((RequestVerdict::Ready, Why::Ready)),
+        Kind::UnreadFacts => Some((RequestVerdict::Waiting, Why::Waiting(Wait::IncompleteFacts))),
+        Kind::Waiting { why, .. } => Some((RequestVerdict::Waiting, Why::Waiting(*why))),
+        Kind::NoRequestEvent => Some((RequestVerdict::Waiting, Why::NoRequestEvent)),
+        Kind::NotEligible(_) => Some((RequestVerdict::NotEligible, Why::AgentRequest)),
     };
     if let Some((verdict, why)) = person {
-        log_review_request(&RequestLine {
-            item: Cow::Borrowed(&name),
+        lines.push(RequestLine {
+            item: name.clone(),
             to: RequestTo::Person,
             verdict,
-            why: Cow::Borrowed(why),
+            why,
             checks: item
                 .read_head
                 .as_ref()
                 .into_iter()
                 .flat_map(|head| &head.required)
                 .filter(|check| check.state == CheckState::Pending)
-                .map(|check| Cow::Borrowed(check.name.as_str()))
+                .map(|check| check.name.clone())
                 .collect(),
         });
     }
     for request in &item.requests {
         if matches!(request.reviewer, Reviewer::Team(_)) {
-            log_review_request(&RequestLine {
-                item: Cow::Borrowed(&name),
+            lines.push(RequestLine {
+                item: name.clone(),
                 to: RequestTo::Team,
                 verdict: RequestVerdict::NotEligible,
-                why: Cow::Borrowed("team"),
+                why: Why::Team,
                 checks: Vec::new(),
             });
         }
     }
-}
-
-/// Whom a pending review request asks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RequestTo {
-    Person,
-    Team,
-}
-
-/// What became of a pending review request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RequestVerdict {
-    /// A record: a person asked the person by name.
-    ByName,
-    /// A record: a code-owner request on a change ready for the person's review.
-    Ready,
-    /// No record yet: the request may need the person later.
-    Waiting,
-    /// No record: the request never needs the person.
-    NotEligible,
-}
-
-impl RequestTo {
-    /// The name a log line spells it with.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Person => "person",
-            Self::Team => "team",
-        }
-    }
-}
-
-impl RequestVerdict {
-    /// The name a log line spells it with.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::ByName => "by-name",
-            Self::Ready => "ready",
-            Self::Waiting => "waiting",
-            Self::NotEligible => "not-eligible",
-        }
-    }
-}
-
-/// What became of one pending review request, as the source logs it to standard error
-/// ([`log_review_request`]) and `ctx eligible --check` reads it back: the item
-/// (`github:<owner>/<repo>#<n>`), whom the review is asked of, the verdict and its reason. It
-/// never names a person, a team, a title or any text.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct RequestLine<'a> {
-    pub item: Cow<'a, str>,
-    pub to: RequestTo,
-    pub verdict: RequestVerdict,
-    pub why: Cow<'a, str>,
-    #[serde(default)]
-    pub checks: Vec<Cow<'a, str>>,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The review-request lines this test thread wrote, beside standard error.
-    pub(super) static LOGGED_REQUESTS: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Logs `line` to standard error as one JSON object, `{"event":"review-request", …}` and then
-/// its fields. It is the record of the requests the source does not store.
-pub(super) fn log_review_request(line: &RequestLine<'_>) {
-    // Named in full, so a field added to the line is a field this has to write.
-    let RequestLine {
-        item,
-        to,
-        verdict,
-        why,
-        checks,
-    } = line;
-    let mut line = json!({
-        "event": "review-request",
-        "item": item,
-        "to": to,
-        "verdict": verdict,
-        "why": why,
-    });
-    if !checks.is_empty() {
-        if let Some(fields) = line.as_object_mut() {
-            fields.insert("checks".to_owned(), json!(checks));
-        }
-    }
-    let line = line.to_string();
-    eprintln!("{line}");
-    #[cfg(test)]
-    LOGGED_REQUESTS.with(|logged| logged.borrow_mut().push(line));
 }
 
 /// Ends a stream once its commits are read, or the run stopped in them.

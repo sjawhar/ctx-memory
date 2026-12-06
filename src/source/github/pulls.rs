@@ -181,9 +181,10 @@ pub(super) struct HeadFacts {
 }
 
 /// Why a pending review request does not need the person yet; a log line names it as
-/// [`Wait::name`] spells it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Wait {
+/// [`Wait::name`] spells it, and JSON the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Wait {
     /// The item is closed or merged.
     Closed,
     Draft,
@@ -201,9 +202,12 @@ pub(super) enum Wait {
     UnreviewedHead,
     /// Someone else requested changes.
     ChangesRequested,
+    #[serde(rename = "unread-branch-rules")]
     BranchRules,
+    #[serde(rename = "no-code-owner-rule")]
     CodeOwnerNotRequired,
     IncompleteFacts,
+    #[serde(rename = "unread-required-statuses")]
     RequiredStatuses,
     GraphqlBudget,
     RestBudget,
@@ -212,7 +216,9 @@ pub(super) enum Wait {
 }
 
 impl Wait {
-    pub(super) const fn name(self) -> &'static str {
+    /// The name a log line spells it with.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Closed => "closed",
             Self::Draft => "draft",

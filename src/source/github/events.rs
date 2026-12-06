@@ -1,11 +1,13 @@
-//! What the GitHub source reports beside its warnings under the eligibility rule, one JSON
-//! object a line on standard error: each set of facts a run left unread
+//! What the GitHub source reports beside its warnings, one JSON object a line on standard
+//! error: each pending review request with its verdict (`{"event":"review-request", …}`), and
+//! under the eligibility rule each set of facts a run left unread
 //! (`{"event":"facts-unread", …}`). A reader such as `scripts/eligibility-check` decides by
 //! these lines alone, never by a warning's words.
 
 use serde::{Deserialize, Serialize};
 
 use super::collect::Stop;
+use super::pulls::Wait;
 
 /// Why facts the eligibility rule needs were left unread, as a `facts-unread` line and the
 /// warning beside it name it. The variants run in the order of their names, so a run warns of
@@ -129,11 +131,114 @@ impl std::fmt::Display for Unread {
     }
 }
 
+/// Whom a pending review request asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestTo {
+    Person,
+    Team,
+}
+
+impl RequestTo {
+    /// The name a log line spells it with.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Team => "team",
+        }
+    }
+}
+
+/// What became of a pending review request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestVerdict {
+    /// A record: a person asked the person by name.
+    ByName,
+    /// A record: a code-owner request on a change ready for the person's review.
+    Ready,
+    /// No record yet: the request may need the person later.
+    Waiting,
+    /// No record: the request never needs the person.
+    NotEligible,
+}
+
+impl RequestVerdict {
+    /// The name a log line spells it with.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ByName => "by-name",
+            Self::Ready => "ready",
+            Self::Waiting => "waiting",
+            Self::NotEligible => "not-eligible",
+        }
+    }
+}
+
+/// Why a pending review request got its verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Why {
+    /// A person asked the person by name.
+    ByName,
+    /// The change is ready for the person's review.
+    Ready,
+    /// An agent or a bot asked the person by name.
+    AgentRequest,
+    /// The review is asked of a team.
+    Team,
+    /// The timeline read holds no event that asked the person.
+    NoRequestEvent,
+    /// Why the request waits, as [`Wait`] names it.
+    #[serde(untagged)]
+    Waiting(Wait),
+}
+
+impl Why {
+    /// The name a log line spells it with.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ByName => "by-name",
+            Self::Ready => "ready",
+            Self::AgentRequest => "agent-request",
+            Self::Team => "team",
+            Self::NoRequestEvent => "no-request-event",
+            Self::Waiting(why) => why.name(),
+        }
+    }
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// What became of one pending review request, as the source logs it and `ctx eligible
+/// --check` reads it back: the item (`github:<owner>/<repo>#<n>`), whom the review is asked
+/// of, the verdict and its reason, and the required checks still pending. It never names a
+/// person, a team, a title or any text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestLine {
+    pub item: String,
+    pub to: RequestTo,
+    pub verdict: RequestVerdict,
+    pub why: Why,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+}
+
 /// One line the source logs to standard error.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
     FactsUnread(Unread),
+    /// The record of a pending review request, which the source stores only when the request
+    /// needs the person.
+    ReviewRequest(RequestLine),
 }
 
 impl Event {
@@ -147,6 +252,7 @@ impl Event {
     const fn name(&self) -> &'static str {
         match self {
             Self::FactsUnread(_) => "facts-unread",
+            Self::ReviewRequest(_) => "review-request",
         }
     }
 }

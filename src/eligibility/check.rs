@@ -61,7 +61,7 @@ pub struct Expectations {
     /// Items (`github:<o>/<r>#<n>`) that must have a kept ready review-request record.
     pub ready: Vec<String>,
     /// The fill's review-request lines, when a fill ran.
-    pub requests: Option<Vec<RequestLine<'static>>>,
+    pub requests: Option<Vec<RequestLine>>,
 }
 
 /// One row of a window with the record it judges.
@@ -146,12 +146,12 @@ pub fn judge(rows: &[Row], people: &People, expectations: &Expectations) -> Chec
     {
         return CheckReport::unknown("the review-request log holds no line".to_owned());
     }
-    let last_person_line: BTreeMap<&str, &RequestLine<'_>> = expectations
+    let last_person_line: BTreeMap<&str, &RequestLine> = expectations
         .requests
         .iter()
         .flatten()
         .filter(|line| line.to == RequestTo::Person)
-        .map(|line| (line.item.as_ref(), line))
+        .map(|line| (line.item.as_str(), line))
         .collect();
     let mut findings = kept_row_findings(rows, people);
     findings.extend(mention_findings(rows, people));
@@ -274,7 +274,7 @@ fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
 fn expectation_findings(
     rows: &[Row],
     expectations: &Expectations,
-    last_person_line: &BTreeMap<&str, &RequestLine<'_>>,
+    last_person_line: &BTreeMap<&str, &RequestLine>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     for pointer in &expectations.kept {
@@ -297,7 +297,7 @@ fn expectation_findings(
         }) {
             let why = last_person_line
                 .get(item.as_str())
-                .map_or("no request logged", |line| line.why.as_ref());
+                .map_or("no request logged", |line| line.why.name());
             findings.push(Finding {
                 check: Check::ExpectedReady,
                 text: format!("wrongly dropped {item} ({why})"),
@@ -311,7 +311,7 @@ fn expectation_findings(
 /// never needs the person, has a kept ready record.
 fn request_findings(
     rows: &[Row],
-    last_person_line: &BTreeMap<&str, &RequestLine<'_>>,
+    last_person_line: &BTreeMap<&str, &RequestLine>,
     people: &People,
 ) -> Vec<Finding> {
     rows.iter()
@@ -396,7 +396,7 @@ fn ready_exclusion(raw: &ReviewRequestRaw, person: &str) -> Option<&'static str>
     None
 }
 
-fn counts(rows: &[Row], requests: &[RequestLine<'_>]) -> BTreeMap<String, usize> {
+fn counts(rows: &[Row], requests: &[RequestLine]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     let mut count = |key: String| *counts.entry(key).or_insert(0) += 1;
     for row in rows {
@@ -488,7 +488,7 @@ pub fn read_list(path: &Path) -> Result<Vec<String>> {
 /// # Errors
 ///
 /// Returns an error when the file cannot be read or a line is not a review-request line.
-pub fn read_requests(path: &Path) -> Result<Vec<RequestLine<'static>>> {
+pub fn read_requests(path: &Path) -> Result<Vec<RequestLine>> {
     read_list(path)?
         .iter()
         .enumerate()
@@ -567,7 +567,7 @@ mod tests {
     use crate::eligibility::report::MessageReport;
     use crate::eligibility::{AuthorKind, People, Reason};
     use crate::record::Record;
-    use crate::source::github::{RequestTo, RequestVerdict};
+    use crate::source::github::{RequestTo, RequestVerdict, Wait, Why};
 
     fn row(pointer: &str, author: &str, text: &str, reason: Reason) -> Row {
         let kind = if author.ends_with("[bot]") {
@@ -697,7 +697,7 @@ mod tests {
                 item: "github:example-org/tasks#60".into(),
                 to: RequestTo::Person,
                 verdict: RequestVerdict::Waiting,
-                why: "unreviewed-head".into(),
+                why: Why::Waiting(Wait::UnreviewedHead),
                 checks: Vec::new(),
             }]),
             ..Expectations::default()

@@ -3,9 +3,47 @@
 use super::fixtures::*;
 use crate::record::Record;
 
-use super::super::collect::LOGGED_REQUESTS;
-use super::super::events::{Unread, UnreadReason};
-use super::super::{github_item, seed_watch, RequestLine, RequestTo, RequestVerdict};
+use super::super::events::{RequestLine, Unread, UnreadReason};
+use super::super::{github_item, seed_watch, RequestTo, RequestVerdict, Wait, Why};
+
+#[test]
+fn each_why_is_named_as_json_names_it_and_reads_back() -> Result<()> {
+    let waits = [
+        Wait::Closed,
+        Wait::Draft,
+        Wait::Approved,
+        Wait::OtherCodeOwner,
+        Wait::HiddenCodeOwnerReviewer,
+        Wait::NoHeadFacts,
+        Wait::Checks,
+        Wait::RequiredCheckPending,
+        Wait::UnreviewedHead,
+        Wait::ChangesRequested,
+        Wait::BranchRules,
+        Wait::CodeOwnerNotRequired,
+        Wait::IncompleteFacts,
+        Wait::RequiredStatuses,
+        Wait::GraphqlBudget,
+        Wait::RestBudget,
+        Wait::RestRateLimit,
+        Wait::RestThrottled,
+    ];
+    let whys = [
+        Why::ByName,
+        Why::Ready,
+        Why::AgentRequest,
+        Why::Team,
+        Why::NoRequestEvent,
+    ]
+    .into_iter()
+    .chain(waits.map(Why::Waiting));
+    for why in whys {
+        let named = serde_json::to_value(why)?;
+        assert_eq!(named, json!(why.name()), "{why:?}");
+        assert_eq!(serde_json::from_value::<Why>(named)?, why);
+    }
+    Ok(())
+}
 
 const PERSON: &str = "example-person";
 const HEAD: &str = "1111111111111111111111111111111111111111";
@@ -206,12 +244,18 @@ fn requested_seconds() -> Result<i64> {
     Ok(at(REQUESTED)?.timestamp())
 }
 
-fn take_logged_lines() -> Vec<String> {
-    LOGGED_REQUESTS.with(|logged| std::mem::take(&mut *logged.borrow_mut()))
+/// The review-request lines the source logged, each as standard error carries it.
+fn take_logged_lines(fake: &FakeGithub) -> Vec<String> {
+    fake.logged
+        .borrow()
+        .iter()
+        .filter(|event| matches!(event, Event::ReviewRequest(_)))
+        .map(Event::line)
+        .collect()
 }
 
-fn take_logged() -> Result<Vec<Value>> {
-    take_logged_lines()
+fn take_logged(fake: &FakeGithub) -> Result<Vec<Value>> {
+    take_logged_lines(fake)
         .iter()
         .map(|line| serde_json::from_str(line).context("a logged line is JSON"))
         .collect()
@@ -588,10 +632,9 @@ fn each_pending_request_is_logged_with_its_verdict() -> Result<()> {
         owner_pull(60),
         Some(fact_head(OLDER, "COMPLETED", Some("SUCCESS"))),
     );
-    take_logged()?;
     run(&fake, &first_request()?, &ruled(60))?;
 
-    let lines = take_logged_lines();
+    let lines = take_logged_lines(&fake);
     let line = |item: &str, to: &str, verdict: &str, why: &str| json!({"event": "review-request", "item": item, "to": to, "verdict": verdict, "why": why});
     assert_eq!(
         lines
@@ -622,13 +665,13 @@ fn each_pending_request_is_logged_with_its_verdict() -> Result<()> {
             .all(|logged| logged.starts_with(r#"{"event":"review-request""#)),
         "{lines:?}"
     );
-    let read: Vec<RequestLine<'static>> = lines
+    let read: Vec<RequestLine> = lines
         .iter()
         .map(|logged| serde_json::from_str(logged).context("a logged line is a request line"))
         .collect::<Result<_>>()?;
     assert_eq!(
         read.iter()
-            .map(|line| (line.item.as_ref(), line.to, line.verdict, line.why.as_ref()))
+            .map(|line| (line.item.as_str(), line.to, line.verdict, line.why.name()))
             .collect::<Vec<_>>(),
         vec![
             (
@@ -1053,7 +1096,7 @@ fn a_hidden_reviewer_warns_once_without_poisoning_its_ten_item_query() -> Result
         warning.contains("2 pending review request(s) with a hidden reviewer"),
         "{warning}"
     );
-    let log = take_logged()?;
+    let log = take_logged(&fake)?;
     assert!(
         log.iter().any(
             |line| line.get("item") == Some(&json!("github:example-org/tasks#58"))
@@ -1390,8 +1433,9 @@ fn unread_lines(fake: &FakeGithub) -> Vec<Unread> {
     fake.logged
         .borrow()
         .iter()
-        .map(|event| match event {
-            Event::FactsUnread(unread) => unread.clone(),
+        .filter_map(|event| match event {
+            Event::FactsUnread(unread) => Some(unread.clone()),
+            Event::ReviewRequest(_) => None,
         })
         .collect()
 }

@@ -43,9 +43,9 @@ use collect::{
     collect_repo, follow_items, Collected, Facts, FactsBudget, FactsRun, Followed, Governor,
     Reader, Stop,
 };
-pub use collect::{RequestLine, RequestTo, RequestVerdict};
 use cursor_state::{Position, State};
-pub use events::{Event, Unread, UnreadReason};
+pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
+pub use pulls::Wait;
 use records::stream_id;
 use watch::Watch;
 pub use watch::{github_item, seed_watch};
@@ -602,11 +602,15 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     state.save(&request.state_dir)
 }
 
-/// What a stream's reads return to the source, its unread facts logged.
+/// What a stream's reads return to the source, each pending review request they found and
+/// each set of facts they left unread logged.
 fn reported(
     collected: Collected,
     log: &mut dyn FnMut(Event),
 ) -> (Vec<String>, Vec<crate::record::Record>, String) {
+    for line in collected.requests {
+        log(Event::ReviewRequest(line));
+    }
     for gap in collected.unread {
         log(Event::FactsUnread(gap));
     }
@@ -660,6 +664,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
         records: followed.records,
         warnings: followed.warnings,
         unread: followed.unread,
+        requests: followed.requests,
         held: 0,
         cursor,
         stop: None,
