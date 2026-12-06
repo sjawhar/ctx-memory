@@ -31,6 +31,13 @@ pub struct Record {
     pub raw: serde_json::Value,
 }
 
+impl Record {
+    #[must_use]
+    pub fn thread_key(&self) -> String {
+        crate::thread::key(&self.pointer, self.thread.as_deref())
+    }
+}
+
 /// Renders one record for `ctx resolve` output.
 #[must_use]
 pub fn render(record: &Record) -> String {

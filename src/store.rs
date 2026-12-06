@@ -21,7 +21,7 @@ use crate::record::Record;
 use crate::windows::{self, Window, WindowId};
 
 /// The schema this build reads. A store written by another one is rebuilt from the files.
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 
 /// Numbers the staging files of rebuilds that run at the same time in one process.
 static NEXT_REBUILD: AtomicUsize = AtomicUsize::new(0);
@@ -184,6 +184,7 @@ impl Store {
                 source TEXT NOT NULL,
                 stream TEXT NOT NULL,
                 thread TEXT,
+                thread_key TEXT NOT NULL,
                 ts TEXT NOT NULL,
                 fetched_at TEXT NOT NULL,
                 last_seen TEXT NOT NULL,
@@ -191,6 +192,7 @@ impl Store {
                 PRIMARY KEY (pointer, version)
             );
             CREATE INDEX IF NOT EXISTS record_thread ON record(thread);
+            CREATE INDEX IF NOT EXISTS record_thread_key ON record(thread_key, ts);
             CREATE INDEX IF NOT EXISTS record_author
                 ON record(json_extract(json, '$.author_id'), ts);
             CREATE TABLE IF NOT EXISTS source_metadata (
@@ -367,9 +369,9 @@ impl Store {
             let mut insert = transaction
                 .prepare(
                     "INSERT OR IGNORE INTO record(
-                         pointer, version, scheme, source, stream, thread, ts,
+                         pointer, version, scheme, source, stream, thread, thread_key, ts,
                          fetched_at, last_seen, json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
                 )
                 .context("preparing record insertion")?;
             let mut touch = transaction
@@ -397,6 +399,7 @@ impl Store {
                         source,
                         record.stream,
                         record.thread,
+                        record.thread_key(),
                         record.ts.to_rfc3339(),
                         fetched_at.to_rfc3339(),
                         json,
@@ -810,6 +813,46 @@ impl Store {
         json.into_iter()
             .map(|record| decode_record(&record))
             .collect()
+    }
+
+    /// The newest version of each message in a thread, in source-time order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
+    pub fn thread_records(&self, key: &str) -> Result<Vec<Record>> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT json FROM record AS newest
+             WHERE thread_key = ?1
+               AND rowid = (
+                   SELECT rowid FROM record
+                   WHERE pointer = newest.pointer
+                   ORDER BY last_seen DESC, rowid DESC
+                   LIMIT 1)
+             ORDER BY ts ASC, pointer ASC",
+            )
+            .context("preparing thread-key lookup")?;
+        let rows = statement.query_map([key], |row| row.get::<_, String>(0))?;
+        rows.map(|row| decode_record(&row?)).collect()
+    }
+
+    /// The thread key of the newest stored version of a message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read.
+    pub fn thread_key_of(&self, pointer: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT thread_key FROM record WHERE pointer = ?1
+                 ORDER BY last_seen DESC, rowid DESC LIMIT 1",
+                [pointer],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("reading a message's thread key")
     }
 
     /// The newest text the records `author_id` wrote, under one of `schemes`, hold at `path`, a
@@ -1366,6 +1409,65 @@ mod tests {
         std::fs::write(dir.join("records.jsonl"), jsonl)?;
         std::fs::write(dir.join("rendered.md"), b"# window\n")?;
         Ok(())
+    }
+
+    #[test]
+    fn thread_records_lists_each_pointer_once_at_its_newest_version_in_time_order() -> Result<()> {
+        let root = scratch("thread-records")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        let store = Store::load(&data, &state)?;
+        let mut parent = record("echo:C0EXAMPLE01/1", "parent");
+        parent.ts = at(1);
+        let mut reply = record("echo:C0EXAMPLE01/2", "original");
+        reply.thread = Some(parent.pointer.clone());
+        reply.ts = at(2);
+        store.put_all("echo", &[reply.clone(), parent], at(2))?;
+        reply.text = "edited".to_owned();
+        let mut other = record("echo:C0EXAMPLE01/9", "unrelated");
+        other.ts = at(1) + chrono::Duration::minutes(30);
+        store.put_all("echo", &[reply, other], at(3))?;
+        let records: Vec<_> = store
+            .thread_records("echo:C0EXAMPLE01/1")?
+            .into_iter()
+            .map(|record| (record.pointer, record.text))
+            .collect();
+        assert_eq!(
+            records,
+            vec![
+                ("echo:C0EXAMPLE01/1".to_owned(), "parent".to_owned()),
+                ("echo:C0EXAMPLE01/2".to_owned(), "edited".to_owned()),
+            ]
+        );
+        assert_eq!(
+            store.thread_key_of("echo:C0EXAMPLE01/2")?.as_deref(),
+            Some("echo:C0EXAMPLE01/1")
+        );
+        assert_eq!(store.thread_key_of("echo:C0EXAMPLE01/404")?, None);
+        remove_scratch(&root)
+    }
+
+    #[test]
+    fn a_store_of_the_previous_schema_is_rebuilt_with_thread_keys() -> Result<()> {
+        let root = scratch("thread-migration")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        let parent = record("echo:C0EXAMPLE01/1", "parent");
+        let mut reply = record("echo:C0EXAMPLE01/2", "reply");
+        reply.thread = Some(parent.pointer.clone());
+        window(&data, "20261025T020000Z-0000", at(2), &[parent, reply])?;
+        std::fs::create_dir_all(state.root())?;
+        let old = rusqlite::Connection::open(state.store())?;
+        old.execute_batch("CREATE TABLE record (pointer TEXT NOT NULL, thread TEXT);")?;
+        old.pragma_update(None, "user_version", super::SCHEMA_VERSION - 1)?;
+        drop(old);
+        let store = Store::load(&data, &state)?;
+        assert!(
+            store.rebuilt().is_some(),
+            "an older store was opened as it was"
+        );
+        assert_eq!(store.thread_records("echo:C0EXAMPLE01/1")?.len(), 2);
+        remove_scratch(&root)
     }
 
     /// What `unchanged` says of `text` at `pointer`.
