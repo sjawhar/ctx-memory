@@ -495,7 +495,15 @@ fn each_prompt_states_the_one_command_rule_and_what_its_refusal_means() -> Resul
         &[nonce],
     )?;
     let pass = maintenance_prompt("waiting-on", nonce)?;
-    for (prompt, what) in [(&cycle, "cycle"), (&pass, "maintenance pass")] {
+    let worker = run_prompt_function(
+        "worker_prompt /data/a.threads.json /data/a.context.json \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    for (prompt, what) in [
+        (&cycle, "cycle"),
+        (&pass, "maintenance pass"),
+        (&worker, "worker"),
+    ] {
         for wanted in [
             "one ctx command alone per shell call",
             "no pipe (|)",
@@ -521,11 +529,12 @@ fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "set -eu\n{}\n{}\n{}\n{}\n{call}",
+            "set -eu\n{}\n{}\n{}\n{}\n{}\n{call}",
             script_function("shell_rule")?,
             script_function("pass_complete_line")?,
             script_function("maintenance_prompt")?,
-            script_function("cycle_prompt")?
+            script_function("cycle_prompt")?,
+            script_function("worker_prompt")?
         ))
         .arg("sh")
         .args(args)

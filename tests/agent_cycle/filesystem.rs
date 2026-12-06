@@ -945,7 +945,7 @@ fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Resul
 /// marker, to check the windows after the marker and those it passed.
 #[test]
 fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner("run-cycle.sh")?.replace(&script_function("run_thread_round")?, "");
     let code: Vec<&str> = script
         .lines()
         .map(str::trim)
@@ -2903,7 +2903,9 @@ fn parallel_session_fixture() -> Result<(PathBuf, std::process::Output, std::tim
         &bin.join("omp"),
         r#"#!/bin/sh
 printf '%s\n' "$CTX_SESSION" >> "$SESSION_TEST_ROOT/started"
+date +%s%N > "$SESSION_TEST_ROOT/$CTX_SESSION.start"
 sleep 0.2
+date +%s%N > "$SESSION_TEST_ROOT/$CTX_SESSION.end"
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$CTX_SESSION"
 case "$CTX_SESSION" in d2) exit 3 ;; esac
 "#,
@@ -2942,7 +2944,6 @@ test -f "$SESSION_TEST_ROOT/d2.events.json"
 test -z "$running_sessions"
 "#
     );
-    let start = std::time::Instant::now();
     let output = Command::new("sh")
         .arg("-c")
         .arg(script)
@@ -2952,7 +2953,12 @@ test -z "$running_sessions"
             format!("{}:{}", bin.display(), std::env::var("PATH")?),
         )
         .output()?;
-    Ok((root, output, start.elapsed()))
+    let stamp = |name: &str| -> Result<u64> {
+        Ok(std::fs::read_to_string(root.join(name))?.trim().parse()?)
+    };
+    let start = stamp("d1.start")?.min(stamp("d2.start")?);
+    let end = stamp("d1.end")?.max(stamp("d2.end")?);
+    Ok((root, output, std::time::Duration::from_nanos(end - start)))
 }
 
 #[test]
