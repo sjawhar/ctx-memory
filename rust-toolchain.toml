@@ -2,6 +2,6 @@
 # ci.yml installs what it names, and release.yml builds with it; scripts/rust-version prints it and
 # fails CI when a workflow names another. README.md, "The Rust version", says how to move it.
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
