@@ -260,6 +260,41 @@ fn a_page_is_recorded_only_when_each_pointer_of_the_page_has_a_line() -> Result<
 }
 
 #[test]
+fn a_partial_page_stops_the_run_before_a_later_disposed_window() -> Result<()> {
+    let result = json!({"windows": [
+        {"window": W1, "dispositions": [
+            {"reason": "nothing-new", "pointers": [listed_pointer(W1, 1)]}
+        ]},
+        {"window": W2, "dispositions": [
+            {"reason": "nothing-new", "pointers": [listed_pointer(W2, 1)]}
+        ]}
+    ]});
+    for (total, expected) in [
+        (
+            2,
+            format!("marker page {W1} {} (ledger 2)", listed_pointer(W1, 1)),
+        ),
+        (1, format!("marker advance {W2} (ledger 2)")),
+    ] {
+        let pending = paged_answer(&[(W1, total, Some((0, 1))), (W2, 1, None)]);
+        let verdict = after_one_session(
+            &reported(&result),
+            &Around {
+                pending: &[&pending],
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            verdict.status.success() && verdict.moves == [expected],
+            "the run did not stop at its first non-final page (total {total}): {:?} {}",
+            verdict.moves,
+            verdict.stderr
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn the_runner_never_moves_the_marker_past_a_pointer_without_a_line() -> Result<()> {
     let pending = pending_answer(&[(W1, 2)]);
     let earlier = json!({

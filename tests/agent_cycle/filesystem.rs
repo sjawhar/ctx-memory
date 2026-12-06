@@ -1237,6 +1237,58 @@ fn the_runner_runs_under_the_ingest_lease_and_a_pass_under_its_own() -> Result<(
     Ok(())
 }
 
+#[test]
+fn a_parent_lease_must_match_the_role_and_is_named_before_the_cycle_runs() -> Result<()> {
+    for (value, args, role) in [
+        ("unexpected", Vec::new(), "ingest"),
+        ("maintain-waiting-on", Vec::new(), "ingest"),
+        (
+            "ingest",
+            vec!["maintain", "waiting-on"],
+            "maintain-waiting-on",
+        ),
+    ] {
+        let rig = CycleRig::new("parent-lease-mismatch")?;
+        rig.pretend_root()?;
+        rig.nothing_pending()?;
+        let output = rig
+            .command()?
+            .env("CTX_RUN_CYCLE_LEASED", value)
+            .args(args)
+            .output()?;
+        let result = assert_refused(
+            &rig,
+            &output,
+            &format!("CTX_RUN_CYCLE_LEASED must equal {role}"),
+        );
+        rig.remove()?;
+        result?;
+    }
+
+    let rig = CycleRig::new("parent-lease-match")?;
+    rig.pretend_root()?;
+    rig.nothing_pending()?;
+    let output = rig
+        .command()?
+        .env("CTX_RUN_CYCLE_LEASED", "ingest")
+        .output()?;
+    let took_lease = rig.root.join("lease-roles").exists();
+    let started_session = rig.omp_started();
+    rig.remove()?;
+    ensure!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .contains("run-cycle: parent holds the ingest lease")
+            && !took_lease
+            && !started_session,
+        "the matching parent lease was not named and used: status {}; stdout {}; stderr {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 /// The session's policy and record tools are the ones in the directory `CTX_RUNNER_ROOT` names,
 /// so one image can hold two releases' runners, each loading its own.
 #[test]
