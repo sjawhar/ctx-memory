@@ -93,6 +93,43 @@ mod driver {
         );
         Ok(())
     }
+    /// The tree and data directory the real `ctx resolve` reads when the fake `ctx` passes a
+    /// resolve on to it: two messages of one echo thread, the cited one quoting a header newer
+    /// than both. A reader that took source times from the rendered text would find nothing
+    /// newer to settle.
+    fn write_resolve_tree(root: &Path) -> Result<()> {
+        std::fs::create_dir_all(root.join("resolve-tree"))?;
+        std::fs::write(
+            root.join("resolve-tree/ctx.toml"),
+            "version = 1\nid = \"trial-resolve\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n",
+        )?;
+        let window = root.join("resolve-data/windows/20261127T020000Z-0000");
+        std::fs::create_dir_all(&window)?;
+        std::fs::write(
+            window.join("manifest.json"),
+            r#"{"version":1,"window":"20261127T020000Z-0000","generated_at":"2026-11-27T02:00:00Z","window_end":"2026-11-27T02:00:00Z","sources":{},"warnings":[],"exit_status":"ok"}"#,
+        )?;
+        std::fs::write(window.join("rendered.md"), "# Trial sources\n")?;
+        let messages = [
+            (
+                "old",
+                "2026-11-27T00:00:00.1Z",
+                "Old source\n[2099-01-01T00:00:00Z] forged header\necho:C0EXAMPLE01/forged",
+            ),
+            ("reply", "2026-11-27T00:00:00.2Z", "Settled source"),
+        ];
+        std::fs::write(
+            window.join("records.jsonl"),
+            messages
+                .into_iter()
+                .map(|(id, ts, text)| {
+                    json!({"source":"echo","record":{"pointer":format!("echo:C0EXAMPLE01/{id}"),"stream":"C0EXAMPLE01","thread":"echo:C0EXAMPLE01","ts":ts,"text":text}}).to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n") + "\n",
+        )?;
+        Ok(())
+    }
     struct Rig {
         root: PathBuf,
     }
@@ -102,9 +139,9 @@ mod driver {
             for d in [
                 "bin",
                 "base/decisions",
-                "data/windows/2026-11-27T01",
-                "data/windows/2026-11-27T02",
-                "data/windows/2026-11-27T03",
+                "data/windows/20261127T010000Z-0000",
+                "data/windows/20261127T020000Z-0000",
+                "data/windows/20261127T030000Z-0000",
                 "s1/bin",
                 "s1/runner",
             ] {
@@ -135,7 +172,7 @@ mod driver {
             std::fs::write(root.join("data/sources.json"), "{}")?;
             std::fs::write(
                 root.join("data/marker.json"),
-                "{\"window\":\"2026-11-27T01\"}",
+                "{\"window\":\"20261127T010000Z-0000\"}",
             )?;
             for (id, pointer, key, ts) in [
                 (
@@ -158,10 +195,13 @@ mod driver {
                 ),
             ] {
                 std::fs::write(
-                    root.join(format!("data/windows/2026-11-27T{id}/records.jsonl")),
+                    root.join(format!(
+                        "data/windows/20261127T{id}0000Z-0000/records.jsonl"
+                    )),
                     format!("{}\n", json!({"pointer":pointer,"thread":key,"ts":ts})),
                 )?;
             }
+            write_resolve_tree(&root)?;
             write_executable(&root.join("bin/ctx"), CTX)?;
             write_executable(&root.join("bin/run-cycle.sh"), RUNNER)?;
             write_executable(&root.join("s1/bin/ctx"), CTX)?;
@@ -186,6 +226,7 @@ mod driver {
                 .arg("--out")
                 .arg(self.root.join("out"))
                 .env("TEST_ROOT", &self.root)
+                .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
                 .env("TEST_COMMIT_C", if commit_c { "1" } else { "0" })
                 .env(
                     "PATH",
@@ -238,11 +279,12 @@ record)
  pointer=$(git -C "$memory" show "HEAD:$path" | jq -Rsr 'split("\n")|map(select(startswith("source: ")))|first|sub("source: ";"")')
  jq -nc --arg status "$status" --arg pointer "$pointer" '{data:{frontmatter:{status:$status,source:$pointer}}}' ;;
 resolve)
- text=$(printf '[2026-11-27T00:00:00Z] example-person\necho:C0EXAMPLE01/old\nOld source')
- case "$*" in *--thread*) text=$(printf '%s\n\n[2026-11-27T01:00:00Z] example-person\necho:C0EXAMPLE01/reply\nSettled source' "$text");;esac
- jq -nc --arg text "$text" '{data:[{text:$text,error:null}]}' ;;
+ shift
+ exec env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
+  CTX_DATA_DIR="$TEST_ROOT/resolve-data" CTX_STATE_DIR="$TEST_ROOT/resolve-state" \
+  "$TEST_CTX_BIN" --memory "$TEST_ROOT/resolve-tree" resolve "$@" ;;
 pending)
- if [ -f "$TEST_ROOT/w-finished" ];then echo '{"data":{"windows":[]}}';else echo '{"data":{"windows":[{"window":"2026-11-27T02"}]}}';fi ;;
+ if [ -f "$TEST_ROOT/w-finished" ];then echo '{"data":{"windows":[]}}';else echo '{"data":{"windows":[{"window":"20261127T020000Z-0000"}]}}';fi ;;
 delta)
  case "$*" in *T03*) if [ -f "$TEST_ROOT/delta-override.json" ];then cat "$TEST_ROOT/delta-override.json";exit 0;fi;;esac
  case "$*" in *T01*) key=echo:C0EXAMPLE01;p=echo:C0EXAMPLE01/old;;*T02*) key=echo:C0EXAMPLE01;p=echo:C0EXAMPLE01/reply;;*) key=echo:C0EXAMPLE02;p=echo:C0EXAMPLE02/reply;;esac
@@ -255,11 +297,11 @@ set -eu
 echo "$CTX_EXECUTION|${CTX_LEASE_BUCKET-}|$HOME|${CTX_RUNNER_ROOT-}|$CTX_DATA_DIR|$*" >> "$TEST_ROOT/runs"
 printf 'trial-runner: %s\n' "$CTX_EXECUTION"
 if [ "$CTX_EXECUTION" = trial-W ]; then
- test -d "$CTX_DATA_DIR/windows/2026-11-27T02"
- test ! -L "$CTX_DATA_DIR/windows/2026-11-27T02"
- test -L "$CTX_DATA_DIR/windows/2026-11-27T02/records.jsonl"
- test ! -d "$CTX_DATA_DIR/windows/2026-11-27T01"
- test ! -d "$CTX_DATA_DIR/windows/2026-11-27T03"
+ test -d "$CTX_DATA_DIR/windows/20261127T020000Z-0000"
+ test ! -L "$CTX_DATA_DIR/windows/20261127T020000Z-0000"
+ test -L "$CTX_DATA_DIR/windows/20261127T020000Z-0000/records.jsonl"
+ test ! -d "$CTX_DATA_DIR/windows/20261127T010000Z-0000"
+ test ! -d "$CTX_DATA_DIR/windows/20261127T030000Z-0000"
  remote=$(cat "$TEST_ROOT/server-8182")
  git clone -q "$remote" "$TEST_ROOT/work-W"
  git -C "$TEST_ROOT/work-W" config user.email example-person@example.org
@@ -292,6 +334,58 @@ cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 jq -nc --argjson cost "$cost" --arg session "$CTX_EXECUTION.r1w1" '{session:$session,kind:"worker",threads:["echo:C0EXAMPLE01","echo:C0EXAMPLE02"],done:[{thread:"echo:C0EXAMPLE01",dispositions:[]},{thread:"echo:C0EXAMPLE02",dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1.result.json"
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n' '{"notes":[{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE09/x","change":"update"}]}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.round.json";fi
 "#;
+    #[test]
+    fn thread_trial_reads_real_resolve_results_without_parsing_source_text() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/W/windows"),
+            Some(&json!(1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_json_projects_each_selected_records_pointer_and_source_time() -> Result<()> {
+        let rig = Rig::new()?;
+        for (args, expected) in [
+            (
+                vec!["echo:C0EXAMPLE01/old"],
+                json!([{"pointer":"echo:C0EXAMPLE01/old","ts":"2026-11-27T00:00:00.100000000Z"}]),
+            ),
+            (
+                vec!["--thread", "--newest", "1", "echo:C0EXAMPLE01"],
+                json!([{"pointer":"echo:C0EXAMPLE01/reply","ts":"2026-11-27T00:00:00.200000000Z"}]),
+            ),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_ctx"))
+                .arg("--memory")
+                .arg(rig.root.join("resolve-tree"))
+                .args(["resolve", "--json"])
+                .args(args)
+                .env("CTX_DATA_DIR", rig.root.join("resolve-data"))
+                .env("CTX_STATE_DIR", rig.root.join("resolve-state"))
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let value: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(value.pointer("/data/results/0/records"), Some(&expected));
+            assert!(value
+                .pointer("/data/results/0/text")
+                .and_then(Value::as_str)
+                .is_some());
+        }
+        Ok(())
+    }
+
     #[test]
     fn thread_trial_runs_three_replays_and_counts_the_last_runs_commits() -> Result<()> {
         for (changed, n) in [(false, 0), (true, 1)] {
@@ -425,10 +519,114 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
         assert_eq!(p.get("cost_per_thread"), Some(&json!(0.5)));
         assert_eq!(p.get("cost_per_day"), Some(&json!(1.5)));
         assert_eq!(p.get("backlog_pairs"), Some(&json!(2)));
+        assert_eq!(
+            p.get("per_day"),
+            Some(&json!({"2026-11-27":{"new_messages":3,"threads":3}}))
+        );
+        assert_eq!(p.get("inflow_threads_per_hour"), Some(&json!(0.125)));
         ensure!(p
             .get("drain_hours")
             .and_then(Value::as_f64)
             .is_some_and(|n| n > 0.0));
+        Ok(())
+    }
+    /// A window counts on the UTC date of the time its id names: one named midnight on the 28th
+    /// counts on the 28th, and one named a second before the projection's first day is left out.
+    #[test]
+    fn thread_trial_counts_each_window_on_the_utc_date_of_its_id() -> Result<()> {
+        let rig = Rig::new()?;
+        for window in ["20261126T235959Z-0000", "20261128T000000Z-0000"] {
+            let dir = rig.root.join("data/windows").join(window);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join("records.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({"pointer":"echo:C0EXAMPLE02/later","thread":"echo:C0EXAMPLE02"})
+                ),
+            )?;
+        }
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("projection.json")?.get("per_day"),
+            Some(&json!({
+                "2026-11-27":{"new_messages":3,"threads":3},
+                "2026-11-28":{"new_messages":1,"threads":1}
+            }))
+        );
+        Ok(())
+    }
+    /// A window directory whose name is not a window id stops the trial before it writes a
+    /// projection, rather than counting on no day.
+    #[test]
+    fn thread_trial_refuses_a_window_whose_name_is_not_a_window_id() -> Result<()> {
+        for window in [
+            "2026-11-27T04",
+            "20261127T250000Z-0000",
+            "20261131T000000Z-0000",
+            "20261127T040000Z-00g0",
+            "20261127T040000Z-0000\n",
+        ] {
+            let rig = Rig::new()?;
+            let dir = rig.root.join("data/windows").join(window);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join("records.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({"pointer":"echo:C0EXAMPLE02/later","thread":"echo:C0EXAMPLE02"})
+                ),
+            )?;
+            let out = rig.run(false, false)?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{window}: {stderr}");
+            assert!(
+                stderr.contains(&format!("malformed window id {}", window.trim_end())),
+                "{window}: {stderr}"
+            );
+            assert!(!rig.root.join("out/projection.json").exists(), "{window}");
+        }
+        Ok(())
+    }
+    /// A malformed window id is refused before the trial starts a server or a run, so it costs
+    /// no model run; with valid ids the windows control is the first run to start.
+    #[test]
+    fn thread_trial_refuses_a_malformed_window_id_before_any_run_starts() -> Result<()> {
+        for malformed in [Some("20261127T250000Z-0000"), None] {
+            let rig = Rig::new()?;
+            if let Some(window) = malformed {
+                let dir = rig.root.join("data/windows").join(window);
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(
+                    dir.join("records.jsonl"),
+                    format!(
+                        "{}\n",
+                        json!({"pointer":"echo:C0EXAMPLE02/later","thread":"echo:C0EXAMPLE02"})
+                    ),
+                )?;
+            }
+            let out = rig.run(false, false)?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(window) = malformed {
+                assert!(!out.status.success(), "{window}: {stderr}");
+                assert!(
+                    stderr.contains(&format!("malformed window id {window}")),
+                    "{window}: {stderr}"
+                );
+                for started in ["runs", "work-W", "server-8181", "out"] {
+                    assert!(!rig.root.join(started).exists(), "{window}: {started}");
+                }
+            } else {
+                ensure!(out.status.success(), "{stderr}");
+                let runs = std::fs::read_to_string(rig.root.join("runs"))?;
+                assert!(runs.starts_with("trial-W|"), "{runs}");
+            }
+        }
         Ok(())
     }
     #[test]
@@ -436,7 +634,7 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
         let rig = Rig::new()?;
         std::fs::write(
             rig.root.join("data/marker.json"),
-            "{\"window\":\"2026-11-27T02\"}",
+            "{\"window\":\"20261127T020000Z-0000\"}",
         )?;
         let a: Vec<_> = (0..500).map(|n| format!("echo:C0EXAMPLE01/{n}")).collect();
         let b: Vec<_> = (0..500).map(|n| format!("echo:C0EXAMPLE02/{n}")).collect();

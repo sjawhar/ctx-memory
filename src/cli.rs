@@ -1304,7 +1304,7 @@ fn run_context(
     scope: Scope<&str>,
     limits: crate::context_source::Limits,
 ) -> Result<Outcome> {
-    let payload = crate::context_source::prepare(run.context, scope, limits)?.map_or_else(
+    let payload = crate::context_source::scope::prepare(run.context, scope, limits)?.map_or_else(
         || crate::context_source::WindowContext::empty(&scope.label()),
         crate::context_source::read,
     );
