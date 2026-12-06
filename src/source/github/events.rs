@@ -4,7 +4,9 @@
 //! (`{"event":"facts-unread", …}`). A reader such as `scripts/eligibility-check` decides by
 //! these lines alone, never by a warning's words.
 
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use super::pulls::Wait;
 
@@ -35,6 +37,9 @@ pub enum UnreadReason {
     /// GitHub's GraphQL API did not answer a fact query.
     UnansweredQuery,
     UnreadBranchRules,
+    /// A base branch's ruleset holds a rule the source does not read, so no request on it can
+    /// be judged ready.
+    UnreadGate,
     /// GitHub refused an installation's repository listing.
     UnreadRepositoryListing,
     UnreadRequiredStatuses,
@@ -49,6 +54,7 @@ impl UnreadReason {
         match self {
             Self::IncompleteFacts => "incomplete-facts",
             Self::UnreadBranchRules => "unread-branch-rules",
+            Self::UnreadGate => "unread-gate",
             Self::UnreadRequiredStatuses => "unread-required-statuses",
             Self::NoHeadFacts => "no-head-facts",
             Self::NoRequestEvent => "no-request-event",
@@ -167,7 +173,7 @@ impl RequestVerdict {
 }
 
 /// Why a pending review request got its verdict.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Why {
     /// A person asked the person by name.
@@ -183,26 +189,57 @@ pub enum Why {
     /// Why the request waits, as [`Wait`] names it.
     #[serde(untagged)]
     Waiting(Wait),
+    /// The request waits on ruleset gates the source does not read.
+    #[serde(untagged)]
+    UnreadGate(Gates),
 }
 
 impl Why {
     /// The name a log line spells it with.
     #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
+    pub fn name(&self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::ByName => "by-name",
             Self::Ready => "ready",
             Self::AgentRequest => "agent-request",
             Self::Team => "team",
             Self::NoRequestEvent => "no-request-event",
             Self::Waiting(why) => why.name(),
-        }
+            Self::UnreadGate(gates) => return Cow::Owned(gates.name()),
+        })
     }
 }
 
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
+        f.write_str(&self.name())
+    }
+}
+
+/// The ruleset rule types a request waits on that the source does not read, sorted: written
+/// `unread-gate:<types>`, the types comma-joined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gates(pub Vec<String>);
+
+impl Gates {
+    fn name(&self) -> String {
+        format!("unread-gate:{}", self.0.join(","))
+    }
+}
+
+impl Serialize for Gates {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for Gates {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        name.strip_prefix("unread-gate:")
+            .filter(|types| !types.is_empty())
+            .map(|types| Self(types.split(',').map(str::to_owned).collect()))
+            .ok_or_else(|| de::Error::custom(format!("{name} is not unread-gate:<types>")))
     }
 }
 

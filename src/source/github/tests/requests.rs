@@ -956,26 +956,31 @@ fn a_ruleset_gate_the_source_does_not_read_keeps_a_head_with_no_checks_waiting()
         "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
         api_base()
     );
-    for (name, rules, expected) in [
+    // Each case: the rules, then why the request waits, or `None` when it is ready.
+    for (name, rules, waits) in [
         // Controls: a ruleset with no check, or with a rule that never waits on a result.
-        ("no required check", vec![pull_rule.clone()], 1),
+        ("no required check", vec![pull_rule.clone()], None),
         (
             "a deletion rule",
             vec![pull_rule.clone(), json!({"type": "deletion"})],
-            1,
+            None,
         ),
-        ("a required status", vec![pull_rule.clone(), status_rule], 0),
+        (
+            "a required status",
+            vec![pull_rule.clone(), status_rule],
+            Some("incomplete-facts"),
+        ),
         // A required workflow blocks the merge until it runs, and names no status context.
         (
             "a required workflow",
             vec![pull_rule.clone(), workflow_rule],
-            0,
+            Some("unread-gate:workflows"),
         ),
         // A rule type this build does not know fails closed.
         (
             "an unknown rule",
             vec![pull_rule, json!({"type": "some_new_gate"})],
-            0,
+            Some("unread-gate:some_new_gate"),
         ),
     ] {
         let fake = fake();
@@ -992,20 +997,182 @@ fn a_ruleset_gate_the_source_does_not_read_keeps_a_head_with_no_checks_waiting()
         let outcome = run(&fake, &first, &ruled(60))?;
         assert_eq!(
             labelled(&outcome, "review-request").len(),
-            expected,
+            usize::from(waits.is_none()),
             "{name}: {:?}",
             outcome.warnings
         );
-        if expected == 0 {
-            assert!(
-                stream_warnings(&outcome)
-                    .iter()
-                    .any(|warning| warning.contains("1 item(s); reason=incomplete-facts")),
-                "{name}: {:?}",
-                outcome.warnings
-            );
-            assert_eq!(watched_numbers(&first)?, vec![58], "{name}");
-        }
+        let Some(why) = waits else {
+            continue;
+        };
+        assert_eq!(
+            whys(&fake)?,
+            vec![("github:example-org/tasks#58".to_owned(), why.to_owned())],
+            "{name}"
+        );
+        let warned = if why == "incomplete-facts" {
+            "1 item(s); reason=incomplete-facts"
+        } else {
+            "item count unknown; reason=unread-gate"
+        };
+        assert!(
+            stream_warnings(&outcome)
+                .iter()
+                .any(|warning| warning.contains(warned)),
+            "{name}: {:?}",
+            outcome.warnings
+        );
+        assert_eq!(watched_numbers(&first)?, vec![58], "{name}");
     }
+    Ok(())
+}
+
+/// The facts-unread lines the source logged, as standard error carries them.
+fn facts_unread_lines(fake: &FakeGithub) -> Result<Vec<Value>> {
+    fake.logged
+        .borrow()
+        .iter()
+        .map(Event::line)
+        .map(|line| serde_json::from_str::<Value>(&line).context("a logged line is JSON"))
+        .filter(|line| {
+            line.as_ref().map_or(true, |line| {
+                line.get("event") == Some(&json!("facts-unread"))
+            })
+        })
+        .collect()
+}
+
+/// Pull requests `numbers` on `main`, each a code-owner request whose head has one passing
+/// required check, under a ruleset that requires code-owner review and holds `gates` too.
+/// Returns the run and the fake it read.
+fn passing_heads_under(numbers: &[u64], gates: &[Value]) -> Result<(FakeGithub, SourceOutcome)> {
+    let fake = fake();
+    feed(
+        &fake,
+        numbers.iter().map(|number| rest_pull(*number)).collect(),
+    );
+    for number in numbers {
+        knows(
+            &fake,
+            *number,
+            owner_pull(*number),
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+    }
+    let mut rules = vec![json!({
+        "type": "pull_request",
+        "parameters": {"require_code_owner_review": true},
+    })];
+    rules.extend(gates.iter().cloned());
+    fake.page(
+        &format!(
+            "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+            api_base()
+        ),
+        page(rules),
+    );
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    Ok((fake, outcome))
+}
+
+/// The `why` of each logged review-request line, by item.
+fn whys(fake: &FakeGithub) -> Result<Vec<(String, String)>> {
+    Ok(take_logged(fake)?
+        .iter()
+        .filter(|line| line.get("to") == Some(&json!("person")))
+        .map(|line| {
+            (
+                line.get("item")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                line.get("why")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect())
+}
+
+#[test]
+fn a_head_with_a_passing_check_waits_on_a_required_workflow() -> Result<()> {
+    let (fake, outcome) = passing_heads_under(
+        &[58],
+        &[json!({
+            "type": "workflows",
+            "parameters": {"workflows": [{
+                "path": ".github/workflows/required.yml", "repository_id": 1, "ref": "refs/heads/main",
+            }]},
+        })],
+    )?;
+    assert!(
+        labelled(&outcome, "review-request").is_empty(),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&fake)?,
+        vec![(
+            "github:example-org/tasks#58".to_owned(),
+            "unread-gate:workflows".to_owned()
+        )]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_head_with_a_passing_check_is_ready_under_a_deletion_rule() -> Result<()> {
+    // Control: a rule that never waits on a result leaves the request ready.
+    let (fake, outcome) = passing_heads_under(&[58], &[json!({"type": "deletion"})])?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&fake)?,
+        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
+    );
+    assert_eq!(facts_unread_lines(&fake)?, Vec::<Value>::new());
+    Ok(())
+}
+
+#[test]
+fn an_unknown_ruleset_gate_keeps_requests_waiting_and_is_logged_once_per_branch() -> Result<()> {
+    let (fake, outcome) = passing_heads_under(
+        &[58, 59],
+        &[
+            json!({"type": "some_new_gate"}),
+            json!({"type": "code_scanning", "parameters": {"code_scanning_tools": []}}),
+        ],
+    )?;
+    assert!(
+        labelled(&outcome, "review-request").is_empty(),
+        "{:?}",
+        outcome.warnings
+    );
+    let gate = "unread-gate:code_scanning,some_new_gate".to_owned();
+    assert_eq!(
+        whys(&fake)?,
+        vec![
+            ("github:example-org/tasks#58".to_owned(), gate.clone()),
+            ("github:example-org/tasks#59".to_owned(), gate),
+        ]
+    );
+    // One line for the repository's base branch, however many requests wait on it.
+    assert_eq!(
+        facts_unread_lines(&fake)?,
+        vec![json!({
+            "event": "facts-unread", "stream": "github:example-org/tasks",
+            "reason": "unread-gate", "count": null, "retryable": false,
+        })]
+    );
+    assert!(
+        stream_warnings(&outcome).iter().any(|warning| warning
+            .contains("GitHub facts unread: item count unknown; reason=unread-gate; branch main")),
+        "{:?}",
+        outcome.warnings
+    );
     Ok(())
 }

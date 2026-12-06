@@ -296,9 +296,10 @@ fn expectation_findings(
             row.report.reason == Reason::ReviewRequestReady
                 && row.report.pointer.starts_with(&prefix)
         }) {
-            let why = last_person_line
-                .get(item.as_str())
-                .map_or("no request logged", |line| line.why.name());
+            let why = last_person_line.get(item.as_str()).map_or_else(
+                || "no request logged".to_owned(),
+                |line| line.why.to_string(),
+            );
             findings.push(Finding {
                 check: Check::ExpectedReady,
                 text: format!("wrongly dropped {item} ({why})"),

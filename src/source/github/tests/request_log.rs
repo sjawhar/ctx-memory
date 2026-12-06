@@ -5,7 +5,7 @@ use super::fixtures::*;
 use super::requests::*;
 
 use super::super::collect::Stop;
-use super::super::events::{RequestLine, Unread, UnreadReason};
+use super::super::events::{Gates, RequestLine, Unread, UnreadReason};
 use super::super::{RequestTo, RequestVerdict, Wait, Why};
 
 #[test]
@@ -41,6 +41,7 @@ fn each_why_is_named_as_json_names_it_and_reads_back() -> Result<()> {
         Wait::OtherCodeOwner,
         Wait::HiddenCodeOwnerReviewer,
         Wait::NoHeadFacts,
+        Wait::UnreadGate,
         Wait::Checks,
         Wait::RequiredCheckPending,
         Wait::UnreviewedHead,
@@ -60,14 +61,29 @@ fn each_why_is_named_as_json_names_it_and_reads_back() -> Result<()> {
         Why::AgentRequest,
         Why::Team,
         Why::NoRequestEvent,
+        Why::UnreadGate(Gates(vec!["code_scanning".to_owned()])),
+        Why::UnreadGate(Gates(vec![
+            "code_scanning".to_owned(),
+            "workflows".to_owned(),
+        ])),
     ]
     .into_iter()
     .chain(waits.map(Why::Waiting));
     for why in whys {
-        let named = serde_json::to_value(why)?;
+        let named = serde_json::to_value(&why)?;
         assert_eq!(named, json!(why.name()), "{why:?}");
         assert_eq!(serde_json::from_value::<Why>(named)?, why);
     }
+    assert_eq!(
+        Why::UnreadGate(Gates(vec![
+            "code_scanning".to_owned(),
+            "workflows".to_owned()
+        ]))
+        .name(),
+        "unread-gate:code_scanning,workflows"
+    );
+    // A gate line with no rule type names none: it reads as no reason the source writes.
+    assert!(serde_json::from_value::<Why>(json!("unread-gate:")).is_err());
     Ok(())
 }
 
@@ -132,26 +148,31 @@ fn each_pending_request_is_logged_with_its_verdict() -> Result<()> {
         .collect::<Result<_>>()?;
     assert_eq!(
         read.iter()
-            .map(|line| (line.item.as_str(), line.to, line.verdict, line.why.name()))
+            .map(|line| (
+                line.item.as_str(),
+                line.to,
+                line.verdict,
+                line.why.to_string()
+            ))
             .collect::<Vec<_>>(),
         vec![
             (
                 "github:example-org/tasks#58",
                 RequestTo::Person,
                 RequestVerdict::Ready,
-                "ready"
+                "ready".to_owned()
             ),
             (
                 "github:example-org/tasks#59",
                 RequestTo::Team,
                 RequestVerdict::NotEligible,
-                "team"
+                "team".to_owned()
             ),
             (
                 "github:example-org/tasks#60",
                 RequestTo::Person,
                 RequestVerdict::Waiting,
-                "unreviewed-head"
+                "unreviewed-head".to_owned()
             ),
         ]
     );
@@ -299,6 +320,7 @@ fn each_unread_reason_is_named_as_json_names_it_and_only_the_fact_budget_is_retr
         UnreadReason::RestThrottled,
         UnreadReason::UnansweredQuery,
         UnreadReason::UnreadBranchRules,
+        UnreadReason::UnreadGate,
         UnreadReason::UnreadRepositoryListing,
         UnreadReason::UnreadRequiredStatuses,
         UnreadReason::UnreadWatchList,

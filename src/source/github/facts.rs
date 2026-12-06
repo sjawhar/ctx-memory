@@ -2,6 +2,7 @@
 //! base branch's rules and its head, and the review-request and assigned records they make.
 //! The REST feed reaches this only through [`Reader`].
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -14,7 +15,7 @@ use crate::eligibility::raw::{self, PullFactsRaw};
 use crate::record::Record;
 
 use super::collect::Reader;
-use super::events::{RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
+use super::events::{Gates, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use super::pulls::{
     append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
     parse_items, watched, BranchRules, Completeness, HeadFacts, ItemFacts, Kind, RequiredCheck,
@@ -159,7 +160,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             unanswered += chunk.len();
             continue;
         };
-        read_branch_rules(repo, &mut items, facts, reader);
+        read_branch_rules(repo, &mut items, facts, reader, &mut followed);
         let wanted: Vec<u64> = items
             .iter()
             .flatten()
@@ -290,11 +291,15 @@ fn warn_hidden_reviewers(followed: &mut Followed, stream: &str, item: &ItemFacts
     }
 }
 
+/// Reads the rules of each code-owner request's base branch, once a run for each repository
+/// and branch. A branch whose ruleset holds a gate the source does not read is warned of then,
+/// with its facts-unread line, once however many requests wait on it.
 fn read_branch_rules<C: GithubApi + ?Sized>(
     repo: &Repo,
     items: &mut [Option<ItemFacts>],
     facts: &mut FactsRun<'_>,
     reader: &mut Reader<'_, C>,
+    followed: &mut Followed,
 ) {
     let stream = stream_id(repo);
     let person = facts.rule.people.person();
@@ -309,16 +314,21 @@ fn read_branch_rules<C: GithubApi + ?Sized>(
         let Some(base) = item.base.as_deref() else {
             continue;
         };
-        let rules = facts
-            .rules
-            .entry((stream.clone(), base.to_owned()))
-            .or_insert_with(|| branch_rules(repo, base, reader));
+        let rules = match facts.rules.entry((stream.clone(), base.to_owned())) {
+            Entry::Occupied(read) => read.into_mut(),
+            Entry::Vacant(unread) => {
+                let read = branch_rules(repo, base, reader);
+                if let RulesRead::Known(rules) = &read {
+                    warn_unread_gates(followed, &stream, base, &rules.unseen_gates);
+                }
+                unread.insert(read)
+            }
+        };
         match rules {
             RulesRead::Known(rules) => {
                 let mut combined = rules.clone();
                 if let Some(classic) = &item.rules {
                     combined.code_owner |= classic.code_owner;
-                    combined.unseen_gates |= classic.unseen_gates;
                     combined.contexts.extend(classic.contexts.iter().cloned());
                     combined.contexts.sort();
                     combined.contexts.dedup();
@@ -331,6 +341,21 @@ fn read_branch_rules<C: GithubApi + ?Sized>(
             }
         }
     }
+}
+
+/// Warns that `base`'s ruleset holds `gates`, rule types the source does not read, so no
+/// request on it can be judged ready; the facts-unread line beside it makes the check report
+/// the branch unknown.
+fn warn_unread_gates(followed: &mut Followed, stream: &str, base: &str, gates: &BTreeSet<String>) {
+    if gates.is_empty() {
+        return;
+    }
+    let gap = Unread::new(Some(stream), UnreadReason::UnreadGate, None);
+    followed.warnings.push(gap.warning(&format!(
+        "; branch {base} has ruleset rule(s) the source does not read: {}",
+        gates.iter().map(String::as_str).collect::<Vec<_>>().join(",")
+    )));
+    followed.unread.push(gap);
 }
 
 fn branch_rules<C: GithubApi + ?Sized>(
@@ -362,7 +387,7 @@ fn branch_rules<C: GithubApi + ?Sized>(
         let mut rules = BranchRules {
             code_owner: false,
             contexts: Vec::new(),
-            unseen_gates: false,
+            unseen_gates: BTreeSet::new(),
         };
         for rule in page.items {
             match rule.get("type").and_then(Value::as_str)? {
@@ -385,7 +410,9 @@ fn branch_rules<C: GithubApi + ?Sized>(
                 // `workflows`, `code_scanning`, `code_quality`, `code_coverage`,
                 // `required_deployments`, `license_compliance_scanning`, and any type this
                 // build does not know: it may block the merge until a result exists.
-                _ => rules.unseen_gates = true,
+                kind => {
+                    rules.unseen_gates.insert(kind.to_owned());
+                }
             }
         }
         Some(rules)
@@ -643,6 +670,18 @@ fn request_lines(stream: &str, item: &ItemFacts, found: &Kind, lines: &mut Vec<R
         Kind::ByName(_) => Some((RequestVerdict::ByName, Why::ByName)),
         Kind::Ready { .. } => Some((RequestVerdict::Ready, Why::Ready)),
         Kind::UnreadFacts => Some((RequestVerdict::Waiting, Why::Waiting(Wait::IncompleteFacts))),
+        Kind::Waiting {
+            why: Wait::UnreadGate,
+            ..
+        } => Some((
+            RequestVerdict::Waiting,
+            Why::UnreadGate(Gates(
+                item.rules
+                    .iter()
+                    .flat_map(|rules| rules.unseen_gates.iter().cloned())
+                    .collect(),
+            )),
+        )),
         Kind::Waiting { why, .. } => Some((RequestVerdict::Waiting, Why::Waiting(*why))),
         Kind::NoRequestEvent => Some((RequestVerdict::Waiting, Why::NoRequestEvent)),
         Kind::NotEligible(_) => Some((RequestVerdict::NotEligible, Why::AgentRequest)),

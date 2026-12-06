@@ -15,6 +15,9 @@ pub(super) enum FillFacts {
     UnreadWatch,
     /// Code-owner requests on a base branch whose rules cannot be read.
     BranchRules,
+    /// Code-owner requests on a base branch whose ruleset requires a workflow, a gate the
+    /// source does not read.
+    UnreadGate,
     /// Code-owner requests whose head lacks the required check, and whose commit statuses
     /// GitHub does not answer.
     RequiredStatuses,
@@ -204,8 +207,23 @@ fn fill_issues(api: &support::fake_http::FakeHttp, facts: FillFacts) -> Result<(
 /// when the fill reads them, or a refusal when the fill is to leave facts unanswered.
 fn fill_facts(api: &support::fake_http::FakeHttp, facts: FillFacts) -> Result<()> {
     let at = fill_time();
-    let code_owner =
-        matches!(facts, FillFacts::RestBudget | FillFacts::BranchRules) || facts.reads_heads();
+    let code_owner = matches!(
+        facts,
+        FillFacts::RestBudget | FillFacts::BranchRules | FillFacts::UnreadGate
+    ) || facts.reads_heads();
+    if matches!(facts, FillFacts::UnreadGate) {
+        api.json(
+            "/repos/example-org/tasks/rules/branches/main",
+            200,
+            &json!([
+                {"type": "pull_request", "parameters": {"require_code_owner_review": true}},
+                {"type": "workflows", "parameters": {"workflows": [{
+                    "path": ".github/workflows/required.yml", "repository_id": 1001,
+                }]}},
+            ])
+            .to_string(),
+        )?;
+    }
     let mut aliases = serde_json::Map::new();
     let mut heads = serde_json::Map::new();
     for index in 0..10 {
@@ -467,6 +485,10 @@ fn every_unread_reason_the_real_cli_logs_makes_the_driver_unknown() -> Result<()
         (
             FillFacts::BranchRules,
             format!("{tasks}: 10 item(s); reason=unread-branch-rules"),
+        ),
+        (
+            FillFacts::UnreadGate,
+            format!("{tasks}: item count unknown; reason=unread-gate"),
         ),
         (
             FillFacts::ThrottledListing,

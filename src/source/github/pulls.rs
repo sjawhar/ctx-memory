@@ -14,7 +14,10 @@
 //! GraphQL spells a bot's login without the `[bot]` that REST gives it; every login here is
 //! spelled as REST spells it, so one test of a login serves both.
 //!
-//! Required commit statuses that cannot be read leave the request waiting.
+//! Required commit statuses that cannot be read leave the request waiting, and so does a
+//! ruleset rule the source does not read ([`BranchRules::unseen_gates`]).
+
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
@@ -147,10 +150,11 @@ pub(super) enum Completeness {
 pub(super) struct BranchRules {
     pub(super) code_owner: bool,
     pub(super) contexts: Vec<String>,
-    /// Whether a ruleset holds a rule type the source does not read that may block the merge
-    /// until a result exists (`workflows`, `code_scanning`, `required_deployments`, or a type
-    /// this build does not know), so that a head with no check may still lack one.
-    pub(super) unseen_gates: bool,
+    /// The ruleset rule types the source does not read that may block the merge until a result
+    /// exists (`workflows`, `code_scanning`, `required_deployments`, or a type this build does
+    /// not know). While any is set, no head fact can make the request ready: it waits with
+    /// `unread-gate:<types>`.
+    pub(super) unseen_gates: BTreeSet<String>,
 }
 
 /// A reviewer's latest opinion of a pull request.
@@ -199,6 +203,9 @@ pub enum Wait {
     HiddenCodeOwnerReviewer,
     /// The run has no facts of the pull request's current head.
     NoHeadFacts,
+    /// The branch's ruleset holds a rule the source does not read; the request line names the
+    /// rule types (`unread-gate:<types>`).
+    UnreadGate,
     /// A required check has not passed.
     Checks,
     RequiredCheckPending,
@@ -230,6 +237,7 @@ impl Wait {
             Self::OtherCodeOwner => "other-code-owner",
             Self::HiddenCodeOwnerReviewer => "hidden-code-owner-reviewer",
             Self::NoHeadFacts => "no-head-facts",
+            Self::UnreadGate => "unread-gate",
             Self::Checks => "checks",
             Self::RequiredCheckPending => "required-check-pending",
             Self::UnreviewedHead => "unreviewed-head",
@@ -257,6 +265,8 @@ impl Wait {
             Self::RestBudget => Some(UnreadReason::RestBudget),
             Self::RestRateLimit => Some(UnreadReason::RestRateLimit),
             Self::RestThrottled => Some(UnreadReason::RestThrottled),
+            // An unread gate is counted once for its repository and base branch, not for each
+            // request that waits on it.
             Self::Closed
             | Self::Draft
             | Self::Approved
@@ -266,6 +276,7 @@ impl Wait {
             | Self::RequiredCheckPending
             | Self::UnreviewedHead
             | Self::ChangesRequested
+            | Self::UnreadGate
             | Self::CodeOwnerNotRequired => None,
         }
     }
@@ -614,7 +625,7 @@ fn classic_rules(node: &Value) -> Result<Option<BranchRules>> {
                             .context("invalid required status context")
                     })
                     .collect::<Result<_>>()?,
-                unseen_gates: false,
+                unseen_gates: BTreeSet::new(),
             })
         })
         .transpose()
@@ -783,11 +794,15 @@ fn only_owner_request(item: &ItemFacts, person: &str) -> bool {
 }
 
 /// Whether the pull request's head facts can decide it: it is open, not a draft, not approved
-/// yet, and the person is the one code owner whose review is pending.
+/// yet, the person is the one code owner whose review is pending, and the branch's ruleset
+/// holds no gate the source does not read.
 pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
     item.is_pull
         && item.completeness == Completeness::Complete
-        && item.rules.as_ref().is_some_and(|rules| rules.code_owner)
+        && item
+            .rules
+            .as_ref()
+            .is_some_and(|rules| rules.code_owner && rules.unseen_gates.is_empty())
         && item.open
         && !item.draft
         && item
@@ -874,15 +889,16 @@ fn code_owner_kind(
         Some(decision) if decision.awaits_review() => {}
         _ => return waiting(Wait::IncompleteFacts),
     }
+    if !rules.unseen_gates.is_empty() {
+        return waiting(Wait::UnreadGate);
+    }
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
         return waiting(Wait::NoHeadFacts);
     };
     // A head GitHub reports no check on is complete when the branch's rules, all of them read,
-    // require none: classic protection GitHub would not show, or a ruleset gate the source
-    // does not read, could require one still missing.
+    // require none: classic protection GitHub would not show could require one still missing.
     let rules_read = item.classic_protection != ClassicProtection::Unreadable;
-    let requires_none =
-        head.no_checks && rules_read && rules.contexts.is_empty() && !rules.unseen_gates;
+    let requires_none = head.no_checks && rules_read && rules.contexts.is_empty();
     if !(head.complete || requires_none) {
         return waiting(Wait::IncompleteFacts);
     }
