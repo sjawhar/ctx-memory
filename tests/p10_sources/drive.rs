@@ -737,3 +737,138 @@ fn a_drive_fetch_declares_verbatim_and_cite_verify_checks_its_quote() -> Result<
     );
     Ok(())
 }
+
+fn assert_shared_drive_outcome(
+    outcome: &SourceOutcome,
+    pointer: &str,
+    text: &str,
+    cursor: &str,
+) -> Result<()> {
+    assert!(!outcome.has_errors(), "{outcome:?}");
+    let [record] = outcome.records.as_slice() else {
+        anyhow::bail!("expected one shared-drive document: {outcome:?}");
+    };
+    assert_eq!(record.pointer, pointer);
+    assert_eq!(record.stream, "shared-drive:0AEXAMPLEDRIVE");
+    assert!(record.text.contains(text), "{}", record.text);
+    assert_eq!(
+        outcome
+            .streams
+            .get("shared-drive:0AEXAMPLEDRIVE")
+            .and_then(|stream| stream.cursor.as_deref()),
+        Some(cursor)
+    );
+    Ok(())
+}
+
+fn shared_drive_http_server() -> Result<FakeGoogle> {
+    FakeGoogle::start(vec![
+        (
+            "/drive/v3/changes/startPageToken",
+            json!({"startPageToken": "shared-start"}),
+        ),
+        (
+            "/drive/v3/changes?",
+            json!({
+                "changes": [{"file": google_document("1OrchardChangedExample00000", "Revised orchard plan")}],
+                "newStartPageToken": "shared-next"
+            }),
+        ),
+        (
+            "/drive/v3/files/1OrchardFirstExample0000000/export",
+            json!("The orchard meeting transcript."),
+        ),
+        (
+            "/drive/v3/files/1OrchardChangedExample00000/export",
+            json!("The revised orchard plan."),
+        ),
+        (
+            "/drive/v3/files?",
+            json!({"files": [
+                google_document("1OrchardFirstExample0000000", "Orchard meeting")
+            ]}),
+        ),
+    ])
+}
+
+#[test]
+fn a_configured_shared_drive_is_listed_then_followed_with_its_own_http_cursor() -> Result<()> {
+    let _environment = environment_lock();
+    let root = scratch("shared-drive-http")?;
+    let server = shared_drive_http_server()?;
+    server.use_in_environment("ya29.drive-test");
+    let result = (|| -> Result<_> {
+        let spec = source_spec(
+            "drive",
+            "changes = false\nmeet = false\nshared_drives = [\"0AEXAMPLEDRIVE\"]\n",
+        )?;
+        let mut request = fetch_request(
+            &root,
+            "drive",
+            "drive",
+            json!({
+                "changes": false, "meet": false, "shared_drives": ["0AEXAMPLEDRIVE"]
+            }),
+        )?;
+        let source = source::open(&spec, "drive")?;
+        let first = run_conformance(source.as_ref(), &request);
+        let first_calls = server.requests()?.len();
+        let cursor = first
+            .streams
+            .get("shared-drive:0AEXAMPLEDRIVE")
+            .and_then(|stream| stream.cursor.clone());
+        if let Request::Fetch(fetch) = &mut request {
+            if let Some(cursor) = &cursor {
+                fetch
+                    .cursors
+                    .insert("shared-drive:0AEXAMPLEDRIVE".to_owned(), cursor.clone());
+            }
+            fetch.window_end = timestamp("2026-10-25T19:00:00Z")?;
+        }
+        let later = run_conformance(source.as_ref(), &request);
+        Ok((first, later, first_calls, server.requests()?))
+    })();
+    clear_google_environment();
+    remove_scratch(&root)?;
+    let (first, later, first_calls, requests) = result?;
+    assert_shared_drive_outcome(
+        &first,
+        "drive:1OrchardFirstExample0000000",
+        "The orchard meeting transcript.",
+        "shared-start@2026-10-25T18:00:00Z",
+    )?;
+    assert_shared_drive_outcome(
+        &later,
+        "drive:1OrchardChangedExample00000",
+        "The revised orchard plan.",
+        "shared-next@2026-10-25T19:00:00Z",
+    )?;
+    let (first_requests, later_requests) = requests
+        .split_at_checked(first_calls)
+        .context("the recording holds both fetches")?;
+    let start = first_requests
+        .iter()
+        .find(|request| request.contains("/changes/startPageToken"))
+        .context("the shared drive took a start token")?;
+    assert!(start.contains("driveId=0AEXAMPLEDRIVE"), "{start}");
+    let listing = first_requests
+        .iter()
+        .find(|request| request.contains("/drive/v3/files?"))
+        .context("the shared drive listed its files")?;
+    assert!(listing.contains("corpora=drive"), "{listing}");
+    assert!(listing.contains("driveId=0AEXAMPLEDRIVE"), "{listing}");
+    let changes = later_requests
+        .iter()
+        .find(|request| request.contains("/drive/v3/changes?"))
+        .context("the later fetch followed changes")?;
+    assert!(changes.contains("driveId=0AEXAMPLEDRIVE"), "{changes}");
+    assert!(changes.contains("pageToken=shared-start"), "{changes}");
+    assert!(
+        !later_requests
+            .iter()
+            .any(|request| request.contains("/changes/startPageToken")
+                || request.contains("/drive/v3/files?")),
+        "{requests:?}"
+    );
+    Ok(())
+}

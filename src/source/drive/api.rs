@@ -40,6 +40,17 @@ pub(super) enum Corpus<'a> {
     Drive(&'a str),
 }
 
+impl Corpus<'_> {
+    /// The `driveId` parameter a call on one shared drive carries; a call on the user's corpus
+    /// carries none.
+    fn drive_id(self) -> Option<(&'static str, String)> {
+        match self {
+            Corpus::User => None,
+            Corpus::Drive(drive) => Some(("driveId", drive.to_owned())),
+        }
+    }
+}
+
 pub(super) trait DriveApi {
     /// The changes token a first fetch of `corpus` starts from.
     fn start_page_token(&self, corpus: Corpus<'_>) -> Result<String>;
@@ -73,9 +84,7 @@ impl DriveApi for GoogleDriveApi {
             ("supportsAllDrives", "true".to_owned()),
             ("includeItemsFromAllDrives", "true".to_owned()),
         ];
-        if let Corpus::Drive(drive) = corpus {
-            parameters.push(("driveId", drive.to_owned()));
-        }
+        parameters.extend(corpus.drive_id());
         let response = self
             .google
             .get("drive/v3/changes/startPageToken", &parameters)?;
@@ -96,9 +105,7 @@ impl DriveApi for GoogleDriveApi {
             ("supportsAllDrives", "true".to_owned()),
             ("includeItemsFromAllDrives", "true".to_owned()),
         ];
-        if let Corpus::Drive(drive) = corpus {
-            parameters.push(("driveId", drive.to_owned()));
-        }
+        parameters.extend(corpus.drive_id());
         let (status, page) = self.google.reply("drive/v3/changes", &parameters)?;
         // Drive answers a token it does not accept with 400 `invalid` at `pageToken`.
         if google::invalid_parameter(status, &page, "pageToken") {
@@ -146,13 +153,14 @@ impl DriveApi for GoogleDriveApi {
             ("supportsAllDrives", "true".to_owned()),
             ("includeItemsFromAllDrives", "true".to_owned()),
         ];
-        match corpus {
-            Corpus::User => parameters.push(("corpora", "user".to_owned())),
-            Corpus::Drive(drive) => {
-                parameters.push(("corpora", "drive".to_owned()));
-                parameters.push(("driveId", drive.to_owned()));
-            }
-        }
+        parameters.push((
+            "corpora",
+            match corpus {
+                Corpus::User => "user".to_owned(),
+                Corpus::Drive(_) => "drive".to_owned(),
+            },
+        ));
+        parameters.extend(corpus.drive_id());
         let pages = self
             .google
             .paginate("drive/v3/files", &parameters, "files")?;
