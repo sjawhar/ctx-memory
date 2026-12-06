@@ -276,11 +276,12 @@ waiting_windows() {
 		| "run-cycle: window \(.window): \(.missing) of its \(.listed) listed messages have no disposition; the marker waits before it"'
 }
 
-# What the runner does once a cycle's session has ended ($1 says when, as read_marker_window takes
-# it). The session must have left the marker where it was. The runner then writes the ledger lines
-# of what the session reported in its window-result line, unless the session did not finish,
-# moves the marker past each window the ledger now covers, checks the windows it passed as the
-# session's user, and keeps in windows_waiting one line for each window it could not pass.
+# What the runner does once a cycle's session, the one in session_dir, has ended ($1 says when, as
+# read_marker_window takes it). The session must have left the marker where it was. The runner
+# then writes the ledger lines of what the session reported in its window-result line, under that
+# session's name, unless the session did not finish, moves the marker past each window the ledger
+# now covers, checks the windows it passed as the session's user, and keeps in windows_waiting one
+# line for each window it could not pass.
 windows_waiting=
 pass_listed_windows() {
 	check_session_marker "$1"
@@ -290,7 +291,7 @@ pass_listed_windows() {
 		result="$(window_result "$session_dir" "$pending")" || result='{"windows":[]}'
 		result="$(drop_missing_records "$result")" || result='{"windows":[]}'
 	fi
-	if ! write_dispositions windows "$CTX_SESSION" "$result"; then
+	if ! write_dispositions windows "${session_dir##*/}" "$result"; then
 		echo "run-cycle: could not write the disposition ledger under $ledger_dir" >&2
 		[ "$status" -ne 0 ] || status=1
 	fi

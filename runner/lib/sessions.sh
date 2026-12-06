@@ -262,6 +262,8 @@ summarize_events() {
 # Starts session $1, a transcript directory, with time limit $2 in minutes and prompt $3, in the
 # background. Its capture is $1.events.json; wait_sessions leaves its exit status in $1.status.
 # Sessions keep separate captures and statuses; the caller starts its whole group before waiting.
+# The session's own requests and commits carry its name, the directory's, in CTX_SESSION, which
+# only its process gets: the runner's own requests keep the execution's name.
 start_session() {
 	start_dir="$1"
 	start_minutes="$2"
@@ -292,10 +294,10 @@ $start_dir"
 		--max-time "${start_minutes}m" \
 		"$start_prompt"
 
-	export CTX_SESSION="${start_dir##*/}"
 	(
 		session_child=
 		trap '[ -z "$session_child" ] || kill -TERM "$session_child" 2>/dev/null || :' TERM INT HUP
+		export CTX_SESSION="${start_dir##*/}"
 		"$@" &
 		session_child=$!
 		child_status=0
@@ -315,7 +317,7 @@ $start_dir"
 	# file rather than being told it grew, so it looks every tenth of a second. omp writes the
 	# capture itself, so a summary that stops or falls behind costs job-log lines, never an event
 	# of the capture, and never holds up the session.
-	tail -n +1 -s 0.1 -f --pid="$session_pid" "$event_log" | summarize_events "$CTX_SESSION" &
+	tail -n +1 -s 0.1 -f --pid="$session_pid" "$event_log" | summarize_events "${start_dir##*/}" &
 	running_summaries="${running_summaries-}
 $!"
 	running_sessions="${running_sessions-}

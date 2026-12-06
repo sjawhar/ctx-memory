@@ -112,6 +112,7 @@ date() {
 }
 ctx() {
     printf '%s\n' "$*" >> "$TEST_ROOT/calls"
+    printf '%s %s\n' "${CTX_SESSION-}" "$*" >> "$TEST_ROOT/ctx-sessions"
     [ "${1-}" != --json ] || shift
     case "$*" in
     *pending*)
@@ -1692,45 +1693,19 @@ touch "$dir.exited"
     Ok(())
 }
 
-/// A termination signal marks only the sessions still running. A worker that ended with its final
-/// answer before the signal keeps that end: it is judged finished with status 0 and its done thread
-/// is handled, while the worker still running is marked terminated and counts no failure.
-#[test]
-fn a_termination_marks_only_the_workers_still_running() -> Result<()> {
+/// A run of the threads in `h`'s pending answer, one thread a worker, through the runner's own
+/// `start_session`, `wait_sessions`, termination trap and seal, where each worker's omp is the
+/// script `omp` (handed omp's arguments; `setpriv` runs it as it is). Its output is piped.
+fn live_run(h: &Harness, omp: &str) -> Result<Command> {
     use crate::fixtures::write_executable;
     use std::process::Stdio;
-    let h = Harness::new("thread-termination-finished-worker")?;
-    h.put(
-        "pending",
-        &answer(
-            &[("w1", None)],
-            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
-        ),
-    )?;
     let bin = h.root.join("bin");
     std::fs::create_dir(&bin)?;
     write_executable(
         &bin.join("setpriv"),
         "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
     )?;
-    // The worker of thread A answers at once; the other waits until the signal stops it.
-    write_executable(
-        &bin.join("omp"),
-        r#"#!/bin/sh
-dir=
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
-    shift
-done
-trap 'exit 143' TERM INT HUP
-if ! jq -e '.threads[0].thread_key == "A"' "$dir.threads.json" >/dev/null; then
-    echo "$$" > "$dir.live"
-    while :; do sleep 0.02; done
-fi
-result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
-jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}]}}'
-"#,
-    )?;
+    write_executable(&bin.join("omp"), omp)?;
     let definitions = [
         "start_session",
         "wait_sessions",
@@ -1752,7 +1727,47 @@ jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"as
         )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = command.spawn()?;
+    Ok(command)
+}
+
+/// The end of a worker's omp in [`live_run`]: it reports every thread of its assignment done with
+/// nothing new, as its final answer.
+const ANSWER_DONE: &str = r#"result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
+jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}]}}'
+"#;
+
+/// The start of a worker's omp in [`live_run`]: it reads its session directory into `dir`.
+const READ_SESSION_DIR: &str = r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+"#;
+
+/// A termination signal marks only the sessions still running. A worker that ended with its final
+/// answer before the signal keeps that end: it is judged finished with status 0 and its done thread
+/// is handled, while the worker still running is marked terminated and counts no failure.
+#[test]
+fn a_termination_marks_only_the_workers_still_running() -> Result<()> {
+    let h = Harness::new("thread-termination-finished-worker")?;
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None)],
+            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
+        ),
+    )?;
+    // The worker of thread A answers at once; the other waits until the signal stops it.
+    let omp = format!(
+        r#"{READ_SESSION_DIR}trap 'exit 143' TERM INT HUP
+if ! jq -e '.threads[0].thread_key == "A"' "$dir.threads.json" >/dev/null; then
+    echo "$$" > "$dir.live"
+    while :; do sleep 0.02; done
+fi
+{ANSWER_DONE}"#
+    );
+    let child = live_run(&h, &omp)?.spawn()?;
     let sessions = h.root.join("data/agent-sessions");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !(sessions.join("trial-test.r1w1.ended").exists()
@@ -1786,6 +1801,52 @@ jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"as
     ensure!(state.pointer("/handled/A").is_some(), "{state}");
     ensure!(state.pointer("/handled/B").is_none(), "{state}");
     assert_eq!(field(&state, "/failed")?, &json!({}), "{state}");
+    Ok(())
+}
+
+/// Each session's requests and commits carry its own name in `CTX_SESSION`, and the runner's own
+/// requests carry the execution's: the marker move after a round's workers is the runner's, not
+/// the last worker's.
+#[test]
+fn the_runner_names_the_execution_and_each_session_its_own_name() -> Result<()> {
+    let h = Harness::new("thread-session-names")?;
+    let first = answer(
+        &[("w1", None)],
+        &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
+    );
+    h.put("pending", &first)?;
+    // The first round works the answer above; the next read finds nothing pending.
+    h.put("pending-answers", &json!([answer(&[], &[])]))?;
+    let omp = format!(
+        "{READ_SESSION_DIR}printf '%s %s\\n' \"${{dir##*/}}\" \"${{CTX_SESSION-}}\" >> \"$TEST_ROOT/omp-sessions\"\n{ANSWER_DONE}"
+    );
+    let out = live_run(&h, &omp)?.output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen = std::fs::read_to_string(h.root.join("omp-sessions"))?;
+    let mut seen: Vec<&str> = seen.lines().collect();
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        [
+            "trial-test.r1w1 trial-test.r1w1",
+            "trial-test.r1w2 trial-test.r1w2"
+        ]
+    );
+    let named = std::fs::read_to_string(h.root.join("ctx-sessions"))?;
+    ensure!(
+        named.contains("trial-test --json marker advance w1"),
+        "no marker advance: {named}"
+    );
+    ensure!(
+        named
+            .lines()
+            .all(|line| line.split(' ').next() == Some("trial-test")),
+        "a runner request carries a session's name: {named}"
+    );
     Ok(())
 }
 

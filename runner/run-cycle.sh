@@ -350,7 +350,10 @@ done
 # last write, names its session in the server's request log, and every record the session writes
 # is committed with a `Session:` trailer; ctx takes both from CTX_SESSION. Without it they would
 # carry omp's own session id or the user, and a request or a record could not be traced back to
-# the session that sent it, whose JSONL is under the execution's name.
+# the session that sent it, whose JSONL is under the execution's name. The runner's own requests
+# carry the execution's name; each session's, its own (start_session), which start_session sets in
+# the session's subshell alone.
+# shellcheck disable=SC2031
 export CTX_SESSION="$execution"
 
 # The server answers a cheap read, quickly, before anything else here runs. A copy that has
@@ -1059,8 +1062,8 @@ if [ -n "$retry_reason" ]; then
 	fi
 	session_dir="$CTX_DATA_DIR/agent-sessions/$execution-retry"
 	# The retry's requests, records and ledger lines carry its own transcript's name, so each
-	# traces back to the session that sent it: CTX_SESSION names them all.
-	export CTX_SESSION="$execution-retry"
+	# traces back to the session that sent it: start_session gives the session that name in
+	# CTX_SESSION, and pass_listed_windows writes its ledger lines under it.
 	mkdir -p "$session_dir"
 	# As for the first attempt: a capture an earlier attempt of this execution left beside the
 	# retry's directory is moved in before this session writes its own there.
