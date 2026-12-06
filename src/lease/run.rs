@@ -225,8 +225,9 @@ fn supervise(mut child: Child, lease: Option<&Lease>, signals: &Signals) -> Ende
 
 /// Stops the program whose lease went unrenewed too long, or that could not be waited for:
 /// SIGTERM, and SIGKILL to its whole process group once it has exited or its shutdown budget has
-/// passed. The budget leaves room before takeover even when supervision was delayed. Signals
-/// that arrive meanwhile are still passed on.
+/// passed. The budget leaves room before takeover even when supervision was delayed, and ends at
+/// once when a renewal during it finds another copy has taken the lease over. Signals that
+/// arrive meanwhile are still passed on.
 fn stop(
     child: &mut Child,
     pid: libc::pid_t,
@@ -239,6 +240,11 @@ fn stop(
     while matches!(child.try_wait(), Ok(None)) {
         let mut remaining = deadline.saturating_duration_since(Instant::now());
         if let Some(lease) = lease {
+            // A renewal refused during the grace means another copy holds the role now, so the
+            // program gets no more time to act beside it.
+            if lease.taken_over() {
+                break;
+            }
             let until_takeover = lease
                 .until_takeover()
                 .map(|left| left.saturating_sub(2 * POLL))
@@ -554,6 +560,100 @@ mod tests {
         ensure!(
             ended == Ok(true),
             "the grace was not shortened when a slow poll left one second before takeover: {ended:?}"
+        );
+        Ok(())
+    }
+
+    /// A program sent SIGTERM because its lease went unrenewed gets the shutdown grace, which a
+    /// TERM handler like run-cycle.sh's uses to write the ledger and move the marker. A renewal
+    /// that another copy's takeover refuses during that grace means the role is already the other
+    /// copy's, so the grace ends and the program is killed before its handler writes. Control:
+    /// with the lease still this copy's, the handler finishes its write.
+    #[test]
+    fn a_takeover_found_during_the_grace_ends_it() -> Result<()> {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        use anyhow::Context as _;
+
+        use crate::lease::{Clock, Held, Lease, State};
+
+        let mut wrote = Vec::new();
+        for taken_over in [false, true] {
+            let held = Arc::new(Held::new(
+                "test-leases",
+                "ingest",
+                "holder",
+                Clock::system(),
+            )?);
+            held.set(State {
+                generation: 1,
+                renewed_at: chrono::Utc::now() - chrono::Duration::seconds(88),
+                lost: None,
+                released: false,
+            })?;
+            let mut child = Command::new("sh")
+                .args([
+                    "-c",
+                    "trap 'echo term; sleep 2; echo ledger-write; exit 0' TERM; echo ready; while :; do sleep 0.1; done",
+                ])
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()?;
+            let pid = super::child_pid(&child);
+            let stdout = child
+                .stdout
+                .take()
+                .context("the child's stdout is absent")?;
+            let (observed, observations) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let _ = observed.send(line);
+                }
+            });
+            let ready = observations.recv_timeout(Duration::from_secs(2));
+            let supervised = Arc::clone(&held);
+            let supervisor = std::thread::spawn(move || -> Result<()> {
+                let signals = Signals::block()?;
+                let lease = Lease {
+                    held: supervised,
+                    renewal: None,
+                };
+                let _ = super::supervise(child, Some(&lease), &signals);
+                lease.forsake();
+                Ok(())
+            });
+            let terminated = observations.recv_timeout(Duration::from_secs(3));
+            if taken_over {
+                held.state()?.lost = Some("it was taken over (test)".to_owned());
+            }
+            let written = matches!(
+                observations.recv_timeout(Duration::from_secs(4)),
+                Ok(Ok(line)) if line == "ledger-write"
+            );
+            super::kill_group(pid);
+            supervisor
+                .join()
+                .map_err(|_| anyhow::anyhow!("the supervisor panicked"))??;
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("the child observer panicked"))?;
+            anyhow::ensure!(
+                matches!(&ready, Ok(Ok(line)) if line == "ready"),
+                "the child was not ready: {ready:?}"
+            );
+            anyhow::ensure!(
+                matches!(&terminated, Ok(Ok(line)) if line == "term"),
+                "the child was not sent SIGTERM at renewal age 88 s: {terminated:?}"
+            );
+            wrote.push(written);
+        }
+        anyhow::ensure!(
+            wrote == [true, false],
+            "(held, taken over during the grace): the TERM handler's write {wrote:?}, not [true, false]"
         );
         Ok(())
     }

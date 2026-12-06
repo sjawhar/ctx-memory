@@ -1363,9 +1363,9 @@ check_session_marker() {
 # disposition that names either a path of a record path's shape (record_path_re) or one of
 # disposition_reasons, in a window of a window id's shape (window_id_re). The
 # entries that name one window are read as that window's one list of dispositions, in order, and
-# a pointer named twice, in one entry or across them, keeps the first disposition that names it:
-# each later naming is left out, with one line on standard error, `run-cycle: window <id>: pointer
-# named twice: <pointer>`. A missing or malformed line answers {"windows":[]}.
+# a pointer may be named in more than one of them; first_dispositions keeps only its first, once
+# drop_missing_records has left out what names no record. A missing or malformed line answers
+# {"windows":[]}.
 window_result() {
 	result_message="$(last_model_message "$1.events.json")" || result_message=null
 	result_line="$(last_answer_line "$result_message")" || result_line=
@@ -1376,32 +1376,20 @@ window_result() {
 		return 0
 		;;
 	esac
-	reported_windows="$({
+	{
 		printf '%s\n' "$2"
 		printf '%s\n' "${result_line#window-result }"
 	} | jq -cs --arg record_path_re "$record_path_re" --argjson reasons "$disposition_reasons" \
 		--arg window_id_re "$window_id_re" '
 		def record_path: type == "string" and test($record_path_re);
 		def reason: type == "string" and IN($reasons[]);
-		# One window, its pointers each kept in the first of its dispositions that names it, and
-		# each later naming of a pointer as {window, pointer} in `repeated`.
-		def first_dispositions:
-			.window as $window
-			| reduce .dispositions[] as $disposition ({seen: {}, dispositions: [], repeated: []};
-				(reduce $disposition.pointers[] as $pointer ({seen: .seen, pointers: [], repeated: .repeated};
-					if .seen | has($pointer) then .repeated += [{window: $window, pointer: $pointer}]
-					else .seen[$pointer] = true | .pointers += [$pointer] end)) as $named
-				| .seen = $named.seen | .repeated = $named.repeated
-				| if ($named.pointers | length) > 0 then .dispositions += [$disposition + {pointers: $named.pointers}]
-					else . end)
-			| {window: $window, dispositions, repeated};
 		.[0] as $pending | .[1:]
 		|
 		([$pending.data.windows[]? | objects
 			| select(.window | type == "string" and test($window_id_re))
 			| {key: .window, value: [.listed_pointers[]? | strings]}] | from_entries) as $listed
 		| if length != 1 then {windows: []} else .[0] end
-		| [[.windows[]? | objects
+		| {windows: [[.windows[]? | objects
 			| .window as $window
 			| select(($window | type) == "string" and ($listed | has($window)))
 			| $listed[$window] as $allowed
@@ -1412,13 +1400,32 @@ window_result() {
 					+ {pointers: [.pointers[]? | strings | select(IN($allowed[]))]}
 				| select(.pointers | length > 0)]}]
 			| group_by(.window)[]
-			| {window: .[0].window, dispositions: map(.dispositions[])}
-			| first_dispositions] as $windows
-		| {windows: [$windows[] | {window, dispositions}], repeated: [$windows[].repeated[]]}' 2>/dev/null)" ||
-		reported_windows='{"windows":[],"repeated":[]}'
-	printf '%s' "$reported_windows" |
+			| {window: .[0].window, dispositions: map(.dispositions[])}]}' 2>/dev/null ||
+		printf '%s\n' '{"windows":[]}'
+}
+
+# Result $1, in window_result's shape, with each pointer only in the first of its window's
+# dispositions that names it: each later naming is left out, with one line on standard error,
+# `run-cycle: window <id>: pointer named twice: <pointer>`. It runs after drop_missing_records, so
+# a first naming whose record the server does not hold leaves the pointer to a later one.
+first_dispositions() {
+	kept_windows="$(printf '%s' "$1" | jq -c '
+		def first_dispositions:
+			.window as $window
+			| reduce .dispositions[] as $disposition ({seen: {}, dispositions: [], repeated: []};
+				(reduce $disposition.pointers[] as $pointer ({seen: .seen, pointers: [], repeated: .repeated};
+					if .seen | has($pointer) then .repeated += [{window: $window, pointer: $pointer}]
+					else .seen[$pointer] = true | .pointers += [$pointer] end)) as $named
+				| .seen = $named.seen | .repeated = $named.repeated
+				| if ($named.pointers | length) > 0 then .dispositions += [$disposition + {pointers: $named.pointers}]
+					else . end)
+			| {window: $window, dispositions, repeated};
+		[.windows[] | first_dispositions] as $windows
+		| {windows: [$windows[] | {window, dispositions}], repeated: [$windows[].repeated[]]}')" ||
+		kept_windows='{"windows":[],"repeated":[]}'
+	printf '%s' "$kept_windows" |
 		jq -r '.repeated[] | "run-cycle: window \(.window): pointer named twice: \(.pointer)"' >&2
-	printf '%s' "$reported_windows" | jq -c '{windows}'
+	printf '%s' "$kept_windows" | jq -c '{windows}'
 }
 
 # Result $1, in window_result's shape, without each disposition whose record the server does not
@@ -1436,10 +1443,10 @@ drop_missing_records() {
 }
 
 # Appends to the ledger the lines of result $3 (window_result's shape, less what
-# drop_missing_records left out), one for each pointer of each disposition, as session $2
-# reported them in mode $1, `windows` or `threads`, with each window's lines in one write to its
-# own file. `at` is when the runner writes the line. It refuses before it writes anything when
-# the session's user can write the ledger directory.
+# drop_missing_records and first_dispositions left out), one for each pointer of each
+# disposition, as session $2 reported them in mode $1, `windows` or `threads`, with each window's
+# lines in one write to its own file. `at` is when the runner writes the line. It refuses before
+# it writes anything when the session's user can write the ledger directory.
 write_dispositions() {
 	if as_agent_user /usr/bin/test -w "$ledger_dir"; then
 		refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
@@ -1571,6 +1578,7 @@ pass_listed_windows() {
 	if [ "$status" -eq 0 ]; then
 		result="$(window_result "$session_dir" "$pending")" || result='{"windows":[]}'
 		result="$(drop_missing_records "$result")" || result='{"windows":[]}'
+		result="$(first_dispositions "$result")" || result='{"windows":[]}'
 	fi
 	if ! write_dispositions windows "$CTX_SESSION" "$result"; then
 		echo "run-cycle: could not write the disposition ledger under $ledger_dir" >&2
