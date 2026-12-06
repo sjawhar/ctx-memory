@@ -159,6 +159,7 @@ start_session() {
         : > "$session_dir.terminated"
     fi
     date +%s > "$session_dir.ended"
+    if [ -f "$TEST_ROOT/after-session" ]; then sh "$TEST_ROOT/after-session" "$session_dir" "$answer"; fi
     if [ "$(printf '%s' "$answer" | jq -r '.moves_marker // false')" = true ]; then
         printf '%s\n' '{"data":{"marker":{"window":"w9"}}}' > "$TEST_ROOT/marker"
     fi
@@ -1522,6 +1523,94 @@ fn session_cost_is_exact_only_when_every_assistant_turn_reports_usage() -> Resul
                 expected.as_f64()
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_configured_cycle_log_adds_a_real_commit_for_a_changed_round_but_not_two_reconciled_replays(
+) -> Result<()> {
+    let h = Harness::new("thread-replay-real-commits")?;
+    let tree = h.root.join("graph");
+    std::fs::create_dir_all(tree.join("decisions"))?;
+    std::fs::create_dir_all(tree.join("metrics"))?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&tree)
+            .args([
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=example@example.com",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&["init", "--initial-branch=main"])?;
+    std::fs::write(
+        tree.join("rules.md"),
+        "---\ntype: rules\ncycle_log: metrics/cycles.md\n---\n",
+    )?;
+    std::fs::write(tree.join("decisions/x.md"), "original record\n")?;
+    git(&["add", "rules.md", "decisions/x.md"])?;
+    git(&["commit", "-m", "initial graph"])?;
+    let before = git(&["rev-parse", "HEAD"])?;
+    std::fs::write(
+        h.root.join("after-session"),
+        r#"#!/bin/sh
+set -eu
+tree="$TEST_ROOT/graph"
+if [ -f "$1.round.json" ]; then
+    jq -e '.cycle_log != null' "$1.round.json" >/dev/null || exit 0
+    printf '%s\n' 'round entry' >> "$tree/metrics/cycles.md"
+    git -C "$tree" add metrics/cycles.md
+    git -C "$tree" -c user.name=Example -c user.email=example@example.com commit -qm 'cycle entry'
+elif printf '%s' "$2" | jq -e '(.written//[])|length>0' >/dev/null; then
+    printf '%s\n' 'updated record' > "$tree/decisions/x.md"
+    git -C "$tree" add decisions/x.md
+    git -C "$tree" -c user.name=Example -c user.email=example@example.com commit -qm 'update record'
+fi
+"#,
+    )?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    h.put("rules", &json!({"data":{"cycle_log":"metrics/cycles.md"}}))?;
+    h.put("answers", &json!([{"written":["decisions/x.md"]},{}]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reconciled = git(&["rev-parse", "HEAD"])?;
+    assert_ne!(reconciled, before);
+    assert_eq!(
+        git(&["rev-list", "--count", &format!("{before}..{reconciled}")])?,
+        "2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("metrics/cycles.md"))?,
+        "round entry\n"
+    );
+    for round in 2..=3 {
+        h.put("starts", &json!(0))?;
+        h.put("answers", &json!([{}]))?;
+        let out=h.run(&format!("replay_mode=true; thread_state=$(printf '%s' \"$thread_state\" | jq -c '.handled={{}}'); run_thread_round {round}"))?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"])?, reconciled);
     }
     Ok(())
 }
