@@ -825,11 +825,9 @@ fn report_batch(
             let payload =
                 json!({ "paths": paths, "commit": committed.commit, "changes": committed.changes });
             output::emit(sink, json, "record put", &payload, |_, out| {
+                let commit = output::printable(&committed.commit);
                 for path in paths {
-                    let (commit, path) = (
-                        output::printable(&committed.commit),
-                        output::printable(path),
-                    );
+                    let path = output::printable(path);
                     writeln!(out, "{commit} {path}")?;
                 }
                 Ok(())

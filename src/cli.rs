@@ -1299,7 +1299,6 @@ fn context_scope<'a>(
         .or_else(|| record.map(Scope::Record))
 }
 
-/// Runs the context source locally for the selected scope.
 fn run_context(
     run: &mut Run<'_, '_>,
     scope: Scope<&str>,

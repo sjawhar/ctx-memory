@@ -823,7 +823,7 @@ impl Store {
     pub fn thread_records(&self, key: &str) -> Result<Vec<Record>> {
         let mut statement = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT json FROM record AS newest
              WHERE thread_key = ?1
                AND rowid = (

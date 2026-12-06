@@ -371,7 +371,6 @@ fn prepare_record(
     Ok(Some(cited.prepared(Scope::Record(path), found, limits)))
 }
 
-/// The seconds one call may take: the tree's `timeout_secs`, at most what the caller has left.
 fn seconds(config: &ContextSourceConfig, limits: Limits) -> u64 {
     config
         .timeout_secs
@@ -380,8 +379,6 @@ fn seconds(config: &ContextSourceConfig, limits: Limits) -> u64 {
         .min(TOTAL_SECONDS)
 }
 
-/// What the context of a thread or a record reads beside the tree: the stored messages the
-/// eligibility rule keeps and the records that cite them.
 struct Cited {
     config: ContextSourceConfig,
     pattern: Option<Regex>,
@@ -392,7 +389,6 @@ struct Cited {
 }
 
 impl Cited {
-    /// `None` when the tree has no context source.
     fn load(context: &crate::context::Context) -> Result<Option<Self>> {
         let Some(config) = context.config.context_source.clone() else {
             return Ok(None);
@@ -417,7 +413,6 @@ impl Cited {
         }))
     }
 
-    /// Scans the messages of the thread `key` that the eligibility rule keeps.
     fn thread(&self, found: &mut Found, key: &str) -> Result<()> {
         for record in self.store.thread_records(key)? {
             if self.eligibility.admits(&record) {
@@ -436,8 +431,6 @@ impl Cited {
         Ok(())
     }
 
-    /// Scans a record's text, and names the web address of each GitHub item it cites that is
-    /// under a link prefix.
     fn document(&self, found: &mut Found, document: &Doc) {
         let prefixes = &self.config.link_prefixes;
         found.scan(&document.raw, self.pattern.as_ref(), prefixes);
