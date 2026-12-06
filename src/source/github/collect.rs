@@ -50,11 +50,11 @@ impl Collected {
         }
     }
 
-    /// Ends the read of `stream`: while its item facts cannot be read, it holds `held`, the
-    /// cursor it was given; under the rule (`ruled`), a stream that stopped leaves unread the
-    /// facts of every item it did not list, however many those are.
-    fn finish(mut self, held: Option<&str>, ruled: bool, stream: &str) -> Self {
-        if let Some(cursor) = held {
+    /// Ends the read of `stream`: while its item facts cannot be read, it holds `held_cursor`,
+    /// the cursor it was given; under the rule (`ruled`), a stream that stopped leaves unread
+    /// the facts of every item it did not list, however many those are.
+    fn finish(mut self, held_cursor: Option<&str>, ruled: bool, stream: &str) -> Self {
+        if let Some(cursor) = held_cursor {
             cursor.clone_into(&mut self.cursor);
         }
         if let Some(reason) = self
@@ -89,7 +89,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let base = api_base();
     let mut collected = Collected::new(rfc3339(window_end));
     let ruled = !matches!(facts, Facts::Off);
-    let held = matches!(facts, Facts::Held).then(|| given_cursor(input_cursor, &position));
+    let held_cursor = matches!(facts, Facts::Held).then(|| given_cursor(input_cursor, &position));
 
     // Phase one: the issues feed carries both issues and pull requests, the oldest change first.
     // It stops early when the budget is no more than its open issues' own follow-ups will cost,
@@ -166,7 +166,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             stop,
             &stream,
         );
-        return Ok(collected.finish(held.as_deref(), ruled, &stream));
+        return Ok(collected.finish(held_cursor.as_deref(), ruled, &stream));
     }
 
     // Phase three: the default branch's commits, once every issue is stored.
@@ -188,7 +188,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         &stream,
         window_end,
     );
-    Ok(collected.finish(held.as_deref(), ruled, &stream))
+    Ok(collected.finish(held_cursor.as_deref(), ruled, &stream))
 }
 
 /// Ends a stream once its commits are read, or the run stopped in them.
