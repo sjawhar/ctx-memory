@@ -38,7 +38,7 @@ use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
 use collect::{
-    collect_repo, follow_items, FactsBudget, FactsRun, Followed, Governor, Reader, Stop,
+    collect_repo, follow_items, Facts, FactsBudget, FactsRun, Followed, Governor, Reader, Stop,
 };
 pub use collect::{RequestLine, RequestTo, RequestVerdict};
 use cursor_state::{Position, State};
@@ -410,13 +410,15 @@ fn list_repositories<C: GithubApi + ?Sized>(
 /// What the run's fact reads start from under the eligibility rule: the watch list the last
 /// run left, which brings back each pull request still waiting on the person, and the run's
 /// budget of fact queries. Without the rule nothing is read and `watch.json` is never written.
+/// A watch list that cannot be read is kept as it is, with a warning, and the run holds the
+/// cursor of each stream it reads ([`Facts::Held`]).
 fn facts_run<'a>(
     rule: Option<&'a SourceRule>,
     request: &FetchRequest,
     sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<Option<FactsRun<'a>>> {
+) -> Result<Facts<'a>> {
     let Some(rule) = rule else {
-        return Ok(None);
+        return Ok(Facts::Off);
     };
     let (watch, warning) = Watch::load(&request.state_dir);
     if let Some(message) = warning {
@@ -426,9 +428,9 @@ fn facts_run<'a>(
                 "GitHub facts unread: item count unknown; reason=unread-watch-list; {message}"
             ),
         })?;
-        return Ok(None);
+        return Ok(Facts::Held);
     }
-    Ok(Some(FactsRun {
+    Ok(Facts::Read(FactsRun {
         rule,
         budget: FactsBudget(rule.facts_query_budget),
         watch,
@@ -479,7 +481,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     // would read the other installations from their first repository on every run. A point in
     // an installation that did not answer this run is kept for the run that reads it.
     let previous = state.first.take();
-    let start = starting_repository(&repos, facts.as_ref(), previous.as_deref());
+    let start = starting_repository(&repos, facts.run().map(|run| &*run), previous.as_deref());
     // A start at a repository the deployment excludes is no start: that repository is not read.
     let unplanned = previous.filter(|first| !streams.contains(first) && !withheld.contains(first));
     let mut first_stopped = None;
@@ -494,7 +496,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
                 *installation,
                 head.clone(),
                 request,
-                facts.as_mut(),
+                facts.run(),
                 repo,
                 &mut governor,
                 api,
@@ -515,13 +517,17 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
                 repo,
                 request,
                 &exclusion,
-                facts.as_mut(),
+                &mut facts,
                 &mut governor,
                 api,
             )
         });
         match &collected {
-            Ok(collected) if collected.stop.is_none() && collected.held == 0 => {
+            Ok(collected)
+                if collected.stop.is_none()
+                    && collected.held == 0
+                    && !matches!(facts, Facts::Held) =>
+            {
                 state.settle(&stream, &collected.cursor);
             }
             Ok(collected) => {
@@ -548,7 +554,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         // repository the app no longer reads.
         state.retain(&streams);
     }
-    if let Some(facts) = facts {
+    if let Facts::Read(facts) = facts {
         facts.finish(
             (!any_throttled).then_some(streams.as_slice()),
             &request.state_dir,

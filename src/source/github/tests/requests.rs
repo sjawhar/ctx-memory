@@ -720,6 +720,54 @@ fn a_later_watched_request_is_reached_while_earlier_requests_stay_open() -> Resu
 }
 
 #[test]
+fn an_item_listed_while_the_watch_file_is_unreadable_is_read_once_it_is_readable() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(61)]);
+    feed_since(&fake, WINDOW_END, Vec::new());
+    knows(
+        &fake,
+        61,
+        fact_pull(
+            61,
+            "OPEN",
+            vec![to_person(false)],
+            vec![asked(&actor("User", "ada"))],
+        ),
+        None,
+    );
+    let first = first_request()?;
+    std::fs::create_dir_all(&first.state_dir)?;
+    let path = first.state_dir.join("watch.json");
+    std::fs::write(&path, b"{unreadable")?;
+    let unread = run(&fake, &first, &ruled(60))?;
+    assert!(labelled(&unread, "review-request").is_empty());
+    assert!(
+        unread.warnings.iter().any(|warning| warning
+            .message
+            .contains("GitHub facts unread: item count unknown; reason=unread-watch-list")),
+        "{:?}",
+        unread.warnings
+    );
+    assert_eq!(
+        cursor_of(&unread, &stream_id(&tasks()))?.as_deref(),
+        Some(CURSOR),
+        "the stream holds its cursor"
+    );
+
+    std::fs::remove_file(&path)?;
+    let readable = run(&fake, &next_request(&first, &unread)?, &ruled(60))?;
+    let requests = labelled(&readable, "review-request");
+    assert_eq!(requests.len(), 1, "{:?}", readable.warnings);
+    assert!(
+        requests
+            .iter()
+            .all(|record| record.pointer.starts_with("github:example-org/tasks#61/")),
+        "{requests:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn an_unreadable_watch_file_is_preserved_and_disables_fact_reads() -> Result<()> {
     let fake = fake();
     feed(&fake, vec![rest_pull(58)]);

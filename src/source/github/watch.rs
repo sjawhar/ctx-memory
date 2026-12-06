@@ -34,7 +34,7 @@ impl Watch {
             Err(error) => (
                 Self::default(),
                 Some(format!(
-                    "{} could not be read; its contents are preserved and no item facts are read this run: {error:#}",
+                    "{} could not be read; its contents are preserved, no item facts are read this run, and each stream read holds its cursor for the next fetch: {error:#}",
                     dir.join(WATCH_FILE).display()
                 )),
             ),

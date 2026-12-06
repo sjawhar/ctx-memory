@@ -44,13 +44,14 @@ pub(super) struct Collected {
 /// (`github:<owner>/<repo>@…`) — is not read at all: the fetch would drop all of it, and a
 /// repository whose agents commit thousands of times an hour would spend the run's budget on
 /// it. Under the eligibility rule (`facts`) no commit is read either, since the rule drops
-/// every one, and the facts of each issue listed are read ([`follow_items`]).
+/// every one, and the facts of each issue listed are read ([`follow_items`]); while they
+/// cannot be ([`Facts::Held`]), the stream holds the cursor it was given.
 pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     installation: u64,
     repo: &Repo,
     request: &FetchRequest,
     exclusion: &Exclusion,
-    facts: Option<&mut FactsRun<'_>>,
+    facts: &mut Facts<'_>,
     governor: &mut Governor,
     api: &C,
 ) -> Result<Collected> {
@@ -65,6 +66,13 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         held: 0,
         cursor: rfc3339(window_end),
         stop: None,
+    };
+    let held = matches!(facts, Facts::Held).then(|| given_cursor(input_cursor, &position));
+    let hold = |mut collected: Collected| {
+        if let Some(cursor) = &held {
+            collected.cursor.clone_from(cursor);
+        }
+        collected
     };
     let mut reader = Reader {
         api,
@@ -117,7 +125,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     }
     // Under the eligibility rule, the facts of each issue listed, and of each the watch list
     // holds, become review-request and assigned records.
-    if let Some(facts) = facts {
+    if let Facts::Read(facts) = facts {
         let numbers: Vec<u64> = issues
             .iter()
             .filter_map(|item| item.get("number").and_then(Value::as_u64))
@@ -136,7 +144,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             .filter_map(feed_key)
             .rfind(|(time, _)| *time <= window_end)
             .map(|(time, number)| (time, Some(number)));
-        return Ok(stopped(
+        return Ok(hold(stopped(
             collected,
             &position,
             resume,
@@ -144,7 +152,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             input_cursor,
             stop,
             &stream,
-        ));
+        )));
     }
 
     // Phase three: the default branch's commits, once every issue is stored.
@@ -157,7 +165,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     for item in &commits.items {
         push_built(&mut collected, commit_built(item, repo, window_end));
     }
-    Ok(after_commits(
+    Ok(hold(after_commits(
         collected,
         &position,
         commits,
@@ -165,7 +173,28 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         input_cursor,
         &stream,
         window_end,
-    ))
+    )))
+}
+
+/// What the run does about item facts under the eligibility rule.
+pub(super) enum Facts<'a> {
+    /// The rule is off: no fact is read and no watch list is kept.
+    Off,
+    /// The watch list cannot be read: no fact is read, the list stays as it is, and each
+    /// stream read holds the cursor it was given, so the items it lists are listed again, and
+    /// their facts read, once the list can be read.
+    Held,
+    Read(FactsRun<'a>),
+}
+
+impl<'a> Facts<'a> {
+    /// The fact reads, when the run reads facts.
+    pub(super) fn run(&mut self) -> Option<&mut FactsRun<'a>> {
+        match self {
+            Self::Read(run) => Some(run),
+            Self::Off | Self::Held => None,
+        }
+    }
 }
 
 /// What one run's fact reads carry from repository to repository under the eligibility rule:
@@ -990,11 +1019,17 @@ fn stopped(
             .warnings
             .push(stop.warning(stream, Some(&next.describe())));
     } else {
-        collected.cursor = input_cursor.map_or_else(|| rfc3339(position.stored), str::to_owned);
+        collected.cursor = given_cursor(input_cursor, position);
         collected.warnings.push(stop.warning(stream, None));
     }
     collected.stop = Some(stop);
     collected
+}
+
+/// The cursor a stream holds: the one the run was given, or for a stream read the first time,
+/// the time it reads from.
+fn given_cursor(input_cursor: Option<&str>, position: &Position) -> String {
+    input_cursor.map_or_else(|| rfc3339(position.stored), str::to_owned)
 }
 
 /// What the commits phase read: the commits, the head they belong to, why it stopped, where
