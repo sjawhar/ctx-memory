@@ -303,6 +303,42 @@ fn a_direct_message_is_labelled_with_the_other_persons_name() -> Result<()> {
 }
 
 #[test]
+fn a_sent_direct_message_keeps_its_author_and_the_other_persons_label() -> Result<()> {
+    let root = scratch("sent-direct-message")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let mut api = direct_message_api(&sent);
+    api.histories.insert(
+        "D0DIRECT01".to_owned(),
+        vec![json!({"ts": sent, "user": "U0EXAMPLE9", "text": "the engine is ready"})],
+    );
+    api.users.insert(
+        "U0EXAMPLE9".to_owned(),
+        Some(json!({"profile": {"display_name": "example-person"}})),
+    );
+    let mut request = fetch_request(&root, end, vec!["D0DIRECT01".to_owned()], Vec::new());
+    with_direct_messages(&mut request)?;
+    let fetched = fetch_messages(&request, &api)?;
+    let (result, resolved) = resolve_with_config(
+        &api,
+        json!({"workspace": "example-org", "direct_messages": true}),
+        &format!("slack:D0DIRECT01/{sent}"),
+    )?;
+    result?;
+    std::fs::remove_dir_all(root)?;
+    for messages in [&fetched, &resolved] {
+        let stored = records(messages);
+        let [record] = stored.as_slice() else {
+            bail!("expected the sent message: {messages:?}");
+        };
+        assert_eq!(record.label.as_deref(), Some("@Ada Lovelace"));
+        assert_eq!(record.author.as_deref(), Some("example-person"));
+        assert_eq!(record.author_id.as_deref(), Some("U0EXAMPLE9"));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_missing_scope_answer_names_the_scopes_and_the_login() -> Result<()> {
     let api = FakeSlackApi {
         list_error: Some("missing_scope".to_owned()),
