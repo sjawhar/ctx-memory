@@ -266,15 +266,25 @@ pub(super) fn review_request_built(
             event,
             *at,
             format!(
-                "Ready for @{person}'s review at {}: not a draft, every required check passed, approved on this head by {}, and no other code owner's review is pending.",
-                item.head.as_deref().map_or("", |head| head.get(..12).unwrap_or(head)),
-                approvers.join(", ")
+                concat!(
+                    "Ready for @{person}'s review at {head}: not a draft, every required check ",
+                    "passed, approved on this head by {approvers}, and no other code owner's ",
+                    "review is pending."
+                ),
+                person = person,
+                head = item
+                    .head
+                    .as_deref()
+                    .map_or("", |head| head.get(..12).unwrap_or(head)),
+                approvers = approvers.join(", ")
             ),
             RequestKind::Ready,
         ),
-        Kind::Waiting { .. } | Kind::NotEligible(_) | Kind::NoRequestEvent | Kind::UnreadFacts | Kind::None => {
-            return Built::Skip
-        }
+        Kind::Waiting { .. }
+        | Kind::NotEligible(_)
+        | Kind::NoRequestEvent
+        | Kind::UnreadFacts
+        | Kind::None => return Built::Skip,
     };
     if ts > window_end {
         return Built::Skip;

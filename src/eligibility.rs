@@ -308,7 +308,10 @@ impl Eligibility {
             if rule == NotificationRule::EligibleOnly {
                 let [named] = people.as_slice() else {
                     bail!(
-                        "source {}: github_notification_rule = \"eligible-only\" needs exactly one github source with person_login",
+                        concat!(
+                            "source {}: github_notification_rule = \"eligible-only\" needs ",
+                            "exactly one github source with person_login"
+                        ),
                         source.id
                     );
                 };
@@ -430,7 +433,14 @@ impl Eligibility {
             )
         {
             if !present.contains(pointer) {
-                bail!("UNKNOWN: window {} has no source record for {pointer}; eligibility cannot be established", window.id);
+                bail!(
+                    concat!(
+                        "UNKNOWN: window {} has no source record for {}; eligibility cannot be ",
+                        "established"
+                    ),
+                    window.id,
+                    pointer
+                );
             }
         }
         let dropped: BTreeSet<String> = records

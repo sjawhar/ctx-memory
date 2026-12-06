@@ -281,8 +281,11 @@ fn warn_hidden_reviewers(followed: &mut Followed, stream: &str, item: &ItemFacts
         .count();
     if hidden > 0 {
         followed.warnings.push(format!(
-            "{stream}#{}: GitHub returned {hidden} pending review request(s) with a hidden reviewer",
-            item.number
+            concat!(
+                "{}#{}: GitHub returned {} pending review request(s) with a hidden ",
+                "reviewer"
+            ),
+            stream, item.number, hidden
         ));
     }
 }

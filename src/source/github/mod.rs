@@ -391,7 +391,11 @@ fn list_repositories<C: GithubApi + ?Sized>(
             listed.any_throttled = true;
             let gap = Unread::new(None, UnreadReason::UnreadRepositoryListing, None);
             listed.warnings.push(gap.warning(&format!(
-                "; installation {installation}: GitHub refused its repository listing to protect its rate limit; its repositories are read by the next fetch"
+                concat!(
+                    "; installation {}: GitHub refused its repository listing to protect its ",
+                    "rate limit; its repositories are read by the next fetch"
+                ),
+                installation
             )));
             listed.unread.push(gap);
             continue;
@@ -420,7 +424,8 @@ fn list_repositories<C: GithubApi + ?Sized>(
     for (installation, count) in unidentified {
         let gap = Unread::new(None, UnreadReason::MissingRepositoryId, None);
         listed.warnings.push(gap.warning(&format!(
-            "; installation {installation}: GitHub listed {count} repository entr{} without an id; {} not read",
+            "; installation {installation}: GitHub listed {count} repository entr{} without an \
+             id; {} not read",
             if count == 1 { "y" } else { "ies" },
             if count == 1 { "it is" } else { "they are" }
         )));
@@ -450,8 +455,13 @@ fn facts_run<'a>(
             sink(Message::Warning {
                 stream: None,
                 message: gap.warning(&format!(
-                    "; {} could not be read; its contents are preserved, no item facts are read this run, and each stream read holds its cursor for the next fetch: {error:#}",
-                    request.state_dir.join(watch::WATCH_FILE).display()
+                    concat!(
+                        "; {} could not be read; its contents are preserved, no item facts are ",
+                        "read this run, and each stream read holds its cursor for the next ",
+                        "fetch: {:#}"
+                    ),
+                    request.state_dir.join(watch::WATCH_FILE).display(),
+                    error
                 )),
             })?;
             log(Event::FactsUnread(gap));
