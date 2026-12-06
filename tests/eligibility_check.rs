@@ -68,7 +68,10 @@ fn messages(with_ready: bool) -> Vec<Message> {
             "Bot",
             "Ready for @example-person's review",
             json!({"kind": "ready", "actor": "example-implementer[bot]", "actor_type": "Bot",
-                "requested": "example-person", "as_code_owner": true, "head": null}),
+                "requested": "example-person", "as_code_owner": true, "head": "head",
+                "code_owner_required": true,
+                "review_requests": [{"reviewer":"example-person","team":false,"as_code_owner":true}],
+                "reviews": [{"author":"example-reviewer[bot]","state":"APPROVED","commit":"head"}]}),
         ));
     }
     messages
@@ -501,6 +504,132 @@ fn the_driver_runs_with_only_bash_and_coreutils() -> Result<()> {
         "{}{}",
         stdout(&output),
         String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
+    let fixture = Fixture::new("fill-exhausted", true)?;
+    let log = fixture.path("calls");
+    let fake = fake_ctx(
+        &fixture.root,
+        &log,
+        "printf '%s\\n' 'GraphQL fact budget ran out' >&2",
+    )?;
+    let output = fixture.driver(&fake, &["--fill-runs", "2"], None)?;
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stdout(&output).contains("UNKNOWN:"), "{}", stdout(&output));
+    assert!(std::fs::read_to_string(fixture.path("out/report.txt"))?.starts_with("UNKNOWN:"));
+    let calls = logged(&log)?;
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls.iter().all(|call| call.contains(" fetch ")),
+        "{calls:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_delta_pointer_without_a_record_is_unknown_and_pending_refuses_it() -> Result<()> {
+    let fixture = Fixture::new("missing-record", true)?;
+    let path = fixture
+        .path("share/windows")
+        .join(WINDOW)
+        .join("records.jsonl");
+    let records = std::fs::read_to_string(&path)?;
+    std::fs::write(
+        &path,
+        records
+            .lines()
+            .filter(|line| !line.contains(PERSON_COMMENT))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )?;
+    let command = |args: &[&str]| -> Result<Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(fixture.path("tree"))
+            .args(args)
+            .env("CTX_DATA_DIR", fixture.path("share"))
+            .env("CTX_STATE_DIR", fixture.path("state"))
+            .env_remove("CTX_EXCLUDE")
+            .output()?)
+    };
+    let rows = command(&["--json", "eligible", "--window", WINDOW])?;
+    let answer: Value = serde_json::from_slice(&rows.stdout)?;
+    let missing = answer
+        .pointer("/data/windows/0/messages")
+        .and_then(Value::as_array)
+        .context("eligible rows")?
+        .iter()
+        .find(|row| row["pointer"] == PERSON_COMMENT)
+        .context("missing pointer row")?;
+    assert_eq!(missing["verdict"], "unknown");
+    assert_eq!(missing["reason"], "missing-record");
+    let checked = fixture.check(&[])?;
+    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
+    assert!(
+        stdout(&checked).starts_with("UNKNOWN:"),
+        "{}",
+        stdout(&checked)
+    );
+    let pending = command(&["pending"])?;
+    assert!(!pending.status.success(), "{}", stdout(&pending));
+    assert!(
+        format!(
+            "{}{}",
+            stdout(&pending),
+            String::from_utf8_lossy(&pending.stderr)
+        )
+        .contains(PERSON_COMMENT),
+        "{pending:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> Result<()> {
+    let fixture = Fixture::new("delta-write-filter", false)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .arg("--memory")
+        .arg(fixture.path("tree"))
+        .args([
+            "--json",
+            "--content-net",
+            "delta",
+            "--window",
+            WINDOW,
+            "--write",
+        ])
+        .env("CTX_DATA_DIR", fixture.path("share"))
+        .env("CTX_STATE_DIR", fixture.path("state"))
+        .env_remove("CTX_EXCLUDE")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout)?;
+    let printed = answer
+        .pointer("/data/new_messages")
+        .and_then(Value::as_array)
+        .context("printed messages")?;
+    assert_eq!(printed.len(), 2, "{printed:?}");
+    assert!(printed
+        .iter()
+        .all(|message| message["pointer"] != PLAIN_BOT_COMMENT));
+    let stored: Value = serde_json::from_slice(&std::fs::read(
+        fixture
+            .path("share/windows")
+            .join(WINDOW)
+            .join("delta.json"),
+    )?)?;
+    assert_eq!(
+        stored
+            .get("new_messages")
+            .and_then(Value::as_array)
+            .context("stored messages")?
+            .len(),
+        4
     );
     Ok(())
 }

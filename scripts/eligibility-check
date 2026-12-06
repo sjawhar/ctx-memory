@@ -151,7 +151,12 @@ if [ "$fill" -eq 1 ]; then
 			exit 1
 		fi
 		[[ "$text" == *"GraphQL fact budget ran out"* ]] || break
-		[ "$run" -lt "$fill_runs" ] || break
+		if [ "$run" -ge "$fill_runs" ]; then
+			phase fill finished
+			printf 'UNKNOWN: the fill run limit was reached with GitHub facts unread\n' >"$out/report.txt"
+			cat "$out/report.txt"
+			exit 1
+		fi
 		run=$((run + 1))
 	done
 fi

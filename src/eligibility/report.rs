@@ -69,6 +69,7 @@ pub struct WindowReport {
     pub window: String,
     pub kept: usize,
     pub dropped: usize,
+    pub unknown: usize,
     pub by_reason: BTreeMap<Reason, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<MessageReport>>,
@@ -118,14 +119,16 @@ pub fn rows(
         .into_iter()
         .map(|message| {
             let record = records.get(&message.pointer);
-            let judged = record
-                .filter(|record| !record.context)
-                .map_or(Verdict::NOT_RULED, |record| eligibility.verdict(record));
-            let verdict = if exclusion.matches(&message.pointer) {
-                Verdict::new(Reason::Excluded, judged.author_kind)
-            } else {
-                judged
+            let judged = match record.filter(|record| !record.context) {
+                Some(record) => eligibility.verdict(record),
+                None => Verdict::new(Reason::MissingRecord, AuthorKind::Unknown),
             };
+            let verdict =
+                if judged.decision() != Decision::Unknown && exclusion.matches(&message.pointer) {
+                    Verdict::new(Reason::Excluded, judged.author_kind)
+                } else {
+                    judged
+                };
             MessageReport {
                 ts: message.ts,
                 verdict: verdict.decision(),
@@ -185,7 +188,14 @@ fn counts(window: &Window, rows: &[MessageReport]) -> WindowReport {
     WindowReport {
         window: window.id.to_string(),
         kept,
-        dropped: rows.len() - kept,
+        dropped: rows
+            .iter()
+            .filter(|row| row.verdict == Decision::Dropped)
+            .count(),
+        unknown: rows
+            .iter()
+            .filter(|row| row.verdict == Decision::Unknown)
+            .count(),
         by_reason,
         messages: None,
     }
@@ -206,10 +216,11 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
             .collect();
         writeln!(
             out,
-            "{} kept {} dropped {} ({})",
+            "{} kept {} dropped {} unknown {} ({})",
             window.window,
             window.kept,
             window.dropped,
+            window.unknown,
             reasons.join(", ")
         )?;
         for row in window.messages.iter().flatten() {

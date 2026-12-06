@@ -259,3 +259,58 @@ fn a_page_ending_at_a_message_the_rule_drops_is_still_recorded() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn open_flag_replies_obey_the_rule_and_empty_flags_disappear() -> Result<()> {
+    let root = scratch()?;
+    let data = DataDir::new(root.clone());
+    window(
+        &data,
+        &[
+            message(
+                "github:example-org/tasks#7/comment/11",
+                "ada",
+                json!("User"),
+            ),
+            message(
+                "github:example-org/tasks#7/comment/12",
+                "example-reviewer[bot]",
+                json!("Bot"),
+            ),
+        ],
+    )?;
+    let path = data.windows().join(WINDOW).join("delta.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let replies = value
+        .get("new_messages")
+        .and_then(Value::as_array)
+        .context("messages")?
+        .iter()
+        .map(|message| {
+            json!({
+                "pointer": message["pointer"], "ts": message["ts"], "author": message["author"],
+                "excerpt": message["excerpt"], "how": "thread"
+            })
+        })
+        .collect::<Vec<_>>();
+    let bot = replies.get(1).context("bot reply")?;
+    *value.get_mut("unreviewed").context("unreviewed")? = json!([
+        {"record":"decisions/shared.md","kind":"decision","status":"open","title":"shared","owner":null,"last_reviewed":null,"replies":replies},
+        {"record":"decisions/bot.md","kind":"decision","status":"open","title":"bot","owner":null,"last_reviewed":null,"replies":[bot]}
+    ]);
+    std::fs::write(&path, serde_json::to_vec(&value)?)?;
+    let exclusion = Exclusion::default();
+    let rule = ruled()?;
+    let answer = pending_in(&data, None, &serving(&exclusion, &rule, usize::MAX))?;
+    let delta = answer.delta.context("a pending delta")?;
+    assert_eq!(delta.unreviewed.len(), 1);
+    let flag = delta.unreviewed.first().context("kept flag")?;
+    assert_eq!(flag.replies.len(), 1);
+    assert_eq!(
+        flag.replies.first().context("kept reply")?.pointer,
+        "github:example-org/tasks#7/comment/11"
+    );
+    assert_eq!(std::fs::read(&path)?, serde_json::to_vec(&value)?);
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}

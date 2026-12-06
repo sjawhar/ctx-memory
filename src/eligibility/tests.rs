@@ -521,11 +521,24 @@ fn dropped_in_reads_each_window_once_per_rule() -> Result<()> {
     let window = Window { id, dir };
     let rule = Eligibility::configured(&tree_config(RULED)?)?;
 
-    let first = rule.dropped_in(&window)?;
-    let second = rule.dropped_in(&window)?;
+    let delta = crate::delta::Delta {
+        version: 1,
+        window: window.id.to_string(),
+        window_end: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        generated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        previous_window: None,
+        new_messages: Vec::new(),
+        unreviewed: Vec::new(),
+        closed_since_previous: Vec::new(),
+        opened_since_previous: Vec::new(),
+        omitted_messages: None,
+        omitted_changes: None,
+    };
+    let first = rule.dropped_in(&window, &delta)?;
+    let second = rule.dropped_in(&window, &delta)?;
     fs::remove_file(window.dir.join("records.jsonl"))?;
-    let third = rule.dropped_in(&window);
-    let off = Eligibility::off().dropped_in(&window);
+    let third = rule.dropped_in(&window, &delta);
+    let off = Eligibility::off().dropped_in(&window, &delta);
     fs::remove_dir_all(&root)?;
 
     assert_eq!(
@@ -538,5 +551,27 @@ fn dropped_in_reads_each_window_once_per_rule() -> Result<()> {
     assert!(Arc::ptr_eq(&first, &second));
     assert!(third.is_ok_and(|third| Arc::ptr_eq(&first, &third)));
     assert!(off.is_ok_and(|off| off.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn review_request_mail_keeps_a_text_mention_even_when_an_agent_sent_it() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(RULED_WITH_MAIL)?)?;
+    for sender in ["example-implementer[bot]", "example-agent"] {
+        let record = notification(
+            "aaaaaaaaaaaaaaaa",
+            &[
+                ("X-GitHub-Reason", "review_requested"),
+                ("X-GitHub-Sender", sender),
+            ],
+            "@example-person please review this change",
+        );
+        assert_eq!(
+            rule.verdict(&record).reason,
+            Reason::NamesPerson,
+            "{sender}"
+        );
+        assert!(rule.admits(&record), "{sender}");
+    }
     Ok(())
 }

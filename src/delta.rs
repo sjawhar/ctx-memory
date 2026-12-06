@@ -1149,12 +1149,12 @@ pub fn read(
     let Some(mut delta) = read_file(window)? else {
         return Ok(None);
     };
-    // What the deployment excludes is not handed to an agent, so it is not refused either.
-    delta.exclude(exclusion);
     if !eligibility.is_off() {
-        let dropped = eligibility.dropped_in(window)?;
+        let dropped = eligibility.dropped_in(window, &delta)?;
         delta.admit(&dropped);
     }
+    // What the deployment excludes is not handed to an agent, so it is not refused either.
+    delta.exclude(exclusion);
     if let Some(long) = delta
         .new_messages
         .iter()

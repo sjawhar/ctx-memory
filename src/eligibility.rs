@@ -92,6 +92,7 @@ pub enum Reason {
     /// A message the read-time exclusion names; set by `ctx eligible`, never by
     /// [`Eligibility::verdict`].
     Excluded,
+    MissingRecord,
 }
 
 /// Whether a message is kept or dropped, as a report spells it.
@@ -100,6 +101,7 @@ pub enum Reason {
 pub enum Decision {
     Kept,
     Dropped,
+    Unknown,
 }
 
 /// Who wrote a message, as the rule tells.
@@ -147,6 +149,7 @@ impl Reason {
             Self::ReviewRequestNotEligible => "review-request-not-eligible",
             Self::NotificationNotForPerson => "notification-not-for-person",
             Self::Excluded => "excluded",
+            Self::MissingRecord => "missing-record",
         }
     }
 
@@ -166,6 +169,7 @@ impl Reason {
             | Self::ReviewRequestNotEligible
             | Self::NotificationNotForPerson
             | Self::Excluded => Decision::Dropped,
+            Self::MissingRecord => Decision::Unknown,
         }
     }
 }
@@ -177,6 +181,7 @@ impl Decision {
         match self {
             Self::Kept => "kept",
             Self::Dropped => "dropped",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -342,7 +347,11 @@ impl Eligibility {
     /// # Errors
     ///
     /// Returns an error when the window's records cannot be read.
-    pub fn dropped_in(&self, window: &Window) -> Result<Arc<BTreeSet<String>>> {
+    pub fn dropped_in(
+        &self,
+        window: &Window,
+        delta: &crate::delta::Delta,
+    ) -> Result<Arc<BTreeSet<String>>> {
         if self.is_off() {
             return Ok(Arc::new(BTreeSet::new()));
         }
@@ -354,8 +363,28 @@ impl Eligibility {
         {
             return Ok(Arc::clone(found));
         }
-        let dropped: BTreeSet<String> = window
-            .records()?
+        let records = window.records()?;
+        let present: BTreeSet<&str> = records
+            .iter()
+            .filter(|sourced| !sourced.record.context)
+            .map(|sourced| sourced.record.pointer.as_str())
+            .collect();
+        for pointer in delta
+            .new_messages
+            .iter()
+            .map(|message| message.pointer.as_str())
+            .chain(
+                delta
+                    .unreviewed
+                    .iter()
+                    .flat_map(|flag| flag.replies.iter().map(|reply| reply.pointer.as_str())),
+            )
+        {
+            if !present.contains(pointer) {
+                bail!("UNKNOWN: window {} has no source record for {pointer}; eligibility cannot be established", window.id);
+            }
+        }
+        let dropped: BTreeSet<String> = records
             .into_iter()
             .filter(|sourced| !sourced.record.context && !self.admits(&sourced.record))
             .map(|sourced| sourced.record.pointer)
@@ -547,6 +576,8 @@ fn notification_verdict(people: &People, team_request: &Regex, record: &Record) 
         "review_requested" => {
             if people.is_person(sender, None) && !team_request.is_match(&record.text) {
                 verdict(Reason::ReviewRequestByName)
+            } else if people.names_person(&record.text) {
+                verdict(Reason::NamesPerson)
             } else {
                 verdict(Reason::ReviewRequestNotEligible)
             }

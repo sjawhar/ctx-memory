@@ -130,6 +130,12 @@ pub fn judge(rows: &[Row], people: &People, expectations: &Expectations) -> Chec
     if rows.is_empty() {
         return CheckReport::unknown("the selected windows hold no new message".to_owned());
     }
+    if let Some(row) = rows
+        .iter()
+        .find(|row| row.report.verdict == Decision::Unknown)
+    {
+        return CheckReport::unknown(format!("no source record for {}", row.report.pointer));
+    }
     if expectations
         .requests
         .as_ref()
@@ -144,10 +150,10 @@ pub fn judge(rows: &[Row], people: &People, expectations: &Expectations) -> Chec
         .filter(|line| line.to == RequestTo::Person)
         .map(|line| (line.item.as_ref(), line))
         .collect();
-    let mut findings = kept_row_findings(rows);
+    let mut findings = kept_row_findings(rows, people);
     findings.extend(mention_findings(rows, people));
     findings.extend(expectation_findings(rows, expectations, &last_person_line));
-    findings.extend(request_findings(rows, &last_person_line));
+    findings.extend(request_findings(rows, &last_person_line, people));
     let outcome = if findings.is_empty() {
         Outcome::Passed
     } else {
@@ -166,16 +172,24 @@ fn is_kept(row: &Row) -> bool {
 }
 
 /// `no-commit-kept` and `bots-kept-only-for-the-person`.
-fn kept_row_findings(rows: &[Row]) -> Vec<Finding> {
+fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     let mut findings = Vec::new();
     for row in rows.iter().filter(|row| is_kept(row)) {
-        if row.report.reason == Reason::Commit {
+        if commit(row) {
             findings.push(Finding {
                 check: Check::NoCommitKept,
                 text: format!("kept {}", row.report.pointer),
             });
         }
-        if matches!(row.report.author_kind, AuthorKind::Bot | AuthorKind::Agent)
+        let author_kind = people.kind(
+            row.record.author.as_deref(),
+            row.record
+                .raw
+                .get("author_type")
+                .or_else(|| row.record.raw.get("actor_type"))
+                .and_then(serde_json::Value::as_str),
+        );
+        if matches!(author_kind, AuthorKind::Bot | AuthorKind::Agent)
             && !matches!(
                 row.report.reason,
                 Reason::NamesPerson
@@ -197,6 +211,21 @@ fn kept_row_findings(rows: &[Row]) -> Vec<Finding> {
     findings
 }
 
+fn commit(row: &Row) -> bool {
+    row.report
+        .pointer
+        .strip_prefix("github:")
+        .is_some_and(|locator| {
+            locator.contains('@')
+                && !locator
+                    .split('@')
+                    .next()
+                    .is_some_and(|repository| repository.contains('#'))
+        })
+        || row.record.label.as_deref() == Some("commit")
+        || row.report.label.as_deref() == Some("commit")
+}
+
 /// `mentions-kept`: every GitHub row a `[bot]` wrote that names the person is kept.
 fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     rows.iter()
@@ -212,7 +241,11 @@ fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
                     .title
                     .as_deref()
                     .is_some_and(|title| mentions_person(title, people.person()));
-            row.report.pointer.starts_with("github:") && by_bot && mentioned && !is_kept(row)
+            row.report.pointer.starts_with("github:")
+                && !commit(row)
+                && by_bot
+                && mentioned
+                && !is_kept(row)
         })
         .map(|row| Finding {
             check: Check::MentionsKept,
@@ -263,12 +296,29 @@ fn expectation_findings(
 fn request_findings(
     rows: &[Row],
     last_person_line: &BTreeMap<&str, &RequestLine<'_>>,
+    people: &People,
 ) -> Vec<Finding> {
     rows.iter()
         .filter(|row| is_kept(row))
-        .filter(|row| row.report.reason == Reason::ReviewRequestReady)
+        .filter(|row| {
+            row.record
+                .raw
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                == Some("ready")
+                || row.report.reason == Reason::ReviewRequestReady
+        })
         .filter_map(|row| {
             let (item, _) = row.report.pointer.split_once("/review-request/")?;
+            if let Some(why) = ready_exclusion(&row.record.raw, people.person()) {
+                return Some(Finding {
+                    check: Check::RequestsNotStored,
+                    text: format!(
+                        "stored {} though its raw facts say {why}",
+                        row.report.pointer
+                    ),
+                });
+            }
             let line = last_person_line.get(item).filter(|line| {
                 matches!(
                     line.verdict,
@@ -286,6 +336,63 @@ fn request_findings(
             })
         })
         .collect()
+}
+
+fn ready_exclusion(raw: &serde_json::Value, person: &str) -> Option<&'static str> {
+    let same_person = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|login| login.eq_ignore_ascii_case(person))
+    };
+    let Some(requests) = raw
+        .get("review_requests")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Some("unread-readiness-facts");
+    };
+    let asks_person = |request: &&serde_json::Value| {
+        same_person(request.get("reviewer")) && request["team"] == false
+    };
+    if !requests.iter().any(|request| asks_person(&request)) {
+        return Some("team-request");
+    }
+    if raw["as_code_owner"] != true
+        || raw["code_owner_required"] != true
+        || !requests
+            .iter()
+            .filter(asks_person)
+            .any(|request| request["as_code_owner"] == true)
+    {
+        return Some("code-owner-not-required");
+    }
+    if requests
+        .iter()
+        .any(|request| request["as_code_owner"] == true && !asks_person(&request))
+    {
+        return Some("other-code-owner");
+    }
+    let reviewed = raw
+        .get("reviews")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|reviews| {
+            reviews.iter().any(|review| {
+                review["state"] == "APPROVED"
+                    && review
+                        .get("author")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|author| !author.eq_ignore_ascii_case(person))
+                    && review
+                        .get("commit")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|commit| {
+                            Some(commit) == raw.get("head").and_then(serde_json::Value::as_str)
+                        })
+            })
+        });
+    if !reviewed {
+        return Some("unreviewed-head");
+    }
+    None
 }
 
 fn counts(rows: &[Row], requests: &[RequestLine<'_>]) -> BTreeMap<String, usize> {
@@ -330,8 +437,9 @@ pub fn check(
     }
     let mut all = Vec::new();
     let mut written = Vec::new();
+    let mut missing = None;
     for window in &selected {
-        let records: BTreeMap<String, Record> = window
+        let mut records: BTreeMap<String, Record> = window
             .records()?
             .into_iter()
             .map(|sourced| (sourced.record.pointer.clone(), sourced.record))
@@ -339,15 +447,20 @@ pub fn check(
         let judged = rows(context, window, &eligibility)?;
         write_rows(&mut written, window.id.as_str(), &judged)?;
         for report in judged {
-            let record = records
-                .get(&report.pointer)
-                .cloned()
-                .unwrap_or_else(|| placeholder(&report));
+            let Some(record) = records.remove(&report.pointer) else {
+                missing.get_or_insert(report.pointer);
+                continue;
+            };
             all.push(Row { report, record });
         }
     }
     if let Some(path) = rows_out {
         std::fs::write(path, &written).with_context(|| format!("writing {}", path.display()))?;
+    }
+    if let Some(pointer) = missing {
+        return Ok(CheckReport::unknown(format!(
+            "no source record for {pointer}"
+        )));
     }
     Ok(judge(&all, &people, expectations))
 }
@@ -364,29 +477,11 @@ fn person(context: &Context) -> Result<People> {
                 .settings
                 .get("person_login")
                 .and_then(|value| value.as_str())
+                .map(|person| (source, person))
         });
     match (named.next(), named.next()) {
-        (Some(person), None) => People::new(person, &[]),
+        (Some((source, person)), None) => People::new(person, &super::agent_logins(source)?),
         _ => bail!("ctx eligible --check needs exactly one github source with person_login"),
-    }
-}
-
-/// A record for a message its window's records do not hold, so a row is still judged.
-fn placeholder(report: &MessageReport) -> Record {
-    Record {
-        pointer: report.pointer.clone(),
-        stream: String::new(),
-        ts: report.ts,
-        label: report.label.clone(),
-        author: report.author.clone(),
-        author_id: None,
-        thread: None,
-        title: None,
-        url: None,
-        text: String::new(),
-        aliases: Vec::new(),
-        context: false,
-        raw: serde_json::Value::Null,
     }
 }
 
@@ -456,7 +551,7 @@ pub fn print_check(report: &CheckReport, out: &mut dyn Write) -> std::io::Result
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
+    use anyhow::{Context as _, Result};
     use chrono::{DateTime, Utc};
     use serde_json::Value;
 
@@ -587,6 +682,112 @@ mod tests {
             judge(&rows, &people()?, &empty_log).outcome,
             Outcome::Unknown(_)
         ));
+        Ok(())
+    }
+    #[test]
+    fn a_kept_commit_is_detected_independently_of_the_classifiers_reason() -> Result<()> {
+        for pointer in [
+            "github:example-org/tasks@d56570d",
+            "github:example-org/tasks#7/comment/1",
+        ] {
+            let mut item = row(pointer, "ada", "change", Reason::Person);
+            if pointer.contains('#') {
+                item.record.label = Some("commit".to_owned());
+            }
+            let report = judge(&[item], &people()?, &Expectations::default());
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.check == Check::NoCommitKept),
+                "{report:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bot_commit_mention_is_not_a_message_that_must_be_kept() -> Result<()> {
+        let item = row(
+            "github:example-org/tasks@d56570d",
+            "example-reviewer[bot]",
+            "@example-person fix",
+            Reason::Commit,
+        );
+        assert_eq!(
+            judge(&[item], &people()?, &Expectations::default()).outcome,
+            Outcome::Passed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_kept_bot_without_a_person_reason_fails_the_control() -> Result<()> {
+        let mut item = row(
+            "github:example-org/tasks#7/comment/1",
+            "example-reviewer[bot]",
+            "lint passed",
+            Reason::Person,
+        );
+        item.report.author_kind = AuthorKind::Person;
+        let report = judge(&[item], &people()?, &Expectations::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.check == Check::BotsKeptOnlyForThePerson),
+            "{report:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn raw_team_and_unreviewed_ready_records_fail_without_request_logs() -> Result<()> {
+        let valid = serde_json::json!({
+            "kind":"ready","requested":"example-person","as_code_owner":true,
+            "code_owner_required":true,"head":"new",
+            "review_requests":[{"reviewer":"example-person","team":false,"as_code_owner":true}],
+            "reviews":[{"author":"example-reviewer[bot]","state":"APPROVED","commit":"new"}]
+        });
+        let mut team = valid.clone();
+        *team.get_mut("review_requests").context("requests")? =
+            serde_json::json!([{"reviewer":"research","team":true,"as_code_owner":true}]);
+        let mut old = valid.clone();
+        *old.pointer_mut("/reviews/0/commit")
+            .context("review commit")? = serde_json::json!("old");
+        let mut anonymous = valid.clone();
+        anonymous
+            .pointer_mut("/reviews/0")
+            .and_then(serde_json::Value::as_object_mut)
+            .context("anonymous review")?
+            .remove("author");
+        for (raw, expected) in [
+            (valid, None),
+            (team, Some("team-request")),
+            (old, Some("unreviewed-head")),
+            (anonymous, Some("unreviewed-head")),
+        ] {
+            let mut item = row(
+                "github:example-org/tasks#7/review-request/1",
+                "example-implementer[bot]",
+                "ready",
+                Reason::ReviewRequestReady,
+            );
+            item.record.raw = raw;
+            let report = judge(&[item], &people()?, &Expectations::default());
+            if let Some(expected) = expected {
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.check == Check::RequestsNotStored
+                            && finding.text.contains(expected)),
+                    "{report:?}"
+                );
+            } else {
+                assert_eq!(report.outcome, Outcome::Passed, "{report:?}");
+            }
+        }
         Ok(())
     }
 }
