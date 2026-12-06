@@ -181,6 +181,27 @@ fn is_kept(row: &Row) -> bool {
     row.report.verdict == Decision::Kept
 }
 
+/// Who wrote `row`, by the record's author and the account kind it carries, judged apart
+/// from the report's own answer.
+fn author_kind(row: &Row, people: &People) -> AuthorKind {
+    people.kind(
+        row.record.author.as_deref(),
+        row.record
+            .raw
+            .get("author_type")
+            .or_else(|| row.record.raw.get("actor_type"))
+            .and_then(serde_json::Value::as_str),
+    )
+}
+
+/// Whether `row` was written by a bot or an agent.
+fn automated(row: &Row, people: &People) -> bool {
+    matches!(
+        author_kind(row, people),
+        AuthorKind::Bot | AuthorKind::Agent
+    )
+}
+
 /// `no-commit-kept` and `bots-kept-only-for-the-person`.
 fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -191,15 +212,7 @@ fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
                 text: format!("kept {}", row.report.pointer),
             });
         }
-        let author_kind = people.kind(
-            row.record.author.as_deref(),
-            row.record
-                .raw
-                .get("author_type")
-                .or_else(|| row.record.raw.get("actor_type"))
-                .and_then(serde_json::Value::as_str),
-        );
-        if matches!(author_kind, AuthorKind::Bot | AuthorKind::Agent)
+        if automated(row, people)
             && !matches!(
                 row.report.reason,
                 Reason::NamesPerson
@@ -236,15 +249,10 @@ fn commit(row: &Row) -> bool {
         || row.report.label.as_deref() == Some("commit")
 }
 
-/// `mentions-kept`: every GitHub row a `[bot]` wrote that names the person is kept.
+/// `mentions-kept`: every GitHub row a bot or an agent wrote that names the person is kept.
 fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     rows.iter()
         .filter(|row| {
-            let by_bot = row
-                .report
-                .author
-                .as_deref()
-                .is_some_and(|author| author.to_ascii_lowercase().ends_with("[bot]"));
             let mentioned = mentions_person(&row.record.text, people.person())
                 || row
                     .record
@@ -253,7 +261,7 @@ fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
                     .is_some_and(|title| mentions_person(title, people.person()));
             row.report.pointer.starts_with("github:")
                 && !commit(row)
-                && by_bot
+                && automated(row, people)
                 && mentioned
                 && !is_kept(row)
         })
@@ -670,6 +678,44 @@ mod tests {
             .iter()
             .any(|finding| finding.check == Check::MentionsKept
                 && finding.text == "dropped github:example-org/tasks#7/comment/12"));
+        Ok(())
+    }
+
+    #[test]
+    fn judge_finds_a_dropped_mention_by_an_agent() -> Result<()> {
+        let with_agents = People::new("example-person", &["*-agent".to_owned()])?;
+        let mut agent = row(
+            "github:example-org/tasks#7/comment/14",
+            "example-agent",
+            "@example-person please look",
+            Reason::Agent,
+        );
+        agent.report.author_kind = AuthorKind::Agent;
+        let report = judge(&[agent], &with_agents, &Expectations::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.check == Check::MentionsKept
+                    && finding.text == "dropped github:example-org/tasks#7/comment/14"),
+            "{report:?}"
+        );
+        // Control: the same login with no agent pattern is a person, whose dropped mention is
+        // no concern of this check.
+        let person = row(
+            "github:example-org/tasks#7/comment/14",
+            "example-agent",
+            "@example-person please look",
+            Reason::Agent,
+        );
+        let report = judge(&[person], &people()?, &Expectations::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.check != Check::MentionsKept),
+            "{report:?}"
+        );
         Ok(())
     }
 
