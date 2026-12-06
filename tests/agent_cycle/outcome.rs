@@ -124,6 +124,12 @@ pub(crate) struct Around<'a> {
     /// trap that `start_session` installs is in place: `"session"` right as that session ends,
     /// `"pending"` inside the `ctx pending` read that prepares the fresh session.
     pub(crate) term_at: Option<&'a str>,
+    /// What the first session's status file holds in place of its exit status, as a write of it
+    /// that failed partway leaves it.
+    pub(crate) status_written: Option<&'a str>,
+    /// The first session is stopped by the termination trap: its transcript directory is marked
+    /// terminated and the run records the signal, as `terminate_sessions` leaves them.
+    pub(crate) terminated: bool,
 }
 
 /// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
@@ -244,6 +250,12 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
     if let Some(at) = around.term_at {
         std::fs::write(dir.join(format!("term-{at}")), "")?;
     }
+    if let Some(written) = around.status_written {
+        std::fs::write(dir.join("status-written-1"), written)?;
+    }
+    if around.terminated {
+        std::fs::write(dir.join("terminated-1"), "")?;
+    }
     std::fs::write(dir.join("records"), around.records.join("\n") + "\n")?;
     let ledger = dir.join("data/dispositions");
     std::fs::create_dir_all(&ledger)?;
@@ -263,8 +275,10 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
 }
 
 /// The stand-in for `run_session`: it leaves the session's events in the capture beside its
-/// transcript directory, installs the termination trap `start_session` installs, and sends the
-/// runner that signal as the first session ends when `term-session` is there.
+/// transcript directory and its status beside it (or what `status-written-<n>` holds), installs
+/// the termination trap `start_session` installs, marks the session terminated as
+/// `terminate_sessions` does when `terminated-<n>` is there, and sends the runner that signal as
+/// the first session ends when `term-session` is there.
 const SESSION_STAND_IN: &str = r#"run_session() {
 	trap terminate_sessions TERM INT HUP
 	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
@@ -275,6 +289,13 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	fi
 	cp "$VERDICT_DIR/events-$attempt" "$1.events.json"
 	cp "$VERDICT_DIR/status-$attempt" "$1.status"
+	if [ -f "$VERDICT_DIR/status-written-$attempt" ]; then
+		cp "$VERDICT_DIR/status-written-$attempt" "$1.status"
+	fi
+	if [ -f "$VERDICT_DIR/terminated-$attempt" ]; then
+		: >"$1.terminated"
+		run_terminated=1
+	fi
 	if [ "$attempt" = 1 ] && [ -f "$VERDICT_DIR/term-session" ]; then kill -TERM $$; fi
 	return "$(cat "$VERDICT_DIR/status-$attempt")"
 }"#;
@@ -1271,6 +1292,73 @@ fn a_termination_after_a_refused_session_starts_no_fresh_session() -> Result<()>
             outcome.stderr
         );
     }
+    Ok(())
+}
+
+/// A session whose status file holds no number, as a write of it that failed partway leaves it,
+/// counts as a failure, status 1, whatever its last message says: a cycle passes no window for it,
+/// a maintenance pass fails, and the runner neither reads the text as a status nor stops on it.
+#[test]
+fn a_session_whose_status_file_holds_no_number_fails_with_status_1() -> Result<()> {
+    let cycle = finished_cycle("Handled 1 window.");
+    let pass = finished(&report(Some(&pass_complete_line("waiting-on")?)));
+    for (mode, events) in [(None, &cycle), (Some("waiting-on"), &pass)] {
+        for written in ["", "garbage\n"] {
+            let outcome = verdict(
+                mode,
+                &[Attempt { status: 0, events }],
+                &Around {
+                    status_written: Some(written),
+                    ..Around::default()
+                },
+            )?;
+            ensure!(
+                outcome.status.code() == Some(1)
+                    && outcome.sessions == 1
+                    && outcome.moves.is_empty()
+                    && !outcome.stderr.contains("Illegal number")
+                    && !outcome.stderr.contains("integer expression"),
+                "{mode:?}, status file {written:?}: exit {}, {} session(s), moves {:?}: {}{}",
+                outcome.status,
+                outcome.sessions,
+                outcome.moves,
+                outcome.stdout,
+                outcome.stderr
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A session the termination trap stopped has no stop reason, and the runner, which runs under
+/// `set -u`, reads that as empty: the cycle fails with the session's status, starts no fresh
+/// session and passes no window, rather than stopping on an unset variable.
+#[test]
+fn a_terminated_session_fails_the_cycle_with_its_status() -> Result<()> {
+    let cycle = finished_cycle("Handled 1 window.");
+    let outcome = verdict(
+        None,
+        &[Attempt {
+            status: 143,
+            events: &cycle,
+        }],
+        &Around {
+            terminated: true,
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        outcome.status.code() == Some(143)
+            && outcome.sessions == 1
+            && outcome.moves.is_empty()
+            && !outcome.stderr.contains("parameter not set"),
+        "exit {}, {} session(s), moves {:?}: {}{}",
+        outcome.status,
+        outcome.sessions,
+        outcome.moves,
+        outcome.stdout,
+        outcome.stderr
+    );
     Ok(())
 }
 
