@@ -275,10 +275,10 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
 }
 
 /// The stand-in for `run_session`: it leaves the session's events in the capture beside its
-/// transcript directory and its status beside it (or what `status-written-<n>` holds), installs
-/// the termination trap `start_session` installs, marks the session terminated as
-/// `terminate_sessions` does when `terminated-<n>` is there, and sends the runner that signal as
-/// the first session ends when `term-session` is there.
+/// transcript directory, its status beside it (or what `status-written-<n>` holds) and its time
+/// limit there as `start_session` keeps it, installs the termination trap `start_session`
+/// installs, marks the session terminated as `terminate_sessions` does when `terminated-<n>` is
+/// there, and sends the runner that signal as the first session ends when `term-session` is there.
 const SESSION_STAND_IN: &str = r#"run_session() {
 	trap terminate_sessions TERM INT HUP
 	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
@@ -289,6 +289,7 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	fi
 	cp "$VERDICT_DIR/events-$attempt" "$1.events.json"
 	cp "$VERDICT_DIR/status-$attempt" "$1.status"
+	printf '%s\n' "$2" >"$1.minutes"
 	if [ -f "$VERDICT_DIR/status-written-$attempt" ]; then
 		cp "$VERDICT_DIR/status-written-$attempt" "$1.status"
 	fi

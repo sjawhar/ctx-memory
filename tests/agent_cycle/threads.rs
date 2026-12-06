@@ -143,6 +143,7 @@ start_session() {
     session_dir="$1"
     mkdir -p "$session_dir"
     : > "$session_dir/.started"
+    printf '%s\n' "$2" > "$session_dir.minutes"
     printf '%s\n' "start ${session_dir##*/}" >> "$TEST_ROOT/calls"
     n=$(cat "$TEST_ROOT/starts" 2>/dev/null || echo 0)
     echo $((n + 1)) > "$TEST_ROOT/starts"
@@ -1846,6 +1847,33 @@ fn the_runner_names_the_execution_and_each_session_its_own_name() -> Result<()> 
             .lines()
             .all(|line| line.split(' ').next() == Some("trial-test")),
         "a runner request carries a session's name: {named}"
+    );
+    Ok(())
+}
+
+/// The line about a worker its time limit stopped names that worker's own limit, 25 minutes, and
+/// not the 50 minutes of a windows-mode session.
+#[test]
+fn a_worker_stopped_at_its_time_limit_names_its_own_limit() -> Result<()> {
+    let h = Harness::new("thread-worker-time-limit")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    h.put("pending-answers", &json!([answer(&[], &[])]))?;
+    let omp = format!(
+        "{READ_SESSION_DIR}printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}}}}'\n"
+    );
+    let out = live_run(&h, &omp)?.output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("time limit"))
+        .collect();
+    assert_eq!(
+        lines,
+        ["run-cycle: the session stopped at its 25-minute time limit before it finished"],
+        "{stderr}"
     );
     Ok(())
 }

@@ -260,8 +260,9 @@ summarize_events() {
 # --model: the deployment's CTX_MODEL, one model of the provider in CTX_MODELS_FILE, which omp
 # splits at the first slash and sends as the request's model as that file lists it.
 # Starts session $1, a transcript directory, with time limit $2 in minutes and prompt $3, in the
-# background. Its capture is $1.events.json; wait_sessions leaves its exit status in $1.status.
-# Sessions keep separate captures and statuses; the caller starts its whole group before waiting.
+# background. Its capture is $1.events.json, and its limit is kept in $1.minutes for
+# judge_session; wait_sessions leaves its exit status in $1.status. Sessions keep separate
+# captures and statuses; the caller starts its whole group before waiting.
 # The session's own requests and commits carry its name, the directory's, in CTX_SESSION, which
 # only its process gets: the runner's own requests keep the execution's name.
 start_session() {
@@ -280,6 +281,8 @@ start_session() {
 $start_dir"
 	event_log="$start_dir.events.json"
 	: >"$event_log"
+	printf '%s\n' "$start_minutes" >"$start_dir.minutes"
+	chmod 0644 "$start_dir.minutes"
 	set -- setpriv --reuid="$AGENT_USER" --regid="$agent_group" --init-groups --no-new-privs \
 		omp -p \
 		--mode json \
@@ -410,8 +413,9 @@ last_answer_line() {
 # pass's completion line; the line may carry Markdown emphasis. The time limit is named by the two
 # ways omp records it: a last message that still asks for a tool (omp's own test for a run that
 # ended mid-tool-use, agent-session.ts:6561-6570) in a session omp reports as a success, or one
-# aborted with "Deadline exceeded" while the model answered, where omp exits 1. A status file
-# that holds no number counts as a failure, status 1.
+# aborted with "Deadline exceeded" while the model answered, where omp exits 1; its line names the
+# session's own limit, as start_session kept it in $1.minutes. A status file that holds no number
+# counts as a failure, status 1.
 judge_session() {
 	judged_status="$(cat "$1.status" 2>/dev/null)" || judged_status=
 	case "$judged_status" in
@@ -429,7 +433,12 @@ judge_session() {
 		judged_calls="$(printf '%s' "$judged_message" | jq '[.content[]? | select(.type? == "toolCall")] | length')" || judged_calls=0
 		if { [ "$judged_status" -eq 0 ] && [ "$judged_calls" -gt 0 ]; } ||
 			{ [ "$judged_reason" = aborted ] && [ "$judged_error" = "Deadline exceeded" ]; }; then
-			echo "run-cycle: the session stopped at its $SESSION_MINUTES-minute time limit before it finished" >&2
+			judged_limit="$(cat "$1.minutes" 2>/dev/null)" || judged_limit=
+			case "$judged_limit" in
+			"" | *[!0-9]*) judged_limit="its time limit" ;;
+			*) judged_limit="its $judged_limit-minute time limit" ;;
+			esac
+			echo "run-cycle: the session stopped at $judged_limit before it finished" >&2
 			judged_stop=time-limit
 			[ "$judged_status" -ne 0 ] || judged_status=1
 		elif [ "$judged_status" -ne 0 ]; then
