@@ -23,7 +23,7 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,7 +31,7 @@ use serde_json::Value;
 use crate::config::{SourceConfig, TreeConfig};
 use crate::exclude::glob;
 use crate::record::Record;
-use crate::source::gmail::NotificationRule;
+use crate::source::gmail::{notification_rule, NotificationRule};
 use crate::windows::Window;
 
 /// How many windows' dropped sets one process keeps.
@@ -65,11 +65,59 @@ enum Rule {
     },
 }
 
+/// A GitHub source's eligibility settings: `person_login`, the person whose work the rule
+/// keeps, and `agent_logins`, the logins that are agents, `*` standing for any run of
+/// characters. Every reader of the settings reads them as this, and the rule's fingerprint
+/// hashes it whole, so a setting that changes verdicts changes the fingerprint too.
+#[derive(Clone, Debug, Default, Deserialize, Hash, PartialEq, Eq)]
+pub struct PersonRule {
+    pub person_login: String,
+    #[serde(default)]
+    pub agent_logins: Vec<String>,
+}
+
+impl PersonRule {
+    /// The rule `source` names: none unless it is a GitHub source with a `person_login`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `person_login` is not a string or `agent_logins` is not a list
+    /// of strings.
+    pub fn of(source: &SourceConfig) -> Result<Option<Self>> {
+        if source.kind != "github" || !source.settings.contains_key("person_login") {
+            return Ok(None);
+        }
+        let settings: toml::Table = ["person_login", "agent_logins"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), source.settings.get(key)?.clone())))
+            .collect();
+        toml::Value::Table(settings)
+            .try_into()
+            .map(Some)
+            .with_context(|| {
+                format!(
+                    "source {}: person_login must be a string and agent_logins a list of strings",
+                    source.id
+                )
+            })
+    }
+
+    /// The person and the agents the rule names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the person or an agent pattern is empty.
+    pub fn people(&self) -> Result<People> {
+        People::new(&self.person_login, &self.agent_logins)
+    }
+}
+
 /// The person whose work the rule keeps, and the logins that are agents.
 #[derive(Clone, Debug)]
 pub struct People {
-    person: String,
-    agents: Vec<String>,
+    /// The settings, the person and the patterns lowercased: what the rule compares, and what
+    /// its fingerprint hashes.
+    rule: PersonRule,
     mention: Regex,
 }
 
@@ -232,25 +280,19 @@ impl Eligibility {
     /// # Errors
     ///
     /// Returns an error when `person_login` or an `agent_logins` pattern is empty or not a
-    /// string, when `github_notification_rule` names no rule, or when a Gmail source asks for
-    /// the eligible-only rule and not exactly one GitHub source names a person.
+    /// string, when a Gmail source's configuration cannot be read (its
+    /// `github_notification_rule` among it), or when a Gmail source asks for the eligible-only
+    /// rule and not exactly one GitHub source names a person.
     pub fn configured(config: &TreeConfig) -> Result<Self> {
         let mut rules = BTreeMap::new();
         let mut people = Vec::new();
-        for source in config
-            .sources
-            .iter()
-            .filter(|source| source.kind == "github")
-        {
-            let Some(person) = source.settings.get("person_login") else {
+        for source in &config.sources {
+            let Some(rule) = PersonRule::of(source)? else {
                 continue;
             };
-            let person = person
-                .as_str()
-                .ok_or_else(|| anyhow!("source {}: person_login must be a string", source.id))?;
-            let agents = agent_logins(source)?;
-            let named =
-                People::new(person, &agents).with_context(|| format!("source {}", source.id))?;
+            let named = rule
+                .people()
+                .with_context(|| format!("source {}", source.id))?;
             rules.insert(crate::source::scheme(source)?, Rule::Github(named.clone()));
             people.push(named);
         }
@@ -259,15 +301,8 @@ impl Eligibility {
             .iter()
             .filter(|source| source.kind == "gmail")
         {
-            let rule = match source.settings.get("github_notification_rule") {
-                Some(value) => value
-                    .clone()
-                    .try_into::<NotificationRule>()
-                    .with_context(|| {
-                        format!("source {}: reading github_notification_rule", source.id)
-                    })?,
-                None => NotificationRule::All,
-            };
+            let rule =
+                notification_rule(source).with_context(|| format!("source {}", source.id))?;
             if rule == NotificationRule::EligibleOnly {
                 let [named] = people.as_slice() else {
                     bail!(
@@ -296,8 +331,7 @@ impl Eligibility {
                 Rule::GmailNotifications { people, .. } => ("gmail", people),
             };
             kind.hash(&mut hasher);
-            named.person.hash(&mut hasher);
-            named.agents.hash(&mut hasher);
+            named.rule.hash(&mut hasher);
         }
         let fingerprint = if rules.is_empty() { 0 } else { hasher.finish() };
         Ok(Self { rules, fingerprint })
@@ -316,6 +350,19 @@ impl Eligibility {
     #[must_use]
     pub fn is_off(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// The person of the one GitHub source that names a `person_login`, when exactly one does.
+    #[must_use]
+    pub fn person(&self) -> Option<&People> {
+        let mut github = self.rules.values().filter_map(|rule| match rule {
+            Rule::Github(people) => Some(people),
+            Rule::GmailNotifications { .. } => None,
+        });
+        match (github.next(), github.next()) {
+            (Some(people), None) => Some(people),
+            _ => None,
+        }
     }
 
     /// Whether the rule keeps `record`.
@@ -400,26 +447,6 @@ impl Eligibility {
     }
 }
 
-/// A GitHub source's `agent_logins`: a list of strings, empty when unset.
-fn agent_logins(source: &SourceConfig) -> Result<Vec<String>> {
-    let Some(value) = source.settings.get("agent_logins") else {
-        return Ok(Vec::new());
-    };
-    value
-        .as_array()
-        .ok_or_else(|| anyhow!("source {}: agent_logins must be a list", source.id))?
-        .iter()
-        .map(|pattern| {
-            pattern.as_str().map(str::to_owned).ok_or_else(|| {
-                anyhow!(
-                    "source {}: each agent_logins pattern must be a string",
-                    source.id
-                )
-            })
-        })
-        .collect()
-}
-
 impl People {
     /// The person `person` and the agent login patterns `agent_logins`, in which `*` stands
     /// for any run of characters; both are matched without regard to case.
@@ -447,8 +474,10 @@ impl People {
         ))
         .context("building the person's mention pattern")?;
         Ok(Self {
-            person,
-            agents,
+            rule: PersonRule {
+                person_login: person,
+                agent_logins: agents,
+            },
             mention,
         })
     }
@@ -456,7 +485,7 @@ impl People {
     /// The person's login, lowercased.
     #[must_use]
     pub fn person(&self) -> &str {
-        &self.person
+        &self.rule.person_login
     }
 
     /// Who `login` is: a bot when GitHub says so or the login ends in `[bot]`, an agent when
@@ -470,7 +499,8 @@ impl People {
         if user_type == Some("Bot") || login.ends_with("[bot]") {
             AuthorKind::Bot
         } else if self
-            .agents
+            .rule
+            .agent_logins
             .iter()
             .any(|pattern| glob(pattern.as_bytes(), login.as_bytes()))
         {
@@ -495,7 +525,7 @@ impl People {
 
     /// Whether `login` is the person's own.
     fn is(&self, login: &str) -> bool {
-        login.trim().eq_ignore_ascii_case(&self.person)
+        login.trim().eq_ignore_ascii_case(&self.rule.person_login)
     }
 }
 

@@ -14,7 +14,7 @@ use crate::config::{DataDir, SourceConfig, StateDir};
 use crate::context::Context;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta::{self, Delta};
-use crate::eligibility::Eligibility;
+use crate::eligibility::{Eligibility, PersonRule};
 use crate::exclude::Exclusion;
 use crate::lease::{self, Lease};
 use crate::record::Record;
@@ -163,12 +163,16 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
 /// Returns an error when no GitHub source names a `person_login`, or the marker, a window or a
 /// watch list cannot be read or written.
 fn seed_from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
-    let ruled: Vec<&SourceConfig> = context
-        .config
-        .sources
-        .iter()
-        .filter(|spec| spec.kind == "github" && spec.settings.contains_key("person_login"))
-        .collect();
+    // The sources the rule reads, by the rule's own reading of their settings: a `person_login`
+    // it refuses, such as an empty one, refuses the seed too.
+    let mut ruled: Vec<&SourceConfig> = Vec::new();
+    for spec in &context.config.sources {
+        if let Some(rule) = PersonRule::of(spec)? {
+            rule.people()
+                .with_context(|| format!("source {}", spec.id))?;
+            ruled.push(spec);
+        }
+    }
     if ruled.is_empty() {
         bail!("--watch-waiting needs a github source with person_login");
     }

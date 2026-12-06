@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::api::github::{GithubClient, Listing, Page, Repo};
 use crate::credentials;
-use crate::eligibility::People;
+use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
@@ -204,10 +204,14 @@ impl GithubConfig {
     /// The eligibility rule this source runs under, when `person_login` names a person.
     fn rule(&self) -> Result<Option<SourceRule>> {
         self.person_login
-            .as_deref()
-            .map(|person| {
+            .as_ref()
+            .map(|person_login| {
+                let rule = PersonRule {
+                    person_login: person_login.clone(),
+                    agent_logins: self.agent_logins.clone(),
+                };
                 Ok(SourceRule {
-                    people: People::new(person, &self.agent_logins)?,
+                    people: rule.people()?,
                     facts_query_budget: self.facts_query_budget,
                 })
             })

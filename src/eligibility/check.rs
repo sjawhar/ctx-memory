@@ -446,7 +446,9 @@ pub fn check(
     rows_out: Option<&Path>,
 ) -> Result<CheckReport> {
     let eligibility = Eligibility::configured(&context.config)?;
-    let people = person(context)?;
+    let Some(people) = eligibility.person() else {
+        bail!("ctx eligible --check needs exactly one github source with person_login");
+    };
     let selected = range.windows(context)?;
     if selected.is_empty() {
         return Ok(CheckReport::unknown(
@@ -480,27 +482,7 @@ pub fn check(
             "no source record for {pointer}"
         )));
     }
-    Ok(judge(&all, &people, expectations))
-}
-
-/// The person of the one GitHub source that names a `person_login`.
-fn person(context: &Context) -> Result<People> {
-    let mut named = context
-        .config
-        .sources
-        .iter()
-        .filter(|source| source.kind == "github")
-        .filter_map(|source| {
-            source
-                .settings
-                .get("person_login")
-                .and_then(|value| value.as_str())
-                .map(|person| (source, person))
-        });
-    match (named.next(), named.next()) {
-        (Some((source, person)), None) => People::new(person, &super::agent_logins(source)?),
-        _ => bail!("ctx eligible --check needs exactly one github source with person_login"),
-    }
+    Ok(judge(&all, people, expectations))
 }
 
 /// The lines of a list file: one entry a line, blank lines left out.
