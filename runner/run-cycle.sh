@@ -1682,6 +1682,7 @@ thread_result() {
 		def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 		def pointer: type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
 		. as $result | $assignment[0].threads as $allowed
+		| if (.notes|type)=="array" then . else error("notes must be an array") end
 		| [.notes[]? | objects | . as $note
 			| ($allowed | map(select(.thread_key==$note.thread)) | first) as $origin
 			| select($origin != null and (.record|record_path) and (.pointer|pointer) and (.change|IN("settle","update")))
@@ -1689,7 +1690,8 @@ thread_result() {
 			| {thread,record,pointer,change}
 				+ (if $note|has("for") then {for:$note.for} else {} end)
 				+ (if $note.from_context==true then {from_context:true} else {} end)] as $notes
-		| {done: ([.done[]? | objects] | group_by(.thread) | map(select(length == 1) | .[0])
+		| {done: ([.done[]? | objects | select(($result.notes|length)==($notes|length))]
+			| group_by(.thread) | map(select(length == 1) | .[0])
 			| map(. as $entry | ($allowed | map(select(.thread_key == $entry.thread)) | first) as $t
 				| select($t != null)
 				| select(.dispositions | type == "array")

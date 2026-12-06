@@ -362,3 +362,32 @@ fn retrying_a_thread_with_an_unacknowledged_note_keeps_one_ledger_line_per_point
     assert!(h.calls().contains("marker advance w1"));
     Ok(())
 }
+
+#[test]
+fn a_malformed_note_cannot_be_discarded_while_its_origin_window_passes() -> Result<()> {
+    for notes in [
+        json!([{"thread":KEY,"record":"/bad/target","pointer":PROOF,"change":"update"}]),
+        json!([{"thread":KEY,"record":"decisions/x.md","pointer":"not a pointer","change":"update"}]),
+        json!([{"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"for":"echo:other/0","change":"update"}]),
+        json!({"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"change":"update"}),
+    ] {
+        let h = fixture("notes-malformed-hold")?;
+        let result = json!({
+            "done":[{"thread":KEY,"dispositions":[{"record":"decisions/own.md","pointers":[NEW]}]}],
+            "notes":notes
+        });
+        h.put(
+            "answers",
+            &json!([{"text":format!("thread-result {result}")}]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!h.calls().contains("marker advance"), "{notes}");
+        assert_eq!(state_count(&h)?, Some(1), "{notes}");
+    }
+    Ok(())
+}
