@@ -1,14 +1,4 @@
-//! The watch list: the issues and pull requests whose facts each run reads again.
-//!
-//! GitHub moves a pull request's `updatedAt` for a comment, a review or a push, but not for a
-//! check result. A change that becomes ready for the person's review when its last required
-//! check passes is therefore never listed by the issues feed again, and its facts would never be
-//! read again. So each pull request with a review pending from the person stays on this list
-//! while it is open, and every run under the eligibility rule reads its facts, whether or not
-//! the feed lists it.
-//!
-//! The list is `watch.json` in the source's state directory:
-//! `{"version":1,"items":{"github:<owner>/<repo>":[<number>,…]}}`.
+//! Waiting review requests, and the next item a bounded fact run must read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -20,82 +10,94 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 
-/// The file that holds the list, in the source's state directory.
 pub(super) const WATCH_FILE: &str = "watch.json";
 const WATCH_VERSION: u32 = 1;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WatchFile {
     version: u32,
     items: BTreeMap<String, BTreeSet<u64>>,
+    #[serde(default)]
+    resume: Option<(String, u64)>,
 }
 
-/// The items each run reads again, by stream.
 #[derive(Debug, Default)]
 pub(super) struct Watch {
-    items: BTreeMap<String, BTreeSet<u64>>,
+    file: WatchFile,
 }
 
 impl Watch {
-    /// The list `dir` holds: empty when there is none, and empty with the reason when it cannot
-    /// be read, which costs the waiting items one run until the feed lists them again.
     pub(super) fn load(dir: &Path) -> (Self, Option<String>) {
         match read(dir) {
-            Ok(items) => (Self { items }, None),
+            Ok(file) => (Self { file }, None),
             Err(error) => (
                 Self::default(),
                 Some(format!(
-                    "{} could not be read, so no waiting item is read again this run: {error:#}",
+                    "{} could not be read; its contents are preserved and no item facts are read this run: {error:#}",
                     dir.join(WATCH_FILE).display()
                 )),
             ),
         }
     }
 
-    /// Writes the list to `dir`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the file cannot be written.
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
-        write(dir, &self.items)
+        write(dir, &self.file)
     }
 
-    /// The numbers watched in `stream`, lowest first.
     pub(super) fn items(&self, stream: &str) -> impl Iterator<Item = u64> + '_ {
-        self.items.get(stream).into_iter().flatten().copied()
+        self.file.items.get(stream).into_iter().flatten().copied()
+    }
+
+    pub(super) fn resume(&self) -> Option<(&str, u64)> {
+        self.file
+            .resume
+            .as_ref()
+            .map(|(stream, number)| (stream.as_str(), *number))
+    }
+
+    pub(super) fn set_resume(&mut self, resume: Option<(String, u64)>) {
+        self.file.resume = resume;
     }
 
     pub(super) fn keep(&mut self, stream: &str, number: u64) {
-        self.items
+        self.file
+            .items
             .entry(stream.to_owned())
             .or_default()
             .insert(number);
     }
 
     pub(super) fn forget(&mut self, stream: &str, number: u64) {
-        if let Some(numbers) = self.items.get_mut(stream) {
+        if let Some(numbers) = self.file.items.get_mut(stream) {
             numbers.remove(&number);
             if numbers.is_empty() {
-                self.items.remove(stream);
+                self.file.items.remove(stream);
             }
         }
     }
 
-    /// Forgets every stream not in `streams`, such as a repository the app no longer reads.
     pub(super) fn retain_streams(&mut self, streams: &[String]) {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();
-        self.items
+        self.file
+            .items
             .retain(|stream, _| planned.contains(stream.as_str()));
+        if self
+            .file
+            .resume
+            .as_ref()
+            .is_some_and(|(stream, _)| !planned.contains(stream.as_str()))
+        {
+            self.file.resume = None;
+        }
     }
 }
 
-fn read(dir: &Path) -> Result<BTreeMap<String, BTreeSet<u64>>> {
+fn read(dir: &Path) -> Result<WatchFile> {
     let path = dir.join(WATCH_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(WatchFile::default()),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
     let file: WatchFile =
@@ -107,30 +109,36 @@ fn read(dir: &Path) -> Result<BTreeMap<String, BTreeSet<u64>>> {
             file.version
         );
     }
-    Ok(file.items)
+    Ok(file)
 }
 
-fn write(dir: &Path, items: &BTreeMap<String, BTreeSet<u64>>) -> Result<()> {
-    let bytes = serde_json::to_vec(&WatchFile {
+fn write(dir: &Path, file: &WatchFile) -> Result<()> {
+    #[derive(Serialize)]
+    struct Saved<'a> {
+        version: u32,
+        items: &'a BTreeMap<String, BTreeSet<u64>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resume: &'a Option<(String, u64)>,
+    }
+    let bytes = serde_json::to_vec(&Saved {
         version: WATCH_VERSION,
-        items: items.clone(),
+        items: &file.items,
+        resume: &file.resume,
     })
     .context("serializing the GitHub watch list")?;
     write_replace(&dir.join(WATCH_FILE), &bytes)
 }
 
-/// Adds `items` to the watch list in `state_dir`, the GitHub source's state directory, so the
-/// next fetch reads their facts; returns how many were not on it yet.
+/// Adds items without replacing a watch list that cannot be read.
 ///
 /// # Errors
 ///
-/// Returns an error when the list there cannot be read or written: a list this cannot read is
-/// left as it is rather than replaced.
+/// Returns an error when the existing list cannot be read or the merged list cannot be written.
 pub fn seed_watch(state_dir: &Path, items: &BTreeMap<String, BTreeSet<u64>>) -> Result<usize> {
     let mut held = read(state_dir)?;
     let mut added = 0;
     for (stream, numbers) in items {
-        let watched = held.entry(stream.clone()).or_default();
+        let watched = held.items.entry(stream.clone()).or_default();
         for number in numbers {
             if watched.insert(*number) {
                 added += 1;
@@ -142,8 +150,7 @@ pub fn seed_watch(state_dir: &Path, items: &BTreeMap<String, BTreeSet<u64>>) -> 
     Ok(added)
 }
 
-/// The stream and number of the issue or pull request a GitHub pointer names, or `None` for a
-/// commit or any other pointer: `github:o/r#58/comment/1` names `("github:o/r", 58)`.
+/// The stream and item number a GitHub pointer names; commits name no item.
 #[must_use]
 pub fn github_item(pointer: &str) -> Option<(String, u64)> {
     let locator = pointer.strip_prefix("github:")?;

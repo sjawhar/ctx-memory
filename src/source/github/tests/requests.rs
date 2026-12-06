@@ -120,11 +120,13 @@ fn fact_pull(number: u64, state: &str, requests: Vec<Value>, events: Vec<Value>)
         "title": format!("Change {number}"),
         "url": format!("https://github.com/example-org/tasks/pull/{number}"),
         "headRefOid": HEAD,
-        "reviewDecision": null,
+        "baseRefName": "main",
+        "baseRef": {"branchProtectionRule": {"requiresCodeOwnerReviews": true, "requiredStatusCheckContexts": ["test"]}},
+        "reviewDecision": "REVIEW_REQUIRED",
         "author": actor("Bot", "example-implementer"),
-        "assignees": {"nodes": []},
-        "reviewRequests": {"nodes": Value::Array(requests)},
-        "timelineItems": {"nodes": Value::Array(events)},
+        "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": []},
+        "reviewRequests": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": Value::Array(requests)},
+        "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": Value::Array(events)},
     })
 }
 
@@ -142,13 +144,13 @@ fn owner_pull(number: u64) -> Value {
 fn fact_head(approved_on: &str, status: &str, conclusion: Option<&str>) -> Value {
     json!({
         "headRefOid": HEAD,
-        "latestOpinionatedReviews": {"nodes": [{
+        "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
             "state": "APPROVED",
             "submittedAt": "2026-10-25T10:30:00Z",
             "author": actor("Bot", "example-reviewer"),
             "commit": {"oid": approved_on},
         }]},
-        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {"nodes": [{
+        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
             "__typename": "CheckRun",
             "name": "test",
             "status": status,
@@ -287,9 +289,11 @@ fn a_not_ready_code_owner_request_is_watched_and_emitted_once_ready() -> Result<
     let second_request = next_request(&first, &waiting)?;
     let ready = run(&fake, &second_request, &ruled(60))?;
 
-    assert_eq!(
-        fake.get_log.borrow().len(),
-        0,
+    assert!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .all(|url| url.contains("/rules/branches/")),
         "{:?}",
         fake.get_log.borrow()
     );
@@ -336,6 +340,9 @@ fn a_persons_request_by_name_becomes_a_record_at_once() -> Result<()> {
             "requested": PERSON,
             "as_code_owner": false,
             "head": HEAD,
+            "code_owner_required": true,
+            "review_requests": [{"reviewer": PERSON, "team": false, "as_code_owner": false}],
+            "reviews": null,
         })
     );
     assert_eq!(record.ts, at(REQUESTED)?);
@@ -361,8 +368,8 @@ fn an_assignment_to_the_person_becomes_an_assigned_record() -> Result<()> {
             "state": "OPEN",
             "title": "Task 7",
             "url": "https://github.com/example-org/tasks/issues/7",
-            "assignees": {"nodes": [{"login": PERSON}]},
-            "timelineItems": {"nodes": [{
+            "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{"login": PERSON}]},
+            "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
                 "__typename": "AssignedEvent",
                 "createdAt": REQUESTED,
                 "actor": actor("Bot", "example-implementer"),
@@ -651,4 +658,213 @@ fn github_item_names_the_repository_and_number_of_an_item_pointer() {
     );
     assert_eq!(github_item("github:example-org/tasks@d56570d"), None);
     assert_eq!(github_item("slack:C0EXAMPLE01/1"), None);
+}
+
+#[test]
+fn a_later_watched_request_is_reached_while_earlier_requests_stay_open() -> Result<()> {
+    let fake = fake();
+    feed(&fake, Vec::new());
+    let first = first_request()?;
+    seed_watch(
+        &first.state_dir,
+        &BTreeMap::from([("github:example-org/tasks".to_owned(), (1..=31).collect())]),
+    )?;
+    for number in 1..=31 {
+        knows(
+            &fake,
+            number,
+            fact_pull(
+                number,
+                "OPEN",
+                vec![to_person(true)],
+                vec![asked(&actor("Bot", "example-implementer"))],
+            ),
+            Some(fact_head(
+                HEAD,
+                if number == 31 {
+                    "COMPLETED"
+                } else {
+                    "IN_PROGRESS"
+                },
+                Some("SUCCESS"),
+            )),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    let mut request = first.clone();
+    for _ in 0..4 {
+        let outcome = run(&fake, &request, &ruled(2))?;
+        seen.extend(
+            labelled(&outcome, "review-request")
+                .into_iter()
+                .map(|record| record.pointer.clone()),
+        );
+        request = next_request(&request, &outcome)?;
+        request.window_end += chrono::Duration::minutes(15);
+        fake.changed(&tasks(), "2026-10-25T00:00:00Z");
+    }
+    assert!(
+        seen.iter()
+            .any(|pointer| pointer.starts_with("github:example-org/tasks#31/review-request/")),
+        "{seen:?}"
+    );
+    assert_eq!(watched_numbers(&first)?.len(), 31);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_watch_file_is_preserved_and_disables_fact_reads() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        fact_pull(
+            58,
+            "OPEN",
+            vec![to_person(true)],
+            vec![asked(&actor("Bot", "example-implementer"))],
+        ),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let first = first_request()?;
+    std::fs::create_dir_all(&first.state_dir)?;
+    let path = first.state_dir.join("watch.json");
+    let bytes = b"{unreadable";
+    std::fs::write(&path, bytes)?;
+    let outcome = run(&fake, &first, &ruled(60))?;
+    assert_eq!(std::fs::read(&path)?, bytes);
+    assert_eq!(fake.fact_queries(), 0);
+    assert!(labelled(&outcome, "review-request").is_empty());
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("could not be read")),
+        "{:?}",
+        outcome.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn a_ruleset_can_establish_the_required_code_owner_review() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58), rest_pull(59)]);
+    for number in [58, 59] {
+        let mut item = owner_pull(number);
+        *item.get_mut("baseRef").context("base ref")? = Value::Null;
+        *item.get_mut("baseRefName").context("base name")? = json!("release/topic");
+        knows(
+            &fake,
+            number,
+            item,
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+    }
+    let url = format!(
+        "{}/repos/example-org/tasks/rules/branches/release%2Ftopic?per_page=100",
+        api_base()
+    );
+    fake.page(&url, page(vec![
+        json!({"type":"pull_request","parameters":{"require_code_owner_review":true}}),
+        json!({"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"test"}]}}),
+    ]));
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        2,
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|read| **read == url)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_truncated_ruleset_answer_does_not_fall_back_to_an_incomplete_rule() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let url = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    let mut answer = page(vec![
+        json!({"type":"pull_request","parameters":{"require_code_owner_review":true}}),
+    ]);
+    answer.next = Some(format!("{url}&page=2"));
+    fake.page(&url, answer);
+    let first = first_request()?;
+    let outcome = run(&fake, &first, &ruled(60))?;
+    assert!(labelled(&outcome, "review-request").is_empty());
+    assert_eq!(watched_numbers(&first)?, vec![58]);
+    Ok(())
+}
+
+#[test]
+fn branch_rule_reads_do_not_exceed_the_paid_rest_budget() -> Result<()> {
+    let fake = fake();
+    feed(&fake, Vec::new());
+    let first = first_request()?;
+    seed_watch(
+        &first.state_dir,
+        &BTreeMap::from([("github:example-org/tasks".to_owned(), BTreeSet::from([58]))]),
+    )?;
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let mut configured = ruled(60);
+    configured.request_budget = 1;
+    let outcome = run(&fake, &first, &configured)?;
+    assert!(
+        fake.get_log.borrow().len() <= 1,
+        "{:?}",
+        fake.get_log.borrow()
+    );
+    assert!(labelled(&outcome, "review-request").is_empty());
+    assert_eq!(watched_numbers(&first)?, vec![58]);
+    Ok(())
+}
+
+#[test]
+fn readable_classic_protection_is_used_when_the_rules_endpoint_is_missing() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let url = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    let mut answer = page(Vec::new());
+    answer.kind = PageKind::Missing;
+    fake.page(&url, answer);
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
+    Ok(())
 }

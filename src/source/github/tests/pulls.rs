@@ -49,11 +49,13 @@ fn pull(author: &Value, requests: Vec<Value>, events: Vec<Value>) -> Value {
         "title": "Add the parser",
         "url": "https://github.com/example-org/tasks/pull/58",
         "headRefOid": HEAD,
-        "reviewDecision": null,
+        "baseRefName": "main",
+        "baseRef": {"branchProtectionRule": {"requiresCodeOwnerReviews": true, "requiredStatusCheckContexts": ["test"]}},
+        "reviewDecision": "REVIEW_REQUIRED",
         "author": author,
-        "assignees": {"nodes": []},
-        "reviewRequests": {"nodes": Value::Array(requests)},
-        "timelineItems": {"nodes": Value::Array(events)},
+        "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": []},
+        "reviewRequests": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": Value::Array(requests)},
+        "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": Value::Array(events)},
     })
 }
 
@@ -76,8 +78,8 @@ fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> 
 fn head(reviews: Vec<Value>, checks: Vec<Value>) -> Value {
     json!({
         "headRefOid": HEAD,
-        "latestOpinionatedReviews": {"nodes": Value::Array(reviews)},
-        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {"nodes": Value::Array(checks)}}}}]},
+        "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": Value::Array(reviews)},
+        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": Value::Array(checks)}}}}]},
     })
 }
 
@@ -448,5 +450,157 @@ fn parse_items_answers_none_for_an_alias_the_answer_lacks() -> Result<()> {
         &[58],
     )
     .is_err());
+    Ok(())
+}
+
+#[test]
+fn readiness_requires_a_base_rule_not_only_an_owner_request() -> Result<()> {
+    for protection in [
+        json!(null),
+        json!({"branchProtectionRule": {"requiresCodeOwnerReviews": false, "requiredStatusCheckContexts": ["test"]}}),
+    ] {
+        let item = with(ready_pull(), "baseRef", protection);
+        let (found, _) = judged(&item, Some(&ready_head()))?;
+        assert!(!matches!(found, Kind::Ready { .. }), "{found:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_connections_cannot_make_a_request_ready() -> Result<()> {
+    for path in [
+        "/reviewRequests/pageInfo/hasNextPage",
+        "/timelineItems/pageInfo/hasPreviousPage",
+    ] {
+        let mut item = ready_pull();
+        *item.pointer_mut(path).context("fixture page info")? = json!(true);
+        let (found, _) = judged(&item, Some(&ready_head()))?;
+        assert!(!matches!(found, Kind::Ready { .. }), "{path}: {found:?}");
+    }
+    for path in [
+        "/latestOpinionatedReviews/pageInfo/hasNextPage",
+        "/commits/nodes/0/commit/statusCheckRollup/contexts/pageInfo/hasNextPage",
+    ] {
+        let mut head = ready_head();
+        *head.pointer_mut(path).context("fixture page info")? = json!(true);
+        let (found, _) = judged(&ready_pull(), Some(&head))?;
+        assert!(!matches!(found, Kind::Ready { .. }), "{path}: {found:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_empty_rollup_or_unread_required_status_is_waiting() -> Result<()> {
+    for checks in [
+        Vec::new(),
+        vec![json!({"__typename": "StatusContext"})],
+        vec![check("unrelated", "COMPLETED", Some("SUCCESS"), false)],
+    ] {
+        let facts = head(
+            vec![approved(&actor("Bot", "example-reviewer"), HEAD, REQUESTED)],
+            checks,
+        );
+        let (found, _) = judged(&ready_pull(), Some(&facts))?;
+        assert!(!matches!(found, Kind::Ready { .. }), "{found:?}");
+    }
+    let mut facts = ready_head();
+    *facts
+        .pointer_mut("/commits/nodes/0/commit/statusCheckRollup")
+        .context("rollup")? = Value::Null;
+    let (found, _) = judged(&ready_pull(), Some(&facts))?;
+    assert!(!matches!(found, Kind::Ready { .. }), "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn fact_queries_include_every_readiness_decision_field() {
+    let repo = repo("example-org", "tasks");
+    let items = items_query(&repo, &[58]);
+    let heads = heads_query(&repo, &[58]);
+    for (query, fields) in [
+        (
+            &items,
+            &[
+                "baseRefName",
+                "requiresCodeOwnerReviews",
+                "requiredStatusCheckContexts",
+                "isDraft",
+                "headRefOid",
+                "reviewDecision",
+                "asCodeOwner",
+                "requestedReviewer",
+                "createdAt",
+                "actor",
+                "hasNextPage",
+                "hasPreviousPage",
+            ][..],
+        ),
+        (
+            &heads,
+            &[
+                "headRefOid",
+                "latestOpinionatedReviews",
+                "state",
+                "submittedAt",
+                "author",
+                "commit",
+                "oid",
+                "statusCheckRollup",
+                "status",
+                "conclusion",
+                "completedAt",
+                "isRequired",
+                "hasNextPage",
+                "hasPreviousPage",
+            ][..],
+        ),
+    ] {
+        let text = query["query"].as_str().unwrap_or_default();
+        for field in fields {
+            assert!(text.split(|character: char| !character.is_ascii_alphanumeric() && character != '_').any(|token| token == *field), "query omits {field}");
+        }
+    }
+}
+
+#[test]
+fn missing_decision_fields_do_not_silently_become_success() -> Result<()> {
+    let mut item = ready_pull();
+    item.as_object_mut()
+        .context("pull object")?
+        .remove("reviewDecision");
+    let (found, _) = judged(&item, Some(&ready_head()))?;
+    assert!(!matches!(found, Kind::Ready { .. }), "{found:?}");
+    let item = with(ready_pull(), "reviewDecision", Value::Null);
+    let (found, _) = judged(&item, Some(&ready_head()))?;
+    assert!(!matches!(found, Kind::Ready { .. }), "{found:?}");
+    let mut item = ready_pull();
+    *item
+        .pointer_mut("/baseRef/branchProtectionRule/requiredStatusCheckContexts")
+        .context("required contexts")? = json!([]);
+    let mut facts = ready_head();
+    facts
+        .pointer_mut("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes/0")
+        .context("check")?
+        .as_object_mut()
+        .context("check object")?
+        .remove("status");
+    let (found, _) = judged(&item, Some(&facts))?;
+    assert!(!matches!(found, Kind::Ready { .. }), "{found:?}");
+    Ok(())
+}
+
+#[test]
+fn an_unread_actor_type_cannot_turn_an_automated_request_into_a_persons_request() -> Result<()> {
+    let mut item = pull(
+        &actor("Bot", "example-implementer"),
+        vec![user(PERSON, false)],
+        vec![asked(&actor("Bot", "example-implementer"), REQUESTED)],
+    );
+    item.pointer_mut("/timelineItems/nodes/0/actor")
+        .and_then(Value::as_object_mut)
+        .context("request actor")?
+        .remove("__typename");
+    let (found, _) = judged(&item, None)?;
+    assert_eq!(found, Kind::UnreadFacts);
     Ok(())
 }

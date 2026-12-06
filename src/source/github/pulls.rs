@@ -14,8 +14,7 @@
 //! GraphQL spells a bot's login without the `[bot]` that REST gives it; every login here is
 //! spelled as REST spells it, so one test of a login serves both.
 //!
-//! The query asks no `StatusContext`: the deployment's GitHub App holds no `statuses`
-//! permission, so a required commit status is not read, and only required check runs decide.
+//! Required commit statuses that cannot be read leave the request waiting.
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
@@ -30,14 +29,15 @@ pub(super) const ITEMS_PER_QUERY: usize = 10;
 
 /// What each item query asks of an issue or a pull request.
 const ITEM_FIELDS: &str = "__typename \
-    ... on Issue { number state title url assignees(first: 20) { nodes { login } } \
-      timelineItems(itemTypes: [ASSIGNED_EVENT], last: 20) { nodes { __typename ... on AssignedEvent { \
+    ... on Issue { number state title url assignees(first: 20) { pageInfo { hasNextPage hasPreviousPage } nodes { login } } \
+      timelineItems(itemTypes: [ASSIGNED_EVENT], last: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { __typename ... on AssignedEvent { \
         createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } } \
-    ... on PullRequest { number state isDraft title url headRefOid reviewDecision author { __typename login } \
-      assignees(first: 20) { nodes { login } } \
-      reviewRequests(first: 30) { nodes { asCodeOwner requestedReviewer { __typename \
+    ... on PullRequest { number state isDraft title url headRefOid baseRefName reviewDecision author { __typename login } \
+      baseRef { branchProtectionRule { requiresCodeOwnerReviews requiredStatusCheckContexts } } \
+      assignees(first: 20) { pageInfo { hasNextPage hasPreviousPage } nodes { login } } \
+      reviewRequests(first: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { asCodeOwner requestedReviewer { __typename \
         ... on User { login } ... on Team { slug } ... on Bot { login } } } } \
-      timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT, ASSIGNED_EVENT], last: 30) { nodes { __typename \
+      timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT, ASSIGNED_EVENT], last: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { __typename \
         ... on ReviewRequestedEvent { createdAt actor { __typename login } \
           requestedReviewer { __typename ... on User { login } ... on Team { slug } } } \
         ... on AssignedEvent { createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } }";
@@ -98,12 +98,28 @@ pub(super) struct ItemFacts {
     pub(super) title: String,
     pub(super) url: String,
     pub(super) head: Option<String>,
+    pub(super) base: Option<String>,
+    pub(super) rules: Option<BranchRules>,
+    pub(super) completeness: Completeness,
+    pub(super) read_head: Option<HeadFacts>,
     pub(super) review_decision: Option<String>,
     pub(super) author: Option<Login>,
     pub(super) assignees: Vec<String>,
     pub(super) requests: Vec<PendingRequest>,
     pub(super) request_events: Vec<RequestEvent>,
     pub(super) assign_events: Vec<AssignEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Completeness {
+    Complete,
+    Incomplete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BranchRules {
+    pub(super) code_owner: bool,
+    pub(super) contexts: Vec<String>,
 }
 
 /// A reviewer's latest opinion of a pull request.
@@ -130,6 +146,7 @@ pub(super) struct HeadFacts {
     pub(super) head: String,
     pub(super) reviews: Vec<HeadReview>,
     pub(super) required: Vec<RequiredCheck>,
+    pub(super) complete: bool,
 }
 
 /// Why a pending review request does not need the person yet; a log line names it as
@@ -151,6 +168,10 @@ pub(super) enum Wait {
     UnreviewedHead,
     /// Someone else requested changes.
     ChangesRequested,
+    BranchRules,
+    CodeOwnerNotRequired,
+    IncompleteFacts,
+    RequiredStatuses,
 }
 
 impl Wait {
@@ -164,6 +185,10 @@ impl Wait {
             Self::Checks => "checks",
             Self::UnreviewedHead => "unreviewed-head",
             Self::ChangesRequested => "changes-requested",
+            Self::BranchRules => "unread-branch-rules",
+            Self::CodeOwnerNotRequired => "code-owner-not-required",
+            Self::IncompleteFacts => "incomplete-facts",
+            Self::RequiredStatuses => "unread-required-statuses",
         }
     }
 }
@@ -181,12 +206,16 @@ pub(super) enum Kind {
     },
     /// A request that does not need the person yet — on a closed item, or a code-owner request
     /// on a change not ready — and the first reason why.
-    Waiting { event: RequestEvent, why: Wait },
+    Waiting {
+        event: RequestEvent,
+        why: Wait,
+    },
     /// A request by name that an agent or a bot made, which never needs the person.
     NotEligible(RequestEvent),
     /// A review is pending from the person, and the timeline the query reads holds no event
     /// that asked for it.
     NoRequestEvent,
+    UnreadFacts,
     /// No review is pending from the person.
     None,
 }
@@ -204,8 +233,8 @@ pub(super) fn heads_query(repo: &Repo, numbers: &[u64]) -> Value {
     aliased_query(repo, numbers, |index| {
         format!(
             "i{index}: pullRequest(number: $i{index}) {{ headRefOid \
-             latestOpinionatedReviews(first: 30) {{ nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
-             commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ nodes {{ __typename \
+             latestOpinionatedReviews(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
+             commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ __typename \
              ... on CheckRun {{ name status conclusion completedAt isRequired(pullRequestNumber: $i{index}) }} }} }} }} }} }} }} }}"
         )
     })
@@ -331,13 +360,30 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
         number,
         is_pull,
         open: text(node, "state")? == "OPEN",
-        draft: node
-            .get("isDraft")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        draft: if is_pull {
+            node.get("isDraft")
+                .and_then(Value::as_bool)
+                .context("no isDraft")?
+        } else {
+            false
+        },
         title: text(node, "title")?.to_owned(),
         url: text(node, "url")?.to_owned(),
         head: optional_text(node, "headRefOid"),
+        base: optional_text(node, "baseRefName"),
+        rules: classic_rules(node)?,
+        completeness: if complete(node, "timelineItems")
+            && complete(node, "assignees")
+            && (!is_pull
+                || (complete(node, "reviewRequests")
+                    && node.get("reviewDecision").is_some()
+                    && node.get("baseRefName").is_some_and(Value::is_string)))
+        {
+            Completeness::Complete
+        } else {
+            Completeness::Incomplete
+        },
+        read_head: None,
         review_decision: optional_text(node, "reviewDecision"),
         author: node.get("author").and_then(login),
         assignees: nodes(node, "assignees")
@@ -345,42 +391,76 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
             .map(str::to_owned)
             .collect(),
         requests: nodes(node, "reviewRequests")
-            .filter_map(|request| {
-                Some(PendingRequest {
-                    reviewer: reviewer(request.get("requestedReviewer")?)?,
+            .map(|request| -> Result<PendingRequest> {
+                Ok(PendingRequest {
+                    reviewer: reviewer(
+                        request
+                            .get("requestedReviewer")
+                            .context("no requestedReviewer")?,
+                    )
+                    .context("unknown requestedReviewer")?,
                     as_code_owner: request
                         .get("asCodeOwner")
                         .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                        .context("no asCodeOwner")?,
                 })
             })
-            .collect(),
+            .collect::<Result<_>>()?,
         request_events,
         assign_events,
     })
 }
 
+fn classic_rules(node: &Value) -> Result<Option<BranchRules>> {
+    node.pointer("/baseRef/branchProtectionRule")
+        .filter(|rule| !rule.is_null())
+        .map(|rule| -> Result<BranchRules> {
+            Ok(BranchRules {
+                code_owner: rule
+                    .get("requiresCodeOwnerReviews")
+                    .and_then(Value::as_bool)
+                    .context("no requiresCodeOwnerReviews")?,
+                contexts: rule
+                    .get("requiredStatusCheckContexts")
+                    .and_then(Value::as_array)
+                    .context("no requiredStatusCheckContexts")?
+                    .iter()
+                    .map(|context| {
+                        context
+                            .as_str()
+                            .map(str::to_owned)
+                            .context("invalid required status context")
+                    })
+                    .collect::<Result<_>>()?,
+            })
+        })
+        .transpose()
+}
+
 fn head_facts(node: &Value) -> Result<HeadFacts> {
-    let reviews = nodes(node, "latestOpinionatedReviews")
+    let reviews: Vec<HeadReview> = nodes(node, "latestOpinionatedReviews")
         .filter_map(|review| {
             Some(HeadReview {
                 author: review.get("author").and_then(login)?,
                 state: review.get("state").and_then(Value::as_str)?.to_owned(),
                 commit: review
-                    .get("commit")
-                    .and_then(|commit| commit.get("oid"))
+                    .pointer("/commit/oid")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 at: time(review, "submittedAt").ok(),
             })
         })
         .collect();
-    let required = nodes(node, "commits")
+    let commit = nodes(node, "commits")
         .last()
-        .and_then(|commit| commit.pointer("/commit/statusCheckRollup/contexts/nodes"))
-        .and_then(Value::as_array)
+        .and_then(|node| node.get("commit"));
+    let rollup = commit.and_then(|commit| commit.get("statusCheckRollup"));
+    let contexts: Vec<&Value> = rollup
         .into_iter()
-        .flatten()
+        .flat_map(|rollup| nodes(rollup, "contexts"))
+        .collect();
+    let required: Vec<RequiredCheck> = contexts
+        .iter()
         .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
         .filter_map(|context| {
             Some(RequiredCheck {
@@ -391,20 +471,36 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
             })
         })
         .collect();
+    let complete = complete(node, "latestOpinionatedReviews")
+        && reviews.len() == nodes(node, "latestOpinionatedReviews").count()
+        && reviews.iter().all(|review| review.at.is_some())
+        && required.len()
+            == contexts
+                .iter()
+                .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
+                .count()
+        && required
+            .iter()
+            .all(|check| check.completed.is_some() || check.status != "COMPLETED")
+        && commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid")
+        && rollup.is_some_and(|rollup| complete(rollup, "contexts"))
+        && !contexts.is_empty()
+        && contexts.iter().all(|context| {
+            context["__typename"] == "CheckRun"
+                && context.get("isRequired").is_some_and(Value::is_boolean)
+        });
     Ok(HeadFacts {
         head: text(node, "headRefOid")?.to_owned(),
         reviews,
         required,
+        complete,
     })
 }
 
 /// A GraphQL actor or author as REST spells it: a bot's login ends in `[bot]`.
 fn login(actor: &Value) -> Option<Login> {
     let name = actor.get("login").and_then(Value::as_str)?;
-    let kind = actor
-        .get("__typename")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let kind = actor.get("__typename").and_then(Value::as_str)?;
     let login = if kind == "Bot" && !name.to_ascii_lowercase().ends_with("[bot]") {
         format!("{name}[bot]")
     } else {
@@ -433,6 +529,23 @@ fn nodes<'a>(node: &'a Value, connection: &str) -> impl Iterator<Item = &'a Valu
         .into_iter()
         .flatten()
         .filter(|found| !found.is_null())
+}
+
+fn complete(node: &Value, connection: &str) -> bool {
+    node.get(connection).is_some_and(|connection| {
+        connection
+            .get("nodes")
+            .and_then(Value::as_array)
+            .is_some_and(|nodes| nodes.iter().all(Value::is_object))
+            && connection
+                .pointer("/pageInfo/hasNextPage")
+                .and_then(Value::as_bool)
+                == Some(false)
+            && connection
+                .pointer("/pageInfo/hasPreviousPage")
+                .and_then(Value::as_bool)
+                == Some(false)
+    })
 }
 
 fn text<'a>(node: &'a Value, field: &str) -> Result<&'a str> {
@@ -471,9 +584,14 @@ fn only_owner_request(item: &ItemFacts, person: &str) -> bool {
 /// yet, and the person is the one code owner whose review is pending.
 pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
     item.is_pull
+        && item.completeness == Completeness::Complete
+        && item.rules.as_ref().is_some_and(|rules| rules.code_owner)
         && item.open
         && !item.draft
-        && item.review_decision.as_deref() != Some("APPROVED")
+        && matches!(
+            item.review_decision.as_deref(),
+            Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED")
+        )
         && only_owner_request(item, person)
 }
 
@@ -481,6 +599,9 @@ pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
 /// request's author is never read.
 pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) -> Kind {
     let person = people.person();
+    if item.completeness == Completeness::Incomplete {
+        return Kind::UnreadFacts;
+    }
     let Some(pending) = item
         .requests
         .iter()
@@ -504,16 +625,25 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
         };
     }
     if !pending.as_code_owner {
-        let actor = event.actor.as_ref();
-        return if people.is_person(
-            actor.map(|actor| actor.login.as_str()),
-            actor.map(|actor| actor.kind.as_str()),
-        ) {
+        let Some(actor) = event.actor.as_ref() else {
+            return Kind::UnreadFacts;
+        };
+        return if people.is_person(Some(&actor.login), Some(&actor.kind)) {
             Kind::ByName(event)
         } else {
             Kind::NotEligible(event)
         };
     }
+    code_owner_kind(item, head, people, event)
+}
+
+fn code_owner_kind(
+    item: &ItemFacts,
+    head: Option<&HeadFacts>,
+    people: &People,
+    event: RequestEvent,
+) -> Kind {
+    let person = people.person();
     let waiting = |why| Kind::Waiting {
         event: event.clone(),
         why,
@@ -521,15 +651,33 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
     if item.draft {
         return waiting(Wait::Draft);
     }
-    if item.review_decision.as_deref() == Some("APPROVED") {
-        return waiting(Wait::Approved);
+    match item.review_decision.as_deref() {
+        Some("APPROVED") => return waiting(Wait::Approved),
+        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED") => {}
+        _ => return waiting(Wait::IncompleteFacts),
     }
     if !only_owner_request(item, person) {
         return waiting(Wait::OtherCodeOwner);
     }
+    let Some(rules) = &item.rules else {
+        return waiting(Wait::BranchRules);
+    };
+    if !rules.code_owner {
+        return waiting(Wait::CodeOwnerNotRequired);
+    }
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
         return waiting(Wait::NoHeadFacts);
     };
+    if !head.complete {
+        return waiting(Wait::IncompleteFacts);
+    }
+    if !rules
+        .contexts
+        .iter()
+        .all(|name| head.required.iter().any(|check| check.name == *name))
+    {
+        return waiting(Wait::RequiredStatuses);
+    }
     let passed = head.required.iter().all(|check| {
         check.status == "COMPLETED"
             && matches!(
@@ -572,12 +720,11 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
     }
 }
 
-/// Whether a later run should read `item` again: it is open and a review is pending from the
-/// person.
 pub(super) fn watched(item: &ItemFacts, person: &str) -> bool {
     item.open
-        && item
-            .requests
-            .iter()
-            .any(|request| request.reviewer.is_user(person))
+        && (item.completeness == Completeness::Incomplete
+            || item
+                .requests
+                .iter()
+                .any(|request| request.reviewer.is_user(person)))
 }

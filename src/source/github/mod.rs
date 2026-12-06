@@ -37,7 +37,9 @@ use crate::eligibility::People;
 use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
-use collect::{collect_repo, follow_items, FactsBudget, FactsRun, Followed, Governor, Stop};
+use collect::{
+    collect_repo, follow_items, FactsBudget, FactsRun, Followed, Governor, Reader, Stop,
+};
 pub use collect::{RequestLine, RequestTo, RequestVerdict};
 use cursor_state::{Position, State};
 use records::stream_id;
@@ -415,11 +417,14 @@ fn facts_run<'a>(
             stream: None,
             message,
         })?;
+        return Ok(None);
     }
     Ok(Some(FactsRun {
         rule,
         budget: FactsBudget(rule.facts_query_budget),
         watch,
+        first_unread: None,
+        rules: BTreeMap::new(),
     }))
 }
 
@@ -465,10 +470,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     // would read the other installations from their first repository on every run. A point in
     // an installation that did not answer this run is kept for the run that reads it.
     let previous = state.first.take();
-    let start = previous
-        .as_deref()
-        .and_then(|first| repos.iter().position(|(_, repo)| stream_id(repo) == first))
-        .unwrap_or(0);
+    let start = starting_repository(&repos, facts.as_ref(), previous.as_deref());
     // A start at a repository the deployment excludes is no start: that repository is not read.
     let unplanned = previous.filter(|first| !streams.contains(first) && !withheld.contains(first));
     let mut first_stopped = None;
@@ -485,6 +487,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
                 request,
                 facts.as_mut(),
                 repo,
+                &mut governor,
                 api,
             );
             state.settle(&stream, &collected.2);
@@ -545,9 +548,21 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     state.save(&request.state_dir)
 }
 
+fn starting_repository(
+    repos: &[(u64, Repo)],
+    facts: Option<&FactsRun<'_>>,
+    previous: Option<&str>,
+) -> usize {
+    facts
+        .and_then(|facts| facts.watch.resume().map(|(stream, _)| stream))
+        .or(previous)
+        .and_then(|first| repos.iter().position(|(_, repo)| stream_id(repo) == first))
+        .unwrap_or(0)
+}
+
 /// The stream of a repository in which, by the pre-pass, nothing the REST listings name changed
-/// since the stream's stored time: the window carries everything up to its end and costs no
-/// REST request, and the cursor keeps the head the stream holds, which is the branch's head
+/// since the stream's stored time: the window carries everything up to its end without a
+/// REST feed request, and the cursor keeps the head the stream holds, which is the branch's head
 /// still. Under the eligibility rule its watched items are read all the same, since a check
 /// result moves no pull request's `updatedAt`.
 fn unchanged_stream<C: GithubApi + ?Sized>(
@@ -556,6 +571,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
     request: &FetchRequest,
     facts: Option<&mut FactsRun<'_>>,
     repo: &Repo,
+    governor: &mut Governor,
     api: &C,
 ) -> (Vec<String>, Vec<crate::record::Record>, String) {
     let cursor = Position {
@@ -567,7 +583,13 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
     }
     .cursor();
     let followed = facts.map_or_else(Followed::default, |facts| {
-        follow_items(installation, repo, &[], facts, request.window_end, api)
+        follow_items(
+            repo,
+            &[],
+            facts,
+            request.window_end,
+            &mut Reader::new(api, installation, governor),
+        )
     });
     (followed.warnings, followed.records, cursor)
 }
