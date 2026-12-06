@@ -780,33 +780,93 @@ fn pairs(value: &Value, path: &str, first: &str, second: &str) -> Vec<(String, S
         .unwrap_or_default()
 }
 
-/// The `(ts, pointer)` pairs of each page `ctx pending` lists of window `id`, oldest page first,
-/// each page recorded with `ctx marker page` as a cycle records it before the next is listed.
+/// Each answer `ctx pending` gives while it lists window `id` a page at a time, oldest page
+/// first, each page recorded with `ctx marker page` as a cycle records it before the next is
+/// listed.
+fn pending_pages(tree: &Path, root: &Path, id: &str, exclude: &str) -> Result<Vec<Value>> {
+    let mut pages = Vec::new();
+    for _ in 0..10 {
+        let answer = eligible_ctx(tree, root, &["pending"], exclude)?;
+        let last = answer
+            .pointer("/windows/0/page/last")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let ends_at = answer
+            .pointer("/windows/0/page/ends_at")
+            .and_then(Value::as_str)
+            .filter(|_| !last)
+            .map(str::to_owned);
+        pages.push(answer);
+        let Some(ends_at) = ends_at else {
+            break;
+        };
+        eligible_ctx(tree, root, &["marker", "page", id, &ends_at], exclude)?;
+    }
+    Ok(pages)
+}
+
+/// The `(ts, pointer)` pairs of each page `ctx pending` lists of window `id`, as
+/// [`pending_pages`] reads them.
 fn pages_of(
     tree: &Path,
     root: &Path,
     id: &str,
     exclude: &str,
 ) -> Result<Vec<Vec<(String, String)>>> {
-    let mut pages = Vec::new();
-    for _ in 0..10 {
-        let answer = eligible_ctx(tree, root, &["pending"], exclude)?;
-        pages.push(pairs(&answer, "/delta/new_messages", "ts", "pointer"));
-        let last = answer
-            .pointer("/windows/0/page/last")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let Some(ends_at) = answer
-            .pointer("/windows/0/page/ends_at")
-            .and_then(Value::as_str)
-            .filter(|_| !last)
-        else {
-            break;
-        };
-        eligible_ctx(tree, root, &["marker", "page", id, ends_at], exclude)?;
-    }
-    Ok(pages)
+    Ok(pending_pages(tree, root, id, exclude)?
+        .iter()
+        .map(|answer| pairs(answer, "/delta/new_messages", "ts", "pointer"))
+        .collect())
 }
+
+/// The strings of the array at `path` of `value`.
+fn strings(value: &Value, path: &str) -> Vec<String> {
+    value
+        .pointer(path)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The `pointer` of each object in the array at `path` of `value`.
+fn pointers(value: &Value, path: &str) -> Vec<String> {
+    value
+        .pointer(path)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("pointer").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A person's comment, an agent's comment, a person's comment on a stream [`MIXED_EXCLUDE`]
+/// names, a commit, and a later comment of the person.
+const MIXED_MESSAGES: [Listed<'static>; 5] = [
+    RULED_MESSAGES[0],
+    RULED_MESSAGES[1],
+    (
+        "github:example-org/private#1/comment/21",
+        "comment",
+        "ada",
+        "User",
+        4,
+    ),
+    RULED_MESSAGES[2],
+    (
+        "github:example-org/tasks#7/comment/15",
+        "comment",
+        "ada",
+        "User",
+        5,
+    ),
+];
+
+/// The `CTX_EXCLUDE` the tests of [`MIXED_MESSAGES`] set.
+const MIXED_EXCLUDE: &str = "github:example-org/private#*";
 
 /// The kept rows are exactly what `ctx pending` lists for the window, in its order, with the
 /// same exclusion; a message `CTX_EXCLUDE` names is a row dropped as `excluded`. With pages of
@@ -814,26 +874,8 @@ fn pages_of(
 /// list the kept rows, and the first page's boundary cuts the rows as it cuts pending's.
 #[test]
 fn eligible_kept_rows_are_what_pending_lists() -> Result<()> {
-    let exclude = "github:example-org/private#*";
-    let messages: [Listed<'_>; 5] = [
-        RULED_MESSAGES[0],
-        RULED_MESSAGES[1],
-        (
-            "github:example-org/private#1/comment/21",
-            "comment",
-            "ada",
-            "User",
-            4,
-        ),
-        RULED_MESSAGES[2],
-        (
-            "github:example-org/tasks#7/comment/15",
-            "comment",
-            "ada",
-            "User",
-            5,
-        ),
-    ];
+    let exclude = MIXED_EXCLUDE;
+    let messages = MIXED_MESSAGES;
     let id = ELIGIBLE_WINDOWS[0];
     let root = scratch()?;
     let tree = eligible_tree(&root, "")?;
@@ -907,6 +949,105 @@ fn eligible_kept_rows_are_what_pending_lists() -> Result<()> {
             assert!(first_page.contains(&(ts, pointer)), "{first_page:?}");
         }
     }
+    Ok(())
+}
+
+/// The pointers the ingest runner needs a disposition for are what the eligibility rule keeps:
+/// each window's `listed_pointers` in a `ctx pending` answer are that window's kept rows, in
+/// their order, and with pages of one message the pages' `listed_pointers` together are the
+/// kept rows, each page's being the messages its delta lists.
+#[test]
+fn eligible_kept_rows_are_the_pointers_pending_needs_a_disposition_for() -> Result<()> {
+    let later: [Listed<'_>; 2] = [
+        (
+            "github:example-org/tasks#8/comment/31",
+            "comment",
+            "example-reviewer[bot]",
+            "Bot",
+            6,
+        ),
+        (
+            "github:example-org/tasks#8/comment/32",
+            "comment",
+            "ada",
+            "User",
+            7,
+        ),
+    ];
+    let (first, second) = (ELIGIBLE_WINDOWS[0], ELIGIBLE_WINDOWS[1]);
+    let root = scratch()?;
+    let tree = eligible_tree(&root, "")?;
+    eligible_window(&root, first, &MIXED_MESSAGES)?;
+    eligible_window(&root, second, &later)?;
+    let kept = [first, second].map(|id| {
+        eligible_ctx(
+            &tree,
+            &root,
+            &["eligible", "--window", id, "--only", "kept"],
+            MIXED_EXCLUDE,
+        )
+    });
+    let pending = eligible_ctx(&tree, &root, &["pending"], MIXED_EXCLUDE);
+    remove_scratch(&root)?;
+    let [kept_first, kept_second] = kept;
+    let (kept_first, kept_second, pending) = (kept_first?, kept_second?, pending?);
+    let kept_first = pointers(&kept_first, "/windows/0/messages");
+    let kept_second = pointers(&kept_second, "/windows/0/messages");
+
+    assert_eq!(
+        kept_first,
+        vec![
+            "github:example-org/tasks#7/comment/11",
+            "github:example-org/tasks#7/comment/15"
+        ]
+    );
+    assert_eq!(kept_second, vec!["github:example-org/tasks#8/comment/32"]);
+    let listed: Vec<(String, Vec<String>)> = pending
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|window| {
+            (
+                window
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                strings(window, "/listed_pointers"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (first.to_owned(), kept_first.clone()),
+            (second.to_owned(), kept_second),
+        ],
+        "{pending}"
+    );
+
+    // Pages of one message, each recorded as the runner records it.
+    let root = scratch()?;
+    let tree = eligible_tree(&root, "page_messages = 1")?;
+    eligible_window(&root, first, &MIXED_MESSAGES)?;
+    let pages = pending_pages(&tree, &root, first, MIXED_EXCLUDE);
+    remove_scratch(&root)?;
+    let pages = pages?;
+
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    for page in &pages {
+        assert_eq!(
+            strings(page, "/windows/0/listed_pointers"),
+            pointers(page, "/delta/new_messages"),
+            "{page}"
+        );
+    }
+    let union: Vec<String> = pages
+        .iter()
+        .flat_map(|page| strings(page, "/windows/0/listed_pointers"))
+        .collect();
+    assert_eq!(union, kept_first, "{pages:?}");
     Ok(())
 }
 
