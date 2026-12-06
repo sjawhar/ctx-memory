@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::Value;
 
-use crate::api::slack::SlackClient;
+use crate::api::slack::{html_unescape, SlackClient};
 use crate::atomic::write_replace;
 use crate::record::Record;
 use crate::source::content_net::{self, ContentNet, Hit};
@@ -536,25 +536,114 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
 /// Slack writes an address as `<mailto:ada@example.com|ada@example.com>`, so the bar between
 /// the two reads as a separator here, as the brackets and the colon already do. Backticks
 /// delimit inline code and code blocks, where Slack does not turn an address into a link.
+/// Raw attachment and block strings still carry Slack's HTML escapes, which are decoded once
+/// before checking an address, just as the message renderer decodes its text.
 pub(super) fn net_hit(net: &ContentNet, record: &Record) -> Option<Hit> {
-    net.hit_in_record(record).or_else(|| {
-        (net.has_addresses()
-            && (record
-                .text
-                .split(['|', '`'])
-                .any(|text| net.names_address(text))
-                || address_in_value(net, &record.raw)))
-        .then_some(Hit::Address)
-    })
+    if net.is_empty() {
+        return None;
+    }
+    net.hit_in_record(record)
+        .or_else(|| text_hit(net, &record.text, true))
+        .or_else(|| visible_hit(net, &record.raw))
 }
 
-fn address_in_value(net: &ContentNet, value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.split(['|', '`']).any(|text| net.names_address(text)),
-        Value::Array(items) => items.iter().any(|item| address_in_value(net, item)),
-        Value::Object(fields) => fields.values().any(|value| address_in_value(net, value)),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+fn names_prose_address(net: &ContentNet, text: &str) -> bool {
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '|' | '`' | '<' | '>' | ',' | ';' | ':' | '"' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+    })
+    .any(|token| net.names_address(token.trim_end_matches(['.', '!', '?', '\''])))
+}
+
+fn text_hit(net: &ContentNet, text: &str, mrkdwn: bool) -> Option<Hit> {
+    let raw_hit = net.hit_in(text).or_else(|| {
+        (net.has_addresses() && names_prose_address(net, text)).then_some(Hit::Address)
+    });
+    if raw_hit.is_some() || !mrkdwn || !text.contains(['*', '_', '~', '`', '<']) {
+        return raw_hit;
     }
+    let mut visible = String::with_capacity(text.len());
+    append_mrkdwn(text, &mut visible);
+    text_hit(net, &visible, false)
+}
+
+fn decoded_text_hit(net: &ContentNet, text: &str, mrkdwn: bool) -> Option<Hit> {
+    let decoded = text.contains('&').then(|| html_unescape(text));
+    text_hit(net, decoded.as_deref().unwrap_or(text), mrkdwn)
+}
+
+fn visible_hit(net: &ContentNet, value: &Value) -> Option<Hit> {
+    match value {
+        Value::String(text) => decoded_text_hit(net, text, true),
+        Value::Array(items) => items.iter().find_map(|item| visible_hit(net, item)),
+        Value::Object(fields) => match fields.get("type").and_then(Value::as_str) {
+            Some("plain_text" | "text" | "link") => fields.values().find_map(|value| match value {
+                Value::String(text) => decoded_text_hit(net, text, false),
+                _ => visible_hit(net, value),
+            }),
+            Some("rich_text_section" | "rich_text_quote" | "rich_text_preformatted") => {
+                let mut visible = String::new();
+                if let Some(elements) = fields.get("elements").and_then(Value::as_array) {
+                    for element in elements {
+                        let text = element
+                            .get("text")
+                            .or_else(|| element.get("url"))
+                            .and_then(Value::as_str);
+                        if let Some(text) = text {
+                            if text.contains('&') {
+                                visible.push_str(&html_unescape(text));
+                            } else {
+                                visible.push_str(text);
+                            }
+                        } else {
+                            // An inline object is visible content, not whitespace between text runs.
+                            visible.push('\u{fffc}');
+                        }
+                    }
+                }
+                text_hit(net, &visible, false)
+                    .or_else(|| fields.values().find_map(|value| visible_hit(net, value)))
+            }
+            _ => fields.values().find_map(|value| visible_hit(net, value)),
+        },
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
+}
+
+fn append_mrkdwn(mut text: &str, visible: &mut String) {
+    while let Some(index) = text.find(['*', '_', '~', '`', '<']) {
+        let (before, suffix) = text.split_at(index);
+        visible.push_str(before);
+        let Some(marker) = suffix.chars().next() else {
+            break;
+        };
+        let delimiter = match marker {
+            '`' if suffix.starts_with("```") => "```",
+            '`' => "`",
+            '*' => "*",
+            '_' => "_",
+            '~' => "~",
+            '<' => "<",
+            _ => break,
+        };
+        let after_open = suffix.strip_prefix(delimiter).unwrap_or(suffix);
+        let close = if marker == '<' { ">" } else { delimiter };
+        if let Some((inside, after_close)) = after_open.split_once(close) {
+            match marker {
+                '`' => visible.push_str(inside),
+                '<' => visible.push_str(inside.split_once('|').map_or(inside, |(_, label)| label)),
+                _ => append_mrkdwn(inside, visible),
+            }
+            text = after_close;
+        } else {
+            visible.push_str(delimiter);
+            text = after_open;
+        }
+    }
+    visible.push_str(text);
 }
 
 fn parse_pointer<'a>(

@@ -1,5 +1,8 @@
 //! Unit tests for the Slack source.
 
+#[path = "../../../../tests/support/fake_http.rs"]
+pub(super) mod http;
+
 pub(super) use std::cell::RefCell;
 pub(super) use std::collections::BTreeMap;
 pub(super) use std::io::{BufRead as _, BufReader, Write as _};

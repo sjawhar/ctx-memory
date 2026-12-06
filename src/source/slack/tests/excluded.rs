@@ -308,6 +308,74 @@ fn an_excluded_address_in_slack_attachment_text_is_withheld() -> Result<()> {
 }
 
 #[test]
+fn escaped_addresses_in_attachments_and_blocks_are_checked_as_slack_displays_them() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    for (escaped, matches) in [
+        ("partner&amp;sales@outside.example", true),
+        ("partner&amp;amp;sales@outside.example", false),
+        ("other&amp;sales@outside.example", false),
+        ("partner&amp;sales@outside.example.com", false),
+    ] {
+        for (field, value) in [
+            (
+                "attachments",
+                json!([{"text": format!("Contact <mailto:{escaped}|Partner>")}]),
+            ),
+            (
+                "blocks",
+                json!([{
+                    "type": "section",
+                    "text": {"type": "mrkdwn", "text": format!("Contact <mailto:{escaped}|Partner>")}
+                }]),
+            ),
+        ] {
+            for excluded in [true, false] {
+                let root = scratch("slack-escaped-address")?;
+                let mut api = api_saying("details attached", &sent);
+                for messages in api.histories.values_mut() {
+                    let message = messages
+                        .first_mut()
+                        .context("the conversation has one message")?
+                        .as_object_mut()
+                        .context("the Slack message is an object")?;
+                    message.insert(field.to_owned(), value.clone());
+                }
+                let lists = if excluded {
+                    json!({"exclude_emails": ["partner&sales@outside.example"]})
+                } else {
+                    json!({})
+                };
+                let request = fetch_request_excluding(&root, end, &lists)?;
+                crate::source::content_net::tests::take_logged();
+                let fetched = fetch_net(&request, &api)?;
+                let pointer = format!("slack:D0DIRECT01/{sent}");
+                let resolved = resolve_net(&request.config, &pointer, &api)?;
+                let logged = crate::source::content_net::tests::take_logged();
+                std::fs::remove_dir_all(root)?;
+                if excluded && matches {
+                    assert!(pointers(&fetched).is_empty(), "{field}: {fetched:?}");
+                    assert!(pointers(&resolved).is_empty(), "{field}: {resolved:?}");
+                    assert!(
+                        logged.iter().all(|line| {
+                            line.contains(r#""reason":"private-address""#)
+                                && !line.contains("partner")
+                        }),
+                        "{logged:?}"
+                    );
+                    assert_eq!(logged.len(), 5, "{logged:?}");
+                } else {
+                    assert_eq!(records(&fetched).len(), 4, "{field}: {escaped}");
+                    assert_eq!(pointers(&resolved), [pointer], "{field}: {escaped}");
+                    assert!(logged.is_empty(), "{logged:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn an_excluded_address_in_slack_code_is_withheld() -> Result<()> {
     let end = at("2026-10-25T18:00:00Z")?;
     let sent = slack_ts(end - Duration::hours(1));
@@ -397,29 +465,71 @@ impl Drop for SavedEnvironment {
     }
 }
 
-fn source_net_responses(sent: &str, allowed_sent: &str, resolve: bool) -> Vec<String> {
-    let listing = json!({"ok": true, "channels": [{
-        "id": "G0GROUPDM1", "is_mpim": true, "is_private": true, "is_member": true
-    }]})
-    .to_string();
-    let info = json!({"ok": true, "channel": {
-        "id": "G0GROUPDM1", "name": "mpdm-example-person", "is_mpim": true, "is_private": true
-    }})
-    .to_string();
-    let history = json!({"ok": true, "messages": [
-        {"ts": sent, "user": "U0ADA00001", "text": "the Falcon review is tomorrow"},
-        {"ts": allowed_sent, "user": "U0ADA00001", "text": "the public plan is ready"},
-    ]})
-    .to_string();
-    let user = json!({"ok": true, "user": {
-        "profile": {"display_name": "example-person"}
-    }})
-    .to_string();
-    if resolve {
-        vec![listing, history, info, user]
-    } else {
-        vec![listing, info, history, user]
-    }
+fn source_net_api(sent: &str, allowed_sent: &str) -> Result<String> {
+    let sent = sent.to_owned();
+    let allowed_sent = allowed_sent.to_owned();
+    let address = http::serve("Slack source fixture", move |request, _| {
+        source_net_response(request, &sent, &allowed_sent)
+    })?;
+    Ok(format!("http://{address}"))
+}
+
+fn source_net_response(
+    request: &http::Recorded,
+    sent: &str,
+    allowed_sent: &str,
+) -> Result<http::Response> {
+    let url = reqwest::Url::parse(&format!("http://example.org{}", request.target))?;
+    let parameters = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+    let parameter = |name: &str| parameters.get(name).map(String::as_str);
+    let channel_matches = parameter("channel") == Some("G0GROUPDM1");
+    let messages = || {
+        vec![
+            json!({"ts": sent, "user": "U0ADA00001", "text": "the Falcon review is tomorrow"}),
+            json!({"ts": allowed_sent, "user": "U0ADA00001", "text": "the public plan is ready"}),
+        ]
+    };
+    let bounds = parameter("oldest")
+        .and_then(|value| value.parse::<f64>().ok())
+        .zip(parameter("latest").and_then(|value| value.parse::<f64>().ok()));
+    let body = match (request.method.as_str(), url.path()) {
+        ("GET", "/conversations.list")
+            if parameter("types") == Some("public_channel,private_channel,mpim,im") =>
+        {
+            json!({"ok": true, "channels": [{
+                "id": "G0GROUPDM1", "is_mpim": true, "is_private": true, "is_member": true
+            }]})
+        }
+        ("GET", "/conversations.info") if channel_matches => json!({"ok": true, "channel": {
+            "id": "G0GROUPDM1", "name": "mpdm-example-person", "is_mpim": true, "is_private": true
+        }}),
+        ("GET", "/conversations.history")
+            if channel_matches && bounds.is_some() && parameter("inclusive") == Some("true") =>
+        {
+            let found = messages()
+                .into_iter()
+                .filter(|message| {
+                    message
+                        .get("ts")
+                        .and_then(Value::as_str)
+                        .and_then(|timestamp| timestamp.parse::<f64>().ok())
+                        .zip(bounds)
+                        .is_some_and(|(timestamp, (start, end))| {
+                            timestamp >= start && timestamp <= end
+                        })
+                })
+                .collect::<Vec<_>>();
+            json!({"ok": true, "messages": found})
+        }
+        ("GET", "/conversations.replies") if channel_matches && parameter("ts") == Some(sent) => {
+            json!({"ok": true, "messages": messages()})
+        }
+        ("GET", "/users.info") if parameter("user") == Some("U0ADA00001") => json!({
+            "ok": true, "user": {"profile": {"display_name": "example-person"}}
+        }),
+        _ => json!({"ok": false, "error": "unexpected_request"}),
+    };
+    Ok(http::Response::json(200, body.to_string()))
 }
 
 fn source_run_applies_the_net(resolve: bool) -> Result<()> {
@@ -464,8 +574,7 @@ fn source_run_applies_the_net(resolve: bool) -> Result<()> {
         if environment_only {
             std::env::set_var("CTX_EXCLUDE_TERMS", "Falcon");
         }
-        let responses = source_net_responses(&sent, &allowed_sent, resolve);
-        let (api, calls, server) = fake_http_api(responses)?;
+        let api = source_net_api(&sent, &allowed_sent)?;
         let request = if resolve {
             Request::Resolve(ResolveRequest {
                 protocol: PROTOCOL_VERSION,
@@ -487,13 +596,6 @@ fn source_run_applies_the_net(resolve: bool) -> Result<()> {
         std::env::remove_var("CTX_EXCLUDE_TERMS");
         std::fs::remove_dir_all(root)?;
         run?;
-        let calls = calls
-            .lock()
-            .map_err(|error| anyhow!("locking calls: {error}"))?;
-        assert_eq!(calls.len(), 4, "{calls:?}");
-        server
-            .join()
-            .map_err(|_| anyhow!("Slack HTTP server panicked"))??;
         assert_eq!(
             pointers(&messages),
             [format!("slack:G0GROUPDM1/{allowed_sent}")]
@@ -506,6 +608,9 @@ fn source_run_applies_the_net(resolve: bool) -> Result<()> {
             "the public plan is ready"
         );
         assert!(warnings(&messages).is_empty(), "{messages:?}");
+        if !resolve {
+            assert_successful_window(&messages, "G0GROUPDM1")?;
+        }
         assert_eq!(
             logged,
             [format!(
@@ -524,4 +629,240 @@ fn source_run_fetch_applies_config_and_environment_exclusions() -> Result<()> {
 #[test]
 fn source_run_resolve_applies_config_and_environment_exclusions() -> Result<()> {
     source_run_applies_the_net(true)
+}
+
+fn assert_payload_filter(payload: &Value, exclusions: &Value, withheld: bool) -> Result<()> {
+    let root = scratch("visible-message")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let mut api = api_saying("formatted message", &sent);
+    for messages in api.histories.values_mut() {
+        messages
+            .first_mut()
+            .context("one message per conversation")?
+            .as_object_mut()
+            .context("a message is an object")?
+            .extend(
+                payload
+                    .as_object()
+                    .context("a payload is an object")?
+                    .clone(),
+            );
+    }
+    let request = fetch_request_excluding(&root, end, exclusions)?;
+    crate::source::content_net::tests::take_logged();
+    let fetched = fetch_net(&request, &api)?;
+    let pointer = format!("slack:D0DIRECT01/{sent}");
+    let resolved = resolve_net(&request.config, &pointer, &api)?;
+    let logged = crate::source::content_net::tests::take_logged();
+    std::fs::remove_dir_all(root)?;
+    if withheld {
+        assert!(pointers(&fetched).is_empty(), "{payload}: {fetched:?}");
+        assert!(pointers(&resolved).is_empty(), "{payload}: {resolved:?}");
+        assert_eq!(logged.len(), 5, "{payload}: {logged:?}");
+        assert!(
+            logged
+                .iter()
+                .all(|line| line.contains(r#""event":"withheld""#)),
+            "{logged:?}"
+        );
+    } else {
+        assert_eq!(records(&fetched).len(), 4, "{payload}: {fetched:?}");
+        assert_eq!(pointers(&resolved), [pointer], "{payload}");
+        assert!(logged.is_empty(), "{payload}: {logged:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn prose_punctuation_does_not_hide_an_excluded_address() -> Result<()> {
+    for (text, withheld) in [
+        ("Contact `partner@outside.example.`", true),
+        ("Contact partner@outside.example.", true),
+        ("Contact (partner@outside.example.).", true),
+        ("Contact partner@outside.example!", true),
+        ("Contact partner@outside.example?", true),
+        ("Contact `otherpartner@outside.example.`", false),
+        ("Contact `partner@outside.example.com.`", false),
+        ("Contact `partner+sales@outside.example.`", false),
+    ] {
+        for payload in [
+            json!({"text": text}),
+            json!({"attachments": [{"text": text}]}),
+            json!({"blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]}),
+        ] {
+            assert_payload_filter(
+                &payload,
+                &json!({"exclude_emails": ["partner@outside.example"]}),
+                withheld,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn rich_text_payload(runs: &[&str]) -> Value {
+    json!({"blocks": [{"type": "rich_text", "elements": [{
+        "type": "rich_text_section",
+        "elements": runs.iter().map(|text| json!({
+            "type": "text", "text": text, "style": {"bold": true}
+        })).collect::<Vec<_>>()
+    }]}]})
+}
+
+#[test]
+fn formatting_and_rich_text_runs_cannot_split_an_excluded_key() -> Result<()> {
+    for (payload, names_key) in [
+        (json!({"text": "see *SYNTH*-12"}), true),
+        (json!({"text": "see _SYNTH_-12"}), true),
+        (
+            json!({"blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "*SYNTH*-12"}}]}),
+            true,
+        ),
+        (rich_text_payload(&["SYNTH", "-12"]), true),
+        (json!({"text": "see `*SYNTH*-12`"}), false),
+        (rich_text_payload(&["*SYNTH*-12"]), false),
+        (
+            json!({"blocks": [{"type": "section", "text": {"type": "plain_text", "text": "*SYNTH*-12"}}]}),
+            false,
+        ),
+        (json!({"text": "see *SYNTHETIC*-12"}), false),
+        (rich_text_payload(&["SYNTHETIC", "-12"]), false),
+    ] {
+        assert_payload_filter(&payload, &json!({"exclude_keys": ["SYNTH"]}), names_key)?;
+        assert_payload_filter(&payload, &json!({}), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn formatting_and_rich_text_runs_cannot_split_an_excluded_multiword_term() -> Result<()> {
+    for (payload, names_term) in [
+        (json!({"text": "the *Falcon* _Launch_ review"}), true),
+        (rich_text_payload(&["Falcon ", "Launch"]), true),
+        (rich_text_payload(&["Falcon", " ", "Launch"]), true),
+        (rich_text_payload(&["Falcon", "Launch"]), false),
+        (rich_text_payload(&["Falcon ", "Launcher"]), false),
+    ] {
+        assert_payload_filter(
+            &payload,
+            &json!({"exclude_terms": ["Falcon Launch"]}),
+            names_term,
+        )?;
+        assert_payload_filter(&payload, &json!({}), false)?;
+    }
+    Ok(())
+}
+
+fn assert_successful_window(messages: &[Message], stream: &str) -> Result<()> {
+    let ends = messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message, Message::StreamEnd { stream: ended, .. } if ended == stream
+            )
+        })
+        .collect::<Vec<_>>();
+    let [Message::StreamEnd {
+        status,
+        cursor,
+        error,
+        ..
+    }] = ends.as_slice()
+    else {
+        bail!("expected one stream end for {stream}: {messages:?}");
+    };
+    assert_eq!(*status, StreamStatus::Ok, "{messages:?}");
+    assert_eq!(cursor.as_deref(), Some("2026-10-25T18:00:00Z"));
+    assert!(error.is_none(), "{messages:?}");
+    Ok(())
+}
+
+#[test]
+fn entirely_withheld_conversations_still_finish_their_window() -> Result<()> {
+    let root = scratch("withheld-cursors")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let api = api_saying("see SYNTH-12", &slack_ts(end - Duration::hours(1)));
+    let request = fetch_request_excluding(&root, end, &json!({"exclude_keys": ["SYNTH"]}))?;
+    let messages = fetch_net(&request, &api)?;
+    std::fs::remove_dir_all(root)?;
+    assert!(records(&messages).is_empty(), "{messages:?}");
+    for stream in ["C0PUBLIC01", "G0PRIVATE1", "D0DIRECT01", "G0GROUPDM1"] {
+        assert_successful_window(&messages, stream)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn source_http_fixture_routes_by_method_and_parameters() -> Result<()> {
+    let sent = "1792947600.000000";
+    let later = "1792949400.000000";
+    let api = source_net_api(sent, later)?;
+    let client = reqwest::blocking::Client::new();
+    let mut responses = Vec::new();
+    for route in [
+        "users.info?user=U0ADA00001",
+        "conversations.history?channel=G0GROUPDM1&oldest=0&latest=9999999999&inclusive=true",
+        "conversations.info?channel=G0GROUPDM1",
+        "conversations.list?types=public_channel,private_channel,mpim,im&exclude_archived=true&limit=1000",
+    ] {
+        responses.push(client.get(format!("{api}/{route}")).send()?.json::<Value>()?);
+    }
+    let [user, history, info, listing] = responses.as_slice() else {
+        bail!("each request must have a response");
+    };
+    assert_eq!(
+        user.pointer("/user/profile/display_name"),
+        Some(&json!("example-person"))
+    );
+    assert_eq!(history.pointer("/messages/0/ts"), Some(&json!(sent)));
+    assert_eq!(info.pointer("/channel/id"), Some(&json!("G0GROUPDM1")));
+    assert_eq!(
+        listing.pointer("/channels/0/id"),
+        Some(&json!("G0GROUPDM1"))
+    );
+    for route in [
+        "users.info?user=U0OTHER001",
+        "conversations.info?channel=G0OTHER001",
+        "conversations.replies?channel=G0GROUPDM1&ts=1",
+        "conversations.list?types=public_channel",
+    ] {
+        let refused = client
+            .get(format!("{api}/{route}"))
+            .send()?
+            .json::<Value>()?;
+        assert_eq!(refused.get("ok"), Some(&json!(false)), "{route}: {refused}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rich_text_link_targets_remain_subject_to_address_exclusions() -> Result<()> {
+    let payload = json!({"blocks": [{"type": "rich_text", "elements": [{
+        "type": "rich_text_section", "elements": [{
+            "type": "link", "url": "mailto:partner@outside.example", "text": "Partner"
+        }]
+    }]}]});
+    assert_payload_filter(
+        &payload,
+        &json!({"exclude_emails": ["partner@outside.example"]}),
+        true,
+    )?;
+    assert_payload_filter(&payload, &json!({}), false)
+}
+
+#[test]
+fn visible_terms_do_not_join_through_an_inline_object() -> Result<()> {
+    let payload = json!({"blocks": [{"type": "rich_text", "elements": [{
+        "type": "rich_text_section", "elements": [
+            {"type": "text", "text": "Falcon "},
+            {"type": "emoji", "name": "rocket"},
+            {"type": "text", "text": " Launch"}
+        ]
+    }]}]});
+    assert_payload_filter(
+        &payload,
+        &json!({"exclude_terms": ["Falcon Launch"]}),
+        false,
+    )
 }
