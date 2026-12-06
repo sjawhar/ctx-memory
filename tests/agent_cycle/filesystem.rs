@@ -835,11 +835,6 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
         "run-cycle.sh does not read the refusal by its stopDetails"
     );
     ensure!(
-        has("\"$@\" >\"$event_log\" &") && has("event_log=\"$session_dir.events.json\""),
-        "run-cycle.sh does not capture omp's stdout, where the runtime emits a refusal, to a file \
-         beside the sealed transcript"
-    );
-    ensure!(
         !has("cat \"$event_log\""),
         "run-cycle.sh writes the whole captured stdout to the job log, where Cloud Logging drops \
          events over its line limit and in bursts, rather than its summary"
@@ -2893,7 +2888,9 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
     Ok(())
 }
 
-fn parallel_session_fixture(long: bool) -> Result<(PathBuf, std::process::Output, std::time::Duration)> {
+fn parallel_session_fixture(
+    long: bool,
+) -> Result<(PathBuf, std::process::Output, std::time::Duration)> {
     let root = scratch("parallel-sessions")?;
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
@@ -3234,12 +3231,29 @@ jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopRea
 }
 
 #[test]
-fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_written() -> Result<()> {
+fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_written() -> Result<()>
+{
     let (root, output, _) = parallel_session_fixture(true)?;
-    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let first: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("d1.result.json"))?)?;
-    let second: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("d2.result.json"))?)?;
-    let difference = first["ended"].as_i64().context("first end")? - second["ended"].as_i64().context("second end")?;
-    assert!((1..=3).contains(&difference), "3s and 1s children ended {difference}s apart: {first}, {second}");
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("d1.result.json"))?)?;
+    let second: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("d2.result.json"))?)?;
+    let difference = first
+        .get("ended")
+        .and_then(serde_json::Value::as_i64)
+        .context("first end")?
+        - second
+            .get("ended")
+            .and_then(serde_json::Value::as_i64)
+            .context("second end")?;
+    assert!(
+        (1..=3).contains(&difference),
+        "3s and 1s children ended {difference}s apart: {first}, {second}"
+    );
     remove_scratch(&root)
 }

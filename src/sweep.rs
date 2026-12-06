@@ -421,7 +421,10 @@ pub fn run(tree: &Tree) -> Result<Findings> {
         rules_missing,
         rules_wrong_type,
         rules_oversize,
-        ingest_notes_invalid: tree.ingest_notes().and_then(Result::err).map(|error| format!("{error:#}")),
+        ingest_notes_invalid: tree
+            .ingest_notes()
+            .and_then(Result::err)
+            .map(|error| format!("{error:#}")),
         schema_violations,
         frontmatter_invalid,
     })
@@ -555,7 +558,11 @@ fn print_rules_findings(findings: &Findings, out: &mut dyn Write) -> std::io::Re
         writeln!(out)?;
     }
     if let Some(why) = &findings.ingest_notes_invalid {
-        writeln!(out, "{}", format!("RULES — invalid ingest_notes: {}", printable(why)).bold())?;
+        writeln!(
+            out,
+            "{}",
+            format!("RULES — invalid ingest_notes: {}", printable(why)).bold()
+        )?;
         writeln!(out)?;
     }
     if !findings.schema_violations.is_empty() {

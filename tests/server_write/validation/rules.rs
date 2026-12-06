@@ -187,53 +187,100 @@ fn ingest_notes_guard(after_start: bool, configured: &str) -> Result<()> {
 
 #[test]
 fn a_reviewed_rules_change_during_push_protects_newly_named_notes_after_rebase() -> Result<()> {
-    let tree=fixture_clone("notes-rules-during-push")?;
+    let tree = fixture_clone("notes-rules-during-push")?;
     fetch_window(&tree)?;
     std::fs::create_dir_all(tree.join("decisions"))?;
-    std::fs::write(tree.join("decisions/target.md"),good_record())?;
-    git(&tree,&["add","decisions/target.md"])?;
-    commit(&tree,"keep existing notes record")?;
-    git(&tree,&["push","--quiet","origin","main"])?;
-    let rules=std::fs::read_to_string(tree.join("rules.md"))?.replacen("type: rules","type: rules\ningest_notes: decisions/target.md",1);
-    crate::fixtures::merge_during_the_push(&tree,"rules.md",&rules)?;
-    let bare=remote_of(&tree)?;
-    let server=Server::start(&tree,&["--pull-interval","3600"])?;
-    let reply=server.post_as("ada@example.com","/v1/records/put",&put_body("decisions/target.md",&good_record().replace("Keep the echo cadence","Replace the echo cadence"),"rules-race"))?;
-    assert_eq!(reply.status,400,"{}",reply.body);
-    assert!(reply.text("error")?.contains("is the tree's ingest notes"),"{}",reply.body);
-    assert_eq!(git(&bare,&["show","main:decisions/target.md"])?,good_record().trim());
-    assert_eq!(git(&bare,&["rev-parse","main"])?,git(&bare,&["rev-parse","incoming"])?);
-    let usable=server.post_as("ada@example.com","/v1/records/put",&put_body("decisions/usable.md",&good_record(),"after-rules-race"))?;
-    assert_eq!(usable.status,200,"{}",usable.body);
+    std::fs::write(tree.join("decisions/target.md"), good_record())?;
+    git(&tree, &["add", "decisions/target.md"])?;
+    commit(&tree, "keep existing notes record")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    let rules = std::fs::read_to_string(tree.join("rules.md"))?.replacen(
+        "type: rules",
+        "type: rules\ningest_notes: decisions/target.md",
+        1,
+    );
+    crate::fixtures::merge_during_the_push(&tree, "rules.md", &rules)?;
+    let bare = remote_of(&tree)?;
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let reply = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body(
+            "decisions/target.md",
+            &good_record().replace("Keep the echo cadence", "Replace the echo cadence"),
+            "rules-race",
+        ),
+    )?;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert!(
+        reply.text("error")?.contains("is the tree's ingest notes"),
+        "{}",
+        reply.body
+    );
+    assert_eq!(
+        git(&bare, &["show", "main:decisions/target.md"])?,
+        good_record().trim()
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "main"])?,
+        git(&bare, &["rev-parse", "incoming"])?
+    );
+    let usable = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body("decisions/usable.md", &good_record(), "after-rules-race"),
+    )?;
+    assert_eq!(usable.status, 200, "{}", usable.body);
     drop(server);
-    assert_eq!(git(&tree,&["status","--porcelain"])?,"");
+    assert_eq!(git(&tree, &["status", "--porcelain"])?, "");
     remove_fixture(&tree)
 }
 
 #[test]
 fn a_dot_relative_ingest_notes_path_protects_the_record_it_names() -> Result<()> {
-    ingest_notes_guard(false,"./notes/ingest.md")
+    ingest_notes_guard(false, "./notes/ingest.md")
 }
 
 #[test]
-fn an_invalid_stored_ingest_notes_path_warns_once_per_write_without_stopping_ingest() -> Result<()> {
-    let tree=fixture_clone("notes-invalid-stored")?;
+fn an_invalid_stored_ingest_notes_path_warns_once_per_write_without_stopping_ingest() -> Result<()>
+{
+    let tree = fixture_clone("notes-invalid-stored")?;
     fetch_window(&tree)?;
-    std::fs::write(tree.join("rules.md"),"---\ntype: rules\ningest_notes: ../outside.md\n---\n# Rules\n")?;
-    git(&tree,&["add","rules.md"])?;
-    commit(&tree,"store unresolved notes setting")?;
-    git(&tree,&["push","--quiet","origin","main"])?;
-    let log=tree.parent().unwrap().join("server-stderr");
-    let server=Server::start_with_stderr(&tree,&[],std::fs::File::create(&log)?)?;
-    for path in ["decisions/first.md","decisions/second.md"] {
-        let reply=server.post_as("ada@example.com","/v1/records/put",&put_body(path,&good_record(),"invalid-stored-setting"))?;
-        assert_eq!(reply.status,200,"{}",reply.body);
+    std::fs::write(
+        tree.join("rules.md"),
+        "---\ntype: rules\ningest_notes: ../outside.md\n---\n# Rules\n",
+    )?;
+    git(&tree, &["add", "rules.md"])?;
+    commit(&tree, "store unresolved notes setting")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    let log = tree
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("fixture has no root"))?
+        .join("server-stderr");
+    let server = Server::start_with_stderr(&tree, &[], std::fs::File::create(&log)?)?;
+    for path in ["decisions/first.md", "decisions/second.md"] {
+        let reply = server.post_as(
+            "ada@example.com",
+            "/v1/records/put",
+            &put_body(path, &good_record(), "invalid-stored-setting"),
+        )?;
+        assert_eq!(reply.status, 200, "{}", reply.body);
     }
-    let rules=server.command(&["rules","--json"])?;
-    let value:serde_json::Value=serde_json::from_str(rules.text("stdout")?)?;
-    assert_eq!(value.pointer("/data/ingest_notes_status"),Some(&json!("invalid")),"{value}");
+    let rules = server.command(&["rules", "--json"])?;
+    let value: serde_json::Value = serde_json::from_str(rules.text("stdout")?)?;
+    assert_eq!(
+        value.pointer("/data/ingest_notes_status"),
+        Some(&json!("invalid")),
+        "{value}"
+    );
     drop(server);
-    let text=std::fs::read_to_string(log)?;
-    assert_eq!(text.lines().filter(|line| line.contains("warning:")&&line.contains("ingest_notes")).count(),2,"{text}");
+    let text = std::fs::read_to_string(log)?;
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("warning:") && line.contains("ingest_notes"))
+            .count(),
+        2,
+        "{text}"
+    );
     remove_fixture(&tree)
 }

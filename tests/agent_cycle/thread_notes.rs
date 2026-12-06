@@ -1,5 +1,5 @@
 use super::threads::{answer, thread, Harness};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
 const KEY: &str = "echo:C0EXAMPLE01";
@@ -436,23 +436,44 @@ fn a_round_handles_worker_notes_larger_than_one_process_argument() -> Result<()>
 
 #[test]
 fn failed_cross_sessions_count_against_origins_and_termination_does_not() -> Result<()> {
-    for failure in [json!({"text":"required write exhausted"}), json!({"stop":"error"}), json!({"terminated":true,"exit":143})] {
+    for failure in [
+        json!({"text":"required write exhausted"}),
+        json!({"stop":"error"}),
+        json!({"terminated":true,"exit":143}),
+    ] {
         let h = fixture("notes-cross-failure-count")?;
-        let w = worker(json!({"handed_on":"decisions/x.md","pointers":[NEW]}), &[note("decisions/x.md", true)]);
-        h.put("answers", &json!([w,failure,failure]))?;
+        let w = worker(
+            json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+            &[note("decisions/x.md", true)],
+        );
+        h.put("answers", &json!([w, failure, failure]))?;
         let first = h.run("run_thread_round 1 || :")?;
         ensure!(first.status.success());
         h.put("starts", &json!(0))?;
         let out = h.run("run_thread_round 2 || :")?;
-        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let state = h.get("data/agent-sessions/thread-state.json")?;
         if failure.get("terminated").is_some() {
             assert_eq!(state_count(&h)?, None, "{state}");
         } else {
             assert_eq!(state_count(&h)?, Some(2), "{state}");
-            assert_eq!(state.pointer("/failed/echo:C0EXAMPLE01/window"), Some(&json!("w1")));
-            assert!(state.pointer("/failed/echo:C0EXAMPLE01/sessions").and_then(Value::as_array).is_some_and(|v| v.len()==2));
-            assert!(String::from_utf8_lossy(&out.stderr).contains("run-cycle: thread blocked:"), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(
+                state.pointer("/failed/echo:C0EXAMPLE01/window"),
+                Some(&json!("w1"))
+            );
+            assert!(state
+                .pointer("/failed/echo:C0EXAMPLE01/sessions")
+                .and_then(Value::as_array)
+                .is_some_and(|v| v.len() == 2));
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("run-cycle: thread blocked:"),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         assert!(!h.calls().contains("marker advance"));
     }
@@ -463,11 +484,30 @@ fn failed_cross_sessions_count_against_origins_and_termination_does_not() -> Res
 fn a_failed_record_tool_result_does_not_acknowledge_a_note_but_success_does() -> Result<()> {
     for failed in [true, false] {
         let h = fixture("notes-failed-tool-end")?;
-        let mut x = cross(vec![ack("decisions/x.md", None)], vec![], &["decisions/x.md"]);
-        x["write_error"] = json!(failed);
-        h.put("answers", &json!([worker(json!({"handed_on":"decisions/x.md","pointers":[NEW]}), &[note("decisions/x.md", true)]),x]))?;
+        let mut x = cross(
+            vec![ack("decisions/x.md", None)],
+            vec![],
+            &["decisions/x.md"],
+        );
+        x.as_object_mut()
+            .context("cross answer")?
+            .insert("write_error".into(), json!(failed));
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                    &[note("decisions/x.md", true)]
+                ),
+                x
+            ]),
+        )?;
         let out = h.run("run_thread_round 1")?;
-        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(h.calls().contains("marker advance w1"), !failed);
         assert_eq!(h.root.join("data/dispositions/w1.jsonl").exists(), !failed);
         assert_eq!(state_count(&h)?, failed.then_some(1));

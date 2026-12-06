@@ -513,7 +513,12 @@ impl Server {
         Self::launch_with_stderr(tree, &arguments, &[], Stdio::from(stderr))
     }
 
-    fn launch_with_stderr(tree: &Path, arguments: &[&str], environment: &[(&str, &str)], stderr: Stdio) -> Result<Self> {
+    fn launch_with_stderr(
+        tree: &Path,
+        arguments: &[&str],
+        environment: &[(&str, &str)],
+        stderr: Stdio,
+    ) -> Result<Self> {
         let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
         let mut command = binary();
         command

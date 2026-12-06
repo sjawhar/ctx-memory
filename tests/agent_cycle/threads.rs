@@ -197,14 +197,17 @@ impl Harness {
             .collect::<Result<Vec<_>>>()?
             .join("\n");
         let mut command = Command::new("sh");
-        command.args(["-eu", "-c"])
+        command
+            .args(["-eu", "-c"])
             .arg(format!("{functions}\n{THREAD_PRELUDE}\n{body}\n"))
             .env("TEST_ROOT", &self.root);
         Ok(command)
     }
 
     pub(super) fn run(&self, body: &str) -> Result<Output> {
-        self.command(body)?.output().context("running thread runner functions")
+        self.command(body)?
+            .output()
+            .context("running thread runner functions")
     }
 
     fn json(&self, body: &str) -> Result<Value> {
@@ -1197,16 +1200,40 @@ fn a_thread_run_fails_when_its_passed_window_check_reports_an_unreadable_window(
 
 #[test]
 fn replay_and_unchanged_rounds_write_no_cycle_log_but_a_changed_round_does() -> Result<()> {
-    for (replay, written, wants_log) in [(true, true, false), (false, false, false), (false, true, true)] {
+    for (replay, written, wants_log) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
         let h = Harness::new("thread-cycle-log")?;
-        h.put("pending", &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]))?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
         h.put("rules", &json!({"data":{"cycle_log":"metrics/cycles.md"}}))?;
-        h.put("answers", &json!([{"written":if written {vec!["decisions/x.md"]} else {vec![]}},{}]))?;
+        h.put(
+            "answers",
+            &json!([{"written":if written {vec!["decisions/x.md"]} else {vec![]}},{}]),
+        )?;
         let out = h.run(&format!("replay_mode={replay}; run_thread_round 1"))?;
-        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let round = h.root.join("data/agent-sessions/trial-test.r1x.round.json");
-        let log = if round.exists() { h.get("data/agent-sessions/trial-test.r1x.round.json")?.get("cycle_log").cloned() } else { None };
-        assert_eq!(log.filter(|v| !v.is_null()), wants_log.then(|| json!("metrics/cycles.md")), "replay={replay}, written={written}");
+        let log = if round.exists() {
+            h.get("data/agent-sessions/trial-test.r1x.round.json")?
+                .get("cycle_log")
+                .cloned()
+        } else {
+            None
+        };
+        assert_eq!(
+            log.filter(|v| !v.is_null()),
+            wants_log.then(|| json!("metrics/cycles.md")),
+            "replay={replay}, written={written}"
+        );
     }
     Ok(())
 }
@@ -1215,13 +1242,21 @@ fn replay_and_unchanged_rounds_write_no_cycle_log_but_a_changed_round_does() -> 
 fn a_worker_only_round_sweeps_and_a_finding_starts_repair_before_any_marker_move() -> Result<()> {
     for finding in [true, false] {
         let h = Harness::new("thread-worker-sweep")?;
-        h.put("pending", &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]))?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
         if finding {
             h.put("sweep-fails", &json!(true))?;
         }
         h.put("answers", &json!([{},{"text":"repair did not finish"}]))?;
         let out = h.run("run_thread_round 1")?;
-        assert_eq!(out.status.success(), !finding, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.status.success(),
+            !finding,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(h.calls().contains("sweep"), "{}", h.calls());
         assert_eq!(h.calls().contains("start trial-test.r1x"), finding);
         assert_eq!(h.calls().contains("marker advance w1"), !finding);
@@ -1230,34 +1265,75 @@ fn a_worker_only_round_sweeps_and_a_finding_starts_repair_before_any_marker_move
 }
 
 #[test]
-fn a_new_delivery_at_a_handled_pointer_reopens_its_thread_while_unchanged_evidence_stays_done() -> Result<()> {
+fn a_new_delivery_at_a_handled_pointer_reopens_its_thread_while_unchanged_evidence_stays_done(
+) -> Result<()> {
     let h = Harness::new("thread-new-version")?;
-    let mut a = thread("A", 1, &["w2"]);
-    a["delivered"] = json!([{"pointer":"A/0","window":"w2","version":"edited"}]);
-    h.put("pending", &answer(&[("w1",None),("w2",None)], &[thread("blocked",1,&["w1"]),a.clone()]))?;
+    let mut a = thread("A", 1, &["w3"]);
+    a.as_object_mut().context("thread object")?.insert(
+        "delivered".into(),
+        json!([{"pointer":"A/0","window":"w3","version":"edited"}]),
+    );
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None), ("w3", None)],
+            &[thread("blocked", 1, &["w1"]), a.clone()],
+        ),
+    )?;
     h.put("data/agent-sessions/thread-state.json", &json!({
         "version":1,"handled":{"A":{"pointers":["A/0"],"windows":["w2"],"delivered":[{"pointer":"A/0","window":"w2","version":"original"}]}},
         "failed":{"blocked":{"count":2,"window":"w1","since":"2026-01-01T00:00:00Z","sessions":["earlier"]}},"notes":[]
     }))?;
     let out = h.run("run_thread_round 1; run_thread_round 2")?;
-    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(h.calls().lines().filter(|line| line.starts_with("start ")).count(),1,"{}",h.calls());
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.calls()
+            .lines()
+            .filter(|line| line.starts_with("start "))
+            .count(),
+        1,
+        "{}",
+        h.calls()
+    );
     let state = h.get("data/agent-sessions/thread-state.json")?;
-    assert!(state.pointer("/handled/A/delivered").and_then(Value::as_array).is_some_and(|v| v.contains(&json!({"pointer":"A/0","window":"w2","version":"edited"}))));
+    assert!(state
+        .pointer("/handled/A/delivered")
+        .and_then(Value::as_array)
+        .is_some_and(|v| v.contains(&json!({"pointer":"A/0","window":"w3","version":"edited"}))));
     assert!(!h.calls().contains("marker advance"));
     Ok(())
 }
 
 #[test]
-fn interrupting_two_live_workers_waits_for_exit_and_reassigns_unfinished_threads_on_restart() -> Result<()> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test observes the complete process interruption and restart"
+)]
+fn interrupting_two_live_workers_waits_for_exit_and_reassigns_unfinished_threads_on_restart(
+) -> Result<()> {
     use crate::fixtures::write_executable;
     use std::process::Stdio;
     let h = Harness::new("thread-process-interruption")?;
-    h.put("pending", &answer(&[("w1",None)], &[thread("A",1,&["w1"]),thread("B",1,&["w1"])]))?;
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None)],
+            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
+        ),
+    )?;
     let bin = h.root.join("bin");
     std::fs::create_dir(&bin)?;
-    write_executable(&bin.join("setpriv"), "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n")?;
-    write_executable(&bin.join("omp"), r#"#!/bin/sh
+    write_executable(
+        &bin.join("setpriv"),
+        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+    )?;
+    write_executable(
+        &bin.join("omp"),
+        r#"#!/bin/sh
 dir=
 while [ "$#" -gt 0 ]; do
     if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
@@ -1269,46 +1345,103 @@ while [ ! -f "$TEST_ROOT/release" ]; do sleep 0.02; done
 result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
 jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}]}}'
 touch "$dir.exited"
-"#)?;
-    let definitions = ["start_session","wait_sessions","terminate_sessions","seal_session","seal_opened_sessions","summarize_events"]
-        .iter().map(|n| script_function(n)).collect::<Result<Vec<_>>>()?.join("\n");
+"#,
+    )?;
+    let definitions = [
+        "start_session",
+        "wait_sessions",
+        "terminate_sessions",
+        "seal_session",
+        "seal_opened_sessions",
+        "summarize_events",
+    ]
+    .iter()
+    .map(|n| script_function(n))
+    .collect::<Result<Vec<_>>>()?
+    .join("\n");
     let body = format!("{definitions}\nagent_group=0\nrunner_root=\"$TEST_ROOT\"\nCTX_MODEL=example/model\nCTX_THREADS_PER_SESSION=1\nrun_threads");
     let mut command = h.command(&body)?;
-    command.env("PATH",format!("{}:{}",bin.display(),std::env::var("PATH")?))
-        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let child = command.spawn()?;
-    let deadline = std::time::Instant::now()+std::time::Duration::from_secs(15);
-    while !(1..=2).all(|n| h.root.join(format!("data/agent-sessions/trial-test.r1w{n}.live")).exists()) {
-        ensure!(std::time::Instant::now()<deadline,"workers did not rendezvous");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !(1..=2).all(|n| {
+        h.root
+            .join(format!("data/agent-sessions/trial-test.r1w{n}.live"))
+            .exists()
+    }) {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "workers did not rendezvous"
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    ensure!(Command::new("kill").args(["-TERM",&child.id().to_string()]).status()?.success());
+    ensure!(Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?
+        .success());
     let out = child.wait_with_output()?;
-    assert!(!out.status.success(), "{}",String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     for n in 1..=2 {
-        let dir=h.root.join(format!("data/agent-sessions/trial-test.r1w{n}"));
-        assert!(dir.with_extension(format!("r1w{n}.exited")).exists() || std::path::PathBuf::from(format!("{}.exited",dir.display())).exists());
-        assert!(dir.join("events.jsonl").exists(),"session was not sealed after exit");
-        let pid=std::fs::read_to_string(format!("{}.live",dir.display()))?;
-        assert!(!Command::new("kill").args(["-0",pid.trim()]).stderr(Stdio::null()).status()?.success(),"worker still lives after sealing");
+        let dir = h
+            .root
+            .join(format!("data/agent-sessions/trial-test.r1w{n}"));
+        assert!(std::path::PathBuf::from(format!("{}.exited", dir.display())).exists());
+        assert!(
+            dir.join("events.jsonl").exists(),
+            "session was not sealed after exit"
+        );
+        let pid = std::fs::read_to_string(format!("{}.live", dir.display()))?;
+        assert!(
+            !Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()?
+                .success(),
+            "worker still lives after sealing"
+        );
     }
     assert!(!h.calls().contains("marker advance"));
-    assert_eq!(h.get("data/agent-sessions/thread-state.json")?["failed"],json!({}));
-    h.put("release",&json!(true))?;
-    let out=command.output()?;
-    ensure!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        h.get("data/agent-sessions/thread-state.json")?
+            .get("failed"),
+        Some(&json!({}))
+    );
+    h.put("release", &json!(true))?;
+    let out = command.output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(h.calls().contains("marker advance w1"));
     Ok(())
 }
 
 #[test]
 fn thread_context_falls_back_for_failed_malformed_spent_and_oversized_answers() -> Result<()> {
-    for mode in ["failed","malformed","spent","oversized"] {
-        let h=Harness::new("thread-context-fallbacks")?;
-        h.put("assignment",&json!({"threads":[thread("A",1,&["w1"]),thread("B",1,&["w1"])]}))?;
-        h.put("mode",&json!(mode))?;
-        h.put("context-answer",&json!({"data":{"subjects":["subject"],"items":[{"title":"x".repeat(100000)}]}}))?;
-        let out=h.run(r#"
+    for mode in ["failed", "malformed", "spent", "oversized"] {
+        let h = Harness::new("thread-context-fallbacks")?;
+        h.put(
+            "assignment",
+            &json!({"threads":[thread("A",1,&["w1"]),thread("B",1,&["w1"])]}),
+        )?;
+        h.put("mode", &json!(mode))?;
+        h.put(
+            "context-answer",
+            &json!({"data":{"subjects":["subject"],"items":[{"title":"x".repeat(100_000)}]}}),
+        )?;
+        let out = h.run(
+            r#"
 ctx() {
     echo context >> "$TEST_ROOT/context-calls"
     case "$(jq -r . "$TEST_ROOT/mode")" in
@@ -1320,47 +1453,74 @@ ctx() {
 }
 round_context_seconds_left=1
 write_thread_context "$TEST_ROOT/assignment" "$TEST_ROOT/context-output"
-"#)?;
-        ensure!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
-        let context=h.get("context-output")?;
-        let entries=context["threads"].as_array().context("context threads")?;
-        assert_eq!(entries.len(),2);
+"#,
+        )?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let context = h.get("context-output")?;
+        let entries = context
+            .get("threads")
+            .and_then(Value::as_array)
+            .context("context threads")?;
+        assert_eq!(entries.len(), 2);
         for entry in entries {
-            assert!(entry["unavailable"].is_string(),"{mode}: {entry}");
-            assert_eq!(entry["items"],json!([]),"{mode}: {entry}");
+            assert!(
+                entry.get("unavailable").is_some_and(Value::is_string),
+                "{mode}: {entry}"
+            );
+            assert_eq!(entry.get("items"), Some(&json!([])), "{mode}: {entry}");
         }
-        assert!(std::fs::metadata(h.root.join("context-output"))?.len()<98304);
-        assert_eq!(std::fs::read_to_string(h.root.join("context-calls"))?.lines().count(),if mode=="spent"{1}else{2});
+        assert!(std::fs::metadata(h.root.join("context-output"))?.len() < 98_304);
+        assert_eq!(
+            std::fs::read_to_string(h.root.join("context-calls"))?
+                .lines()
+                .count(),
+            if mode == "spent" { 1 } else { 2 }
+        );
     }
     Ok(())
 }
 
 #[test]
 fn session_cost_is_exact_only_when_every_assistant_turn_reports_usage() -> Result<()> {
-    for (costs,expected) in [
-        (vec![Some(1.25),Some(2.5)],json!(3.75)),
-        (vec![Some(1.25),None],Value::Null),
-        (vec![None,None],Value::Null),
-        (vec![Some(0.0),Some(0.0)],json!(0.0)),
+    for (costs, expected) in [
+        (vec![Some(1.25), Some(2.5)], json!(3.75)),
+        (vec![Some(1.25), None], Value::Null),
+        (vec![None, None], Value::Null),
+        (vec![Some(0.0), Some(0.0)], json!(0.0)),
     ] {
-        let h=Harness::new("thread-result-cost")?;
-        h.put("assignment",&json!({"threads":[]}))?;
+        let h = Harness::new("thread-result-cost")?;
+        h.put("assignment", &json!({"threads":[]}))?;
         std::fs::create_dir(h.root.join("session"))?;
-        h.put("session/.started",&json!(true))?;
-        h.put("session.ended",&json!(123))?;
-        let events=costs.into_iter().map(|cost| {
-            let mut message=json!({"role":"assistant","content":[]});
-            if let Some(cost)=cost { message["usage"]=json!({"cost":{"total":cost}}); }
-            json!({"type":"message_end","message":message}).to_string()
-        }).collect::<Vec<_>>().join("\n");
-        std::fs::write(h.root.join("session.events.json"),format!("{events}\n"))?;
+        h.put("session/.started", &json!(true))?;
+        h.put("session.ended", &json!(123))?;
+        let events = costs
+            .into_iter()
+            .map(|cost| {
+                let message = json!({"role":"assistant","content":[],
+                    "usage":cost.map(|cost|json!({"cost":{"total":cost}}))});
+                json!({"type":"message_end","message":message}).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(h.root.join("session.events.json"), format!("{events}\n"))?;
         let out=h.run("write_session_result \"$TEST_ROOT/session\" \"$TEST_ROOT/assignment\" '{\"done\":[],\"notes\":[]}'")?;
-        ensure!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
-        let result=h.get("session.result.json")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = h.get("session.result.json")?;
         if expected.is_null() {
-            assert!(result["cost"].is_null(),"{result}");
+            assert!(result.get("cost").is_some_and(Value::is_null), "{result}");
         } else {
-            assert_eq!(result["cost"].as_f64(),expected.as_f64());
+            assert_eq!(
+                result.get("cost").and_then(Value::as_f64),
+                expected.as_f64()
+            );
         }
     }
     Ok(())

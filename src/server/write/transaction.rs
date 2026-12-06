@@ -214,7 +214,10 @@ fn protect_ingest_notes(context: &Context, edits: &[Edit<'_>]) -> Result<(), App
 
 fn warn_ingest_notes(context: &Context) -> bool {
     if let Some(Err(error)) = context.tree.ingest_notes() {
-        eprintln!("warning: invalid ingest_notes setting: {}", one_line(&format!("{error:#}")));
+        eprintln!(
+            "warning: invalid ingest_notes setting: {}",
+            one_line(&format!("{error:#}"))
+        );
         true
     } else {
         false

@@ -841,7 +841,10 @@ impl Tree {
     #[must_use]
     pub fn ingest_notes(&self) -> Option<Result<&Doc>> {
         let path = self.rules()?.front.extra_str("ingest_notes")?;
-        Some(self.record(path).with_context(|| format!("rules.md ingest_notes {path:?}")))
+        Some(
+            self.record(path)
+                .with_context(|| format!("rules.md ingest_notes {path:?}")),
+        )
     }
 }
 

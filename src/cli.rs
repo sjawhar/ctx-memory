@@ -1439,7 +1439,13 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
         text: &document.raw,
         cycle_log: document.front.extra_str("cycle_log"),
         ingest_notes: document.front.extra_str("ingest_notes"),
-        ingest_notes_status: run.context.tree.ingest_notes().map(|notes| if notes.is_ok() {"valid"} else {"invalid"}),
+        ingest_notes_status: run.context.tree.ingest_notes().map(|notes| {
+            if notes.is_ok() {
+                "valid"
+            } else {
+                "invalid"
+            }
+        }),
         schemas: records_schema::files(&run.context.tree)?,
     };
     // The rules page and each schema are the tree's own text, printed without the control

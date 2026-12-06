@@ -95,17 +95,28 @@ fn pending_threads_lists_each_thread_once_with_its_new_pointers_and_citing_recor
     let data = run(&f.tree, &f.state, &["pending", "--threads"])?;
     let threads = threads(&data)?;
     assert_eq!(threads.len(), 2, "{data}");
-    let deliveries = threads[0].get("delivered").and_then(Value::as_array).context("delivered versions")?;
-    assert!(!deliveries.is_empty());
+    let deliveries = threads
+        .first()
+        .context("first thread")?
+        .get("delivered")
+        .and_then(Value::as_array)
+        .context("delivered versions")?;
+    assert_ne!(deliveries.as_slice(), &[] as &[Value]);
     for delivery in deliveries {
-        assert!(delivery.get("version").and_then(Value::as_str).is_some_and(|v| v.len()==64));
-        assert!(delivery.get("window").and_then(Value::as_str).is_some_and(|w| f.windows.iter().any(|v| v==w)));
+        assert!(delivery
+            .get("version")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.len() == 64));
+        assert!(delivery
+            .get("window")
+            .and_then(Value::as_str)
+            .is_some_and(|w| f.windows.iter().any(|v| v == w)));
     }
     assert_eq!(
-        threads.first().map(|thread| {
+        threads.first().and_then(Value::as_object).map(|thread| {
             let mut thread = thread.clone();
-            thread.as_object_mut().expect("thread object").remove("delivered");
-            thread
+            thread.remove("delivered");
+            Value::Object(thread)
         }),
         Some(json!({
             "thread_key": "echo:C0EXAMPLE01/record",
