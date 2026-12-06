@@ -1,6 +1,6 @@
 //! Local SQLite index of normalized source records, rebuilt from the fetch windows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,10 +36,6 @@ static REBUILDING: Mutex<()> = Mutex::new(());
 /// How long a rebuild keeps trying to copy its replay into a store other connections keep
 /// locked. One batch holds the store for well under a second.
 const PUBLISH_PATIENCE: Duration = Duration::from_secs(60);
-
-/// The watermark of the windows this store has read in. The key is the one a server's reads
-/// wrote before every load read the share.
-const READ: &str = "served-windows";
 
 /// The staging database of one rebuild, which that rebuild removes on every way out.
 ///
@@ -108,11 +104,11 @@ struct Resolved {
 
 impl Store {
     /// Opens the tree's index, rebuilding it from the files when it is missing or stale, and
-    /// reads into it every completed window it has not read yet ([`Store::read_share`]).
+    /// reads into it every completed window it has not read yet.
     ///
     /// The fetch writes windows and never a machine's store, so that read is what keeps a store
-    /// built before the newest windows answering from them. Two loads that read one window at
-    /// once both write what the other does, and the watermark only moves forward.
+    /// built before the newest windows answering from them. Each read window is recorded by
+    /// its identifier, so a later backfill with an older identifier is read too.
     ///
     /// One caller rebuilds and the rest wait for it ([`REBUILDING`]), because a copy that
     /// builds its index while it answers reads would otherwise read the whole share once per
@@ -191,8 +187,7 @@ impl Store {
                 verbatim INTEGER NOT NULL CHECK (verbatim IN (0, 1))
             );
             CREATE TABLE IF NOT EXISTS indexed (
-                key TEXT PRIMARY KEY,
-                window TEXT NOT NULL
+                window TEXT PRIMARY KEY
             );
             PRAGMA user_version = {SCHEMA_VERSION};
             "
@@ -258,7 +253,6 @@ impl Store {
                 // records makes that pair larger.
                 order.push((window.manifest()?.generated_at, window));
             }
-            let through = order.last().map(|(_, window)| window.id.clone());
             order.sort_by(|left, right| {
                 left.0
                     .cmp(&right.0)
@@ -287,13 +281,10 @@ impl Store {
                 for (source, records) in by_source {
                     store.put_all(&source, &records, fetched_at)?;
                 }
+                store.mark_indexed(&window.id)?;
             }
             for entry in resolved {
                 store.put_all(&entry.source, &[entry.record], entry.fetched_at)?;
-            }
-            if let Some(through) = through {
-                // The replay read every window there is, so no load reads any of them again.
-                store.mark_indexed(&through)?;
             }
             if missing_or_empty(&path)? {
                 store.checkpoint(staging.path())?;
@@ -393,13 +384,12 @@ impl Store {
         Ok(inserted)
     }
 
-    /// Reads into the store every completed window it has not read yet, oldest first: each
-    /// window's records, under the store's watermark ([`READ`]).
+    /// Reads into the store every completed window it has not read yet, oldest first.
     ///
     /// # Errors
     ///
     /// Returns an error when a window cannot be read or SQLite cannot write.
-    pub fn read_share(&self, data: &DataDir) -> Result<()> {
+    fn read_share(&self, data: &DataDir) -> Result<()> {
         for window in self.unread(data)? {
             let (fetched_at, by_source) = window.records_by_source()?;
             for (source, records) in &by_source {
@@ -410,30 +400,27 @@ impl Store {
         Ok(())
     }
 
-    /// The completed windows after the one the watermark names, oldest first.
+    /// The completed windows whose identifiers have not been recorded, oldest first.
     fn unread(&self, data: &DataDir) -> Result<Vec<Window>> {
-        let indexed: Option<String> = self
+        let mut statement = self
             .conn
-            .query_row(
-                "SELECT window FROM indexed WHERE key = ?1",
-                params![READ],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("reading the newest indexed window")?;
-        let indexed = indexed.map(|window| WindowId::parse(&window)).transpose()?;
-        windows::after(&data.windows(), indexed.as_ref())
+            .prepare("SELECT window FROM indexed")
+            .context("preparing the indexed windows lookup")?;
+        let indexed = statement
+            .query_map([], |row| row.get(0))
+            .context("reading the indexed windows")?
+            .collect::<rusqlite::Result<BTreeSet<String>>>()
+            .context("collecting the indexed windows")?;
+        windows::unindexed(&data.windows(), &indexed)
     }
 
-    /// Notes `window` as read, unless the store already counts a later one: two readers that
-    /// share a state directory both read windows, and neither may put the watermark back.
+    /// Notes `window` as read. Two readers can note the same window without losing either
+    /// reader's progress or skipping another window.
     fn mark_indexed(&self, window: &WindowId) -> Result<()> {
         self.conn
             .execute(
-                "INSERT INTO indexed(key, window) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET window = excluded.window
-                 WHERE excluded.window > indexed.window",
-                params![READ, window.to_string()],
+                "INSERT OR IGNORE INTO indexed(window) VALUES (?1)",
+                params![window.as_str()],
             )
             .with_context(|| format!("noting window {window} as indexed"))?;
         Ok(())
@@ -1247,6 +1234,130 @@ mod tests {
             "the second load rebuilt the store instead of reading the window"
         );
         assert_eq!(found.as_deref(), Some("A"));
+        Ok(())
+    }
+
+    #[test]
+    fn load_reads_a_window_published_behind_its_newest_indexed_window() -> Result<()> {
+        let root = scratch("load-backfilled-window")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        let message = "slack:C0EXAMPLE01/1";
+        window(
+            &data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[record(message, "before the backfill")],
+        )?;
+        drop(Store::load(&data, &state)?);
+        window(
+            &data,
+            "20261025T110000Z-0000",
+            at(13),
+            &[record(message, "from the backfill")],
+        )?;
+
+        let loaded = Store::load(&data, &state)?;
+        let found = loaded.get(&pointer(message)?)?.map(|record| record.text);
+        assert_eq!(found.as_deref(), Some("from the backfill"));
+        drop(loaded);
+        remove_scratch(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn load_rebuilds_a_version_four_store_and_preserves_resolved_records() -> Result<()> {
+        let root = scratch("load-schema-four")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        window(
+            &data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[record("slack:C0EXAMPLE01/1", "stored in the window")],
+        )?;
+        let old = Store::load(&data, &state)?;
+        old.put_resolved(
+            "echo",
+            Some(true),
+            &[record("echo:resolved", "stored by live resolution")],
+            at(13),
+        )?;
+        old.put_all(
+            "echo",
+            &[record("echo:stray", "not backed by a file")],
+            at(14),
+        )?;
+        old.conn.execute_batch(
+            "DROP TABLE indexed;
+             CREATE TABLE indexed (key TEXT PRIMARY KEY, window TEXT NOT NULL);
+             INSERT INTO indexed VALUES ('windows', '20261025T120000Z-0000');
+             CREATE TABLE delivered (pointer TEXT PRIMARY KEY, version TEXT NOT NULL);
+             PRAGMA user_version = 4;",
+        )?;
+        drop(old);
+
+        let loaded = Store::load(&data, &state)?;
+        assert!(
+            loaded.rebuilt().is_some(),
+            "the old store was merely relabelled"
+        );
+        for (pointer_text, expected) in [
+            ("slack:C0EXAMPLE01/1", Some("stored in the window")),
+            ("echo:resolved", Some("stored by live resolution")),
+            ("echo:stray", None),
+        ] {
+            let found = loaded
+                .get(&pointer(pointer_text)?)?
+                .map(|record| record.text);
+            assert_eq!(found.as_deref(), expected, "{pointer_text}");
+        }
+        assert_eq!(loaded.source_verbatim("echo")?, Some(true));
+        assert_eq!(
+            loaded
+                .conn
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+            5
+        );
+        drop(loaded);
+        remove_scratch(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_loaded_store_does_not_stat_the_files_of_windows_it_has_read() -> Result<()> {
+        let root = scratch("load-listing-cost")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        window(
+            &data,
+            "20261025T120000Z-0000",
+            at(12),
+            &[record("slack:C0EXAMPLE01/1", "A")],
+        )?;
+        drop(Store::load(&data, &state)?);
+
+        let before = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get);
+        drop(Store::load(&data, &state)?);
+        let checked = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get) - before;
+        assert_eq!(checked, 0, "a hot load inspected an already-read window");
+
+        window(
+            &data,
+            "20261025T110000Z-0000",
+            at(13),
+            &[record("slack:C0EXAMPLE01/2", "B")],
+        )?;
+        let before = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get);
+        let loaded = Store::load(&data, &state)?;
+        let checked = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get) - before;
+        assert_eq!(
+            checked, 3,
+            "only the unread window's three files are inspected"
+        );
+        assert!(loaded.get(&pointer("slack:C0EXAMPLE01/2")?)?.is_some());
+        drop(loaded);
+        remove_scratch(&root)?;
         Ok(())
     }
 
