@@ -2893,7 +2893,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
     Ok(())
 }
 
-fn parallel_session_fixture() -> Result<(PathBuf, std::process::Output, std::time::Duration)> {
+fn parallel_session_fixture(long: bool) -> Result<(PathBuf, std::process::Output, std::time::Duration)> {
     let root = scratch("parallel-sessions")?;
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
@@ -2906,7 +2906,7 @@ fn parallel_session_fixture() -> Result<(PathBuf, std::process::Output, std::tim
         r#"#!/bin/sh
 printf '%s\n' "$CTX_SESSION" >> "$SESSION_TEST_ROOT/started"
 date +%s%N > "$SESSION_TEST_ROOT/$CTX_SESSION.start"
-sleep 0.2
+case "$SESSION_TEST_LONG:$CTX_SESSION" in true:d1) sleep 3;; true:d2) sleep 1;; *) sleep 0.2;; esac
 date +%s%N > "$SESSION_TEST_ROOT/$CTX_SESSION.end"
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$CTX_SESSION"
 case "$CTX_SESSION" in d2) exit 3 ;; esac
@@ -2920,6 +2920,7 @@ case "$CTX_SESSION" in d2) exit 3 ;; esac
         "seal_session",
         "terminate_sessions",
         "seal_opened_sessions",
+        "write_session_result",
     ]
     .iter()
     .map(|name| script_function(name))
@@ -2941,6 +2942,11 @@ chown() {{ :; }}
 start_session "$SESSION_TEST_ROOT/d1" 25 p1
 start_session "$SESSION_TEST_ROOT/d2" 25 p2
 wait_sessions
+for d in d1 d2; do
+    printf '%s\n' '{{"threads":[]}}' > "$SESSION_TEST_ROOT/$d.threads.json"
+    status=$(cat "$SESSION_TEST_ROOT/$d.status")
+    write_session_result "$SESSION_TEST_ROOT/$d" "$SESSION_TEST_ROOT/$d.threads.json" '{{"done":[],"notes":[]}}'
+done
 test -f "$SESSION_TEST_ROOT/d1.events.json"
 test -f "$SESSION_TEST_ROOT/d2.events.json"
 test -z "$running_sessions"
@@ -2950,6 +2956,7 @@ test -z "$running_sessions"
         .arg("-c")
         .arg(script)
         .env("SESSION_TEST_ROOT", &root)
+        .env("SESSION_TEST_LONG", long.to_string())
         .env(
             "PATH",
             format!("{}:{}", bin.display(), std::env::var("PATH")?),
@@ -2965,7 +2972,7 @@ test -z "$running_sessions"
 
 #[test]
 fn the_runner_starts_two_sessions_at_once_and_waits_for_both() -> Result<()> {
-    let (root, output, elapsed) = parallel_session_fixture()?;
+    let (root, output, elapsed) = parallel_session_fixture(false)?;
     ensure!(
         output.status.success(),
         "{}",
@@ -2988,7 +2995,7 @@ fn the_runner_starts_two_sessions_at_once_and_waits_for_both() -> Result<()> {
 
 #[test]
 fn each_session_names_itself_in_ctx_session_and_its_job_log_lines() -> Result<()> {
-    let (root, output, _) = parallel_session_fixture()?;
+    let (root, output, _) = parallel_session_fixture(false)?;
     ensure!(
         output.status.success(),
         "{}",
@@ -3222,4 +3229,15 @@ jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopRea
         rig.remove()?;
     }
     Ok(())
+}
+
+#[test]
+fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_written() -> Result<()> {
+    let (root, output, _) = parallel_session_fixture(true)?;
+    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let first: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("d1.result.json"))?)?;
+    let second: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("d2.result.json"))?)?;
+    let difference = first["ended"].as_i64().context("first end")? - second["ended"].as_i64().context("second end")?;
+    assert!((1..=3).contains(&difference), "3s and 1s children ended {difference}s apart: {first}, {second}");
+    remove_scratch(&root)
 }

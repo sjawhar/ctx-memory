@@ -158,6 +158,7 @@ start_session() {
     if [ "$(printf '%s' "$answer" | jq -r '.terminated//false')" = true ]; then
         : > "$session_dir.terminated"
     fi
+    date +%s > "$session_dir.ended"
     if [ "$(printf '%s' "$answer" | jq -r '.moves_marker // false')" = true ]; then
         printf '%s\n' '{"data":{"marker":{"window":"w9"}}}' > "$TEST_ROOT/marker"
     fi

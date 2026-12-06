@@ -1214,7 +1214,20 @@ $session_dir"
 		"$prompt"
 
 	export CTX_SESSION="${session_dir##*/}"
-	"$@" >"$event_log" &
+	(
+		session_child=
+		trap '[ -z "$session_child" ] || kill -TERM "$session_child" 2>/dev/null || :' TERM INT HUP
+		"$@" &
+		session_child=$!
+		child_status=0
+		wait "$session_child" || child_status=$?
+		while kill -0 "$session_child" 2>/dev/null; do
+			wait "$session_child" || child_status=$?
+		done
+		date +%s >"$session_dir.ended"
+		chmod 0644 "$session_dir.ended"
+		exit "$child_status"
+	) >"$event_log" &
 	session_pid=$!
 	trap terminate_sessions TERM INT HUP
 	trap seal_opened_sessions EXIT
@@ -1866,7 +1879,7 @@ not fully handled must not appear in done."
 }
 
 write_session_result() {
-	result_end="$(date +%s)"
+	result_end="$(cat "$1.ended")"
 	result_start="$(stat -c %Y "$1/.started")"
 	{ printf '%s\n' "$3"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "${4-worker}" \
 		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$status" \
