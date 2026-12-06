@@ -31,11 +31,12 @@
 8. Verify each new quote against its source with `ctx resolve <pointer>`, adding `--thread`
    for a thread pointer.
 9. Write with the `ctx_record_put` tool: its `records` list holds each record's tree path and
-   the whole record, frontmatter and body, as `content`. Remove a record with
-   `ctx_record_rm`. Each runs `ctx record put` or `ctx record rm` against the server with no
-   shell. A refused write fails with its findings and changes nothing: fix them and call
-   again. Write a record before the page that links to it, or in the same call; new records
-   that link each other go in one call, which the server commits all or none of.
+   the whole record, frontmatter and body, as `content`. `ctx_record_rm` may remove only a
+   record this session created, never an existing record or source link. Each tool runs
+   `ctx record put` or `ctx record rm` against the server with no shell. A refused write
+   fails with its findings and changes nothing: fix them and call again. Write a record
+   before the page that links to it, or in the same call; new records that link each other
+   go in one call, which the server commits all or none of.
 10. Once every record is written, run `ctx sweep` for the whole tree, fix each structural
     finding you can with another write, and report the rest to whoever runs the cycle.
 11. End your last message with the `window-result` line in
