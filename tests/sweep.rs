@@ -12,6 +12,11 @@ use ctx_memory::{
 };
 use serde_json::Value;
 
+#[path = "sweep/ingest_notes.rs"]
+mod ingest_notes;
+#[path = "sweep/ownership.rs"]
+mod ownership;
+
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
 fn test_root(label: &str) -> Result<PathBuf> {
@@ -935,86 +940,5 @@ fn piped_sweep_output_carries_none_of_the_tree_s_controls() -> Result<()> {
         .filter(|character| character.is_control() && !matches!(character, '\t' | '\n'))
         .collect();
     assert_eq!(controls, Vec::<char>::new(), "{stdout:?}");
-    Ok(())
-}
-
-#[test]
-fn starter_ownership_is_required_only_while_items_are_open() -> Result<()> {
-    for (kind, fields, states) in [
-        (
-            "decision",
-            "statement: Keep the cadence\nrevisit_by: 2999-01-01\n",
-            vec!["open", "deferred", "decided", "superseded", "closed"],
-        ),
-        (
-            "commitment",
-            "what: Keep the cadence\ndue: 2999-01-01\n",
-            vec!["open", "deferred", "completed", "superseded", "closed"],
-        ),
-        (
-            "question",
-            "question: Who keeps the cadence?\nrevisit_by: 2999-01-01\n",
-            vec![
-                "open",
-                "deferred",
-                "answered",
-                "closed",
-                "not_found",
-                "superseded",
-            ],
-        ),
-    ] {
-        for state in states {
-            for (owner, allowed_open) in [
-                ("owner: Ada Lovelace\n", true),
-                ("", false),
-                ("owner: unassigned\n", false),
-                (
-                    "owner: unassigned\nowner_note: Awaiting a named owner\n",
-                    true,
-                ),
-            ] {
-                let record=format!("---\ntype: {kind}\nstatus: {state}\n{fields}{owner}tier: 3\nquote: cadence planning summary\nsource: planning summary\n---\n# Cadence\n");
-                let violations = starter_schema_violations("starter-ownership-matrix", &record)?;
-                let allowed = allowed_open || !matches!(state, "open" | "deferred" | "proposed");
-                assert_eq!(
-                    violations.is_empty(),
-                    allowed,
-                    "kind={kind} state={state} owner={owner:?}: {violations:?}"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn sweep_rejects_unresolvable_ingest_notes_but_accepts_record_path_spellings() -> Result<()> {
-    for (configured, valid) in [
-        ("../outside.md", false),
-        ("./missing.md", false),
-        ("./ingest-notes.md", true),
-        ("ingest-notes//x.md", true),
-    ] {
-        let root = test_root("sweep-ingest-notes-setting")?;
-        write(&root,"rules.md",&format!("---\ntype: rules\ningest_notes: {configured}\n---\n[[ingest-notes]] [[ingest-notes/x]]\n"))?;
-        write(&root, "ingest-notes.md", "---\ntype: index\n---\n# Notes\n")?;
-        write(
-            &root,
-            "ingest-notes/x.md",
-            "---\ntype: index\n---\n# Notes\n",
-        )?;
-        let out = run_ctx(root.to_str().context("UTF-8 root")?, &["sweep"])?;
-        assert_eq!(
-            out.status.success(),
-            valid,
-            "{configured}: {}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        if !valid {
-            assert!(String::from_utf8_lossy(&out.stdout).contains("ingest_notes"));
-        }
-        remove_test_root(&root)?;
-    }
     Ok(())
 }
