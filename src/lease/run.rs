@@ -303,7 +303,7 @@ impl Signals {
     /// The next of the blocked signals to arrive within `wait`, or `None` when none did.
     fn wait(&self, wait: Duration) -> Option<libc::c_int> {
         let timeout = libc::timespec {
-            tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: libc::c_long::from(wait.subsec_nanos()),
         };
         // `self.set` is the blocked set, and no signal information is asked for.
