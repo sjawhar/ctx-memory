@@ -17,7 +17,6 @@
 
 use std::ffi::OsString;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::os::unix::thread::JoinHandleExt as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -313,8 +312,16 @@ struct Signals {
     previous: libc::sigset_t,
     received: Receiver<libc::c_int>,
     stopping: Arc<AtomicBool>,
-    waiter: Option<JoinHandle<()>>,
+    /// The thread that takes the signals, and its POSIX id, by which it is woken to stop.
+    waiter: Option<(JoinHandle<()>, libc::pthread_t)>,
 }
+
+/// A thread's POSIX id, which the thread that started it may signal until it joins it. musl
+/// spells `pthread_t` as a pointer, which Rust does not move between threads by itself.
+struct PosixThread(libc::pthread_t);
+
+// The id is only passed to `pthread_kill`, which takes it from any thread.
+unsafe impl Send for PosixThread {}
 
 impl Signals {
     fn block() -> Result<Self> {
@@ -338,23 +345,33 @@ impl Signals {
             );
         }
         let (send, received) = mpsc::channel();
+        let (started, posix_thread) = mpsc::sync_channel(1);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
         // The thread starts with the signals blocked, as `sigwait` needs.
         let waiter = std::thread::Builder::new()
             .name("lease-signals".to_owned())
-            .spawn(move || loop {
-                let mut signal: libc::c_int = 0;
-                // `set` is this thread's copy of the blocked set.
-                if unsafe { libc::sigwait(&raw const set, &raw mut signal) } != 0 {
-                    break;
-                }
-                let _ = send.send(signal);
-                if stop.load(Ordering::Acquire) {
-                    break;
+            .spawn(move || {
+                let _ = started.send(PosixThread(unsafe { libc::pthread_self() }));
+                loop {
+                    let mut signal: libc::c_int = 0;
+                    // `set` is this thread's copy of the blocked set.
+                    if unsafe { libc::sigwait(&raw const set, &raw mut signal) } != 0 {
+                        break;
+                    }
+                    let _ = send.send(signal);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
             });
-        match waiter {
+        let started = waiter
+            .map_err(|error| anyhow!("{error}"))
+            .and_then(|waiter| match posix_thread.recv() {
+                Ok(PosixThread(thread)) => Ok((waiter, thread)),
+                Err(_) => Err(anyhow!("it stopped as it started")),
+            });
+        match started {
             Ok(waiter) => Ok(Self {
                 previous,
                 received,
@@ -387,10 +404,10 @@ impl Drop for Signals {
     fn drop(&mut self) {
         // The thread that takes the signals stops at the next one, which this sends it.
         self.stopping.store(true, Ordering::Release);
-        if let Some(waiter) = self.waiter.take() {
+        if let Some((waiter, thread)) = self.waiter.take() {
             // The thread is not joined yet, so its id still names it; one that has already
             // stopped answers ESRCH, which changes nothing.
-            unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGCHLD) };
+            unsafe { libc::pthread_kill(thread, libc::SIGCHLD) };
             let _ = waiter.join();
         }
         // Blocking belongs to this invocation, not its caller or a later run on this thread.
