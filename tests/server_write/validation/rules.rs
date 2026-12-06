@@ -184,3 +184,28 @@ fn ingest_notes_guard(after_start: bool) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_reviewed_rules_change_during_push_protects_newly_named_notes_after_rebase() -> Result<()> {
+    let tree=fixture_clone("notes-rules-during-push")?;
+    fetch_window(&tree)?;
+    std::fs::create_dir_all(tree.join("decisions"))?;
+    std::fs::write(tree.join("decisions/target.md"),good_record())?;
+    git(&tree,&["add","decisions/target.md"])?;
+    commit(&tree,"keep existing notes record")?;
+    git(&tree,&["push","--quiet","origin","main"])?;
+    let rules=std::fs::read_to_string(tree.join("rules.md"))?.replacen("type: rules","type: rules\ningest_notes: decisions/target.md",1);
+    crate::fixtures::merge_during_the_push(&tree,"rules.md",&rules)?;
+    let bare=remote_of(&tree)?;
+    let server=Server::start(&tree,&["--pull-interval","3600"])?;
+    let reply=server.post_as("ada@example.com","/v1/records/put",&put_body("decisions/target.md",&good_record().replace("Keep the echo cadence","Replace the echo cadence"),"rules-race"))?;
+    assert_eq!(reply.status,400,"{}",reply.body);
+    assert!(reply.text("error")?.contains("is the tree's ingest notes"),"{}",reply.body);
+    assert_eq!(git(&bare,&["show","main:decisions/target.md"])?,good_record().trim());
+    assert_eq!(git(&bare,&["rev-parse","main"])?,git(&bare,&["rev-parse","incoming"])?);
+    let usable=server.post_as("ada@example.com","/v1/records/put",&put_body("decisions/usable.md",&good_record(),"after-rules-race"))?;
+    assert_eq!(usable.status,200,"{}",usable.body);
+    drop(server);
+    assert_eq!(git(&tree,&["status","--porcelain"])?,"");
+    remove_fixture(&tree)
+}
