@@ -52,7 +52,14 @@ fn record(parts: Parts, repo: &Repo) -> Record {
     }
 }
 
-pub(super) fn issue_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) -> Built {
+/// An issue or pull request of `repo` as a record named `<scheme>:<owner>/<repo>#<n>`, under the
+/// source's configured pointer `scheme`; its stream ([`stream_id`]) keeps `github:`.
+pub(super) fn issue_built(
+    item: &Value,
+    repo: &Repo,
+    scheme: &str,
+    window_end: DateTime<Utc>,
+) -> Built {
     let Some(number) = item.get("number").and_then(Value::as_u64) else {
         return Built::Skip;
     };
@@ -69,7 +76,7 @@ pub(super) fn issue_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) 
     };
     Built::Record(Box::new(record(
         Parts {
-            pointer: format!("github:{}/{}#{number}", repo.owner, repo.name),
+            pointer: format!("{scheme}:{}/{}#{number}", repo.owner, repo.name),
             ts,
             label: Some(label.to_owned()),
             author: author_login(item),
@@ -85,66 +92,7 @@ pub(super) fn issue_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) 
 pub(super) fn comment_built(
     item: &Value,
     repo: &Repo,
-    number: u64,
-    window_end: DateTime<Utc>,
-) -> Built {
-    let Some(id) = item.get("id").and_then(Value::as_u64) else {
-        return Built::Skip;
-    };
-    let Some(ts) = comment_time(item) else {
-        return Built::Skip;
-    };
-    if ts > window_end {
-        return Built::Held;
-    }
-    Built::Record(Box::new(record(
-        Parts {
-            pointer: format!("github:{}/{}#{number}/comment/{id}", repo.owner, repo.name),
-            ts,
-            label: Some("comment".to_owned()),
-            author: author_login(item),
-            author_id: author_id(item),
-            title: None,
-            url: str_field(item, "html_url"),
-            text: body_text(item),
-        },
-        repo,
-    )))
-}
-
-pub(super) fn review_built(
-    item: &Value,
-    repo: &Repo,
-    number: u64,
-    window_end: DateTime<Utc>,
-) -> Built {
-    let Some(id) = item.get("id").and_then(Value::as_u64) else {
-        return Built::Skip;
-    };
-    let Some(ts) = item_time(item, "submitted_at") else {
-        return Built::Skip;
-    };
-    if ts > window_end {
-        return Built::Held;
-    }
-    Built::Record(Box::new(record(
-        Parts {
-            pointer: format!("github:{}/{}#{number}/review/{id}", repo.owner, repo.name),
-            ts,
-            label: str_field(item, "state"),
-            author: author_login(item),
-            author_id: author_id(item),
-            title: None,
-            url: str_field(item, "html_url"),
-            text: body_text(item),
-        },
-        repo,
-    )))
-}
-
-pub(super) fn review_comment_built(
-    item: &Value,
-    repo: &Repo,
+    scheme: &str,
     number: u64,
     window_end: DateTime<Utc>,
 ) -> Built {
@@ -160,7 +108,75 @@ pub(super) fn review_comment_built(
     Built::Record(Box::new(record(
         Parts {
             pointer: format!(
-                "github:{}/{}#{number}/review-comment/{id}",
+                "{scheme}:{}/{}#{number}/comment/{id}",
+                repo.owner, repo.name
+            ),
+            ts,
+            label: Some("comment".to_owned()),
+            author: author_login(item),
+            author_id: author_id(item),
+            title: None,
+            url: str_field(item, "html_url"),
+            text: body_text(item),
+        },
+        repo,
+    )))
+}
+
+pub(super) fn review_built(
+    item: &Value,
+    repo: &Repo,
+    scheme: &str,
+    number: u64,
+    window_end: DateTime<Utc>,
+) -> Built {
+    let Some(id) = item.get("id").and_then(Value::as_u64) else {
+        return Built::Skip;
+    };
+    let Some(ts) = item_time(item, "submitted_at") else {
+        return Built::Skip;
+    };
+    if ts > window_end {
+        return Built::Held;
+    }
+    Built::Record(Box::new(record(
+        Parts {
+            pointer: format!(
+                "{scheme}:{}/{}#{number}/review/{id}",
+                repo.owner, repo.name
+            ),
+            ts,
+            label: str_field(item, "state"),
+            author: author_login(item),
+            author_id: author_id(item),
+            title: None,
+            url: str_field(item, "html_url"),
+            text: body_text(item),
+        },
+        repo,
+    )))
+}
+
+pub(super) fn review_comment_built(
+    item: &Value,
+    repo: &Repo,
+    scheme: &str,
+    number: u64,
+    window_end: DateTime<Utc>,
+) -> Built {
+    let Some(id) = item.get("id").and_then(Value::as_u64) else {
+        return Built::Skip;
+    };
+    let Some(ts) = comment_time(item) else {
+        return Built::Skip;
+    };
+    if ts > window_end {
+        return Built::Held;
+    }
+    Built::Record(Box::new(record(
+        Parts {
+            pointer: format!(
+                "{scheme}:{}/{}#{number}/review-comment/{id}",
                 repo.owner, repo.name
             ),
             ts,
@@ -175,7 +191,12 @@ pub(super) fn review_comment_built(
     )))
 }
 
-pub(super) fn commit_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) -> Built {
+pub(super) fn commit_built(
+    item: &Value,
+    repo: &Repo,
+    scheme: &str,
+    window_end: DateTime<Utc>,
+) -> Built {
     let Some(sha) = item.get("sha").and_then(Value::as_str) else {
         return Built::Skip;
     };
@@ -193,7 +214,7 @@ pub(super) fn commit_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>)
         .to_owned();
     Built::Record(Box::new(record(
         Parts {
-            pointer: format!("github:{}/{}@{sha}", repo.owner, repo.name),
+            pointer: format!("{scheme}:{}/{}@{sha}", repo.owner, repo.name),
             ts,
             label: Some("commit".to_owned()),
             author: commit_author(item),
@@ -206,6 +227,8 @@ pub(super) fn commit_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>)
     )))
 }
 
+/// The stream of `repo`, `github:<owner>/<repo>`, whatever pointer scheme the source is
+/// configured with: stream ids and cursors do not change with the scheme.
 pub(super) fn stream_id(repo: &Repo) -> String {
     format!("github:{}/{}", repo.owner, repo.name)
 }

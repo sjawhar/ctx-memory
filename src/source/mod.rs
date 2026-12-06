@@ -208,14 +208,24 @@ pub fn scheme(spec: &SourceConfig) -> Result<String> {
         .ok_or_else(|| anyhow!("source {} has no pointer scheme", spec.id))
 }
 
-/// Builds the pointer parser registry for every configured source.
+/// Builds the pointer parser registry for every configured source. A GitHub source's scheme
+/// parses with the GitHub grammar, whatever it is called.
 ///
 /// # Errors
 ///
 /// Returns an error when a configured source has no assigned scheme.
 pub fn configured_schemes(sources: &[SourceConfig]) -> Result<Schemes> {
-    let schemes = sources.iter().map(scheme).collect::<Result<Vec<_>>>()?;
-    Ok(Schemes::new(schemes))
+    let mut schemes = Vec::new();
+    let mut github = Vec::new();
+    for source in sources {
+        let configured = scheme(source)?;
+        if source.kind == "github" {
+            github.push(configured);
+        } else {
+            schemes.push(configured);
+        }
+    }
+    Ok(Schemes::new(schemes).with_github_grammar(github))
 }
 
 /// Serializes source-specific settings for the wire request.

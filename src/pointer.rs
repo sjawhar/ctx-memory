@@ -28,6 +28,8 @@ pub struct Found {
 /// Registered pointer schemes with strict parsers for built-in source schemes.
 pub struct Schemes {
     schemes: BTreeSet<String>,
+    /// Configured schemes of GitHub sources, parsed with the GitHub grammar.
+    github: BTreeSet<String>,
 }
 
 impl Schemes {
@@ -43,7 +45,25 @@ impl Schemes {
                 schemes.insert(scheme);
             }
         }
-        Self { schemes }
+        Self {
+            schemes,
+            github: BTreeSet::new(),
+        }
+    }
+
+    /// Registers each valid scheme of `configured`, the pointer schemes of GitHub sources, with
+    /// the GitHub grammar (`<scheme>:<owner>/<repo>#<n>` and its follow-up forms, or
+    /// `<scheme>:<owner>/<repo>@<sha>`) rather than the generic one. A built-in scheme keeps its
+    /// own grammar.
+    #[must_use]
+    pub fn with_github_grammar(mut self, configured: impl IntoIterator<Item = String>) -> Self {
+        for scheme in configured {
+            if is_scheme(&scheme) {
+                self.schemes.insert(scheme.clone());
+                self.github.insert(scheme);
+            }
+        }
+        self
     }
 
     /// Returns every registered pointer found in `text`, in source order.
@@ -101,8 +121,9 @@ impl Schemes {
                     "gmail" => gmail_pointer_at(text, start),
                     "drive" => drive_pointer_at(text, start),
                     "gcal" => gcal_pointer_at(text, start),
-                    "github" => github_pointer_at(text, start),
+                    "github" => github_pointer_at(text, start, scheme),
                     "matrix" => matrix_pointer_at(text, start),
+                    _ if self.github.contains(scheme) => github_pointer_at(text, start, scheme),
                     _ => generic_pointer_at(text, start, scheme),
                 })
         })
@@ -404,12 +425,13 @@ fn is_github_repo_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
-/// Parses a GitHub pointer (contract C7):
+/// Parses a GitHub pointer (contract C7) under `scheme`, `github` or a GitHub source's
+/// configured scheme:
 ///
-/// `github:<owner>/<repo>#<n>` and its `/comment/<id>`, `/review/<id>` and
-/// `/review-comment/<id>` forms, or `github:<owner>/<repo>@<sha>` for a commit message.
-fn github_pointer_at(text: &str, start: usize) -> Option<(Pointer, usize)> {
-    let locator_start = start.checked_add("github:".len())?;
+/// `<scheme>:<owner>/<repo>#<n>` and its `/comment/<id>`, `/review/<id>` and
+/// `/review-comment/<id>` forms, or `<scheme>:<owner>/<repo>@<sha>` for a commit message.
+fn github_pointer_at(text: &str, start: usize, scheme: &str) -> Option<(Pointer, usize)> {
+    let locator_start = start.checked_add(scheme.len() + 1)?;
     let owner_end = scan_while(text, locator_start, is_github_owner_byte);
     if owner_end == locator_start || byte_at(text, owner_end) != Some(b'/') {
         return None;
@@ -429,7 +451,7 @@ fn github_pointer_at(text: &str, start: usize) -> Option<(Pointer, usize)> {
     }
     Some((
         Pointer {
-            scheme: "github".to_owned(),
+            scheme: scheme.to_owned(),
             locator: text.get(locator_start..end)?.to_owned(),
         },
         end,
@@ -664,6 +686,61 @@ mod tests {
                 "github:example-org/example-repo#12/review/88"
             ]
         );
+    }
+
+    /// A GitHub source's configured scheme parses with the GitHub grammar: every form, under
+    /// that scheme, and ending before the prose around it. As a generic scheme it would stop at
+    /// the `#`, and a built-in scheme keeps its own grammar.
+    #[test]
+    fn a_github_sources_configured_scheme_parses_with_the_github_grammar() {
+        let schemes =
+            Schemes::new(["gh-alt".to_owned()]).with_github_grammar(["gh-alt".to_owned()]);
+        for text in [
+            "gh-alt:example-org/example-repo#12",
+            "gh-alt:example-org/example-repo#12/comment/3894201101",
+            "gh-alt:example-org/infra#7/review/2210047",
+            "gh-alt:example-org/infra#7/review-comment/998877",
+            "gh-alt:example-org/example-repo@d56570d",
+        ] {
+            let parsed = schemes.parse(text);
+            assert_eq!(
+                parsed.as_ref().map(|pointer| pointer.scheme.as_str()),
+                Some("gh-alt"),
+                "{text}"
+            );
+            assert_eq!(
+                parsed.map(|pointer| pointer.to_string()).as_deref(),
+                Some(text),
+                "{text}"
+            );
+        }
+        for text in [
+            "gh-alt:example-org/example-repo",
+            "gh-alt:example-org/example-repo#12/reaction/4",
+            "gh-alt:example-org/example-repo@d565",
+        ] {
+            assert_eq!(schemes.parse(text), None, "{text}");
+        }
+        let found: Vec<String> = schemes
+            .find_all("see (gh-alt:example-org/example-repo#12/review/88), and github:o/r#1.")
+            .iter()
+            .map(|entry| entry.pointer.to_string())
+            .collect();
+        assert_eq!(
+            found,
+            ["gh-alt:example-org/example-repo#12/review/88", "github:o/r#1"]
+        );
+
+        assert_eq!(
+            Schemes::new(["gh-alt".to_owned()]).parse("gh-alt:example-org/example-repo#12"),
+            None,
+            "a generic scheme stops at the #"
+        );
+        let slack = Schemes::new([]).with_github_grammar(["slack".to_owned()]);
+        assert_eq!(slack.parse("slack:example-org/example-repo#12"), None);
+        assert!(slack
+            .parse("slack:C0EXAMPLE01/1700000000.000001")
+            .is_some());
     }
 
     /// A Matrix pointer names a room and an event by their ids, as the homeserver writes them:
