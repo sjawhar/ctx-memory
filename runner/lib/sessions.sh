@@ -42,14 +42,17 @@ session_is_live() {
 # The termination trap, which the first start_session installs. It records that the run must
 # stop, also when no session runs, and every later session start checks that record: no thread
 # worker, cross-thread session or fresh session of a cycle or pass starts after the signal, and a
-# thread run starts no further context read or round. It also passes the signal to every running
-# session. Before the first session no trap is set, and the signal ends the script itself.
+# thread run starts no further context read or round. It also passes the signal to every session
+# still running and marks it terminated. A session whose omp has exited already (start_session's
+# $dir.ended) keeps the end it had, and is judged on it. Before the first session no trap is set,
+# and the signal ends the script itself.
 terminate_sessions() {
 	# Read by the run's later steps in the entrypoint and threads.sh.
 	# shellcheck disable=SC2034
 	run_terminated=1
 	while read -r terminating_pid terminating_dir; do
 		[ -n "$terminating_pid" ] || continue
+		[ ! -e "$terminating_dir.ended" ] || continue
 		: >"$terminating_dir.terminated"
 		kill -TERM "$terminating_pid" 2>/dev/null || :
 	done <<EOF

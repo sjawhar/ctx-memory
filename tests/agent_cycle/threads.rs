@@ -1692,6 +1692,103 @@ touch "$dir.exited"
     Ok(())
 }
 
+/// A termination signal marks only the sessions still running. A worker that ended with its final
+/// answer before the signal keeps that end: it is judged finished with status 0 and its done thread
+/// is handled, while the worker still running is marked terminated and counts no failure.
+#[test]
+fn a_termination_marks_only_the_workers_still_running() -> Result<()> {
+    use crate::fixtures::write_executable;
+    use std::process::Stdio;
+    let h = Harness::new("thread-termination-finished-worker")?;
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None)],
+            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
+        ),
+    )?;
+    let bin = h.root.join("bin");
+    std::fs::create_dir(&bin)?;
+    write_executable(
+        &bin.join("setpriv"),
+        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+    )?;
+    // The worker of thread A answers at once; the other waits until the signal stops it.
+    write_executable(
+        &bin.join("omp"),
+        r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+trap 'exit 143' TERM INT HUP
+if ! jq -e '.threads[0].thread_key == "A"' "$dir.threads.json" >/dev/null; then
+    echo "$$" > "$dir.live"
+    while :; do sleep 0.02; done
+fi
+result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
+jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}]}}'
+"#,
+    )?;
+    let definitions = [
+        "start_session",
+        "wait_sessions",
+        "terminate_sessions",
+        "seal_session",
+        "seal_opened_sessions",
+        "summarize_events",
+    ]
+    .iter()
+    .map(|n| script_function(n))
+    .collect::<Result<Vec<_>>>()?
+    .join("\n");
+    let body = format!("{definitions}\nagent_group=0\nrunner_root=\"$TEST_ROOT\"\nCTX_MODEL=example/model\nCTX_THREADS_PER_SESSION=1\nrun_threads");
+    let mut command = h.command(&body)?;
+    command
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn()?;
+    let sessions = h.root.join("data/agent-sessions");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !(sessions.join("trial-test.r1w1.ended").exists()
+        && sessions.join("trial-test.r1w2.live").exists())
+    {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "the first worker did not end while the second ran"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    ensure!(Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?
+        .success());
+    let out = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        !sessions.join("trial-test.r1w1.terminated").exists(),
+        "the worker that had ended was marked terminated: {stderr}"
+    );
+    assert!(
+        sessions.join("trial-test.r1w2.terminated").exists(),
+        "the running worker was not marked terminated: {stderr}"
+    );
+    let result = h.get("data/agent-sessions/trial-test.r1w1.result.json")?;
+    assert_eq!(field(&result, "/status")?, &json!(0), "{result}");
+    assert_eq!(field(&result, "/done/0/thread")?, &json!("A"), "{result}");
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    ensure!(state.pointer("/handled/A").is_some(), "{state}");
+    ensure!(state.pointer("/handled/B").is_none(), "{state}");
+    assert_eq!(field(&state, "/failed")?, &json!({}), "{state}");
+    Ok(())
+}
+
 /// A termination signal can arrive while no session runs: after a round's workers end, or after
 /// its cross-thread session ends. The run must record it there, start no further session and
 /// begin no further round.
