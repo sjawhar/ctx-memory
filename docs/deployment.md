@@ -217,8 +217,10 @@ The output directory contains:
 - `projection.json`: per-day eligible-message and thread counts, backlog thread appearances
   in pages of at most 500 messages, A's cost per thread and projected daily cost, B's throughput,
   daily inflow and estimated drain hours. Drain is null when throughput does not exceed inflow;
-  missing readings remain null. `--project-from` defaults to `2026-11-27`, inclusive, and
-  `--project-to` to `2026-12-04`, exclusive.
+  missing readings remain null. Each window counts on the UTC date of the time its id names
+  (`20261127T020000Z-0000` counts on 2026-11-27); a window directory whose name is not a window
+  id stops the trial before any server or run starts. `--project-from` defaults to `2026-11-27`,
+  inclusive, and `--project-to` to `2026-12-04`, exclusive.
 - `tree-A.bundle`, `tree-B.bundle`, `sessions/`: copied trees and session evidence.
 
 The job log prints `summary.json`, `projection.json`, `records.tsv`, `report-A.tsv` and
