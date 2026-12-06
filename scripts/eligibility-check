@@ -175,7 +175,7 @@ if [ "$fill" -eq 1 ]; then
 		fi
 		watch_waiting=()
 		while IFS= read -r line; do
-			if [[ "$line" == '{"event":"review-request"'* ]]; then
+			if [[ "$line" == '{'* && "$line" == *'"event":"review-request"'* ]]; then
 				printf '%s\n' "$line" >>"$requests"
 			fi
 		done <"$log"

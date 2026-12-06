@@ -735,6 +735,14 @@ fn an_unreadable_watch_file_is_preserved_and_disables_fact_reads() -> Result<()>
     let outcome = run(&fake, &first, &ruled(60))?;
     assert_eq!(std::fs::read(&path)?, bytes);
     assert_eq!(fake.fact_queries(), 0);
+    assert!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .all(|url| !url.contains("/commits")),
+        "{:?}",
+        fake.get_log.borrow()
+    );
     assert!(labelled(&outcome, "review-request").is_empty());
     assert!(
         outcome.warnings.iter().any(|warning| {

@@ -16,8 +16,9 @@ use crate::record::Record;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::pulls::{
-    heads_query, items_query, kind, needs_head, parse_heads, parse_items, watched, BranchRules,
-    Completeness, HeadFacts, ItemFacts, Kind, Reviewer, Wait, ITEMS_PER_QUERY,
+    append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
+    parse_items, watched, BranchRules, Completeness, HeadFacts, ItemFacts, Kind, RequiredCheck,
+    Reviewer, Wait, CONTEXTS_PATH, ITEMS_PER_QUERY,
 };
 use super::records::{
     assigned_built, comment_built, comment_time, commit_built, commit_time, commits_url,
@@ -49,7 +50,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     repo: &Repo,
     request: &FetchRequest,
     exclusion: &Exclusion,
-    mut facts: Option<&mut FactsRun<'_>>,
+    facts: Option<&mut FactsRun<'_>>,
     governor: &mut Governor,
     api: &C,
 ) -> Result<Collected> {
@@ -116,7 +117,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     }
     // Under the eligibility rule, the facts of each issue listed, and of each the watch list
     // holds, become review-request and assigned records.
-    if let Some(facts) = facts.as_deref_mut() {
+    if let Some(facts) = facts {
         let numbers: Vec<u64> = issues
             .iter()
             .filter_map(|item| item.get("number").and_then(Value::as_u64))
@@ -148,7 +149,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
 
     // Phase three: the default branch's commits, once every issue is stored.
     let held_before_commits = collected.held;
-    let commits = if facts.is_some() || exclusion.covers(&format!("{stream}@")) {
+    let commits = if exclusion.covers(&format!("{stream}@")) {
         Commits::default()
     } else {
         read_commits(&base, repo, &position, window_end, &mut reader)?
@@ -288,7 +289,8 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         } else if !facts.budget.spend() {
             unread += wanted.len();
             BTreeMap::new()
-        } else if let Some(heads) = read_heads(installation, repo, &wanted, api) {
+        } else if let Some(heads) = read_heads(installation, repo, &wanted, api, &mut facts.budget)
+        {
             unanswered += wanted.len().saturating_sub(heads.len());
             heads
         } else {
@@ -302,6 +304,14 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             };
             warn_hidden_reviewers(&mut followed, &stream, &item);
             item.read_head = heads.remove(number);
+            if let (Some(head), Some(rules)) = (&mut item.read_head, &item.rules) {
+                if head.complete && head.unread.is_none() {
+                    head.unread = read_required_statuses(repo, head, rules, reader).err();
+                    if reader.api.readiness_limited(reader.installation) {
+                        head.unread.get_or_insert(Wait::RequiredStatuses);
+                    }
+                }
+            }
             let found = kind(&item, item.read_head.as_ref(), people);
             if let Some(reason) = unread_reason(&item, &found) {
                 *gaps.entry(reason).or_default() += 1;
@@ -323,6 +333,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
 }
 
 fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<&'static str> {
+    if let Some(reason) = item.read_head.as_ref().and_then(|head| head.unread) {
+        return Some(reason.name());
+    }
     if let Completeness::Incomplete(reason) = item.completeness {
         return Some(reason.name());
     }
@@ -436,13 +449,7 @@ fn branch_rules<C: GithubApi + ?Sized>(
     );
     let page = match reader.page(&url, 0, true) {
         Ok(Ok(page)) => page,
-        Ok(Err(stop)) => {
-            return RulesRead::Incomplete(match stop {
-                Stop::Budget | Stop::Truncated => Wait::RestBudget,
-                Stop::RateLimit => Wait::RestRateLimit,
-                Stop::Throttled => Wait::RestThrottled,
-            });
-        }
+        Ok(Err(stop)) => return RulesRead::Incomplete(rest_wait(stop)),
         Err(_) => return RulesRead::Unavailable,
     };
     if page.kind == PageKind::Missing {
@@ -487,18 +494,166 @@ fn read_heads<C: GithubApi + ?Sized>(
     repo: &Repo,
     numbers: &[u64],
     api: &C,
+    budget: &mut FactsBudget,
 ) -> Option<BTreeMap<u64, HeadFacts>> {
-    let found = api
+    let mut answer = api
         .graphql(installation, &heads_query(repo, numbers))
-        .and_then(|answer| parse_heads(&answer, numbers))
         .ok()?;
+    let mut unread = BTreeMap::new();
+    for (index, number) in numbers.iter().enumerate() {
+        let Some(node) = answer.pointer_mut(&format!("/data/repository/i{index}")) else {
+            continue;
+        };
+        if let Err(reason) = read_contexts(node, installation, repo, *number, api, budget) {
+            unread.insert(*number, reason);
+        }
+    }
+    let found = parse_heads(&answer, numbers).ok()?;
     Some(
         numbers
             .iter()
             .zip(found)
-            .filter_map(|(number, head)| Some((*number, head?)))
+            .filter_map(|(number, head)| {
+                let mut head = head?;
+                head.unread = unread.remove(number);
+                Some((*number, head))
+            })
             .collect(),
     )
+}
+
+fn read_contexts<C: GithubApi + ?Sized>(
+    node: &mut Value,
+    installation: u64,
+    repo: &Repo,
+    number: u64,
+    api: &C,
+    budget: &mut FactsBudget,
+) -> Result<(), Wait> {
+    let mut seen = BTreeSet::new();
+    while node
+        .pointer(CONTEXTS_PATH)
+        .and_then(|c| c.pointer("/pageInfo/hasNextPage"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let cursor = node
+            .pointer(CONTEXTS_PATH)
+            .and_then(|c| c.pointer("/pageInfo/endCursor"))
+            .and_then(Value::as_str)
+            .filter(|cursor| !cursor.is_empty())
+            .ok_or(Wait::IncompleteFacts)?
+            .to_owned();
+        if !seen.insert(cursor.clone()) {
+            return Err(Wait::IncompleteFacts);
+        }
+        if !budget.spend() {
+            return Err(Wait::GraphqlBudget);
+        }
+        let page = api
+            .graphql(installation, &contexts_query(repo, number, &cursor))
+            .map_err(|_| Wait::IncompleteFacts)?;
+        append_contexts(node, &page).map_err(|_| Wait::IncompleteFacts)?;
+    }
+    Ok(())
+}
+
+fn read_required_statuses<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    head: &mut HeadFacts,
+    rules: &BranchRules,
+    reader: &mut Reader<'_, C>,
+) -> Result<(), Wait> {
+    let missing: Vec<&String> = rules
+        .contexts
+        .iter()
+        .filter(|name| !head.required.iter().any(|check| check.name == **name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut url = Some(format!(
+        "{}/repos/{}/{}/commits/{}/status?per_page=100",
+        api_base(),
+        repo.owner,
+        repo.name,
+        head.head
+    ));
+    let mut statuses = BTreeMap::new();
+    let mut count = 0_u64;
+    let mut expected = None;
+    let mut seen = BTreeSet::new();
+    while let Some(current) = url {
+        if !seen.insert(current.clone()) {
+            return Err(Wait::RequiredStatuses);
+        }
+        let page = reader
+            .page(&current, 0, true)
+            .map_err(|_| Wait::RequiredStatuses)?
+            .map_err(rest_wait)?;
+        if page.kind != PageKind::Items
+            || page.status_state.is_none()
+            || page.total.is_none()
+            || expected.is_some_and(|total| Some(total) != page.total)
+        {
+            return Err(Wait::RequiredStatuses);
+        }
+        expected = page.total;
+        count += u64::try_from(page.items.len()).map_err(|_| Wait::RequiredStatuses)?;
+        for status in page.items {
+            let name = status
+                .get("context")
+                .and_then(Value::as_str)
+                .ok_or(Wait::RequiredStatuses)?;
+            let check = commit_status(&status, name)?;
+            statuses.entry(name.to_owned()).or_insert(check);
+        }
+        url = page.next;
+    }
+    if expected != Some(count) {
+        return Err(Wait::RequiredStatuses);
+    }
+    for name in missing {
+        head.required
+            .push(statuses.remove(name).unwrap_or_else(|| RequiredCheck {
+                name: name.clone(),
+                status: "PENDING".to_owned(),
+                conclusion: None,
+                completed: None,
+            }));
+    }
+    Ok(())
+}
+
+fn commit_status(status: &Value, name: &str) -> Result<RequiredCheck, Wait> {
+    let (state, conclusion) = match status.get("state").and_then(Value::as_str) {
+        Some("pending") => ("PENDING", None),
+        Some("success") => ("COMPLETED", Some("SUCCESS")),
+        Some("failure" | "error") => ("COMPLETED", Some("FAILURE")),
+        _ => return Err(Wait::RequiredStatuses),
+    };
+    let completed = status
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc));
+    if state == "COMPLETED" && completed.is_none() {
+        return Err(Wait::RequiredStatuses);
+    }
+    Ok(RequiredCheck {
+        name: name.to_owned(),
+        status: state.to_owned(),
+        conclusion: conclusion.map(str::to_owned),
+        completed,
+    })
+}
+
+const fn rest_wait(stop: Stop) -> Wait {
+    match stop {
+        Stop::Budget | Stop::Truncated => Wait::RestBudget,
+        Stop::RateLimit => Wait::RestRateLimit,
+        Stop::Throttled => Wait::RestThrottled,
+    }
 }
 
 /// The records one item's facts make: its review request, when it needs the person, and its
@@ -573,6 +728,14 @@ fn log_requests(stream: &str, item: &ItemFacts, found: &Kind) {
             to: RequestTo::Person,
             verdict,
             why: Cow::Borrowed(why),
+            checks: item
+                .read_head
+                .as_ref()
+                .into_iter()
+                .flat_map(|head| &head.required)
+                .filter(|check| check.status == "PENDING")
+                .map(|check| Cow::Borrowed(check.name.as_str()))
+                .collect(),
         });
     }
     for request in &item.requests {
@@ -582,6 +745,7 @@ fn log_requests(stream: &str, item: &ItemFacts, found: &Kind) {
                 to: RequestTo::Team,
                 verdict: RequestVerdict::NotEligible,
                 why: Cow::Borrowed("team"),
+                checks: Vec::new(),
             });
         }
     }
@@ -643,6 +807,8 @@ pub struct RequestLine<'a> {
     pub to: RequestTo,
     pub verdict: RequestVerdict,
     pub why: Cow<'a, str>,
+    #[serde(default)]
+    pub checks: Vec<Cow<'a, str>>,
 }
 
 #[cfg(test)]
@@ -661,15 +827,21 @@ pub(super) fn log_review_request(line: &RequestLine<'_>) {
         to,
         verdict,
         why,
+        checks,
     } = line;
-    let line = json!({
+    let mut line = json!({
         "event": "review-request",
         "item": item,
         "to": to,
         "verdict": verdict,
         "why": why,
-    })
-    .to_string();
+    });
+    if !checks.is_empty() {
+        if let Some(fields) = line.as_object_mut() {
+            fields.insert("checks".to_owned(), json!(checks));
+        }
+    }
+    let line = line.to_string();
     eprintln!("{line}");
     #[cfg(test)]
     LOGGED_REQUESTS.with(|logged| logged.borrow_mut().push(line));

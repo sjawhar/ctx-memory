@@ -115,10 +115,12 @@ fn mints_read_only_tokens_per_installation() -> Result<()> {
         assert_eq!(
             levels,
             BTreeMap::from([
+                ("checks".to_owned(), "read".to_owned()),
                 ("contents".to_owned(), "read".to_owned()),
                 ("issues".to_owned(), "read".to_owned()),
                 ("metadata".to_owned(), "read".to_owned()),
                 ("pull_requests".to_owned(), "read".to_owned()),
+                ("statuses".to_owned(), "read".to_owned()),
             ]),
             "the token is read-only"
         );
@@ -588,4 +590,77 @@ fn a_plus_in_the_default_branch_reaches_github_percent_encoded() -> Result<()> {
         commits.target
     );
     Ok(())
+}
+
+#[test]
+fn rest_pages_preserve_lists_comparisons_and_combined_statuses_but_reject_unknown_shapes(
+) -> Result<()> {
+    use ctx_memory::api::github::{App, GithubClient};
+    use ctx_memory::credentials::Secret;
+
+    let _guard = guard();
+    let api = FakeHttp::start()?;
+    api.json(
+        "/app/installations/1000002/access_tokens",
+        201,
+        &json!({
+            "token": "ghs_fixture",
+            "expires_at": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        })
+        .to_string(),
+    )?;
+    std::env::set_var("CTX_GITHUB_API", api.url(""));
+    let app = App::from_secret(&Secret::new(
+        crate::support::fake_github::FakeGithub::app_credential().clone(),
+    ))?;
+    let client = GithubClient::from_app(app);
+    let result = (|| -> Result<()> {
+        for (body, items, total) in [
+            (json!([]), json!([]), None),
+            (json!([{"id": 1}]), json!([{"id": 1}]), None),
+            (
+                json!({"commits": [{"sha": "head"}], "total_commits": 1}),
+                json!([{"sha": "head"}]),
+                Some(1),
+            ),
+            (
+                json!({"state":"pending","total_count":0,"statuses":[]}),
+                json!([]),
+                Some(0),
+            ),
+            (
+                json!({"state":"success","total_count":1,"statuses":[{"context":"ci-ok","state":"success"}]}),
+                json!([{"context":"ci-ok","state":"success"}]),
+                Some(1),
+            ),
+        ] {
+            api.json("/endpoint", 200, &body.to_string())?;
+            let page = client.get_page(1_000_002, &api.url("/endpoint"))?;
+            assert_eq!(json!(page.items), items, "{body}");
+            assert_eq!(page.total, total, "{body}");
+            assert_eq!(
+                page.status_state.as_deref(),
+                body.get("state").and_then(Value::as_str),
+                "{body}"
+            );
+        }
+        for body in [
+            json!({}),
+            json!({"messages":[{"id": 1}]}),
+            json!({"statuses":[]}),
+        ] {
+            api.json("/unknown-endpoint", 200, &body.to_string())?;
+            let error = client
+                .get_page(1_000_002, &api.url("/unknown-endpoint"))
+                .err()
+                .context("unknown successful body was accepted as empty")?;
+            assert!(
+                format!("{error:#}").contains("/unknown-endpoint"),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    })();
+    std::env::remove_var("CTX_GITHUB_API");
+    result
 }

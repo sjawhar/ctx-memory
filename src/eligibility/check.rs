@@ -91,6 +91,7 @@ pub struct Finding {
 #[derive(Debug, Serialize)]
 pub struct CheckReport {
     pub checks: Vec<Check>,
+    pub not_checked: Vec<Check>,
     pub findings: Vec<Finding>,
     pub counts: BTreeMap<String, usize>,
     pub outcome: Outcome,
@@ -100,6 +101,7 @@ impl CheckReport {
     fn unknown(what: String) -> Self {
         Self {
             checks: Check::ALL.to_vec(),
+            not_checked: Check::ALL.to_vec(),
             findings: Vec::new(),
             counts: BTreeMap::new(),
             outcome: Outcome::Unknown(what),
@@ -161,6 +163,14 @@ pub fn judge(rows: &[Row], people: &People, expectations: &Expectations) -> Chec
     };
     CheckReport {
         checks: Check::ALL.to_vec(),
+        not_checked: [
+            (Check::ExpectedKept, expectations.kept.is_empty()),
+            (Check::ExpectedReady, expectations.ready.is_empty()),
+            (Check::RequestsNotStored, expectations.requests.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(check, absent)| absent.then_some(check))
+        .collect(),
         findings,
         counts: counts(rows, expectations.requests.as_deref().unwrap_or_default()),
         outcome,
@@ -533,14 +543,39 @@ pub fn print_check(report: &CheckReport, out: &mut dyn Write) -> std::io::Result
             .iter()
             .filter(|finding| finding.check == check)
             .collect();
-        if found.is_empty() {
+        if report.not_checked.contains(&check) {
+            writeln!(out, "{}: not checked (no list given)", check.name())?;
+        } else if found.is_empty() {
             writeln!(out, "{}: passed", check.name())?;
         } else {
             writeln!(out, "{}: failed", check.name())?;
-            for finding in found {
-                writeln!(out, "  {}", finding.text)?;
-            }
         }
+        for finding in found {
+            writeln!(out, "  {}", finding.text)?;
+        }
+    }
+    let outcome = if report.outcome == Outcome::Passed {
+        "passed"
+    } else {
+        "failed"
+    };
+    if report.not_checked.is_empty() {
+        if report.outcome == Outcome::Passed {
+            writeln!(out, "summary: all checks passed")?;
+        } else {
+            writeln!(out, "summary: checks failed")?;
+        }
+    } else {
+        writeln!(
+            out,
+            "summary: checks with inputs {outcome}; not checked: {}",
+            report
+                .not_checked
+                .iter()
+                .map(|check| check.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )?;
     }
     writeln!(out, "counts:")?;
     for (key, count) in &report.counts {
@@ -652,6 +687,7 @@ mod tests {
                 to: RequestTo::Person,
                 verdict: RequestVerdict::Waiting,
                 why: "unreviewed-head".into(),
+                checks: Vec::new(),
             }]),
             ..Expectations::default()
         };
@@ -784,6 +820,10 @@ mod tests {
                             && finding.text.contains(expected)),
                     "{report:?}"
                 );
+                let mut printed = Vec::new();
+                super::print_check(&report, &mut printed)?;
+                let printed = String::from_utf8(printed)?;
+                assert!(printed.contains(expected), "{printed}");
             } else {
                 assert_eq!(report.outcome, Outcome::Passed, "{report:?}");
             }

@@ -42,6 +42,9 @@ const ITEM_FIELDS: &str = "__typename \
           requestedReviewer { __typename ... on User { login } ... on Team { slug } } } \
         ... on AssignedEvent { createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } }";
 
+const CHECK_FIELDS: &str = "pageInfo { hasNextPage hasPreviousPage endCursor } nodes { __typename \
+    ... on CheckRun { name status conclusion completedAt isRequired(pullRequestNumber: $i0) } }";
+
 /// A login as REST spells it, and GitHub's kind of account (`User`, `Bot`, …).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Login {
@@ -160,6 +163,7 @@ pub(super) struct HeadFacts {
     pub(super) reviews: Vec<HeadReview>,
     pub(super) required: Vec<RequiredCheck>,
     pub(super) complete: bool,
+    pub(super) unread: Option<Wait>,
 }
 
 /// Why a pending review request does not need the person yet; a log line names it as
@@ -178,6 +182,7 @@ pub(super) enum Wait {
     NoHeadFacts,
     /// A required check has not passed.
     Checks,
+    RequiredCheckPending,
     /// No one else approved the current head.
     UnreviewedHead,
     /// Someone else requested changes.
@@ -186,6 +191,7 @@ pub(super) enum Wait {
     CodeOwnerNotRequired,
     IncompleteFacts,
     RequiredStatuses,
+    GraphqlBudget,
     RestBudget,
     RestRateLimit,
     RestThrottled,
@@ -201,12 +207,14 @@ impl Wait {
             Self::HiddenCodeOwnerReviewer => "hidden-code-owner-reviewer",
             Self::NoHeadFacts => "no-head-facts",
             Self::Checks => "checks",
+            Self::RequiredCheckPending => "required-check-pending",
             Self::UnreviewedHead => "unreviewed-head",
             Self::ChangesRequested => "changes-requested",
             Self::BranchRules => "unread-branch-rules",
-            Self::CodeOwnerNotRequired => "code-owner-not-required",
+            Self::CodeOwnerNotRequired => "no-code-owner-rule",
             Self::IncompleteFacts => "incomplete-facts",
             Self::RequiredStatuses => "unread-required-statuses",
+            Self::GraphqlBudget => "graphql-budget",
             Self::RestBudget => "rest-budget",
             Self::RestRateLimit => "rest-rate-limit",
             Self::RestThrottled => "rest-throttled",
@@ -255,10 +263,59 @@ pub(super) fn heads_query(repo: &Repo, numbers: &[u64]) -> Value {
         format!(
             "i{index}: pullRequest(number: $i{index}) {{ headRefOid \
              latestOpinionatedReviews(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
-             commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ __typename \
-             ... on CheckRun {{ name status conclusion completedAt isRequired(pullRequestNumber: $i{index}) }} }} }} }} }} }} }} }}"
+             commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ {} }} }} }} }} }} }}",
+            CHECK_FIELDS.replace("$i0", &format!("$i{index}"))
         )
     })
+}
+
+pub(super) fn contexts_query(repo: &Repo, number: u64, after: &str) -> Value {
+    json!({
+        "query": format!("query($o: String!, $n: String!, $i0: Int!, $after: String!) {{ \
+            repository(owner: $o, name: $n) {{ i0: pullRequest(number: $i0) {{ headRefOid \
+            commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ \
+            contexts(first: 100, after: $after) {{ {CHECK_FIELDS} }} }} }} }} }} }} }} }}"),
+        "variables": {"o": repo.owner, "n": repo.name, "i0": number, "after": after},
+    })
+}
+
+pub(super) const CONTEXTS_PATH: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts";
+
+pub(super) fn append_contexts(node: &mut Value, answer: &Value) -> Result<()> {
+    let page = aliased_nodes(answer, &[0])?
+        .into_iter()
+        .next()
+        .flatten()
+        .context("no context page")?;
+    if page.get("headRefOid") != node.get("headRefOid")
+        || page.pointer("/commits/nodes/0/commit/oid") != node.get("headRefOid")
+    {
+        bail!("the pull request head changed while reading its checks");
+    }
+    let next = page
+        .pointer(CONTEXTS_PATH)
+        .context("no context connection")?;
+    let contexts = node
+        .pointer_mut(CONTEXTS_PATH)
+        .context("no original context connection")?;
+    let added = next
+        .get("nodes")
+        .and_then(Value::as_array)
+        .context("no context nodes")?;
+    contexts
+        .get_mut("nodes")
+        .and_then(Value::as_array_mut)
+        .context("no original context nodes")?
+        .extend(added.iter().cloned());
+    for field in ["hasNextPage", "endCursor"] {
+        *contexts
+            .pointer_mut(&format!("/pageInfo/{field}"))
+            .with_context(|| format!("no {field}"))? = next
+            .pointer(&format!("/pageInfo/{field}"))
+            .with_context(|| format!("no next {field}"))?
+            .clone();
+    }
+    Ok(())
 }
 
 fn aliased_query(repo: &Repo, numbers: &[u64], field: impl Fn(usize) -> String) -> Value {
@@ -315,19 +372,28 @@ pub(super) fn parse_heads(answer: &Value, numbers: &[u64]) -> Result<Vec<Option<
         .collect()
 }
 
-/// Each alias's node, `None` where the answer holds none. GitHub answers an item it cannot find
-/// — a number that names nothing, or a repository gone — with a `NOT_FOUND` error beside a
-/// `null`; any other error is the whole answer's.
+/// Each alias's node, `None` where the answer holds none. `NOT_FOUND` permits a missing item;
+/// a permission error on the optional classic rule permits a readable REST ruleset fallback.
+/// Other errors leave the whole answer unread.
 fn aliased_nodes<'a>(answer: &'a Value, numbers: &[u64]) -> Result<Vec<Option<&'a Value>>> {
     if let Some(errors) = answer
         .get("errors")
         .and_then(Value::as_array)
         .filter(|errors| !errors.is_empty())
     {
-        if !errors
-            .iter()
-            .all(|error| error.get("type").and_then(Value::as_str) == Some("NOT_FOUND"))
-        {
+        if !errors.iter().all(|error| {
+            error.get("type").and_then(Value::as_str) == Some("NOT_FOUND")
+                || (error.get("type").and_then(Value::as_str) == Some("FORBIDDEN")
+                    && error
+                        .get("path")
+                        .and_then(Value::as_array)
+                        .is_some_and(|path| {
+                            matches!(path.as_slice(), [repository, _, base, rule]
+                                if repository.as_str() == Some("repository")
+                                    && base.as_str() == Some("baseRef")
+                                    && rule.as_str() == Some("branchProtectionRule"))
+                        }))
+        }) {
             let text: String = Value::Array(errors.clone())
                 .to_string()
                 .chars()
@@ -508,15 +574,19 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         && commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid")
         && rollup.is_some_and(|rollup| complete(rollup, "contexts"))
         && !contexts.is_empty()
-        && contexts.iter().all(|context| {
-            context["__typename"] == "CheckRun"
-                && context.get("isRequired").is_some_and(Value::is_boolean)
-        });
+        && contexts.iter().all(
+            |context| match context.get("__typename").and_then(Value::as_str) {
+                Some("CheckRun") => context.get("isRequired").is_some_and(Value::is_boolean),
+                Some("StatusContext") => true,
+                _ => false,
+            },
+        );
     Ok(HeadFacts {
         head: text(node, "headRefOid")?.to_owned(),
         reviews,
         required,
         complete,
+        unread: None,
     })
 }
 
@@ -674,10 +744,11 @@ fn code_owner_kind(
     if item.draft {
         return waiting(Wait::Draft);
     }
-    match item.review_decision.as_deref() {
-        Some("APPROVED") => return waiting(Wait::Approved),
-        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED") => {}
-        _ => return waiting(Wait::IncompleteFacts),
+    let Some(rules) = &item.rules else {
+        return waiting(Wait::BranchRules);
+    };
+    if !rules.code_owner {
+        return waiting(Wait::CodeOwnerNotRequired);
     }
     if item
         .requests
@@ -689,11 +760,10 @@ fn code_owner_kind(
     if !only_owner_request(item, person) {
         return waiting(Wait::OtherCodeOwner);
     }
-    let Some(rules) = &item.rules else {
-        return waiting(Wait::BranchRules);
-    };
-    if !rules.code_owner {
-        return waiting(Wait::CodeOwnerNotRequired);
+    match item.review_decision.as_deref() {
+        Some("APPROVED") => return waiting(Wait::Approved),
+        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED") => {}
+        _ => return waiting(Wait::IncompleteFacts),
     }
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
         return waiting(Wait::NoHeadFacts);
@@ -701,12 +771,18 @@ fn code_owner_kind(
     if !head.complete {
         return waiting(Wait::IncompleteFacts);
     }
+    if let Some(reason) = head.unread {
+        return waiting(reason);
+    }
     if !rules
         .contexts
         .iter()
         .all(|name| head.required.iter().any(|check| check.name == *name))
     {
         return waiting(Wait::RequiredStatuses);
+    }
+    if head.required.iter().any(|check| check.status == "PENDING") {
+        return waiting(Wait::RequiredCheckPending);
     }
     let passed = head.required.iter().all(|check| {
         check.status == "COMPLETED"

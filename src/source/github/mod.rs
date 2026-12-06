@@ -127,6 +127,9 @@ trait GithubApi {
     /// Reads the token secret again, after GitHub refused one of its tokens; with an app key,
     /// does nothing.
     fn read_tokens_again(&self) -> Result<()>;
+    fn readiness_limited(&self, _installation: u64) -> bool {
+        false
+    }
 }
 
 impl GithubApi for GithubClient {
@@ -144,6 +147,10 @@ impl GithubApi for GithubClient {
 
     fn read_tokens_again(&self) -> Result<()> {
         Self::read_tokens_again(self)
+    }
+
+    fn readiness_limited(&self, installation: u64) -> bool {
+        Self::readiness_limited(self, installation)
     }
 }
 
@@ -461,8 +468,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         })?;
     }
     let unchanged = unchanged_repositories(&repos, request, &state, api, sink)?;
-    let exclusion = Exclusion::new(&request.exclude)?;
     let rule = config.rule()?;
+    let exclusion = Exclusion::from_parts(&request.exclude, rule.as_ref().map(|_| "github:*@*"))?;
     let mut facts = facts_run(rule.as_ref(), request, sink)?;
     let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     // The run starts at the repository the last run's budget stopped at and goes round, so the

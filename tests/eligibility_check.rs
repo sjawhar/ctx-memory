@@ -4,6 +4,9 @@
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "eligibility_check/readiness.rs"]
+mod readiness;
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -230,11 +233,14 @@ fn the_check_passes_when_every_expectation_holds() -> Result<()> {
     let fixture = Fixture::new("check-passes", true)?;
     let kept = fixture.write("kept.txt", &format!("{PERSON_COMMENT}\n"))?;
     let ready = fixture.write("ready.txt", "github:example-org/tasks#58\n")?;
+    let requests = fixture.write("requests.jsonl", &format!("{REQUEST_LINE}\n"))?;
     let output = fixture.check(&[
         "--expect-kept",
         &kept.display().to_string(),
         "--expect-ready",
         &ready.display().to_string(),
+        "--requests",
+        &requests.display().to_string(),
     ])?;
     let printed = stdout(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
@@ -253,6 +259,7 @@ fn the_check_passes_when_every_expectation_holds() -> Result<()> {
             "{printed}"
         );
     }
+    assert!(printed.contains("summary: all checks passed"), "{printed}");
     for login in ["ada", "example-reviewer", "example-implementer"] {
         assert!(!printed.contains(login), "{printed}");
     }
@@ -345,6 +352,17 @@ fn the_driver_links_windows_and_leaves_the_share_unchanged() -> Result<()> {
     assert_eq!(std::fs::read(&records)?, before);
     let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
     assert!(printed.contains(&report), "{printed}");
+    for check in ["expected-kept", "expected-ready", "requests-not-stored"] {
+        assert!(
+            report.contains(&format!("{check}: not checked (no list given)")),
+            "{report}"
+        );
+    }
+    assert!(
+        report.contains("not checked: expected-kept, expected-ready, requests-not-stored"),
+        "{report}"
+    );
+    assert!(!report.contains("all checks passed"), "{report}");
     assert!(
         printed
             .trim_end()

@@ -8,7 +8,7 @@
 //! each installation's read-only token to a Secret Manager secret, which this program only reads.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -238,6 +238,8 @@ const TOKEN_MARGIN: TimeDelta = TimeDelta::minutes(5);
 pub struct InstallationToken {
     pub token: String,
     pub expires_at: String,
+    #[serde(default)]
+    pub permissions: Option<BTreeMap<String, String>>,
 }
 
 impl std::fmt::Debug for InstallationToken {
@@ -300,6 +302,16 @@ impl TokenRequest {
     /// A token that may only read, which the fetch job uses.
     #[must_use]
     pub fn read_only() -> Self {
+        let mut request = Self::base_read_only();
+        for name in ["statuses", "checks"] {
+            request
+                .permissions
+                .insert(name.to_owned(), "read".to_owned());
+        }
+        request
+    }
+
+    fn base_read_only() -> Self {
         let mut permissions = BTreeMap::new();
         for name in ["metadata", "contents", "issues", "pull_requests"] {
             permissions.insert(name.to_owned(), "read".to_owned());
@@ -342,6 +354,30 @@ impl std::fmt::Display for Unauthorized {
 }
 
 impl std::error::Error for Unauthorized {}
+
+#[derive(Debug)]
+struct PermissionRefusal(Vec<&'static str>);
+
+impl std::fmt::Display for PermissionRefusal {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "token permissions not granted: {}", self.0.join(", "))
+    }
+}
+
+impl std::error::Error for PermissionRefusal {}
+
+fn refused_permissions(detail: &str) -> Vec<&'static str> {
+    let words: BTreeSet<&str> = detail
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .collect();
+    if !words.contains("permissions") {
+        return Vec::new();
+    }
+    ["statuses", "checks"]
+        .into_iter()
+        .filter(|permission| words.contains(permission))
+        .collect()
+}
 
 /// The GitHub App this program acts as.
 pub struct App {
@@ -470,7 +506,12 @@ impl App {
             return Err(if throttled(status, &headers) {
                 refusal.context(Throttled)
             } else {
-                refusal
+                let missing = refused_permissions(&detail);
+                if status == StatusCode::UNPROCESSABLE_ENTITY && !missing.is_empty() {
+                    refusal.context(PermissionRefusal(missing))
+                } else {
+                    refusal
+                }
             });
         }
         // The answer holds the token, so its refusal is built without serde's message.
@@ -560,11 +601,12 @@ pub struct Page {
     pub next: Option<String>,
     /// The `rel="last"` URL from the `Link` header, which a listing paged by page number names.
     pub last: Option<String>,
-    /// A comparison's `total_commits`: how many commits it holds, which its pages may not all
-    /// list.
+    /// How many entries a comparison or combined-status response holds.
     pub total: Option<u64>,
     /// What GitHub answered: the page, or a refusal.
     pub kind: PageKind,
+    /// The combined state of a commit's statuses, when this is a combined-status response.
+    pub status_state: Option<String>,
 }
 
 /// The GitHub App as a reader: it gets a read-only token for each installation and reads the
@@ -581,6 +623,9 @@ enum Tokens {
     Minted {
         app: App,
         held: RefCell<BTreeMap<u64, InstallationToken>>,
+        reported: RefCell<BTreeSet<u64>>,
+        reported_missing: RefCell<BTreeSet<u64>>,
+        limited: RefCell<BTreeSet<u64>>,
     },
     /// Read from the token secret, whose newest read is kept until the secret is read again:
     /// before each installation's fetch, and when GitHub refuses a token with `401`.
@@ -612,6 +657,9 @@ impl GithubClient {
             tokens: Tokens::Minted {
                 app,
                 held: RefCell::new(BTreeMap::new()),
+                reported: RefCell::new(BTreeSet::new()),
+                reported_missing: RefCell::new(BTreeSet::new()),
+                limited: RefCell::new(BTreeSet::new()),
             },
         }
     }
@@ -625,7 +673,13 @@ impl GithubClient {
     /// read or holds no token for the installation.
     fn token(&self, installation: u64) -> Result<String> {
         match &self.tokens {
-            Tokens::Minted { app, held } => {
+            Tokens::Minted {
+                app,
+                held,
+                reported,
+                reported_missing,
+                limited,
+            } => {
                 if let Some(token) = held
                     .borrow()
                     .get(&installation)
@@ -633,9 +687,35 @@ impl GithubClient {
                 {
                     return Ok(token.token.clone());
                 }
-                let minted = app.installation_token(installation, &TokenRequest::read_only())?;
-                held.borrow_mut().insert(installation, minted.clone());
-                Ok(minted.token)
+                let minted = match app.installation_token(installation, &TokenRequest::read_only())
+                {
+                    Ok(minted) => {
+                        limited.borrow_mut().remove(&installation);
+                        minted
+                    }
+                    Err(error) => {
+                        let Some(missing) = error.downcast_ref::<PermissionRefusal>() else {
+                            return Err(error);
+                        };
+                        if reported_missing.borrow_mut().insert(installation) {
+                            eprintln!("github: installation {installation}: token mint lacks permissions: {}", missing.0.join(", "));
+                        }
+                        limited.borrow_mut().insert(installation);
+                        app.installation_token(installation, &TokenRequest::base_read_only())?
+                    }
+                };
+                if reported.borrow_mut().insert(installation) {
+                    let granted = minted.permissions.as_ref().map_or_else(
+                        || "unknown (response omitted permissions)".to_owned(),
+                        |permissions| serde_json::to_string(permissions).unwrap_or_default(),
+                    );
+                    eprintln!(
+                        "github: installation {installation}: token permissions granted: {granted}"
+                    );
+                }
+                let token = minted.token.clone();
+                held.borrow_mut().insert(installation, minted);
+                Ok(token)
             }
             Tokens::Secret(newest) => {
                 let mut newest = newest.borrow_mut();
@@ -645,6 +725,15 @@ impl GithubClient {
                 };
                 tokens.for_installation(installation).map(str::to_owned)
             }
+        }
+    }
+
+    /// Whether this run had to mint without the permissions needed to establish check facts.
+    #[must_use]
+    pub fn readiness_limited(&self, installation: u64) -> bool {
+        match &self.tokens {
+            Tokens::Minted { limited, .. } => limited.borrow().contains(&installation),
+            Tokens::Secret(_) => false,
         }
     }
 
@@ -771,8 +860,8 @@ impl GithubClient {
     /// nothing to read. A rate limit GitHub is protecting returns a throttled page, which the
     /// caller comes back for later. `404 Not Found` returns a missing page, and a comparison
     /// whose diff GitHub cannot generate returns a page saying so; the caller decides about
-    /// both. The items are the answer's array, or the `commits` array of a comparison
-    /// (`/compare/<base>...<head>`), which wraps them in an object.
+    /// both. A successful body must be an array, a comparison's `commits` object, or a combined
+    /// commit status's `statuses`, `total_count` and `state` object. Other shapes are errors.
     ///
     /// It sends the request once: a caller that may send it again after it got no answer
     /// ([`retry_after`]) counts each request it sends. With a token secret, a `401` is an error
@@ -843,16 +932,13 @@ impl GithubClient {
         if !status.is_success() {
             bail!("GitHub answered {status} {}, to GET {url}", excerpt(&body));
         }
-        let items = body
-            .as_array()
-            .or_else(|| body.get("commits").and_then(Value::as_array))
-            .cloned()
-            .unwrap_or_default();
+        let (items, total, status_state) = page_payload(&body, url)?;
         Ok(Page {
             items,
             next: link(&headers, "next"),
             last: link(&headers, "last"),
-            total: body.get("total_commits").and_then(Value::as_u64),
+            total,
+            status_state,
             kind: PageKind::Items,
             ..rated
         })
@@ -876,6 +962,28 @@ impl GithubClient {
         }
         Ok(body)
     }
+}
+
+fn page_payload(body: &Value, url: &str) -> Result<(Vec<Value>, Option<u64>, Option<String>)> {
+    if let Some(items) = body.as_array() {
+        return Ok((items.clone(), None, None));
+    }
+    if let (Some(items), Some(total)) = (
+        body.get("commits").and_then(Value::as_array),
+        body.get("total_commits").and_then(Value::as_u64),
+    ) {
+        return Ok((items.clone(), Some(total), None));
+    }
+    if let (Some(items), Some(total), Some(state)) = (
+        body.get("statuses").and_then(Value::as_array),
+        body.get("total_count").and_then(Value::as_u64),
+        body.get("state").and_then(Value::as_str),
+    ) {
+        if matches!(state, "pending" | "success" | "failure" | "error") {
+            return Ok((items.clone(), Some(total), Some(state.to_owned())));
+        }
+    }
+    bail!("GitHub answered an unrecognized page body, to GET {url}")
 }
 
 /// What to do after try `attempt` of a GitHub `GET` failed with `error`. A read that got no
@@ -1161,14 +1269,42 @@ mod tests {
     }
 
     #[test]
-    fn a_read_token_asks_for_four_read_permissions() {
+    fn a_read_token_asks_for_the_base_and_both_readiness_permissions() {
         let request = TokenRequest::read_only();
         assert_eq!(request.repositories, Vec::<String>::new());
-        assert_eq!(request.permissions.len(), 4);
+        assert_eq!(request.permissions.len(), 6);
+        for permission in [
+            "metadata",
+            "contents",
+            "issues",
+            "pull_requests",
+            "statuses",
+            "checks",
+        ] {
+            assert_eq!(
+                request.permissions.get(permission).map(String::as_str),
+                Some("read")
+            );
+        }
         assert!(request
             .permissions
             .values()
             .all(|level| level.as_str() == "read"));
+    }
+
+    #[test]
+    fn a_fallback_read_token_asks_only_for_the_base_permissions() {
+        let request = TokenRequest::base_read_only();
+        assert_eq!(request.repositories, Vec::<String>::new());
+        assert_eq!(request.permissions.len(), 4);
+        for permission in ["metadata", "contents", "issues", "pull_requests"] {
+            assert_eq!(
+                request.permissions.get(permission).map(String::as_str),
+                Some("read")
+            );
+        }
+        assert!(!request.permissions.contains_key("statuses"));
+        assert!(!request.permissions.contains_key("checks"));
     }
 
     #[test]

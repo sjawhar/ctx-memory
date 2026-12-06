@@ -424,6 +424,7 @@ fn heads_query_asks_whether_each_check_is_required_for_its_own_pull_request() ->
         "{query}"
     );
     assert!(!query.contains("StatusContext"), "{query}");
+    assert!(query.contains("endCursor"), "{query}");
     assert_eq!(request.pointer("/variables/i9"), Some(&json!(10)));
     Ok(())
 }
@@ -758,4 +759,23 @@ fn a_null_review_event_reviewer_cannot_replace_the_known_request_event() -> Resu
     let found = kind(&facts, Some(&head_of(&ready_head())?), &people()?);
     assert!(matches!(found, Kind::Ready { .. }), "{found:?}");
     Ok(())
+}
+
+#[test]
+fn only_the_exact_optional_classic_rule_path_can_ignore_a_permission_error() {
+    for (path, allowed) in [
+        (
+            json!(["repository", "i0", "baseRef", "branchProtectionRule"]),
+            true,
+        ),
+        (json!(["repository", "i0", "reviewDecision"]), false),
+        (
+            json!(["repository", "i0", 0, "baseRef", "branchProtectionRule"]),
+            false,
+        ),
+    ] {
+        let answer = json!({"data":{"repository":{"i0": ready_pull()}},
+            "errors":[{"type":"FORBIDDEN", "path":path}]});
+        assert_eq!(parse_items(&answer, &[58]).is_ok(), allowed, "{answer}");
+    }
 }
