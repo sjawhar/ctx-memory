@@ -30,9 +30,11 @@
    unapplied, follow the ctx-memory not-found protocol, and omit it from both arrays.
    Its origin windows stay waiting; repeated attempts use the failed-thread alert path.
    Do not mint a missing target to make the note count.
-7. When `cycle_log` names a path, read it with `ctx record show <path> --json` and write
-   the round entry with that sha (`"absent"` only for a genuinely new path). Include outcomes,
-   changes, declined and unapplied notes, and gaps. Do not mint pipeline-bookkeeping records.
+7. When `cycle_log` names a path and a record changed in this round, read it with
+   `ctx record show <path> --json` and write the round entry with that sha (`"absent"`
+   only for a genuinely new path). A successful put of unchanged content is not a change.
+   Include outcomes, changes, declined and unapplied notes, and gaps. Replay writes no entry.
+   Do not mint pipeline-bookkeeping records.
 8. Run `ctx sweep` last, after all writes. Fix findings caused by the round's writes using
    guarded writes; sweep again after a fix, and report any other findings.
 9. Report changed, declined and unapplied notes. Immediately before the completion line,

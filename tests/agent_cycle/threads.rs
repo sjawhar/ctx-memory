@@ -1186,3 +1186,19 @@ fn a_thread_run_fails_when_its_passed_window_check_reports_an_unreadable_window(
     );
     Ok(())
 }
+
+#[test]
+fn replay_and_unchanged_rounds_write_no_cycle_log_but_a_changed_round_does() -> Result<()> {
+    for (replay, written, wants_log) in [(true, true, false), (false, false, false), (false, true, true)] {
+        let h = Harness::new("thread-cycle-log")?;
+        h.put("pending", &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]))?;
+        h.put("rules", &json!({"data":{"cycle_log":"metrics/cycles.md"}}))?;
+        h.put("answers", &json!([{"written":if written {vec!["decisions/x.md"]} else {vec![]}},{}]))?;
+        let out = h.run(&format!("replay_mode={replay}; run_thread_round 1"))?;
+        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let round = h.root.join("data/agent-sessions/trial-test.r1x.round.json");
+        let log = if round.exists() { h.get("data/agent-sessions/trial-test.r1x.round.json")?.get("cycle_log").cloned() } else { None };
+        assert_eq!(log.filter(|v| !v.is_null()), wants_log.then(|| json!("metrics/cycles.md")), "replay={replay}, written={written}");
+    }
+    Ok(())
+}
