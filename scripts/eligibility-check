@@ -22,35 +22,28 @@ usage() {
 	exit 2
 }
 
+# Reads a fill fetch's standard error for the GitHub source's facts-unread lines, one for each
+# set of facts the fetch left unread:
+#   {"event":"facts-unread","stream":<stream or null>,"reason":<reason>,"count":<n or null>,"retryable":<bool>}
+# and nothing else: the warnings' words decide nothing. Prints one summary line for each, and
+# returns 0 when there is none, 2 when every one is retryable, 1 otherwise. A facts-unread line
+# of another shape counts as unread facts that are not retryable.
 fill_gaps() {
-	local line detail reason summary="" retryable=1
+	local line stream count summary="" retryable=1
+	local shape='^\{"event":"facts-unread","stream":(null|"([^"\\]*)"),"reason":"([a-z-]+)","count":(null|([0-9]+)),"retryable":(true|false)\}$'
 	while IFS= read -r line; do
-		reason=""
-		case "$line" in
-		*"GitHub facts unread: "*)
-			detail="${line#*GitHub facts unread: }"
-			[[ "$detail" == *"reason=graphql-budget"* ]] || retryable=0
-			;;
-		*"the run's request budget ran out"* | *"the run's request budget does not cover"*)
-			reason="rest-budget"
-			;;
-		*"GitHub's remaining rate limit is low"*)
-			reason="rest-rate-limit"
-			;;
-		*"GitHub refused the request to protect its rate limit"*)
-			reason="rest-throttled"
-			;;
-		*"no item facts are read this run"*)
-			reason="unread-watch-list"
-			;;
-		*) continue ;;
-		esac
-		if [[ -n "$reason" ]]; then
-			detail="item count unknown; reason=$reason; ${line#warning: }"
+		[[ "$line" == *'"event":"facts-unread"'* ]] || continue
+		if ! [[ "$line" =~ $shape ]]; then
+			summary+="${summary:+$'\n'}item count unknown; reason=unreadable-facts-unread-line"
 			retryable=0
+			continue
 		fi
-		summary+="${summary:+$'\n'}$detail"
-	done <<<"$1"
+		stream="${BASH_REMATCH[2]}"
+		count="item count unknown"
+		[ -z "${BASH_REMATCH[5]}" ] || count="${BASH_REMATCH[5]} item(s)"
+		[ "${BASH_REMATCH[6]}" = true ] || retryable=0
+		summary+="${summary:+$'\n'}${stream:+$stream: }$count; reason=${BASH_REMATCH[3]}"
+	done <"$1"
 	[[ -n "$summary" ]] || return 0
 	printf '%s\n' "$summary"
 	((retryable)) && return 2
@@ -179,8 +172,7 @@ if [ "$fill" -eq 1 ]; then
 				printf '%s\n' "$line" >>"$requests"
 			fi
 		done <"$log"
-		text="$(<"$out/fill-$run.json")"$'\n'"$(<"$log")"
-		if gaps="$(fill_gaps "$text")"; then
+		if gaps="$(fill_gaps "$log")"; then
 			if ((fetch_failed == 0)); then
 				break
 			fi

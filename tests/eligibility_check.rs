@@ -228,6 +228,16 @@ fn logged(log: &Path) -> Result<Vec<String>> {
 
 const REQUEST_LINE: &str = r#"{"event":"review-request","item":"github:example-org/tasks#58","to":"person","verdict":"ready","why":"ready"}"#;
 
+/// The line `ctx fetch` logs to standard error for facts it left unread, its fields in the
+/// order the source writes them.
+fn unread_line(stream: Option<&str>, reason: &str, count: Option<u32>, retryable: bool) -> String {
+    let stream = stream.map_or_else(|| "null".to_owned(), |stream| format!("\"{stream}\""));
+    let count = count.map_or_else(|| "null".to_owned(), |count| count.to_string());
+    format!(
+        r#"{{"event":"facts-unread","stream":{stream},"reason":"{reason}","count":{count},"retryable":{retryable}}}"#
+    )
+}
+
 #[test]
 fn the_check_passes_when_every_expectation_holds() -> Result<()> {
     let fixture = Fixture::new("check-passes", true)?;
@@ -382,7 +392,13 @@ fn the_fill_runs_watch_waiting_then_until_the_budget_warning_stops() -> Result<(
         &fixture.root,
         &log,
         &format!(
-            "  if [ \"$n\" -le 2 ]; then echo 'github:example-org/tasks: GitHub facts unread: 2 item(s); reason=graphql-budget'; echo '{REQUEST_LINE}' >&2; fi"
+            "  if [ \"$n\" -le 2 ]; then echo '{}' >&2; echo '{REQUEST_LINE}' >&2; fi",
+            unread_line(
+                Some("github:example-org/tasks"),
+                "graphql-budget",
+                Some(2),
+                true
+            )
         ),
     )?;
     let output = fixture.driver(&ctx, &[], None)?;
@@ -460,7 +476,15 @@ fn an_unanswered_fact_query_makes_the_fill_unknown() -> Result<()> {
     let ctx = fake_ctx(
         &fixture.root,
         &log,
-        "  echo \"github:example-org/tasks: GitHub facts unread: 1 item(s); reason=unanswered-query; GitHub's GraphQL API did not answer the facts\"",
+        &format!(
+            "  echo '{}' >&2",
+            unread_line(
+                Some("github:example-org/tasks"),
+                "unanswered-query",
+                Some(1),
+                false
+            )
+        ),
     )?;
     let output = fixture.driver(&ctx, &[], None)?;
     let printed = stdout(&output);
@@ -538,7 +562,10 @@ fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
     let fake = fake_ctx(
         &fixture.root,
         &log,
-        "printf '%s\\n' 'GitHub facts unread: 1 item(s); reason=graphql-budget'",
+        &format!(
+            "echo '{}' >&2",
+            unread_line(None, "graphql-budget", Some(1), true)
+        ),
     )?;
     let output = fixture.driver(&fake, &["--fill-runs", "2"], None)?;
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
@@ -657,7 +684,7 @@ fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> R
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum FillFacts {
     Complete,
     Budget,
@@ -667,11 +694,48 @@ enum FillFacts {
     ThrottledListing,
     UnidentifiedRepository,
     UnreadWatch,
+    /// Code-owner requests on a base branch whose rules cannot be read.
+    BranchRules,
+    /// Code-owner requests whose head lacks the required check, and whose commit statuses
+    /// GitHub does not answer.
+    RequiredStatuses,
+    /// Code-owner requests whose head GitHub answers is not the pull request's head.
+    NoHeadFacts,
+    /// Requests to the person that no timeline event asked for.
+    NoRequestEvent,
+    /// An issues listing that leaves the installation's rate limit under the floor.
+    RateLimit,
+    /// An issues listing GitHub refuses to protect its rate limit.
+    Throttled,
+}
+
+impl FillFacts {
+    /// Whether the fill reads the heads of code-owner requests, a second fact query.
+    const fn reads_heads(self) -> bool {
+        matches!(self, Self::RequiredStatuses | Self::NoHeadFacts)
+    }
+}
+
+/// The head of every pull request a real fill reads.
+const FILL_HEAD: &str = "1111111111111111111111111111111111111111";
+
+/// The head GitHub answers for a pull request at `oid`, whose one check, `check`, passed.
+fn fill_head(oid: &str, check: &str, at: &str) -> Value {
+    let page = json!({"hasNextPage": false, "hasPreviousPage": false});
+    json!({
+        "headRefOid": oid,
+        "latestOpinionatedReviews": {"pageInfo": page, "nodes": []},
+        "commits": {"nodes": [{"commit": {"oid": oid, "statusCheckRollup": {"contexts": {
+            "pageInfo": {"hasNextPage": false, "hasPreviousPage": false, "endCursor": null},
+            "nodes": [{"__typename": "CheckRun", "name": check, "status": "COMPLETED",
+                "conclusion": "SUCCESS", "completedAt": at, "isRequired": true}],
+        }}}}]},
+    })
 }
 
 fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
     let fixture = Fixture::new("real-github-fill", true)?;
-    let budget = if matches!(facts, FillFacts::Unanswered) {
+    let budget = if matches!(facts, FillFacts::Unanswered) || facts.reads_heads() {
         60
     } else {
         1
@@ -699,33 +763,8 @@ fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
         std::fs::create_dir_all(fixture.path("share/sources/github"))?;
         fixture.write("share/sources/github/watch.json", "{unreadable")?;
     }
-    api.json("/repos/example-org/tasks/issues", 200, "[]")?;
-    let at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-    let mut aliases = serde_json::Map::new();
-    for index in 0..10 {
-        let mut item = fill_item(index + 1, &at, matches!(facts, FillFacts::RestBudget));
-        if index == 0 && matches!(facts, FillFacts::Incomplete) {
-            *item
-                .pointer_mut("/reviewRequests/pageInfo/hasNextPage")
-                .context("request page info")? = json!(true);
-        }
-        aliases.insert(format!("i{index}"), item);
-    }
-    api.json(
-        "/graphql",
-        200,
-        &json!({"data": {"repository": aliases}}).to_string(),
-    )?;
-    if matches!(facts, FillFacts::Unanswered) {
-        api.then_json(
-            "/graphql",
-            200,
-            &json!({
-                "data": null, "errors": [{"type": "FORBIDDEN", "message": "facts unavailable"}],
-            })
-            .to_string(),
-        )?;
-    }
+    fill_issues(&api, facts)?;
+    fill_facts(&api, facts)?;
     let end = if matches!(facts, FillFacts::Budget | FillFacts::Unanswered) {
         11
     } else {
@@ -758,15 +797,17 @@ fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
     let expected = usize::from(!matches!(facts, FillFacts::UnreadWatch));
     assert_eq!(
         api.hits("/app/installations/1000002/access_tokens")?,
-        expected
+        expected,
+        "{facts:?}"
     );
     assert_eq!(
         api.hits("/graphql")?,
-        if matches!(facts, FillFacts::Unanswered) {
+        if matches!(facts, FillFacts::Unanswered) || facts.reads_heads() {
             2
         } else {
             expected
-        }
+        },
+        "{facts:?}"
     );
     Ok((fixture, output))
 }
@@ -813,13 +854,97 @@ fn the_real_cli_complete_fact_fill_passes_the_driver() -> Result<()> {
     Ok(())
 }
 
+/// When a fill's items changed: an hour ago.
+fn fill_time() -> String {
+    (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
+}
+
+/// The issues listing of a fill: empty, or one issue that leaves the rate limit under the
+/// floor, or a refusal to protect the rate limit.
+fn fill_issues(api: &support::fake_http::FakeHttp, facts: FillFacts) -> Result<()> {
+    let path = "/repos/example-org/tasks/issues";
+    match facts {
+        FillFacts::RateLimit => api.json_with_headers(
+            path,
+            200,
+            &[
+                ("x-ratelimit-remaining", "1"),
+                ("x-ratelimit-resource", "core"),
+            ],
+            &json!([{"number": 1, "title": "Review the change", "state": "open",
+                "user": {"login": "ada", "id": 1, "type": "User"}, "updated_at": fill_time(),
+                "html_url": "https://github.com/example-org/tasks/issues/1"}])
+            .to_string(),
+        ),
+        FillFacts::Throttled => api.json(path, 429, r#"{"message":"slow down"}"#),
+        _ => api.json(path, 200, "[]"),
+    }
+}
+
+/// What GitHub's GraphQL API answers a fill: the facts of items 1 to 10, then their heads
+/// when the fill reads them, or a refusal when the fill is to leave facts unanswered.
+fn fill_facts(api: &support::fake_http::FakeHttp, facts: FillFacts) -> Result<()> {
+    let at = fill_time();
+    let code_owner =
+        matches!(facts, FillFacts::RestBudget | FillFacts::BranchRules) || facts.reads_heads();
+    let mut aliases = serde_json::Map::new();
+    let mut heads = serde_json::Map::new();
+    for index in 0..10 {
+        let mut item = fill_item(index + 1, &at, code_owner);
+        if index == 0 && matches!(facts, FillFacts::Incomplete) {
+            *item
+                .pointer_mut("/reviewRequests/pageInfo/hasNextPage")
+                .context("request page info")? = json!(true);
+        }
+        if matches!(facts, FillFacts::NoRequestEvent) {
+            *item
+                .pointer_mut("/timelineItems/nodes")
+                .context("timeline")? = json!([]);
+        }
+        if facts.reads_heads() {
+            *item.get_mut("baseRef").context("base ref")? = json!({"branchProtectionRule": {
+                "requiresCodeOwnerReviews": true, "requiredStatusCheckContexts": ["test"]}});
+        }
+        aliases.insert(format!("i{index}"), item);
+        let head = if matches!(facts, FillFacts::RequiredStatuses) {
+            fill_head(FILL_HEAD, "lint", &at)
+        } else {
+            fill_head("2222222222222222222222222222222222222222", "test", &at)
+        };
+        heads.insert(format!("i{index}"), head);
+    }
+    api.json(
+        "/graphql",
+        200,
+        &json!({"data": {"repository": aliases}}).to_string(),
+    )?;
+    if facts.reads_heads() {
+        api.then_json(
+            "/graphql",
+            200,
+            &json!({"data": {"repository": heads}}).to_string(),
+        )?;
+    }
+    if matches!(facts, FillFacts::Unanswered) {
+        api.then_json(
+            "/graphql",
+            200,
+            &json!({
+                "data": null, "errors": [{"type": "FORBIDDEN", "message": "facts unavailable"}],
+            })
+            .to_string(),
+        )?;
+    }
+    Ok(())
+}
+
 fn fill_item(number: u64, at: &str, code_owner: bool) -> Value {
     let reviewer = json!({"__typename": "User", "login": "example-person"});
     json!({
         "__typename": "PullRequest", "number": number, "state": "OPEN",
         "isDraft": false, "title": "Review the change",
         "url": format!("https://github.com/example-org/tasks/pull/{number}"),
-        "headRefOid": "1111111111111111111111111111111111111111",
+        "headRefOid": FILL_HEAD,
         "baseRefName": "main", "baseRef": null, "reviewDecision": "REVIEW_REQUIRED",
         "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": []},
         "reviewRequests": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
@@ -870,7 +995,8 @@ fn an_exhausted_rest_feed_budget_cannot_pass_with_an_unknown_item_count() -> Res
         &fixture.root,
         &calls,
         &format!(
-            "echo 'warning: source github stream github:example-org/tasks: github:example-org/tasks: the run'\"'\"'s request budget ran out; the next fetch continues from the issues after #42'; echo '{REQUEST_LINE}' >&2"
+            "echo 'warning: source github stream github:example-org/tasks: github:example-org/tasks: the run'\"'\"'s request budget ran out; the next fetch continues from the issues after #42'; echo '{}' >&2; echo '{REQUEST_LINE}' >&2",
+            unread_line(Some("github:example-org/tasks"), "rest-budget", None, false)
         ),
     )?;
     let output = fixture.driver(&fake, &["--fill-runs", "1"], None)?;
@@ -975,6 +1101,133 @@ fn the_real_cli_unreadable_watch_reports_unknown_without_replacing_the_file() ->
         std::fs::read(fixture.path("work/data/sources/github/watch.json"))?,
         b"{unreadable"
     );
+    assert!(!fixture.path("out/rows.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn every_unread_reason_the_real_cli_logs_makes_the_driver_unknown() -> Result<()> {
+    let tasks = "github:example-org/tasks";
+    for (facts, expected) in [
+        (
+            FillFacts::Budget,
+            format!("{tasks}: 1 item(s); reason=graphql-budget"),
+        ),
+        (
+            FillFacts::Incomplete,
+            format!("{tasks}: 1 item(s); reason=incomplete-facts"),
+        ),
+        (
+            FillFacts::UnidentifiedRepository,
+            "item count unknown; reason=missing-repository-id".to_owned(),
+        ),
+        (
+            FillFacts::NoHeadFacts,
+            format!("{tasks}: 10 item(s); reason=no-head-facts"),
+        ),
+        (
+            FillFacts::NoRequestEvent,
+            format!("{tasks}: 10 item(s); reason=no-request-event"),
+        ),
+        (
+            FillFacts::RestBudget,
+            format!("{tasks}: 10 item(s); reason=rest-budget"),
+        ),
+        (
+            FillFacts::RateLimit,
+            format!("{tasks}: item count unknown; reason=rest-rate-limit"),
+        ),
+        (
+            FillFacts::Throttled,
+            format!("{tasks}: item count unknown; reason=rest-throttled"),
+        ),
+        (
+            FillFacts::Unanswered,
+            format!("{tasks}: 1 item(s); reason=unanswered-query"),
+        ),
+        (
+            FillFacts::BranchRules,
+            format!("{tasks}: 10 item(s); reason=unread-branch-rules"),
+        ),
+        (
+            FillFacts::ThrottledListing,
+            "item count unknown; reason=unread-repository-listing".to_owned(),
+        ),
+        (
+            FillFacts::RequiredStatuses,
+            format!("{tasks}: 10 item(s); reason=unread-required-statuses"),
+        ),
+        (
+            FillFacts::UnreadWatch,
+            "item count unknown; reason=unread-watch-list".to_owned(),
+        ),
+    ] {
+        let (fixture, output) = real_github_fill(facts)?;
+        let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+        assert_eq!(output.status.code(), Some(1), "{facts:?}: {report}");
+        assert!(report.starts_with("UNKNOWN:"), "{facts:?}: {report}");
+        assert!(
+            report.lines().any(|line| line == expected),
+            "{facts:?}: {report}"
+        );
+        assert!(!fixture.path("out/rows.jsonl").exists(), "{facts:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fill_decides_by_facts_unread_lines_and_never_by_warning_words() -> Result<()> {
+    // Every warning the source words about unread facts, and one worded anew, on both
+    // channels, with no facts-unread line: nothing is unread, and the check runs.
+    let fixture = Fixture::new("prose-ignored", true)?;
+    let prose = fixture.write(
+        "prose.txt",
+        "warning: source github stream github:example-org/tasks: github:example-org/tasks: GitHub facts unread: 2 item(s); reason=graphql-budget; the run's GraphQL fact budget ran out\n\
+         warning: source github stream github:example-org/tasks: github:example-org/tasks: the run's request budget ran out; the next fetch continues from the issues after #42\n\
+         warning: source github stream github:example-org/tasks: github:example-org/tasks: the run's request budget does not cover the rest of its issues; its cursor is held for the next fetch\n\
+         warning: source github stream github:example-org/tasks: github:example-org/tasks: GitHub's remaining rate limit is low; its cursor is held for the next fetch\n\
+         warning: source github stream github:example-org/tasks: github:example-org/tasks: GitHub refused the request to protect its rate limit; its cursor is held for the next fetch\n\
+         warning: source github: GitHub facts unread: item count unknown; reason=unread-watch-list; no item facts are read this run\n\
+         warning: source github: some facts were left for later, in words no driver knows\n",
+    )?;
+    let calls = fixture.path("calls.log");
+    let fake = fake_ctx(
+        &fixture.root,
+        &calls,
+        &format!(
+            "cat '{}'; cat '{}' >&2; echo '{REQUEST_LINE}' >&2",
+            prose.display(),
+            prose.display()
+        ),
+    )?;
+    let output = fixture.driver(&fake, &[], None)?;
+    let fetches = logged(&calls)?
+        .into_iter()
+        .filter(|call| call.contains(" fetch "))
+        .count();
+    assert_eq!(fetches, 1);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(!stdout(&output).contains("UNKNOWN:"), "{}", stdout(&output));
+    assert!(fixture.path("out/rows.jsonl").exists());
+
+    // Control: a facts-unread line the driver cannot read is unread facts, never retried.
+    let fixture = Fixture::new("unreadable-line", true)?;
+    let calls = fixture.path("calls.log");
+    let fake = fake_ctx(
+        &fixture.root,
+        &calls,
+        &format!(
+            "echo '{{\"event\":\"facts-unread\",\"reason\":\"graphql-budget\"}}' >&2; echo '{REQUEST_LINE}' >&2"
+        ),
+    )?;
+    let output = fixture.driver(&fake, &[], None)?;
+    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains("item count unknown; reason=unreadable-facts-unread-line"),
+        "{report}"
+    );
+    assert_eq!(logged(&calls)?.len(), 1);
     assert!(!fixture.path("out/rows.jsonl").exists());
     Ok(())
 }

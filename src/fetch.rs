@@ -21,7 +21,7 @@ use crate::record::Record;
 use crate::redact::one_line;
 use crate::render;
 use crate::replay::{self, Taken};
-use crate::source::github::{github_item, seed_watch};
+use crate::source::github::{github_item, seed_watch, Event, Unread};
 use crate::source::{
     self, FetchRequest, Request as SourceRequest, Session, SourceOutcome, SourceRef, StreamResult,
     StreamStatus,
@@ -184,9 +184,17 @@ fn seed_from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)
     }
     let mut added = 0;
     for spec in ruled {
-        added += seed_watch(&data.source_state(&spec.id), &items)?;
+        added += seed_watch(&data.source_state(&spec.id), &items).inspect_err(log_unread)?;
     }
     Ok((added, waiting.len()))
+}
+
+/// Logs the facts a failed seed of the watch list leaves unread, as the source logs a set it
+/// leaves unread (`{"event":"facts-unread", …}`), beside the error that names it.
+fn log_unread(error: &anyhow::Error) {
+    if let Some(unread) = error.downcast_ref::<Unread>() {
+        eprintln!("{}", Event::FactsUnread(unread.clone()).line());
+    }
 }
 
 /// What the fetch job's disk holds once its index is open, as one line: the bytes of the

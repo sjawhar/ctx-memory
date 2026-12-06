@@ -24,6 +24,8 @@ use anyhow::{bail, Context as _, Result};
 use crate::api::github::Repo;
 use crate::eligibility::People;
 
+use super::events::UnreadReason;
+
 /// How many items one query asks about.
 pub(super) const ITEMS_PER_QUERY: usize = 10;
 
@@ -233,6 +235,31 @@ impl Wait {
             Self::RestBudget => "rest-budget",
             Self::RestRateLimit => "rest-rate-limit",
             Self::RestThrottled => "rest-throttled",
+        }
+    }
+
+    /// The facts left unread, when the request waits because the run did not read them rather
+    /// than on the change itself.
+    pub(super) const fn unread(self) -> Option<UnreadReason> {
+        match self {
+            Self::IncompleteFacts => Some(UnreadReason::IncompleteFacts),
+            Self::BranchRules => Some(UnreadReason::UnreadBranchRules),
+            Self::RequiredStatuses => Some(UnreadReason::UnreadRequiredStatuses),
+            Self::NoHeadFacts => Some(UnreadReason::NoHeadFacts),
+            Self::GraphqlBudget => Some(UnreadReason::GraphqlBudget),
+            Self::RestBudget => Some(UnreadReason::RestBudget),
+            Self::RestRateLimit => Some(UnreadReason::RestRateLimit),
+            Self::RestThrottled => Some(UnreadReason::RestThrottled),
+            Self::Closed
+            | Self::Draft
+            | Self::Approved
+            | Self::OtherCodeOwner
+            | Self::HiddenCodeOwnerReviewer
+            | Self::Checks
+            | Self::RequiredCheckPending
+            | Self::UnreviewedHead
+            | Self::ChangesRequested
+            | Self::CodeOwnerNotRequired => None,
         }
     }
 }

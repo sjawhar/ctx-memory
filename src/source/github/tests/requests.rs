@@ -4,6 +4,7 @@ use super::fixtures::*;
 use crate::record::Record;
 
 use super::super::collect::LOGGED_REQUESTS;
+use super::super::events::{Unread, UnreadReason};
 use super::super::{github_item, seed_watch, RequestLine, RequestTo, RequestVerdict};
 
 const PERSON: &str = "example-person";
@@ -928,10 +929,14 @@ fn a_failed_ruleset_read_leaves_the_request_waiting() -> Result<()> {
         );
         match failure {
             Some("403") => {
-                fake.failures.borrow_mut().insert(url.clone(), forbidden.clone());
+                fake.failures
+                    .borrow_mut()
+                    .insert(url.clone(), forbidden.clone());
             }
             Some("5xx") => {
-                fake.failures.borrow_mut().insert(url.clone(), bad_gateway.clone());
+                fake.failures
+                    .borrow_mut()
+                    .insert(url.clone(), bad_gateway.clone());
             }
             Some(_) => {
                 fake.no_answer.borrow_mut().insert(url.clone(), 3);
@@ -949,7 +954,12 @@ fn a_failed_ruleset_read_leaves_the_request_waiting() -> Result<()> {
             assert_eq!((records, warned), (1, false), "{:?}", outcome.warnings);
             continue;
         }
-        assert_eq!((records, warned), (0, true), "{failure:?}: {:?}", outcome.warnings);
+        assert_eq!(
+            (records, warned),
+            (0, true),
+            "{failure:?}: {:?}",
+            outcome.warnings
+        );
         assert_eq!(watched_numbers(&first)?, vec![58], "{failure:?}");
     }
     Ok(())
@@ -1371,6 +1381,135 @@ fn a_fresh_request_is_read_without_a_resume_point() -> Result<()> {
         1,
         "{:?}",
         outcome.warnings
+    );
+    Ok(())
+}
+
+/// The facts-unread lines the source logged.
+fn unread_lines(fake: &FakeGithub) -> Vec<Unread> {
+    fake.logged
+        .borrow()
+        .iter()
+        .map(|event| match event {
+            Event::FactsUnread(unread) => unread.clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn each_unread_reason_is_named_as_json_names_it_and_only_the_fact_budget_is_retried() -> Result<()>
+{
+    for reason in [
+        UnreadReason::GraphqlBudget,
+        UnreadReason::IncompleteFacts,
+        UnreadReason::MissingRepositoryId,
+        UnreadReason::NoHeadFacts,
+        UnreadReason::NoRequestEvent,
+        UnreadReason::RestBudget,
+        UnreadReason::RestRateLimit,
+        UnreadReason::RestThrottled,
+        UnreadReason::UnansweredQuery,
+        UnreadReason::UnreadBranchRules,
+        UnreadReason::UnreadRepositoryListing,
+        UnreadReason::UnreadRequiredStatuses,
+        UnreadReason::UnreadWatchList,
+    ] {
+        assert_eq!(serde_json::to_value(reason)?, json!(reason.name()));
+        assert_eq!(
+            reason.retryable(),
+            reason == UnreadReason::GraphqlBudget,
+            "{reason:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_facts_unread_line_names_its_stream_reason_count_and_retry() {
+    // scripts/eligibility-check reads these lines by this exact shape.
+    let counted = Unread::new(
+        Some("github:example-org/tasks"),
+        UnreadReason::GraphqlBudget,
+        Some(2),
+    );
+    assert_eq!(
+        Event::FactsUnread(counted).line(),
+        r#"{"event":"facts-unread","stream":"github:example-org/tasks","reason":"graphql-budget","count":2,"retryable":true}"#
+    );
+    let uncounted = Unread::new(None, UnreadReason::UnreadWatchList, None);
+    assert_eq!(
+        Event::FactsUnread(uncounted).line(),
+        r#"{"event":"facts-unread","stream":null,"reason":"unread-watch-list","count":null,"retryable":false}"#
+    );
+}
+
+#[test]
+fn each_unread_facts_warning_is_logged_beside_it() -> Result<()> {
+    let stream = stream_id(&tasks());
+    // A spent fact budget: twelve items, ten a query, one query.
+    let budget = fake();
+    feed(
+        &budget,
+        (1..=12).map(|number| rest_issue(number, &[])).collect(),
+    );
+    run(&budget, &first_request()?, &ruled(1))?;
+    assert_eq!(
+        unread_lines(&budget),
+        vec![Unread::new(
+            Some(&stream),
+            UnreadReason::GraphqlBudget,
+            Some(2)
+        )]
+    );
+
+    // A feed the REST budget stopped, which leaves the facts of the items not listed unread.
+    let stop = fake();
+    feed(&stop, vec![rest_issue(7, &[]), rest_issue(8, &[])]);
+    let mut stopped = ruled(60);
+    stopped.request_budget = 2;
+    let outcome = run(&stop, &first_request()?, &stopped)?;
+    assert!(
+        stream_warnings(&outcome)
+            .iter()
+            .any(|warning| warning.contains("the run's request budget ran out")),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        unread_lines(&stop),
+        vec![Unread::new(Some(&stream), UnreadReason::RestBudget, None)]
+    );
+    // Control: the same stop with the rule off reads no facts and logs nothing.
+    let unruled = fake();
+    feed(&unruled, vec![rest_issue(7, &[]), rest_issue(8, &[])]);
+    run(&unruled, &first_request()?, &config(vec![1], 2, 2000))?;
+    assert_eq!(unread_lines(&unruled), Vec::new());
+
+    // A watch list that cannot be read.
+    let unreadable = fake();
+    feed(&unreadable, Vec::new());
+    let first = first_request()?;
+    std::fs::create_dir_all(&first.state_dir)?;
+    std::fs::write(first.state_dir.join("watch.json"), b"{unreadable")?;
+    run(&unreadable, &first, &ruled(60))?;
+    assert_eq!(
+        unread_lines(&unreadable),
+        vec![Unread::new(None, UnreadReason::UnreadWatchList, None)]
+    );
+
+    // A repository listing GitHub refused.
+    let refused = FakeGithub {
+        throttled: BTreeSet::from([1]),
+        ..fake()
+    };
+    run(&refused, &first_request()?, &ruled(60))?;
+    assert_eq!(
+        unread_lines(&refused),
+        vec![Unread::new(
+            None,
+            UnreadReason::UnreadRepositoryListing,
+            None
+        )]
     );
     Ok(())
 }

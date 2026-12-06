@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 
+use super::events::{Unread, UnreadReason};
+
 pub(super) const WATCH_FILE: &str = "watch.json";
 const WATCH_VERSION: u32 = 1;
 
@@ -133,11 +135,12 @@ fn write(dir: &Path, file: &WatchFile) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error when the existing list cannot be read or the merged list cannot be written.
+/// Returns an error when the existing list cannot be read, with the facts left unread as its
+/// context ([`Unread`]), or when the merged list cannot be written.
 pub fn seed_watch(state_dir: &Path, items: &BTreeMap<String, BTreeSet<u64>>) -> Result<usize> {
-    let mut held = read(state_dir).context(
-        "GitHub facts unread: item count unknown; reason=unread-watch-list; the watch list is preserved",
-    )?;
+    let mut held = read(state_dir)
+        .context("the watch list is preserved")
+        .context(Unread::new(None, UnreadReason::UnreadWatchList, None))?;
     let mut added = 0;
     for (stream, numbers) in items {
         let watched = held.items.entry(stream.clone()).or_default();

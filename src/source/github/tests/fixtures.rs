@@ -16,6 +16,7 @@ pub(super) use super::super::super::{
     FetchRequest, Session, SourceOutcome, SourceRef, StreamStatus,
 };
 pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
+pub(super) use super::super::events::Event;
 pub(super) use super::super::records::{
     commits_url, compare_url, head_url, issue_comments_url, issues_url, pull_review_comments_url,
     pull_reviews_url, stream_id,
@@ -73,6 +74,8 @@ pub(super) struct FakeGithub {
     pub(super) fact_errors: RefCell<Option<Value>>,
     /// Whether the token lacks the check and status permissions.
     pub(super) readiness_limited: bool,
+    /// Every line the source logged, oldest first.
+    pub(super) logged: RefCell<Vec<Event>>,
 }
 
 impl FakeGithub {
@@ -354,6 +357,7 @@ pub(super) fn run_declaring(
         &excluded,
         api,
         &mut |message| session.accept(message).map(|_| ()),
+        &mut |event| api.logged.borrow_mut().push(event),
     );
     Ok(session.finish(run))
 }

@@ -20,6 +20,7 @@
 
 mod collect;
 mod cursor_state;
+mod events;
 mod pulls;
 mod records;
 mod watch;
@@ -38,10 +39,12 @@ use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
 use collect::{
-    collect_repo, follow_items, Facts, FactsBudget, FactsRun, Followed, Governor, Reader, Stop,
+    collect_repo, follow_items, Collected, Facts, FactsBudget, FactsRun, Followed, Governor,
+    Reader, Stop,
 };
 pub use collect::{RequestLine, RequestTo, RequestVerdict};
 use cursor_state::{Position, State};
+pub use events::{Event, Unread, UnreadReason};
 use records::stream_id;
 use watch::Watch;
 pub use watch::{github_item, seed_watch};
@@ -106,7 +109,15 @@ impl Source for GithubSource {
                     ids: excluded,
                     list_ids,
                 };
-                fetch_with_api(request, &config, &installations, &excluded, &client, sink)
+                fetch_with_api(
+                    request,
+                    &config,
+                    &installations,
+                    &excluded,
+                    &client,
+                    sink,
+                    &mut |event| eprintln!("{}", event.line()),
+                )
             }
             Request::Resolve(request) => emit_resolve_hello(request, sink),
         }
@@ -321,6 +332,8 @@ struct Listed {
     any_throttled: bool,
     /// What the run says of the listings: each refused one, and each that gave entries no id.
     warnings: Vec<String>,
+    /// The facts those listings leave unread, each one a warning too.
+    unread: Vec<Unread>,
 }
 
 /// The repositories the deployment excludes by id, and the List-IDs its Gmail source excludes,
@@ -361,6 +374,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
         withheld: BTreeSet::new(),
         any_throttled: false,
         warnings: Vec::new(),
+        unread: Vec::new(),
     };
     let mut unidentified = Vec::new();
     for &installation in installations {
@@ -371,9 +385,11 @@ fn list_repositories<C: GithubApi + ?Sized>(
         // this run. Their stored cursors stand untouched and the next fetch asks again.
         let Some(listing) = listing else {
             listed.any_throttled = true;
-            listed.warnings.push(format!(
-                "GitHub facts unread: item count unknown; reason=unread-repository-listing; installation {installation}: GitHub refused its repository listing to protect its rate limit; its repositories are read by the next fetch"
-            ));
+            let gap = Unread::new(None, UnreadReason::UnreadRepositoryListing, None);
+            listed.warnings.push(gap.warning(&format!(
+                "; installation {installation}: GitHub refused its repository listing to protect its rate limit; its repositories are read by the next fetch"
+            )));
+            listed.unread.push(gap);
             continue;
         };
         if listing.without_id > 0 {
@@ -398,11 +414,13 @@ fn list_repositories<C: GithubApi + ?Sized>(
         }
     }
     for (installation, count) in unidentified {
-        listed.warnings.push(format!(
-            "GitHub facts unread: item count unknown; reason=missing-repository-id; installation {installation}: GitHub listed {count} repository entr{} without an id; {} not read",
+        let gap = Unread::new(None, UnreadReason::MissingRepositoryId, None);
+        listed.warnings.push(gap.warning(&format!(
+            "; installation {installation}: GitHub listed {count} repository entr{} without an id; {} not read",
             if count == 1 { "y" } else { "ies" },
             if count == 1 { "it is" } else { "they are" }
-        ));
+        )));
+        listed.unread.push(gap);
     }
     Ok(listed)
 }
@@ -416,18 +434,19 @@ fn facts_run<'a>(
     rule: Option<&'a SourceRule>,
     request: &FetchRequest,
     sink: &mut dyn FnMut(Message) -> Result<()>,
+    log: &mut dyn FnMut(Event),
 ) -> Result<Facts<'a>> {
     let Some(rule) = rule else {
         return Ok(Facts::Off);
     };
     let (watch, warning) = Watch::load(&request.state_dir);
     if let Some(message) = warning {
+        let gap = Unread::new(None, UnreadReason::UnreadWatchList, None);
         sink(Message::Warning {
             stream: None,
-            message: format!(
-                "GitHub facts unread: item count unknown; reason=unread-watch-list; {message}"
-            ),
+            message: gap.warning(&format!("; {message}")),
         })?;
+        log(Event::FactsUnread(gap));
         return Ok(Facts::Held);
     }
     Ok(Facts::Read(FactsRun {
@@ -439,6 +458,19 @@ fn facts_run<'a>(
     }))
 }
 
+/// Sends each of `messages` as a warning of the source as a whole.
+fn warn(sink: &mut dyn FnMut(Message) -> Result<()>, messages: Vec<String>) -> Result<()> {
+    for message in messages {
+        sink(Message::Warning {
+            stream: None,
+            message,
+        })?;
+    }
+    Ok(())
+}
+
+/// Reads every repository the installations list, a stream each. Under the eligibility rule,
+/// each set of facts the run leaves unread is logged (`log`) beside its warning.
 fn fetch_with_api<C: GithubApi + ?Sized>(
     request: &FetchRequest,
     config: &GithubConfig,
@@ -446,33 +478,30 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     excluded: &Excluded,
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
+    log: &mut dyn FnMut(Event),
 ) -> Result<()> {
     let Listed {
         repos,
         withheld,
         any_throttled,
         warnings: listing_warnings,
+        unread: listing_unread,
     } = list_repositories(installations, excluded, api)?;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
     emit_fetch_hello(request, &streams, sink)?;
-    for message in listing_warnings {
-        sink(Message::Warning {
-            stream: None,
-            message,
-        })?;
-    }
+    warn(sink, listing_warnings)?;
 
     let (mut state, warnings) = State::load(&request.state_dir)?;
-    for message in warnings {
-        sink(Message::Warning {
-            stream: None,
-            message,
-        })?;
-    }
+    warn(sink, warnings)?;
     let unchanged = unchanged_repositories(&repos, request, &state, api, sink)?;
     let rule = config.rule()?;
+    if rule.is_some() {
+        for gap in listing_unread {
+            log(Event::FactsUnread(gap));
+        }
+    }
     let exclusion = Exclusion::from_parts(&request.exclude, rule.as_ref().map(|_| "github:*@*"))?;
-    let mut facts = facts_run(rule.as_ref(), request, sink)?;
+    let mut facts = facts_run(rule.as_ref(), request, sink, log)?;
     let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every repository in turn rather than the same ones first on every run. A
@@ -501,8 +530,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
                 &mut governor,
                 api,
             );
-            state.settle(&stream, &collected.2);
-            super::emit_stream(&stream, Ok(collected), sink)?;
+            state.settle(&stream, &collected.cursor);
+            super::emit_stream(&stream, Ok(reported(collected, log)), sink)?;
             continue;
         }
         let fresh = if reading == Some(*installation) {
@@ -540,7 +569,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         }
         super::emit_stream(
             &stream,
-            collected.map(|c| (c.warnings, c.records, c.cursor)),
+            collected.map(|collected| reported(collected, log)),
             sink,
         )?;
     }
@@ -561,6 +590,17 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         )?;
     }
     state.save(&request.state_dir)
+}
+
+/// What a stream's reads return to the source, its unread facts logged.
+fn reported(
+    collected: Collected,
+    log: &mut dyn FnMut(Event),
+) -> (Vec<String>, Vec<crate::record::Record>, String) {
+    for gap in collected.unread {
+        log(Event::FactsUnread(gap));
+    }
+    (collected.warnings, collected.records, collected.cursor)
 }
 
 fn starting_repository(
@@ -588,7 +628,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
     repo: &Repo,
     governor: &mut Governor,
     api: &C,
-) -> (Vec<String>, Vec<crate::record::Record>, String) {
+) -> Collected {
     let cursor = Position {
         resume: request.window_end,
         after: None,
@@ -606,7 +646,14 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
             &mut Reader::new(api, installation, governor),
         )
     });
-    (followed.warnings, followed.records, cursor)
+    Collected {
+        records: followed.records,
+        warnings: followed.warnings,
+        unread: followed.unread,
+        held: 0,
+        cursor,
+        stop: None,
+    }
 }
 
 /// The repositories in which a REST read would list nothing, by the GraphQL pre-pass.

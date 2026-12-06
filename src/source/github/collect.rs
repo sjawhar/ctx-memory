@@ -15,6 +15,7 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
+use super::events::{Unread, UnreadReason};
 use super::pulls::{
     append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
     parse_items, watched, BranchRules, Completeness, HeadFacts, ItemFacts, Kind, RequiredCheck,
@@ -33,10 +34,40 @@ use super::{FetchRequest, GithubApi, SourceRule};
 pub(super) struct Collected {
     pub(super) records: Vec<Record>,
     pub(super) warnings: Vec<String>,
+    /// The facts the stream's reads left unread, each one a warning too.
+    pub(super) unread: Vec<Unread>,
     pub(super) held: usize,
     pub(super) cursor: String,
     /// Why the stream stopped before it read everything it planned, when it did.
     pub(super) stop: Option<Stop>,
+}
+
+impl Collected {
+    /// A stream with nothing read yet, which `cursor` follows.
+    pub(super) const fn new(cursor: String) -> Self {
+        Self {
+            records: Vec::new(),
+            warnings: Vec::new(),
+            unread: Vec::new(),
+            held: 0,
+            cursor,
+            stop: None,
+        }
+    }
+
+    /// Ends the read of `stream`: while its item facts cannot be read, it holds `held`, the
+    /// cursor it was given; under the rule (`ruled`), a stream that stopped leaves unread the
+    /// facts of every item it did not list, however many those are.
+    fn finish(mut self, held: Option<&str>, ruled: bool, stream: &str) -> Self {
+        if let Some(cursor) = held {
+            cursor.clone_into(&mut self.cursor);
+        }
+        if let Some(stop) = self.stop.filter(|_| ruled) {
+            self.unread
+                .push(Unread::new(Some(stream), stop.into(), None));
+        }
+        self
+    }
 }
 
 /// Reads one repository's stream. A part of it the deployment excludes whole — every issue
@@ -60,20 +91,9 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let input_cursor = request.cursors.get(&stream).map(String::as_str);
     let position = Position::read(input_cursor, window_end, request.backfill_hours)?;
     let base = api_base();
-    let mut collected = Collected {
-        records: Vec::new(),
-        warnings: Vec::new(),
-        held: 0,
-        cursor: rfc3339(window_end),
-        stop: None,
-    };
+    let mut collected = Collected::new(rfc3339(window_end));
+    let ruled = !matches!(facts, Facts::Off);
     let held = matches!(facts, Facts::Held).then(|| given_cursor(input_cursor, &position));
-    let hold = |mut collected: Collected| {
-        if let Some(cursor) = &held {
-            collected.cursor.clone_from(cursor);
-        }
-        collected
-    };
     let mut reader = Reader {
         api,
         installation,
@@ -134,6 +154,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         merge_facts(&mut collected.records, &stream, &followed.facts);
         collected.records.extend(followed.records);
         collected.warnings.extend(followed.warnings);
+        collected.unread.extend(followed.unread);
     }
     if let Some(stop) = stop {
         // The feed resumes after the last issue the run finished. An issue changed after the
@@ -144,7 +165,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             .filter_map(feed_key)
             .rfind(|(time, _)| *time <= window_end)
             .map(|(time, number)| (time, Some(number)));
-        return Ok(hold(stopped(
+        let collected = stopped(
             collected,
             &position,
             resume,
@@ -152,7 +173,8 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             input_cursor,
             stop,
             &stream,
-        )));
+        );
+        return Ok(collected.finish(held.as_deref(), ruled, &stream));
     }
 
     // Phase three: the default branch's commits, once every issue is stored.
@@ -165,7 +187,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     for item in &commits.items {
         push_built(&mut collected, commit_built(item, repo, window_end));
     }
-    Ok(hold(after_commits(
+    let collected = after_commits(
         collected,
         &position,
         commits,
@@ -173,7 +195,8 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         input_cursor,
         &stream,
         window_end,
-    )))
+    );
+    Ok(collected.finish(held.as_deref(), ruled, &stream))
 }
 
 /// What the run does about item facts under the eligibility rule.
@@ -238,12 +261,13 @@ impl FactsBudget {
 }
 
 /// What the facts of one repository's items made: the records, each item's facts, and the
-/// warnings for the stream.
+/// warnings for the stream, each set of facts left unread among them.
 #[derive(Default)]
 pub(super) struct Followed {
     pub(super) records: Vec<Record>,
     pub(super) facts: BTreeMap<u64, ItemFacts>,
     pub(super) warnings: Vec<String>,
+    pub(super) unread: Vec<Unread>,
 }
 
 /// Reads the facts of `numbers`, then of each item the watch list holds for the repository
@@ -336,18 +360,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             };
             warn_hidden_reviewers(&mut followed, &stream, &item);
             item.read_head = heads.remove(number);
-            if let (Some(head), Some(rules)) = (&mut item.read_head, &item.rules) {
-                if (head.complete || head.no_checks) && head.unread.is_none() {
-                    if head.complete {
-                        head.unread = read_required_statuses(repo, head, rules, reader).err();
-                    }
-                    // A token without the check permissions cannot see a check, so it cannot
-                    // tell a head with no check either.
-                    if reader.api.readiness_limited(reader.installation) {
-                        head.unread.get_or_insert(Wait::RequiredStatuses);
-                    }
-                }
-            }
+            read_head_statuses(repo, &mut item, reader);
             let found = kind(&item, item.read_head.as_ref(), people);
             if let Some(reason) = unread_reason(&item, &found) {
                 *gaps.entry(reason).or_default() += 1;
@@ -368,24 +381,44 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     followed
 }
 
-fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<&'static str> {
+/// Reads what `item`'s head still needs for its rules: the required statuses its checks do
+/// not report. A token without the check permissions sees no check, so it can tell neither
+/// those nor a head with no check at all.
+fn read_head_statuses<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    item: &mut ItemFacts,
+    reader: &mut Reader<'_, C>,
+) {
+    let (Some(head), Some(rules)) = (&mut item.read_head, &item.rules) else {
+        return;
+    };
+    if !(head.complete || head.no_checks) || head.unread.is_some() {
+        return;
+    }
+    if head.complete {
+        head.unread = read_required_statuses(repo, head, rules, reader).err();
+    }
+    if reader.api.readiness_limited(reader.installation) {
+        head.unread.get_or_insert(Wait::RequiredStatuses);
+    }
+}
+
+fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<UnreadReason> {
     if let Some(reason) = item.read_head.as_ref().and_then(|head| head.unread) {
-        return Some(reason.name());
+        return reason.unread();
     }
     if let Completeness::Incomplete(reason) = item.completeness {
-        return Some(reason.name());
+        return reason.unread();
     }
     match found {
-        Kind::UnreadFacts => Some(Wait::IncompleteFacts.name()),
-        Kind::NoRequestEvent => Some("no-request-event"),
-        Kind::Waiting { why, .. }
-            if matches!(
-                why,
-                Wait::BranchRules | Wait::IncompleteFacts | Wait::RequiredStatuses
-            ) || (*why == Wait::NoHeadFacts && item.read_head.is_some()) =>
-        {
-            Some(why.name())
-        }
+        Kind::UnreadFacts => Some(UnreadReason::IncompleteFacts),
+        Kind::NoRequestEvent => Some(UnreadReason::NoRequestEvent),
+        // A head the run did not read is counted where its query was spent or unanswered.
+        Kind::Waiting {
+            why: Wait::NoHeadFacts,
+            ..
+        } if item.read_head.is_none() => None,
+        Kind::Waiting { why, .. } => why.unread(),
         _ => None,
     }
 }
@@ -393,25 +426,25 @@ fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<&'static str> {
 fn fact_warnings(
     followed: &mut Followed,
     stream: &str,
-    mut gaps: BTreeMap<&'static str, usize>,
+    mut gaps: BTreeMap<UnreadReason, usize>,
     unread: usize,
     unanswered: usize,
 ) {
     if unread > 0 {
-        *gaps.entry("graphql-budget").or_default() += unread;
+        *gaps.entry(UnreadReason::GraphqlBudget).or_default() += unread;
     }
     if unanswered > 0 {
-        *gaps.entry("unanswered-query").or_default() += unanswered;
+        *gaps.entry(UnreadReason::UnansweredQuery).or_default() += unanswered;
     }
     for (reason, count) in gaps {
         let detail = match reason {
-            "graphql-budget" => "; the run's GraphQL fact budget ran out",
-            "unanswered-query" => "; GitHub's GraphQL API did not answer the facts",
+            UnreadReason::GraphqlBudget => "; the run's GraphQL fact budget ran out",
+            UnreadReason::UnansweredQuery => "; GitHub's GraphQL API did not answer the facts",
             _ => "",
         };
-        followed.warnings.push(format!(
-            "{stream}: GitHub facts unread: {count} item(s); reason={reason}{detail}"
-        ));
+        let gap = Unread::new(Some(stream), reason, Some(count));
+        followed.warnings.push(gap.warning(detail));
+        followed.unread.push(gap);
     }
 }
 
