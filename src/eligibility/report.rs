@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -100,14 +100,8 @@ pub fn rows(
     window: &Window,
     eligibility: &Eligibility,
 ) -> Result<Vec<MessageReport>> {
-    let mut messages = delta::read(window, &Exclusion::default(), &Eligibility::off())?
-        .with_context(|| {
-            format!(
-                "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
-                window.id, window.id
-            )
-        })?
-        .new_messages;
+    let mut messages =
+        delta::read_required(window, &Exclusion::default(), &Eligibility::off())?.new_messages;
     delta::oldest_first(&mut messages);
     let exclusion = Exclusion::configured(&context.config)?;
     let records: BTreeMap<String, Record> = window
