@@ -1,3 +1,4 @@
+use super::real_fill::{fill_item, fill_listing, FillFacts};
 use super::*;
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
