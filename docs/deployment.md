@@ -114,6 +114,8 @@ With `--json` it answers `{"windows": […], "replayed": […], "excluded": <n>,
 
 The cycle reads text that people outside the deployment wrote, so its session runs with the narrowest rights that still do the work, and `run-cycle.sh` refuses to start one when its image or its job does not hold what follows. Each refusal is one `run-cycle: refusing to start the session: …` line on standard error and exit status 1. Its header comment says why each check is there.
 
+Sessions of one run may run beside each other, and a maintenance pass may run beside an ingest cycle. Each session has its own execution-suffixed directory, capture, root-written status and `CTX_SESSION` job-log label. The runner waits for every session it started and seals every transcript on exit; a termination signal reaches all of its running sessions. A recent root-owned `.started` file marks another run's directory as live, so the share checks leave it alone. A directory whose stamp is missing, not root-owned or older than the session limit is sealed before new work starts.
+
 ### The image
 
 - `ctx` and `omp` on `PATH`. omp is the release `runner/omp.lock` pins, its archive checked against the SHA-256 there before it is unpacked. `jq` (1.7 or later), `setpriv` (util-linux) and GNU coreutils' `tail`, whose `--pid` ends the job log's follow of the session, are installed; `gh` is not, because omp's `issue://` and `pr://` reads run it at the read tier, which the policy approves.

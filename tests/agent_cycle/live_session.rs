@@ -57,11 +57,13 @@ fn cycle_omp_arguments(policy: &Path, session_dir: &Path, prompt: &str) -> Resul
             "\"$session_dir\"" => Ok(session_dir.display().to_string()),
             "\"$prompt\"" => Ok(prompt.to_owned()),
             "\"$CTX_MODEL\"" => Ok(EXAMPLE_MODEL.to_owned()),
-            "\"${SESSION_MINUTES}m\"" => script
+            "\"${session_minutes}m\"" => script
                 .lines()
                 .find_map(|line| line.strip_prefix("SESSION_MINUTES="))
                 .map(|minutes| format!("{minutes}m"))
-                .context("run-cycle.sh passes omp ${SESSION_MINUTES} but never sets it"),
+                .context(
+                    "run-cycle.sh passes omp ${session_minutes} but never sets SESSION_MINUTES",
+                ),
             other if other.contains('$') || other.contains('"') => {
                 bail!("run-cycle.sh passes omp `{other}`, which this test cannot stand in for")
             }

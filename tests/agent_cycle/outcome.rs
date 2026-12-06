@@ -257,6 +257,18 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
     Ok(())
 }
 
+fn session_cleanup_functions() -> Result<String> {
+    [
+        "session_is_live",
+        "seal_opened_sessions",
+        "terminate_sessions",
+    ]
+    .iter()
+    .map(|name| script_function(name))
+    .collect::<Result<Vec<_>>>()
+    .map(|functions| functions.join("\n"))
+}
+
 fn run_after_launch(
     dir: &Path,
     pass: Option<&str>,
@@ -286,6 +298,7 @@ fn run_after_launch(
 {completed_windows}
 {unreadable_windows}
 {share_writable}
+{session_cleanup}
 {refuse_unreadable_windows}
 {check_passed_windows}
 cycle_checked_through={MARKER_BEFORE}
@@ -318,6 +331,7 @@ run_session() {{
 		return 99
 	fi
 	cp "$VERDICT_DIR/events-$attempt" "$session_dir.events.json"
+	cp "$VERDICT_DIR/status-$attempt" "$session_dir.status"
 	return "$(cat "$VERDICT_DIR/status-$attempt")"
 }}
 "#,
@@ -334,6 +348,7 @@ run_session() {{
         completed_windows = script_function("completed_windows")?,
         unreadable_windows = script_function("unreadable_windows")?,
         share_writable = script_function("share_writable")?,
+        session_cleanup = session_cleanup_functions()?,
         refuse_unreadable_windows = script_function("refuse_unreadable_windows")?,
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),

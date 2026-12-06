@@ -135,6 +135,36 @@ seal_session() {
 	fi
 }
 
+session_is_live() {
+	[ -f "$1/.started" ] && [ ! -L "$1/.started" ] &&
+		[ -n "$(find "$1/.started" -maxdepth 0 -type f -user 0 -mmin "-$SESSION_MINUTES" -print)" ]
+}
+
+terminate_sessions() {
+	while read -r running_pid _running_dir; do
+		[ -n "$running_pid" ] || continue
+		kill -TERM "$running_pid" 2>/dev/null || :
+	done <<EOF
+${running_sessions-}
+EOF
+}
+
+seal_opened_sessions() {
+	terminate_sessions
+	[ -z "${running_sessions-}" ] || wait_sessions
+	seal_failed=0
+	while IFS= read -r opened_dir; do
+		[ -n "$opened_dir" ] || continue
+		if ! seal_session "$opened_dir"; then
+			echo "run-cycle: could not seal $opened_dir" >&2
+			seal_failed=1
+		fi
+	done <<EOF
+${opened_sessions-}
+EOF
+	[ "$seal_failed" -eq 0 ]
+}
+
 # Every refusal, a missing variable's too, is one line of refuse()'s form and exit status 1.
 [ -n "${CTX_DATA_DIR:-}" ] || refuse "CTX_DATA_DIR must name the data directory on the share"
 [ -n "${CTX_SERVER:-}" ] || refuse "CTX_SERVER must name the ctx server base URL"
@@ -459,6 +489,9 @@ fi
 # whichever attempt is current when the script exits.
 session_dir="$CTX_DATA_DIR/agent-sessions/$execution"
 mkdir -p "$session_dir"
+running_sessions=
+running_summaries=
+opened_sessions="$session_dir"
 trap 'seal_session "$session_dir" || { echo "run-cycle: could not seal $session_dir" >&2; exit 1; }' EXIT
 # A capture beside the directory is an earlier attempt's of this execution that never reached it.
 # The session below writes a capture of its own there, so the earlier one is moved in first, with
@@ -475,15 +508,8 @@ rm -f "$session_dir/.started"
 : >"$session_dir/.started"
 chown "$AGENT_USER" "$session_dir"
 
-# A cycle that was killed outright (SIGKILL, a lost instance) never ran its EXIT trap, so its
-# transcript directory is still ctx-agent's, and the check below would refuse every cycle after
-# it. A cycle whose root-owned start stamp is older than the session's time limit has ended, so
-# root seals its directory here, the way that cycle's trap would have, and says so. One whose
-# stamp is younger may still run, and the check below refuses to start beside it. A directory
-# with no regular file of root's as its stamp is sealed too: the session can remove the stamp
-# in a directory it owns, or put a file of its own in its place with any time on it, but it
-# cannot make one of root's, so such a directory loses at most that session's own transcript.
-# A directory this cannot seal stays writable, and the check below names it.
+# A killed run leaves an unsealed transcript. Only a recent root-owned start stamp keeps
+# another run's live transcript open; an older directory can be sealed.
 if ! unsealed="$(find "$CTX_DATA_DIR/agent-sessions" -mindepth 1 -maxdepth 1 -type d \
 	! -path "$session_dir" \( ! -user 0 -o -perm /022 \) -print)"; then
 	refuse "could not look for unsealed transcripts under $CTX_DATA_DIR/agent-sessions"
@@ -491,9 +517,7 @@ fi
 # Execution names hold no newline (checked above), and only root makes directories here.
 printf '%s\n' "$unsealed" | while IFS= read -r dir; do
 	[ -n "$dir" ] || continue
-	stamp="$dir/.started"
-	if [ -f "$stamp" ] && [ ! -L "$stamp" ] &&
-		[ -n "$(find "$stamp" -maxdepth 0 -user 0 ! -mmin +"$SESSION_MINUTES")" ]; then
+	if session_is_live "$dir"; then
 		continue
 	fi
 	if seal_session "$dir"; then
@@ -588,9 +612,17 @@ share_writable() {
 	for window in $(completed_windows); do
 		set -- "$@" "$CTX_DATA_DIR/windows/$window"
 	done
-	as_agent_user find "$CTX_DATA_DIR" "$CTX_DATA_DIR/agent-sessions" "$ledger_dir" -maxdepth 1 \
-		-path "$CTX_DATA_DIR/windows" -prune -o -path "$session_dir" -prune -o -writable -print &&
-		as_agent_user find "$CTX_DATA_DIR/windows" "$@" -maxdepth 0 -writable -print
+	writable_paths="$(as_agent_user find "$CTX_DATA_DIR" "$CTX_DATA_DIR/agent-sessions" "$ledger_dir" -maxdepth 1 \
+		-path "$CTX_DATA_DIR/windows" -prune -o -path "$session_dir" -prune -o -writable -print)" || return "$?"
+	printf '%s\n' "$writable_paths" | while IFS= read -r writable_path; do
+		[ -n "$writable_path" ] || continue
+		if [ "${writable_path%/*}" = "$CTX_DATA_DIR/agent-sessions" ] &&
+			[ -d "$writable_path" ] && session_is_live "$writable_path"; then
+			continue
+		fi
+		printf '%s\n' "$writable_path"
+	done
+	as_agent_user find "$CTX_DATA_DIR/windows" "$@" -maxdepth 0 -writable -print
 }
 
 # Stops the cycle before a session unless the session's user can read every window after window
@@ -990,7 +1022,7 @@ error_class_def() {
 # at which Cloud Logging stops reading a line as JSON. An event the program cannot read is passed
 # over.
 summarize_events() {
-	jq -nRc --unbuffered --arg session "${CTX_SESSION-}" --arg data "${CTX_DATA_DIR-}" "$(error_class_def)"'
+	jq -nRc --unbuffered --arg session "${1-${CTX_SESSION-}}" --arg data "${CTX_DATA_DIR-}" "$(error_class_def)"'
 		def name_shaped: type == "string" and test("^[A-Za-z][A-Za-z0-9_-]{0,63}$");
 		def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 		def shown: if record_path then . else "(withheld)" end;
@@ -1119,20 +1151,21 @@ summarize_events() {
 # layer says.
 # --model: the deployment's CTX_MODEL, one model of the provider in CTX_MODELS_FILE, which omp
 # splits at the first slash and sends as the request's model as that file lists it.
-# run_session starts the session in $session_dir, waits for it, and answers with its status. The
-# arguments are built here rather than once above because each attempt names its own transcript
-# directory in --session-dir.
-run_session() {
-	# omp writes its events to its stdout (--mode json), one JSON object a line, and a model refusal
-	# is one of them, not in the transcript omp saves under --session-dir. The stream is captured to
-	# a file beside the transcript directory, a file root owns under agent-sessions, which is the
-	# share's and closed to the session's user, so the session cannot forge or hide a refusal in it;
-	# and omp writes only its own structured events there, a window's text reaching them
-	# JSON-escaped. The capture is on the share, not in the container's memory. After the session it
-	# is read for a refusal and for how the session ended, and seal_session moves it into the sealed
-	# transcript directory, the one place the whole stream is kept. The job log gets only
-	# summarize_events' short lines, as the session goes: an event written to it whole would be lost
-	# whenever it passed about 100 KB, and the whole stream written at once lost entries in bursts.
+# Sessions keep separate captures and statuses; the caller starts its whole group before waiting.
+start_session() {
+	session_dir="$1"
+	session_minutes="$2"
+	prompt="$3"
+	mkdir -p "$session_dir"
+	if [ -e "$session_dir.events.json" ]; then
+		seal_session "$session_dir" || return 1
+	fi
+	rm -f "$session_dir/.started"
+	: >"$session_dir/.started"
+	chmod 0644 "$session_dir/.started"
+	chown "$AGENT_USER" "$session_dir"
+	opened_sessions="${opened_sessions-}
+$session_dir"
 	event_log="$session_dir.events.json"
 	: >"$event_log"
 	set -- setpriv --reuid="$AGENT_USER" --regid="$agent_group" --init-groups --no-new-privs \
@@ -1146,37 +1179,56 @@ run_session() {
 		--no-lsp \
 		--model "$CTX_MODEL" \
 		--session-dir "$session_dir" \
-		--max-time "${SESSION_MINUTES}m" \
+		--max-time "${session_minutes}m" \
 		"$prompt"
 
-	# Not exec: the transcript is sealed after the session, so this script outlives it. It is the
-	# container's PID 1, which the kernel delivers no signal to that it has no handler for, so a
-	# SIGTERM from the platform is passed on to the session. A trapped signal ends `wait` early
-	# while the session still runs, so it is waited for again until it is gone, and the signal
-	# trap names the attempt that is running now. The redirect adds no process, so the pid, the
-	# status and the signal forwarding are the session's own.
+	export CTX_SESSION="${session_dir##*/}"
 	"$@" >"$event_log" &
 	session_pid=$!
-	trap 'kill -TERM "$session_pid" 2>/dev/null || :' TERM INT HUP
+	trap terminate_sessions TERM INT HUP
+	trap seal_opened_sessions EXIT
 	# tail follows the capture from its first line, and once the session is gone it reads what the
 	# session wrote last and stops (--pid). The share is a network filesystem, where tail polls the
 	# file rather than being told it grew, so it looks every tenth of a second. omp writes the
 	# capture itself, so a summary that stops or falls behind costs job-log lines, never an event
 	# of the capture, and never holds up the session.
-	tail -n +1 -s 0.1 -f --pid="$session_pid" "$event_log" | summarize_events &
-	summary_pid=$!
-	session_status=0
-	wait "$session_pid" || session_status=$?
-	while kill -0 "$session_pid" 2>/dev/null; do
+	tail -n +1 -s 0.1 -f --pid="$session_pid" "$event_log" | summarize_events "$CTX_SESSION" &
+	running_summaries="${running_summaries-}
+$!"
+	running_sessions="${running_sessions-}
+$session_pid $session_dir"
+}
+
+wait_sessions() {
+	while read -r running_pid waiting_dir; do
+		[ -n "$running_pid" ] || continue
 		session_status=0
-		wait "$session_pid" || session_status=$?
-	done
-	# The summary's last lines, a call the session left open among them, reach the log before the
-	# runner's own line about how the session ended.
-	while kill -0 "$summary_pid" 2>/dev/null; do
+		wait "$running_pid" || session_status=$?
+		while kill -0 "$running_pid" 2>/dev/null; do
+			session_status=0
+			wait "$running_pid" || session_status=$?
+		done
+		printf '%s\n' "$session_status" >"$waiting_dir.status"
+		chmod 0644 "$waiting_dir.status"
+	done <<EOF
+${running_sessions-}
+EOF
+	while IFS= read -r summary_pid; do
+		[ -n "$summary_pid" ] || continue
 		wait "$summary_pid" || :
-	done
-	return "$session_status"
+		while kill -0 "$summary_pid" 2>/dev/null; do
+			wait "$summary_pid" || :
+		done
+	done <<EOF
+${running_summaries-}
+EOF
+	running_sessions=
+	running_summaries=
+}
+
+run_session() {
+	start_session "$session_dir" "$SESSION_MINUTES" "$prompt" && wait_sessions || return "$?"
+	return "$(cat "$session_dir.status")"
 }
 
 # Whether the session whose captured stdout is in $1 was stopped by a model refusal rather than by
@@ -1225,6 +1277,9 @@ last_answer_line() {
 # for a run that ended mid-tool-use, agent-session.ts:6561-6570) in a session omp reports as a
 # success, or one aborted with "Deadline exceeded" while the model answered, where omp exits 1.
 judge_session() {
+	session_dir="$1"
+	completion_line="$2"
+	status="$(cat "$session_dir.status")"
 	message="$(last_model_message "$session_dir.events.json")" || message=null
 	stop="$(printf '%s' "$message" | jq -r '.stopReason // ""')" || stop=
 	error="$(printf '%s' "$message" | jq -r '.errorMessage // ""')" || error=
@@ -1263,10 +1318,10 @@ judge_session() {
 		return
 		;;
 	esac
-	[ -n "$pass" ] || return 0
+	[ -n "$completion_line" ] || return 0
 	last_line="$(last_answer_line "$message")" || last_line=
-	if [ "$last_line" != "$(pass_complete_line "$pass")" ]; then
-		echo "run-cycle: the $pass maintenance pass ended without its completion report: its last message does not end with '$(pass_complete_line "$pass")'" >&2
+	if [ "$last_line" != "$completion_line" ]; then
+		echo "run-cycle: the $pass maintenance pass ended without its completion report: its last message does not end with '$completion_line'" >&2
 		status=1
 	fi
 }
@@ -1551,7 +1606,7 @@ read_marker_before
 status=0
 run_session || status=$?
 echo "run-cycle: the session exited with status $status; sealing $session_dir"
-judge_session
+judge_session "$session_dir" "${pass:+$(pass_complete_line "$pass")}"
 # The windows the first session was handed, passed now, before anything else can stop the cycle
 # and leave them waiting.
 if [ -n "$pass" ]; then
@@ -1650,7 +1705,7 @@ if [ -n "$retry_reason" ]; then
 		status=0
 		run_session || status=$?
 		echo "run-cycle: the second session exited with status $status; sealing $session_dir"
-		judge_session
+		judge_session "$session_dir" "${pass:+$(pass_complete_line "$pass")}"
 		if [ -n "$pass" ]; then
 			check_session_marker "after the second session"
 		else
@@ -1665,5 +1720,6 @@ fi
 if [ -n "$passed_unreadable" ] && [ "$status" -eq 0 ]; then
 	status=1
 fi
-# The EXIT trap seals the current attempt's transcript directory and moves its capture into it.
+seal_opened_sessions || status=1
+trap - EXIT
 exit "$status"

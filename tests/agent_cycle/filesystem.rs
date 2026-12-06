@@ -2585,10 +2585,16 @@ fn under_the_eligibility_rule_the_runner_needs_dispositions_for_the_kept_rows_al
 /// The session's user, `ctx-agent`, made for [`an_unreadable_window_fails_the_cycle_as_root`] and
 /// removed once the test is done with it. The test makes a system user, so it runs only on a
 /// machine made for it, and never beside a `ctx-agent` it did not make: it removes only its own.
-struct AgentUser;
+struct AgentUser {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
 
 impl AgentUser {
     fn make() -> Result<Self> {
+        static USER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = USER_LOCK
+            .lock()
+            .map_err(|_| anyhow::anyhow!("root test user lock was poisoned"))?;
         let set = |name: &str, value: &str| std::env::var(name).is_ok_and(|set| set == value);
         ensure!(
             set("CI", "true") || set("CTX_TEST_THROWAWAY_MACHINE", "1"),
@@ -2618,7 +2624,7 @@ impl AgentUser {
             .status()
             .context("running useradd")?;
         ensure!(status.success(), "useradd ctx-agent failed: {status}");
-        Ok(Self)
+        Ok(Self { _guard: guard })
     }
 }
 
@@ -2883,4 +2889,181 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
          fail naming it ({code:?}, sessions started: {started:?}): {said}"
     );
     Ok(())
+}
+
+fn parallel_session_fixture() -> Result<(PathBuf, std::process::Output, std::time::Duration)> {
+    let root = scratch("parallel-sessions")?;
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("setpriv"),
+        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+    )?;
+    write_executable(
+        &bin.join("omp"),
+        r#"#!/bin/sh
+printf '%s\n' "$CTX_SESSION" >> "$SESSION_TEST_ROOT/started"
+sleep 0.2
+printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$CTX_SESSION"
+case "$CTX_SESSION" in d2) exit 3 ;; esac
+"#,
+    )?;
+    let definitions = [
+        "start_session",
+        "wait_sessions",
+        "summarize_events",
+        "error_class_def",
+        "seal_session",
+        "terminate_sessions",
+        "seal_opened_sessions",
+    ]
+    .iter()
+    .map(|name| script_function(name))
+    .collect::<Result<Vec<_>>>()?
+    .join("\n");
+    let script = format!(
+        r#"set -eu
+{definitions}
+SESSION_MINUTES=50
+AGENT_USER=test-agent
+agent_group=0
+CTX_DATA_DIR="$SESSION_TEST_ROOT"
+runner_root="$SESSION_TEST_ROOT"
+CTX_MODEL=example/model
+running_sessions=
+running_summaries=
+opened_sessions=
+chown() {{ :; }}
+start_session "$SESSION_TEST_ROOT/d1" 25 p1
+start_session "$SESSION_TEST_ROOT/d2" 25 p2
+wait_sessions
+test -f "$SESSION_TEST_ROOT/d1.events.json"
+test -f "$SESSION_TEST_ROOT/d2.events.json"
+test -z "$running_sessions"
+"#
+    );
+    let start = std::time::Instant::now();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .env("SESSION_TEST_ROOT", &root)
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .output()?;
+    Ok((root, output, start.elapsed()))
+}
+
+#[test]
+fn the_runner_starts_two_sessions_at_once_and_waits_for_both() -> Result<()> {
+    let (root, output, elapsed) = parallel_session_fixture()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(root.join("d1.status"))?, "0\n");
+    assert_eq!(std::fs::read_to_string(root.join("d2.status"))?, "3\n");
+    for name in ["d1", "d2"] {
+        assert!(
+            std::fs::read_to_string(root.join(name).join("events.jsonl"))?.contains("message_end")
+        );
+        assert!(root.join(name).join(".started").is_file());
+    }
+    assert!(
+        elapsed < std::time::Duration::from_millis(390),
+        "the sessions ran one after the other: {elapsed:?}"
+    );
+    remove_scratch(&root)
+}
+
+#[test]
+fn each_session_names_itself_in_ctx_session_and_its_job_log_lines() -> Result<()> {
+    let (root, output, _) = parallel_session_fixture()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in ["d1", "d2"] {
+        let capture = std::fs::read_to_string(root.join(name).join("events.jsonl"))?;
+        assert!(
+            capture.contains(&format!("\"text\":\"{name}\"")),
+            "{capture}"
+        );
+        let summaries: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        assert!(
+            summaries
+                .iter()
+                .any(|line| line.get("session").and_then(serde_json::Value::as_str) == Some(name)),
+            "{summaries:?}"
+        );
+    }
+    remove_scratch(&root)
+}
+
+#[test]
+#[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+fn a_run_starts_beside_a_live_session_of_another_run_as_root() -> Result<()> {
+    let _user = AgentUser::make()?;
+    let rig = CycleRig::new("live-sibling")?;
+    rig.lock_home()?;
+    rig.lock_xdg()?;
+    rig.lock_share()?;
+    let sibling = rig.data.join("agent-sessions/other.c1");
+    std::fs::create_dir(&sibling)?;
+    ensure!(
+        Command::new("chown")
+            .arg("ctx-agent")
+            .arg(&sibling)
+            .status()?
+            .success(),
+        "chown sibling"
+    );
+    std::fs::write(sibling.join(".started"), "")?;
+    let finished = wrote(&[], answer("Finished.\nwindow-result {\"windows\":[]}"));
+    let omp = format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", finished.trim());
+    let ctx = "#!/bin/sh\nprintf '%s\\n' '{\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}'\n";
+    let output = rig.run_with_stand_ins(ctx, &omp)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(session_started(&rig, "ctx-agent-test-1"));
+    let agent_uid: u32 = String::from_utf8(
+        Command::new("id")
+            .args(["-u", "ctx-agent"])
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .parse()?;
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&sibling)?),
+        agent_uid
+    );
+    ensure!(
+        Command::new("touch")
+            .args(["-d", "2 hours ago"])
+            .arg(sibling.join(".started"))
+            .status()?
+            .success(),
+        "aging sibling stamp"
+    );
+    let output = rig.run_with_stand_ins(ctx, &omp)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&sibling)?),
+        0
+    );
+    rig.remove()
 }
