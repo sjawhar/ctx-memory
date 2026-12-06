@@ -139,6 +139,14 @@ Every source needs a unique `id` matching `[a-z0-9][a-z0-9_-]{0,62}` and a uniqu
 
 The `slack` kind calls Slack's Web API with one user OAuth credential, named `slack`. In Google Cloud `CTX_SECRET_SLACK` names its Secret Manager secret; on a machine outside, `CTX_CREDENTIAL_SLACK_FILE` names a file holding it and `CTX_CREDENTIAL_SLACK` carries the value. The value is the JSON `ctx slack login` writes, `{"kind": "app", "access", "refresh", "expires", "client_id", "token_url", "team_id", "user_id"}`: a rotating user token of the ctx-memory Slack app. A credential an earlier build wrote with the Claude Code Slack app, `{access, refresh, expires, client_id, token_url, resource}` with no `kind`, is still read, and still refreshed as below.
 
+### Slack Web API base address
+
+`CTX_SLACK_API_BASE` sets the Slack source's Web API base address for a fetch and a live resolve. `ctx` calls each method at `<base>/<method>`: `conversations.list`, `conversations.history`, `conversations.replies`, `conversations.info` and `users.info`. Use it for tests or staging runs. Leave it unset in production.
+
+The default is `https://slack.com/api` when the setting is unset, empty or whitespace-only. `ctx` removes surrounding whitespace and trailing `/` characters. A value that is not Unicode stops the Slack source before any network call, with an error naming `CTX_SLACK_API_BASE`.
+
+This setting does not change the sign-in addresses used by `ctx slack login` or the token refresh endpoint. A token refresh still posts to the stored credential's `token_url`.
+
 ### The ctx-memory Slack app
 
 ctx signs in with a Slack app of its own, which nobody else signs in with: an internal app of the workspace, created from [`slack/app-manifest.yaml`](../slack/app-manifest.yaml). It asks for five user scopes (`channels:history`, `channels:read`, `groups:history`, `groups:read`, `users:read`), has no bot user and no event subscriptions, and has token rotation on (`settings.token_rotation_enabled: true`). Slack's [Using token rotation](https://docs.slack.dev/authentication/using-token-rotation) says what that means: "With token rotation, it expires every 12 hours." Each refresh hands back a new refresh token, and "The previous token stops working as soon as it is redeemed"; "Refresh tokens are designed to be used once. After calling the `oauth.v2.access` API method, the refresh token you used is revoked after a short grace period." The access token in hand stays usable for a while: "Calling the `oauth.v2.access` API method will not immediately invalidate your existing access token." Rotation cannot be turned off once it is on.
