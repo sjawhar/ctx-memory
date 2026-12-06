@@ -71,6 +71,8 @@ pub(super) struct FakeGithub {
     pub(super) heads: RefCell<BTreeMap<String, Value>>,
     /// Errors the GraphQL API answers to every fact query, with no data, when set.
     pub(super) fact_errors: RefCell<Option<Value>>,
+    /// Whether the token lacks the check and status permissions.
+    pub(super) readiness_limited: bool,
 }
 
 impl FakeGithub {
@@ -260,6 +262,10 @@ impl GithubApi for FakeGithub {
         let sent = self.get_log.borrow().len();
         self.tokens_read_at.borrow_mut().push(sent);
         Ok(())
+    }
+
+    fn readiness_limited(&self, _installation: u64) -> bool {
+        self.readiness_limited
     }
 }
 

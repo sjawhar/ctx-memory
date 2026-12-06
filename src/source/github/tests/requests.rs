@@ -1111,6 +1111,39 @@ fn a_head_with_no_checks_is_ready_when_the_rules_require_none() -> Result<()> {
 }
 
 #[test]
+fn a_limited_token_cannot_tell_a_head_with_no_checks() -> Result<()> {
+    for limited in [false, true] {
+        let fake = FakeGithub {
+            readiness_limited: limited,
+            ..fake()
+        };
+        feed(&fake, vec![rest_pull(58)]);
+        let item = changed(
+            owner_pull(58),
+            "/baseRef/branchProtectionRule/requiredStatusCheckContexts",
+            json!([]),
+        )?;
+        let head = changed(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            "/commits/nodes/0/commit/statusCheckRollup",
+            Value::Null,
+        )?;
+        knows(&fake, 58, item, Some(head));
+        let outcome = run(&fake, &first_request()?, &ruled(60))?;
+        let warned = stream_warnings(&outcome)
+            .iter()
+            .any(|warning| warning.contains("1 item(s); reason=unread-required-statuses"));
+        assert_eq!(
+            (labelled(&outcome, "review-request").len(), warned),
+            if limited { (0, true) } else { (1, false) },
+            "{:?}",
+            outcome.warnings
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unread_item_rules_and_head_facts_are_counted_without_counting_ready_items() -> Result<()> {
     let head = || fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
     let cases = [
