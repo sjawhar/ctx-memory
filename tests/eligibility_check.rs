@@ -1,0 +1,506 @@
+//! C1's check: `ctx eligible --check` judges stored windows against the eligibility rule and a
+//! list of expectations, and `scripts/eligibility-check` runs it on a copy of a data directory.
+
+#[path = "support/mod.rs"]
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use anyhow::{Context as _, Result};
+use serde_json::{json, Value};
+
+const WINDOW: &str = "20261025T120000Z-0000";
+const PERSON_COMMENT: &str = "github:example-org/tasks#7/comment/11";
+const PLAIN_BOT_COMMENT: &str = "github:example-org/tasks#7/comment/13";
+const READY: &str = "github:example-org/tasks#58/review-request/1796534880";
+
+/// One message of the share's window: pointer, label, author, account kind, text, raw.
+type Message = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Value,
+);
+
+fn messages(with_ready: bool) -> Vec<Message> {
+    let mut messages = vec![
+        (
+            PERSON_COMMENT,
+            "comment",
+            "ada",
+            "User",
+            "looks fine",
+            json!({"author_type": "User"}),
+        ),
+        (
+            "github:example-org/tasks#7/comment/12",
+            "comment",
+            "example-reviewer[bot]",
+            "Bot",
+            "@example-person please take a look",
+            json!({"author_type": "Bot"}),
+        ),
+        (
+            PLAIN_BOT_COMMENT,
+            "comment",
+            "example-reviewer[bot]",
+            "Bot",
+            "lint passed",
+            json!({"author_type": "Bot"}),
+        ),
+        (
+            "github:example-org/tasks@d56570d",
+            "commit",
+            "ada",
+            "User",
+            "fix",
+            Value::Null,
+        ),
+    ];
+    if with_ready {
+        messages.push((
+            READY,
+            "review-request",
+            "example-implementer[bot]",
+            "Bot",
+            "Ready for @example-person's review",
+            json!({"kind": "ready", "actor": "example-implementer[bot]", "actor_type": "Bot",
+                "requested": "example-person", "as_code_owner": true, "head": null}),
+        ));
+    }
+    messages
+}
+
+/// A scratch share holding `WINDOW`, and a tree whose GitHub source names `example-person`.
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new(label: &str, with_ready: bool) -> Result<Self> {
+        let root = support::scratch(label)?;
+        let tree = root.join("tree");
+        std::fs::create_dir_all(&tree)?;
+        std::fs::write(tree.join("ctx.toml"), config())?;
+        let dir = root.join("share/windows").join(WINDOW);
+        std::fs::create_dir_all(&dir)?;
+        let end = "2026-10-25T12:00:00Z";
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({"version": 1, "window": WINDOW, "generated_at": end, "window_end": end,
+                "sources": {}, "warnings": [], "exit_status": "ok"})
+            .to_string(),
+        )?;
+        let mut records = Vec::new();
+        let mut new_messages = Vec::new();
+        for (minute, (pointer, label, author, _, text, raw)) in
+            messages(with_ready).into_iter().enumerate()
+        {
+            let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
+            let ts = format!("2026-10-25T11:{minute:02}:00Z");
+            records.push(
+                json!({"source": "github", "record": {"pointer": pointer, "stream": stream,
+                    "ts": ts, "label": label, "author": author, "text": text, "raw": raw}})
+                .to_string(),
+            );
+            new_messages.push(json!({"pointer": pointer, "label": label, "ts": ts,
+                "author": author, "is_reply": false, "thread": null, "excerpt": text,
+                "matches": []}));
+        }
+        std::fs::write(dir.join("records.jsonl"), records.join("\n") + "\n")?;
+        std::fs::write(dir.join("rendered.md"), "# window\n")?;
+        std::fs::write(
+            dir.join("delta.json"),
+            json!({"version": 1, "window": WINDOW, "window_end": end, "generated_at": end,
+                "previous_window": null, "new_messages": new_messages, "unreviewed": [],
+                "closed_since_previous": [], "opened_since_previous": []})
+            .to_string(),
+        )?;
+        Ok(Self { root })
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.root.join(relative)
+    }
+
+    fn write(&self, name: &str, text: &str) -> Result<PathBuf> {
+        let path = self.root.join(name);
+        std::fs::write(&path, text)?;
+        Ok(path)
+    }
+
+    /// `ctx eligible --from WINDOW --check` and `arguments` on the share itself.
+    fn check(&self, arguments: &[&str]) -> Result<Output> {
+        Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(self.path("tree"))
+            .args(["eligible", "--from", WINDOW, "--check"])
+            .args(arguments)
+            .env("CTX_DATA_DIR", self.path("share"))
+            .env("CTX_STATE_DIR", self.path("state"))
+            .env_remove("CTX_EXCLUDE")
+            .output()
+            .context("running ctx eligible --check")
+    }
+
+    /// `scripts/eligibility-check` on the share, with `CTX_BIN` and `arguments` after the
+    /// required ones, and `path` as `PATH` when given.
+    fn driver(&self, ctx_bin: &Path, arguments: &[&str], path: Option<&Path>) -> Result<Output> {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/eligibility-check");
+        let mut command = Command::new(script);
+        command
+            .arg("--share")
+            .arg(self.path("share"))
+            .args(["--from", WINDOW])
+            .arg("--tree")
+            .arg(self.path("tree"))
+            .arg("--config")
+            .arg(self.path("tree/ctx.toml"))
+            .arg("--work")
+            .arg(self.path("work"))
+            .arg("--out")
+            .arg(self.path("out"))
+            .args(arguments)
+            .env("CTX_BIN", ctx_bin)
+            .env_remove("CTX_EXCLUDE");
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        command
+            .output()
+            .context("running scripts/eligibility-check")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn config() -> &'static str {
+    "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n"
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A stand-in for `ctx` that logs each call's arguments to `log`, answers `fetch` with
+/// `fetch_script` (a shell snippet that sees the call count in `$n`), and runs the real binary
+/// for anything else.
+fn fake_ctx(dir: &Path, log: &Path, fetch_script: &str) -> Result<PathBuf> {
+    let path = dir.join("fake-ctx");
+    let real = env!("CARGO_BIN_EXE_ctx");
+    let log = log.display();
+    support::write_executable(
+        &path,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \" $* \" in\n*' fetch '*)\n  n=$(grep -c ' fetch ' '{log}')\n{fetch_script}\n  exit 0 ;;\nesac\nexec '{real}' \"$@\"\n"
+        ),
+    )?;
+    Ok(path)
+}
+
+/// The calls the fake `ctx` logged, none when it was never run.
+fn logged(log: &Path) -> Result<Vec<String>> {
+    let text = match std::fs::read_to_string(log) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", log.display())),
+    };
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+const REQUEST_LINE: &str = r#"{"event":"review-request","item":"github:example-org/tasks#58","to":"person","verdict":"ready","why":"ready"}"#;
+
+#[test]
+fn the_check_passes_when_every_expectation_holds() -> Result<()> {
+    let fixture = Fixture::new("check-passes", true)?;
+    let kept = fixture.write("kept.txt", &format!("{PERSON_COMMENT}\n"))?;
+    let ready = fixture.write("ready.txt", "github:example-org/tasks#58\n")?;
+    let output = fixture.check(&[
+        "--expect-kept",
+        &kept.display().to_string(),
+        "--expect-ready",
+        &ready.display().to_string(),
+    ])?;
+    let printed = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    for check in [
+        "no-commit-kept",
+        "bots-kept-only-for-the-person",
+        "mentions-kept",
+        "expected-kept",
+        "expected-ready",
+        "requests-not-stored",
+    ] {
+        assert!(
+            printed
+                .lines()
+                .any(|line| line == format!("{check}: passed")),
+            "{printed}"
+        );
+    }
+    for login in ["ada", "example-reviewer", "example-implementer"] {
+        assert!(!printed.contains(login), "{printed}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wrongly_dropped_expected_pointer_fails_the_check() -> Result<()> {
+    let fixture = Fixture::new("check-dropped", true)?;
+    let kept = fixture.write("kept.txt", &format!("{PLAIN_BOT_COMMENT}\n"))?;
+    let output = fixture.check(&["--expect-kept", &kept.display().to_string()])?;
+    let printed = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(
+        printed.contains(&format!("wrongly dropped {PLAIN_BOT_COMMENT}")),
+        "{printed}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_ready_change_fails_the_check() -> Result<()> {
+    let fixture = Fixture::new("check-not-ready", false)?;
+    let ready = fixture.write("ready.txt", "github:example-org/tasks#58\n")?;
+    let output = fixture.check(&["--expect-ready", &ready.display().to_string()])?;
+    let printed = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(
+        printed.contains("wrongly dropped github:example-org/tasks#58 (no request logged)"),
+        "{printed}"
+    );
+    Ok(())
+}
+
+#[test]
+fn check_flags_keep_the_command_local() -> Result<()> {
+    let parsed = ctx_memory::cli::parse_argv(&[
+        "eligible".to_owned(),
+        "--from".to_owned(),
+        "x".to_owned(),
+        "--check".to_owned(),
+    ])
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert_eq!(parsed.command.remote(), ctx_memory::cli::Remote::Local);
+    let plain =
+        ctx_memory::cli::parse_argv(&["eligible".to_owned(), "--from".to_owned(), "x".to_owned()])
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert_eq!(plain.command.remote(), ctx_memory::cli::Remote::Forward);
+
+    let tree = support::fixture_tree("check-remote")?;
+    let server = support::Server::start(&tree, &[])?;
+    let reply = server.command(&["eligible", "--from", "x", "--check"])?;
+    drop(server);
+    support::remove_fixture(&tree)?;
+    assert_eq!(reply.status, 400, "unexpected body: {}", reply.body);
+    assert!(
+        reply.text("error")?.contains("is not a remote command"),
+        "{}",
+        reply.body
+    );
+    Ok(())
+}
+
+#[test]
+fn the_driver_links_windows_and_leaves_the_share_unchanged() -> Result<()> {
+    let fixture = Fixture::new("driver-links", true)?;
+    let records = fixture
+        .path("share/windows")
+        .join(WINDOW)
+        .join("records.jsonl");
+    let before = std::fs::read(&records)?;
+    let output = fixture.driver(Path::new(env!("CARGO_BIN_EXE_ctx")), &["--no-fill"], None)?;
+    let printed = stdout(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{printed}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let linked = fixture.path("work/data/windows").join(WINDOW);
+    assert!(
+        std::fs::symlink_metadata(&linked).is_ok_and(|meta| meta.is_dir()),
+        "the window is a real directory"
+    );
+    assert_eq!(
+        std::fs::read_link(linked.join("records.jsonl"))?,
+        records,
+        "each file links the share's"
+    );
+    assert_eq!(std::fs::read(&records)?, before);
+    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+    assert!(printed.contains(&report), "{printed}");
+    assert!(
+        printed
+            .trim_end()
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with("work used: ")),
+        "{printed}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_fill_runs_watch_waiting_then_until_the_budget_warning_stops() -> Result<()> {
+    let fixture = Fixture::new("driver-fill", true)?;
+    let log = fixture.path("calls.log");
+    let ctx = fake_ctx(
+        &fixture.root,
+        &log,
+        &format!(
+            "  if [ \"$n\" -le 2 ]; then echo 'github:example-org/tasks: the run'\"'\"'s GraphQL fact budget ran out; 2 item(s) wait in the watch list for the next fetch' >&2; echo '{REQUEST_LINE}' >&2; fi"
+        ),
+    )?;
+    let output = fixture.driver(&ctx, &[], None)?;
+    let calls = logged(&log)?;
+    let fetches: Vec<&String> = calls
+        .iter()
+        .filter(|call| call.contains(" fetch "))
+        .collect();
+    assert_eq!(fetches.len(), 3, "{calls:?}");
+    assert!(
+        fetches
+            .first()
+            .is_some_and(|call| call.ends_with("fetch --source github --watch-waiting")),
+        "{calls:?}"
+    );
+    assert!(
+        fetches
+            .iter()
+            .skip(1)
+            .all(|call| call.ends_with("fetch --source github")),
+        "{calls:?}"
+    );
+    let requests = std::fs::read_to_string(fixture.path("out/requests.jsonl"))?;
+    assert_eq!(requests.lines().count(), 2, "{requests}");
+    assert!(
+        calls.iter().any(|call| call.contains("--requests")),
+        "{calls:?}"
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    Ok(())
+}
+
+#[test]
+fn the_negative_seed_writes_only_the_listed_items() -> Result<()> {
+    let fixture = Fixture::new("driver-seed", true)?;
+    let seed = fixture.write(
+        "seed.txt",
+        "github:example-org/tasks#58\ngithub:example-org/other#3\n",
+    )?;
+    let log = fixture.path("calls.log");
+    let aside = fixture.path("watch-aside.json");
+    let watch = fixture.path("work/data/sources/github/watch.json");
+    let ctx = fake_ctx(
+        &fixture.root,
+        &log,
+        &format!(
+            "  if [ \"$n\" -eq 1 ]; then cat '{}' > '{}'; echo '{REQUEST_LINE}' >&2; fi",
+            watch.display(),
+            aside.display()
+        ),
+    )?;
+    let output = fixture.driver(&ctx, &["--seed", &seed.display().to_string()], None)?;
+    let calls = logged(&log)?;
+    let copied: Value = serde_json::from_str(&std::fs::read_to_string(&aside)?)?;
+    assert_eq!(
+        copied,
+        json!({"version": 1, "items": {
+            "github:example-org/other": [3],
+            "github:example-org/tasks": [58],
+        }})
+    );
+    let first = calls
+        .iter()
+        .find(|call| call.contains(" fetch "))
+        .context("a fetch ran")?;
+    assert!(first.ends_with("fetch --source github"), "{calls:?}");
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    Ok(())
+}
+
+#[test]
+fn an_unanswered_fact_query_makes_the_fill_unknown() -> Result<()> {
+    let fixture = Fixture::new("driver-unknown", true)?;
+    let log = fixture.path("calls.log");
+    let ctx = fake_ctx(
+        &fixture.root,
+        &log,
+        "  echo \"github:example-org/tasks: GitHub's GraphQL API did not answer the facts of 1 item(s); they wait in the watch list for the next fetch\" >&2",
+    )?;
+    let output = fixture.driver(&ctx, &[], None)?;
+    let printed = stdout(&output);
+    let calls = logged(&log)?;
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    assert!(
+        printed.lines().any(|line| line.starts_with("UNKNOWN: ")),
+        "{printed}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.contains(" eligible ")),
+        "{calls:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_driver_prints_each_phase_with_its_time() -> Result<()> {
+    let fixture = Fixture::new("driver-phases", true)?;
+    let output = fixture.driver(Path::new(env!("CARGO_BIN_EXE_ctx")), &["--no-fill"], None)?;
+    let printed = stdout(&output);
+    for phase in ["link", "fill", "check"] {
+        for event in ["started", "finished"] {
+            let prefix = format!("eligibility-check: {phase} {event} ");
+            let line = printed
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .with_context(|| format!("no {phase} {event} line: {printed}"))?;
+            let time = line.trim_start_matches(&prefix);
+            anyhow::ensure!(
+                time.len() == 20
+                    && time.ends_with('Z')
+                    && chrono::DateTime::parse_from_rfc3339(time).is_ok(),
+                "{line}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_driver_runs_with_only_bash_and_coreutils() -> Result<()> {
+    let fixture = Fixture::new("driver-path", true)?;
+    let bin = fixture.path("bin");
+    std::fs::create_dir_all(&bin)?;
+    for tool in [
+        "bash", "env", "cp", "ln", "mkdir", "du", "cat", "sort", "rm",
+    ] {
+        let found = Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()?;
+        let path = String::from_utf8_lossy(&found.stdout).trim().to_owned();
+        anyhow::ensure!(!path.is_empty(), "{tool} is not installed");
+        std::os::unix::fs::symlink(&path, bin.join(tool))?;
+    }
+    let output = fixture.driver(
+        Path::new(env!("CARGO_BIN_EXE_ctx")),
+        &["--no-fill"],
+        Some(&bin),
+    )?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}

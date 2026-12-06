@@ -23,6 +23,7 @@ use crate::atomic::write_replace;
 use crate::config::DataDir;
 use crate::context::Context;
 use crate::delta::{self, Delta, NewMessage, ANSWER_DELTA_BYTES};
+use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::output::printable;
 use crate::source::slack::{slack_schemes, Mentions};
@@ -261,6 +262,8 @@ fn refused(why: String) -> anyhow::Error {
 /// What one answer is held to, and the names it serves Slack mentions with.
 struct Serving<'a> {
     exclusion: &'a Exclusion,
+    /// The eligibility rule, which leaves out what it refuses in windows already fetched.
+    eligibility: &'a Eligibility,
     /// The most bytes its delta and its window list take ([`ANSWER_DELTA_BYTES`]).
     budget: usize,
     /// The most new messages it lists: the tree's `[ingest] page_messages`.
@@ -275,6 +278,7 @@ fn serving<T>(
 ) -> Result<T> {
     let data = context.data()?;
     let exclusion = Exclusion::configured(&context.config)?;
+    let eligibility = Eligibility::configured(&context.config)?;
     let page_messages = context.config.ingest.page_messages;
     let schemes = slack_schemes(&context.config.sources)?;
     if schemes.is_empty() {
@@ -282,6 +286,7 @@ fn serving<T>(
             data,
             &Serving {
                 exclusion: &exclusion,
+                eligibility: &eligibility,
                 budget: ANSWER_DELTA_BYTES,
                 page_messages,
                 mentions: None,
@@ -294,6 +299,7 @@ fn serving<T>(
         data,
         &Serving {
             exclusion: &exclusion,
+            eligibility: &eligibility,
             budget: ANSWER_DELTA_BYTES,
             page_messages,
             mentions: Some(&mentions),
@@ -433,8 +439,9 @@ fn page_in(
         }
     };
     // The message the page ends with, among every new message of the window: the session names
-    // it as `ctx pending` listed it, and an exclusion added since may leave it out now.
-    let every = delta::read(&oldest, &Exclusion::default())?;
+    // it as `ctx pending` listed it, and an exclusion added since, or the eligibility rule, may
+    // leave it out now.
+    let every = delta::read(&oldest, &Exclusion::default(), &Eligibility::off())?;
     let end_message = every
         .as_ref()
         .and_then(|delta| {
@@ -467,8 +474,8 @@ fn page_in(
     }
     // Where it falls among the messages the tree does not exclude now, which is how the answers
     // count them.
-    let mut kept =
-        delta::read(&oldest, serving.exclusion)?.map_or_default(|delta| delta.new_messages);
+    let mut kept = delta::read(&oldest, serving.exclusion, serving.eligibility)?
+        .map_or_default(|delta| delta.new_messages);
     delta::oldest_first(&mut kept);
     let worked_through = end_message.holds(&kept);
     let listed = answer(data, vec![oldest], serving, recorded.as_ref())?;
@@ -610,7 +617,7 @@ fn unworked(
     page: Option<&Page>,
 ) -> Result<Unworked> {
     let manifest = window.manifest()?;
-    let mut delta = delta::read(window, serving.exclusion)?;
+    let mut delta = delta::read(window, serving.exclusion, serving.eligibility)?;
     let new_messages = delta.as_ref().map_or(0, |delta| delta.new_messages.len());
     let mut worked = 0;
     if let Some(delta) = delta.as_mut() {
@@ -981,8 +988,11 @@ mod tests {
     };
     use crate::config::{DataDir, DEFAULT_PAGE_MESSAGES};
     use crate::delta::Delta;
+    use crate::eligibility::Eligibility;
     use crate::exclude::Exclusion;
     use crate::windows::{Manifest, Status};
+
+    static OFF: Eligibility = Eligibility::off();
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -1070,6 +1080,7 @@ mod tests {
     fn paged(exclusion: &Exclusion, page_messages: usize) -> Serving<'_> {
         Serving {
             exclusion,
+            eligibility: &OFF,
             budget: usize::MAX,
             page_messages,
             mentions: None,
@@ -1584,3 +1595,6 @@ mod tests {
 
 #[cfg(test)]
 mod pending_size;
+
+#[cfg(test)]
+mod eligible_tests;

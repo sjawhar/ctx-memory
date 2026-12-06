@@ -1,0 +1,591 @@
+//! C1's named checks: `ctx eligible --check` judges the rows of the selected windows against the
+//! rule's own promises and a list of expectations, and prints a report that names no author, no
+//! title and no text, so it may go to a job log.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+use super::report::{rows, write_rows, MessageReport, Selection};
+use super::{AuthorKind, Eligibility, People, Reason};
+use crate::context::Context;
+use crate::record::Record;
+use crate::windows::{self, Window};
+
+/// The checks, in the order the report prints them.
+const CHECKS: [&str; 6] = [
+    "no-commit-kept",
+    "bots-kept-only-for-the-person",
+    "mentions-kept",
+    "expected-kept",
+    "expected-ready",
+    "requests-not-stored",
+];
+
+/// One review-request line the fill's fetches logged.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RequestLine {
+    pub item: String,
+    pub to: String,
+    pub verdict: String,
+    pub why: String,
+}
+
+/// What the caller expects of the windows.
+#[derive(Debug, Default)]
+pub struct Expectations {
+    /// Pointers that must be kept.
+    pub kept: Vec<String>,
+    /// Items (`github:<o>/<r>#<n>`) that must have a kept ready review-request record.
+    pub ready: Vec<String>,
+    /// The fill's review-request lines, when a fill ran.
+    pub requests: Option<Vec<RequestLine>>,
+}
+
+/// One row of a window with the record it judges.
+#[derive(Debug)]
+pub struct Row {
+    pub window: String,
+    pub report: MessageReport,
+    pub record: Record,
+}
+
+/// How the check ended.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Passed,
+    Failed,
+    /// What could not be read, so nothing was judged.
+    Unknown(String),
+}
+
+/// One check's finding.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub check: &'static str,
+    pub text: String,
+}
+
+/// The checks run, their findings, the counts, and the outcome.
+#[derive(Debug, Serialize)]
+pub struct CheckReport {
+    pub checks: Vec<&'static str>,
+    pub findings: Vec<Finding>,
+    pub counts: BTreeMap<String, usize>,
+    pub outcome: Outcome,
+}
+
+impl CheckReport {
+    fn unknown(what: String) -> Self {
+        Self {
+            checks: CHECKS.to_vec(),
+            findings: Vec::new(),
+            counts: BTreeMap::new(),
+            outcome: Outcome::Unknown(what),
+        }
+    }
+}
+
+/// Whether `text` names `person` as `@login`: an occurrence no `[a-z0-9_.-]` stands before and
+/// no `[a-z0-9-]` follows, compared without case. A second reading of the rule's own pattern, so
+/// a fault in that pattern shows here.
+#[must_use]
+pub fn mentions_person(text: &str, person: &str) -> bool {
+    let text = text.to_lowercase();
+    let needle = format!("@{}", person.to_lowercase());
+    text.match_indices(&needle).any(|(start, _)| {
+        let before = text.get(..start).and_then(|head| head.chars().next_back());
+        let after = text
+            .get(start + needle.len()..)
+            .and_then(|tail| tail.chars().next());
+        before.is_none_or(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c)))
+            && after.is_none_or(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+    })
+}
+
+/// Judges `rows` against the rule's promises and `expectations`.
+#[must_use]
+pub fn judge(rows: &[Row], people: &People, expectations: &Expectations) -> CheckReport {
+    if rows.is_empty() {
+        return CheckReport::unknown("the selected windows hold no new message".to_owned());
+    }
+    if expectations
+        .requests
+        .as_ref()
+        .is_some_and(std::vec::Vec::is_empty)
+    {
+        return CheckReport::unknown("the review-request log holds no line".to_owned());
+    }
+    let last_person_line: BTreeMap<&str, &RequestLine> = expectations
+        .requests
+        .iter()
+        .flatten()
+        .filter(|line| line.to == "person")
+        .map(|line| (line.item.as_str(), line))
+        .collect();
+    let mut findings = kept_row_findings(rows);
+    findings.extend(mention_findings(rows, people));
+    findings.extend(expectation_findings(rows, expectations, &last_person_line));
+    findings.extend(request_findings(rows, &last_person_line));
+    let outcome = if findings.is_empty() {
+        Outcome::Passed
+    } else {
+        Outcome::Failed
+    };
+    CheckReport {
+        checks: CHECKS.to_vec(),
+        findings,
+        counts: counts(rows, expectations.requests.as_deref().unwrap_or_default()),
+        outcome,
+    }
+}
+
+fn is_kept(row: &Row) -> bool {
+    row.report.verdict == "kept"
+}
+
+/// `no-commit-kept` and `bots-kept-only-for-the-person`.
+fn kept_row_findings(rows: &[Row]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for row in rows.iter().filter(|row| is_kept(row)) {
+        if row.report.reason == Reason::Commit {
+            findings.push(Finding {
+                check: "no-commit-kept",
+                text: format!("kept {}", row.report.pointer),
+            });
+        }
+        if matches!(row.report.author_kind, AuthorKind::Bot | AuthorKind::Agent)
+            && !matches!(
+                row.report.reason,
+                Reason::NamesPerson
+                    | Reason::Assigned
+                    | Reason::ReviewRequestByName
+                    | Reason::ReviewRequestReady
+            )
+        {
+            findings.push(Finding {
+                check: "bots-kept-only-for-the-person",
+                text: format!(
+                    "kept {} as {}",
+                    row.report.pointer,
+                    row.report.reason.name()
+                ),
+            });
+        }
+    }
+    findings
+}
+
+/// `mentions-kept`: every GitHub row a `[bot]` wrote that names the person is kept.
+fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
+    rows.iter()
+        .filter(|row| {
+            let by_bot = row
+                .report
+                .author
+                .as_deref()
+                .is_some_and(|author| author.to_ascii_lowercase().ends_with("[bot]"));
+            let mentioned = mentions_person(&row.record.text, people.person())
+                || row
+                    .record
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| mentions_person(title, people.person()));
+            row.report.pointer.starts_with("github:")
+                && by_bot
+                && mentioned
+                && row.report.verdict != "kept"
+        })
+        .map(|row| Finding {
+            check: "mentions-kept",
+            text: format!("dropped {}", row.report.pointer),
+        })
+        .collect()
+}
+
+/// `expected-kept` and `expected-ready`.
+fn expectation_findings(
+    rows: &[Row],
+    expectations: &Expectations,
+    last_person_line: &BTreeMap<&str, &RequestLine>,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for pointer in &expectations.kept {
+        if !rows
+            .iter()
+            .filter(|row| is_kept(row))
+            .any(|row| row.report.pointer == *pointer)
+        {
+            findings.push(Finding {
+                check: "expected-kept",
+                text: format!("wrongly dropped {pointer}"),
+            });
+        }
+    }
+    for item in &expectations.ready {
+        let prefix = format!("{item}/review-request/");
+        if !rows.iter().filter(|row| is_kept(row)).any(|row| {
+            row.report.reason == Reason::ReviewRequestReady
+                && row.report.pointer.starts_with(&prefix)
+        }) {
+            let why = last_person_line
+                .get(item.as_str())
+                .map_or("no request logged", |line| line.why.as_str());
+            findings.push(Finding {
+                check: "expected-ready",
+                text: format!("wrongly dropped {item} ({why})"),
+            });
+        }
+    }
+    findings
+}
+
+/// `requests-not-stored`: no item whose last request line to the person says it waits, or
+/// never needs the person, has a kept ready record.
+fn request_findings(rows: &[Row], last_person_line: &BTreeMap<&str, &RequestLine>) -> Vec<Finding> {
+    rows.iter()
+        .filter(|row| is_kept(row))
+        .filter(|row| row.report.reason == Reason::ReviewRequestReady)
+        .filter_map(|row| {
+            let (item, _) = row.report.pointer.split_once("/review-request/")?;
+            let line = last_person_line
+                .get(item)
+                .filter(|line| matches!(line.verdict.as_str(), "waiting" | "not-eligible"))?;
+            Some(Finding {
+                check: "requests-not-stored",
+                text: format!(
+                    "stored {} though its request was {} ({})",
+                    row.report.pointer, line.verdict, line.why
+                ),
+            })
+        })
+        .collect()
+}
+
+fn counts(rows: &[Row], requests: &[RequestLine]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    let mut count = |key: String| *counts.entry(key).or_insert(0) += 1;
+    for row in rows {
+        count(format!("rows verdict {}", row.report.verdict));
+        count(format!("rows reason {}", row.report.reason.name()));
+        count(format!(
+            "rows author-kind {}",
+            row.report.author_kind.name()
+        ));
+    }
+    for line in requests {
+        count(format!("requests to {}", line.to));
+        count(format!("requests verdict {}", line.verdict));
+        count(format!("requests why {}", line.why));
+    }
+    counts
+}
+
+/// Runs the checks over the windows `selection` names, from `--from` through `--until`, under
+/// the tree's rule; writes every row to `rows_out` when given.
+///
+/// # Errors
+///
+/// Returns an error when the tree configures no person, a selected window cannot be read, or
+/// the rows file cannot be written.
+pub fn check(
+    context: &Context,
+    selection: &Selection,
+    expectations: &Expectations,
+    rows_out: Option<&Path>,
+) -> Result<CheckReport> {
+    let eligibility = Eligibility::configured(&context.config)?;
+    let people = person(context)?;
+    let data = context.data()?;
+    let selected: Vec<Window> = windows::after(&data.windows(), None)?
+        .into_iter()
+        .filter(|window| {
+            selection
+                .from
+                .as_ref()
+                .is_none_or(|from| window.id >= *from)
+                && selection
+                    .until
+                    .as_ref()
+                    .is_none_or(|until| window.id <= *until)
+        })
+        .collect();
+    if selected.is_empty() {
+        return Ok(CheckReport::unknown(
+            "no window at or after --from".to_owned(),
+        ));
+    }
+    let mut all = Vec::new();
+    let mut written = Vec::new();
+    for window in &selected {
+        let records: BTreeMap<String, Record> = window
+            .records()?
+            .into_iter()
+            .map(|sourced| (sourced.record.pointer.clone(), sourced.record))
+            .collect();
+        let judged = rows(context, window, &eligibility)?;
+        write_rows(&mut written, window.id.as_str(), &judged)?;
+        for report in judged {
+            let record = records
+                .get(&report.pointer)
+                .cloned()
+                .unwrap_or_else(|| placeholder(&report));
+            all.push(Row {
+                window: window.id.to_string(),
+                report,
+                record,
+            });
+        }
+    }
+    if let Some(path) = rows_out {
+        std::fs::write(path, &written).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(judge(&all, &people, expectations))
+}
+
+/// The person of the one GitHub source that names a `person_login`.
+fn person(context: &Context) -> Result<People> {
+    let mut named = context
+        .config
+        .sources
+        .iter()
+        .filter(|source| source.kind == "github")
+        .filter_map(|source| {
+            source
+                .settings
+                .get("person_login")
+                .and_then(|value| value.as_str())
+        });
+    match (named.next(), named.next()) {
+        (Some(person), None) => People::new(person, &[]),
+        _ => bail!("ctx eligible --check needs exactly one github source with person_login"),
+    }
+}
+
+/// A record for a message its window's records do not hold, so a row is still judged.
+fn placeholder(report: &MessageReport) -> Record {
+    Record {
+        pointer: report.pointer.clone(),
+        stream: String::new(),
+        ts: report.ts,
+        label: report.label.clone(),
+        author: report.author.clone(),
+        author_id: None,
+        thread: None,
+        title: None,
+        url: None,
+        text: String::new(),
+        aliases: Vec::new(),
+        context: false,
+        raw: serde_json::Value::Null,
+    }
+}
+
+/// The lines of a list file: one entry a line, blank lines left out.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read.
+pub fn read_list(path: &Path) -> Result<Vec<String>> {
+    Ok(std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The review-request lines of a log file, in its order.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read or a line is not a review-request line.
+pub fn read_requests(path: &Path) -> Result<Vec<RequestLine>> {
+    read_list(path)?
+        .iter()
+        .enumerate()
+        .map(|(number, line)| {
+            serde_json::from_str(line)
+                .map_err(|error| anyhow!("{} line {}: {error}", path.display(), number + 1))
+        })
+        .collect()
+}
+
+/// The report: `UNKNOWN: <what>` first when nothing could be judged, then each check with
+/// `passed` or `failed` and its findings, then the counts.
+///
+/// # Errors
+///
+/// Returns an error when `out` refuses a line.
+pub fn print_check(report: &CheckReport, out: &mut dyn Write) -> std::io::Result<()> {
+    if let Outcome::Unknown(what) = &report.outcome {
+        writeln!(out, "UNKNOWN: {what}")?;
+        return Ok(());
+    }
+    for check in &report.checks {
+        let found: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.check == *check)
+            .collect();
+        if found.is_empty() {
+            writeln!(out, "{check}: passed")?;
+        } else {
+            writeln!(out, "{check}: failed")?;
+            for finding in found {
+                writeln!(out, "  {}", finding.text)?;
+            }
+        }
+    }
+    writeln!(out, "counts:")?;
+    for (key, count) in &report.counts {
+        writeln!(out, "  {key}: {count}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use chrono::{DateTime, Utc};
+    use serde_json::Value;
+
+    use super::{judge, mentions_person, Expectations, Outcome, RequestLine, Row};
+    use crate::eligibility::report::MessageReport;
+    use crate::eligibility::{AuthorKind, People, Reason};
+    use crate::record::Record;
+
+    fn row(pointer: &str, author: &str, text: &str, verdict: &'static str, reason: Reason) -> Row {
+        let kind = if author.ends_with("[bot]") {
+            AuthorKind::Bot
+        } else {
+            AuthorKind::Person
+        };
+        Row {
+            window: "20261025T120000Z-0000".to_owned(),
+            report: MessageReport {
+                pointer: pointer.to_owned(),
+                ts: DateTime::<Utc>::UNIX_EPOCH,
+                verdict,
+                reason,
+                author: Some(author.to_owned()),
+                author_kind: kind,
+                label: None,
+            },
+            record: Record {
+                pointer: pointer.to_owned(),
+                stream: String::new(),
+                ts: DateTime::<Utc>::UNIX_EPOCH,
+                label: None,
+                author: Some(author.to_owned()),
+                author_id: None,
+                thread: None,
+                title: None,
+                url: None,
+                text: text.to_owned(),
+                aliases: Vec::new(),
+                context: false,
+                raw: Value::Null,
+            },
+        }
+    }
+
+    fn people() -> Result<People> {
+        People::new("example-person", &[])
+    }
+
+    #[test]
+    fn mentions_person_takes_only_a_whole_login() {
+        assert!(mentions_person("@Example-Person, please", "example-person"));
+        assert!(mentions_person("(@example-person)", "example-person"));
+        for text in [
+            "@example-person-agent",
+            "x@example-person.com",
+            "example-person",
+        ] {
+            assert!(!mentions_person(text, "example-person"), "{text}");
+        }
+    }
+
+    #[test]
+    fn judge_finds_a_dropped_mention() -> Result<()> {
+        let rows = [
+            row(
+                "github:example-org/tasks#7/comment/11",
+                "ada",
+                "fine",
+                "kept",
+                Reason::Person,
+            ),
+            row(
+                "github:example-org/tasks#7/comment/12",
+                "example-reviewer[bot]",
+                "@example-person please look",
+                "dropped",
+                Reason::Bot,
+            ),
+        ];
+        let report = judge(&rows, &people()?, &Expectations::default());
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.check == "mentions-kept"
+                && finding.text == "dropped github:example-org/tasks#7/comment/12"));
+        Ok(())
+    }
+
+    #[test]
+    fn judge_finds_a_ready_record_for_a_waiting_request() -> Result<()> {
+        let rows = [row(
+            "github:example-org/tasks#60/review-request/1796534880",
+            "example-implementer[bot]",
+            "Ready",
+            "kept",
+            Reason::ReviewRequestReady,
+        )];
+        let expectations = Expectations {
+            requests: Some(vec![RequestLine {
+                item: "github:example-org/tasks#60".to_owned(),
+                to: "person".to_owned(),
+                verdict: "waiting".to_owned(),
+                why: "unreviewed-head".to_owned(),
+            }]),
+            ..Expectations::default()
+        };
+        let report = judge(&rows, &people()?, &expectations);
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.check == "requests-not-stored"));
+        Ok(())
+    }
+
+    #[test]
+    fn judge_is_unknown_with_no_rows() -> Result<()> {
+        let report = judge(&[], &people()?, &Expectations::default());
+        assert!(matches!(report.outcome, Outcome::Unknown(_)));
+        let rows = [row(
+            "github:example-org/tasks#7/comment/11",
+            "ada",
+            "fine",
+            "kept",
+            Reason::Person,
+        )];
+        let empty_log = Expectations {
+            requests: Some(Vec::new()),
+            ..Expectations::default()
+        };
+        assert!(matches!(
+            judge(&rows, &people()?, &empty_log).outcome,
+            Outcome::Unknown(_)
+        ));
+        Ok(())
+    }
+}

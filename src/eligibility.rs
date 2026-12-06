@@ -1,0 +1,509 @@
+//! The eligibility rule: which stored messages the graph reads.
+//!
+//! A tree whose GitHub source names a `person_login` reads people's GitHub discussion and what
+//! needs that person, and not the traffic of agents and bots: their comments and reviews, and
+//! every commit. The rule judges one stored record at a time from what the record carries — its
+//! pointer, label, author, text, title, and the facts the source keeps in `raw` — so a window
+//! fetched before the rule existed is judged the way a new one is. The fetch applies it before
+//! it writes a window, and `ctx pending` and `ctx delta` apply it when they read a stored one.
+//!
+//! A Gmail source with `github_notification_rule = "eligible-only"` judges GitHub's notification
+//! mail by its `X-GitHub-Reason` and `X-GitHub-Sender` headers against the same person; any
+//! other mail is not ruled.
+//!
+//! Without a `person_login` the rule is off and every message is kept.
+
+pub mod check;
+pub mod report;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use anyhow::{anyhow, bail, Context as _, Result};
+use regex::Regex;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::config::{SourceConfig, TreeConfig};
+use crate::exclude::glob;
+use crate::record::Record;
+use crate::source::gmail::NotificationRule;
+use crate::windows::Window;
+
+/// How many windows' dropped sets one process keeps.
+pub const DROPPED_CACHE_WINDOWS: usize = 1024;
+
+/// What GitHub's mail says when a review is asked of a team rather than of the person.
+const TEAM_REQUEST: &str = r"(?i)requested review from @[a-z0-9-]+/[a-z0-9._-]+";
+
+/// [`TEAM_REQUEST`], compiled once.
+static TEAM_REQUEST_SHAPE: LazyLock<Result<Regex, String>> =
+    LazyLock::new(|| Regex::new(TEAM_REQUEST).map_err(|error| error.to_string()));
+
+/// The pointers each window's records drop, by the window's directory and the rule's
+/// fingerprint. A completed window never changes, so a set read once answers every later read.
+type DroppedCache = BTreeMap<(PathBuf, u64), Arc<BTreeSet<String>>>;
+
+static DROPPED: Mutex<DroppedCache> = Mutex::new(BTreeMap::new());
+
+/// The rule each pointer scheme is judged by.
+pub struct Eligibility {
+    rules: BTreeMap<String, Rule>,
+    fingerprint: u64,
+}
+
+enum Rule {
+    Github(People),
+    GmailNotifications(People),
+}
+
+/// The person whose work the rule keeps, and the logins that are agents.
+#[derive(Clone, Debug)]
+pub struct People {
+    person: String,
+    agents: Vec<String>,
+    mention: Regex,
+}
+
+/// Why a message was kept or dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reason {
+    NotRuled,
+    Person,
+    NamesPerson,
+    Assigned,
+    ReviewRequestByName,
+    ReviewRequestReady,
+    Commit,
+    Agent,
+    Bot,
+    ReviewRequestNotEligible,
+    NotificationNotForPerson,
+    /// A message the read-time exclusion names; set by `ctx eligible`, never by
+    /// [`Eligibility::verdict`].
+    Excluded,
+}
+
+/// Who wrote a message, as the rule tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthorKind {
+    Person,
+    Agent,
+    Bot,
+    Unknown,
+}
+
+/// The rule's answer for one message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    pub kept: bool,
+    pub reason: Reason,
+    pub author_kind: AuthorKind,
+}
+
+impl Reason {
+    /// The name a report prints, as JSON spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NotRuled => "not-ruled",
+            Self::Person => "person",
+            Self::NamesPerson => "names-person",
+            Self::Assigned => "assigned",
+            Self::ReviewRequestByName => "review-request-by-name",
+            Self::ReviewRequestReady => "review-request-ready",
+            Self::Commit => "commit",
+            Self::Agent => "agent",
+            Self::Bot => "bot",
+            Self::ReviewRequestNotEligible => "review-request-not-eligible",
+            Self::NotificationNotForPerson => "notification-not-for-person",
+            Self::Excluded => "excluded",
+        }
+    }
+}
+
+impl AuthorKind {
+    /// The name a report prints, as JSON spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Agent => "agent",
+            Self::Bot => "bot",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl Verdict {
+    const fn new(kept: bool, reason: Reason, author_kind: AuthorKind) -> Self {
+        Self {
+            kept,
+            reason,
+            author_kind,
+        }
+    }
+}
+
+impl Eligibility {
+    /// The rule the tree's sources configure: a GitHub source with `person_login` rules its
+    /// scheme, and a Gmail source with `github_notification_rule = "eligible-only"` rules its
+    /// scheme with the person of the one GitHub source that names one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `person_login` or an `agent_logins` pattern is empty or not a
+    /// string, when `github_notification_rule` names no rule, or when a Gmail source asks for
+    /// the eligible-only rule and not exactly one GitHub source names a person.
+    pub fn configured(config: &TreeConfig) -> Result<Self> {
+        let mut rules = BTreeMap::new();
+        let mut people = Vec::new();
+        for source in config
+            .sources
+            .iter()
+            .filter(|source| source.kind == "github")
+        {
+            let Some(person) = source.settings.get("person_login") else {
+                continue;
+            };
+            let person = person
+                .as_str()
+                .ok_or_else(|| anyhow!("source {}: person_login must be a string", source.id))?;
+            let agents = agent_logins(source)?;
+            let named =
+                People::new(person, &agents).with_context(|| format!("source {}", source.id))?;
+            rules.insert(crate::source::scheme(source)?, Rule::Github(named.clone()));
+            people.push(named);
+        }
+        for source in config
+            .sources
+            .iter()
+            .filter(|source| source.kind == "gmail")
+        {
+            let rule = match source.settings.get("github_notification_rule") {
+                Some(value) => value
+                    .clone()
+                    .try_into::<NotificationRule>()
+                    .with_context(|| {
+                        format!("source {}: reading github_notification_rule", source.id)
+                    })?,
+                None => NotificationRule::All,
+            };
+            if rule == NotificationRule::EligibleOnly {
+                let [named] = people.as_slice() else {
+                    bail!(
+                        "source {}: github_notification_rule = \"eligible-only\" needs exactly one github source with person_login",
+                        source.id
+                    );
+                };
+                rules.insert(
+                    crate::source::scheme(source)?,
+                    Rule::GmailNotifications(named.clone()),
+                );
+            }
+        }
+        let mut hasher = DefaultHasher::new();
+        for (scheme, rule) in &rules {
+            scheme.hash(&mut hasher);
+            let (kind, named) = match rule {
+                Rule::Github(named) => ("github", named),
+                Rule::GmailNotifications(named) => ("gmail", named),
+            };
+            kind.hash(&mut hasher);
+            named.person.hash(&mut hasher);
+            named.agents.hash(&mut hasher);
+        }
+        let fingerprint = if rules.is_empty() { 0 } else { hasher.finish() };
+        Ok(Self { rules, fingerprint })
+    }
+
+    /// The rule that keeps every message.
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            rules: BTreeMap::new(),
+            fingerprint: 0,
+        }
+    }
+
+    /// Whether every message is kept.
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Whether the rule keeps `record`.
+    #[must_use]
+    pub fn admits(&self, record: &Record) -> bool {
+        self.verdict(record).kept
+    }
+
+    /// The rule's answer for `record`, by the rule of its pointer's scheme.
+    #[must_use]
+    pub fn verdict(&self, record: &Record) -> Verdict {
+        let scheme = record
+            .pointer
+            .split_once(':')
+            .map_or(record.pointer.as_str(), |(scheme, _)| scheme);
+        match self.rules.get(scheme) {
+            Some(Rule::Github(people)) => github_verdict(people, record),
+            Some(Rule::GmailNotifications(people)) => notification_verdict(people, record),
+            None => Verdict::new(true, Reason::NotRuled, AuthorKind::Unknown),
+        }
+    }
+
+    /// The pointers of `window`'s messages the rule drops, context records left out. Each
+    /// window is read once per rule in a process; an off rule reads nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the window's records cannot be read.
+    pub fn dropped_in(&self, window: &Window) -> Result<Arc<BTreeSet<String>>> {
+        if self.is_off() {
+            return Ok(Arc::new(BTreeSet::new()));
+        }
+        let key = (window.dir.clone(), self.fingerprint);
+        if let Some(found) = DROPPED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+        {
+            return Ok(Arc::clone(found));
+        }
+        let dropped: BTreeSet<String> = window
+            .records()?
+            .into_iter()
+            .filter(|sourced| !sourced.record.context && !self.admits(&sourced.record))
+            .map(|sourced| sourced.record.pointer)
+            .collect();
+        let dropped = Arc::new(dropped);
+        let mut cache = DROPPED.lock().unwrap_or_else(PoisonError::into_inner);
+        while cache.len() >= DROPPED_CACHE_WINDOWS {
+            if cache.pop_first().is_none() {
+                break;
+            }
+        }
+        Ok(Arc::clone(cache.entry(key).or_insert(dropped)))
+    }
+}
+
+/// A GitHub source's `agent_logins`: a list of strings, empty when unset.
+fn agent_logins(source: &SourceConfig) -> Result<Vec<String>> {
+    let Some(value) = source.settings.get("agent_logins") else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .ok_or_else(|| anyhow!("source {}: agent_logins must be a list", source.id))?
+        .iter()
+        .map(|pattern| {
+            pattern.as_str().map(str::to_owned).ok_or_else(|| {
+                anyhow!(
+                    "source {}: each agent_logins pattern must be a string",
+                    source.id
+                )
+            })
+        })
+        .collect()
+}
+
+impl People {
+    /// The person `person` and the agent login patterns `agent_logins`, in which `*` stands
+    /// for any run of characters; both are matched without regard to case.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the person or a pattern is empty.
+    pub fn new(person: &str, agent_logins: &[String]) -> Result<Self> {
+        let person = person.trim().to_lowercase();
+        if person.is_empty() {
+            bail!("person_login must not be empty");
+        }
+        let agents = agent_logins
+            .iter()
+            .map(|pattern| {
+                if pattern.is_empty() {
+                    bail!("an agent_logins pattern must not be empty");
+                }
+                Ok(pattern.to_lowercase())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mention = Regex::new(&format!(
+            "(?i)(?:^|[^a-z0-9_.-])@{}(?:[^a-z0-9-]|$)",
+            regex::escape(&person)
+        ))
+        .context("building the person's mention pattern")?;
+        Ok(Self {
+            person,
+            agents,
+            mention,
+        })
+    }
+
+    /// The person's login, lowercased.
+    #[must_use]
+    pub fn person(&self) -> &str {
+        &self.person
+    }
+
+    /// Who `login` is: a bot when GitHub says so or the login ends in `[bot]`, an agent when
+    /// an agent pattern matches the whole login, a person otherwise, and unknown without one.
+    #[must_use]
+    pub fn kind(&self, login: Option<&str>, user_type: Option<&str>) -> AuthorKind {
+        let Some(login) = login else {
+            return AuthorKind::Unknown;
+        };
+        let login = login.to_lowercase();
+        if user_type == Some("Bot") || login.ends_with("[bot]") {
+            AuthorKind::Bot
+        } else if self
+            .agents
+            .iter()
+            .any(|pattern| glob(pattern.as_bytes(), login.as_bytes()))
+        {
+            AuthorKind::Agent
+        } else {
+            AuthorKind::Person
+        }
+    }
+
+    /// Whether `login` is a person's.
+    #[must_use]
+    pub fn is_person(&self, login: Option<&str>, user_type: Option<&str>) -> bool {
+        self.kind(login, user_type) == AuthorKind::Person
+    }
+
+    /// Whether `text` names the person as `@login`, a whole login and not part of a longer
+    /// one or of an address.
+    #[must_use]
+    pub fn names_person(&self, text: &str) -> bool {
+        self.mention.is_match(text)
+    }
+
+    /// Whether `login` is the person's own.
+    fn is(&self, login: &str) -> bool {
+        login.trim().eq_ignore_ascii_case(&self.person)
+    }
+}
+
+/// The verdict on a GitHub record; the first rule that matches decides.
+fn github_verdict(people: &People, record: &Record) -> Verdict {
+    let raw = &record.raw;
+    let label = record.label.as_deref();
+    let author_type = raw_str(raw, "author_type").or_else(|| raw_str(raw, "actor_type"));
+    let author_kind = people.kind(record.author.as_deref(), author_type);
+    let verdict = |kept, reason| Verdict::new(kept, reason, author_kind);
+    if is_commit(&record.pointer) || label == Some("commit") {
+        return verdict(false, Reason::Commit);
+    }
+    if label == Some("review-request") {
+        return match raw_str(raw, "kind") {
+            Some("ready") => verdict(true, Reason::ReviewRequestReady),
+            Some("by_name")
+                if people.is_person(raw_str(raw, "actor"), raw_str(raw, "actor_type")) =>
+            {
+                verdict(true, Reason::ReviewRequestByName)
+            }
+            _ => verdict(false, Reason::ReviewRequestNotEligible),
+        };
+    }
+    if label == Some("assigned") && raw_str(raw, "assignee").is_some_and(|login| people.is(login)) {
+        return verdict(true, Reason::Assigned);
+    }
+    if author_kind == AuthorKind::Person {
+        return verdict(true, Reason::Person);
+    }
+    if people.names_person(&record.text)
+        || record
+            .title
+            .as_deref()
+            .is_some_and(|title| people.names_person(title))
+    {
+        return verdict(true, Reason::NamesPerson);
+    }
+    if matches!(label, Some("issue" | "pull_request"))
+        && raw
+            .get("assignees")
+            .and_then(Value::as_array)
+            .is_some_and(|assignees| {
+                assignees
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|login| people.is(login))
+            })
+    {
+        return verdict(true, Reason::Assigned);
+    }
+    if author_kind == AuthorKind::Bot {
+        verdict(false, Reason::Bot)
+    } else {
+        verdict(false, Reason::Agent)
+    }
+}
+
+/// The verdict on a mail: GitHub's notification mail by why GitHub sent it, other mail not
+/// ruled.
+fn notification_verdict(people: &People, record: &Record) -> Verdict {
+    let Some(reason) = header(&record.raw, "X-GitHub-Reason") else {
+        return Verdict::new(true, Reason::NotRuled, AuthorKind::Unknown);
+    };
+    let sender = header(&record.raw, "X-GitHub-Sender").map(str::trim);
+    let author_kind = people.kind(sender, None);
+    let verdict = |kept, reason| Verdict::new(kept, reason, author_kind);
+    match reason.trim().to_ascii_lowercase().as_str() {
+        "mention" => verdict(true, Reason::NamesPerson),
+        "assign" => verdict(true, Reason::Assigned),
+        "review_requested" => {
+            if people.is_person(sender, None) && !asks_a_team(&record.text) {
+                verdict(true, Reason::ReviewRequestByName)
+            } else {
+                verdict(false, Reason::ReviewRequestNotEligible)
+            }
+        }
+        _ if people.names_person(&record.text) => verdict(true, Reason::NamesPerson),
+        _ => verdict(false, Reason::NotificationNotForPerson),
+    }
+}
+
+/// Whether a review-request mail asks a team, as GitHub writes it; a pattern that does not
+/// compile is read as no team, and the mail is judged by its sender.
+fn asks_a_team(text: &str) -> bool {
+    TEAM_REQUEST_SHAPE
+        .as_ref()
+        .is_ok_and(|shape| shape.is_match(text))
+}
+
+/// Whether a GitHub pointer names a commit: `github:<owner>/<repo>@<sha>`.
+fn is_commit(pointer: &str) -> bool {
+    pointer.split_once(':').is_some_and(|(_, locator)| {
+        locator
+            .split('#')
+            .next()
+            .is_some_and(|repository| repository.contains('@'))
+    })
+}
+
+fn raw_str<'a>(raw: &'a Value, field: &str) -> Option<&'a str> {
+    raw.get(field).and_then(Value::as_str)
+}
+
+/// A header of a mail the Gmail source stored whole, its name matched without regard to case.
+fn header<'a>(raw: &'a Value, name: &str) -> Option<&'a str> {
+    raw.pointer("/payload/headers")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|header| {
+            header
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|found| found.eq_ignore_ascii_case(name))
+        })?
+        .get("value")
+        .and_then(Value::as_str)
+}

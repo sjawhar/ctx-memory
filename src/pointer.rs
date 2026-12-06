@@ -406,8 +406,9 @@ fn is_github_repo_byte(byte: u8) -> bool {
 
 /// Parses a GitHub pointer (contract C7):
 ///
-/// `github:<owner>/<repo>#<n>` and its `/comment/<id>`, `/review/<id>` and
-/// `/review-comment/<id>` forms, or `github:<owner>/<repo>@<sha>` for a commit message.
+/// `github:<owner>/<repo>#<n>` and its `/comment/<id>`, `/review/<id>`, `/review-comment/<id>`,
+/// `/review-request/<seconds>` and `/assigned/<seconds>` forms (the time GitHub's timeline
+/// event carries, which has no id), or `github:<owner>/<repo>@<sha>` for a commit message.
 fn github_pointer_at(text: &str, start: usize) -> Option<(Pointer, usize)> {
     let locator_start = start.checked_add("github:".len())?;
     let owner_end = scan_while(text, locator_start, is_github_owner_byte);
@@ -450,8 +451,10 @@ fn github_item_end(text: &str, number_start: usize) -> Option<usize> {
         byte.is_ascii_lowercase() || byte == b'-'
     });
     let kind = text.get(kind_start..kind_end)?;
-    if !matches!(kind, "comment" | "review" | "review-comment")
-        || byte_at(text, kind_end) != Some(b'/')
+    if !matches!(
+        kind,
+        "comment" | "review" | "review-comment" | "review-request" | "assigned"
+    ) || byte_at(text, kind_end) != Some(b'/')
     {
         return None;
     }
@@ -620,6 +623,8 @@ mod tests {
             "github:example-org/example-repo#12/comment/3894201101",
             "github:example-org/infra#7/review/2210047",
             "github:example-org/infra#7/review-comment/998877",
+            "github:example-org/infra#7/review-request/1796534880",
+            "github:example-org/infra#7/assigned/1796534880",
             "github:example-org/example-repo@d56570d",
             "github:example-org/example-repo@41481dbb1f0f0ad1f6cf9e83d3a6ad1d0ec4a0f1",
             "github:other-org/memory#1",

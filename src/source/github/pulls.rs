@@ -1,0 +1,550 @@
+//! Pull-request facts read through GraphQL, and which review requests need the person.
+//!
+//! The REST feed says who wrote each issue and pull request, but not who is asked to review a
+//! pull request, why, or whether it is ready for that review. Two batched GraphQL queries ask
+//! for those facts: one for every item the run read ([`items_query`]), and one for the head of
+//! each pull request that waits on the person alone as code owner ([`heads_query`]).
+//!
+//! A request is decided by what the change needs, never by who wrote it ([`kind`]): a person's
+//! explicit request needs the person at once; a code-owner request needs the person once the
+//! change is ready — not a draft, every required check passed, approved on its head by someone
+//! else, no changes requested, and no other code owner's review pending. A request to a team is
+//! not a request to the person.
+//!
+//! GraphQL spells a bot's login without the `[bot]` that REST gives it; every login here is
+//! spelled as REST spells it, so one test of a login serves both.
+//!
+//! The query asks no `StatusContext`: the deployment's GitHub App holds no `statuses`
+//! permission, so a required commit status is not read, and only required check runs decide.
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Map, Value};
+
+use anyhow::{bail, Context as _, Result};
+
+use crate::api::github::Repo;
+use crate::eligibility::People;
+
+/// How many items one query asks about.
+pub(super) const ITEMS_PER_QUERY: usize = 10;
+
+/// What each item query asks of an issue or a pull request.
+const ITEM_FIELDS: &str = "__typename \
+    ... on Issue { number state title url assignees(first: 20) { nodes { login } } \
+      timelineItems(itemTypes: [ASSIGNED_EVENT], last: 20) { nodes { __typename ... on AssignedEvent { \
+        createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } } \
+    ... on PullRequest { number state isDraft title url headRefOid reviewDecision author { __typename login } \
+      assignees(first: 20) { nodes { login } } \
+      reviewRequests(first: 30) { nodes { asCodeOwner requestedReviewer { __typename \
+        ... on User { login } ... on Team { slug } ... on Bot { login } } } } \
+      timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT, ASSIGNED_EVENT], last: 30) { nodes { __typename \
+        ... on ReviewRequestedEvent { createdAt actor { __typename login } \
+          requestedReviewer { __typename ... on User { login } ... on Team { slug } } } \
+        ... on AssignedEvent { createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } }";
+
+/// A login as REST spells it, and GitHub's kind of account (`User`, `Bot`, …).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Login {
+    pub(super) login: String,
+    pub(super) kind: String,
+}
+
+/// Who a review is asked of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Reviewer {
+    User(String),
+    Team(String),
+    Bot(String),
+}
+
+impl Reviewer {
+    fn is_user(&self, person: &str) -> bool {
+        matches!(self, Self::User(login) if login.eq_ignore_ascii_case(person))
+    }
+}
+
+/// A review request still pending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingRequest {
+    pub(super) reviewer: Reviewer,
+    pub(super) as_code_owner: bool,
+}
+
+/// When a review was asked, by whom, of whom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RequestEvent {
+    pub(super) at: DateTime<Utc>,
+    pub(super) actor: Option<Login>,
+    pub(super) reviewer: Reviewer,
+}
+
+/// When an item was assigned, by whom, to whom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AssignEvent {
+    pub(super) at: DateTime<Utc>,
+    pub(super) actor: Option<Login>,
+    pub(super) assignee: String,
+}
+
+/// What GitHub says of one issue or pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ItemFacts {
+    pub(super) number: u64,
+    pub(super) is_pull: bool,
+    pub(super) state: String,
+    pub(super) draft: bool,
+    pub(super) title: String,
+    pub(super) url: String,
+    pub(super) head: Option<String>,
+    pub(super) review_decision: Option<String>,
+    pub(super) author: Option<Login>,
+    pub(super) assignees: Vec<String>,
+    pub(super) requests: Vec<PendingRequest>,
+    pub(super) request_events: Vec<RequestEvent>,
+    pub(super) assign_events: Vec<AssignEvent>,
+}
+
+/// A reviewer's latest opinion of a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HeadReview {
+    pub(super) author: Login,
+    pub(super) state: String,
+    pub(super) commit: Option<String>,
+    pub(super) at: Option<DateTime<Utc>>,
+}
+
+/// A check run the head's branch protection requires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RequiredCheck {
+    pub(super) name: String,
+    pub(super) status: String,
+    pub(super) conclusion: Option<String>,
+    pub(super) completed: Option<DateTime<Utc>>,
+}
+
+/// What GitHub says of a pull request's head: its reviews and its required checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HeadFacts {
+    pub(super) head: String,
+    pub(super) reviews: Vec<HeadReview>,
+    pub(super) required: Vec<RequiredCheck>,
+}
+
+/// Whether the person's pending review request needs the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// A person asked the person by name.
+    ByName(RequestEvent),
+    /// A code-owner request on a change ready for the person's review, since `at`.
+    Ready {
+        event: RequestEvent,
+        approvers: Vec<String>,
+        at: DateTime<Utc>,
+    },
+    /// A code-owner request on a change not ready yet, and the first reason why.
+    Waiting {
+        event: RequestEvent,
+        why: &'static str,
+    },
+    /// A request that never needs the person, and why.
+    NotEligible {
+        event: RequestEvent,
+        why: &'static str,
+    },
+    /// No review is pending from the person.
+    None,
+}
+
+/// The query for the facts of `numbers` in `repo`, each under its alias `i<k>`.
+pub(super) fn items_query(repo: &Repo, numbers: &[u64]) -> Value {
+    aliased_query(repo, numbers, |index| {
+        format!("i{index}: issueOrPullRequest(number: $i{index}) {{ {ITEM_FIELDS} }}")
+    })
+}
+
+/// The query for the heads of the pull requests `numbers` in `repo`: their reviewers' latest
+/// opinions and the head commit's check runs, each with whether it is required.
+pub(super) fn heads_query(repo: &Repo, numbers: &[u64]) -> Value {
+    aliased_query(repo, numbers, |index| {
+        format!(
+            "i{index}: pullRequest(number: $i{index}) {{ headRefOid \
+             latestOpinionatedReviews(first: 30) {{ nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
+             commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ nodes {{ __typename \
+             ... on CheckRun {{ name status conclusion completedAt isRequired(pullRequestNumber: $i{index}) }} }} }} }} }} }} }} }}"
+        )
+    })
+}
+
+fn aliased_query(repo: &Repo, numbers: &[u64], field: impl Fn(usize) -> String) -> Value {
+    let mut parameters = vec!["$o: String!".to_owned(), "$n: String!".to_owned()];
+    let mut fields = Vec::with_capacity(numbers.len());
+    let mut variables = Map::new();
+    variables.insert("o".to_owned(), Value::String(repo.owner.clone()));
+    variables.insert("n".to_owned(), Value::String(repo.name.clone()));
+    for (index, number) in numbers.iter().enumerate() {
+        parameters.push(format!("$i{index}: Int!"));
+        fields.push(field(index));
+        variables.insert(format!("i{index}"), json!(number));
+    }
+    let query = format!(
+        "query({}) {{ repository(owner: $o, name: $n) {{ {} }} }}",
+        parameters.join(", "),
+        fields.join(" ")
+    );
+    json!({ "query": query, "variables": variables })
+}
+
+/// The facts of each of `numbers`, in their order: `None` for one GitHub does not have.
+///
+/// # Errors
+///
+/// Returns an error when GitHub answered an error other than an item it cannot find, or an
+/// item it answered lacks a field the query asked for.
+pub(super) fn parse_items(answer: &Value, numbers: &[u64]) -> Result<Vec<Option<ItemFacts>>> {
+    aliased_nodes(answer, numbers)?
+        .into_iter()
+        .zip(numbers)
+        .map(|(node, number)| {
+            node.map(|node| item_facts(node).with_context(|| format!("reading item {number}")))
+                .transpose()
+        })
+        .collect()
+}
+
+/// The facts of each of the pull requests `numbers`' heads, in their order.
+///
+/// # Errors
+///
+/// As [`parse_items`].
+pub(super) fn parse_heads(answer: &Value, numbers: &[u64]) -> Result<Vec<Option<HeadFacts>>> {
+    aliased_nodes(answer, numbers)?
+        .into_iter()
+        .zip(numbers)
+        .map(|(node, number)| {
+            node.map(|node| {
+                head_facts(node).with_context(|| format!("reading the head of {number}"))
+            })
+            .transpose()
+        })
+        .collect()
+}
+
+/// Each alias's node, `None` where the answer holds none. GitHub answers an item it cannot find
+/// — a number that names nothing, or a repository gone — with a `NOT_FOUND` error beside a
+/// `null`; any other error is the whole answer's.
+fn aliased_nodes<'a>(answer: &'a Value, numbers: &[u64]) -> Result<Vec<Option<&'a Value>>> {
+    if let Some(errors) = answer
+        .get("errors")
+        .and_then(Value::as_array)
+        .filter(|errors| !errors.is_empty())
+    {
+        if !errors
+            .iter()
+            .all(|error| error.get("type").and_then(Value::as_str) == Some("NOT_FOUND"))
+        {
+            let text: String = Value::Array(errors.clone())
+                .to_string()
+                .chars()
+                .take(300)
+                .collect();
+            bail!("GitHub answered with errors: {text}");
+        }
+    }
+    let repository = answer
+        .get("data")
+        .filter(|data| !data.is_null())
+        .context("the answer carries no data")?
+        .get("repository");
+    Ok((0..numbers.len())
+        .map(|index| {
+            repository
+                .and_then(|repository| repository.get(format!("i{index}")))
+                .filter(|node| node.is_object())
+        })
+        .collect())
+}
+
+fn item_facts(node: &Value) -> Result<ItemFacts> {
+    let is_pull = text(node, "__typename")? == "PullRequest";
+    let number = node
+        .get("number")
+        .and_then(Value::as_u64)
+        .context("no number")?;
+    let mut request_events = Vec::new();
+    let mut assign_events = Vec::new();
+    for event in nodes(node, "timelineItems") {
+        let at = time(event, "createdAt")?;
+        let actor = event.get("actor").and_then(login);
+        if let Some(assignee) = event.get("assignee") {
+            if let Some(assignee) = assignee.get("login").and_then(Value::as_str) {
+                assign_events.push(AssignEvent {
+                    at,
+                    actor,
+                    assignee: assignee.to_owned(),
+                });
+            }
+        } else if let Some(reviewer) = event.get("requestedReviewer").and_then(reviewer) {
+            request_events.push(RequestEvent {
+                at,
+                actor,
+                reviewer,
+            });
+        }
+    }
+    Ok(ItemFacts {
+        number,
+        is_pull,
+        state: text(node, "state")?.to_owned(),
+        draft: node
+            .get("isDraft")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        title: text(node, "title")?.to_owned(),
+        url: text(node, "url")?.to_owned(),
+        head: optional_text(node, "headRefOid"),
+        review_decision: optional_text(node, "reviewDecision"),
+        author: node.get("author").and_then(login),
+        assignees: nodes(node, "assignees")
+            .filter_map(|assignee| assignee.get("login").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect(),
+        requests: nodes(node, "reviewRequests")
+            .filter_map(|request| {
+                Some(PendingRequest {
+                    reviewer: reviewer(request.get("requestedReviewer")?)?,
+                    as_code_owner: request
+                        .get("asCodeOwner")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect(),
+        request_events,
+        assign_events,
+    })
+}
+
+fn head_facts(node: &Value) -> Result<HeadFacts> {
+    let reviews = nodes(node, "latestOpinionatedReviews")
+        .filter_map(|review| {
+            Some(HeadReview {
+                author: review.get("author").and_then(login)?,
+                state: review.get("state").and_then(Value::as_str)?.to_owned(),
+                commit: review
+                    .get("commit")
+                    .and_then(|commit| commit.get("oid"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                at: time(review, "submittedAt").ok(),
+            })
+        })
+        .collect();
+    let required = nodes(node, "commits")
+        .last()
+        .and_then(|commit| commit.pointer("/commit/statusCheckRollup/contexts/nodes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
+        .filter_map(|context| {
+            Some(RequiredCheck {
+                name: context.get("name").and_then(Value::as_str)?.to_owned(),
+                status: context.get("status").and_then(Value::as_str)?.to_owned(),
+                conclusion: optional_text(context, "conclusion"),
+                completed: time(context, "completedAt").ok(),
+            })
+        })
+        .collect();
+    Ok(HeadFacts {
+        head: text(node, "headRefOid")?.to_owned(),
+        reviews,
+        required,
+    })
+}
+
+/// A GraphQL actor or author as REST spells it: a bot's login ends in `[bot]`.
+fn login(actor: &Value) -> Option<Login> {
+    let name = actor.get("login").and_then(Value::as_str)?;
+    let kind = actor
+        .get("__typename")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let login = if kind == "Bot" && !name.to_ascii_lowercase().ends_with("[bot]") {
+        format!("{name}[bot]")
+    } else {
+        name.to_owned()
+    };
+    Some(Login {
+        login,
+        kind: kind.to_owned(),
+    })
+}
+
+fn reviewer(node: &Value) -> Option<Reviewer> {
+    let name = |field: &str| node.get(field).and_then(Value::as_str).map(str::to_owned);
+    match node.get("__typename").and_then(Value::as_str)? {
+        "User" => name("login").map(Reviewer::User),
+        "Team" => name("slug").map(Reviewer::Team),
+        "Bot" => login(node).map(|bot| Reviewer::Bot(bot.login)),
+        _ => None,
+    }
+}
+
+fn nodes<'a>(node: &'a Value, connection: &str) -> impl Iterator<Item = &'a Value> {
+    node.get(connection)
+        .and_then(|found| found.get("nodes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|found| !found.is_null())
+}
+
+fn text<'a>(node: &'a Value, field: &str) -> Result<&'a str> {
+    node.get(field)
+        .and_then(Value::as_str)
+        .with_context(|| format!("no {field}"))
+}
+
+fn optional_text(node: &Value, field: &str) -> Option<String> {
+    node.get(field).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn time(node: &Value, field: &str) -> Result<DateTime<Utc>> {
+    let raw = text(node, field)?;
+    Ok(DateTime::parse_from_rfc3339(raw)
+        .with_context(|| format!("parsing {field} {raw}"))?
+        .with_timezone(&Utc))
+}
+
+/// The person's pending code-owner request, alone among the pending code-owner requests.
+fn only_owner_request(item: &ItemFacts, person: &str) -> bool {
+    let owners: Vec<&PendingRequest> = item
+        .requests
+        .iter()
+        .filter(|request| request.as_code_owner)
+        .collect();
+    owners
+        .iter()
+        .any(|request| request.reviewer.is_user(person))
+        && owners
+            .iter()
+            .all(|request| request.reviewer.is_user(person))
+}
+
+/// Whether the pull request's head facts can decide it: it is open, not a draft, not approved
+/// yet, and the person is the one code owner whose review is pending.
+pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
+    item.is_pull
+        && item.state == "OPEN"
+        && !item.draft
+        && item.review_decision.as_deref() != Some("APPROVED")
+        && only_owner_request(item, person)
+}
+
+/// Whether the person's pending review request on `item` needs the person. The pull
+/// request's author is never read.
+pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) -> Kind {
+    let person = people.person();
+    let Some(pending) = item
+        .requests
+        .iter()
+        .find(|request| request.reviewer.is_user(person))
+    else {
+        return Kind::None;
+    };
+    let Some(event) = item
+        .request_events
+        .iter()
+        .filter(|event| event.reviewer.is_user(person))
+        .max_by_key(|event| event.at)
+        .cloned()
+    else {
+        return Kind::None;
+    };
+    if item.state != "OPEN" {
+        return Kind::Waiting {
+            event,
+            why: "closed",
+        };
+    }
+    if !pending.as_code_owner {
+        let actor = event.actor.as_ref();
+        return if people.is_person(
+            actor.map(|actor| actor.login.as_str()),
+            actor.map(|actor| actor.kind.as_str()),
+        ) {
+            Kind::ByName(event)
+        } else {
+            Kind::NotEligible {
+                event,
+                why: "agent-request",
+            }
+        };
+    }
+    let waiting = |why| Kind::Waiting {
+        event: event.clone(),
+        why,
+    };
+    if item.draft {
+        return waiting("draft");
+    }
+    if item.review_decision.as_deref() == Some("APPROVED") {
+        return waiting("approved");
+    }
+    if !only_owner_request(item, person) {
+        return waiting("other-code-owner");
+    }
+    let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
+        return waiting("no-head-facts");
+    };
+    let passed = head.required.iter().all(|check| {
+        check.status == "COMPLETED"
+            && matches!(
+                check.conclusion.as_deref(),
+                Some("SUCCESS" | "NEUTRAL" | "SKIPPED")
+            )
+    });
+    if !passed {
+        return waiting("checks");
+    }
+    let approvals: Vec<&HeadReview> = head
+        .reviews
+        .iter()
+        .filter(|review| {
+            review.state == "APPROVED"
+                && review.commit.as_deref() == Some(head.head.as_str())
+                && !review.author.login.eq_ignore_ascii_case(person)
+        })
+        .collect();
+    if approvals.is_empty() {
+        return waiting("unreviewed-head");
+    }
+    if head.reviews.iter().any(|review| {
+        review.state == "CHANGES_REQUESTED" && !review.author.login.eq_ignore_ascii_case(person)
+    }) {
+        return waiting("changes-requested");
+    }
+    let at = approvals
+        .iter()
+        .filter_map(|review| review.at)
+        .chain(head.required.iter().filter_map(|check| check.completed))
+        .fold(event.at, DateTime::max);
+    Kind::Ready {
+        approvers: approvals
+            .iter()
+            .map(|review| review.author.login.clone())
+            .collect(),
+        event,
+        at,
+    }
+}
+
+/// Whether a later run should read `item` again: it is open and a review is pending from the
+/// person.
+pub(super) fn watched(item: &ItemFacts, person: &str) -> bool {
+    item.state == "OPEN"
+        && item
+            .requests
+            .iter()
+            .any(|request| request.reviewer.is_user(person))
+}

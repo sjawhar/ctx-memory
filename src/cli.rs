@@ -15,6 +15,11 @@ use crate::api::github;
 use crate::context::Context;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta;
+use crate::eligibility::check::{
+    self as eligible_check, read_list, read_requests, Expectations, Outcome as CheckOutcome,
+};
+use crate::eligibility::report::{self as eligible, Only, Selection};
+use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::fetch::{self, FetchOptions, ReplayOptions};
 use crate::git;
@@ -43,7 +48,7 @@ use crate::source::{
 use crate::store::Store;
 use crate::sweep;
 use crate::tree::Doc;
-use crate::windows::{self, SourceManifest, Status, Window};
+use crate::windows::{self, SourceManifest, Status, Window, WindowId};
 
 #[derive(Parser)]
 #[command(name = "ctx", version, arg_required_else_help = true)]
@@ -141,6 +146,38 @@ pub enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// List or count what the eligibility rule keeps and drops in stored windows.
+    Eligible {
+        /// List each new message of this window with its verdict.
+        #[arg(long, conflicts_with_all = ["from", "until"], required_unless_present = "from")]
+        window: Option<String>,
+        /// Count verdicts in every window at or after this one; the id need not name a window.
+        #[arg(long)]
+        from: Option<String>,
+        /// With --from: the last window to count, inclusive.
+        #[arg(long, requires = "from")]
+        until: Option<String>,
+        /// List only kept or only dropped messages.
+        #[arg(long, value_enum)]
+        only: Option<Only>,
+        /// Judge the windows --from selects against the expectations and print the C1 report;
+        /// exit 1 when a check fails or nothing could be judged.
+        #[arg(long, requires = "from")]
+        check: bool,
+        /// With --check: pointers that must be kept, one a line.
+        #[arg(long, value_name = "FILE", requires = "check")]
+        expect_kept: Option<PathBuf>,
+        /// With --check: items (`github:<owner>/<repo>#<n>`) that must have a kept ready
+        /// review-request record, one a line.
+        #[arg(long, value_name = "FILE", requires = "check")]
+        expect_ready: Option<PathBuf>,
+        /// With --check: the review-request lines the fill's fetches logged.
+        #[arg(long, value_name = "FILE", requires = "check")]
+        requests: Option<PathBuf>,
+        /// With --check: write every row, with its window and author, as JSON Lines.
+        #[arg(long, value_name = "FILE", requires = "check")]
+        rows: Option<PathBuf>,
+    },
     /// Print what the tree's context source says about the subjects one window names.
     Context {
         /// The completed window's id.
@@ -158,7 +195,8 @@ pub enum Command {
         #[command(subcommand)]
         command: MarkerCommand,
     },
-    /// Resolve citation pointers from the local store.
+    /// Resolve citation pointers from the local store. Exits 1 when a pointer is invalid or
+    /// names no configured source.
     Resolve {
         #[arg(long)]
         thread: bool,
@@ -210,6 +248,11 @@ pub struct FetchArgs {
         conflicts_with = "replay"
     )]
     source: Vec<String>,
+    /// Before reading the sources, add each issue and pull request that a window after the
+    /// marker names to the GitHub source's watch list, so this fetch and the next read their
+    /// review requests and assignments.
+    #[arg(long, conflicts_with = "replay")]
+    watch_waiting: bool,
     /// Deliver again, as new messages in new windows, the messages a cohort file lists, one line
     /// each: the window that first delivered it, a tab, and its pointer, sorted by window, then
     /// pointer. Each run takes the next whole windows of the file, writes one window for each
@@ -345,6 +388,7 @@ impl Command {
                 command: CursorCommand::Show,
             } => "cursor show".to_owned(),
             Self::Pending { .. } => "pending".to_owned(),
+            Self::Eligible { .. } => "eligible".to_owned(),
             Self::Context { .. } => "context".to_owned(),
             Self::Marker {
                 command: MarkerCommand::Show,
@@ -402,6 +446,7 @@ impl Command {
             | Self::Dossier { .. }
             | Self::Open { .. }
             | Self::Pending { .. }
+            | Self::Eligible { check: false, .. }
             | Self::Resolve { .. }
             | Self::Marker {
                 command: MarkerCommand::Show,
@@ -473,6 +518,9 @@ impl Command {
             | Self::State { .. }
             | Self::Slack { .. }
             | Self::Serve(_)
+            // Its check flags name files on the caller's machine, which a server must never
+            // read as its own.
+            | Self::Eligible { check: true, .. }
             // What an external subcommand does is its own business.
             | Self::External(_) => Remote::Local,
         }
@@ -813,6 +861,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         Command::Delta { window, write } => run_delta(run, window.as_deref(), *write),
         Command::Cursor { command } => run_cursor(run, command),
         Command::Pending { limit } => run_pending(run, *limit),
+        Command::Eligible { .. } => run_eligible(run, command),
         Command::Context {
             window,
             max_subjects,
@@ -1030,6 +1079,7 @@ fn run_fetch_command(run: &mut Run<'_, '_>, arguments: &FetchArgs) -> Result<Out
             &FetchOptions {
                 window_end: arguments.window_end.unwrap_or_else(Utc::now),
                 only: arguments.source.clone(),
+                watch_waiting: arguments.watch_waiting,
             },
         ),
     }
@@ -1115,7 +1165,7 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
         give_back(lease, run.sink.err);
         computed
     } else {
-        delta::read(&window, &exclusion)?.with_context(|| {
+        delta::read(&window, &exclusion, &Eligibility::configured(&context.config)?)?.with_context(|| {
             format!(
                 "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
                 window.id, window.id
@@ -1180,6 +1230,56 @@ fn run_context(
     );
     run.emit("context", &payload, crate::context_source::print)?;
     Ok(Outcome::Pass)
+}
+
+/// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them,
+/// or with `--check`, C1's report on them.
+fn run_eligible(run: &mut Run<'_, '_>, command: &Command) -> Result<Outcome> {
+    let Command::Eligible {
+        window,
+        from,
+        until,
+        only,
+        check,
+        expect_kept,
+        expect_ready,
+        requests,
+        rows,
+    } = command
+    else {
+        return Err(anyhow!("ctx eligible was dispatched for another command"));
+    };
+    let selection = Selection {
+        window: window.clone(),
+        from: from.as_deref().map(WindowId::parse).transpose()?,
+        until: until.as_deref().map(WindowId::parse).transpose()?,
+        only: *only,
+    };
+    if !*check {
+        let report = eligible::report(run.context, &selection)?;
+        run.emit("eligible", &report, eligible::print)?;
+        return Ok(Outcome::Pass);
+    }
+    let expectations = Expectations {
+        kept: expect_kept
+            .as_deref()
+            .map(read_list)
+            .transpose()?
+            .unwrap_or_default(),
+        ready: expect_ready
+            .as_deref()
+            .map(read_list)
+            .transpose()?
+            .unwrap_or_default(),
+        requests: requests.as_deref().map(read_requests).transpose()?,
+    };
+    let report = eligible_check::check(run.context, &selection, &expectations, rows.as_deref())?;
+    run.emit("eligible", &report, eligible_check::print_check)?;
+    Ok(if report.outcome == CheckOutcome::Passed {
+        Outcome::Pass
+    } else {
+        Outcome::StructuralDefects
+    })
 }
 
 fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>) -> Result<Outcome> {
@@ -1297,11 +1397,17 @@ fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], thread: bool) -> Resu
         results: resolve::resolve(run.context, pointers, thread)?,
     };
     let source_errors = payload.results.iter().any(|result| result.source_error);
+    let unresolvable = payload
+        .results
+        .iter()
+        .any(|result| result.pointer.is_none());
     run.emit("resolve", &payload, |payload, out| {
         resolve::print_resolved(&payload.results, out)
     })?;
     Ok(if source_errors {
         Outcome::SourceErrors
+    } else if unresolvable {
+        Outcome::StructuralDefects
     } else {
         Outcome::Pass
     })

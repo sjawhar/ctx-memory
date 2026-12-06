@@ -56,6 +56,87 @@ fn remote_help_answers_as_local_help_does() -> Result<()> {
     Ok(())
 }
 
+/// `ctx eligible` is a read the server forwards: a remote caller gets what a local run prints,
+/// each message of the window with its verdict.
+#[test]
+fn remote_eligible_is_forwarded() -> Result<()> {
+    let tree = fixture_tree("server-eligible")?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"server-test\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
+    )?;
+    let id = "20261025T120000Z-0000";
+    let root = tree.parent().context("the tree has a parent")?;
+    let dir = root.join("data/windows").join(id);
+    std::fs::create_dir_all(&dir)?;
+    let end = "2026-10-25T12:00:00Z";
+    std::fs::write(
+        dir.join("manifest.json"),
+        json!({"version": 1, "window": id, "generated_at": end, "window_end": end,
+            "sources": {}, "warnings": [], "exit_status": "ok"})
+        .to_string(),
+    )?;
+    let messages = [
+        (
+            "github:example-org/tasks#7/comment/11",
+            "comment",
+            "ada",
+            "User",
+        ),
+        (
+            "github:example-org/tasks#7/comment/12",
+            "comment",
+            "example-reviewer[bot]",
+            "Bot",
+        ),
+        ("github:example-org/tasks@d56570d", "commit", "ada", "User"),
+    ];
+    let mut records = Vec::new();
+    let mut new_messages = Vec::new();
+    for (pointer, label, author, kind) in messages {
+        let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
+        records.push(
+            json!({"source": "github", "record": {"pointer": pointer, "stream": stream,
+                "ts": "2026-10-25T11:00:00Z", "label": label, "author": author,
+                "text": "a message", "raw": {"author_type": kind}}})
+            .to_string(),
+        );
+        new_messages.push(json!({"pointer": pointer, "label": label,
+            "ts": "2026-10-25T11:00:00Z", "author": author, "is_reply": false, "thread": null,
+            "excerpt": "a message", "matches": []}));
+    }
+    std::fs::write(dir.join("records.jsonl"), records.join("\n") + "\n")?;
+    std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    std::fs::write(
+        dir.join("delta.json"),
+        json!({"version": 1, "window": id, "window_end": end, "generated_at": end,
+            "previous_window": null, "new_messages": new_messages, "unreviewed": [],
+            "closed_since_previous": [], "opened_since_previous": []})
+        .to_string(),
+    )?;
+    let local = ctx_local(&tree, &["--json", "eligible", "--window", id])?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.command(&["--json", "eligible", "--window", id])?;
+    drop(server);
+    remove_fixture(&tree)?;
+
+    assert_eq!(reply.status, 200, "unexpected body: {}", reply.body);
+    assert_eq!(reply.field("exit_code")?, &json!(0), "{}", reply.body);
+    let rows = |stdout: &str| -> Result<Vec<Value>> {
+        let envelope: Value =
+            serde_json::from_str(stdout.trim()).with_context(|| format!("decoding {stdout}"))?;
+        Ok(envelope
+            .pointer("/data/windows/0/messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    };
+    let remote = rows(reply.text("stdout")?)?;
+    assert_eq!(remote.len(), 3, "{remote:?}");
+    assert_eq!(remote, rows(&local.stdout)?);
+    Ok(())
+}
+
 #[test]
 fn command_outside_allowlist_is_400() -> Result<()> {
     let tree = fixture_tree("server-allowlist")?;

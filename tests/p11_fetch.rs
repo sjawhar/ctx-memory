@@ -845,6 +845,134 @@ fn a_fetch_prints_the_warnings_of_its_window() -> Result<()> {
     Ok(())
 }
 
+/// A tree with the echo source and a GitHub source; `person_login` set when `ruled`.
+fn github_tree(root: &Path, ruled: bool) -> Result<PathBuf> {
+    let tree = root.join("tree");
+    fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+    let rule = if ruled {
+        "person_login = \"example-person\"\n"
+    } else {
+        ""
+    };
+    fs::write(
+        tree.join("ctx.toml"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n{rule}"),
+    )
+    .with_context(|| format!("writing {}", tree.join("ctx.toml").display()))?;
+    Ok(tree)
+}
+
+/// Writes a completed window `id` under `data` holding a GitHub record for each of `pointers`.
+fn github_window(data: &Path, id: &str, pointers: &[&str]) -> Result<()> {
+    let dir = data.join("windows").join(id);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::write(
+        dir.join("manifest.json"),
+        format!(
+            "{{\"version\":1,\"window\":\"{id}\",\"generated_at\":\"2026-10-25T12:00:00Z\",\"window_end\":\"2026-10-25T12:00:00Z\",\"sources\":{{}},\"warnings\":[],\"exit_status\":\"ok\"}}"
+        ),
+    )?;
+    let mut records = String::new();
+    for pointer in pointers {
+        let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
+        std::fmt::Write::write_fmt(
+            &mut records,
+            format_args!(
+                "{{\"source\":\"github\",\"record\":{{\"pointer\":\"{pointer}\",\"stream\":\"{stream}\",\"ts\":\"2026-10-25T11:00:00Z\",\"author\":\"ada\",\"text\":\"a message\",\"raw\":null}}}}\n"
+            ),
+        )?;
+    }
+    fs::write(dir.join("records.jsonl"), records)?;
+    fs::write(dir.join("rendered.md"), "# window\n")?;
+    Ok(())
+}
+
+/// Each issue and pull request the windows after the marker name goes on the GitHub source's
+/// watch list, once, and a commit names none.
+#[test]
+fn watch_waiting_seeds_the_items_the_waiting_windows_name() -> Result<()> {
+    let root = scratch("watch-waiting")?;
+    let tree = github_tree(&root, true)?;
+    let state = root.join("state");
+    let data = root.join("data");
+    github_window(
+        &data,
+        "20261025T120000Z-0000",
+        &[
+            "github:example-org/tasks#58/comment/1",
+            "github:example-org/tasks#58",
+        ],
+    )?;
+    github_window(
+        &data,
+        "20261025T130000Z-0000",
+        &[
+            "github:example-org/tasks@d56570d",
+            "github:example-org/other#3",
+        ],
+    )?;
+    let fetched = command(&tree, &state)?
+        .env("CTX_DATA_DIR", &data)
+        .args([
+            "fetch",
+            "--watch-waiting",
+            "--source",
+            "echo",
+            "--window-end",
+            "2026-10-25T18:00:00Z",
+        ])
+        .output()
+        .context("running ctx fetch --watch-waiting")?;
+    let watch = fs::read_to_string(data.join("sources/github/watch.json"));
+    remove_scratch(&root)?;
+
+    let stderr = String::from_utf8_lossy(&fetched.stderr);
+    assert_eq!(fetched.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "ctx fetch: watch: seeded 2 item(s) from 2 window(s)"),
+        "{stderr}"
+    );
+    let watch: Value = serde_json::from_str(&watch.context("the watch list was written")?)?;
+    assert_eq!(
+        watch,
+        serde_json::json!({"version": 1, "items": {
+            "github:example-org/other": [3],
+            "github:example-org/tasks": [58],
+        }})
+    );
+    Ok(())
+}
+
+#[test]
+fn watch_waiting_needs_a_person_login() -> Result<()> {
+    let root = scratch("watch-waiting-unruled")?;
+    let tree = github_tree(&root, false)?;
+    let state = root.join("state");
+    let fetched = command(&tree, &state)?
+        .env("CTX_DATA_DIR", root.join("data"))
+        .args([
+            "fetch",
+            "--watch-waiting",
+            "--source",
+            "echo",
+            "--window-end",
+            "2026-10-25T18:00:00Z",
+        ])
+        .output()
+        .context("running ctx fetch --watch-waiting")?;
+    remove_scratch(&root)?;
+
+    assert_eq!(fetched.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&fetched.stdout);
+    assert!(
+        stdout.contains("--watch-waiting needs a github source with person_login"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 /// Stopping a fetch, observed through `/proc`.
 #[cfg(target_os = "linux")]
 mod stopping {
