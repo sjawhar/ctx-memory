@@ -1,6 +1,7 @@
 //! Local SQLite index of normalized source records, rebuilt from the fetch windows.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1133,8 +1134,9 @@ fn read_resolved(directory: &Path) -> Result<Vec<Resolved>> {
     Ok(resolved)
 }
 
-/// Identifies one version of a record by the content a reader quotes.
-fn version(record: &Record) -> Result<String> {
+/// Identifies one version of a record by the content a reader quotes: the SHA-256 of its text,
+/// title, label and author.
+pub(crate) fn version_digest(record: &Record) -> Result<[u8; 32]> {
     #[derive(Serialize)]
     struct Version<'a> {
         text: &'a str,
@@ -1150,7 +1152,17 @@ fn version(record: &Record) -> Result<String> {
         author: record.author.as_deref(),
     })
     .with_context(|| format!("serializing the version of record {}", record.pointer))?;
-    Ok(format!("{:x}", Sha256::digest(&canonical)))
+    Ok(Sha256::digest(&canonical).into())
+}
+
+/// [`version_digest`] in hexadecimal, as the record table keeps it.
+fn version(record: &Record) -> Result<String> {
+    Ok(version_digest(record)?
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        }))
 }
 
 fn read_sources(path: &Path) -> Result<BTreeMap<String, bool>> {
