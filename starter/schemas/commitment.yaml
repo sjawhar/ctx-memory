@@ -3,7 +3,6 @@ type: object
 required:
   - type
   - status
-  - owner
   - what
   - due
 allOf:
