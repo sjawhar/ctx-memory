@@ -379,6 +379,30 @@ for runner_file in policy.yml ctx-record.ts; do
 	refuse_unless_closed "$runner_root/$runner_file" CTX_RUNNER_ROOT
 done
 
+# The runner's library: the files RUNNER_LIBRARY names, the shell functions this script sources
+# and the jq programs it includes, in the directory lib beside the path it was started by
+# (runner/lib in a checkout, /usr/local/bin/lib in the image). They run as root, write the
+# disposition ledger and move the marker, so they are closed to the session as the policy and the
+# record tools are: the directory is named with no symbolic link, followed or not, and neither a
+# file it holds, the directory nor a directory above them may be ctx-agent's or writable by group
+# or others, so no one but root could have put a file or a link there.
+RUNNER_LIBRARY="contract.jq"
+case "$0" in
+*/*) runner_lib="${0%/*}" ;;
+*) runner_lib=. ;;
+esac
+runner_lib="$(CDPATH='' cd -- "${runner_lib:-/}" && pwd)/lib" ||
+	refuse "could not open the directory run-cycle.sh was started from: '$0'"
+if [ ! -d "$runner_lib" ] || [ "$(readlink -f -- "$runner_lib")" != "$runner_lib" ]; then
+	refuse "run-cycle.sh must have its library beside it, the directory lib, named with no symbolic link: '$runner_lib'"
+fi
+for runner_file in $RUNNER_LIBRARY; do
+	if [ ! -f "$runner_lib/$runner_file" ] || [ -L "$runner_lib/$runner_file" ]; then
+		refuse "the runner library must hold $runner_file as a file of its own: '$runner_lib'"
+	fi
+	refuse_unless_closed "$runner_lib/$runner_file" "the runner library"
+done
+
 # Every request this execution sends the server, from the pending read below to the session's
 # last write, names its session in the server's request log, and every record the session writes
 # is committed with a `Session:` trailer; ctx takes both from CTX_SESSION. Without it they would
@@ -1474,9 +1498,8 @@ window_result() {
 	{
 		printf '%s\n' "$2"
 		printf '%s\n' "${result_line#window-result }"
-	} | jq -cs '
-		def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
-		def reason: type == "string" and IN("nothing-new", "not-a-record", "already-recorded");
+	} | jq -cs -L "$runner_lib" '
+		include "contract";
 		.[0] as $pending | .[1:]
 		|
 		([$pending.data.windows[]? | objects
@@ -1489,7 +1512,7 @@ window_result() {
 			| $listed[$window] as $allowed
 			| {window: $window, dispositions: [.dispositions[]? | objects
 				| (if (.record | record_path) and (has("reason") | not) then {record}
-					elif (.reason | reason) and (has("record") | not) then {reason}
+					elif (.reason | worker_reason) and (has("record") | not) then {reason}
 					else empty end)
 					+ {pointers: [.pointers[]? | strings | select(IN($allowed[]))]}
 				| select(.pointers | length > 0)]}]
@@ -1558,17 +1581,16 @@ undisposed() {
 	*) ledger_file="$ledger_dir/$1.jsonl" ;;
 	esac
 	[ -f "$ledger_file" ] || ledger_file=/dev/null
-	printf '%s' "$2" | jq -Rnr --arg window "$1" --slurpfile wanted /dev/stdin --arg output "${3-count}" '
+	printf '%s' "$2" | jq -Rnr -L "$runner_lib" --arg window "$1" --slurpfile wanted /dev/stdin --arg output "${3-count}" '
+		include "contract";
 		$wanted[0] as $wanted
 		| def nonempty: type == "string" and length > 0;
 		def complete:
 			try (type == "object" and (.pointer | nonempty) and .window == $window
 				and (.at | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and (fromdateiso8601 | type == "number"))
 				and (.mode | IN("windows", "threads")) and (.session | nonempty)
-				and (if .disposition == "record" then
-					.record | type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$")
-				elif .disposition == "none" then
-					.reason | test("^(?:(?:released:)?(?:nothing-new|not-a-record|already-recorded)|handoff-declined:(?:already-recorded|conflict|not-a-record|nothing-new|unsupported)(?:,(?:already-recorded|conflict|not-a-record|nothing-new|unsupported))*)$")
+				and (if .disposition == "record" then .record | record_path
+				elif .disposition == "none" then .reason | ledger_reason
 				else false end)) catch false;
 		(reduce inputs as $line ({};
 			(try ($line | fromjson) catch null) as $entry
@@ -1710,8 +1732,8 @@ thread_result() {
 	"thread-result "*) ;;
 	*) printf '%s\n' '{"done":[],"notes":[]}'; return 0 ;;
 	esac
-	printf '%s\n' "${thread_line#thread-result }" | jq -c --slurpfile assignment "$2" '
-		def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
+	printf '%s\n' "${thread_line#thread-result }" | jq -c -L "$runner_lib" --slurpfile assignment "$2" '
+		include "contract";
 		def pointer: type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
 		. as $result | $assignment[0].threads as $allowed
 		| if (.notes|type)=="array" then . else error("notes must be an array") end
@@ -1730,7 +1752,7 @@ thread_result() {
 				| select(all(.dispositions[]; . as $d | (.pointers|type)=="array"
 					and ([has("record"),has("reason"),has("handed_on")]|map(select(.))|length)==1
 					and ((has("record") and (.record|record_path))
-						or (has("reason") and (.reason|IN("nothing-new","not-a-record","already-recorded"))
+						or (has("reason") and (.reason|worker_reason)
 							and all(.pointers[]; . as $p | all($notes[]; .thread!=$entry.thread or .for!=$p)))
 						or (has("handed_on") and (.handed_on|record_path) and all(.pointers[]; . as $p
 							| ([$notes[]|select(.thread==$entry.thread and .for==$p)]|first|.record)==$d.handed_on)))))
@@ -1848,10 +1870,11 @@ drop_stale_notes() {
 # holds is of the same version (drop_stale_notes removed older ones), so it keeps its
 # acknowledgement and gains the windows.
 merge_thread_notes() {
-	thread_state="$(printf '%s\n' "$thread_state" "$2" | jq -cs --slurpfile assignment "$1" '
+	thread_state="$(printf '%s\n' "$thread_state" "$2" | jq -cs -L "$runner_lib" --slurpfile assignment "$1" '
+		include "contract";
 		.[1] as $result | .[0] | reduce $result.notes[] as $note (.;
 			($assignment[0].threads|map(select(.thread_key==$note.thread))|first) as $origin
-			| ([.notes|to_entries[]|select([.value.thread,.value.record,.value.pointer,.value.for]==[$note.thread,$note.record,$note.pointer,$note.for])|.key]|first) as $index
+			| ([.notes|to_entries[]|select((.value|note_identity)==($note|note_identity))|.key]|first) as $index
 			| if $index==null then .notes+=[$note+{windows:$origin.windows}
 					+(if $note|has("for") then {delivered:[$origin.delivered[]?|select(.pointer==$note.for)]} else {} end)]
 				else .notes[$index].windows=((.notes[$index].windows+$origin.windows)|unique) end)')"
@@ -2046,8 +2069,9 @@ cross_result() {
 
 finalize_handoffs() {
 	handoff_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	thread_state="$(printf '%s\n' "$thread_state" "$acknowledged_notes" | jq -cs '
-		.[1] as $ack | .[0] | .notes |= map(. as $note | ([$ack[]|select([.thread,.record,.pointer,.for]==[$note.thread,$note.record,$note.pointer,$note.for])]|first) as $ack
+	thread_state="$(printf '%s\n' "$thread_state" "$acknowledged_notes" | jq -cs -L "$runner_lib" '
+		include "contract";
+		.[1] as $ack | .[0] | .notes |= map(. as $note | ([$ack[]|select(note_identity==($note|note_identity))]|first) as $ack
 			| if $ack==null then . else .ack=$ack end)')" || return 1
 	completed_handoffs="$(printf '%s' "$thread_state" | jq -c '
 		[.notes|group_by([.thread,.for])[]|select(all(.[];.ack!=null))]')" || return 1
@@ -2055,10 +2079,11 @@ finalize_handoffs() {
 		[ -n "$handoff_group" ] || continue
 		handoff_pointer="$(printf '%s' "$handoff_group" | jq -r '.[0].for//""')"
 		if [ -n "$handoff_pointer" ]; then
-			handoff_disposition="$(printf '%s' "$handoff_group" | jq -c '
+			handoff_disposition="$(printf '%s' "$handoff_group" | jq -c -L "$runner_lib" '
+				include "contract";
 				([.[].ack|select(.disposition=="record")]|first) as $record
 				| if $record!=null then {record:$record.record,pointers:[.[0].for]}
-					else {reason:("handoff-declined:"+([.[].ack.reason]|unique|join(","))),pointers:[.[0].for]} end')"
+					else {reason:declined_reason([.[].ack.reason]),pointers:[.[0].for]} end')"
 			handoff_windows="$(printf '%s' "$pending" | jq -c --arg pointer "$handoff_pointer" --argjson disposition "$handoff_disposition" '
 				{windows:[.data.windows[]|. as $window|select($pointer|IN($window.listed_pointers[]))|{window,dispositions:[$disposition]}]}')" || return 1
 			while IFS= read -r handoff_window; do
@@ -2177,13 +2202,13 @@ run_cross_thread() {
 		check_session_marker "after the cross-thread step"
 		[ -z "$marker_moved" ] || return 1
 		if [ "$status" -eq 0 ]; then
-			acknowledged_notes="$(printf '%s\n' "$(cross_result "$cross_dir")" "$round_notes" "$(record_writes --paths "$cross_dir.events.json")" | jq -cs '
+			acknowledged_notes="$(printf '%s\n' "$(cross_result "$cross_dir")" "$round_notes" "$(record_writes --paths "$cross_dir.events.json")" | jq -cs -L "$runner_lib" '
+				include "contract";
 				.[1] as $notes | .[2] as $paths | .[0]
-				| def identity: [.thread,.record,.pointer,.for];
-				def named: . as $entry | any($notes[]; identity==($entry|identity));
+				| def named: . as $entry | any($notes[]; note_identity==($entry|note_identity));
 				([.applied[]?|objects|select(named)|select(.record|IN($paths[]))|{thread,record,pointer,disposition:"record"}+(if has("for") then {for} else {} end)]
-				+[.declined[]?|objects|select(named)|select(.reason|IN("nothing-new","not-a-record","already-recorded","unsupported","conflict"))|{thread,record,pointer,reason,disposition:"none"}+(if has("for") then {for} else {} end)])
-				| group_by(identity)|map(select(length==1)|.[0])')" || return 1
+				+[.declined[]?|objects|select(named)|select(.reason|decline_reason)|{thread,record,pointer,reason,disposition:"none"}+(if has("for") then {for} else {} end)])
+				| group_by(note_identity)|map(select(length==1)|.[0])')" || return 1
 			ack_missing="$(missing_records "$(printf '%s' "$acknowledged_notes" | jq -c 'map(.record)')")" || return 1
 			acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$ack_missing" | jq -cs '
 				.[1] as $missing | .[0] | map(select(.record | IN($missing[]) | not))')" || return 1
@@ -2234,15 +2259,19 @@ read_replay_threads() {
 }
 
 release_thread() {
-	case "$2" in nothing-new | not-a-record | already-recorded) ;; *) refuse "invalid release reason: $2" ;; esac
+	jq -en -L "$runner_lib" --arg reason "$2" 'include "contract"; $reason | worker_reason' >/dev/null ||
+		refuse "invalid release reason: $2"
 	read_thread_pending
 	released="$(printf '%s' "$pending" | jq -c --arg key "$1" '.data.threads[]|select(.thread_key==$key)')"
 	[ -n "$released" ] || refuse "the pending answer does not list thread $1"
 	released_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	thread_state="$(printf '%s\n' "$thread_state" "$released" | jq -cs --arg reason "$2" --arg at "$released_at" '
-		.[1] as $t | .[0] | .handled[$t.thread_key]={pointers:$t.new_pointers,windows:$t.windows,delivered:($t.delivered//[]),outcome:("released:"+$reason),at:$at}
+	thread_state="$(printf '%s\n' "$thread_state" "$released" | jq -cs -L "$runner_lib" --arg reason "$2" --arg at "$released_at" '
+		include "contract";
+		.[1] as $t | .[0] | .handled[$t.thread_key]={pointers:$t.new_pointers,windows:$t.windows,delivered:($t.delivered//[]),outcome:released_reason($reason),at:$at}
 		| del(.failed[$t.thread_key]) | .notes|=map(select(.thread!=$t.thread_key))')"
-	released_result="$(printf '%s' "$released" | jq -c --arg reason "$2" '{done:[{thread:.thread_key,dispositions:[{reason:("released:"+$reason),pointers:.new_pointers}]}]}')"
+	released_result="$(printf '%s' "$released" | jq -c -L "$runner_lib" --arg reason "$2" '
+		include "contract";
+		{done:[{thread:.thread_key,dispositions:[{reason:released_reason($reason),pointers:.new_pointers}]}]}')"
 	write_dispositions threads "$execution" "$(thread_dispositions "$pending" "$released_result")"
 	save_thread_state
 	echo "run-cycle: released thread $1 as $2; the next cycle may pass its window"

@@ -7,7 +7,8 @@ use std::process::Command;
 use anyhow::{ensure, Context as _, Result};
 
 use crate::fixtures::{
-    remove_scratch, repo, runner, scratch, script_function, write_executable, EXAMPLE_MODEL,
+    install_runner, remove_scratch, repo, runner, runner_lib, runner_library, scratch,
+    script_function, write_executable, EXAMPLE_MODEL,
 };
 use crate::outcome::{answer, listed_pointer, pending_answer, wrote};
 
@@ -58,6 +59,9 @@ impl CycleRig {
         std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o444))?;
         std::fs::set_permissions(root.join("opt"), std::fs::Permissions::from_mode(0o555))?;
         make_runner_root(&root.join("runner"))?;
+        // The runner itself, with its library beside it, as the image installs both: root's here
+        // stands for the test's own user, and the library is closed to writes.
+        install_runner(&root.join("entry"), &runner("run-cycle.sh")?)?;
         let omp_log = root.join("omp-started");
         write_ctx(
             &bin,
@@ -176,7 +180,7 @@ impl CycleRig {
     }
 
     fn command(&self) -> Result<Command> {
-        self.command_for(&repo().join("runner/run-cycle.sh"))
+        self.command_for(&self.root.join("entry/run-cycle.sh"))
     }
 
     /// [`Self::command`] running `script` in place of the repository's `run-cycle.sh`.
@@ -270,9 +274,10 @@ impl CycleRig {
             "KEY_FILE=/run/ctx-agent/model-key",
             &format!("KEY_FILE='{}'", key_file.display()),
         );
+        // Executable, as the image installs it: the runner runs itself again under its lease. Its
+        // library goes beside it, where it sources it.
+        install_runner(&self.root, &script)?;
         let copy = self.root.join("run-cycle.sh");
-        // Executable, as the image installs it: the runner runs itself again under its lease.
-        write_executable(&copy, &script)?;
         // The provider file names the key file the runner writes, so it moves with it.
         self.replace_models(
             &runner("models.example.yml")?
@@ -1302,6 +1307,89 @@ fn the_runner_refuses_a_runner_root_the_session_user_can_change() -> Result<()> 
         });
     rig.remove()?;
     result
+}
+
+/// The runner's library is code the runner runs as root, so `run-cycle.sh` refuses to start
+/// unless the directory `lib` beside the path it was started by holds every file
+/// `RUNNER_LIBRARY` names, each a file of its own, closed to the session's user as
+/// `CTX_RUNNER_ROOT` is, in a directory named with no symbolic link. The rig's installed copy,
+/// with its library, gets past the check to the next one.
+#[test]
+fn the_runner_refuses_a_missing_or_open_library() -> Result<()> {
+    let rig = CycleRig::new("lib-check")?;
+    rig.pretend_root()?;
+    let script = runner("run-cycle.sh")?;
+    let set_mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    let first = runner_library()?
+        .into_iter()
+        .next()
+        .context("RUNNER_LIBRARY names no file")?;
+    let bare = rig.root.join("bare");
+    std::fs::create_dir(&bare)?;
+    write_executable(&bare.join("run-cycle.sh"), &script)?;
+    let missing = rig.command_for(&bare.join("run-cycle.sh"))?.output()?;
+    let partial = rig.root.join("partial");
+    install_runner(&partial, &script)?;
+    set_mode(&partial.join("lib"), 0o755)?;
+    std::fs::remove_file(partial.join("lib").join(&first))?;
+    set_mode(&partial.join("lib"), 0o555)?;
+    let incomplete = rig.command_for(&partial.join("run-cycle.sh"))?.output()?;
+    let linked = rig.root.join("linked");
+    std::fs::create_dir(&linked)?;
+    write_executable(&linked.join("run-cycle.sh"), &script)?;
+    std::os::unix::fs::symlink(rig.root.join("entry/lib"), linked.join("lib"))?;
+    let through_link = rig.command_for(&linked.join("run-cycle.sh"))?.output()?;
+    let open = rig.root.join("open");
+    install_runner(&open, &script)?;
+    set_mode(&open.join("lib").join(&first), 0o664)?;
+    let writable = rig.command_for(&open.join("run-cycle.sh"))?.output()?;
+    let control = rig.run()?;
+    let result = assert_refused(&rig, &missing, "must have its library beside it")
+        .context("no library beside the runner")
+        .and_then(|()| {
+            assert_refused(&rig, &incomplete, &format!("must hold {first} as a file"))
+                .context("a library without one of its files")
+        })
+        .and_then(|()| {
+            assert_refused(&rig, &through_link, "with no symbolic link")
+                .context("a library through a symbolic link")
+        })
+        .and_then(|()| {
+            assert_refused(&rig, &writable, "on the way to the runner library")
+                .context("a library file the group can rewrite")
+        })
+        .and_then(|()| {
+            let stderr = String::from_utf8_lossy(&control.stderr);
+            ensure!(
+                !stderr.contains("its library beside it")
+                    && !stderr.contains("the runner library")
+                    && stderr.contains("can write"),
+                "the installed runner did not get past the library check to the share's: {stderr}"
+            );
+            Ok(())
+        });
+    rig.remove()?;
+    result
+}
+
+/// `RUNNER_LIBRARY`, the list the runner checks before it sources its library and the image
+/// installs, names every file of `runner/lib` and nothing else, so no library file ships
+/// unchecked or is left out of the image.
+#[test]
+fn the_runner_library_names_every_file_of_runner_lib() -> Result<()> {
+    let mut files = std::fs::read_dir(runner_lib())?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    files.sort();
+    let mut named = runner_library()?;
+    named.sort();
+    ensure!(
+        !named.is_empty() && named == files,
+        "RUNNER_LIBRARY names {named:?}, and runner/lib holds {files:?}"
+    );
+    Ok(())
 }
 
 /// Cloud Run can start two executions of one job at once, and only the lease keeps one of them

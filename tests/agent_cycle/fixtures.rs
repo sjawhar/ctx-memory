@@ -20,6 +20,46 @@ pub(super) fn runner(name: &str) -> Result<String> {
     std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
 }
 
+/// The runner's library in this checkout, `runner/lib`, which `run-cycle.sh` sources and includes
+/// from the directory `lib` beside it; the functions a test runs read their jq programs from it.
+pub(super) fn runner_lib() -> PathBuf {
+    repo().join("runner/lib")
+}
+
+/// The files of the runner's library, as `run-cycle.sh`'s `RUNNER_LIBRARY` names them.
+pub(super) fn runner_library() -> Result<Vec<String>> {
+    let script = runner("run-cycle.sh")?;
+    let line = script
+        .lines()
+        .find_map(|line| line.strip_prefix("RUNNER_LIBRARY="))
+        .context("run-cycle.sh names no RUNNER_LIBRARY")?;
+    Ok(line
+        .trim_matches('"')
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Installs `script` as `dir/run-cycle.sh`, executable, with this checkout's runner library beside
+/// it in `dir/lib`, closed to writes as the image keeps it. A library already there stays.
+pub(super) fn install_runner(dir: &Path, script: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    write_executable(&dir.join("run-cycle.sh"), script)?;
+    let lib = dir.join("lib");
+    if lib.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir(&lib)?;
+    for entry in std::fs::read_dir(runner_lib())? {
+        let entry = entry?;
+        let copy = lib.join(entry.file_name());
+        std::fs::copy(entry.path(), &copy)?;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o444))?;
+    }
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o555))?;
+    Ok(())
+}
+
 /// The shell function `name` of `runner/run-cycle.sh`, from its `name() {` line to the first line
 /// that is `}`, so a test can run the script's own code with `sh`.
 pub(super) fn script_function(name: &str) -> Result<String> {

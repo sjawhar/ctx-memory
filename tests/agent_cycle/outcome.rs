@@ -15,7 +15,7 @@ use std::process::{Command, ExitStatus};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, runner, scratch, script_function};
+use crate::fixtures::{remove_scratch, runner, runner_lib, scratch, script_function};
 use crate::policy::pass_complete_line;
 
 /// One session the runner starts: omp's exit status and what omp wrote to its stdout.
@@ -334,6 +334,7 @@ AGENT_USER=ctx-agent
 pass='{pass}'
 windows=1
 CTX_DATA_DIR="$VERDICT_DIR/data"
+runner_lib='{runner_lib}'
 ledger_dir="$CTX_DATA_DIR/dispositions"
 execution=ctx-agent-test-1
 CTX_SESSION="$execution"
@@ -370,6 +371,7 @@ timeout() {{ shift; "$@"; }}
         ctx = ctx_stand_in(),
         session_stand_in = SESSION_STAND_IN,
         pass = pass.unwrap_or_default(),
+        runner_lib = runner_lib().display(),
     );
     let output = Command::new("sh")
         .arg("-c")

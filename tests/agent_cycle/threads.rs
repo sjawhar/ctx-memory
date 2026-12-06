@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, scratch, script_function};
+use crate::fixtures::{remove_scratch, runner_lib, scratch, script_function};
 
 const FUNCTIONS: &[&str] = &[
     "assign_threads",
@@ -74,6 +74,7 @@ pub(super) struct Harness {
 
 const THREAD_PRELUDE: &str = r#"
 CTX_DATA_DIR="$TEST_ROOT/data"
+runner_lib="$RUNNER_LIB"
 ledger_dir="$CTX_DATA_DIR/dispositions"
 thread_state_file="$CTX_DATA_DIR/agent-sessions/thread-state.json"
 execution=trial-test
@@ -204,7 +205,8 @@ impl Harness {
         command
             .args(["-eu", "-c"])
             .arg(format!("{functions}\n{THREAD_PRELUDE}\n{body}\n"))
-            .env("TEST_ROOT", &self.root);
+            .env("TEST_ROOT", &self.root)
+            .env("RUNNER_LIB", runner_lib());
         Ok(command)
     }
 

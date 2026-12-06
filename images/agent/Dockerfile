@@ -44,7 +44,10 @@ RUN apt-get update \
 # /out holds what the final stage copies, laid out as it lands: bin/ goes to /usr/local/bin and
 # opt/ to /opt/ctx-memory. Each archive's digest is checked before anything in it is extracted; the
 # `ctx` archive holds that one file. Of the share archive only the files the image contract names
-# are installed: the two skills, the cycle and trial scripts, policy.yml and ctx-record.ts.
+# are installed: the two skills, the cycle and trial scripts, the cycle's library (each file
+# run-cycle.sh's RUNNER_LIBRARY names, from runner/lib to the directory lib beside run-cycle.sh,
+# where it sources them; a file the list names that the archive lacks fails the build),
+# policy.yml and ctx-record.ts.
 # runner/omp.lock is read below and not installed, and runner/models.example.yml is not installed,
 # because the provider file is the deployment's own.
 RUN set -eu; \
@@ -64,6 +67,10 @@ RUN set -eu; \
     rm /tmp/ctx.tar.gz /tmp/share.tar.gz; \
     chmod 0755 /out/bin/ctx; \
     install -m 0755 /tmp/share/runner/run-cycle.sh /tmp/share/runner/thread-report.sh /tmp/share/runner/thread-trial.sh /out/bin/; \
+    library="$(sed -n 's/^RUNNER_LIBRARY="\(.*\)"$/\1/p' /tmp/share/runner/run-cycle.sh)"; \
+    test -n "$library"; \
+    install -d -m 0755 /out/bin/lib; \
+    for file in $library; do install -m 0755 "/tmp/share/runner/lib/$file" /out/bin/lib/; done; \
     install -m 0644 /tmp/share/runner/policy.yml /tmp/share/runner/ctx-record.ts /out/opt/; \
     cp -R /tmp/share/skills /out/opt/skills; \
     find /out/opt/skills -type d -exec chmod 0755 {} +; \
@@ -105,11 +112,11 @@ RUN apt-get update \
     && groupadd --system --gid 10001 ctx-agent \
     && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/ctx-agent \
         --shell /usr/sbin/nologin ctx-agent
-# ctx, omp and run-cycle.sh to /usr/local/bin, and the policy, the record tools and the skills to
-# /opt/ctx-memory, all root's and closed to writes. omp loads ctx-record.ts, the session's only
-# writes, with --trusted-extension. That flag stops extension discovery and nothing more: omp still
-# discovers custom tools, plugin tools and MCP servers under HOME and its working directory when
-# it starts. Those are closed below, by making every place they are read from root's.
+# ctx, omp, run-cycle.sh and its library (lib/) to /usr/local/bin, and the policy, the record tools
+# and the skills to /opt/ctx-memory, all root's and closed to writes. omp loads ctx-record.ts, the
+# session's only writes, with --trusted-extension. That flag stops extension discovery and nothing
+# more: omp still discovers custom tools, plugin tools and MCP servers under HOME and its working
+# directory when it starts. Those are closed below, by making every place they are read from root's.
 COPY --from=release /out/bin/ /usr/local/bin/
 COPY --from=release /out/opt/ /opt/ctx-memory/
 # HOME is where omp reads its settings (<HOME>/.omp/agent/config.yml), its model provider

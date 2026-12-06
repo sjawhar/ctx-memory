@@ -1,4 +1,5 @@
 use super::threads::{answer, thread, Harness};
+use crate::fixtures::runner_lib;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -591,6 +592,60 @@ fn cross_declines_accept_exactly_the_five_supported_reasons() -> Result<()> {
             (reason == "maybe").then_some(1),
             "{reason}"
         );
+    }
+    Ok(())
+}
+
+/// The decline reasons are defined once, in `runner/lib/contract.jq`: a reason added there and
+/// nowhere else is accepted by the cross-thread acknowledgement and written and counted complete
+/// in the disposition ledger, so the marker passes the window. The contract as shipped refuses it.
+#[test]
+fn a_decline_reason_added_only_to_the_contract_is_accepted_by_the_acknowledgement_and_the_ledger(
+) -> Result<()> {
+    let contract = std::fs::read_to_string(runner_lib().join("contract.jq"))?;
+    let listed = "\"unsupported\", \"conflict\"]";
+    ensure!(
+        contract.contains(listed),
+        "contract.jq no longer lists the decline reasons as this test expects: {contract}"
+    );
+    for added in [false, true] {
+        let h = fixture("notes-decline-contract")?;
+        let lib = h.root.join("lib");
+        std::fs::create_dir(&lib)?;
+        for entry in std::fs::read_dir(runner_lib())? {
+            let entry = entry?;
+            std::fs::copy(entry.path(), lib.join(entry.file_name()))?;
+        }
+        if added {
+            std::fs::write(
+                lib.join("contract.jq"),
+                contract.replace(listed, "\"unsupported\", \"conflict\", \"superseded\"]"),
+            )?;
+        }
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                    &[note("decisions/x.md", true)]
+                ),
+                cross(vec![], vec![ack("decisions/x.md", Some("superseded"))], &[])
+            ]),
+        )?;
+        let out = h.run("runner_lib=\"$TEST_ROOT/lib\"; run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(h.calls().contains("marker advance w1"), added, "{added}");
+        assert_eq!(state_count(&h)?, (!added).then_some(1), "{added}");
+        if added {
+            assert_eq!(
+                ledger(&h, "w1")?.pointer("/0/reason"),
+                Some(&json!("handoff-declined:superseded"))
+            );
+        }
     }
     Ok(())
 }
