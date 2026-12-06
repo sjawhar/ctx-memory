@@ -115,7 +115,7 @@ async fn serve_context(
                     return Ok(Ended::Forbidden(caller.email));
                 }
             }
-            match context_source::prepare(&context, scope.as_deref(), limits) {
+            match context_source::scope::prepare(&context, scope.as_deref(), limits) {
                 Ok(prepared) => prepared,
                 Err(error) => match error.downcast::<Refused>() {
                     Ok(refused) => return Ok(Ended::Refused(refused)),

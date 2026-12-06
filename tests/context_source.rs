@@ -680,7 +680,7 @@ fn scoped_context_refuses_malformed_scopes_and_missing_records() -> Result<()> {
 
 #[test]
 fn github_context_links_cover_item_events_but_not_commits_or_other_schemes() {
-    use ctx_memory::context_source::github_link;
+    use ctx_memory::context_source::scope::github_link;
     for suffix in [
         "",
         "/comment/1",
