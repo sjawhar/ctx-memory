@@ -138,6 +138,12 @@ done_thread_keys() {
 			| .thread_key]'
 }
 
+# Records worker session $1's result $3 for assignment file $2 in the thread state, with $4 how
+# the session stopped (judge_session's "stop"). A done thread is handled. A thread not done counts
+# a failure when the session finished, stopped on the model, or stopped at its time limit working
+# that thread alone; a session its time limit stopped while it held several threads gives each a
+# count of at least 1, so the next round works each alone (assign_threads) rather than packing
+# them the same way again. A session the runner terminated counts nothing.
 update_thread_state() {
 	state_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	thread_state="$(printf '%s\n' "$thread_state" "$3" | jq -cs --slurpfile assignment "$2" \
@@ -151,8 +157,10 @@ update_thread_state() {
 					delivered:((.handled[$t.thread_key].delivered//[])+($t.delivered//[])|unique),
 					outcome:(if any($done.dispositions[];has("record")) then "record" else "none" end),at:$at}
 				| if all(.notes[]?; .thread!=$t.thread_key or .ack!=null) then del(.failed[$t.thread_key]) else . end
-			elif ($stop|IN("finished","model")) or ($stop=="time-limit" and ($assignment[0].threads|length)==1) then
-				.failed[$t.thread_key] = {count:((.failed[$t.thread_key].count//0)+1),
+			elif $stop|IN("finished","model","time-limit") then
+				(.failed[$t.thread_key].count//0) as $before
+				| .failed[$t.thread_key] = {
+					count:(if $stop=="time-limit" and ($assignment[0].threads|length)>1 then [$before,1]|max else $before+1 end),
 					window:(.failed[$t.thread_key].window//$t.windows[0]//""),
 					since:(.failed[$t.thread_key].since//$at),sessions:((.failed[$t.thread_key].sessions//[])+[$session])}
 			else . end)')"

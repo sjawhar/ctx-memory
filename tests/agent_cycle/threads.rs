@@ -638,18 +638,16 @@ fn a_session_the_runner_stopped_counts_no_failure() -> Result<()> {
         "assignment",
         &json!({"threads":[thread("A",1,&["w1"]),thread("B",1,&["w1"])]}),
     )?;
-    for stop in ["terminated", "time-limit"] {
-        let out=h.run(&format!("update_thread_state test \"$TEST_ROOT/assignment\" '{{\"done\":[],\"notes\":[]}}' '{stop}'; save_thread_state"))?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            field(&h.get("data/agent-sessions/thread-state.json")?, "/failed")?,
-            &json!({})
-        );
-    }
+    let out=h.run("update_thread_state test \"$TEST_ROOT/assignment\" '{\"done\":[],\"notes\":[]}' terminated; save_thread_state")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        field(&h.get("data/agent-sessions/thread-state.json")?, "/failed")?,
+        &json!({})
+    );
     h.put("assignment", &json!({"threads":[thread("C",1,&["w1"])]}))?;
     let out=h.run("update_thread_state test \"$TEST_ROOT/assignment\" '{\"done\":[],\"notes\":[]}' time-limit; save_thread_state")?;
     ensure!(out.status.success());
@@ -660,6 +658,151 @@ fn a_session_the_runner_stopped_counts_no_failure() -> Result<()> {
         )?,
         &json!(1)
     );
+    Ok(())
+}
+
+/// Makes each worker session whose directory name matches shell pattern `pattern` end as omp ends
+/// one its time limit stopped while a tool ran: exit 0, with a last message that still asks for a
+/// tool.
+fn stop_workers_at_the_time_limit(h: &Harness, pattern: &str) -> Result<()> {
+    std::fs::write(
+        h.root.join("after-session"),
+        format!(
+            "case \"$1\" in {pattern}) ;; *) exit 0 ;; esac\n\
+             printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}}}}' >> \"$1.events.json\"\n"
+        ),
+    )?;
+    Ok(())
+}
+
+fn shared_window(h: &Harness) -> Result<()> {
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None)],
+            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
+        ),
+    )
+}
+
+/// A shared worker session its time limit stopped gives each of its threads a failure count of at
+/// least 1, with the window, start and session a model error records, so the next round works each
+/// alone instead of packing them the same way again; a model error still counts as before.
+#[test]
+fn a_shared_session_stopped_at_its_time_limit_counts_each_thread_failed_once() -> Result<()> {
+    for (case, answers, hook) in [
+        ("time-limit", json!([{"done":[]}]), true),
+        ("model-error", json!([{"done":[],"exit":1}]), false),
+    ] {
+        let h = Harness::new(&format!("thread-shared-{case}"))?;
+        shared_window(&h)?;
+        h.put("answers", &answers)?;
+        if hook {
+            stop_workers_at_the_time_limit(&h, "*w[0-9]*")?;
+        }
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let state = h.get("data/agent-sessions/thread-state.json")?;
+        for key in ["A", "B"] {
+            let failed = field(&state, &format!("/failed/{key}"))?;
+            assert_eq!(field(failed, "/count")?, &json!(1), "{case}: {state}");
+            assert_eq!(field(failed, "/window")?, &json!("w1"), "{case}: {state}");
+            assert_eq!(
+                field(failed, "/sessions")?,
+                &json!(["trial-test.r1w1"]),
+                "{case}: {state}"
+            );
+            ensure!(
+                field(failed, "/since")?.is_string(),
+                "{case}: no start in {state}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Threads whose shared session stopped at its time limit are worked alone in the next round; one
+/// that then stops alone at its limit counts a second failure and blocks with the alert, so the run
+/// fails rather than repeating the same packing with exit 0.
+#[test]
+fn threads_a_shared_session_ran_out_of_time_on_run_alone_and_then_block() -> Result<()> {
+    let h = Harness::new("thread-time-limit-livelock")?;
+    shared_window(&h)?;
+    h.put("answers", &json!(vec![json!({"done":[]}); 20]))?;
+    stop_workers_at_the_time_limit(&h, "*w[0-9]*")?;
+    let out = h.run("run_threads")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(!out.status.success(), "the run passed: {stderr}");
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r1w1.threads.json")?,
+            "/threads"
+        )?
+        .as_array()
+        .map(Vec::len),
+        Some(2)
+    );
+    for (session, key) in [("r2w1", "A"), ("r2w2", "B")] {
+        let threads = h.get(&format!(
+            "data/agent-sessions/trial-test.{session}.threads.json"
+        ))?;
+        assert_eq!(field(&threads, "/threads/0/thread_key")?, &json!(key));
+        assert_eq!(
+            field(&threads, "/threads")?.as_array().map(Vec::len),
+            Some(1)
+        );
+        ensure!(
+            stderr.contains(&format!(
+                "thread blocked: {key} in window w1, failed 2 times"
+            )),
+            "{stderr}"
+        );
+    }
+    let starts = h
+        .calls()
+        .lines()
+        .filter(|c| c.starts_with("start "))
+        .count();
+    assert_eq!(starts, 3, "{}", h.calls());
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(
+        field(&state, "/failed/A/sessions")?,
+        &json!(["trial-test.r1w1", "trial-test.r2w1"])
+    );
+    Ok(())
+}
+
+/// A thread isolated after its shared session ran out of time that then finishes alone is handled
+/// and its failure is cleared.
+#[test]
+fn a_thread_isolated_after_a_shared_time_limit_that_finishes_alone_is_cleared() -> Result<()> {
+    let h = Harness::new("thread-time-limit-cleared")?;
+    shared_window(&h)?;
+    h.put("answers", &json!([{"done":[]}, {}, {}]))?;
+    stop_workers_at_the_time_limit(&h, "*.r1w1")?;
+    let out = h.run("run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(field(&state, "/failed")?, &json!({}), "{state}");
+    for (session, key) in [("r2w1", "A"), ("r2w2", "B")] {
+        let threads = h.get(&format!(
+            "data/agent-sessions/trial-test.{session}.threads.json"
+        ))?;
+        assert_eq!(field(&threads, "/threads/0/thread_key")?, &json!(key));
+        assert_eq!(
+            field(&threads, "/threads")?.as_array().map(Vec::len),
+            Some(1)
+        );
+    }
+    assert!(h.calls().contains("marker advance w1"), "{}", h.calls());
     Ok(())
 }
 
