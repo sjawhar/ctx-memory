@@ -1180,7 +1180,7 @@ fn read_resolved(directory: &Path) -> Result<Vec<Resolved>> {
 }
 
 /// Identifies one version of a record by the content a reader quotes.
-fn version(record: &Record) -> Result<String> {
+pub(crate) fn version(record: &Record) -> Result<String> {
     #[derive(Serialize)]
     struct Version<'a> {
         text: &'a str,

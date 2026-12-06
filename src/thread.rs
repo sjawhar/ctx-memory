@@ -54,6 +54,8 @@ pub struct ThreadView {
     pub thread_key: String,
     /// The thread's messages the answer lists, each once, in the answer's order.
     pub new_pointers: Vec<String>,
+    /// Each delivered occurrence, including its stored content version.
+    pub delivered: Vec<Delivered>,
     /// The windows those messages are in, in the answer's order.
     pub windows: Vec<String>,
     /// The records that cite a message of the thread, by path.
@@ -61,6 +63,14 @@ pub struct ThreadView {
     /// The thread's stored messages the eligibility rule keeps.
     pub stored_messages: usize,
     pub streams: Vec<String>,
+}
+
+/// One occurrence of a new pointer in a waiting window.
+#[derive(Debug, Serialize)]
+pub struct Delivered {
+    pub pointer: String,
+    pub window: String,
+    pub version: Option<String>,
 }
 
 /// The thread a `ctx thread` input names: a pointer's own, or one a record cites.
@@ -159,6 +169,7 @@ pub fn view<'a>(
                 let thread = ThreadView {
                     thread_key: key.clone(),
                     new_pointers: Vec::new(),
+                    delivered: Vec::new(),
                     windows: Vec::new(),
                     records: citing.records(key).map(str::to_owned).collect(),
                     stored_messages,
@@ -173,6 +184,14 @@ pub fn view<'a>(
         if thread.windows.last().map(String::as_str) != Some(window) {
             thread.windows.push(window.to_owned());
         }
+        thread.delivered.push(Delivered {
+            pointer: message.pointer.clone(),
+            window: window.to_owned(),
+            version: store
+                .get_sourced(&message.pointer)?
+                .map(|(_, record)| crate::store::version(&record))
+                .transpose()?,
+        });
     }
     Ok(groups.into_values().map(|(thread, _)| thread).collect())
 }

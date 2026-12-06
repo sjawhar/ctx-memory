@@ -1224,3 +1224,22 @@ fn a_worker_only_round_sweeps_and_a_finding_starts_repair_before_any_marker_move
     }
     Ok(())
 }
+
+#[test]
+fn a_new_delivery_at_a_handled_pointer_reopens_its_thread_while_unchanged_evidence_stays_done() -> Result<()> {
+    let h = Harness::new("thread-new-version")?;
+    let mut a = thread("A", 1, &["w2"]);
+    a["delivered"] = json!([{"pointer":"A/0","window":"w2","version":"edited"}]);
+    h.put("pending", &answer(&[("w1",None),("w2",None)], &[thread("blocked",1,&["w1"]),a.clone()]))?;
+    h.put("data/agent-sessions/thread-state.json", &json!({
+        "version":1,"handled":{"A":{"pointers":["A/0"],"windows":["w2"],"delivered":[{"pointer":"A/0","window":"w2","version":"original"}]}},
+        "failed":{"blocked":{"count":2,"window":"w1","since":"2026-01-01T00:00:00Z","sessions":["earlier"]}},"notes":[]
+    }))?;
+    let out = h.run("run_thread_round 1; run_thread_round 2")?;
+    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(h.calls().lines().filter(|line| line.starts_with("start ")).count(),1,"{}",h.calls());
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert!(state.pointer("/handled/A/delivered").and_then(Value::as_array).is_some_and(|v| v.contains(&json!({"pointer":"A/0","window":"w2","version":"edited"}))));
+    assert!(!h.calls().contains("marker advance"));
+    Ok(())
+}

@@ -1769,7 +1769,9 @@ done_thread_keys() {
 		.[1] as $state | .[0]
 		| [.data.threads[]? | . as $t | select($state.handled|has($t.thread_key))
 			| select(all($state.notes[]?; .thread!=$t.thread_key or .ack!=null))
-			| select(all(.new_pointers[]; IN($state.handled[$t.thread_key].pointers[])))
+			| select(if $t.delivered != null then
+				all($t.delivered[]; IN($state.handled[$t.thread_key].delivered[]?))
+				else all(.new_pointers[]; IN($state.handled[$t.thread_key].pointers[])) end)
 			| .thread_key]'
 }
 
@@ -1783,6 +1785,7 @@ update_thread_state() {
 				.handled[$t.thread_key] = {
 					pointers:((.handled[$t.thread_key].pointers//[])+$t.new_pointers|unique),
 					windows:((.handled[$t.thread_key].windows//[])+($t.windows//[])|unique),
+					delivered:((.handled[$t.thread_key].delivered//[])+($t.delivered//[])|unique),
 					outcome:(if any($done.dispositions[];has("record")) then "record" else "none" end),at:$at}
 				| if all(.notes[]?; .thread!=$t.thread_key or .ack!=null) then del(.failed[$t.thread_key]) else . end
 			elif ($stop|IN("finished","model")) or ($stop=="time-limit" and ($assignment[0].threads|length)==1) then
@@ -2174,7 +2177,7 @@ release_thread() {
 	[ -n "$released" ] || refuse "the pending answer does not list thread $1"
 	released_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	thread_state="$(printf '%s\n' "$thread_state" "$released" | jq -cs --arg reason "$2" --arg at "$released_at" '
-		.[1] as $t | .[0] | .handled[$t.thread_key]={pointers:$t.new_pointers,windows:$t.windows,outcome:("released:"+$reason),at:$at}
+		.[1] as $t | .[0] | .handled[$t.thread_key]={pointers:$t.new_pointers,windows:$t.windows,delivered:($t.delivered//[]),outcome:("released:"+$reason),at:$at}
 		| del(.failed[$t.thread_key]) | .notes|=map(select(.thread!=$t.thread_key))')"
 	released_result="$(printf '%s' "$released" | jq -c --arg reason "$2" '{done:[{thread:.thread_key,dispositions:[{reason:("released:"+$reason),pointers:.new_pointers}]}]}')"
 	write_dispositions threads "$execution" "$(thread_dispositions "$pending" "$released_result")"
