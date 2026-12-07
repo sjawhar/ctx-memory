@@ -129,6 +129,37 @@ fn a_row_is_marked_as_mail_under_the_scheme_the_rule_covers() -> Result<()> {
     Ok(())
 }
 
+/// The counts say how many rows the check judged as GitHub's notification mail, and say 0 when
+/// it judged none, so a reader can tell a check that saw mail from one that saw none.
+#[test]
+fn the_counts_say_how_many_rows_were_judged_as_mail() -> Result<()> {
+    let github = row(
+        "github:example-org/tasks#7/comment/11",
+        "ada",
+        "fine",
+        Reason::Person,
+    );
+    let report = judge(&[github], &people()?, &Expectations::default());
+    assert_eq!(
+        report.counts.get("rows notification-mail"),
+        Some(&0),
+        "{report:?}"
+    );
+    let mail = mail_row(
+        Some("ada"),
+        Some("comment"),
+        "a reply",
+        Reason::ThreadInvolvesPerson,
+    );
+    let report = judge(&[mail], &people()?, &Expectations::default());
+    assert_eq!(
+        report.counts.get("rows notification-mail"),
+        Some(&1),
+        "{report:?}"
+    );
+    Ok(())
+}
+
 /// A notification mail is judged by its text alone, as the rule judges it: its Subject carries
 /// the issue's title, not words of the mail, and the GitHub source gives a comment no title.
 #[test]

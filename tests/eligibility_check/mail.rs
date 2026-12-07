@@ -75,9 +75,9 @@ fn a_persons_comment_on_the_persons_own_thread_is_expected_kept() -> Result<()> 
 
 /// GitHub's mail of a bot's review comment that names nobody, on a thread whose reasons list
 /// `mention` (`mention; review_requested`), as GitHub mails it since 2026-12-01, from a Gmail
-/// source of the default scheme and from one that names its own. The rule drops it, so the
-/// check passes; a rule that kept it, reading the thread's `mention` as this mail's, fails
-/// `bots-kept-only-for-the-person` under either scheme.
+/// source that names its own scheme (`workmail`) and from one of the default (`gmail`). Under
+/// either scheme the check judges the row as GitHub's notification mail (`rows notification-mail:
+/// 1`), the rule drops it as `review-request-not-eligible`, and the check passes.
 #[test]
 fn a_bots_review_comment_on_a_thread_that_mentions_the_person_passes_the_check() -> Result<()> {
     for scheme in ["workmail", "gmail"] {
@@ -97,6 +97,7 @@ fn a_bots_review_comment_on_a_thread_that_mentions_the_person_passes_the_check()
         assert_eq!(output.status.code(), Some(0), "{scheme}: {printed}");
         for line in [
             "bots-kept-only-for-the-person: passed",
+            "  rows notification-mail: 1",
             "  rows reason review-request-not-eligible: 1",
         ] {
             assert!(

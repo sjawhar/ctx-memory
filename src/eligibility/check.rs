@@ -439,8 +439,14 @@ fn ready_exclusion(raw: &ReviewRequestRaw, person: &str) -> Option<&'static str>
     None
 }
 
+/// The rows by verdict, reason and author kind, the review-request lines by recipient, verdict
+/// and why, and the rows judged as GitHub's notification mail, 0 included, so the report says
+/// when the mail checks saw no mail.
 fn counts(rows: &[Row], requests: &[RequestLine]) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
+    let mut counts = BTreeMap::from([(
+        "rows notification-mail".to_owned(),
+        rows.iter().filter(|row| row.notification_mail).count(),
+    )]);
     let mut count = |key: String| *counts.entry(key).or_insert(0) += 1;
     for row in rows {
         count(format!("rows verdict {}", row.report.verdict.name()));
