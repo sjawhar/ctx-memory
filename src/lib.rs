@@ -14,6 +14,7 @@ pub mod eligibility;
 pub mod embed;
 pub mod exclude;
 pub mod fetch;
+pub mod fetch_index;
 pub mod git;
 pub mod index;
 pub mod lease;

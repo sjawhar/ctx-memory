@@ -13,6 +13,30 @@ use crate::eligibility::PersonRule;
 use crate::source::github::{github_item, seed_watch, Event, Unread};
 use crate::windows;
 
+use super::FetchOptions;
+
+/// Seeds the watch lists as `options` asks, before the sources run: from the windows after the
+/// marker (`--watch-waiting`), then from a file of items (`--watch-items`), saying on standard
+/// error how many items each seed added.
+///
+/// # Errors
+///
+/// Returns an error when either seed asked for fails, as [`from_waiting`] and [`from_file`] say.
+pub(super) fn requested(context: &Context, data: &DataDir, options: &FetchOptions) -> Result<()> {
+    if options.watch_waiting {
+        let (items, windows) = from_waiting(context, data)?;
+        eprintln!("ctx fetch: watch: seeded {items} item(s) from {windows} window(s)");
+    }
+    if let Some(file) = &options.watch_items {
+        let items = from_file(context, data, file)?;
+        eprintln!(
+            "ctx fetch: watch: seeded {items} item(s) from {}",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
 /// Adds each issue and pull request the windows after the marker name to the watch list of
 /// every GitHub source that names a `person_login`, so its fact reads bring back the review
 /// requests and assignments those windows were fetched without; returns how many items were
@@ -22,7 +46,7 @@ use crate::windows;
 ///
 /// Returns an error when no GitHub source names a `person_login`, or the marker, a window or a
 /// watch list cannot be read or written.
-pub(super) fn from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
+fn from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
     let ruled = ruled_sources(context, "--watch-waiting")?;
     let (_, held) = crate::marker::held(data)?;
     let waiting = windows::after(&data.windows(), held.as_ref())?;
@@ -45,7 +69,7 @@ pub(super) fn from_waiting(context: &Context, data: &DataDir) -> Result<(usize, 
 ///
 /// Returns an error when no GitHub source names a `person_login`, a line names no item, or
 /// the file or a watch list cannot be read or written.
-pub(super) fn from_file(context: &Context, data: &DataDir, file: &Path) -> Result<usize> {
+fn from_file(context: &Context, data: &DataDir, file: &Path) -> Result<usize> {
     let ruled = ruled_sources(context, "--watch-items")?;
     let text = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let mut items: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();

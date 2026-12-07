@@ -441,6 +441,88 @@ fn a_live_resolve_survives_a_rebuilt_store() -> Result<()> {
     Ok(())
 }
 
+/// The fetch writes windows and no machine's store, so a local read that built its store before
+/// a window was published reads that window the next time it runs.
+#[test]
+fn a_local_resolve_sees_a_window_published_after_its_store_was_built() -> Result<()> {
+    let root = scratch("late-window")?;
+    let tree = tree(&root, "the first text")?;
+    let state = root.join("state");
+    sources(&root)?;
+    window(
+        &root,
+        "20261025T120000Z-0000",
+        "2026-10-25T12:00:00Z",
+        "the first text",
+    )?;
+    let first = resolve(&tree, &state, "echo:C0EXAMPLE01/1", false)?;
+    let built = state.join("example/store.sqlite3").is_file();
+    window(
+        &root,
+        "20261025T130000Z-0000",
+        "2026-10-25T13:00:00Z",
+        "the edited text",
+    )?;
+    let second = resolve(&tree, &state, "echo:C0EXAMPLE01/1", false)?;
+    let (first_data, second_data) = (data(&first)?, data(&second)?);
+    remove_scratch(&root)?;
+
+    assert!(built, "the first resolve built no store");
+    assert_eq!(
+        (first.status.code(), second.status.code()),
+        (Some(0), Some(0))
+    );
+    assert!(
+        resolved_text(&first_data).is_some_and(|text| text.ends_with("\nthe first text")),
+        "{first_data}"
+    );
+    assert!(
+        resolved_text(&second_data).is_some_and(|text| text.ends_with("\nthe edited text")),
+        "the resolve answered from the store it built before the window: {second_data}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_local_resolve_reads_an_older_window_published_after_its_store_was_built() -> Result<()> {
+    let root = scratch("backfilled-window")?;
+    let tree = tree(&root, "the first text")?;
+    let state = root.join("state");
+    sources(&root)?;
+    window(
+        &root,
+        "20261025T130000Z-0000",
+        "2026-10-25T13:00:00Z",
+        "the first text",
+    )?;
+    let first = resolve(&tree, &state, "echo:C0EXAMPLE01/1", false)?;
+    assert_eq!(first.status.code(), Some(0));
+    assert!(
+        resolved_text(&data(&first)?).is_some_and(|text| text.ends_with("\nthe first text")),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    assert!(state.join("example/store.sqlite3").is_file());
+    window(
+        &root,
+        "20261025T120000Z-0000",
+        "2026-10-25T14:00:00Z",
+        "the edited text",
+    )?;
+    let warm = resolve(&tree, &state, "echo:C0EXAMPLE01/1", false)?;
+    let cold = resolve(&tree, &root.join("cold"), "echo:C0EXAMPLE01/1", false)?;
+    let (warm_data, cold_data) = (data(&warm)?, data(&cold)?);
+    remove_scratch(&root)?;
+
+    assert_eq!((warm.status.code(), cold.status.code()), (Some(0), Some(0)));
+    assert!(
+        resolved_text(&warm_data).is_some_and(|text| text.ends_with("\nthe edited text")),
+        "the warm resolve missed the backfill: {warm_data}"
+    );
+    assert_eq!(resolved_text(&warm_data), resolved_text(&cold_data));
+    Ok(())
+}
+
 #[test]
 fn a_read_never_writes_the_shared_data_directory() -> Result<()> {
     let root = scratch("read-only-share")?;
