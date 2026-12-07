@@ -771,10 +771,20 @@ fn collect_source_result(
         ));
     }
     let held = index.unchanged(&fetched)?;
-    let (records, repeated) = window_records(&fetched, &held)?;
+    let WindowRecords {
+        records,
+        repeated,
+        copies,
+    } = window_records(&fetched, &held)?;
     for (stream, count) in repeated {
         collected.warnings.push(format!(
             "source {} stream {stream}: {count} message(s) were delivered again unchanged since an earlier window and are not new",
+            spec.id
+        ));
+    }
+    for (stream, count) in copies {
+        collected.warnings.push(format!(
+            "source {} stream {stream}: {count} record(s) repeated a version of a message the source sent more than once in this fetch and are not written again",
             spec.id
         ));
     }
@@ -817,8 +827,19 @@ fn collect_source_result(
     Ok(())
 }
 
+/// What one source's records of a fetch put into its window ([`window_records`]).
+struct WindowRecords {
+    records: Vec<Record>,
+    /// How many of each stream's records were left out because the store already held them.
+    repeated: BTreeMap<String, usize>,
+    /// How many of each stream's records were left out because another record of the fetch
+    /// carries the same version of the same message ([`extra_copies`]).
+    copies: BTreeMap<String, usize>,
+}
+
 /// The records of `fetched` that go into the window, and how many of each stream's were left
-/// out because the store already held them (`held`, in `fetched`'s order).
+/// out because the store already held them (`held`, in `fetched`'s order) or because they
+/// repeated another.
 ///
 /// A message whose newest delivered version is this one was handed to the agent by an earlier
 /// window, so it is not new: a source that reads a stretch of its feed again — a cursor held
@@ -834,10 +855,7 @@ fn collect_source_result(
 ///
 /// Returns an error when the version of a message the window would hold more than once cannot
 /// be serialized.
-fn window_records(
-    fetched: &[Record],
-    held: &[bool],
-) -> Result<(Vec<Record>, BTreeMap<String, usize>)> {
+fn window_records(fetched: &[Record], held: &[bool]) -> Result<WindowRecords> {
     let answered = fetched
         .iter()
         .zip(held)
@@ -858,11 +876,19 @@ fn window_records(
         }
     }
     let extra = extra_copies(&records)?;
+    let mut copies = BTreeMap::<String, usize>::new();
+    for record in extra.iter().filter_map(|at| records.get(*at)) {
+        *copies.entry(record.stream.clone()).or_default() += 1;
+    }
     if !extra.is_empty() {
         let mut places = 0..;
         records.retain(|_| places.next().is_some_and(|at| !extra.contains(&at)));
     }
-    Ok((records, repeated))
+    Ok(WindowRecords {
+        records,
+        repeated,
+        copies,
+    })
 }
 
 /// The places in `records` of those a window leaves out because another of them carries the

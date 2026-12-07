@@ -69,6 +69,7 @@ fn ctx(tree: &Path, state: &Path, global: &[&str]) -> Result<Command> {
         "ECHO_SLEEP",
         "ECHO_WAIT_FOR",
         "ECHO_THREAD_STATE",
+        "ECHO_TWICE",
         "ECHO_VERSION",
     ] {
         command.env_remove(name);
@@ -1234,6 +1235,60 @@ fn a_fetch_prints_the_warnings_of_its_window() -> Result<()> {
             .iter()
             .any(|listed| listed.as_str() == Some(warning)),
         "{json}"
+    );
+    Ok(())
+}
+
+/// A record the source sends twice in one fetch is written once, and the window's manifest
+/// says how many records each stream repeated, so the fetch's log shows it. Control: a fetch
+/// whose source sends each record once warns nothing of the kind.
+#[test]
+fn a_record_the_source_sends_twice_is_written_once_and_named_in_the_window() -> Result<()> {
+    let mut found = Vec::new();
+    for twice in [true, false] {
+        let root = scratch(&format!("record-twice-{twice}"))?;
+        let tree = tree(&root)?;
+        let state = root.join("state");
+        let mut command = command(&tree, &state)?;
+        command.args(["fetch", "--window-end", "2026-10-25T18:00:00Z"]);
+        if twice {
+            command.env("ECHO_TWICE", "C0EXAMPLE01");
+        }
+        let fetched = command.output().context("running ctx fetch")?;
+        let dir = state.join(format!("example/windows/{}", window_id(&fetched)?));
+        let records = fs::read_to_string(dir.join("records.jsonl"));
+        let manifest = fs::read(dir.join("manifest.json"));
+        remove_scratch(&root)?;
+        let copies = records?
+            .lines()
+            .filter(|line| line.contains(r#""pointer":"echo:C0EXAMPLE01/record""#))
+            .count();
+        let manifest: Value = serde_json::from_slice(&manifest?)?;
+        let warned: Vec<String> = manifest
+            .get("warnings")
+            .and_then(Value::as_array)
+            .context("the manifest lists its warnings")?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|warning| warning.contains("more than once in this fetch"))
+            .map(str::to_owned)
+            .collect();
+        found.push((twice, copies, warned));
+    }
+    assert_eq!(
+        found,
+        vec![
+            (
+                true,
+                1,
+                vec![
+                    "source echo stream C0EXAMPLE01: 1 record(s) repeated a version of a message \
+                     the source sent more than once in this fetch and are not written again"
+                        .to_owned()
+                ]
+            ),
+            (false, 1, Vec::new()),
+        ]
     );
     Ok(())
 }

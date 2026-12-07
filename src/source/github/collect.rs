@@ -108,7 +108,13 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             Paging::Forward,
         )?
     };
-    let issues = finishable(listed, &position, feed_stop.is_some());
+    let (issues, relisted) = finishable(listed, &position, feed_stop.is_some());
+    if relisted > 0 {
+        collected.warnings.push(format!(
+            "{relisted} issue(s) the feed listed again, because they changed while the run read \
+             it, were each followed once"
+        ));
+    }
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, window_end));
     }
@@ -257,7 +263,7 @@ fn feed_key(item: &Value) -> Option<FeedKey> {
 /// the end of the listing appears. An issue the feed listed twice is one issue, in the second
 /// of its newest copy, as the run finishes it.
 fn feed_reserve(items: &[Value], position: &Position) -> u32 {
-    let open = open_issues(items, position);
+    let (open, _) = open_issues(items, position);
     let first = open.iter().map(|((time, _), _)| *time).min();
     let last = open.iter().map(|((time, _), _)| *time).max();
     if first == last {
@@ -267,7 +273,7 @@ fn feed_reserve(items: &[Value], position: &Position) -> u32 {
 }
 
 /// The listed issues the run has still to finish, each once, with its newest copy's key, by
-/// number.
+/// number, and how many of them the feed listed more than once.
 ///
 /// GitHub's feed lists an issue again when the issue changes while the run reads the feed: it
 /// pages by key, so the changed issue moves to the end. The run follows it once, at the place
@@ -277,8 +283,9 @@ fn feed_reserve(items: &[Value], position: &Position) -> u32 {
 fn open_issues<T: Borrow<Value>>(
     items: impl IntoIterator<Item = T>,
     position: &Position,
-) -> Vec<(FeedKey, T)> {
+) -> (Vec<(FeedKey, T)>, usize) {
     let mut newest: BTreeMap<u64, (FeedKey, T)> = BTreeMap::new();
+    let mut relisted = BTreeSet::new();
     for item in items {
         let Some(key) = feed_key(item.borrow()).filter(|key| position.open(*key)) else {
             continue;
@@ -288,17 +295,18 @@ fn open_issues<T: Borrow<Value>>(
                 slot.insert((key, item));
             }
             Entry::Occupied(mut slot) => {
+                relisted.insert(key.1);
                 if key > slot.get().0 {
                     slot.insert((key, item));
                 }
             }
         }
     }
-    newest.into_values().collect()
+    (newest.into_values().collect(), relisted.len())
 }
 
-/// The listed issues this run may finish, in the order it finishes them, each once
-/// ([`open_issues`]).
+/// The listed issues this run may finish, in the order it finishes them, each once, and how
+/// many of them the feed listed more than once ([`open_issues`]).
 ///
 /// When the listing stopped early, it drops the issues of the last second the listing reached,
 /// which may go on in a page not read. The rest is ordered by `updated_at` and then by number,
@@ -306,15 +314,15 @@ fn open_issues<T: Borrow<Value>>(
 /// GitHub's own order within a second is not documented (on 2026-10-28 it was by descending
 /// id), and nothing here relies on it: every issue of a second the run finishes from is listed
 /// before the run sorts them.
-fn finishable(listed: Vec<Value>, position: &Position, cut_short: bool) -> Vec<Value> {
-    let mut open = open_issues(listed, position);
+fn finishable(listed: Vec<Value>, position: &Position, cut_short: bool) -> (Vec<Value>, usize) {
+    let (mut open, relisted) = open_issues(listed, position);
     if cut_short {
         if let Some(last) = open.iter().map(|((time, _), _)| *time).max() {
             open.retain(|((time, _), _)| *time < last);
         }
     }
     open.sort_by_key(|(key, _)| *key);
-    open.into_iter().map(|(_, item)| item).collect()
+    (open.into_iter().map(|(_, item)| item).collect(), relisted)
 }
 
 /// Ends a stream that stopped. It keeps what it fetched, and its cursor names where the feed

@@ -7,8 +7,8 @@ use ctx_memory::source::Message;
 use serde_json::{json, Value};
 
 use crate::fixtures::{
-    against, busy_comment, busy_issue, fetch_busy, guard, id_of, minute, run_fetch, scratch, Busy,
-    Change, BUSY, BUSY_STREAM,
+    against, busy_comment, busy_issue, ctx_fetch, fetch_busy, fetched_window, guard, id_of, minute,
+    run_fetch, scratch, Busy, Change, BUSY, BUSY_STREAM,
 };
 
 /// GitHub pages the issues feed by key: its next link names the last item read, so an issue
@@ -89,6 +89,82 @@ fn an_issue_changed_while_the_feed_is_read_is_followed_once() -> Result<()> {
         .filter(|target| target.starts_with(&comments))
         .count();
     assert_eq!(listed, 1);
+    Ok(())
+}
+
+/// `ctx fetch` says in the window's manifest how many issues the feed listed again, so the
+/// fetch's log shows the source taking each once. Control: the same feed, with no issue changed
+/// while the run reads it, warns nothing of the kind. The issues change on the day before the
+/// window end, inside the backfill a fetch with no cursor reads, and the window holds every
+/// issue but the one that changed after the window ended, so both feeds were read.
+#[test]
+fn a_fetch_warns_of_the_issues_the_feed_listed_again() -> Result<()> {
+    let _guard = guard();
+    let mut warned = Vec::new();
+    for changed in [true, false] {
+        let relist = || -> (String, Change) {
+            (
+                format!("{BUSY}/issues"),
+                Box::new(|busy: &mut Busy| {
+                    if let Some(issue) = busy.issues.get_mut(9) {
+                        *issue = busy_issue(10, "2026-10-27T00:05:00Z");
+                    }
+                }),
+            )
+        };
+        let busy = Busy {
+            issues: (1..=150_u64)
+                .map(|number| {
+                    let at = format!("2026-10-26T{:02}:{:02}:00Z", 8 + number / 60, number % 60);
+                    busy_issue(number, &at)
+                })
+                .collect(),
+            change: changed.then(relist),
+            ..Busy::default()
+        };
+        let (api, _) = busy.serve()?;
+        let root = scratch(&format!("busy-relisted-{changed}"))?;
+        let output = ctx_fetch(api, &root, false)?;
+        let window = fetched_window(&root);
+        std::fs::remove_dir_all(&root)?;
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (pointers, warnings) = window?;
+        let issues = pointers
+            .iter()
+            .filter(|pointer| {
+                pointer
+                    .rsplit_once('#')
+                    .is_some_and(|(_, number)| number.parse::<u64>().is_ok())
+            })
+            .count();
+        warned.push((
+            changed,
+            issues,
+            warnings
+                .into_iter()
+                .filter(|warning| warning.contains("the feed listed again"))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    assert_eq!(
+        warned,
+        vec![
+            (
+                true,
+                149,
+                vec![format!(
+                    "source github stream {BUSY_STREAM}: 1 issue(s) the feed listed again, \
+                     because they changed while the run read it, were each followed once"
+                )]
+            ),
+            (false, 150, Vec::new()),
+        ]
+    );
     Ok(())
 }
 

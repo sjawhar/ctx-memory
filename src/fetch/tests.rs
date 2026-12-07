@@ -1,10 +1,12 @@
 //! Unit tests for the fetch.
 
+use std::collections::BTreeMap;
+
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use super::{eligible_records, keep_under, window_records};
+use super::{eligible_records, keep_under, window_records, WindowRecords};
 use crate::config::{DataDir, StateDir, TreeConfig};
 use crate::eligibility::Eligibility;
 use crate::fetch_index::FetchIndex;
@@ -142,8 +144,9 @@ fn eligible_records_drops_what_the_rule_refuses_and_counts_it() -> Result<()> {
 
 /// A source that sends one version of a message twice in one fetch, as the GitHub source did
 /// when its feed listed an issue twice, has it written to the window once, and its new copy is
-/// kept over a context copy of the same version. Control: a second version of a message, an
-/// edit, is written as well.
+/// kept over a context copy of the same version; the copies left out are counted by stream.
+/// Control: a second version of a message, an edit, is written as well, and a fetch that sends
+/// each record once counts none.
 #[test]
 fn window_records_writes_each_version_of_a_message_once() -> Result<()> {
     let comment = record(
@@ -169,7 +172,12 @@ fn window_records_writes_each_version_of_a_message_once() -> Result<()> {
         edited,
         parent,
     ];
-    let (records, repeated) = window_records(&fetched, &vec![false; fetched.len()])?;
+    let WindowRecords {
+        records,
+        repeated,
+        copies,
+    } = window_records(&fetched, &vec![false; fetched.len()])?;
+    let clean = window_records(fetched.get(..2).context("two records")?, &[false, false])?;
 
     assert_eq!(
         records
@@ -191,5 +199,10 @@ fn window_records_writes_each_version_of_a_message_once() -> Result<()> {
         ]
     );
     assert!(repeated.is_empty(), "{repeated:?}");
+    assert_eq!(
+        copies,
+        BTreeMap::from([("github:example-org/tasks".to_owned(), 2)])
+    );
+    assert_eq!((clean.records.len(), clean.copies), (2, BTreeMap::new()));
     Ok(())
 }
