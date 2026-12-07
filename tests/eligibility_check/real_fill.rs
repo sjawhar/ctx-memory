@@ -41,10 +41,10 @@ impl FillFacts {
 }
 
 /// The head of every pull request a real fill reads.
-const FILL_HEAD: &str = "1111111111111111111111111111111111111111";
+pub(super) const FILL_HEAD: &str = "1111111111111111111111111111111111111111";
 
 /// The head GitHub answers for a pull request at `oid`, whose one check, `check`, passed.
-fn fill_head(oid: &str, check: &str, at: &str) -> Value {
+pub(super) fn fill_head(oid: &str, check: &str, at: &str) -> Value {
     let page = json!({"hasNextPage": false, "hasPreviousPage": false});
     json!({
         "headRefOid": oid,

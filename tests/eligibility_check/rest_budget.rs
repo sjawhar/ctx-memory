@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{anyhow, ensure};
 
+use super::real_fill::{fill_head, FILL_HEAD};
 use super::*;
 use support::fake_http::{Recorded, Response};
 
@@ -26,8 +27,6 @@ const SETUP_END: &str = "2026-10-27T00:00:00Z";
 const FIRST_END: &str = "2026-10-27T01:00:00Z";
 /// The window end of the second.
 const SECOND_END: &str = "2026-10-27T02:00:00Z";
-/// The head of every pull request.
-const HEAD: &str = "1111111111111111111111111111111111111111";
 const PERSON: &str = "example-person";
 
 /// The line a fetch logs for busy's feed the budget stopped, whose item count it cannot know.
@@ -75,25 +74,11 @@ fn item(repo: &str, number: u64, code_owner: bool) -> Value {
     json!({
         "__typename": "PullRequest", "number": number, "state": "OPEN", "isDraft": false,
         "title": "A change", "url": format!("https://github.com/example-org/{repo}/pull/{number}"),
-        "headRefOid": HEAD, "baseRefName": "main", "baseRef": null,
+        "headRefOid": FILL_HEAD, "baseRefName": "main", "baseRef": null,
         "reviewDecision": "REVIEW_REQUIRED",
         "assignees": {"pageInfo": page, "nodes": []},
         "reviewRequests": {"pageInfo": page, "nodes": requests},
         "timelineItems": {"pageInfo": page, "nodes": timeline},
-    })
-}
-
-/// The GraphQL facts of a pull request's head, whose one required check passed.
-fn head_facts() -> Value {
-    let page = json!({"hasNextPage": false, "hasPreviousPage": false});
-    json!({
-        "headRefOid": HEAD,
-        "latestOpinionatedReviews": {"pageInfo": page, "nodes": []},
-        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {
-            "pageInfo": {"hasNextPage": false, "hasPreviousPage": false, "endCursor": null},
-            "nodes": [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
-                "conclusion": "SUCCESS", "completedAt": "2026-10-26T12:00:00Z", "isRequired": true}],
-        }}}}]},
     })
 }
 
@@ -193,7 +178,10 @@ impl Github {
         }
         if query.contains("pullRequest(number:") {
             for index in 0..numbers.len() {
-                aliases.insert(format!("i{index}"), head_facts());
+                aliases.insert(
+                    format!("i{index}"),
+                    fill_head(FILL_HEAD, "test", "2026-10-26T12:00:00Z"),
+                );
             }
             return Ok(json!({"data": {"repository": aliases}}));
         }
