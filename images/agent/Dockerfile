@@ -44,10 +44,12 @@ RUN apt-get update \
 # /out holds what the final stage copies, laid out as it lands: bin/ goes to /usr/local/bin and
 # opt/ to /opt/ctx-memory. Each archive's digest is checked before anything in it is extracted; the
 # `ctx` archive holds that one file. Of the share archive only the files the image contract names
-# are installed: the two skills, the cycle and trial scripts, the cycle's library (each file
-# run-cycle.sh's RUNNER_LIBRARY names, from runner/lib to the directory lib beside run-cycle.sh,
-# where it sources them; a file the list names that the archive lacks fails the build),
-# policy.yml and ctx-record.ts.
+# are installed: the two skills, the cycle script, policy.yml and ctx-record.ts, and, from a release
+# whose run-cycle.sh names its library (RUNNER_LIBRARY), the trial scripts and that library (each
+# file the list names, from runner/lib to the directory lib beside run-cycle.sh, where it sources
+# them; a file the list names that the archive lacks fails the build). A release from before the
+# library names none and ships neither, and a pull request's build installs the latest release,
+# which can be one of those.
 # runner/omp.lock is read below and not installed, and runner/models.example.yml is not installed,
 # because the provider file is the deployment's own.
 RUN set -eu; \
@@ -66,11 +68,13 @@ RUN set -eu; \
     tar -xzf /tmp/share.tar.gz -C /tmp/share --no-same-owner; \
     rm /tmp/ctx.tar.gz /tmp/share.tar.gz; \
     chmod 0755 /out/bin/ctx; \
-    install -m 0755 /tmp/share/runner/run-cycle.sh /tmp/share/runner/thread-report.sh /tmp/share/runner/thread-trial.sh /out/bin/; \
+    install -m 0755 /tmp/share/runner/run-cycle.sh /out/bin/; \
     library="$(sed -n 's/^RUNNER_LIBRARY="\(.*\)"$/\1/p' /tmp/share/runner/run-cycle.sh)"; \
-    test -n "$library"; \
     install -d -m 0755 /out/bin/lib; \
-    for file in $library; do install -m 0755 "/tmp/share/runner/lib/$file" /out/bin/lib/; done; \
+    if [ -n "$library" ]; then \
+        install -m 0755 /tmp/share/runner/thread-report.sh /tmp/share/runner/thread-trial.sh /out/bin/; \
+        for file in $library; do install -m 0755 "/tmp/share/runner/lib/$file" /out/bin/lib/; done; \
+    fi; \
     install -m 0644 /tmp/share/runner/policy.yml /tmp/share/runner/ctx-record.ts /out/opt/; \
     cp -R /tmp/share/skills /out/opt/skills; \
     find /out/opt/skills -type d -exec chmod 0755 {} +; \
