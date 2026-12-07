@@ -254,6 +254,21 @@ impl Scenario {
         Ok(scenario)
     }
 
+    /// A [`Scenario::settled`] scenario after its first fetch, at a budget of 10 and seeded with
+    /// #601, which the budget stops with the lines [`BUSY_STOPPED`] and [`QUIET_UNREAD`].
+    fn stopped(label: &str) -> Result<(Self, Fetch)> {
+        let scenario = Self::settled(label)?;
+        let first = scenario.fetch(10, FIRST_END, true)?;
+        assert!(first.output.status.success(), "{}", first.stderr());
+        assert_eq!(
+            first.lines("facts-unread"),
+            [BUSY_STOPPED, QUIET_UNREAD],
+            "{}",
+            first.stderr()
+        );
+        Ok((scenario, first))
+    }
+
     fn github(&self) -> Result<MutexGuard<'_, Github>> {
         self.github
             .lock()
@@ -445,16 +460,7 @@ impl Driver {
 /// the item stayed on the watch list. It leaves no facts unread.
 #[test]
 fn the_next_fetch_reads_on_after_a_rest_budget_stop() -> Result<()> {
-    let scenario = Scenario::settled("rest-budget-reads-on")?;
-
-    let first = scenario.fetch(10, FIRST_END, true)?;
-    assert!(first.output.status.success(), "{}", first.stderr());
-    assert_eq!(
-        first.lines("facts-unread"),
-        [BUSY_STOPPED, QUIET_UNREAD],
-        "{}",
-        first.stderr()
-    );
+    let (scenario, first) = Scenario::stopped("rest-budget-reads-on")?;
     assert_eq!(first.requests.len(), 10, "{:#?}", first.requests);
     for number in 1..=3 {
         assert_eq!(
@@ -513,14 +519,7 @@ fn the_next_fetch_reads_on_after_a_rest_budget_stop() -> Result<()> {
 /// the end of the round.
 #[test]
 fn the_next_fetch_starts_at_the_repository_the_budget_stopped() -> Result<()> {
-    let scenario = Scenario::settled("rest-budget-start")?;
-    let first = scenario.fetch(10, FIRST_END, true)?;
-    assert_eq!(
-        first.lines("facts-unread"),
-        [BUSY_STOPPED, QUIET_UNREAD],
-        "{}",
-        first.stderr()
-    );
+    let (scenario, first) = Scenario::stopped("rest-budget-start")?;
     assert_eq!(
         count(&first.requests, "/alpha/"),
         0,
@@ -556,14 +555,7 @@ fn the_next_fetch_starts_at_the_repository_the_budget_stopped() -> Result<()> {
 /// It still reads on: it follows #4, and leaves #5 for the fetch after it.
 #[test]
 fn a_next_fetch_short_of_budget_still_leaves_facts_unread() -> Result<()> {
-    let scenario = Scenario::settled("rest-budget-short")?;
-    let first = scenario.fetch(10, FIRST_END, true)?;
-    assert_eq!(
-        first.lines("facts-unread"),
-        [BUSY_STOPPED, QUIET_UNREAD],
-        "{}",
-        first.stderr()
-    );
+    let (scenario, _) = Scenario::stopped("rest-budget-short")?;
 
     let second = scenario.fetch(4, SECOND_END, false)?;
     let unread = second.lines("facts-unread");
