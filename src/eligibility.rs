@@ -610,33 +610,40 @@ fn github_verdict(people: &People, record: &Record) -> Verdict {
 }
 
 /// The verdict on a mail: GitHub's notification mail by why GitHub sent it, other mail not
-/// ruled. A review-request mail that `team_request` matches asks a team, not the person. A
-/// person's mail on a thread the person opened (`author`) or commented in (`comment`) is kept;
-/// a bot's or an agent's there is kept only when it names the person.
+/// ruled. `X-GitHub-Reason` may list several reasons, separated by `;` (`mention; comment;
+/// author`). The first of these rules that the mail meets decides: it lists `mention`; it lists
+/// `assign`; it lists `review_requested`, a person sent it, and `team_request` does not match
+/// its text (that request asks a team, not the person); it lists `author` (a thread the person
+/// opened) or `comment` (one the person commented in) and a person sent it; its text names the
+/// person. A review request that none of these keeps is not eligible; other mail is not for the
+/// person.
 fn notification_verdict(people: &People, team_request: &Regex, record: &Record) -> Verdict {
-    let Some(reason) = header(&record.raw, "X-GitHub-Reason") else {
+    let Some(reasons) = header(&record.raw, "X-GitHub-Reason") else {
         return Verdict::NOT_RULED;
+    };
+    let lists = |name: &str| {
+        reasons
+            .split([';', ','])
+            .any(|reason| reason.trim().eq_ignore_ascii_case(name))
     };
     let sender = header(&record.raw, "X-GitHub-Sender").map(str::trim);
     let author_kind = people.kind(sender, None);
+    let by_person = author_kind == AuthorKind::Person;
     let verdict = |reason| Verdict::new(reason, author_kind);
-    match reason.trim().to_ascii_lowercase().as_str() {
-        "mention" => verdict(Reason::NamesPerson),
-        "assign" => verdict(Reason::Assigned),
-        "review_requested" => {
-            if people.is_person(sender, None) && !team_request.is_match(&record.text) {
-                verdict(Reason::ReviewRequestByName)
-            } else if people.names_person(&record.text) {
-                verdict(Reason::NamesPerson)
-            } else {
-                verdict(Reason::ReviewRequestNotEligible)
-            }
-        }
-        "author" | "comment" if author_kind == AuthorKind::Person => {
-            verdict(Reason::PersonOnOwnThread)
-        }
-        _ if people.names_person(&record.text) => verdict(Reason::NamesPerson),
-        _ => verdict(Reason::NotificationNotForPerson),
+    if lists("mention") {
+        verdict(Reason::NamesPerson)
+    } else if lists("assign") {
+        verdict(Reason::Assigned)
+    } else if lists("review_requested") && by_person && !team_request.is_match(&record.text) {
+        verdict(Reason::ReviewRequestByName)
+    } else if (lists("author") || lists("comment")) && by_person {
+        verdict(Reason::PersonOnOwnThread)
+    } else if people.names_person(&record.text) {
+        verdict(Reason::NamesPerson)
+    } else if lists("review_requested") {
+        verdict(Reason::ReviewRequestNotEligible)
+    } else {
+        verdict(Reason::NotificationNotForPerson)
     }
 }
 

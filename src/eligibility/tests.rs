@@ -513,6 +513,159 @@ fn thread_mail_is_kept_when_a_person_wrote_it() -> Result<()> {
     Ok(())
 }
 
+/// Mail text that names nobody.
+const NOBODY: &str = "the fix ships in the next release";
+/// Mail text that names the person.
+const NAMED: &str = "@example-person what do you think?";
+/// The text of GitHub's mail when ada asks the person for a review by name.
+const BY_NAME: &str = "@ada requested your review";
+/// The text of GitHub's mail when ada asks a team for a review.
+const TEAM: &str = "@ada requested review from @example-org/infra on: example-org/tasks#58";
+/// [`TEAM`] in a mail whose text also names the person.
+const TEAM_NAMED: &str =
+    "@example-person, @ada requested review from @example-org/infra on: example-org/tasks#58";
+
+/// The mail `sender` sent for each case's `X-GitHub-Reason` value and text, judged; every case
+/// whose verdict is not the one it expects is named in the failure.
+fn judge_reasons(
+    sender: &str,
+    author_kind: AuthorKind,
+    cases: &[(&str, &str, bool, Reason)],
+) -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(RULED_WITH_MAIL)?)?;
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|&(reasons, text, kept, reason)| {
+            let judged = rule.verdict(&mail(reasons, sender, text));
+            (judged != verdict(kept, reason, author_kind))
+                .then(|| format!("{reasons:?} from {sender}, {text:?}: {judged:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// GitHub's `X-GitHub-Reason` can list several reasons, separated by `;`, in any order. A
+/// person's mail is kept for the first of them that keeps it: a mention, an assignment, a
+/// review asked by name, then the person's own thread.
+#[test]
+fn a_persons_mail_with_several_reasons_is_kept_for_the_one_that_keeps_it() -> Result<()> {
+    judge_reasons(
+        "ada",
+        AuthorKind::Person,
+        &[
+            ("comment; author", NOBODY, true, Reason::PersonOnOwnThread),
+            ("author; comment", NOBODY, true, Reason::PersonOnOwnThread),
+            ("Comment ;AUTHOR", NOBODY, true, Reason::PersonOnOwnThread),
+            ("comment, author", NOBODY, true, Reason::PersonOnOwnThread),
+            (
+                "mention; comment; author",
+                NOBODY,
+                true,
+                Reason::NamesPerson,
+            ),
+            (
+                "comment; author; mention",
+                NOBODY,
+                true,
+                Reason::NamesPerson,
+            ),
+            ("assign; comment", NOBODY, true, Reason::Assigned),
+            ("comment; assign", NOBODY, true, Reason::Assigned),
+            (
+                "review_requested; comment",
+                BY_NAME,
+                true,
+                Reason::ReviewRequestByName,
+            ),
+            (
+                "comment; review_requested",
+                BY_NAME,
+                true,
+                Reason::ReviewRequestByName,
+            ),
+            (
+                "review_requested; comment",
+                TEAM,
+                true,
+                Reason::PersonOnOwnThread,
+            ),
+            (
+                "review_requested; subscribed",
+                TEAM,
+                false,
+                Reason::ReviewRequestNotEligible,
+            ),
+            (
+                "subscribed; state_change",
+                NOBODY,
+                false,
+                Reason::NotificationNotForPerson,
+            ),
+            ("subscribed; state_change", NAMED, true, Reason::NamesPerson),
+        ],
+    )
+}
+
+/// A bot's or an agent's mail with several reasons is kept for a mention, an assignment, or
+/// text that names the person, never for the thread alone or a review request, a team's
+/// included.
+#[test]
+fn an_automated_mail_with_several_reasons_is_kept_only_when_it_needs_the_person() -> Result<()> {
+    for (sender, author_kind) in [
+        ("example-implementer[bot]", AuthorKind::Bot),
+        ("example-agent", AuthorKind::Agent),
+    ] {
+        judge_reasons(
+            sender,
+            author_kind,
+            &[
+                (
+                    "comment; author",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                ("author; comment", NAMED, true, Reason::NamesPerson),
+                (
+                    "mention; comment; author",
+                    NOBODY,
+                    true,
+                    Reason::NamesPerson,
+                ),
+                ("comment; mention", NOBODY, true, Reason::NamesPerson),
+                ("assign; comment", NOBODY, true, Reason::Assigned),
+                ("comment; assign", NOBODY, true, Reason::Assigned),
+                (
+                    "review_requested; comment",
+                    NOBODY,
+                    false,
+                    Reason::ReviewRequestNotEligible,
+                ),
+                (
+                    "review_requested; comment",
+                    TEAM,
+                    false,
+                    Reason::ReviewRequestNotEligible,
+                ),
+                (
+                    "review_requested; comment",
+                    TEAM_NAMED,
+                    true,
+                    Reason::NamesPerson,
+                ),
+                (
+                    "comment; review_requested",
+                    NAMED,
+                    true,
+                    Reason::NamesPerson,
+                ),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn mail_is_not_ruled_while_the_notification_rule_is_all() -> Result<()> {
     let rule = Eligibility::configured(&tree_config(RULED)?)?;

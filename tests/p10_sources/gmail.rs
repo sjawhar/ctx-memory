@@ -672,8 +672,8 @@ fn github_mail(id: &str, reason: &str, sender: &str) -> Value {
 
 /// With `github_notification_rule = "eligible-only"`, `ctx fetch` stores GitHub's notification
 /// mail only when it names or needs the GitHub source's person, or a person wrote on a thread
-/// the person opened; a bot's mail on that thread is not stored. Control: without the key the
-/// same fetch stores every mail.
+/// the person opened, whether the mail gives that as its one reason or among several; a bot's
+/// mail on that thread is not stored. Control: without the key the same fetch stores every mail.
 #[test]
 fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Result<()> {
     let _environment = environment_lock();
@@ -695,6 +695,10 @@ fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Resul
                 github_mail("bbbbbbbbbbbbbbbb", "author", "example-implementer[bot]"),
             ),
             (
+                "/gmail/v1/users/me/messages/dddddddddddddddd",
+                github_mail("dddddddddddddddd", "comment; author", "ada"),
+            ),
+            (
                 "/gmail/v1/users/me/messages/eeeeeeeeeeeeeeee",
                 github_mail("eeeeeeeeeeeeeeee", "mention", "ada"),
             ),
@@ -707,6 +711,7 @@ fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Resul
                 json!({"messages": [
                     {"id": "aaaaaaaaaaaaaaaa"},
                     {"id": "bbbbbbbbbbbbbbbb"},
+                    {"id": "dddddddddddddddd"},
                     {"id": "eeeeeeeeeeeeeeee"},
                     {"id": "ffffffffffffffff"}
                 ]}),
@@ -748,12 +753,14 @@ fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Resul
         let expected = if ruled {
             vec![
                 "gmail:aaaaaaaaaaaaaaaa".to_owned(),
+                "gmail:dddddddddddddddd".to_owned(),
                 "gmail:eeeeeeeeeeeeeeee".to_owned(),
             ]
         } else {
             vec![
                 "gmail:aaaaaaaaaaaaaaaa".to_owned(),
                 "gmail:bbbbbbbbbbbbbbbb".to_owned(),
+                "gmail:dddddddddddddddd".to_owned(),
                 "gmail:eeeeeeeeeeeeeeee".to_owned(),
                 "gmail:ffffffffffffffff".to_owned(),
             ]
