@@ -66,6 +66,29 @@ impl ReviewDecision {
     }
 }
 
+/// Whether GitHub would merge a pull request now (`mergeStateStatus`), as far as the source
+/// reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MergeState {
+    /// `CLEAN`, `HAS_HOOKS` or `UNSTABLE`: every requirement of the branch is met.
+    Mergeable,
+    /// `BLOCKED`: a requirement of the branch is not met.
+    Blocked,
+    /// `BEHIND`, `DIRTY`, `DRAFT`, `UNKNOWN`, or a state this build does not know: nothing it
+    /// says decides whether a review is still required.
+    Other,
+}
+
+impl MergeState {
+    pub(super) fn parse(state: &str) -> Self {
+        match state {
+            "CLEAN" | "HAS_HOOKS" | "UNSTABLE" => Self::Mergeable,
+            "BLOCKED" => Self::Blocked,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// A reviewer's latest opinion (`state` of a review).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ReviewState {

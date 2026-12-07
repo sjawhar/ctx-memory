@@ -387,7 +387,8 @@ fn branch_rules<C: GithubApi + ?Sized>(
         let mut rules = BranchRules {
             code_owner: false,
             contexts: Vec::new(),
-            required_approvals: None,
+            required_approvals: Some(0),
+            unjudged_reviews: false,
             unseen_gates: BTreeSet::new(),
         };
         for rule in page.items {
@@ -396,12 +397,17 @@ fn branch_rules<C: GithubApi + ?Sized>(
                     rules.code_owner |= rule
                         .pointer("/parameters/require_code_owner_review")
                         .and_then(Value::as_bool)?;
-                    // Of several rulesets on one branch, GitHub requires the strictest count.
-                    rules.required_approvals = rules.required_approvals.max(
-                        rule.pointer("/parameters/required_approving_review_count")
-                            .and_then(Value::as_u64)
-                            .and_then(|count| u32::try_from(count).ok()),
-                    );
+                    // Of several rulesets on one branch, GitHub requires the largest count; a
+                    // rule that does not say leaves the count unknown.
+                    let count = rule
+                        .pointer("/parameters/required_approving_review_count")
+                        .and_then(Value::as_u64)
+                        .and_then(|count| u32::try_from(count).ok());
+                    rules.required_approvals = rules
+                        .required_approvals
+                        .zip(count)
+                        .map(|(required, count)| required.max(count));
+                    rules.unjudged_reviews |= unjudged_reviews(&rule);
                 }
                 "required_status_checks" => {
                     for status in rule
@@ -425,6 +431,28 @@ fn branch_rules<C: GithubApi + ?Sized>(
         Some(rules)
     };
     parse().map_or(RulesRead::Incomplete(Wait::BranchRules), RulesRead::Known)
+}
+
+/// Whether a `pull_request` rule requires reviews the source does not judge: approvals from
+/// listed reviewers (`required_reviewers` with an entry whose `minimum_approvals` is above 0,
+/// or not a number), or resolved review threads (`required_review_thread_resolution` anything
+/// but `false`).
+fn unjudged_reviews(rule: &Value) -> bool {
+    let reviewers = rule
+        .pointer("/parameters/required_reviewers")
+        .is_some_and(|reviewers| {
+            reviewers
+                .as_array()
+                .map_or(!reviewers.is_null(), |reviewers| {
+                    reviewers.iter().any(|reviewer| {
+                        reviewer.get("minimum_approvals").and_then(Value::as_u64) != Some(0)
+                    })
+                })
+        });
+    let threads = rule
+        .pointer("/parameters/required_review_thread_resolution")
+        .is_some_and(|resolution| resolution != &Value::Bool(false));
+    reviewers || threads
 }
 
 /// The ruleset rule types besides `pull_request` and `required_status_checks` that never wait

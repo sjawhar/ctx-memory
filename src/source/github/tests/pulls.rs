@@ -539,6 +539,7 @@ fn fact_queries_include_every_readiness_decision_field() {
                 "isDraft",
                 "headRefOid",
                 "reviewDecision",
+                "mergeStateStatus",
                 "asCodeOwner",
                 "requestedReviewer",
                 "createdAt",
