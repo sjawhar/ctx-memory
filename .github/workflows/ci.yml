@@ -16,10 +16,21 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Colored cargo output in the logs, which the toolchain action this job used to run turned on.
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with: { components: "clippy, rustfmt" }
+      # rust-toolchain.toml names the one Rust version that local runs, this workflow and the release
+      # builds use, and this step fails when a workflow names another or installs Rust with an
+      # action (scripts/rust-version).
+      - run: scripts/rust-version check
+      # rustup installs the toolchain rust-toolchain.toml names, with its components, and every
+      # cargo command below runs it. --no-self-update keeps the runner's own rustup as it is.
+      - name: Install the Rust of rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -53,6 +64,6 @@ jobs:
       - run: cargo run -- --memory starter cite verify
       # The ingest runner ships a shell script, and what it does with the model key and the
       # session's privileges is security-relevant, so it is checked like the Rust is; so are the
-      # driver that runs the eligibility check on a copy of the data directory, and the one that
-      # reads how long the fetch job's runs take.
-      - run: shellcheck runner/run-cycle.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs
+      # driver that runs the eligibility check on a copy of the data directory, the one that reads
+      # how long the fetch job's runs take, and the script that reads and checks the Rust version.
+      - run: shellcheck runner/run-cycle.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/rust-version
