@@ -6,7 +6,7 @@ use super::*;
 impl Fixture {
     /// Lists `pointer` a second time in the window's delta, right after its first entry, as a
     /// fetch that read the message twice wrote it.
-    fn list_twice(&self, pointer: &str) -> Result<()> {
+    pub(super) fn list_twice(&self, pointer: &str) -> Result<()> {
         self.edit_messages(|messages| {
             let at = messages
                 .iter()
@@ -164,11 +164,11 @@ fn the_check_judges_a_message_by_its_own_record_beside_a_context_copy() -> Resul
 
 /// A comment the tests store two versions of in one window, as a fetch that read it twice, with
 /// an edit between the reads, stores them.
-const EDITED: &str = "github:example-org/tasks#7/comment/14";
+pub(super) const EDITED: &str = "github:example-org/tasks#7/comment/14";
 
 /// A record line of the GitHub comment `pointer` at `ts`, by `author` of GitHub's account kind
 /// `kind`, saying `text`.
-fn comment_line(pointer: &str, ts: &str, author: &str, kind: &str, text: &str) -> Value {
+pub(super) fn comment_line(pointer: &str, ts: &str, author: &str, kind: &str, text: &str) -> Value {
     let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
     json!({"source": "github", "record": {"pointer": pointer, "stream": stream, "ts": ts,
         "label": "comment", "author": author, "text": text, "raw": {"author_type": kind}}})

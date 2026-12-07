@@ -13,6 +13,9 @@ mod real_fill;
 #[path = "eligibility_check/repeats.rs"]
 mod repeats;
 
+#[path = "eligibility_check/threads.rs"]
+mod threads;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
