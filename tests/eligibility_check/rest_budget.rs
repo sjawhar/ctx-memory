@@ -433,9 +433,14 @@ struct Driver {
 impl Driver {
     /// The facts-unread lines fill `fill` logged.
     fn unread(&self, fill: u32) -> Result<Vec<String>> {
+        self.events(fill, "facts-unread")
+    }
+
+    /// The lines fill `fill` logged for `event`.
+    fn events(&self, fill: u32, event: &str) -> Result<Vec<String>> {
         let log = fs::read_to_string(self.out.join(format!("fill-{fill}.log")))
             .with_context(|| format!("fill {fill}'s log"))?;
-        Ok(event_lines(&log, "facts-unread"))
+        Ok(event_lines(&log, event))
     }
 
     fn report(&self) -> Result<String> {
@@ -585,7 +590,8 @@ fn a_next_fetch_short_of_budget_still_leaves_facts_unread() -> Result<()> {
 }
 
 /// The driver as C1 runs it: the first fill, which the budget stopped, logs only `rest-budget`
-/// lines, so the driver fills again; the second fill logs none, and the check runs.
+/// lines, so the driver fills again; the second fill reads #601's facts, which the first left
+/// unread, logs no unread facts, and the check runs.
 #[test]
 fn the_driver_fills_again_after_a_rest_budget_stop_and_runs_the_check() -> Result<()> {
     let scenario = Scenario::settled("rest-budget-driver")?;
@@ -593,6 +599,14 @@ fn the_driver_fills_again_after_a_rest_budget_stop_and_runs_the_check() -> Resul
     let printed = stdout(&driver.output);
     assert_eq!(driver.unread(1)?, [BUSY_STOPPED, QUIET_UNREAD], "{printed}");
     assert_eq!(driver.unread(2)?, Vec::<String>::new(), "{printed}");
+    // An empty list of unread facts is no reading of #601 unless the fill logged its request.
+    let requests = driver.events(2, "review-request")?;
+    assert!(
+        requests
+            .iter()
+            .any(|line| line.contains("\"item\":\"github:example-org/quiet#601\"")),
+        "{requests:#?}"
+    );
     assert!(!driver.out.join("fill-3.log").exists(), "{printed}");
     assert!(
         printed
