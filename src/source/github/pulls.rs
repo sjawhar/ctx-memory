@@ -30,7 +30,7 @@ use crate::eligibility::raw::PendingRequestRaw;
 use crate::eligibility::People;
 
 use super::events::UnreadReason;
-use super::states::{AccountKind, CheckState, ReviewDecision, ReviewState};
+use super::states::{AccountKind, CheckState, MergeState, ReviewDecision, ReviewState};
 
 /// How many items one query asks about.
 pub(super) const ITEMS_PER_QUERY: usize = 10;
@@ -40,7 +40,8 @@ const ITEM_FIELDS: &str = "__typename \
     ... on Issue { number state title url assignees(first: 20) { pageInfo { hasNextPage hasPreviousPage } nodes { login } } \
       timelineItems(itemTypes: [ASSIGNED_EVENT], last: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { __typename ... on AssignedEvent { \
         createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } } \
-    ... on PullRequest { number state isDraft title url headRefOid baseRefName reviewDecision author { __typename login } \
+    ... on PullRequest { number state isDraft title url headRefOid baseRefName reviewDecision \
+      author { __typename login } \
       baseRef { branchProtectionRule { requiresCodeOwnerReviews requiredStatusCheckContexts } } \
       assignees(first: 20) { pageInfo { hasNextPage hasPreviousPage } nodes { login } } \
       reviewRequests(first: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { asCodeOwner requestedReviewer { __typename \
@@ -150,6 +151,18 @@ pub(super) enum Completeness {
 pub(super) struct BranchRules {
     pub(super) code_owner: bool,
     pub(super) contexts: Vec<String>,
+    /// How many approving reviews the branch's rulesets require, the largest of them, or
+    /// `None` when a `pull_request` rule does not say. Classic protection never sets it: GitHub
+    /// answers a review decision for a branch that has it.
+    pub(super) required_approvals: Option<u32>,
+    /// Whether a `pull_request` rule requires reviews the source does not judge: approvals
+    /// from listed reviewers (`required_reviewers` with `minimum_approvals` above 0), or
+    /// resolved review threads (`required_review_thread_resolution`).
+    pub(super) unjudged_reviews: bool,
+    /// Whether the branch's rulesets hold a rule that can keep the merge state `BLOCKED` for
+    /// a reason that is neither a review nor a check: `update`, `required_signatures` or
+    /// `merge_queue`. While one does, `BLOCKED` says nothing about the code-owner review.
+    pub(super) merge_blockers: bool,
     /// The ruleset rule types the source does not read that may block the merge until a result
     /// exists (`workflows`, `code_scanning`, `required_deployments`, or a type this build does
     /// not know). While any is set, no head fact can make the request ready: it waits with
@@ -181,6 +194,9 @@ pub(super) struct HeadFacts {
     pub(super) reviews: Vec<HeadReview>,
     pub(super) required: Vec<RequiredCheck>,
     pub(super) complete: bool,
+    /// GitHub's `mergeStateStatus`. Computing it costs GitHub a trial merge, so only the head
+    /// read of a request GitHub gives no review decision asks for it ([`heads_query`]).
+    pub(super) merge_state: Option<MergeState>,
     /// GitHub reports no check and no status on the head (`statusCheckRollup` null or with no
     /// context), and every other fact of the head is read: the head has no required check
     /// when the branch's rules, read in full, name none.
@@ -213,6 +229,10 @@ pub enum Wait {
     UnreviewedHead,
     /// Someone else requested changes.
     ChangesRequested,
+    /// The change conflicts with its base branch, so no review merges it.
+    MergeConflict,
+    /// The base moved on and the branch requires the change to take it first.
+    BehindBase,
     #[serde(rename = "unread-branch-rules")]
     BranchRules,
     #[serde(rename = "no-code-owner-rule")]
@@ -242,6 +262,8 @@ impl Wait {
             Self::RequiredCheckPending => "required-check-pending",
             Self::UnreviewedHead => "unreviewed-head",
             Self::ChangesRequested => "changes-requested",
+            Self::MergeConflict => "merge-conflict",
+            Self::BehindBase => "behind-base",
             Self::BranchRules => "unread-branch-rules",
             Self::CodeOwnerNotRequired => "no-code-owner-rule",
             Self::IncompleteFacts => "incomplete-facts",
@@ -276,6 +298,8 @@ impl Wait {
             | Self::RequiredCheckPending
             | Self::UnreviewedHead
             | Self::ChangesRequested
+            | Self::MergeConflict
+            | Self::BehindBase
             | Self::UnreadGate
             | Self::CodeOwnerNotRequired => None,
         }
@@ -317,11 +341,21 @@ pub(super) fn items_query(repo: &Repo, numbers: &[u64]) -> Value {
 }
 
 /// The query for the heads of the pull requests `numbers` in `repo`: their reviewers' latest
-/// opinions and the head commit's check runs, each with whether it is required.
-pub(super) fn heads_query(repo: &Repo, numbers: &[u64]) -> Value {
+/// opinions and the head commit's check runs, each with whether it is required. For those in
+/// `asks_merge` alone it asks too whether GitHub would merge the change now
+/// (`mergeStateStatus`), which GitHub works out a merge to answer.
+pub(super) fn heads_query(repo: &Repo, numbers: &[u64], asks_merge: &BTreeSet<u64>) -> Value {
     aliased_query(repo, numbers, |index| {
+        let merge = if numbers
+            .get(index)
+            .is_some_and(|number| asks_merge.contains(number))
+        {
+            " mergeStateStatus"
+        } else {
+            ""
+        };
         format!(
-            "i{index}: pullRequest(number: $i{index}) {{ headRefOid \
+            "i{index}: pullRequest(number: $i{index}) {{ headRefOid{merge} \
              latestOpinionatedReviews(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
              commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ {} }} }} }} }} }} }}",
             CHECK_FIELDS.replace("$i0", &format!("$i{index}"))
@@ -625,6 +659,9 @@ fn classic_rules(node: &Value) -> Result<Option<BranchRules>> {
                             .context("invalid required status context")
                     })
                     .collect::<Result<_>>()?,
+                required_approvals: None,
+                unjudged_reviews: false,
+                merge_blockers: false,
                 unseen_gates: BTreeSet::new(),
             })
         })
@@ -689,6 +726,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         reviews,
         required,
         complete,
+        merge_state: optional_text(node, "mergeStateStatus").map(|state| MergeState::parse(&state)),
         no_checks,
         unread: None,
     })
@@ -793,6 +831,74 @@ fn only_owner_request(item: &ItemFacts, person: &str) -> bool {
             .all(|request| request.reviewer.is_user(person))
 }
 
+/// What the source makes of a pull request's review state.
+enum Review {
+    /// GitHub's own `reviewDecision`, or the state its other facts give when GitHub gives none.
+    State(ReviewDecision),
+    /// No review can merge the change, for the reason named.
+    Waiting(Wait),
+    /// Nothing the source read says what the review state is.
+    Unknown,
+}
+
+/// The review state of `item` for `person`, with the facts of its head when the run has them.
+///
+/// GitHub answers `reviewDecision: null` for a pull request whose base branch has no classic
+/// protection while its rulesets require no approving review, even when a ruleset requires
+/// code-owner review; with a required count it answers a review decision. So where classic
+/// protection was read and is absent, every `pull_request` rule says it requires no approving
+/// review and no review the source does not judge, no rule of the branch can keep a merge
+/// blocked for another reason ([`BranchRules::merge_blockers`]), the ruleset requires
+/// code-owner review and the person's code-owner request is the only one pending, the state
+/// is derived from the head's `mergeStateStatus`:
+///
+/// - GitHub would merge it now (`CLEAN`, `HAS_HOOKS` or `UNSTABLE`): the rule is met, as when
+///   another owner of the path approved or the owned file left the diff, though the person's
+///   request stays pending, so the person is not needed.
+/// - `BLOCKED`: the person's review is required, unless a reviewer asked for changes.
+/// - Any other merge state, or a head read that gave none, leaves the state unknown.
+///
+/// Until the head is read the state is `REVIEW_REQUIRED`, so [`needs_head`] picks the item
+/// and the run reads its head, which costs GitHub the trial merge for that item alone.
+fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Review {
+    if let Some(decision) = &item.review_decision {
+        return Review::State(decision.clone());
+    }
+    if item.classic_protection != ClassicProtection::Absent {
+        return Review::Unknown;
+    }
+    let Some(rules) = &item.rules else {
+        return Review::Unknown;
+    };
+    if rules.required_approvals != Some(0)
+        || rules.unjudged_reviews
+        || rules.merge_blockers
+        || !rules.code_owner
+        || !only_owner_request(item, person)
+    {
+        return Review::Unknown;
+    }
+    let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
+        return Review::State(ReviewDecision::ReviewRequired);
+    };
+    match head.merge_state {
+        Some(MergeState::Mergeable) => return Review::State(ReviewDecision::Approved),
+        Some(MergeState::Conflicting) => return Review::Waiting(Wait::MergeConflict),
+        Some(MergeState::Behind) => return Review::Waiting(Wait::BehindBase),
+        Some(MergeState::Blocked) => {}
+        Some(MergeState::NotComputed | MergeState::Other) | None => return Review::Unknown,
+    }
+    let changes_requested = head.reviews.iter().any(|review| {
+        review.state == ReviewState::ChangesRequested
+            && !review.author.login.eq_ignore_ascii_case(person)
+    });
+    Review::State(if changes_requested {
+        ReviewDecision::ChangesRequested
+    } else {
+        ReviewDecision::ReviewRequired
+    })
+}
+
 /// Whether the pull request's head facts can decide it: it is open, not a draft, not approved
 /// yet, the person is the one code owner whose review is pending, and the branch's ruleset
 /// holds no gate the source does not read.
@@ -805,10 +911,10 @@ pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
             .is_some_and(|rules| rules.code_owner && rules.unseen_gates.is_empty())
         && item.open
         && !item.draft
-        && item
-            .review_decision
-            .as_ref()
-            .is_some_and(ReviewDecision::awaits_review)
+        && matches!(
+            review_state(item, None, person),
+            Review::State(decision) if decision.awaits_review()
+        )
         && only_owner_request(item, person)
 }
 
@@ -884,10 +990,11 @@ fn code_owner_kind(
     if !only_owner_request(item, person) {
         return waiting(Wait::OtherCodeOwner);
     }
-    match &item.review_decision {
-        Some(ReviewDecision::Approved) => return waiting(Wait::Approved),
-        Some(decision) if decision.awaits_review() => {}
-        _ => return waiting(Wait::IncompleteFacts),
+    match review_state(item, head, person) {
+        Review::State(ReviewDecision::Approved) => return waiting(Wait::Approved),
+        Review::State(decision) if decision.awaits_review() => {}
+        Review::Waiting(why) => return waiting(why),
+        Review::State(_) | Review::Unknown => return waiting(Wait::IncompleteFacts),
     }
     if !rules.unseen_gates.is_empty() {
         return waiting(Wait::UnreadGate);

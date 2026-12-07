@@ -414,7 +414,7 @@ fn items_query_asks_for_each_number_under_its_alias() -> Result<()> {
 fn heads_query_asks_whether_each_check_is_required_for_its_own_pull_request() -> Result<()> {
     let numbers: Vec<u64> = (1..=10).collect();
     assert_eq!(numbers.len(), ITEMS_PER_QUERY);
-    let request = heads_query(&repo("example-org", "tasks"), &numbers);
+    let request = heads_query(&repo("example-org", "tasks"), &numbers, &BTreeSet::new());
     let query = request
         .get("query")
         .and_then(Value::as_str)
@@ -437,6 +437,35 @@ fn heads_query_asks_whether_each_check_is_required_for_its_own_pull_request() ->
     );
     assert!(query.contains("endCursor"), "{query}");
     assert_eq!(request.pointer("/variables/i9"), Some(&json!(10)));
+    Ok(())
+}
+
+#[test]
+fn heads_query_asks_the_merge_state_only_of_the_pull_requests_named() -> Result<()> {
+    // GitHub works out a merge to answer `mergeStateStatus`, so the head read asks it only of
+    // the requests whose readiness turns on it.
+    let request = heads_query(
+        &repo("example-org", "tasks"),
+        &[1, 2, 3],
+        &BTreeSet::from([2]),
+    );
+    let query = request
+        .get("query")
+        .and_then(Value::as_str)
+        .context("the request carries a query")?;
+    assert!(
+        query.contains("i1: pullRequest(number: $i1) { headRefOid mergeStateStatus "),
+        "{query}"
+    );
+    assert!(
+        query.contains("i0: pullRequest(number: $i0) { headRefOid latestOpinionatedReviews"),
+        "{query}"
+    );
+    assert!(
+        query.contains("i2: pullRequest(number: $i2) { headRefOid latestOpinionatedReviews"),
+        "{query}"
+    );
+    assert_eq!(query.matches("mergeStateStatus").count(), 1, "{query}");
     Ok(())
 }
 
@@ -528,7 +557,7 @@ fn an_empty_rollup_or_unread_required_status_is_waiting() -> Result<()> {
 fn fact_queries_include_every_readiness_decision_field() {
     let repo = repo("example-org", "tasks");
     let items = items_query(&repo, &[58]);
-    let heads = heads_query(&repo, &[58]);
+    let heads = heads_query(&repo, &[58], &BTreeSet::from([58]));
     for (query, fields) in [
         (
             &items,
@@ -551,6 +580,7 @@ fn fact_queries_include_every_readiness_decision_field() {
             &heads,
             &[
                 "headRefOid",
+                "mergeStateStatus",
                 "latestOpinionatedReviews",
                 "state",
                 "submittedAt",
@@ -571,6 +601,49 @@ fn fact_queries_include_every_readiness_decision_field() {
         for field in fields {
             assert!(text.split(|character: char| !character.is_ascii_alphanumeric() && character != '_').any(|token| token == *field), "query omits {field}");
         }
+    }
+}
+
+/// A field GitHub computes for every item it answers — `mergeStateStatus` makes it try the
+/// merge — belongs in the head read, which the run makes only for the items whose readiness
+/// turns on it. This pins the item query to v0.4.1's text, with the fields read since.
+#[test]
+fn the_item_query_asks_for_no_field_beyond_the_facts_v0_4_1_read() {
+    let batch: Vec<u64> = (1..=10).collect();
+    let query = items_query(&repo("example-org", "tasks"), &batch);
+    let text = query
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        !text.contains("mergeStateStatus"),
+        "the item query asks GitHub to compute a merge for every item: {text}"
+    );
+    // v0.4.1's item fields, which this query still asks for and no more.
+    let released = "__typename \
+        ... on Issue { number state title url assignees(first: 20) { pageInfo { hasNextPage hasPreviousPage } nodes { login } } \
+          timelineItems(itemTypes: [ASSIGNED_EVENT], last: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { __typename ... on AssignedEvent { \
+            createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } } \
+        ... on PullRequest { number state isDraft title url headRefOid baseRefName reviewDecision author { __typename login } \
+          baseRef { branchProtectionRule { requiresCodeOwnerReviews requiredStatusCheckContexts } } \
+          assignees(first: 20) { pageInfo { hasNextPage hasPreviousPage } nodes { login } } \
+          reviewRequests(first: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { asCodeOwner requestedReviewer { __typename \
+            ... on User { login } ... on Team { slug } ... on Bot { login } } } } \
+          timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT, ASSIGNED_EVENT], last: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { __typename \
+            ... on ReviewRequestedEvent { createdAt actor { __typename login } \
+              requestedReviewer { __typename ... on User { login } ... on Team { slug } } } \
+            ... on AssignedEvent { createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } }";
+    let words =
+        |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
+    for index in 0..batch.len() {
+        let asked = format!("i{index}: issueOrPullRequest(number: $i{index}) {{ {released} }}");
+        assert!(
+            words(&text)
+                .windows(words(&asked).len())
+                .any(|window| window == words(&asked)),
+            "item {index} asks for fields v0.4.1 did not: {text}"
+        );
     }
 }
 
