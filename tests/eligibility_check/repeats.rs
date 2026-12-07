@@ -84,7 +84,8 @@ fn a_dropped_message_the_window_holds_twice_is_judged_once() -> Result<()> {
 
 /// The controls of [`a_dropped_message_the_window_holds_twice_is_judged_once`]: a message the
 /// delta lists, once or twice, that the window holds no record of, or only a context record of,
-/// is still unknown to the check, and `ctx pending` still refuses the window.
+/// is still unknown to the check, its one row says `unknown` for `missing-record`, and
+/// `ctx pending` still refuses the window.
 #[test]
 fn a_message_without_its_own_record_stays_unknown_however_often_the_delta_lists_it() -> Result<()> {
     for context_only in [false, true] {
@@ -107,7 +108,8 @@ fn a_message_without_its_own_record_stays_unknown_however_often_the_delta_lists_
             if twice {
                 fixture.list_twice(PERSON_COMMENT)?;
             }
-            let checked = fixture.check(&[])?;
+            let rows = fixture.path("rows.jsonl");
+            let checked = fixture.check(&["--rows", &rows.display().to_string()])?;
             let pending = fixture.ctx(&["pending"])?;
 
             assert_eq!(
@@ -121,6 +123,11 @@ fn a_message_without_its_own_record_stays_unknown_however_often_the_delta_lists_
                     .starts_with(&format!("UNKNOWN: no source record for {PERSON_COMMENT}")),
                 "{case}: {}",
                 stdout(&checked)
+            );
+            assert_eq!(
+                rows_of(&rows, PERSON_COMMENT)?,
+                vec![("unknown".to_owned(), "missing-record".to_owned())],
+                "{case}"
             );
             let refusal = String::from_utf8_lossy(&pending.stderr);
             assert_eq!(pending.status.code(), Some(2), "{case}: {refusal}");

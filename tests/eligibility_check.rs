@@ -698,65 +698,6 @@ fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
 }
 
 #[test]
-fn a_delta_pointer_without_a_record_is_unknown_and_pending_refuses_it() -> Result<()> {
-    let fixture = Fixture::new("missing-record", true)?;
-    let path = fixture
-        .path("share/windows")
-        .join(WINDOW)
-        .join("records.jsonl");
-    let records = std::fs::read_to_string(&path)?;
-    std::fs::write(
-        &path,
-        records
-            .lines()
-            .filter(|line| !line.contains(PERSON_COMMENT))
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n",
-    )?;
-    let command = |args: &[&str]| -> Result<Output> {
-        Ok(Command::new(env!("CARGO_BIN_EXE_ctx"))
-            .arg("--memory")
-            .arg(fixture.path("tree"))
-            .args(args)
-            .env("CTX_DATA_DIR", fixture.path("share"))
-            .env("CTX_STATE_DIR", fixture.path("state"))
-            .env_remove("CTX_EXCLUDE")
-            .output()?)
-    };
-    let rows = command(&["--json", "eligible", "--window", WINDOW])?;
-    let answer: Value = serde_json::from_slice(&rows.stdout)?;
-    let missing = answer
-        .pointer("/data/windows/0/messages")
-        .and_then(Value::as_array)
-        .context("eligible rows")?
-        .iter()
-        .find(|row| row["pointer"] == PERSON_COMMENT)
-        .context("missing pointer row")?;
-    assert_eq!(missing["verdict"], "unknown");
-    assert_eq!(missing["reason"], "missing-record");
-    let checked = fixture.check(&[])?;
-    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
-    assert!(
-        stdout(&checked).starts_with("UNKNOWN:"),
-        "{}",
-        stdout(&checked)
-    );
-    let pending = command(&["pending"])?;
-    assert!(!pending.status.success(), "{}", stdout(&pending));
-    assert!(
-        format!(
-            "{}{}",
-            stdout(&pending),
-            String::from_utf8_lossy(&pending.stderr)
-        )
-        .contains(PERSON_COMMENT),
-        "{pending:?}"
-    );
-    Ok(())
-}
-
-#[test]
 fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> Result<()> {
     let fixture = Fixture::new("delta-write-filter", false)?;
     let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
