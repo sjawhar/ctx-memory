@@ -31,6 +31,7 @@ use crate::store::{self, Store};
 use crate::windows::{
     self, Manifest, SourceManifest, SourcedRecord, Status, StreamManifest, Window,
 };
+use window_records::{eligible_records, window_records, WindowRecords};
 
 /// Parameters controlling one fetch execution.
 #[derive(Clone, Debug)]
@@ -827,109 +828,6 @@ fn collect_source_result(
     Ok(())
 }
 
-/// What one source's records of a fetch put into its window ([`window_records`]).
-struct WindowRecords {
-    records: Vec<Record>,
-    /// How many of each stream's records were left out because the store already held them.
-    repeated: BTreeMap<String, usize>,
-    /// How many of each stream's records were left out because another record of the fetch
-    /// carries the same version of the same message ([`extra_copies`]).
-    copies: BTreeMap<String, usize>,
-}
-
-/// The records of `fetched` that go into the window, and how many of each stream's were left
-/// out because the store already held them (`held`, in `fetched`'s order) or because they
-/// repeated another.
-///
-/// A message whose newest delivered version is this one was handed to the agent by an earlier
-/// window, so it is not new: a source that reads a stretch of its feed again — a cursor held
-/// after a stopped run, a listing restarted from its top — must not hand the agent the same
-/// messages as new in every window. Such a message stays in the window, as context and not as
-/// a new message, only when a new message of this fetch replies to it, so the reply keeps the
-/// text it answers; otherwise it is left out. A changed message has a new version and is new
-/// again. A record the source itself sent as context is kept as it is, held or not.
-///
-/// Each version of a message is written once ([`extra_copies`]).
-///
-/// # Errors
-///
-/// Returns an error when the version of a message the window would hold more than once cannot
-/// be serialized.
-fn window_records(fetched: &[Record], held: &[bool]) -> Result<WindowRecords> {
-    let answered = fetched
-        .iter()
-        .zip(held)
-        .filter(|(record, held)| !**held && !record.context)
-        .filter_map(|(record, _)| record.thread.as_deref())
-        .collect::<BTreeSet<_>>();
-    let mut repeated = BTreeMap::<String, usize>::new();
-    let mut records = Vec::with_capacity(fetched.len());
-    for (record, held) in fetched.iter().zip(held) {
-        if !*held || record.context {
-            records.push(record.clone());
-        } else if answered.contains(record.pointer.as_str()) {
-            let mut context = record.clone();
-            context.context = true;
-            records.push(context);
-        } else {
-            *repeated.entry(record.stream.clone()).or_default() += 1;
-        }
-    }
-    let extra = extra_copies(&records)?;
-    let mut copies = BTreeMap::<String, usize>::new();
-    for record in extra.iter().filter_map(|at| records.get(*at)) {
-        *copies.entry(record.stream.clone()).or_default() += 1;
-    }
-    if !extra.is_empty() {
-        let mut places = 0..;
-        records.retain(|_| places.next().is_some_and(|at| !extra.contains(&at)));
-    }
-    Ok(WindowRecords {
-        records,
-        repeated,
-        copies,
-    })
-}
-
-/// The places in `records` of those a window leaves out because another of them carries the
-/// same version of the same message ([`store::version_digest`]): every copy after the first,
-/// and a context copy beside a new one, so the message is still new. A source can send a message
-/// twice in one fetch, as the GitHub source did when its feed listed an issue again that changed
-/// while the run paged through the feed. Two versions of a message, an edit between the reads,
-/// are both kept: the store keeps every version a window holds, a store rebuilt from the windows
-/// included, and a quote taken from either still verifies ([`Store::put_all`]); the delta lists
-/// the newer once ([`windows::standing`]). Only a message that `records` holds more than once
-/// is hashed.
-fn extra_copies(records: &[Record]) -> Result<BTreeSet<usize>> {
-    let mut copies = BTreeMap::<&str, usize>::new();
-    for record in records {
-        *copies.entry(record.pointer.as_str()).or_default() += 1;
-    }
-    let mut versions = Vec::new();
-    for (index, record) in records.iter().enumerate() {
-        if copies
-            .get(record.pointer.as_str())
-            .is_some_and(|count| *count > 1)
-        {
-            let version = (record.pointer.as_str(), store::version_digest(record)?);
-            versions.push((index, record.context, version));
-        }
-    }
-    let new = versions
-        .iter()
-        .filter(|(_, context, _)| !context)
-        .map(|(_, _, version)| *version)
-        .collect::<BTreeSet<_>>();
-    let mut kept = BTreeSet::new();
-    Ok(versions
-        .into_iter()
-        .filter(|(_, context, version)| {
-            (*context && new.contains(version)) || !kept.insert(*version)
-        })
-        .map(|(index, _, _)| index)
-        .collect())
-}
-
 fn stream_manifest<'r>(
     stream: &str,
     outcome: &StreamResult,
@@ -988,18 +886,7 @@ impl SourceRun {
     }
 }
 
-/// The records of `records` the eligibility rule keeps, a source's context records kept as they
-/// are, and how many it refused.
-fn eligible_records(records: Vec<Record>, eligibility: &Eligibility) -> (Vec<Record>, usize) {
-    let before = records.len();
-    let kept: Vec<Record> = records
-        .into_iter()
-        .filter(|record| record.context || eligibility.admits(record))
-        .collect();
-    let refused = before - kept.len();
-    (kept, refused)
-}
-
 mod seed;
 #[cfg(test)]
 mod tests;
+mod window_records;
