@@ -138,7 +138,7 @@ pub enum Reason {
     Assigned,
     ReviewRequestByName,
     ReviewRequestReady,
-    PersonOnOwnThread,
+    ThreadInvolvesPerson,
     Commit,
     Agent,
     Bot,
@@ -198,7 +198,7 @@ impl Reason {
             Self::Assigned => "assigned",
             Self::ReviewRequestByName => "review-request-by-name",
             Self::ReviewRequestReady => "review-request-ready",
-            Self::PersonOnOwnThread => "person-on-own-thread",
+            Self::ThreadInvolvesPerson => "thread-involves-person",
             Self::Commit => "commit",
             Self::Agent => "agent",
             Self::Bot => "bot",
@@ -219,7 +219,7 @@ impl Reason {
             | Self::Assigned
             | Self::ReviewRequestByName
             | Self::ReviewRequestReady
-            | Self::PersonOnOwnThread => Decision::Kept,
+            | Self::ThreadInvolvesPerson => Decision::Kept,
             Self::Commit
             | Self::Agent
             | Self::Bot
@@ -665,7 +665,7 @@ fn notification_verdict(people: &People, team_request: &Regex, record: &Record) 
             .into_iter()
             .any(lists)
     {
-        verdict(Reason::PersonOnOwnThread)
+        verdict(Reason::ThreadInvolvesPerson)
     } else {
         verdict(Reason::NotificationNotForPerson)
     }

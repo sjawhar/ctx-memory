@@ -148,18 +148,18 @@ fn a_kept_notification_mail_no_person_sent_must_name_the_person() -> Result<()> 
                 Some("example-agent"),
                 Some("comment"),
                 "a status update",
-                Reason::PersonOnOwnThread,
+                Reason::ThreadInvolvesPerson,
             ),
-            Some("person-on-own-thread"),
+            Some("thread-involves-person"),
         ),
         (
             mail_row(
                 None,
                 Some("author"),
                 "Closed as completed.",
-                Reason::PersonOnOwnThread,
+                Reason::ThreadInvolvesPerson,
             ),
-            Some("person-on-own-thread"),
+            Some("thread-involves-person"),
         ),
         (
             mail_row(
@@ -175,7 +175,7 @@ fn a_kept_notification_mail_no_person_sent_must_name_the_person() -> Result<()> 
                 Some("ada"),
                 Some("comment; author"),
                 "a reply",
-                Reason::PersonOnOwnThread,
+                Reason::ThreadInvolvesPerson,
             ),
             None,
         ),

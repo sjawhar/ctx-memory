@@ -484,11 +484,11 @@ fn thread_mail_is_kept_when_a_person_wrote_it() -> Result<()> {
     let cases = [
         (
             mail("author", "ada", "Closed as completed."),
-            verdict(true, Reason::PersonOnOwnThread, AuthorKind::Person),
+            verdict(true, Reason::ThreadInvolvesPerson, AuthorKind::Person),
         ),
         (
             mail("comment", "ada", "the fix ships in the next release"),
-            verdict(true, Reason::PersonOnOwnThread, AuthorKind::Person),
+            verdict(true, Reason::ThreadInvolvesPerson, AuthorKind::Person),
         ),
         (
             mail("author", "example-implementer[bot]", "the run failed"),
@@ -581,28 +581,52 @@ fn judge_reasons(
 /// Since GitHub's change of 2026-12-01, `X-GitHub-Reason` lists every reason the thread involves
 /// the person for, separated by `;`, in any order, whatever this one mail is. A person's mail is
 /// kept when its text names the person or asks the person for a review by name, or when the
-/// thread lists `mention`, `assign`, `author`, `comment` or `review_requested`; a team's review
-/// request is not kept, nor is mail on a thread the person only follows.
+/// thread lists `mention`, `assign`, `author`, `comment` or `review_requested`.
 #[test]
 fn a_persons_mail_is_kept_when_its_thread_involves_the_person() -> Result<()> {
     judge_reasons(
         "ada",
         AuthorKind::Person,
         &[
-            ("comment; author", NOBODY, true, Reason::PersonOnOwnThread),
-            ("author; comment", NOBODY, true, Reason::PersonOnOwnThread),
-            ("Comment ;AUTHOR", NOBODY, true, Reason::PersonOnOwnThread),
-            ("comment, author", NOBODY, true, Reason::PersonOnOwnThread),
+            (
+                "comment; author",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            (
+                "author; comment",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            (
+                "Comment ;AUTHOR",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            (
+                "comment, author",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
             ("comment; author", NAMED, true, Reason::NamesPerson),
-            ("mention", NOBODY, true, Reason::PersonOnOwnThread),
+            ("mention", NOBODY, true, Reason::ThreadInvolvesPerson),
             (
                 "mention; comment; author",
                 NOBODY,
                 true,
-                Reason::PersonOnOwnThread,
+                Reason::ThreadInvolvesPerson,
             ),
-            ("assign", NOBODY, true, Reason::PersonOnOwnThread),
-            ("assign; comment", NOBODY, true, Reason::PersonOnOwnThread),
+            ("assign", NOBODY, true, Reason::ThreadInvolvesPerson),
+            (
+                "assign; comment",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
             (
                 "review_requested",
                 BY_NAME,
@@ -615,14 +639,31 @@ fn a_persons_mail_is_kept_when_its_thread_involves_the_person() -> Result<()> {
                 true,
                 Reason::ReviewRequestByName,
             ),
-            ("comment", BY_NAME, true, Reason::PersonOnOwnThread),
-            ("review_requested", MERGED, true, Reason::PersonOnOwnThread),
+            ("comment", BY_NAME, true, Reason::ThreadInvolvesPerson),
+            (
+                "review_requested",
+                MERGED,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
             (
                 "review_requested; comment",
                 NOBODY,
                 true,
-                Reason::PersonOnOwnThread,
+                Reason::ThreadInvolvesPerson,
             ),
+        ],
+    )
+}
+
+/// A person's team review request is not kept, nor is a person's mail on a thread the person
+/// only follows, unless its text names the person.
+#[test]
+fn a_persons_team_request_or_mail_on_a_followed_thread_is_dropped() -> Result<()> {
+    judge_reasons(
+        "ada",
+        AuthorKind::Person,
+        &[
             (
                 "review_requested; comment",
                 TEAM,
