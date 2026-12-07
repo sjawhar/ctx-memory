@@ -33,7 +33,7 @@ use crate::config::{SourceConfig, TreeConfig};
 use crate::exclude::glob;
 use crate::record::Record;
 use crate::source::gmail::{notification_rule, NotificationRule};
-use crate::windows::Window;
+use crate::windows::{self, Window};
 use raw::GithubRaw;
 
 /// How many windows' dropped sets one process keeps.
@@ -393,8 +393,10 @@ impl Eligibility {
         }
     }
 
-    /// The pointers of `window`'s messages the rule drops, context records left out. Each
-    /// window is read once per rule in a process; an off rule reads nothing.
+    /// The pointers of `window`'s messages the rule drops, each judged by the record that stands
+    /// for it, its newest own record ([`windows::standing`]); a message with only context
+    /// records is no message. Each window is read once per rule in a process; an off rule
+    /// reads nothing.
     ///
     /// # Errors
     ///
@@ -416,11 +418,7 @@ impl Eligibility {
             return Ok(Arc::clone(found));
         }
         let records = window.records()?;
-        let present: BTreeSet<&str> = records
-            .iter()
-            .filter(|sourced| !sourced.record.context)
-            .map(|sourced| sourced.record.pointer.as_str())
-            .collect();
+        let standing = windows::standing(&records);
         for pointer in delta
             .new_messages
             .iter()
@@ -432,7 +430,10 @@ impl Eligibility {
                     .flat_map(|flag| flag.replies.iter().map(|reply| reply.pointer.as_str())),
             )
         {
-            if !present.contains(pointer) {
+            if standing
+                .get(pointer)
+                .is_none_or(|sourced| sourced.record.context)
+            {
                 bail!(
                     concat!(
                         "UNKNOWN: window {} has no source record for {}; eligibility cannot be ",
@@ -443,10 +444,10 @@ impl Eligibility {
                 );
             }
         }
-        let dropped: BTreeSet<String> = records
-            .into_iter()
+        let dropped: BTreeSet<String> = standing
+            .into_values()
             .filter(|sourced| !sourced.record.context && !self.admits(&sourced.record))
-            .map(|sourced| sourced.record.pointer)
+            .map(|sourced| sourced.record.pointer.clone())
             .collect();
         let dropped = Arc::new(dropped);
         let mut cache = DROPPED.lock().unwrap_or_else(PoisonError::into_inner);

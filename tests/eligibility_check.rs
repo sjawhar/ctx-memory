@@ -907,6 +907,156 @@ fn the_check_judges_a_message_by_its_own_record_beside_a_context_copy() -> Resul
     Ok(())
 }
 
+/// A comment the tests store two versions of in one window, as a fetch that read it twice, with
+/// an edit between the reads, stores them.
+const EDITED: &str = "github:example-org/tasks#7/comment/14";
+
+/// A record line of the GitHub comment `pointer` at `ts`, by `author` of GitHub's account kind
+/// `kind`, saying `text`.
+fn comment_line(pointer: &str, ts: &str, author: &str, kind: &str, text: &str) -> Value {
+    let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
+    json!({"source": "github", "record": {"pointer": pointer, "stream": stream, "ts": ts,
+        "label": "comment", "author": author, "text": text, "raw": {"author_type": kind}}})
+}
+
+/// The `(ts, excerpt)` of each entry of `messages`, an answer's or a delta's new messages, for
+/// `pointer`.
+fn entries_of(messages: Option<&Value>, pointer: &str) -> Vec<(String, String)> {
+    messages
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|message| message.get("pointer").and_then(Value::as_str) == Some(pointer))
+        .map(|message| {
+            let text = |field: &str| {
+                message
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            (text("ts"), text("excerpt"))
+        })
+        .collect()
+}
+
+/// Two versions of one bot comment in one window: the older names the person and the newer
+/// does not, or the reverse. The newer version is the later line of `records.jsonl`, the order
+/// the fetch received them, which is the order the store keeps a message's versions in.
+/// `ctx delta --write` lists the message once, as the newer version, and `ctx pending` and
+/// `ctx eligible --check` judge it alike, by the newer version's own record.
+#[test]
+fn pending_and_the_check_judge_two_versions_of_a_message_by_the_newer() -> Result<()> {
+    let named = "@example-person please take a look";
+    let plain = "lint passed";
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for newer_names_the_person in [false, true] {
+        let (older, newer) = if newer_names_the_person {
+            (plain, named)
+        } else {
+            (named, plain)
+        };
+        let fixture = Fixture::new("two-versions", false)?;
+        fixture.edit_records(|records| {
+            for (ts, text) in [
+                ("2026-10-25T11:10:00Z", older),
+                ("2026-10-25T11:20:00Z", newer),
+            ] {
+                records.push(comment_line(
+                    EDITED,
+                    ts,
+                    "example-reviewer[bot]",
+                    "Bot",
+                    text,
+                ));
+            }
+            Ok(())
+        })?;
+        let written = fixture.ctx(&["--content-net", "delta", "--window", WINDOW, "--write"])?;
+        let pending = fixture.ctx(&["--json", "pending"])?;
+        let rows = fixture.path("rows.jsonl");
+        let checked = fixture.check(&["--rows", &rows.display().to_string()])?;
+
+        assert!(written.status.success(), "{written:?}");
+        assert!(pending.status.success(), "{pending:?}");
+        assert_eq!(checked.status.code(), Some(0), "{}", stdout(&checked));
+        let delta: Value = serde_json::from_slice(&fs::read(fixture.window_file("delta.json"))?)?;
+        let answer: Value = serde_json::from_slice(&pending.stdout)?;
+        let listed = !entries_of(answer.pointer("/data/delta/new_messages"), EDITED).is_empty();
+        // (newer names the person, delta entries, listed by pending, the check's rows)
+        observed.push((
+            newer_names_the_person,
+            entries_of(delta.get("new_messages"), EDITED),
+            listed,
+            rows_of(&rows, EDITED)?,
+        ));
+        let verdict = if newer_names_the_person {
+            ("kept", "names-person")
+        } else {
+            ("dropped", "bot")
+        };
+        expected.push((
+            newer_names_the_person,
+            vec![("2026-10-25T11:20:00Z".to_owned(), newer.to_owned())],
+            newer_names_the_person,
+            vec![(verdict.0.to_owned(), verdict.1.to_owned())],
+        ));
+    }
+    assert_eq!(observed, expected);
+    Ok(())
+}
+
+/// A delta an earlier fetch wrote can list both versions of one message, by time, the newer
+/// last. Every reader takes that last entry: `ctx pending` lists the message once, at the newer
+/// version's time and text, which is where the marker cuts pages, and `ctx eligible` puts its
+/// row there too.
+#[test]
+fn a_delta_that_lists_two_versions_of_a_message_is_read_at_the_newer() -> Result<()> {
+    let versions = [
+        ("2026-10-25T11:10:00Z", "first draft"),
+        ("2026-10-25T11:20:00Z", "second draft"),
+    ];
+    let fixture = Fixture::new("two-versions-listed", false)?;
+    fixture.edit_records(|records| {
+        for (ts, text) in versions {
+            records.push(comment_line(EDITED, ts, "ada", "User", text));
+        }
+        Ok(())
+    })?;
+    let path = fixture.window_file("delta.json");
+    let mut delta: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let messages = delta
+        .get_mut("new_messages")
+        .and_then(Value::as_array_mut)
+        .context("the delta's messages")?;
+    for (ts, text) in versions {
+        messages.push(
+            json!({"pointer": EDITED, "label": "comment", "ts": ts, "author": "ada",
+            "is_reply": false, "thread": null, "excerpt": text, "matches": []}),
+        );
+    }
+    fs::write(&path, delta.to_string())?;
+    let pending = fixture.ctx(&["--json", "pending"])?;
+    let rows = fixture.ctx(&["--json", "eligible", "--window", WINDOW])?;
+
+    assert!(pending.status.success(), "{pending:?}");
+    assert!(rows.status.success(), "{rows:?}");
+    let answer: Value = serde_json::from_slice(&pending.stdout)?;
+    let judged: Value = serde_json::from_slice(&rows.stdout)?;
+    let newer = vec![("2026-10-25T11:20:00Z".to_owned(), "second draft".to_owned())];
+    assert_eq!(
+        entries_of(answer.pointer("/data/delta/new_messages"), EDITED),
+        newer
+    );
+    let row_times: Vec<String> = entries_of(judged.pointer("/data/windows/0/messages"), EDITED)
+        .into_iter()
+        .map(|(ts, _)| ts)
+        .collect();
+    assert_eq!(row_times, vec!["2026-10-25T11:20:00Z".to_owned()]);
+    Ok(())
+}
+
 #[test]
 fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> Result<()> {
     let fixture = Fixture::new("delta-write-filter", false)?;

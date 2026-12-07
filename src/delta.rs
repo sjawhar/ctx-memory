@@ -23,7 +23,7 @@ use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
 use crate::tree::{Doc, Tree};
-use crate::windows::{SourcedRecord, Window, WindowId};
+use crate::windows::{self, SourcedRecord, Window, WindowId};
 
 const MIN_QUOTE_WORDS: usize = 5;
 const EXCERPT_CHARS: usize = 160;
@@ -208,15 +208,18 @@ impl Delta {
         self.unreviewed.retain(|flag| !flag.replies.is_empty());
     }
 
-    /// Keeps the first entry of each message the delta lists, and of each reply an open flag
+    /// Keeps the last entry of each message the delta lists, and of each reply an open flag
     /// lists, in their order. A fetch that read one message twice, as the GitHub source read the
     /// comments of an issue its feed listed twice, wrote both copies, and every reader of a
     /// window counts its messages by pointer: the pages `ctx pending` cuts, the marker, the
-    /// eligibility rule and `ctx eligible` alike.
+    /// eligibility rule and `ctx eligible` alike. The last entry is the newer version, when the
+    /// copies differ: [`compute`] lists a window's arrivals by time and, at one time, in the
+    /// order the window holds them, and a later record of a message is its newer version
+    /// ([`windows::supersedes`]).
     fn once_each(&mut self) {
-        first_of_each(&mut self.new_messages, |message| &message.pointer);
+        last_of_each(&mut self.new_messages, |message| &message.pointer);
         for flag in &mut self.unreviewed {
-            first_of_each(&mut flag.replies, |reply| &reply.pointer);
+            last_of_each(&mut flag.replies, |reply| &reply.pointer);
         }
     }
 
@@ -604,25 +607,24 @@ pub fn compute(
     })
 }
 
+/// The window's arrivals, oldest first: one for each message whose own record stands for it
+/// ([`windows::standing`]), so a message the window holds two versions of arrives once, as the
+/// newer, and one it holds only as context does not arrive. A reply is also matched by the text
+/// of the record that stands for its parent.
 fn arrivals(sourced_records: &[SourcedRecord]) -> Vec<Arrival<'_>> {
-    let texts = sourced_records
-        .iter()
-        .map(|sourced| {
-            (
-                sourced.record.pointer.as_str(),
-                sourced.record.text.as_str(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut arrivals = sourced_records
-        .iter()
+    let standing = windows::standing(sourced_records);
+    let mut arrivals = standing
+        .values()
         .filter(|sourced| !sourced.record.context)
         .map(|sourced| {
             let mut anchor_texts = vec![normalise(&sourced.record.text)];
-            if let Some(thread) = sourced.record.thread.as_deref() {
-                if let Some(parent) = texts.get(thread) {
-                    anchor_texts.push(normalise(parent));
-                }
+            if let Some(parent) = sourced
+                .record
+                .thread
+                .as_deref()
+                .and_then(|thread| standing.get(thread))
+            {
+                anchor_texts.push(normalise(&parent.record.text));
             }
             Arrival {
                 source: &sourced.source,
@@ -1143,7 +1145,7 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
 /// names or `eligibility` refuses, for an answer that hands its messages to an agent
 /// (`ctx pending`, `ctx delta`). A window fetched before either existed is read this way, so
 /// its files are never rewritten. A message the file lists more than once, as a fetch that read
-/// it twice wrote it, is read once, at its first entry.
+/// it twice wrote it, is read once, at its last entry, its newer version.
 ///
 /// A message whose pointer is longer than [`MAX_POINTER_BYTES`], which only a delta written
 /// before sources were held to it can carry, is refused rather than left out: an answer
@@ -1228,17 +1230,27 @@ fn read_file(window: &Window) -> Result<Option<Delta>> {
     Ok(Some(delta))
 }
 
-/// Keeps the first of the `items` that `pointer` names alike, in their order.
-fn first_of_each<T>(items: &mut Vec<T>, pointer: impl Fn(&T) -> &str) {
-    let each_once = {
+/// Keeps the last of the `items` that `pointer` names alike, in their order.
+fn last_of_each<T>(items: &mut Vec<T>, pointer: impl Fn(&T) -> &str) {
+    let earlier_copies = {
         let mut seen = BTreeSet::new();
-        items.iter().all(|item| seen.insert(pointer(item)))
+        let mut earlier = BTreeSet::new();
+        for (place, item) in items.iter().enumerate().rev() {
+            if !seen.insert(pointer(item)) {
+                earlier.insert(place);
+            }
+        }
+        earlier
     };
-    if each_once {
+    if earlier_copies.is_empty() {
         return;
     }
-    let mut kept = BTreeSet::new();
-    items.retain(|item| kept.insert(pointer(item).to_owned()));
+    let mut places = 0..;
+    items.retain(|_| {
+        places
+            .next()
+            .is_some_and(|at| !earlier_copies.contains(&at))
+    });
 }
 
 /// Combines the deltas of consecutive windows, oldest first, into one delta.

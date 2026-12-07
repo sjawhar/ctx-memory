@@ -90,9 +90,10 @@ pub struct MessageReport {
     pub label: Option<String>,
 }
 
-/// The records of `window`, by pointer, read once for every reader of its rows. A message's own
-/// record is kept over a context record of it, whichever the window holds first, as the rule
-/// reads the window when `ctx pending` asks it ([`Eligibility::dropped_in`]).
+/// The record that stands for each message of `window`, by pointer, read once for every reader
+/// of its rows: its newest own record, or its newest context record when it has none, the
+/// record the delta lists and the rule judges when `ctx pending` asks it
+/// ([`windows::standing`]).
 ///
 /// # Errors
 ///
@@ -106,7 +107,7 @@ pub fn window_records(window: &Window) -> Result<BTreeMap<String, Record>> {
                 slot.insert(record);
             }
             Entry::Occupied(mut slot) => {
-                if !record.context || slot.get().context {
+                if windows::supersedes(&record, slot.get()) {
                     slot.insert(record);
                 }
             }

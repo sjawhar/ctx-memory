@@ -869,7 +869,10 @@ fn window_records(
 /// and a context copy beside a new one, so the message is still new. A source can send a message
 /// twice in one fetch, as the GitHub source did when its feed listed an issue again that changed
 /// while the run paged through the feed. Two versions of a message, an edit between the reads,
-/// are both kept. Only a message that `records` holds more than once is hashed.
+/// are both kept: the store keeps every version a window holds, a store rebuilt from the windows
+/// included, and a quote taken from either still verifies ([`Store::put_all`]); the delta lists
+/// the newer once ([`windows::standing`]). Only a message that `records` holds more than once
+/// is hashed.
 fn extra_copies(records: &[Record]) -> Result<BTreeSet<usize>> {
     let mut copies = BTreeMap::<&str, usize>::new();
     for record in records {
