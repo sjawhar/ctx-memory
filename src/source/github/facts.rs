@@ -389,6 +389,7 @@ fn branch_rules<C: GithubApi + ?Sized>(
             contexts: Vec::new(),
             required_approvals: Some(0),
             unjudged_reviews: false,
+            merge_blockers: false,
             unseen_gates: BTreeSet::new(),
         };
         for rule in page.items {
@@ -419,7 +420,9 @@ fn branch_rules<C: GithubApi + ?Sized>(
                             .push(status.get("context").and_then(Value::as_str)?.to_owned());
                     }
                 }
-                kind if NON_WAITING_RULES.contains(&kind) => {}
+                kind if NON_WAITING_RULES.contains(&kind) => {
+                    rules.merge_blockers |= MERGE_BLOCKING_RULES.contains(&kind);
+                }
                 // `workflows`, `code_scanning`, `code_quality`, `code_coverage`,
                 // `required_deployments`, `license_compliance_scanning`, and any type this
                 // build does not know: it may block the merge until a result exists.
@@ -477,6 +480,11 @@ const NON_WAITING_RULES: [&str; 17] = [
     "merge_queue",
     "copilot_code_review",
 ];
+
+/// The rule types among [`NON_WAITING_RULES`] that can keep a pull request's merge state
+/// `BLOCKED` for a reason that is neither a review nor a check: a base branch moved on under
+/// an `update` restriction, an unsigned commit, or a merge queue the change has not entered.
+const MERGE_BLOCKING_RULES: [&str; 3] = ["update", "required_signatures", "merge_queue"];
 
 /// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer.
 fn read_heads<C: GithubApi + ?Sized>(

@@ -161,6 +161,10 @@ pub(super) struct BranchRules {
     /// from listed reviewers (`required_reviewers` with `minimum_approvals` above 0), or
     /// resolved review threads (`required_review_thread_resolution`).
     pub(super) unjudged_reviews: bool,
+    /// Whether the branch's rulesets hold a rule that can keep the merge state `BLOCKED` for
+    /// a reason that is neither a review nor a check: `update`, `required_signatures` or
+    /// `merge_queue`. While one does, `BLOCKED` says nothing about the code-owner review.
+    pub(super) merge_blockers: bool,
     /// The ruleset rule types the source does not read that may block the merge until a result
     /// exists (`workflows`, `code_scanning`, `required_deployments`, or a type this build does
     /// not know). While any is set, no head fact can make the request ready: it waits with
@@ -639,6 +643,7 @@ fn classic_rules(node: &Value) -> Result<Option<BranchRules>> {
                     .collect::<Result<_>>()?,
                 required_approvals: None,
                 unjudged_reviews: false,
+                merge_blockers: false,
                 unseen_gates: BTreeSet::new(),
             })
         })
@@ -819,16 +824,17 @@ enum Review {
 ///
 /// GitHub answers `reviewDecision: null` for a pull request whose base branch has no classic
 /// protection while its rulesets require no approving review, even when a ruleset requires
-/// code-owner review; with a required count it answers `APPROVED` or `CHANGES_REQUESTED`. So
-/// where classic protection was read and is absent, and every `pull_request` rule says it
-/// requires no approving review and no review the source does not judge, the state is derived:
+/// code-owner review; with a required count it answers a review decision. So where classic
+/// protection was read and is absent, and every `pull_request` rule says it requires no
+/// approving review and no review the source does not judge, the state is derived:
 ///
 /// - GitHub would merge it now (`mergeStateStatus` `CLEAN`, `HAS_HOOKS` or `UNSTABLE`): the
 ///   rule is met, as when another owner of the path approved or the owned file left the diff,
 ///   though the person's request stays pending, so the person is not needed.
-/// - The merge is `BLOCKED`, the ruleset requires code-owner review and the person's
-///   code-owner request is the only one pending: the person's review is required, unless a
-///   reviewer asked for changes at the head.
+/// - The merge is `BLOCKED`, no rule of the branch blocks it for another reason
+///   ([`BranchRules::merge_blockers`]), the ruleset requires code-owner review and the
+///   person's code-owner request is the only one pending: the person's review is required,
+///   unless a reviewer asked for changes at the head.
 /// - Anything else leaves the state unknown, as unreadable classic protection does.
 fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Review {
     if let Some(decision) = &item.review_decision {
@@ -848,7 +854,7 @@ fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Rev
         Some(MergeState::Blocked) => {}
         Some(MergeState::Other) | None => return Review::Unknown,
     }
-    if !rules.code_owner || !only_owner_request(item, person) {
+    if rules.merge_blockers || !rules.code_owner || !only_owner_request(item, person) {
         return Review::Unknown;
     }
     let changes_requested = head

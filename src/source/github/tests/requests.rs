@@ -1378,6 +1378,14 @@ fn review_rules_the_source_cannot_judge_leave_the_review_state_unknown() -> Resu
             "incomplete-facts",
         ),
         (
+            "a count-2 rule beside a count-0 rule",
+            unprotected(),
+            Some("BLOCKED"),
+            vec![owner_rule(2), owner_rule(0)],
+            approved(),
+            "incomplete-facts",
+        ),
+        (
             "no approving review count",
             unprotected(),
             Some("BLOCKED"),
@@ -1415,6 +1423,46 @@ fn review_rules_the_source_cannot_judge_leave_the_review_state_unknown() -> Resu
                 "required_review_thread_resolution": false,
             }))],
             approved(),
+            "ready",
+        ),
+    ])
+}
+
+#[test]
+fn a_rule_that_blocks_a_merge_for_another_reason_leaves_the_review_state_unknown() -> Result<()> {
+    // A branch rule can keep the merge state BLOCKED with every review in place, so BLOCKED
+    // then says nothing about the code-owner review.
+    let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
+    let case = |name, rules, why| (name, unprotected(), Some("BLOCKED"), rules, approved(), why);
+    ruleset_only_cases(vec![
+        case(
+            "the base branch may not be updated",
+            vec![owner_rule(0), json!({"type": "update"})],
+            "incomplete-facts",
+        ),
+        case(
+            "commits must be signed",
+            vec![owner_rule(0), json!({"type": "required_signatures"})],
+            "incomplete-facts",
+        ),
+        case(
+            "the branch has a merge queue",
+            vec![owner_rule(0), json!({"type": "merge_queue"})],
+            "incomplete-facts",
+        ),
+        // Control: the rule types a real guarded branch uses today, where BLOCKED does mean
+        // the code-owner review is missing.
+        case(
+            "rules that block no merge of their own",
+            vec![
+                owner_rule(0),
+                json!({"type": "deletion"}),
+                json!({"type": "non_fast_forward"}),
+                json!({"type": "required_linear_history"}),
+                json!({"type": "copilot_code_review"}),
+                json!({"type": "required_status_checks",
+                    "parameters": {"required_status_checks": [{"context": "test"}]}}),
+            ],
             "ready",
         ),
     ])
