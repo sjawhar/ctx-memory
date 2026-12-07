@@ -409,6 +409,12 @@ fn a_twice_listed_issue_is_reserved_once_under_a_tight_budget() -> Result<()> {
 /// whose last second holds issue 1's newest copy, so the run follows issues 2 and 3 alone and
 /// leaves issue 1 to the next run: no warning. At budget 6 it reads the third page and follows
 /// issues 2, 3 and 1: one.
+///
+/// Last, a run that stops while it follows an issue before the re-listed one: the feed lists
+/// issues 1 and 2, then issue 1 again, changed before the window ended, so no cut drops it.
+/// Issue 2's comments take two pages, which cost two requests more than the reserve counts for
+/// them, so at budget 4 the budget runs out while the run follows issue 2, and it never follows
+/// issue 1: no warning.
 #[test]
 fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> {
     let base = api_base();
@@ -459,6 +465,46 @@ fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> 
         ));
     }
 
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let mut first = page(vec![
+        issue(1, "2026-10-25T10:00:00Z"),
+        issue(2, "2026-10-25T10:30:00Z"),
+    ]);
+    first.next = Some("page-2".to_owned());
+    fake.page(&issues_url(&base, &subject, SINCE), first);
+    fake.page("page-2", page(vec![issue(1, "2026-10-25T11:00:00Z")]));
+    let comments_of_2 = issue_comments_url(&base, &subject, 2);
+    let second_page = format!("{comments_of_2}&page=2");
+    let mut opening = page(vec![comment(9002, "2026-10-25T10:20:00Z")]);
+    opening.next = Some(second_page.clone());
+    opening.last = Some(second_page.clone());
+    fake.page(&comments_of_2, opening);
+    fake.page(
+        &second_page,
+        page(vec![comment(9003, "2026-10-25T10:25:00Z")]),
+    );
+    fake.page(
+        &comments_of_1,
+        page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+    );
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let outcome = run(&fake, &request, &config(vec![1], 4, 2000))?;
+    let stopped_on_2 = fake.get_log.borrow().last() == Some(&second_page);
+    observed.push((
+        4,
+        fake.get_log.borrow().contains(&comments_of_1),
+        outcome
+            .warnings
+            .iter()
+            .filter(|warning| warning.message.contains("the feed listed again"))
+            .map(|warning| warning.message.clone())
+            .collect::<Vec<_>>(),
+    ));
+    assert!(stopped_on_2, "{:?}", fake.get_log.borrow());
+
     let warned = "1 issue(s) the feed listed again, because they changed while the run read it, \
                   were each followed once";
     assert_eq!(
@@ -474,7 +520,9 @@ fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> 
         vec![
             (4, false, false, 0),
             (5, false, false, 0),
-            (6, true, true, 1)
+            (6, true, true, 1),
+            // The run that stops while it follows issue 2, at budget 4.
+            (4, false, false, 0)
         ],
         "{observed:?}"
     );
