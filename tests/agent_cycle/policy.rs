@@ -527,19 +527,68 @@ fn each_prompt_states_the_one_command_rule_and_what_its_refusal_means() -> Resul
     Ok(())
 }
 
+/// A record put names the hash of the record its writer read, and the server refuses a stale one
+/// with `stale_record` and writes nothing (the record guard). The skills say how, but the prompt
+/// is the one instruction that reaches the session above everything it reads, so each prompt the
+/// runner builds, a cycle's, a maintenance pass's, a thread worker's and the cross-thread step's,
+/// states it: the hash is `data.sha256` of `ctx record show <path> --json` for the text the write
+/// starts from, or `absent` for a new path, and a stale write is read again and written again.
+#[test]
+fn each_prompt_states_how_a_write_names_its_hash_and_answers_a_stale_one() -> Result<()> {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let cycle = run_prompt_function(
+        "CTX_DATA_DIR=/data; nonce=\"$1\"; context_prompt=; cycle_prompt; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    let pass = maintenance_prompt("waiting-on", nonce)?;
+    let worker = run_prompt_function(
+        "worker_prompt /data/a.threads.json /data/a.context.json \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    let cross = run_prompt_function(
+        "cross_prompt /data/a.round.json \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    for (prompt, what) in [
+        (&cycle, "cycle"),
+        (&pass, "maintenance pass"),
+        (&worker, "worker"),
+        (&cross, "cross-thread"),
+    ] {
+        for wanted in [
+            "ctx_record_put",
+            "expect_sha256",
+            "data.sha256",
+            "ctx record show <path> --json",
+            "absent for a path that holds no record",
+            "stale_record changed nothing",
+            "read that record again",
+            "write it again with its new sha256",
+        ] {
+            ensure!(
+                prompt.contains(wanted),
+                "the {what} prompt does not say {wanted:?}: {prompt}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Runs `call` after the `run-cycle.sh` functions it needs to build a cycle's or a maintenance
 /// pass's prompt, with `args` as its positional parameters, and answers what it prints.
 fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "set -eu\n{}\n{}\n{}\n{}\n{}\n{}\n{call}",
+            "set -eu\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{call}",
             runner_lib_setting(),
             script_function("shell_rule")?,
             script_function("pass_complete_line")?,
             script_function("maintenance_prompt")?,
             script_function("cycle_prompt")?,
-            script_function("worker_prompt")?
+            script_function("worker_prompt")?,
+            script_function("cross_complete_line")?,
+            script_function("cross_prompt")?
         ))
         .arg("sh")
         .args(args)

@@ -111,8 +111,10 @@ error_class_def() {
 # it reports, written as that event arrives (docs/deployment.md, "What the job log holds").
 #   - A tool call, when it ends: "type":"tool_call", the tool, the ctx subcommand and the record
 #     paths it names, how it ended ("result": ok, refused with the kinds of the findings that
-#     refused it, exit-<code>, timeout, denied, error, or unfinished for a call still open when the
-#     stream ends) and how long it took.
+#     refused it, stale for a write the record guard refused because a record changed since it
+#     was read, exit-<code>, timeout, denied, error, or unfinished for a call still open when the
+#     stream ends) and how long it took. A stale write changed nothing and the session writes
+#     it again, so it is no failure: its line is INFO, as an ok call's is.
 #   - A model turn, when the model's message ends: "type":"message_end", as omp names the event, so
 #     a log query or alert that read omp's own events still matches, with the stop reason, the
 #     error's status and id, the error's class for a turn that ended in an error other than a
@@ -180,12 +182,27 @@ summarize_events() {
 			select(startswith("  ")) | .[2:] | gsub("\ufffd+"; "—")
 			| capture("^(?:.*?: )??(?<kind>[a-z][a-z0-9-]{0,63}) — ").kind
 			| . as $kind | if any(known_kinds[]; . == $kind) then $kind else "other" end;
+		# The record tool runs `ctx --json record put`, whose answer to a write the server did not
+		# make is the JSON envelope of the CLI: the stale_record error of the record guard as
+		# {"error":{"message":"stale_record: …"}}, the findings of a refused write as
+		# {"data":{"findings":[{"kind":…},…]}}. omp may put "Error: " before the text of the tool.
+		def envelope: ltrimstr("Error: ") | (try fromjson catch null) | objects;
+		def stale_answer: ltrimstr("Error: ") as $text
+			| ($text | startswith("stale_record: "))
+				or any($text | envelope | .error | objects | .message | strings; startswith("stale_record: "));
+		def envelope_findings: [envelope | .data | objects | .findings | arrays | .[] | objects];
 		def outcome:
 			if .isError != true then {result: "ok"}
 			else
 				([.result.content[]? | select(.type? == "text") | .text | strings] | join("\n")) as $text
-				| if (.toolName == "ctx_record_put" or .toolName == "ctx_record_rm")
-					and ($text | test("(^|\n)(Error: )?refused ")) then
+				| (.toolName == "ctx_record_put" or .toolName == "ctx_record_rm") as $record_tool
+				| ($text | envelope_findings) as $findings
+				| if $record_tool and ($text | stale_answer) then {result: "stale"}
+				elif $record_tool and ($findings | length) > 0 then
+					{result: "refused"} + ([$findings[] | .kind
+						| . as $kind | if type == "string" and any(known_kinds[]; . == $kind) then $kind else "other" end]
+						| listed("refusals"; 50))
+				elif $record_tool and ($text | test("(^|\n)(Error: )?refused ")) then
 					{result: "refused"} + ([$text | split("\n")[] | finding_kind] | listed("refusals"; 50))
 				elif (.result.details.exitCode? | type) == "number" then {result: "exit-\(.result.details.exitCode)"}
 				elif .result.details.timedOut? == true then {result: "timeout"}
@@ -195,7 +212,7 @@ summarize_events() {
 				end
 			end;
 		def tool_line($call; $outcome; $time):
-			{type: "tool_call", severity: (if $outcome.result == "ok" then "INFO" else "WARNING" end),
+			{type: "tool_call", severity: (if $outcome.result | IN("ok", "stale") then "INFO" else "WARNING" end),
 				session: $session, tool: ($call.tool | if name_shaped then . else "(other)" end)}
 			+ $call.facts + $outcome
 			+ {duration_ms: (if ($call.started | type) == "number" then (($time - $call.started) * 1000 | floor) else null end)}

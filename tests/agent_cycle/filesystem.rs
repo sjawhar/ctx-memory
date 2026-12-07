@@ -3071,6 +3071,123 @@ jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopRea
     Ok(())
 }
 
+/// The stand-in omp of [`a_stale_write_is_read_again_and_written_again_through_the_whole_runner`]:
+/// every session puts `decisions/renewal.md` and gets the record guard's `stale_record` answer,
+/// in the JSON envelope `ctx --json record put` prints; a worker then writes it again and it
+/// lands, and the cross-thread step does so only when `TEST_RETRY` is `yes`. The worker hands
+/// each new message on to that record, and the cross-thread step reports every note applied.
+const STALE_THEN_RETRY_OMP: &str = r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+stale='{"version":1,"command":"record put","error":{"message":"stale_record: decisions/renewal.md changed since the writer read it; read it again with ctx record show and write it again"}}'
+landed='{"exitCode":0,"changes":[{"path":"decisions/renewal.md","changed":true}]}'
+put() {
+    jq -nc --arg id "$1" '{type:"tool_execution_start",toolCallId:$id,toolName:"ctx_record_put",args:{records:[{path:"decisions/renewal.md",content:"x",expect_sha256:"absent"}]}}'
+    jq -nc --arg id "$1" --argjson error "$2" --arg text "$3" --argjson details "$4" '{type:"tool_execution_end",toolCallId:$id,toolName:"ctx_record_put",result:{content:[{type:"text",text:$text}],details:$details},isError:$error}'
+}
+case "$dir" in
+*x)
+    put stale true "$stale" '{}'
+    [ "$TEST_RETRY" != yes ] || put again false '{"data":{"commit":"c0ffee"}}' "$landed"
+    result=$(jq -c '{applied:[.notes[]|{thread,record,pointer,for}],declined:[]}' "$dir.round.json")
+    text=$(printf 'cross-thread-result %s\ncross-thread step complete' "$result") ;;
+*)
+    put stale true "$stale" '{}'
+    put again false '{"data":{"commit":"c0ffee"}}' "$landed"
+    result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{handed_on:"decisions/renewal.md",pointers:.new_pointers}]}],notes:[.threads[]|. as $origin|.new_pointers[]|{thread:$origin.thread_key,record:"decisions/renewal.md",pointer:.,for:.,change:"update"}]}' "$dir.threads.json")
+    text="thread-result $result" ;;
+esac
+jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
+"#;
+
+/// A worker's or the cross-thread step's write the record guard refuses as stale changed
+/// nothing: the job log names it `stale`, at `INFO`, and it fails nothing. The session reads the
+/// record again and writes it again, and the runner counts only the write that landed: a
+/// cross-thread step that wrote the record again acknowledges its notes, the ledger gets their
+/// lines and the marker passes the window. Control: a cross-thread step that left the record
+/// stale acknowledges nothing, so no line is written and the marker waits.
+#[test]
+fn a_stale_write_is_read_again_and_written_again_through_the_whole_runner() -> Result<()> {
+    for retry in [true, false] {
+        let rig = CycleRig::new("thread-whole-stale")?;
+        rig.pretend_root()?;
+        let window = real_tree(&rig, 2, 500)?;
+        std::fs::create_dir_all(rig.root.join("tree/decisions"))?;
+        std::fs::write(rig.root.join("tree/decisions/renewal.md"),
+            "---\ntype: question\nstatus: open\n---\n# Earlier item\nThe messages' information is recorded here.\n")?;
+        let out = rig.run_through_the_session_with(
+            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+            STALE_THEN_RETRY_OMP,
+            &[
+                ("CTX_INGEST_MODE", "threads"),
+                ("TEST_RETRY", if retry { "yes" } else { "no" }),
+            ],
+        )?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let calls: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line.get("type") == Some(&serde_json::json!("tool_call")))
+            .collect();
+        let stale: Vec<&serde_json::Value> = calls
+            .iter()
+            .filter(|line| line.get("result") == Some(&serde_json::json!("stale")))
+            .collect();
+        let session_of = |line: &serde_json::Value| {
+            line.get("session")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        ensure!(
+            stale.iter().any(|line| session_of(line).ends_with("w1"))
+                && stale.iter().any(|line| session_of(line).ends_with('x'))
+                && stale.iter().all(|line| line.get("severity")
+                    == Some(&serde_json::json!("INFO"))
+                    && line.get("paths") == Some(&serde_json::json!(["decisions/renewal.md"])))
+                && !calls
+                    .iter()
+                    .any(|line| line.get("result") == Some(&serde_json::json!("error"))),
+            "retry {retry}: the stale writes are not logged as stale at INFO: {calls:?}"
+        );
+        let lines = share_ledger_lines(&rig, &window)
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let shown = Command::new("sh")
+            .arg(rig.root.join("real-ctx"))
+            .args(["--json", "marker", "show"])
+            .env("CTX_DATA_DIR", &rig.data)
+            .output()?;
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+        let marker = shown.pointer("/data/marker/window").cloned();
+        rig.remove()?;
+        if retry {
+            ensure!(
+                out.status.success()
+                    && !lines.is_empty()
+                    && lines.iter().all(|line| line.get("record")
+                        == Some(&serde_json::json!("decisions/renewal.md")))
+                    && marker == Some(serde_json::json!(window)),
+                "the write written again did not acknowledge its notes and pass the window \
+                 ({}, marker {marker:?}): {lines:?}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            ensure!(
+                !out.status.success() && lines.is_empty() && marker.is_none(),
+                "a write left stale counted as applied ({}, marker {marker:?}): {lines:?}",
+                out.status
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_written() -> Result<()>
 {

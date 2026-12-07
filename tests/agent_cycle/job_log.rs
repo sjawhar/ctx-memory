@@ -522,6 +522,149 @@ fn the_job_log_has_one_line_per_tool_call_and_per_turn_and_no_record_text() -> R
     Ok(())
 }
 
+/// One record tool call that failed: its arguments, the text omp gives back, and the severity
+/// and fields of the line the job log should hold for it.
+type FailedWrite = (Value, String, &'static str, Value);
+
+/// The record tool runs `ctx --json record put`, so a write the server did not make comes back to
+/// the session as the CLI's JSON envelope (src/remote.rs, `report_write` and `report_unwritten`;
+/// tests/remote.rs pins the stale one): a write the record guard found stale as
+/// `{"error": {"message": "stale_record: …"}}`, and one the server's checks refused as
+/// `{"data": {"findings": […]}}`. The text report's forms, which a call without `--json` gets,
+/// stand beside them, and an envelope's other errors.
+fn failed_writes() -> Vec<FailedWrite> {
+    let put = |paths: &[&str]| {
+        let records: Vec<Value> = paths
+            .iter()
+            .map(
+                |path| json!({"path": path, "content": "SECRET record", "expect_sha256": "absent"}),
+            )
+            .collect();
+        json!({ "records": records })
+    };
+    let record_put = |fields: Value| {
+        merged(
+            json!({"tool": "ctx_record_put", "command": "record put"}),
+            &fields,
+        )
+    };
+    let error = |message: &str| {
+        json!({"version": 1, "command": "record put", "error": {"message": message}}).to_string()
+    };
+    let stale_one = error(
+        "stale_record: decisions/ok.md changed since the writer read it; read it again with ctx \
+         record show and write it again",
+    );
+    let stale_two = error(
+        "stale_record: decisions/left.md, decisions/right.md changed since the writer read them; \
+         read them again with ctx record show and write them again",
+    );
+    let refused_one = json!({"version": 1, "command": "record put", "data": {
+        "path": "decisions/q.md",
+        "findings": [
+            {"kind": "quote", "detail": "slack:C0/1.1 — not in the source: \"SECRET\""},
+            {"kind": "made-up", "detail": "stale_record: SECRET"}
+        ]
+    }})
+    .to_string();
+    let refused_two = json!({"version": 1, "command": "record put", "data": {
+        "paths": ["decisions/left.md", "decisions/right.md"],
+        "findings": [
+            {"path": "decisions/left.md", "kind": "gap", "detail": "the link decisions/gone has no file"},
+            {"path": "decisions/right.md", "kind": "schema", "detail": "SECRET"}
+        ]
+    }})
+    .to_string();
+    let stale = |paths: &[&str]| record_put(json!({"paths": paths, "result": "stale"}));
+    vec![
+        (put(&["decisions/ok.md"]), stale_one.clone(), "INFO", stale(&["decisions/ok.md"])),
+        (
+            put(&["decisions/left.md", "decisions/right.md"]),
+            stale_two,
+            "INFO",
+            stale(&["decisions/left.md", "decisions/right.md"]),
+        ),
+        (
+            put(&["decisions/ok.md"]),
+            format!("Error: {stale_one}"),
+            "INFO",
+            stale(&["decisions/ok.md"]),
+        ),
+        (
+            put(&["decisions/ok.md"]),
+            "stale_record: decisions/ok.md changed since the writer read it; read it again with \
+             ctx record show and write it again"
+                .to_owned(),
+            "INFO",
+            stale(&["decisions/ok.md"]),
+        ),
+        (
+            put(&["decisions/q.md"]),
+            refused_one,
+            "WARNING",
+            record_put(
+                json!({"paths": ["decisions/q.md"], "result": "refused", "refusals": ["quote", "other"]}),
+            ),
+        ),
+        (
+            put(&["decisions/left.md", "decisions/right.md"]),
+            format!("Error: {refused_two}"),
+            "WARNING",
+            record_put(json!({
+                "paths": ["decisions/left.md", "decisions/right.md"],
+                "result": "refused", "refusals": ["gap", "schema"]
+            })),
+        ),
+        (
+            put(&["decisions/q.md"]),
+            "refused decisions/q.md\n  quote — not in the source: \"SECRET\nstale_record: decisions/q.md changed\"".to_owned(),
+            "WARNING",
+            record_put(json!({"paths": ["decisions/q.md"], "result": "refused", "refusals": ["quote"]})),
+        ),
+        (
+            put(&["decisions/ok.md"]),
+            error("server too old for expect_sha256: SECRET"),
+            "WARNING",
+            record_put(json!({"paths": ["decisions/ok.md"], "result": "error"})),
+        ),
+    ]
+}
+
+/// A stale write changed nothing and is no failure: the session reads the record again and
+/// writes it again, so its line is its own result, `stale`, at `INFO`, whatever omp puts before
+/// the text. A refused write keeps `refused` and the kinds of its findings, in the envelope as in
+/// the text report. Only the answer's own error decides: a finding that quotes `stale_record:`
+/// is a finding, and another error is `error`. Neither the error's prose nor a finding's detail
+/// reaches the log.
+#[test]
+fn a_write_the_guard_found_stale_is_its_own_result_and_no_failure() -> Result<()> {
+    let cases = failed_writes();
+    let mut events = Vec::new();
+    for (index, (args, text, _, _)) in cases.iter().enumerate() {
+        let id = format!("s{index}");
+        events.push(start(&id, "ctx_record_put", args));
+        events.push(end(&id, "ctx_record_put", text, &json!({}), true));
+    }
+    let log = summarized(&stdout_of(&events))?;
+    let text = serde_json::to_string(&log)?;
+    ensure!(
+        !text.contains("SECRET") && !text.contains("changed since"),
+        "the job log holds a record's, a finding's or an error's text: {text}"
+    );
+    let expected: Vec<Value> = cases
+        .iter()
+        .map(|(_, _, severity, line)| tool_line(severity, line))
+        .collect();
+    let calls = lines_of(&log, "tool_call")?;
+    ensure!(
+        calls == expected,
+        "the guarded writes' lines are not as expected:\n{}\nexpected:\n{}",
+        serde_json::to_string_pretty(&calls)?,
+        serde_json::to_string_pretty(&expected)?
+    );
+    Ok(())
+}
+
 /// The refusal alert counts job-log entries whose `type` is `message_end` and whose
 /// `message.stopDetails.type` is `refusal`, the shape of omp's own event. A refusal is exactly one
 /// such line, written when the model's message ends, however many other events repeat that

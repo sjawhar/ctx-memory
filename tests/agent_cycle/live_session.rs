@@ -900,7 +900,11 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 if grep -q REFUSE "$call/stdin" 2>/dev/null; then
-    printf 'refused %s\n  quote — the record holds REFUSE\n' "$path"
+    jq -nc --arg path "$path" '{{version:1,command:"record put",data:{{path:$path,findings:[{{path:$path,kind:"quote",detail:"the record holds REFUSE"}}]}}}}'
+    exit 1
+fi
+if grep -q STALE "$call/stdin" 2>/dev/null; then
+    jq -nc --arg path "$path" '{{version:1,command:"record put",error:{{message:"stale_record: \($path) changed since the writer read it; read it again with ctx record show and write it again"}}}}'
     exit 1
 fi
 if [ "$verb" = rm ]; then echo stored; exit 0; fi
@@ -921,9 +925,11 @@ fi
 /// shell runs, so no text in a record is refused or read as shell, nested bullets, ` - ` and
 /// `reboot` among them. A record that names no `expect_sha256` is refused by the tool itself, and
 /// no `ctx` runs for it. A stand-in `ctx` keeps the arguments and standard input of each call; it
-/// refuses a record that holds `REFUSE`, as the server refuses one, with the report the CLI
-/// prints for a refused write (tests/server.rs pins its form). The job log run-cycle.sh makes of
-/// omp's events holds one line for each call and none of the records' text. No model is called.
+/// answers as the CLI answers under `--json` (src/remote.rs, `report_write` and
+/// `report_unwritten`): a record that holds `REFUSE` is refused with the server's finding, and
+/// one that holds `STALE` with the record guard's `stale_record` error, each in the JSON
+/// envelope, exit 1. The job log run-cycle.sh makes of omp's events holds one line for each call,
+/// the stale write's as `stale` at `INFO`, and none of the records' text. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
@@ -949,6 +955,7 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
         json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/probe.md", "content": record, "expect_sha256": "absent"}]}}),
         json!({"tool": "ctx_record_put", "input": {"records": [{"path": "--help", "content": "REFUSE this one", "expect_sha256": "absent"}]}}),
         json!({"tool": "ctx_record_put", "input": {"records": pair}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/stale.md", "content": "STALE this one", "expect_sha256": read}]}}),
         json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/unread.md", "content": "Written without reading it.\n"}]}}),
         json!({"tool": "ctx_record_rm", "input": {"path": "decisions/probe.md"}}),
     ])?;
@@ -990,21 +997,46 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
             words(&["--json", "record", "put", "--batch", "-"]),
             Some(pair.to_string()),
         ),
+        (
+            words(&[
+                "--json",
+                "record",
+                "put",
+                "--expect-sha256",
+                read,
+                "--",
+                "decisions/stale.md",
+                "-",
+            ]),
+            Some("STALE this one".to_owned()),
+        ),
         (words(&["record", "rm", "--", "decisions/probe.md"]), None),
     ];
     ensure!(
         received == expected,
         "ctx did not receive each call byte for byte: {received:?}"
     );
-    // Each step's result: an error or not, and what it says. The put, the batch and the rm are
-    // stored; the refused put fails with ctx's findings; the record that names no
-    // expect_sha256 fails in the tool, and no ctx ran for it.
+    record_steps_ended_as_expected(&results)?;
+    record_change_evidence_reaches_the_runner(&end.stdout)?;
+    the_record_tool_calls_are_one_job_log_line_each(&end.stdout)
+}
+
+/// Each step's result in the live record session: an error or not, and what it says. The put,
+/// the batch and the rm are stored; the refused put fails with ctx's finding and the stale one
+/// with the guard's error, each in the JSON envelope; the record that names no `expect_sha256`
+/// fails in the tool, and no ctx ran for it.
+fn record_steps_ended_as_expected(results: &[(String, bool, String)]) -> Result<()> {
     for (step, error, says) in [
         (0, false, "stored"),
-        (1, true, "quote — the record holds REFUSE"),
+        (1, true, "the record holds REFUSE"),
         (2, false, "stored"),
-        (3, true, "expect_sha256"),
-        (4, false, "stored"),
+        (
+            3,
+            true,
+            "stale_record: decisions/stale.md changed since the writer read it",
+        ),
+        (4, true, "expect_sha256"),
+        (5, false, "stored"),
     ] {
         let id = format!("toolu_{step}");
         let answered = results.iter().find(|(call, _, _)| *call == id);
@@ -1013,8 +1045,7 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
             "step {step} did not end with error {error} saying {says:?}: {results:?}"
         );
     }
-    record_change_evidence_reaches_the_runner(&end.stdout)?;
-    the_record_tool_calls_are_one_job_log_line_each(&end.stdout)
+    Ok(())
 }
 
 fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
@@ -1051,8 +1082,8 @@ fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
 
 /// The job log run-cycle.sh makes of the live record session's events: one line for each record
 /// tool call, naming its record paths and how the stand-in server answered, the refusal by the
-/// kind of its finding, the call the tool refused for naming no `expect_sha256` as an error, and
-/// none of the records' text.
+/// kind of its finding, the stale write as `stale` at `INFO`, the call the tool refused for
+/// naming no `expect_sha256` as an error, and none of the records' text.
 fn the_record_tool_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
     let log = summarized(events)?;
     let text = serde_json::to_string(&log)?;
@@ -1060,6 +1091,8 @@ fn the_record_tool_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
         "reboot",
         "Heading",
         "REFUSE",
+        "STALE",
+        "changed since",
         "Left, see",
         "quoted",
         "without reading",
@@ -1081,6 +1114,7 @@ fn the_record_tool_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
             "INFO",
             &put(&["decisions/left.md", "decisions/right.md"], "ok"),
         ),
+        tool_line("INFO", &put(&["decisions/stale.md"], "stale")),
         tool_line("WARNING", &put(&["decisions/unread.md"], "error")),
         tool_line(
             "INFO",
