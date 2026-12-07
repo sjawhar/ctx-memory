@@ -220,7 +220,8 @@ impl FetchIndex {
     /// synced, and is renamed over the kept index, so a reader finds the old kept index or the
     /// new one, never part of one. `before_publish` checks the writer's lease after the copy
     /// and sync, immediately before the rename; a copy can outlast its lease. The temporary file
-    /// is removed on any failure, including a refused lease check.
+    /// is removed on any failure, including a refused lease check. Once the rename returns, the
+    /// save is kept: a directory that cannot then be synced is said on standard error.
     ///
     /// # Errors
     ///
@@ -265,10 +266,18 @@ impl FetchIndex {
                 });
             }
         };
-        File::open(directory)
-            .with_context(|| format!("opening {} for sync", directory.display()))?
-            .sync_all()
-            .with_context(|| format!("syncing {}", directory.display()))?;
+        // Once the rename returns, the new index is the share's. The directory's sync only makes
+        // the rename survive a crash of the file server; if it cannot be done, a crash before
+        // the server syncs on its own can bring back the old kept index, which costs the next
+        // run the windows it lacks and nothing else. So the save counts as kept, and the failed
+        // sync is said in one line.
+        if let Err(error) = File::open(directory).and_then(|opened| opened.sync_all()) {
+            eprintln!(
+                "ctx fetch: index not synced: {}: {}",
+                directory.display(),
+                one_line(&error.to_string())
+            );
+        }
         Ok(bytes)
     }
 
@@ -975,6 +984,44 @@ mod tests {
             assert!(is_temporary_name(&name), "{name}");
         }
         assert!(is_temporary_name(LEFTOVER));
+    }
+
+    /// Once the rename returns, the new index is the share's: a directory that cannot then be
+    /// opened for its sync does not make the save a failed one. A directory this process may
+    /// write and search but not read is such a one, for a user who is not root; root reads it
+    /// regardless, and the test then only shows the save kept the index.
+    #[test]
+    fn a_save_whose_directory_cannot_be_synced_after_its_rename_is_still_kept() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dirs = Dirs::new("unsynced")?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "A")],
+        )?;
+        let index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.keep(&dirs.data, || Ok(()))?;
+        let directory = dirs.data.root().join("fetch-index");
+        let mut index = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
+        index.catch_up(&dirs.data)?;
+
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300))?;
+        let saved = index.keep(&dirs.data, || Ok(()));
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))?;
+        let mut reopened = FetchIndex::open(&dirs.data, &dirs.fresh_state("after"))?;
+
+        assert!(
+            saved.is_ok(),
+            "a renamed index was reported as not kept: {saved:?}"
+        );
+        assert!(matches!(reopened.opened(), Opened::Kept { .. }));
+        assert_eq!(
+            reopened.catch_up(&dirs.data)?,
+            0,
+            "the share does not hold the index the save renamed into place"
+        );
+        Ok(())
     }
 
     #[test]
