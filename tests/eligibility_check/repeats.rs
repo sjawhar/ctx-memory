@@ -19,16 +19,6 @@ impl Fixture {
     }
 }
 
-/// `record` as a context record: one a fetch wrote for a reply's sake, which is no new message.
-fn as_context(record: &mut Value) -> Result<()> {
-    record
-        .get_mut("record")
-        .and_then(Value::as_object_mut)
-        .context("a record line")?
-        .insert("context".to_owned(), json!(true));
-    Ok(())
-}
-
 /// The rows `--rows` wrote for `pointer`, as `(verdict, reason)`.
 fn rows_of(rows: &Path, pointer: &str) -> Result<Vec<(String, String)>> {
     let mut found = Vec::new();

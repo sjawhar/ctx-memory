@@ -263,6 +263,16 @@ fn is_record_of(record: &Value, pointer: &str) -> bool {
     record.pointer("/record/pointer").and_then(Value::as_str) == Some(pointer)
 }
 
+/// `record` as a context record: one a fetch wrote for a reply's sake, which is no new message.
+fn as_context(record: &mut Value) -> Result<()> {
+    record
+        .get_mut("record")
+        .and_then(Value::as_object_mut)
+        .context("a record line")?
+        .insert("context".to_owned(), json!(true));
+    Ok(())
+}
+
 /// A stand-in for `ctx` that logs each call's arguments to `log`, answers `fetch` with
 /// `fetch_script` (a shell snippet that sees the call count in `$n`), and runs the real binary
 /// for anything else.
@@ -734,10 +744,7 @@ fn context_window(fixture: &Fixture) -> Result<()> {
             .context("the record's text")? = json!("see OPS-98");
         let mut copy = older.clone();
         *copy.pointer_mut("/record/text").context("the record's text")? = json!("see OPS-99");
-        copy.get_mut("record")
-            .and_then(Value::as_object_mut)
-            .context("a record line")?
-            .insert("context".to_owned(), json!(true));
+        as_context(&mut copy)?;
         records.insert(at, copy);
         records.insert(at, older);
         let bot = records
