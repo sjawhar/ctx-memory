@@ -357,6 +357,42 @@ fn stale_upstream(
     Ok(Some(Applied::Stale(changed)))
 }
 
+/// The findings that refuse `edits` before anything is written, `paths` their record paths. A
+/// put below a file, or onto a directory, would fail at the disk: the parts of the path that
+/// exist decide it, and so do the other records of the batch. No commit takes a file at a path
+/// git ignores, no rollback removes it, and the tree does not load it, so nothing would check
+/// it: such a put is refused before it is written, which also leaves alone any file somebody
+/// keeps there, and such a delete is the caller's error.
+fn refused_before_writing(
+    repo: &Repo,
+    root: &Path,
+    edits: &[Edit<'_>],
+    paths: &[String],
+) -> Result<Vec<Finding>, ApplyError> {
+    let blocked: Vec<Finding> = edits
+        .iter()
+        .filter(|edit| edit.content.is_some())
+        .filter_map(|edit| in_the_way(root, &edit.path, paths))
+        .collect();
+    if !blocked.is_empty() {
+        return Ok(blocked);
+    }
+    let mut ignored = Vec::new();
+    for edit in edits {
+        if !repo.ignores(&edit.path)? {
+            continue;
+        }
+        if edit.content.is_none() {
+            return Err(ApplyError::Caller(anyhow!(
+                "{} is not a record in this tree: git ignores it",
+                edit.path
+            )));
+        }
+        ignored.push(unloaded(&edit.path));
+    }
+    Ok(ignored)
+}
+
 /// The body of one write, from the first change on disk to the push that publishes it.
 ///
 /// The tree with this write in it is a candidate until the write is published, and the server
@@ -386,37 +422,12 @@ fn attempt(
         .map(|edit| inside_the_tree(root, &edit.path).map_err(ApplyError::Caller))
         .collect::<Result<Vec<PathBuf>, ApplyError>>()?;
     let paths: Vec<String> = edits.iter().map(|edit| edit.path.clone()).collect();
-    // A put below a file, or onto a directory, would fail at the disk the same way. The parts
-    // of the path that exist decide it, and so do the other records of the batch, before
-    // anything is written.
-    let blocked: Vec<Finding> = edits
-        .iter()
-        .filter(|edit| edit.content.is_some())
-        .filter_map(|edit| in_the_way(root, &edit.path, &paths))
-        .collect();
-    if !blocked.is_empty() {
+    // A put below a file, onto a directory or at a path git ignores is refused before anything
+    // is written.
+    let refused = refused_before_writing(repo, root, edits, &paths)?;
+    if !refused.is_empty() {
         *tree = Context::open(root)?;
-        return Ok(Applied::Refused(blocked));
-    }
-    // No commit takes a file at a path git ignores, no rollback removes it, and the tree does
-    // not load it, so nothing would check it. Such a path is refused before it is written,
-    // which also leaves alone any file somebody keeps there.
-    let mut ignored = Vec::new();
-    for edit in edits {
-        if !repo.ignores(&edit.path)? {
-            continue;
-        }
-        if edit.content.is_none() {
-            return Err(ApplyError::Caller(anyhow!(
-                "{} is not a record in this tree: git ignores it",
-                edit.path
-            )));
-        }
-        ignored.push(unloaded(&edit.path));
-    }
-    if !ignored.is_empty() {
-        *tree = Context::open(root)?;
-        return Ok(Applied::Refused(ignored));
+        return Ok(Applied::Refused(refused));
     }
     // The clone holds `main` as the pull found it, so a record whose writer read another text
     // than this one is stale. The tree served is read again, so the writer reads it anew.
