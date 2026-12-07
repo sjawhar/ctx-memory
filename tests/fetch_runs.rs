@@ -86,16 +86,21 @@ esac
 "#,
         )?;
         make_executable(&gcloud)?;
-        let date = fake.root.join("date");
+        fake.set_now("2026-12-06T12:00:00Z")?;
+        Ok(fake)
+    }
+
+    /// Makes `date -u +%s`, the script's reading of the clock, answer `now`.
+    fn set_now(&self, now: &str) -> Result<()> {
+        let date = self.root.join("date");
         fs::write(
             &date,
             format!(
                 "#!/bin/sh\nif [ \"$*\" = '-u +%s' ]; then printf '%s\\n' '{}'; else exec /usr/bin/date \"$@\"; fi\n",
-                time("2026-12-06T12:00:00Z")?.timestamp()
+                time(now)?.timestamp()
             ),
         )?;
-        make_executable(&date)?;
-        Ok(fake)
+        make_executable(&date)
     }
 
     fn answer(&self, name: &str, value: &Value) -> Result<()> {
@@ -396,7 +401,7 @@ fn fetch_runs_says_unknown_when_nothing_is_listed() -> Result<()> {
 fn fetch_runs_refuses_a_call_without_its_job_regions_or_span() -> Result<()> {
     let fake = Fake::new("usage", &Answers::default())?;
 
-    let no_regions = fake.run("", &["--hours", "72"])?;
+    let no_regions = fake.run("", &["--hours", "72", "--to", "2026-12-05T21:00:00Z"])?;
     let half_span = fake.run("us-central1", &["--from", "2026-12-05T18:00:00Z"])?;
     let both = fake.run(
         "us-central1",
@@ -633,6 +638,9 @@ fn fetch_runs_measures_fixed_bounds_and_hours_ending_at_the_given_to() -> Result
     Ok(())
 }
 
+/// A span whose end is less than 15 minutes ago is UNKNOWN, with the time it can be read, and
+/// neither bound moves. With no `--to` there is no fixed span to read: a usage error, and
+/// gcloud is never called.
 #[test]
 fn fetch_runs_leaves_a_recent_span_unknown_without_shifting_it() -> Result<()> {
     let fake = Fake::new("not-ready", &Answers::default())?;
@@ -643,20 +651,94 @@ fn fetch_runs_leaves_a_recent_span_unknown_without_shifting_it() -> Result<()> {
             "--to",
             "2026-12-06T11:46:00Z",
         ],
-        vec!["--hours", "72"],
+        vec!["--hours", "72", "--to", "2026-12-06T11:46:00Z"],
     ] {
         let output = fake.run("us-central1", &arguments)?;
         let printed = stdout(&output);
         assert_eq!(output.status.code(), Some(1), "{printed}");
         assert!(printed.starts_with("UNKNOWN:"), "{printed}");
-        let ready = if arguments.contains(&"--to") {
-            "2026-12-06T12:01:00Z"
-        } else {
-            "2026-12-06T12:15:00Z"
-        };
-        assert!(printed.contains(ready), "{printed}");
+        assert!(printed.contains("2026-12-06T12:01:00Z"), "{printed}");
+    }
+    for arguments in [vec!["--hours", "72"], Vec::new()] {
+        let output = fake.run("us-central1", &arguments)?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {said}");
+        assert!(said.contains("--to names the span's end"), "{said}");
     }
     assert!(fake.calls().is_empty(), "an unreadable span called gcloud");
+    Ok(())
+}
+
+/// A run that started in the span and had not ended when the span was read leaves the span
+/// UNKNOWN rather than counting its slot as one that published nothing: read again once the
+/// run has ended and published, the same span passes.
+#[test]
+fn fetch_runs_leaves_a_span_unknown_while_a_run_in_it_has_not_ended() -> Result<()> {
+    let quarters = slots("2026-12-06T10:00:00Z", 5)?;
+    // Every run takes two minutes but the last, which runs 17 minutes: still running at 11:16,
+    // when a span that ends at 11:01 can first be read.
+    let listed = |last: Option<(i64, bool)>| -> Vec<Value> {
+        quarters
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                let run = if index + 1 == quarters.len() {
+                    last
+                } else {
+                    Some((120, true))
+                };
+                execution(&format!("ctx-fetch-{index}"), *slot, 5, run)
+            })
+            .collect()
+    };
+    let span = [
+        "--from",
+        "2026-12-06T10:00:00Z",
+        "--to",
+        "2026-12-06T11:01:00Z",
+    ];
+    let running = Fake::new(
+        "running",
+        &Answers {
+            listed: vec![("us-central1", listed(None))],
+            ..Answers::default()
+        },
+    )?;
+    running.set_now("2026-12-06T11:16:00Z")?;
+    let ended = Fake::new(
+        "ended",
+        &Answers {
+            listed: vec![("us-central1", listed(Some((1020, true))))],
+            ..Answers::default()
+        },
+    )?;
+    ended.set_now("2026-12-06T12:30:00Z")?;
+
+    let while_running = running.run("us-central1", &span)?;
+    let once_ended = ended.run("us-central1", &span)?;
+    let printed = stdout(&while_running);
+
+    assert_eq!(while_running.status.code(), Some(1), "{printed}");
+    assert!(
+        printed.starts_with(
+            "UNKNOWN: ctx-fetch-4 started in the span and had not ended when read; read the span again once they end"
+        ),
+        "{printed}"
+    );
+    assert!(!printed.contains("without a published window"), "{printed}");
+    let printed = stdout(&once_ended);
+    assert_eq!(
+        once_ended.status.code(),
+        Some(0),
+        "{printed}{}",
+        String::from_utf8_lossy(&once_ended.stderr)
+    );
+    assert!(
+        printed.contains(
+            "published 5, median 120.0 s (2.0 min), slots 5, slots without a published window 0"
+        ),
+        "{printed}"
+    );
     Ok(())
 }
 
@@ -760,7 +842,7 @@ fn fetch_runs_scopes_each_log_filter_to_its_job_regions_and_time_bounds() -> Res
 fn fetch_runs_refuses_non_utc_bounds_and_leading_zero_hours() -> Result<()> {
     let fake = Fake::new("utc-usage", &Answers::default())?;
     for arguments in [
-        vec!["--hours", "08"],
+        vec!["--hours", "08", "--to", "2026-12-05T19:00:00Z"],
         vec![
             "--from",
             "2026-12-05T18:00:00",

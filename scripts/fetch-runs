@@ -2,11 +2,13 @@
 # Measures the fetch job over fixed UTC bounds. CTX_FETCH_JOB names the Cloud Run job;
 # CTX_FETCH_REGIONS names its regions, comma-separated. gcloud chooses its own project.
 #
-# Usage: scripts/fetch-runs [--from <UTC> | --hours N] [--to <UTC>]
+# Usage: scripts/fetch-runs [--from <UTC> | --hours N] --to <UTC>
 #                           [--max-median-seconds S]
 #
-# --hours defaults to 72, ending at --to or now. A span can be read 15 minutes after --to;
-# until then the result is UNKNOWN, without shifting either bound.
+# --to is required, so every span is fixed. --hours N is the N hours ending at --to, 72 when
+# neither --from nor --hours is given. A span can be read 15 minutes after --to; until then
+# the result is UNKNOWN, without shifting either bound. So is a span in which an execution
+# started and had not ended when it was read.
 #
 # Each quarter-hour start in [from, to) is a scheduled slot. Executions are joined by name
 # across retained executions and system-event audit logs. Success or the fetch's timing
@@ -23,7 +25,7 @@ set -euo pipefail
 
 usage() {
 	printf 'fetch-runs: %s\n' "$1" >&2
-	printf 'usage: scripts/fetch-runs [--from <UTC> | --hours N] [--to <UTC>] [--max-median-seconds S]\n' >&2
+	printf 'usage: scripts/fetch-runs [--from <UTC> | --hours N] --to <UTC> [--max-median-seconds S]\n' >&2
 	exit 2
 }
 
@@ -68,10 +70,10 @@ utc_time() {
 		usage "$1 takes a UTC RFC 3339 time"
 	date -u -d "$2" +%s 2>/dev/null || usage "$1 $2 is not a time"
 }
-to=$now
-if [[ -n $to_arg ]]; then to=$(utc_time --to "$to_arg"); fi
+[[ -n $to_arg ]] || usage "--to names the span's end; a span can be read 15 minutes after it"
+to=$(utc_time --to "$to_arg")
 if [[ -n $from_arg ]]; then
-	[[ -z $hours && -n $to_arg ]] || usage "give --from with --to, or --hours, not both"
+	[[ -z $hours ]] || usage "give --from or --hours, not both"
 	from=$(utc_time --from "$from_arg")
 else
 	hours=${hours:-72}
@@ -146,6 +148,7 @@ report=$(
 		   succeeded: ((.status.succeededCount // 0) > 0)}
 		| select(.start >= $first and .start < $last)]
 		| group_by(.name) | map(max_by([.succeeded, .end != null]))) as $runs
+	| [$runs[] | select(.end == null) | .name] as $running
 	| [$timing[0][]
 		| {name: .labels["run.googleapis.com/execution_name"],
 		   phases: ((.textPayload // "")
@@ -166,6 +169,9 @@ report=$(
 		| $slot] as $unstarted
 	| if ($runs | length) == 0 then
 		"UNKNOWN: no execution listed for \($job) in \($regions) from \($first | todate) to \($last | todate)",
+		"unknown"
+	  elif ($running | length) > 0 then
+		"UNKNOWN: \($running | join(" ")) started in the span and had not ended when read; read the span again once they end",
 		"unknown"
 	  else
 		"scheduled starts \(($last - $first) / $quarter), executions \($runs | length), succeeded \([$runs[] | select(.succeeded)] | length), published \($published | length), median \($median | duration), slots \(($last - $first) / $quarter), slots without a published window \($uncovered | length), lease-held starts \($held | length)",
