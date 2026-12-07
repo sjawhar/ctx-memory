@@ -14,7 +14,7 @@ const THREAD: &str = "github:example-org/tasks#7";
 const NAMED_BOT_COMMENT: &str = "github:example-org/tasks#7/comment/12";
 
 /// The data of `output`, a `ctx --json` answer that succeeded.
-fn data_of(output: &Output) -> Result<Value> {
+pub(super) fn data_of(output: &Output) -> Result<Value> {
     assert!(output.status.success(), "{output:?}");
     let answer: Value = serde_json::from_slice(&output.stdout)?;
     answer.get("data").cloned().context("the answer's data")
@@ -51,7 +51,7 @@ fn occurrences(thread: &Value) -> Vec<(String, String)> {
 }
 
 /// The pointers of a list of messages or records, in its order.
-fn pointers_of(list: Option<&Value>) -> Vec<String> {
+pub(super) fn pointers_of(list: Option<&Value>) -> Vec<String> {
     list.and_then(Value::as_array)
         .into_iter()
         .flatten()
