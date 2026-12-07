@@ -9,8 +9,8 @@ use ctx_memory::cli::{parse_argv, Cli, Command as CtxCommand, Remote};
 use serde_json::Value;
 
 use crate::fixtures::{
-    maintenance_passes, remove_scratch, repo, runner, runner_code, scratch, script_function,
-    session_instructions,
+    maintenance_passes, remove_scratch, repo, runner, runner_code, runner_lib_setting, scratch,
+    script_function, session_instructions,
 };
 
 fn policy() -> Result<Value> {
@@ -530,7 +530,8 @@ fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "set -eu\n{}\n{}\n{}\n{}\n{}\n{call}",
+            "set -eu\n{}\n{}\n{}\n{}\n{}\n{}\n{call}",
+            runner_lib_setting(),
             script_function("shell_rule")?,
             script_function("pass_complete_line")?,
             script_function("maintenance_prompt")?,

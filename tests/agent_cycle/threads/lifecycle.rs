@@ -805,6 +805,7 @@ RUNNER_PID=$$; export RUNNER_PID
 running_sessions=
 trap terminate_sessions TERM INT HUP
 timeout() {{
+    [ "$1" != --foreground ] || shift
     shift
     if [ ! -f "$TEST_ROOT/termed" ]; then : > "$TEST_ROOT/termed"; kill -TERM "$RUNNER_PID"; fi
     "$@"

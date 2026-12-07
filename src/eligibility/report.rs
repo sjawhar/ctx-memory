@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -89,32 +89,34 @@ pub struct MessageReport {
     pub label: Option<String>,
 }
 
-/// Each new message of `window`, oldest first, with the verdict the tree's exclusion and
-/// `eligibility` give it.
+/// The records of `window`, by pointer, read once for every reader of its rows.
 ///
 /// # Errors
 ///
-/// Returns an error when the window has no delta, or its delta or records cannot be read.
-pub fn rows(
-    context: &Context,
-    window: &Window,
-    eligibility: &Eligibility,
-) -> Result<Vec<MessageReport>> {
-    let mut messages = delta::read(window, &Exclusion::default(), &Eligibility::off())?
-        .with_context(|| {
-            format!(
-                "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
-                window.id, window.id
-            )
-        })?
-        .new_messages;
-    delta::oldest_first(&mut messages);
-    let exclusion = Exclusion::configured(&context.config)?;
-    let records: BTreeMap<String, Record> = window
+/// Returns an error when the window's records cannot be read.
+pub fn window_records(window: &Window) -> Result<BTreeMap<String, Record>> {
+    Ok(window
         .records()?
         .into_iter()
         .map(|sourced| (sourced.record.pointer.clone(), sourced.record))
-        .collect();
+        .collect())
+}
+
+/// Each new message of `window`, oldest first, with the verdict `exclusion`, the tree's
+/// read-time exclusion, and `eligibility` give it, judged by the window's `records`.
+///
+/// # Errors
+///
+/// Returns an error when the window has no delta, or its delta cannot be read.
+pub fn rows(
+    window: &Window,
+    eligibility: &Eligibility,
+    exclusion: &Exclusion,
+    records: &BTreeMap<String, Record>,
+) -> Result<Vec<MessageReport>> {
+    let mut messages =
+        delta::read_required(window, &Exclusion::default(), &Eligibility::off())?.new_messages;
+    delta::oldest_first(&mut messages);
     Ok(messages
         .into_iter()
         .map(|message| {
@@ -154,10 +156,12 @@ pub fn rows(
 /// or a selected window cannot be read.
 pub fn report(context: &Context, selection: &Selection) -> Result<Report> {
     let eligibility = Eligibility::configured(&context.config)?;
+    let exclusion = Exclusion::configured(&context.config)?;
+    let judged = |window: &Window| rows(window, &eligibility, &exclusion, &window_records(window)?);
     let windows = match selection {
         Selection::Window { id, only } => {
             let window = Window::open(windows::resolve_arg(id, &context.data()?.windows())?)?;
-            let rows = rows(context, &window, &eligibility)?;
+            let rows = judged(&window)?;
             let mut counted = counts(&window, &rows);
             counted.messages = Some(
                 rows.into_iter()
@@ -169,33 +173,28 @@ pub fn report(context: &Context, selection: &Selection) -> Result<Report> {
         Selection::Range(range) => range
             .windows(context)?
             .iter()
-            .map(|window| Ok(counts(window, &rows(context, window, &eligibility)?)))
+            .map(|window| Ok(counts(window, &judged(window)?)))
             .collect::<Result<_>>()?,
     };
     Ok(Report { windows })
 }
 
-/// `window`'s counts of `rows`, kept and dropped and by reason, with no rows listed.
 fn counts(window: &Window, rows: &[MessageReport]) -> WindowReport {
-    let kept = rows
-        .iter()
-        .filter(|row| row.verdict == Decision::Kept)
-        .count();
+    let (mut kept, mut dropped, mut unknown) = (0, 0, 0);
     let mut by_reason = BTreeMap::new();
     for row in rows {
+        match row.verdict {
+            Decision::Kept => kept += 1,
+            Decision::Dropped => dropped += 1,
+            Decision::Unknown => unknown += 1,
+        }
         *by_reason.entry(row.reason).or_insert(0) += 1;
     }
     WindowReport {
         window: window.id.to_string(),
         kept,
-        dropped: rows
-            .iter()
-            .filter(|row| row.verdict == Decision::Dropped)
-            .count(),
-        unknown: rows
-            .iter()
-            .filter(|row| row.verdict == Decision::Unknown)
-            .count(),
+        dropped,
+        unknown,
         by_reason,
         messages: None,
     }
@@ -238,7 +237,6 @@ pub fn print(report: &Report, out: &mut dyn Write) -> std::io::Result<()> {
     Ok(())
 }
 
-/// One row as a rows file holds it, with its window.
 #[derive(Serialize)]
 struct RowLine<'a> {
     window: &'a str,

@@ -26,6 +26,8 @@ use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::config::SourceConfig;
+
 use super::content_net::{ContentNet, NetLists};
 use super::{Message, Request, Source};
 use fetch::{
@@ -100,9 +102,18 @@ struct GmailConfig {
     #[serde(default)]
     exclude_emails: Vec<String>,
     /// Which of GitHub's notification mail is stored. The fetch reads it through the
-    /// eligibility rule ([`crate::eligibility`]), not this source.
+    /// eligibility rule ([`crate::eligibility`]), not this source ([`notification_rule`]).
     #[serde(default, rename = "github_notification_rule")]
     _github_notification_rule: NotificationRule,
+}
+
+/// The one setting of a Gmail source the eligibility rule reads. The other settings are the
+/// source's own: one the source does not know fails its fetch, and not every read of the
+/// windows the rule judges.
+#[derive(Deserialize)]
+struct NotificationSettings {
+    #[serde(default)]
+    github_notification_rule: NotificationRule,
 }
 
 /// Which of GitHub's notification mail a Gmail source stores: all of it, or only what names or
@@ -132,6 +143,18 @@ fn default_query() -> String {
 
 fn parse_config(value: &Value) -> Result<GmailConfig> {
     serde_json::from_value(value.clone()).context("parsing Gmail source configuration")
+}
+
+/// The notification rule a Gmail source's configuration names, read as the source reads it
+/// ([`NotificationRule`]), the source's other settings left to the source.
+///
+/// # Errors
+///
+/// Returns an error when `github_notification_rule` names no rule.
+pub fn notification_rule(source: &SourceConfig) -> Result<NotificationRule> {
+    let settings: NotificationSettings = serde_json::from_value(super::config_json(source)?)
+        .context("reading github_notification_rule")?;
+    Ok(settings.github_notification_rule)
 }
 
 /// The mail this source never stores, by its list, its text and its addresses: the

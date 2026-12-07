@@ -580,12 +580,14 @@ mod tests {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::{Arc, Mutex};
 
     use super::{
         local, local_part, local_request, tag, tags, tailscale, Allowed, TailnetTags, Via,
         FORWARDED_FOR_HEADER, TAILSCALE_LOGIN_HEADER,
     };
+    use anyhow::{ensure, Context as _};
     use axum::http::header::{HOST, ORIGIN};
     use axum::http::HeaderMap;
 
@@ -716,7 +718,7 @@ mod tests {
 
     /// A fake tailscaled local API on a unix socket: `whois?addr=` answers each known address
     /// with its node's tags, and 404 for any other, as tailscaled does. Every request line is
-    /// recorded with its Host header.
+    /// recorded with its Host header. Its short socket path does not depend on `TMPDIR`.
     struct FakeLocalApi {
         dir: PathBuf,
         socket: PathBuf,
@@ -725,14 +727,27 @@ mod tests {
 
     impl FakeLocalApi {
         fn start(label: &str, nodes: &[(&str, Option<&[&str]>)]) -> anyhow::Result<Self> {
-            let dir =
-                std::env::temp_dir().join(format!("ctx-localapi-{label}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir)?;
-            let socket = dir.join("tailscaled.sock");
-            let listener = UnixListener::bind(&socket)?;
-            let asked = Arc::new(Mutex::new(Vec::new()));
-            let record = Arc::clone(&asked);
+            let output = Command::new("mktemp")
+                .args(["-d", &format!("/tmp/ctx-localapi-{label}.XXXXXX")])
+                .output()
+                .context("creating a short socket directory")?;
+            ensure!(
+                output.status.success(),
+                "creating a short socket directory: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let dir = PathBuf::from(
+                String::from_utf8(output.stdout)
+                    .context("socket directory is not UTF-8")?
+                    .trim_end(),
+            );
+            let api = Self {
+                socket: dir.join("tailscaled.sock"),
+                dir,
+                asked: Arc::new(Mutex::new(Vec::new())),
+            };
+            let listener = UnixListener::bind(&api.socket)?;
+            let record = Arc::clone(&api.asked);
             let nodes: Vec<(String, Option<Vec<String>>)> = nodes
                 .iter()
                 .map(|(address, tags)| {
@@ -791,7 +806,7 @@ mod tests {
                     );
                 }
             });
-            Ok(Self { dir, socket, asked })
+            Ok(api)
         }
 
         fn asked(&self) -> Vec<String> {

@@ -120,6 +120,31 @@ pub(super) fn script_function(name: &str) -> Result<String> {
         .with_context(|| format!("the runner has no {name} function"))
 }
 
+/// The shell line that sets `runner_lib` to this checkout's runner library, as `run-cycle.sh` sets
+/// it before it sources the library: a test that runs one of the runner's functions on its own
+/// puts it first, since the function's jq programs include `contract.jq` from there.
+pub(super) fn runner_lib_setting() -> String {
+    format!("runner_lib='{}'", runner_lib().display())
+}
+
+/// What jq expression `expression` answers, as compact JSON, with the runner's `contract.jq`
+/// included: the disposition vocabulary the ledger, the session's result lines, the job log and
+/// the prompts share, such as `worker_reasons`.
+pub(super) fn contract_value(expression: &str) -> Result<String> {
+    let output = Command::new("jq")
+        .args(["-nc", "-L"])
+        .arg(runner_lib())
+        .arg(format!("include \"contract\"; {expression}"))
+        .output()
+        .context("running jq over contract.jq")?;
+    ensure!(
+        output.status.success(),
+        "contract.jq does not answer {expression}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
 /// The maintenance passes `runner/run-cycle.sh` runs, as its `MAINTENANCE_PASSES` names them.
 pub(super) fn maintenance_passes() -> Result<Vec<String>> {
     let script = runner("run-cycle.sh")?;

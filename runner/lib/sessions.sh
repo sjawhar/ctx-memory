@@ -123,16 +123,16 @@ error_class_def() {
 # where a command takes one (the record tools' paths, and the arguments of `ctx record show` and
 # `ctx cite verify` when the whole command is that one simple command of plain words; anything
 # more, an operator, a comment, a heredoc or a quoted piece of a word, withholds them all) and only
-# in a record path's shape, a read's path only under CTX_DATA_DIR or skill://,
-# a refused write by the kinds of its findings in the server's own vocabulary (a finding's detail
-# can quote the record; an unknown kind reads "other"), names and numbers. A line lists at most 50
-# paths and 50 kinds, counting the rest, so it stays under about 17 KB, far under the about 100 KB
-# at which Cloud Logging stops reading a line as JSON. An event the program cannot read is passed
-# over.
+# in a record path's shape (contract.jq's record_path, the shape the ledger keeps), a read's path
+# only under CTX_DATA_DIR or skill://, a refused write by the kinds of its findings in the server's
+# own vocabulary (a finding's detail can quote the record; an unknown kind reads "other"), names
+# and numbers. A line lists at most 50 paths and 50 kinds, counting the rest, so it stays under
+# about 17 KB, far under the about 100 KB at which Cloud Logging stops reading a line as JSON. An
+# event the program cannot read is passed over.
 summarize_events() {
-	jq -nRc --unbuffered --arg session "${1-${CTX_SESSION-}}" --arg data "${CTX_DATA_DIR-}" "$(error_class_def)"'
+	jq -nRc --unbuffered -L "$runner_lib" --arg session "${1-${CTX_SESSION-}}" --arg data "${CTX_DATA_DIR-}" \
+		'include "contract"; '"$(error_class_def)"'
 		def name_shaped: type == "string" and test("^[A-Za-z][A-Za-z0-9_-]{0,63}$");
-		def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 		def shown: if record_path then . else "(withheld)" end;
 		def listed($name; $limit): length as $all
 			| {($name): .[:$limit]} + (if $all > $limit then {($name + "_omitted"): ($all - $limit)} else {} end);

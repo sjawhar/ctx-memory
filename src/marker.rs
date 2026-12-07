@@ -585,7 +585,7 @@ struct Answer {
 /// recorded pages hold.
 struct Unworked {
     entry: PendingWindow,
-    delta: Option<Delta>,
+    delta: Delta,
     /// How many of its new messages the recorded pages hold.
     worked: usize,
 }
@@ -600,24 +600,16 @@ fn unworked(
     page: Option<&Page>,
 ) -> Result<Unworked> {
     let manifest = window.manifest()?;
-    let mut delta = delta::read(window, serving.exclusion, serving.eligibility)?;
-    if delta.is_none() {
-        bail!(
-            "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
-            window.id, window.id
-        );
-    }
-    let new_messages = delta.as_ref().map_or(0, |delta| delta.new_messages.len());
+    let mut delta = delta::read_required(window, serving.exclusion, serving.eligibility)?;
+    let new_messages = delta.new_messages.len();
     let mut worked = 0;
-    if let Some(delta) = delta.as_mut() {
-        delta::oldest_first(&mut delta.new_messages);
-        if let Some(page) = page.filter(|page| page.window == window.id.as_str()) {
-            worked = page.last.holds(&delta.new_messages);
-            delta.skip(worked);
-        }
-        if let Some(mentions) = serving.mentions {
-            delta.serve(mentions)?;
-        }
+    delta::oldest_first(&mut delta.new_messages);
+    if let Some(page) = page.filter(|page| page.window == window.id.as_str()) {
+        worked = page.last.holds(&delta.new_messages);
+        delta.skip(worked);
+    }
+    if let Some(mentions) = serving.mentions {
+        delta.serve(mentions)?;
     }
     let dir = window.dir.strip_prefix(data.root()).with_context(|| {
         format!(
@@ -655,9 +647,8 @@ fn answer(
     page: Option<&Page>,
 ) -> Result<Answer> {
     let mut windows = Vec::new();
-    // Each listed window's delta, by its place in `windows`; a window without one has none.
+    // Each listed window's delta, at its window's place in `windows`.
     let mut deltas = Vec::new();
-    let mut delta_of = Vec::new();
     // How many of each listed window's new messages the recorded pages hold.
     let mut worked_of = Vec::new();
     let mut size = 0_usize;
@@ -688,9 +679,9 @@ fn answer(
         let bytes = if remaining == 0 {
             entry_bytes
         } else {
-            delta.as_ref().map_or(0, |delta| {
-                delta.answer_len() + delta.new_messages.iter().map(listed_bytes).sum::<usize>()
-            }) + entry_bytes
+            delta.answer_len()
+                + delta.new_messages.iter().map(listed_bytes).sum::<usize>()
+                + entry_bytes
         };
         let fits = size + bytes <= serving.budget && listing + remaining <= serving.page_messages;
         if !fits && listing > 0 {
@@ -700,10 +691,7 @@ fn answer(
         listing += remaining;
         windows.push(entry);
         worked_of.push(worked);
-        delta_of.push(delta.map(|delta| {
-            deltas.push(delta);
-            deltas.len() - 1
-        }));
+        deltas.push(delta);
         if !fits {
             // Taken past the answer's size or page because the windows before it hold nothing:
             // it is cut to one page below, its entry carries that page, and nothing after it is
@@ -722,9 +710,9 @@ fn answer(
         combined.fit_listed(serving.budget.saturating_sub(window_bytes), listed_bytes);
     }
     if let Some(combined) = combined.as_ref() {
-        list_pointers(&mut windows, &deltas, &delta_of, combined);
+        list_pointers(&mut windows, &deltas, combined);
     }
-    for ((window, worked), index) in windows.iter_mut().zip(worked_of).zip(&delta_of) {
+    for ((window, worked), delta) in windows.iter_mut().zip(worked_of).zip(&deltas) {
         let through = worked + window.listed_messages;
         if worked > 0 || through < window.new_messages {
             // A window's listed messages are the oldest of what is left of it, so the page ends
@@ -732,11 +720,7 @@ fn answer(
             let ends_at = window
                 .listed_messages
                 .checked_sub(1)
-                .and_then(|last| {
-                    index
-                        .and_then(|index| deltas.get(index))
-                        .and_then(|delta| delta.new_messages.get(last))
-                })
+                .and_then(|last| delta.new_messages.get(last))
                 .map(|message| message.pointer.clone());
             window.page = Some(PageView {
                 worked,
@@ -760,23 +744,14 @@ fn listed_bytes(message: &NewMessage) -> usize {
 
 /// Names in each window's `listed_pointers` the messages of its delta that `combined`, the
 /// answer's delta cut to its size or page, still lists, in the answer's order, and counts them
-/// in its `listed_messages`. `delta_of` gives each window's delta by its place in `deltas`.
-fn list_pointers(
-    windows: &mut [PendingWindow],
-    deltas: &[Delta],
-    delta_of: &[Option<usize>],
-    combined: &Delta,
-) {
-    for (window, index) in windows.iter_mut().zip(delta_of) {
-        let own = index
-            .and_then(|index| deltas.get(index))
-            .map_or_default(|delta| {
-                delta
-                    .new_messages
-                    .iter()
-                    .map(|message| message.pointer.as_str())
-                    .collect::<BTreeSet<_>>()
-            });
+/// in its `listed_messages`. `deltas` holds each window's delta at its window's place.
+fn list_pointers(windows: &mut [PendingWindow], deltas: &[Delta], combined: &Delta) {
+    for (window, delta) in windows.iter_mut().zip(deltas) {
+        let own = delta
+            .new_messages
+            .iter()
+            .map(|message| message.pointer.as_str())
+            .collect::<BTreeSet<_>>();
         window.listed_pointers = combined
             .new_messages
             .iter()

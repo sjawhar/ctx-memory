@@ -1,10 +1,11 @@
 //! GitHub API item conversion and URL construction.
 
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::api::client;
 use crate::api::github::Repo;
+use crate::eligibility::raw::{self, AssignedRaw, AuthorRaw, ItemRaw, ReviewRaw, ReviewRequestRaw};
 use crate::eligibility::RequestKind;
 use crate::record::Record;
 
@@ -82,18 +83,19 @@ pub(super) fn issue_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) 
             title: str_field(item, "title"),
             url: str_field(item, "html_url"),
             text: body_text(item),
-            raw: json!({
-                "author_type": author_type(item),
-                "state": item.get("state").cloned().unwrap_or(Value::Null),
-                "assignees": item
-                    .get("assignees")
-                    .and_then(Value::as_array)
-                    .map_or_else(Vec::new, |assignees| {
+            raw: raw::write(&ItemRaw {
+                author_type: author_type(item),
+                state: item.get("state").and_then(Value::as_str).map(str::to_owned),
+                assignees: item.get("assignees").and_then(Value::as_array).map_or_else(
+                    Vec::new,
+                    |assignees| {
                         assignees
                             .iter()
                             .filter_map(|assignee| assignee.get("login").and_then(Value::as_str))
+                            .map(str::to_owned)
                             .collect()
-                    }),
+                    },
+                ),
             }),
         },
         repo,
@@ -125,7 +127,9 @@ pub(super) fn comment_built(
             title: None,
             url: str_field(item, "html_url"),
             text: body_text(item),
-            raw: json!({"author_type": author_type(item)}),
+            raw: raw::write(&AuthorRaw {
+                author_type: author_type(item),
+            }),
         },
         repo,
     )))
@@ -156,7 +160,9 @@ pub(super) fn review_built(
             title: None,
             url: str_field(item, "html_url"),
             text: body_text(item),
-            raw: json!({"author_type": author_type(item)}),
+            raw: raw::write(&AuthorRaw {
+                author_type: author_type(item),
+            }),
         },
         repo,
     )))
@@ -190,7 +196,9 @@ pub(super) fn review_comment_built(
             title: None,
             url: str_field(item, "html_url"),
             text: body_text(item),
-            raw: json!({"author_type": author_type(item)}),
+            raw: raw::write(&AuthorRaw {
+                author_type: author_type(item),
+            }),
         },
         repo,
     )))
@@ -258,15 +266,25 @@ pub(super) fn review_request_built(
             event,
             *at,
             format!(
-                "Ready for @{person}'s review at {}: not a draft, every required check passed, approved on this head by {}, and no other code owner's review is pending.",
-                item.head.as_deref().map_or("", |head| head.get(..12).unwrap_or(head)),
-                approvers.join(", ")
+                concat!(
+                    "Ready for @{person}'s review at {head}: not a draft, every required check ",
+                    "passed, approved on this head by {approvers}, and no other code owner's ",
+                    "review is pending."
+                ),
+                person = person,
+                head = item
+                    .head
+                    .as_deref()
+                    .map_or("", |head| head.get(..12).unwrap_or(head)),
+                approvers = approvers.join(", ")
             ),
             RequestKind::Ready,
         ),
-        Kind::Waiting { .. } | Kind::NotEligible(_) | Kind::NoRequestEvent | Kind::UnreadFacts | Kind::None => {
-            return Built::Skip
-        }
+        Kind::Waiting { .. }
+        | Kind::NotEligible(_)
+        | Kind::NoRequestEvent
+        | Kind::UnreadFacts
+        | Kind::None => return Built::Skip,
     };
     if ts > window_end {
         return Built::Skip;
@@ -288,16 +306,34 @@ pub(super) fn review_request_built(
             title: Some(item.title.clone()),
             url: Some(item.url.clone()),
             text,
-            raw: json!({
-                "kind": request_kind,
-                "actor": event.actor.as_ref().map(|actor| actor.login.as_str()),
-                "actor_type": event.actor.as_ref().map(|actor| actor.kind.as_str()),
-                "requested": person,
-                "as_code_owner": as_code_owner,
-                "head": item.head.as_deref(),
-                "code_owner_required": item.rules.as_ref().map(|rules| rules.code_owner),
-                "review_requests": item.requests.iter().map(super::pulls::PendingRequest::raw).collect::<Vec<_>>(),
-                "reviews": item.read_head.as_ref().map(|head| head.reviews.iter().map(|review| json!({"author": review.author.login, "state": review.state, "commit": review.commit})).collect::<Vec<_>>()),
+            raw: raw::write(&ReviewRequestRaw {
+                kind: Some(request_kind),
+                actor: event.actor.as_ref().map(|actor| actor.login.clone()),
+                actor_type: event
+                    .actor
+                    .as_ref()
+                    .map(|actor| actor.kind.as_str().to_owned()),
+                requested: Some(person.to_owned()),
+                as_code_owner: Some(as_code_owner),
+                head: item.head.clone(),
+                code_owner_required: item.rules.as_ref().map(|rules| rules.code_owner),
+                classic_protection: Some(item.classic_protection),
+                review_requests: Some(
+                    item.requests
+                        .iter()
+                        .map(super::pulls::PendingRequest::raw)
+                        .collect(),
+                ),
+                reviews: item.read_head.as_ref().map(|head| {
+                    head.reviews
+                        .iter()
+                        .map(|review| ReviewRaw {
+                            author: Some(review.author.login.clone()),
+                            state: Some(review.state.as_str().to_owned()),
+                            commit: review.commit.clone(),
+                        })
+                        .collect()
+                }),
             }),
         },
         repo,
@@ -336,10 +372,13 @@ pub(super) fn assigned_built(
             title: Some(item.title.clone()),
             url: Some(item.url.clone()),
             text: format!("{} assigned @{person}.", actor_name(event.actor.as_ref())),
-            raw: json!({
-                "assignee": person,
-                "actor": event.actor.as_ref().map(|actor| actor.login.as_str()),
-                "actor_type": event.actor.as_ref().map(|actor| actor.kind.as_str()),
+            raw: raw::write(&AssignedRaw {
+                assignee: Some(person.to_owned()),
+                actor: event.actor.as_ref().map(|actor| actor.login.clone()),
+                actor_type: event
+                    .actor
+                    .as_ref()
+                    .map(|actor| actor.kind.as_str().to_owned()),
             }),
         },
         repo,
@@ -393,13 +432,12 @@ fn author_login(item: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// GitHub's kind of the account that wrote an item (`User`, `Bot`, …), or `null`.
-fn author_type(item: &Value) -> Value {
+/// GitHub's kind of the account that wrote an item (`User`, `Bot`, …).
+fn author_type(item: &Value) -> Option<String> {
     item.get("user")
         .and_then(|user| user.get("type"))
-        .filter(|kind| kind.is_string())
-        .cloned()
-        .unwrap_or(Value::Null)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// A commit's author: the GitHub account, or the name git recorded.

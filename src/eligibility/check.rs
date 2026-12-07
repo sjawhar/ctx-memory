@@ -9,9 +9,11 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Serialize;
 
-use super::report::{rows, write_rows, MessageReport, Range};
-use super::{AuthorKind, Decision, Eligibility, People, Reason};
+use super::raw::{self, AccountsRaw, PendingRequestRaw, ReviewRequestRaw};
+use super::report::{rows, window_records, write_rows, MessageReport, Range};
+use super::{AuthorKind, Decision, Eligibility, People, Reason, RequestKind};
 use crate::context::Context;
+use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::github::{RequestLine, RequestTo, RequestVerdict};
 
@@ -60,7 +62,7 @@ pub struct Expectations {
     /// Items (`github:<o>/<r>#<n>`) that must have a kept ready review-request record.
     pub ready: Vec<String>,
     /// The fill's review-request lines, when a fill ran.
-    pub requests: Option<Vec<RequestLine<'static>>>,
+    pub requests: Option<Vec<RequestLine>>,
 }
 
 /// One row of a window with the record it judges.
@@ -91,6 +93,7 @@ pub struct Finding {
 #[derive(Debug, Serialize)]
 pub struct CheckReport {
     pub checks: Vec<Check>,
+    pub not_checked: Vec<Check>,
     pub findings: Vec<Finding>,
     pub counts: BTreeMap<String, usize>,
     pub outcome: Outcome,
@@ -100,6 +103,7 @@ impl CheckReport {
     fn unknown(what: String) -> Self {
         Self {
             checks: Check::ALL.to_vec(),
+            not_checked: Check::ALL.to_vec(),
             findings: Vec::new(),
             counts: BTreeMap::new(),
             outcome: Outcome::Unknown(what),
@@ -143,12 +147,12 @@ pub fn judge(rows: &[Row], people: &People, expectations: &Expectations) -> Chec
     {
         return CheckReport::unknown("the review-request log holds no line".to_owned());
     }
-    let last_person_line: BTreeMap<&str, &RequestLine<'_>> = expectations
+    let last_person_line: BTreeMap<&str, &RequestLine> = expectations
         .requests
         .iter()
         .flatten()
         .filter(|line| line.to == RequestTo::Person)
-        .map(|line| (line.item.as_ref(), line))
+        .map(|line| (line.item.as_str(), line))
         .collect();
     let mut findings = kept_row_findings(rows, people);
     findings.extend(mention_findings(rows, people));
@@ -161,6 +165,14 @@ pub fn judge(rows: &[Row], people: &People, expectations: &Expectations) -> Chec
     };
     CheckReport {
         checks: Check::ALL.to_vec(),
+        not_checked: [
+            (Check::ExpectedKept, expectations.kept.is_empty()),
+            (Check::ExpectedReady, expectations.ready.is_empty()),
+            (Check::RequestsNotStored, expectations.requests.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(check, absent)| absent.then_some(check))
+        .collect(),
         findings,
         counts: counts(rows, expectations.requests.as_deref().unwrap_or_default()),
         outcome,
@@ -169,6 +181,24 @@ pub fn judge(rows: &[Row], people: &People, expectations: &Expectations) -> Chec
 
 fn is_kept(row: &Row) -> bool {
     row.report.verdict == Decision::Kept
+}
+
+/// Who wrote `row`, by the record's author and the account kind it carries, whatever its
+/// label says: judged apart from the report's own answer.
+fn author_kind(row: &Row, people: &People) -> AuthorKind {
+    let accounts: AccountsRaw = raw::read(&row.record.raw);
+    people.kind(
+        row.record.author.as_deref(),
+        accounts.author_type.or(accounts.actor_type).as_deref(),
+    )
+}
+
+/// Whether `row` was written by a bot or an agent.
+fn automated(row: &Row, people: &People) -> bool {
+    matches!(
+        author_kind(row, people),
+        AuthorKind::Bot | AuthorKind::Agent
+    )
 }
 
 /// `no-commit-kept` and `bots-kept-only-for-the-person`.
@@ -181,15 +211,7 @@ fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
                 text: format!("kept {}", row.report.pointer),
             });
         }
-        let author_kind = people.kind(
-            row.record.author.as_deref(),
-            row.record
-                .raw
-                .get("author_type")
-                .or_else(|| row.record.raw.get("actor_type"))
-                .and_then(serde_json::Value::as_str),
-        );
-        if matches!(author_kind, AuthorKind::Bot | AuthorKind::Agent)
+        if automated(row, people)
             && !matches!(
                 row.report.reason,
                 Reason::NamesPerson
@@ -226,15 +248,10 @@ fn commit(row: &Row) -> bool {
         || row.report.label.as_deref() == Some("commit")
 }
 
-/// `mentions-kept`: every GitHub row a `[bot]` wrote that names the person is kept.
+/// `mentions-kept`: every GitHub row a bot or an agent wrote that names the person is kept.
 fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     rows.iter()
         .filter(|row| {
-            let by_bot = row
-                .report
-                .author
-                .as_deref()
-                .is_some_and(|author| author.to_ascii_lowercase().ends_with("[bot]"));
             let mentioned = mentions_person(&row.record.text, people.person())
                 || row
                     .record
@@ -243,7 +260,7 @@ fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
                     .is_some_and(|title| mentions_person(title, people.person()));
             row.report.pointer.starts_with("github:")
                 && !commit(row)
-                && by_bot
+                && automated(row, people)
                 && mentioned
                 && !is_kept(row)
         })
@@ -258,7 +275,7 @@ fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
 fn expectation_findings(
     rows: &[Row],
     expectations: &Expectations,
-    last_person_line: &BTreeMap<&str, &RequestLine<'_>>,
+    last_person_line: &BTreeMap<&str, &RequestLine>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     for pointer in &expectations.kept {
@@ -279,9 +296,10 @@ fn expectation_findings(
             row.report.reason == Reason::ReviewRequestReady
                 && row.report.pointer.starts_with(&prefix)
         }) {
-            let why = last_person_line
-                .get(item.as_str())
-                .map_or("no request logged", |line| line.why.as_ref());
+            let why = last_person_line.get(item.as_str()).map_or_else(
+                || "no request logged".to_owned(),
+                |line| line.why.to_string(),
+            );
             findings.push(Finding {
                 check: Check::ExpectedReady,
                 text: format!("wrongly dropped {item} ({why})"),
@@ -295,22 +313,20 @@ fn expectation_findings(
 /// never needs the person, has a kept ready record.
 fn request_findings(
     rows: &[Row],
-    last_person_line: &BTreeMap<&str, &RequestLine<'_>>,
+    last_person_line: &BTreeMap<&str, &RequestLine>,
     people: &People,
 ) -> Vec<Finding> {
     rows.iter()
         .filter(|row| is_kept(row))
-        .filter(|row| {
-            row.record
-                .raw
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                == Some("ready")
-                || row.report.reason == Reason::ReviewRequestReady
-        })
         .filter_map(|row| {
+            let facts: ReviewRequestRaw = raw::read(&row.record.raw);
+            (facts.kind == Some(RequestKind::Ready)
+                || row.report.reason == Reason::ReviewRequestReady)
+                .then_some((row, facts))
+        })
+        .filter_map(|(row, facts)| {
             let (item, _) = row.report.pointer.split_once("/review-request/")?;
-            if let Some(why) = ready_exclusion(&row.record.raw, people.person()) {
+            if let Some(why) = ready_exclusion(&facts, people.person()) {
                 return Some(Finding {
                     check: Check::RequestsNotStored,
                     text: format!(
@@ -338,64 +354,51 @@ fn request_findings(
         .collect()
 }
 
-fn ready_exclusion(raw: &serde_json::Value, person: &str) -> Option<&'static str> {
-    let same_person = |value: Option<&serde_json::Value>| {
-        value
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|login| login.eq_ignore_ascii_case(person))
-    };
-    let Some(requests) = raw
-        .get("review_requests")
-        .and_then(serde_json::Value::as_array)
-    else {
+fn ready_exclusion(raw: &ReviewRequestRaw, person: &str) -> Option<&'static str> {
+    let same_person =
+        |login: Option<&str>| login.is_some_and(|login| login.eq_ignore_ascii_case(person));
+    let Some(requests) = &raw.review_requests else {
         return Some("unread-readiness-facts");
     };
-    let asks_person = |request: &&serde_json::Value| {
-        same_person(request.get("reviewer")) && request["team"] == false
+    let asks_person = |request: &&PendingRequestRaw| {
+        same_person(request.reviewer.as_deref()) && request.team == Some(false)
     };
     if !requests.iter().any(|request| asks_person(&request)) {
         return Some("team-request");
     }
-    if raw["as_code_owner"] != true
-        || raw["code_owner_required"] != true
+    if raw.as_code_owner != Some(true)
+        || raw.code_owner_required != Some(true)
         || !requests
             .iter()
             .filter(asks_person)
-            .any(|request| request["as_code_owner"] == true)
+            .any(|request| request.as_code_owner)
     {
         return Some("code-owner-not-required");
     }
     if requests
         .iter()
-        .any(|request| request["as_code_owner"] == true && !asks_person(&request))
+        .any(|request| request.as_code_owner && !asks_person(&request))
     {
         return Some("other-code-owner");
     }
-    let reviewed = raw
-        .get("reviews")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|reviews| {
-            reviews.iter().any(|review| {
-                review["state"] == "APPROVED"
-                    && review
-                        .get("author")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|author| !author.eq_ignore_ascii_case(person))
-                    && review
-                        .get("commit")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|commit| {
-                            Some(commit) == raw.get("head").and_then(serde_json::Value::as_str)
-                        })
-            })
-        });
+    let reviewed = raw.reviews.iter().flatten().any(|review| {
+        review.state.as_deref() == Some("APPROVED")
+            && review
+                .author
+                .as_deref()
+                .is_some_and(|author| !author.eq_ignore_ascii_case(person))
+            && review
+                .commit
+                .as_deref()
+                .is_some_and(|commit| Some(commit) == raw.head.as_deref())
+    });
     if !reviewed {
         return Some("unreviewed-head");
     }
     None
 }
 
-fn counts(rows: &[Row], requests: &[RequestLine<'_>]) -> BTreeMap<String, usize> {
+fn counts(rows: &[Row], requests: &[RequestLine]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     let mut count = |key: String| *counts.entry(key).or_insert(0) += 1;
     for row in rows {
@@ -428,23 +431,22 @@ pub fn check(
     rows_out: Option<&Path>,
 ) -> Result<CheckReport> {
     let eligibility = Eligibility::configured(&context.config)?;
-    let people = person(context)?;
+    let Some(people) = eligibility.person() else {
+        bail!("ctx eligible --check needs exactly one github source with person_login");
+    };
     let selected = range.windows(context)?;
     if selected.is_empty() {
         return Ok(CheckReport::unknown(
             "no window at or after --from".to_owned(),
         ));
     }
+    let exclusion = Exclusion::configured(&context.config)?;
     let mut all = Vec::new();
     let mut written = Vec::new();
     let mut missing = None;
     for window in &selected {
-        let mut records: BTreeMap<String, Record> = window
-            .records()?
-            .into_iter()
-            .map(|sourced| (sourced.record.pointer.clone(), sourced.record))
-            .collect();
-        let judged = rows(context, window, &eligibility)?;
+        let mut records = window_records(window)?;
+        let judged = rows(window, &eligibility, &exclusion, &records)?;
         write_rows(&mut written, window.id.as_str(), &judged)?;
         for report in judged {
             let Some(record) = records.remove(&report.pointer) else {
@@ -462,27 +464,7 @@ pub fn check(
             "no source record for {pointer}"
         )));
     }
-    Ok(judge(&all, &people, expectations))
-}
-
-/// The person of the one GitHub source that names a `person_login`.
-fn person(context: &Context) -> Result<People> {
-    let mut named = context
-        .config
-        .sources
-        .iter()
-        .filter(|source| source.kind == "github")
-        .filter_map(|source| {
-            source
-                .settings
-                .get("person_login")
-                .and_then(|value| value.as_str())
-                .map(|person| (source, person))
-        });
-    match (named.next(), named.next()) {
-        (Some((source, person)), None) => People::new(person, &super::agent_logins(source)?),
-        _ => bail!("ctx eligible --check needs exactly one github source with person_login"),
-    }
+    Ok(judge(&all, people, expectations))
 }
 
 /// The lines of a list file: one entry a line, blank lines left out.
@@ -505,7 +487,7 @@ pub fn read_list(path: &Path) -> Result<Vec<String>> {
 /// # Errors
 ///
 /// Returns an error when the file cannot be read or a line is not a review-request line.
-pub fn read_requests(path: &Path) -> Result<Vec<RequestLine<'static>>> {
+pub fn read_requests(path: &Path) -> Result<Vec<RequestLine>> {
     read_list(path)?
         .iter()
         .enumerate()
@@ -528,19 +510,44 @@ pub fn print_check(report: &CheckReport, out: &mut dyn Write) -> std::io::Result
         return Ok(());
     }
     for &check in &report.checks {
-        let found: Vec<&Finding> = report
+        let mut found = report
             .findings
             .iter()
             .filter(|finding| finding.check == check)
-            .collect();
-        if found.is_empty() {
+            .peekable();
+        if report.not_checked.contains(&check) {
+            writeln!(out, "{}: not checked (no list given)", check.name())?;
+        } else if found.peek().is_none() {
             writeln!(out, "{}: passed", check.name())?;
         } else {
             writeln!(out, "{}: failed", check.name())?;
-            for finding in found {
-                writeln!(out, "  {}", finding.text)?;
-            }
         }
+        for finding in found {
+            writeln!(out, "  {}", finding.text)?;
+        }
+    }
+    let outcome = if report.outcome == Outcome::Passed {
+        "passed"
+    } else {
+        "failed"
+    };
+    if report.not_checked.is_empty() {
+        if report.outcome == Outcome::Passed {
+            writeln!(out, "summary: all checks passed")?;
+        } else {
+            writeln!(out, "summary: checks failed")?;
+        }
+    } else {
+        writeln!(
+            out,
+            "summary: checks with inputs {outcome}; not checked: {}",
+            report
+                .not_checked
+                .iter()
+                .map(|check| check.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )?;
     }
     writeln!(out, "counts:")?;
     for (key, count) in &report.counts {
@@ -559,7 +566,7 @@ mod tests {
     use crate::eligibility::report::MessageReport;
     use crate::eligibility::{AuthorKind, People, Reason};
     use crate::record::Record;
-    use crate::source::github::{RequestTo, RequestVerdict};
+    use crate::source::github::{RequestTo, RequestVerdict, Wait, Why};
 
     fn row(pointer: &str, author: &str, text: &str, reason: Reason) -> Row {
         let kind = if author.ends_with("[bot]") {
@@ -639,6 +646,44 @@ mod tests {
     }
 
     #[test]
+    fn judge_finds_a_dropped_mention_by_an_agent() -> Result<()> {
+        let with_agents = People::new("example-person", &["*-agent".to_owned()])?;
+        let mut agent = row(
+            "github:example-org/tasks#7/comment/14",
+            "example-agent",
+            "@example-person please look",
+            Reason::Agent,
+        );
+        agent.report.author_kind = AuthorKind::Agent;
+        let report = judge(&[agent], &with_agents, &Expectations::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.check == Check::MentionsKept
+                    && finding.text == "dropped github:example-org/tasks#7/comment/14"),
+            "{report:?}"
+        );
+        // Control: the same login with no agent pattern is a person, whose dropped mention is
+        // no concern of this check.
+        let person = row(
+            "github:example-org/tasks#7/comment/14",
+            "example-agent",
+            "@example-person please look",
+            Reason::Agent,
+        );
+        let report = judge(&[person], &people()?, &Expectations::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.check != Check::MentionsKept),
+            "{report:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn judge_finds_a_ready_record_for_a_waiting_request() -> Result<()> {
         let rows = [row(
             "github:example-org/tasks#60/review-request/1796534880",
@@ -651,7 +696,8 @@ mod tests {
                 item: "github:example-org/tasks#60".into(),
                 to: RequestTo::Person,
                 verdict: RequestVerdict::Waiting,
-                why: "unreviewed-head".into(),
+                why: Why::Waiting(Wait::UnreviewedHead),
+                checks: Vec::new(),
             }]),
             ..Expectations::default()
         };
@@ -784,6 +830,10 @@ mod tests {
                             && finding.text.contains(expected)),
                     "{report:?}"
                 );
+                let mut printed = Vec::new();
+                super::print_check(&report, &mut printed)?;
+                let printed = String::from_utf8(printed)?;
+                assert!(printed.contains(expected), "{printed}");
             } else {
                 assert_eq!(report.outcome, Outcome::Passed, "{report:?}");
             }

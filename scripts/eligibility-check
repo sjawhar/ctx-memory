@@ -5,7 +5,7 @@
 #
 # It never writes --share and copies no window: each window of the copy is a real directory of
 # symbolic links to the share's files, and every file a fetch writes is the copy's own. It needs
-# bash, env, cp, ln, mkdir, du, cat and sort, and the `ctx` that CTX_BIN names (default `ctx`).
+# bash, env, cp, ln, mkdir, rm, du and cat, and the `ctx` that CTX_BIN names (default `ctx`).
 #
 # Usage: eligibility-check --share <data dir> --from <window id> --tree <tree dir>
 #          --config <ctx.toml> --work <local dir> --out <dir> [--github-source <id>]
@@ -13,13 +13,41 @@
 #          [--no-fill]
 #
 # Exit status: the check's (0 every check passed, 1 a check failed or nothing could be judged),
-# 1 when a fill fetch failed or GitHub did not answer the facts, 2 on a usage error.
+# 1 when a fill fetch failed or GitHub left facts unread, 2 on a usage error.
 set -euo pipefail
 export LC_ALL=C
 
 usage() {
 	printf 'eligibility-check: %s\n' "$1" >&2
 	exit 2
+}
+
+# Reads a fill fetch's standard error for the GitHub source's facts-unread lines, one for each
+# set of facts the fetch left unread:
+#   {"event":"facts-unread","stream":<stream or null>,"reason":<reason>,"count":<n or null>,"retryable":<bool>}
+# and nothing else: the warnings' words decide nothing. Prints one summary line for each, and
+# returns 0 when there is none, 2 when every one is retryable, 1 otherwise. A facts-unread line
+# of another shape counts as unread facts that are not retryable.
+fill_gaps() {
+	local line stream count summary="" retryable=1
+	local shape='^\{"event":"facts-unread","stream":(null|"([^"\\]*)"),"reason":"([a-z-]+)","count":(null|([0-9]+)),"retryable":(true|false)\}$'
+	while IFS= read -r line; do
+		[[ "$line" == *'"event":"facts-unread"'* ]] || continue
+		if ! [[ "$line" =~ $shape ]]; then
+			summary+="${summary:+$'\n'}item count unknown; reason=unreadable-facts-unread-line"
+			retryable=0
+			continue
+		fi
+		stream="${BASH_REMATCH[2]}"
+		count="item count unknown"
+		[ -z "${BASH_REMATCH[5]}" ] || count="${BASH_REMATCH[5]} item(s)"
+		[ "${BASH_REMATCH[6]}" = true ] || retryable=0
+		summary+="${summary:+$'\n'}${stream:+$stream: }$count; reason=${BASH_REMATCH[3]}"
+	done <"$1"
+	[[ -n "$summary" ]] || return 0
+	printf '%s\n' "$summary"
+	((retryable)) && return 2
+	return 1
 }
 
 share="" from="" tree="" config="" work="" out=""
@@ -106,54 +134,45 @@ phase fill started
 if [ "$fill" -eq 1 ]; then
 	requests="$out/requests.jsonl"
 	: >"$requests"
-	watch_waiting=(--watch-waiting)
+	# The first fetch seeds the watch list: from the windows after the marker, or with the
+	# items --seed names, which `ctx fetch --watch-items` reads. A seed replaces the list the
+	# copy took from the share, so the check reads the seed's items alone; the share's own list
+	# is never touched.
+	seeding=(--watch-waiting)
 	if [ -n "$seed" ]; then
-		declare -A numbers=()
-		while IFS= read -r item || [ -n "$item" ]; do
-			[ -n "$item" ] || continue
-			stream="${item%%#*}"
-			number="${item##*#}"
-			[[ "$stream" == github:*/* && "$number" =~ ^[0-9]+$ ]] || usage "$seed: $item is not github:<owner>/<repo>#<n>"
-			numbers[$stream]+="$number"$'\n'
-		done <"$seed"
-		items=""
-		while IFS= read -r stream; do
-			[ -n "$stream" ] || continue
-			listed=""
-			while IFS= read -r number; do
-				[ -n "$number" ] || continue
-				listed="${listed:+$listed,}$number"
-			done < <(printf '%s' "${numbers[$stream]}" | sort -nu)
-			items="${items:+$items,}\"$stream\":[$listed]"
-		done < <(printf '%s\n' "${!numbers[@]}" | sort)
-		mkdir -p "$work/data/sources/$source_id"
-		printf '{"version":1,"items":{%s}}\n' "$items" >"$work/data/sources/$source_id/watch.json"
-		watch_waiting=()
+		seeding=(--watch-items "$seed")
+		rm -f "$work/data/sources/$source_id/watch.json"
 	fi
 	run=1
 	while :; do
 		log="$out/fill-$run.log"
-		if ! ctx fetch --source "$source_id" "${watch_waiting[@]}" >"$out/fill-$run.json" 2>"$log"; then
+		fetch_failed=0
+		if ! ctx fetch --source "$source_id" "${seeding[@]}" >"$out/fill-$run.json" 2>"$log"; then
 			printf 'eligibility-check: fill fetch %s failed; its standard error is %s\n' "$run" "$log" >&2
-			exit 1
+			fetch_failed=1
 		fi
-		watch_waiting=()
+		seeding=()
 		while IFS= read -r line; do
-			if [[ "$line" == '{"event":"review-request"'* ]]; then
+			if [[ "$line" == '{'* && "$line" == *'"event":"review-request"'* ]]; then
 				printf '%s\n' "$line" >>"$requests"
 			fi
 		done <"$log"
-		text="$(<"$out/fill-$run.json")"$'\n'"$(<"$log")"
-		if [[ "$text" == *"did not answer the facts"* ]]; then
-			phase fill finished
-			printf 'UNKNOWN: GitHub did not answer the facts of some items, so the fill is incomplete\n' >"$out/report.txt"
-			cat "$out/report.txt"
-			exit 1
+		if gaps="$(fill_gaps "$log")"; then
+			if ((fetch_failed == 0)); then
+				break
+			fi
+			gaps="item count unknown; reason=fetch-failed; see $log"
+			gap_status=1
+		else
+			gap_status=$?
 		fi
-		[[ "$text" == *"GraphQL fact budget ran out"* ]] || break
-		if [ "$run" -ge "$fill_runs" ]; then
+		if ((fetch_failed != 0 || gap_status != 2 || run >= fill_runs)); then
 			phase fill finished
-			printf 'UNKNOWN: the fill run limit was reached with GitHub facts unread\n' >"$out/report.txt"
+			if ((fetch_failed == 0 && gap_status == 2)); then
+				printf 'UNKNOWN: the fill run limit was reached with GitHub facts unread\n%s\n' "$gaps" >"$out/report.txt"
+			else
+				printf 'UNKNOWN: GitHub left facts unread\n%s\n' "$gaps" >"$out/report.txt"
+			fi
 			cat "$out/report.txt"
 			exit 1
 		fi

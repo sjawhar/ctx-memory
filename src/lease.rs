@@ -50,7 +50,7 @@ use crate::credentials;
 use crate::redact::one_line;
 
 mod run;
-pub use run::run;
+pub use run::{run, run_with};
 
 /// Google's Cloud Storage JSON API.
 const STORAGE_API: &str = "https://storage.googleapis.com";
@@ -120,7 +120,8 @@ struct State {
     generation: i64,
     /// When this copy last renewed, by its own clock.
     renewed_at: DateTime<Utc>,
-    /// Why this copy no longer holds the lease, once it does not.
+    /// Why this copy no longer holds the lease, once another copy took it over: a renewal's
+    /// write was refused.
     lost: Option<String>,
     /// Whether this copy has already given the lease up.
     released: bool,
@@ -207,6 +208,20 @@ impl std::fmt::Display for ChangedWhileTaken {
 }
 
 impl std::error::Error for ChangedWhileTaken {}
+
+/// Another copy took this copy's lease over: a renewal's write was refused, so the role is
+/// already another copy's. Typed, so `ctx lease run` kills its program at once instead of
+/// granting the shutdown grace that a lease which only went unrenewed gets.
+#[derive(Debug)]
+struct TakenOver(String);
+
+impl std::fmt::Display for TakenOver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TakenOver {}
 
 impl Lease {
     /// Takes the lease named `object` in `bucket`, or reports who holds it.
@@ -330,14 +345,14 @@ impl Lease {
     fn check_local(&self, reserve: Wait) -> Result<i64> {
         let state = self.held.state()?;
         if let Some(reason) = &state.lost {
-            bail!(
+            return Err(TakenOver(format!(
                 "this copy no longer holds the {} lease: {reason}",
                 self.held.object
-            );
+            ))
+            .into());
         }
-        let age = self.held.clock.now() - state.renewed_at;
-        let maximum_age = Duration::seconds(TAKEOVER) - Duration::from_std(reserve)?;
-        if age >= maximum_age {
+        let (age, left) = self.held.renewal_age(&state);
+        if left <= reserve {
             bail!(
                 "the {} lease has not been renewed for {} seconds; another copy may take it over after {TAKEOVER} seconds, so this copy stops writing",
                 self.held.object,
@@ -345,6 +360,24 @@ impl Lease {
             );
         }
         Ok(state.generation)
+    }
+
+    /// How long until another copy may take this lease over, by this copy's clock and its last
+    /// renewal: zero once it may.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lease state was poisoned.
+    pub fn until_takeover(&self) -> Result<Wait> {
+        let state = self.held.state()?;
+        Ok(self.held.renewal_age(&state).1)
+    }
+
+    /// Whether another copy has taken this lease over: a renewal's write was refused. A lease
+    /// whose state was poisoned reads as taken over, since this copy can no longer tell.
+    #[must_use]
+    pub fn taken_over(&self) -> bool {
+        self.held.state().map_or(true, |state| state.lost.is_some())
     }
 
     /// Stops renewing the lease without giving it up, which a copy whose check failed does.
@@ -545,6 +578,16 @@ impl Held {
     fn set(&self, state: State) -> Result<()> {
         *self.state()? = state;
         Ok(())
+    }
+
+    /// The age of `state`'s last renewal by this copy's clock, read once, and how long is left
+    /// before another copy may take the lease over: zero once it may.
+    fn renewal_age(&self, state: &State) -> (Duration, Wait) {
+        let age = self.clock.now() - state.renewed_at;
+        let left = (Duration::seconds(TAKEOVER) - age)
+            .to_std()
+            .unwrap_or_default();
+        (age, left)
     }
 
     /// Waits for the next renewal, and reports whether the lease is stopping instead.

@@ -27,6 +27,6 @@ the `thread-result` line of the Thread procedure. Only a windows-mode session en
 
 A message you leave out keeps its window waiting: the runner moves the marker past no window,
 nor any after it, while one of its listed messages has no disposition, and the next cycle
-reads that window again. A window that names one pointer twice is read as giving none, and a
-disposition naming a record the server does not hold counts for nothing.
+reads that window again. A disposition naming a record the server does not hold counts for
+nothing, and a pointer named twice keeps only the first of its dispositions that counts.
 

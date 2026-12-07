@@ -109,7 +109,7 @@ CTX_INGEST_MODE=threads
 nonce=0123456789abcdef0123456789abcdef
 as_agent_user() { return 1; }
 chown() { :; }
-timeout() { shift; "$@"; }
+timeout() { [ "$1" != --foreground ] || shift; shift; "$@"; }
 check_passed_windows() { :; }
 date() {
     if [ "$*" = +%s ]; then cat "$TEST_ROOT/clock" 2>/dev/null || echo 100; else command date "$@"; fi

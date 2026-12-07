@@ -248,6 +248,11 @@ pub struct FetchArgs {
     /// review requests and assignments.
     #[arg(long, conflicts_with = "replay")]
     watch_waiting: bool,
+    /// Before reading the sources, add the issues and pull requests a file names, one
+    /// `github:<owner>/<repo>#<number>` a line, to the GitHub source's watch list, so this
+    /// fetch and the next read their review requests and assignments.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["replay", "watch_waiting"])]
+    watch_items: Option<PathBuf>,
     /// Deliver again, as new messages in new windows, the messages a cohort file lists, one line
     /// each: the window that first delivered it, a tab, and its pointer, sorted by window, then
     /// pointer. Each run takes the next whole windows of the file, writes one window for each
@@ -1025,7 +1030,11 @@ fn run_source(run: &mut Run<'_, '_>, id: &str, op: SourceOperation) -> Result<Ou
         .ok_or_else(|| anyhow!("source {id} is not configured"))?;
     if matches!(op, SourceOperation::Fetch) && spec.kind == "slack" {
         return Err(anyhow!(
-            "ctx source run {id} --op fetch is refused: only ctx fetch may rotate the Slack credential"
+            concat!(
+                "ctx source run {id} --op fetch is refused: only ctx fetch may rotate the Slack ",
+                "credential"
+            ),
+            id = id
         ));
     }
     // As in `ctx fetch`: the source is of no use once this command is gone.
@@ -1124,6 +1133,7 @@ fn run_fetch_command(run: &mut Run<'_, '_>, arguments: &FetchArgs) -> Result<Out
                 window_end: arguments.window_end.unwrap_or_else(Utc::now),
                 only: arguments.source.clone(),
                 watch_waiting: arguments.watch_waiting,
+                watch_items: arguments.watch_items.clone(),
             },
         ),
     }
@@ -1214,12 +1224,7 @@ fn run_delta(
         give_back(lease, run.sink.err);
     }
     let eligibility = Eligibility::configured(&context.config)?;
-    let mut shown = delta::read(&window, &exclusion, &eligibility)?.with_context(|| {
-        format!(
-            "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
-            window.id, window.id
-        )
-    })?;
+    let mut shown = delta::read_required(&window, &exclusion, &eligibility)?;
     // A delta quotes each new message, which a Slack message serves with the people it
     // mentions named by the names the store holds, whatever the window's file says.
     let slack = slack_schemes(&context.config.sources)?;
@@ -1399,9 +1404,10 @@ fn run_marker(run: &mut Run<'_, '_>, command: &MarkerCommand) -> Result<Outcome>
             // The marker is on the share, and the server moves it under its write lease. A
             // move made here takes that lease while it writes, and moves nothing while another
             // copy, such as a running server, holds it.
-            let lease = lease::for_role("server").context(
-                "ctx marker advance moves the marker the server moves, so it takes the server lease",
-            )?;
+            let lease = lease::for_role("server").context(concat!(
+                "ctx marker advance moves the marker the server moves, so it takes the server ",
+                "lease"
+            ))?;
             let moved = marker::advance(run.context, window, &session_id::caller());
             give_back(lease, run.sink.err);
             let payload = MarkerAdvancePayload {

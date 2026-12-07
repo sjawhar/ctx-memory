@@ -14,7 +14,10 @@
 //! GraphQL spells a bot's login without the `[bot]` that REST gives it; every login here is
 //! spelled as REST spells it, so one test of a login serves both.
 //!
-//! Required commit statuses that cannot be read leave the request waiting.
+//! Required commit statuses that cannot be read leave the request waiting, and so does a
+//! ruleset rule the source does not read ([`BranchRules::unseen_gates`]).
+
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
@@ -22,7 +25,12 @@ use serde_json::{json, Map, Value};
 use anyhow::{bail, Context as _, Result};
 
 use crate::api::github::Repo;
+pub(super) use crate::eligibility::raw::ClassicProtection;
+use crate::eligibility::raw::PendingRequestRaw;
 use crate::eligibility::People;
+
+use super::events::UnreadReason;
+use super::states::{AccountKind, CheckState, ReviewDecision, ReviewState};
 
 /// How many items one query asks about.
 pub(super) const ITEMS_PER_QUERY: usize = 10;
@@ -42,11 +50,15 @@ const ITEM_FIELDS: &str = "__typename \
           requestedReviewer { __typename ... on User { login } ... on Team { slug } } } \
         ... on AssignedEvent { createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } }";
 
-/// A login as REST spells it, and GitHub's kind of account (`User`, `Bot`, …).
+const CHECK_FIELDS: &str = "pageInfo { hasNextPage hasPreviousPage endCursor } nodes { __typename \
+    ... on CheckRun { name status conclusion completedAt isRequired(pullRequestNumber: $i0) } \
+    ... on StatusContext { context state createdAt isRequired(pullRequestNumber: $i0) } }";
+
+/// A login as REST spells it, and GitHub's kind of account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Login {
     pub(super) login: String,
-    pub(super) kind: String,
+    pub(super) kind: AccountKind,
 }
 
 /// Who a review is asked of.
@@ -74,13 +86,17 @@ pub(super) struct PendingRequest {
 }
 
 impl PendingRequest {
-    pub(super) fn raw(&self) -> Value {
+    pub(super) fn raw(&self) -> PendingRequestRaw {
         let (reviewer, team) = match &self.reviewer {
-            Reviewer::User(login) | Reviewer::Bot(login) => (Some(login), Some(false)),
-            Reviewer::Team(slug) => (Some(slug), Some(true)),
+            Reviewer::User(login) | Reviewer::Bot(login) => (Some(login.clone()), Some(false)),
+            Reviewer::Team(slug) => (Some(slug.clone()), Some(true)),
             Reviewer::Hidden => (None, None),
         };
-        json!({"reviewer": reviewer, "team": team, "as_code_owner": self.as_code_owner})
+        PendingRequestRaw {
+            reviewer,
+            team,
+            as_code_owner: self.as_code_owner,
+        }
     }
 }
 
@@ -113,9 +129,10 @@ pub(super) struct ItemFacts {
     pub(super) head: Option<String>,
     pub(super) base: Option<String>,
     pub(super) rules: Option<BranchRules>,
+    pub(super) classic_protection: ClassicProtection,
     pub(super) completeness: Completeness,
     pub(super) read_head: Option<HeadFacts>,
-    pub(super) review_decision: Option<String>,
+    pub(super) review_decision: Option<ReviewDecision>,
     pub(super) author: Option<Login>,
     pub(super) assignees: Vec<String>,
     pub(super) requests: Vec<PendingRequest>,
@@ -126,30 +143,34 @@ pub(super) struct ItemFacts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Completeness {
     Complete,
-    Incomplete,
+    Incomplete(Wait),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BranchRules {
     pub(super) code_owner: bool,
     pub(super) contexts: Vec<String>,
+    /// The ruleset rule types the source does not read that may block the merge until a result
+    /// exists (`workflows`, `code_scanning`, `required_deployments`, or a type this build does
+    /// not know). While any is set, no head fact can make the request ready: it waits with
+    /// `unread-gate:<types>`.
+    pub(super) unseen_gates: BTreeSet<String>,
 }
 
 /// A reviewer's latest opinion of a pull request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HeadReview {
     pub(super) author: Login,
-    pub(super) state: String,
+    pub(super) state: ReviewState,
     pub(super) commit: Option<String>,
     pub(super) at: Option<DateTime<Utc>>,
 }
 
-/// A check run the head's branch protection requires.
+/// A check run or legacy commit status GitHub requires for this pull request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RequiredCheck {
     pub(super) name: String,
-    pub(super) status: String,
-    pub(super) conclusion: Option<String>,
+    pub(super) state: CheckState,
     pub(super) completed: Option<DateTime<Utc>>,
 }
 
@@ -160,12 +181,18 @@ pub(super) struct HeadFacts {
     pub(super) reviews: Vec<HeadReview>,
     pub(super) required: Vec<RequiredCheck>,
     pub(super) complete: bool,
+    /// GitHub reports no check and no status on the head (`statusCheckRollup` null or with no
+    /// context), and every other fact of the head is read: the head has no required check
+    /// when the branch's rules, read in full, name none.
+    pub(super) no_checks: bool,
+    pub(super) unread: Option<Wait>,
 }
 
 /// Why a pending review request does not need the person yet; a log line names it as
-/// [`Wait::name`] spells it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Wait {
+/// [`Wait::name`] spells it, and JSON the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Wait {
     /// The item is closed or merged.
     Closed,
     Draft,
@@ -176,20 +203,33 @@ pub(super) enum Wait {
     HiddenCodeOwnerReviewer,
     /// The run has no facts of the pull request's current head.
     NoHeadFacts,
+    /// The branch's ruleset holds a rule the source does not read; the request line names the
+    /// rule types (`unread-gate:<types>`).
+    UnreadGate,
     /// A required check has not passed.
     Checks,
+    RequiredCheckPending,
     /// No one else approved the current head.
     UnreviewedHead,
     /// Someone else requested changes.
     ChangesRequested,
+    #[serde(rename = "unread-branch-rules")]
     BranchRules,
+    #[serde(rename = "no-code-owner-rule")]
     CodeOwnerNotRequired,
     IncompleteFacts,
+    #[serde(rename = "unread-required-statuses")]
     RequiredStatuses,
+    GraphqlBudget,
+    RestBudget,
+    RestRateLimit,
+    RestThrottled,
 }
 
 impl Wait {
-    pub(super) const fn name(self) -> &'static str {
+    /// The name a log line spells it with.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Closed => "closed",
             Self::Draft => "draft",
@@ -197,13 +237,47 @@ impl Wait {
             Self::OtherCodeOwner => "other-code-owner",
             Self::HiddenCodeOwnerReviewer => "hidden-code-owner-reviewer",
             Self::NoHeadFacts => "no-head-facts",
+            Self::UnreadGate => "unread-gate",
             Self::Checks => "checks",
+            Self::RequiredCheckPending => "required-check-pending",
             Self::UnreviewedHead => "unreviewed-head",
             Self::ChangesRequested => "changes-requested",
             Self::BranchRules => "unread-branch-rules",
-            Self::CodeOwnerNotRequired => "code-owner-not-required",
+            Self::CodeOwnerNotRequired => "no-code-owner-rule",
             Self::IncompleteFacts => "incomplete-facts",
             Self::RequiredStatuses => "unread-required-statuses",
+            Self::GraphqlBudget => "graphql-budget",
+            Self::RestBudget => "rest-budget",
+            Self::RestRateLimit => "rest-rate-limit",
+            Self::RestThrottled => "rest-throttled",
+        }
+    }
+
+    /// The facts left unread, when the request waits because the run did not read them rather
+    /// than on the change itself.
+    pub(super) const fn unread(self) -> Option<UnreadReason> {
+        match self {
+            Self::IncompleteFacts => Some(UnreadReason::IncompleteFacts),
+            Self::BranchRules => Some(UnreadReason::UnreadBranchRules),
+            Self::RequiredStatuses => Some(UnreadReason::UnreadRequiredStatuses),
+            Self::NoHeadFacts => Some(UnreadReason::NoHeadFacts),
+            Self::GraphqlBudget => Some(UnreadReason::GraphqlBudget),
+            Self::RestBudget => Some(UnreadReason::RestBudget),
+            Self::RestRateLimit => Some(UnreadReason::RestRateLimit),
+            Self::RestThrottled => Some(UnreadReason::RestThrottled),
+            // An unread gate is counted once for its repository and base branch, not for each
+            // request that waits on it.
+            Self::Closed
+            | Self::Draft
+            | Self::Approved
+            | Self::OtherCodeOwner
+            | Self::HiddenCodeOwnerReviewer
+            | Self::Checks
+            | Self::RequiredCheckPending
+            | Self::UnreviewedHead
+            | Self::ChangesRequested
+            | Self::UnreadGate
+            | Self::CodeOwnerNotRequired => None,
         }
     }
 }
@@ -249,10 +323,59 @@ pub(super) fn heads_query(repo: &Repo, numbers: &[u64]) -> Value {
         format!(
             "i{index}: pullRequest(number: $i{index}) {{ headRefOid \
              latestOpinionatedReviews(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
-             commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ __typename \
-             ... on CheckRun {{ name status conclusion completedAt isRequired(pullRequestNumber: $i{index}) }} }} }} }} }} }} }} }}"
+             commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ {} }} }} }} }} }} }}",
+            CHECK_FIELDS.replace("$i0", &format!("$i{index}"))
         )
     })
+}
+
+pub(super) fn contexts_query(repo: &Repo, number: u64, after: &str) -> Value {
+    json!({
+        "query": format!("query($o: String!, $n: String!, $i0: Int!, $after: String!) {{ \
+            repository(owner: $o, name: $n) {{ i0: pullRequest(number: $i0) {{ headRefOid \
+            commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ \
+            contexts(first: 100, after: $after) {{ {CHECK_FIELDS} }} }} }} }} }} }} }} }}"),
+        "variables": {"o": repo.owner, "n": repo.name, "i0": number, "after": after},
+    })
+}
+
+pub(super) const CONTEXTS_PATH: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts";
+
+pub(super) fn append_contexts(node: &mut Value, answer: &Value) -> Result<()> {
+    let page = aliased_nodes(answer, &[0])?
+        .into_iter()
+        .next()
+        .flatten()
+        .context("no context page")?;
+    if page.get("headRefOid") != node.get("headRefOid")
+        || page.pointer("/commits/nodes/0/commit/oid") != node.get("headRefOid")
+    {
+        bail!("the pull request head changed while reading its checks");
+    }
+    let next = page
+        .pointer(CONTEXTS_PATH)
+        .context("no context connection")?;
+    let contexts = node
+        .pointer_mut(CONTEXTS_PATH)
+        .context("no original context connection")?;
+    let added = next
+        .get("nodes")
+        .and_then(Value::as_array)
+        .context("no context nodes")?;
+    contexts
+        .get_mut("nodes")
+        .and_then(Value::as_array_mut)
+        .context("no original context nodes")?
+        .extend(added.iter().cloned());
+    for field in ["hasNextPage", "endCursor"] {
+        *contexts
+            .pointer_mut(&format!("/pageInfo/{field}"))
+            .with_context(|| format!("no {field}"))? = next
+            .pointer(&format!("/pageInfo/{field}"))
+            .with_context(|| format!("no next {field}"))?
+            .clone();
+    }
+    Ok(())
 }
 
 fn aliased_query(repo: &Repo, numbers: &[u64], field: impl Fn(usize) -> String) -> Value {
@@ -284,9 +407,28 @@ pub(super) fn parse_items(answer: &Value, numbers: &[u64]) -> Result<Vec<Option<
     aliased_nodes(answer, numbers)?
         .into_iter()
         .zip(numbers)
-        .map(|(node, number)| {
-            node.map(|node| item_facts(node).with_context(|| format!("reading item {number}")))
-                .transpose()
+        .enumerate()
+        .map(|(index, (node, number))| {
+            node.map(|node| -> Result<ItemFacts> {
+                let mut item =
+                    item_facts(node).with_context(|| format!("reading item {number}"))?;
+                if item.is_pull
+                    && answer
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .is_some_and(|errors| {
+                            let alias = format!("i{index}");
+                            errors.iter().any(|error| {
+                                classic_permission_error(error) == Some(alias.as_str())
+                            })
+                        })
+                {
+                    item.classic_protection = ClassicProtection::Unreadable;
+                    item.rules = None;
+                }
+                Ok(item)
+            })
+            .transpose()
         })
         .collect()
 }
@@ -309,19 +451,19 @@ pub(super) fn parse_heads(answer: &Value, numbers: &[u64]) -> Result<Vec<Option<
         .collect()
 }
 
-/// Each alias's node, `None` where the answer holds none. GitHub answers an item it cannot find
-/// — a number that names nothing, or a repository gone — with a `NOT_FOUND` error beside a
-/// `null`; any other error is the whole answer's.
+/// Each alias's node, `None` where the answer holds none. `NOT_FOUND` permits a missing item;
+/// a permission error on the optional classic rule permits a readable REST ruleset fallback.
+/// Other errors leave the whole answer unread.
 fn aliased_nodes<'a>(answer: &'a Value, numbers: &[u64]) -> Result<Vec<Option<&'a Value>>> {
     if let Some(errors) = answer
         .get("errors")
         .and_then(Value::as_array)
         .filter(|errors| !errors.is_empty())
     {
-        if !errors
-            .iter()
-            .all(|error| error.get("type").and_then(Value::as_str) == Some("NOT_FOUND"))
-        {
+        if !errors.iter().all(|error| {
+            error.get("type").and_then(Value::as_str) == Some("NOT_FOUND")
+                || classic_permission_error(error).is_some()
+        }) {
             let text: String = Value::Array(errors.clone())
                 .to_string()
                 .chars()
@@ -342,6 +484,24 @@ fn aliased_nodes<'a>(answer: &'a Value, numbers: &[u64]) -> Result<Vec<Option<&'
                 .filter(|node| node.is_object())
         })
         .collect())
+}
+
+fn classic_permission_error(error: &Value) -> Option<&str> {
+    if error.get("type").and_then(Value::as_str) != Some("FORBIDDEN") {
+        return None;
+    }
+    let path = error.get("path")?.as_array()?;
+    let [repository, alias, base, rule] = path.as_slice() else {
+        return None;
+    };
+    if repository.as_str() == Some("repository")
+        && base.as_str() == Some("baseRef")
+        && rule.as_str() == Some("branchProtectionRule")
+    {
+        alias.as_str()
+    } else {
+        None
+    }
 }
 
 fn item_facts(node: &Value) -> Result<ItemFacts> {
@@ -371,6 +531,20 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
             });
         }
     }
+    let rules = classic_rules(node)?;
+    let classic_protection = if !is_pull {
+        ClassicProtection::NotApplicable
+    } else if rules.is_some() {
+        ClassicProtection::Present
+    } else if node.get("baseRef").is_some_and(Value::is_null)
+        || node
+            .pointer("/baseRef/branchProtectionRule")
+            .is_some_and(Value::is_null)
+    {
+        ClassicProtection::Absent
+    } else {
+        ClassicProtection::Unreadable
+    };
     Ok(ItemFacts {
         number,
         is_pull,
@@ -386,7 +560,8 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
         url: text(node, "url")?.to_owned(),
         head: optional_text(node, "headRefOid"),
         base: optional_text(node, "baseRefName"),
-        rules: classic_rules(node)?,
+        rules,
+        classic_protection,
         completeness: if complete(node, "timelineItems")
             && complete(node, "assignees")
             && (!is_pull
@@ -396,10 +571,11 @@ fn item_facts(node: &Value) -> Result<ItemFacts> {
         {
             Completeness::Complete
         } else {
-            Completeness::Incomplete
+            Completeness::Incomplete(Wait::IncompleteFacts)
         },
         read_head: None,
-        review_decision: optional_text(node, "reviewDecision"),
+        review_decision: optional_text(node, "reviewDecision")
+            .map(|decision| ReviewDecision::parse(&decision)),
         author: node.get("author").and_then(login),
         assignees: nodes(node, "assignees")
             .filter_map(|assignee| assignee.get("login").and_then(Value::as_str))
@@ -449,6 +625,7 @@ fn classic_rules(node: &Value) -> Result<Option<BranchRules>> {
                             .context("invalid required status context")
                     })
                     .collect::<Result<_>>()?,
+                unseen_gates: BTreeSet::new(),
             })
         })
         .transpose()
@@ -459,7 +636,7 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
         .filter_map(|review| {
             Some(HeadReview {
                 author: review.get("author").and_then(login)?,
-                state: review.get("state").and_then(Value::as_str)?.to_owned(),
+                state: ReviewState::parse(review.get("state").and_then(Value::as_str)?),
                 commit: review
                     .pointer("/commit/oid")
                     .and_then(Value::as_str)
@@ -479,18 +656,17 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
     let required: Vec<RequiredCheck> = contexts
         .iter()
         .filter(|context| context.get("isRequired").and_then(Value::as_bool) == Some(true))
-        .filter_map(|context| {
-            Some(RequiredCheck {
-                name: context.get("name").and_then(Value::as_str)?.to_owned(),
-                status: context.get("status").and_then(Value::as_str)?.to_owned(),
-                conclusion: optional_text(context, "conclusion"),
-                completed: time(context, "completedAt").ok(),
-            })
-        })
+        .filter_map(|context| required_check(context))
         .collect();
-    let complete = complete(node, "latestOpinionatedReviews")
+    let reviews_read = complete(node, "latestOpinionatedReviews")
         && reviews.len() == nodes(node, "latestOpinionatedReviews").count()
-        && reviews.iter().all(|review| review.at.is_some())
+        && reviews.iter().all(|review| review.at.is_some());
+    let on_head = commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid");
+    let no_checks = reviews_read
+        && on_head
+        && contexts.is_empty()
+        && rollup.is_some_and(|rollup| rollup.is_null() || complete(rollup, "contexts"));
+    let complete = reviews_read
         && required.len()
             == contexts
                 .iter()
@@ -498,35 +674,55 @@ fn head_facts(node: &Value) -> Result<HeadFacts> {
                 .count()
         && required
             .iter()
-            .all(|check| check.completed.is_some() || check.status != "COMPLETED")
-        && commit.and_then(|commit| commit.get("oid")) == node.get("headRefOid")
+            .all(|check| check.completed.is_some() || !check.state.completed())
+        && on_head
         && rollup.is_some_and(|rollup| complete(rollup, "contexts"))
         && !contexts.is_empty()
         && contexts.iter().all(|context| {
-            context["__typename"] == "CheckRun"
-                && context.get("isRequired").is_some_and(Value::is_boolean)
+            matches!(
+                context.get("__typename").and_then(Value::as_str),
+                Some("CheckRun" | "StatusContext")
+            ) && context.get("isRequired").is_some_and(Value::is_boolean)
         });
     Ok(HeadFacts {
         head: text(node, "headRefOid")?.to_owned(),
         reviews,
         required,
         complete,
+        no_checks,
+        unread: None,
     })
+}
+
+fn required_check(context: &Value) -> Option<RequiredCheck> {
+    match context.get("__typename").and_then(Value::as_str)? {
+        "CheckRun" => Some(RequiredCheck {
+            name: context.get("name")?.as_str()?.to_owned(),
+            state: CheckState::from_check_run(
+                context.get("status")?.as_str()?,
+                context.get("conclusion").and_then(Value::as_str),
+            ),
+            completed: time(context, "completedAt").ok(),
+        }),
+        "StatusContext" => Some(RequiredCheck {
+            name: context.get("context")?.as_str()?.to_owned(),
+            state: CheckState::from_status_context(context.get("state")?.as_str()?)?,
+            completed: time(context, "createdAt").ok(),
+        }),
+        _ => None,
+    }
 }
 
 /// A GraphQL actor or author as REST spells it: a bot's login ends in `[bot]`.
 fn login(actor: &Value) -> Option<Login> {
     let name = actor.get("login").and_then(Value::as_str)?;
-    let kind = actor.get("__typename").and_then(Value::as_str)?;
-    let login = if kind == "Bot" && !name.to_ascii_lowercase().ends_with("[bot]") {
+    let kind = AccountKind::parse(actor.get("__typename").and_then(Value::as_str)?);
+    let login = if kind == AccountKind::Bot && !name.to_ascii_lowercase().ends_with("[bot]") {
         format!("{name}[bot]")
     } else {
         name.to_owned()
     };
-    Some(Login {
-        login,
-        kind: kind.to_owned(),
-    })
+    Some(Login { login, kind })
 }
 
 fn reviewer(node: &Value) -> Option<Reviewer> {
@@ -598,17 +794,21 @@ fn only_owner_request(item: &ItemFacts, person: &str) -> bool {
 }
 
 /// Whether the pull request's head facts can decide it: it is open, not a draft, not approved
-/// yet, and the person is the one code owner whose review is pending.
+/// yet, the person is the one code owner whose review is pending, and the branch's ruleset
+/// holds no gate the source does not read.
 pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
     item.is_pull
         && item.completeness == Completeness::Complete
-        && item.rules.as_ref().is_some_and(|rules| rules.code_owner)
+        && item
+            .rules
+            .as_ref()
+            .is_some_and(|rules| rules.code_owner && rules.unseen_gates.is_empty())
         && item.open
         && !item.draft
-        && matches!(
-            item.review_decision.as_deref(),
-            Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED")
-        )
+        && item
+            .review_decision
+            .as_ref()
+            .is_some_and(ReviewDecision::awaits_review)
         && only_owner_request(item, person)
 }
 
@@ -616,7 +816,7 @@ pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
 /// request's author is never read.
 pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) -> Kind {
     let person = people.person();
-    if item.completeness == Completeness::Incomplete {
+    if item.completeness != Completeness::Complete {
         return Kind::UnreadFacts;
     }
     let Some(pending) = item
@@ -645,7 +845,7 @@ pub(super) fn kind(item: &ItemFacts, head: Option<&HeadFacts>, people: &People) 
         let Some(actor) = event.actor.as_ref() else {
             return Kind::UnreadFacts;
         };
-        return if people.is_person(Some(&actor.login), Some(&actor.kind)) {
+        return if people.is_person(Some(&actor.login), Some(actor.kind.as_str())) {
             Kind::ByName(event)
         } else {
             Kind::NotEligible(event)
@@ -668,10 +868,11 @@ fn code_owner_kind(
     if item.draft {
         return waiting(Wait::Draft);
     }
-    match item.review_decision.as_deref() {
-        Some("APPROVED") => return waiting(Wait::Approved),
-        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED") => {}
-        _ => return waiting(Wait::IncompleteFacts),
+    let Some(rules) = &item.rules else {
+        return waiting(Wait::BranchRules);
+    };
+    if !rules.code_owner {
+        return waiting(Wait::CodeOwnerNotRequired);
     }
     if item
         .requests
@@ -683,17 +884,26 @@ fn code_owner_kind(
     if !only_owner_request(item, person) {
         return waiting(Wait::OtherCodeOwner);
     }
-    let Some(rules) = &item.rules else {
-        return waiting(Wait::BranchRules);
-    };
-    if !rules.code_owner {
-        return waiting(Wait::CodeOwnerNotRequired);
+    match &item.review_decision {
+        Some(ReviewDecision::Approved) => return waiting(Wait::Approved),
+        Some(decision) if decision.awaits_review() => {}
+        _ => return waiting(Wait::IncompleteFacts),
+    }
+    if !rules.unseen_gates.is_empty() {
+        return waiting(Wait::UnreadGate);
     }
     let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
         return waiting(Wait::NoHeadFacts);
     };
-    if !head.complete {
+    // A head GitHub reports no check on is complete when the branch's rules, all of them read,
+    // require none: classic protection GitHub would not show could require one still missing.
+    let rules_read = item.classic_protection != ClassicProtection::Unreadable;
+    let requires_none = head.no_checks && rules_read && rules.contexts.is_empty();
+    if !(head.complete || requires_none) {
         return waiting(Wait::IncompleteFacts);
+    }
+    if let Some(reason) = head.unread {
+        return waiting(reason);
     }
     if !rules
         .contexts
@@ -702,13 +912,14 @@ fn code_owner_kind(
     {
         return waiting(Wait::RequiredStatuses);
     }
-    let passed = head.required.iter().all(|check| {
-        check.status == "COMPLETED"
-            && matches!(
-                check.conclusion.as_deref(),
-                Some("SUCCESS" | "NEUTRAL" | "SKIPPED")
-            )
-    });
+    if head
+        .required
+        .iter()
+        .any(|check| check.state == CheckState::Pending)
+    {
+        return waiting(Wait::RequiredCheckPending);
+    }
+    let passed = head.required.iter().all(|check| check.state.passed());
     if !passed {
         return waiting(Wait::Checks);
     }
@@ -716,7 +927,7 @@ fn code_owner_kind(
         .reviews
         .iter()
         .filter(|review| {
-            review.state == "APPROVED"
+            review.state == ReviewState::Approved
                 && review.commit.as_deref() == Some(head.head.as_str())
                 && !review.author.login.eq_ignore_ascii_case(person)
         })
@@ -725,7 +936,8 @@ fn code_owner_kind(
         return waiting(Wait::UnreviewedHead);
     }
     if head.reviews.iter().any(|review| {
-        review.state == "CHANGES_REQUESTED" && !review.author.login.eq_ignore_ascii_case(person)
+        review.state == ReviewState::ChangesRequested
+            && !review.author.login.eq_ignore_ascii_case(person)
     }) {
         return waiting(Wait::ChangesRequested);
     }
@@ -746,7 +958,7 @@ fn code_owner_kind(
 
 pub(super) fn watched(item: &ItemFacts, person: &str) -> bool {
     item.open
-        && (item.completeness == Completeness::Incomplete
+        && (item.completeness != Completeness::Complete
             || item
                 .requests
                 .iter()

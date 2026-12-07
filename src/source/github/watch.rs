@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 
+use super::events::{Unread, UnreadReason};
+
 pub(super) const WATCH_FILE: &str = "watch.json";
 const WATCH_VERSION: u32 = 1;
 
@@ -28,17 +30,9 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    pub(super) fn load(dir: &Path) -> (Self, Option<String>) {
-        match read(dir) {
-            Ok(file) => (Self { file }, None),
-            Err(error) => (
-                Self::default(),
-                Some(format!(
-                    "{} could not be read; its contents are preserved and no item facts are read this run: {error:#}",
-                    dir.join(WATCH_FILE).display()
-                )),
-            ),
-        }
+    /// The watch list `dir` holds, empty when there is none.
+    pub(super) fn load(dir: &Path) -> Result<Self> {
+        Ok(Self { file: read(dir)? })
     }
 
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
@@ -133,9 +127,12 @@ fn write(dir: &Path, file: &WatchFile) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error when the existing list cannot be read or the merged list cannot be written.
+/// Returns an error when the existing list cannot be read, with the facts left unread as its
+/// context ([`Unread`]), or when the merged list cannot be written.
 pub fn seed_watch(state_dir: &Path, items: &BTreeMap<String, BTreeSet<u64>>) -> Result<usize> {
-    let mut held = read(state_dir)?;
+    let mut held = read(state_dir)
+        .context("the watch list is preserved")
+        .context(Unread::new(None, UnreadReason::UnreadWatchList, None))?;
     let mut added = 0;
     for (stream, numbers) in items {
         let watched = held.items.entry(stream.clone()).or_default();

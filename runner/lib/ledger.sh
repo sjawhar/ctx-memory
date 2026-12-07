@@ -78,10 +78,12 @@ check_session_marker() {
 # "reason":<word>,"pointers":[<pointer>…]}]}]}, read from the last line of its final answer,
 # `window-result <compact JSON>` in that shape. What is kept: the windows the answer lists, the
 # pointers of each disposition that the answer lists for its window (`listed_pointers`), and a
-# disposition that names either a path of a record path's shape or one of the three reasons. The
-# entries that name one window are read as that window's one list of dispositions, and a window
-# that names one pointer twice, in one entry or across them, is dropped whole, since which of
-# its dispositions holds is not known. A missing or malformed line answers {"windows":[]}.
+# disposition that names either a path of a record path's shape (contract.jq's record_path) or one
+# of contract.jq's worker_reasons, in a window of a window id's shape (window_id). The entries that
+# name one window are read as that window's one list of dispositions, in order, and a pointer may
+# be named in more than one of them; first_dispositions keeps only its first, once
+# drop_missing_records has left out what names no record. A missing or malformed line answers
+# {"windows":[]}.
 window_result() {
 	result_message="$(last_model_message "$1.events.json")" || result_message=null
 	result_line="$(last_answer_line "$result_message")" || result_line=
@@ -100,7 +102,7 @@ window_result() {
 		.[0] as $pending | .[1:]
 		|
 		([$pending.data.windows[]? | objects
-			| select(.window | type == "string" and test("^[0-9A-Za-z-]{1,64}$"))
+			| select(.window | window_id)
 			| {key: .window, value: [.listed_pointers[]? | strings]}] | from_entries) as $listed
 		| if length != 1 then {windows: []} else .[0] end
 		| {windows: [[.windows[]? | objects
@@ -114,8 +116,7 @@ window_result() {
 					+ {pointers: [.pointers[]? | strings | select(IN($allowed[]))]}
 				| select(.pointers | length > 0)]}]
 			| group_by(.window)[]
-			| {window: .[0].window, dispositions: map(.dispositions[])}
-			| select([.dispositions[].pointers[]] as $named | ($named | length) == ($named | unique | length))]}' 2>/dev/null ||
+			| {window: .[0].window, dispositions: map(.dispositions[])}]}' 2>/dev/null ||
 		printf '%s\n' '{"windows":[]}'
 }
 
@@ -140,11 +141,36 @@ drop_missing_records() {
 		.[1] as $missing | .[0] | .windows |= map(.dispositions |= map(select((.record // "") | IN($missing[]) | not)))'
 }
 
+# Result $1, in window_result's shape, with each pointer only in the first of its window's
+# dispositions that names it: each later naming is left out, with one line on standard error,
+# `run-cycle: window <id>: pointer named twice: <pointer>`. It runs after drop_missing_records, so
+# a first naming whose record the server does not hold leaves the pointer to a later one.
+first_dispositions() {
+	kept_windows="$(printf '%s' "$1" | jq -c '
+		def first_dispositions:
+			.window as $window
+			| reduce .dispositions[] as $disposition ({seen: {}, dispositions: [], repeated: []};
+				(reduce $disposition.pointers[] as $pointer ({seen: .seen, pointers: [], repeated: .repeated};
+					if .seen | has($pointer) then .repeated += [{window: $window, pointer: $pointer}]
+					else .seen[$pointer] = true | .pointers += [$pointer] end)) as $named
+				| .seen = $named.seen | .repeated = $named.repeated
+				| if ($named.pointers | length) > 0 then .dispositions += [$disposition + {pointers: $named.pointers}]
+					else . end)
+			| {window: $window, dispositions, repeated};
+		[.windows[] | first_dispositions] as $windows
+		| {windows: [$windows[] | {window, dispositions}], repeated: [$windows[].repeated[]]}')" ||
+		kept_windows='{"windows":[],"repeated":[]}'
+	printf '%s' "$kept_windows" |
+		jq -r '.repeated[] | "run-cycle: window \(.window): pointer named twice: \(.pointer)"' >&2
+	printf '%s' "$kept_windows" | jq -c '{windows}'
+}
+
 # Appends to the ledger the lines of result $3 (window_result's shape, less what
-# drop_missing_records left out), one for each pointer of each disposition, as session $2
-# reported them in mode $1, `windows` or `threads`, with each window's lines in one write to its
-# own file. Retried thread workers keep the first complete line for each pointer; an incomplete
-# line does not cover it. Refuses before writing when the session's user can write the directory.
+# drop_missing_records and first_dispositions left out), one for each pointer of each
+# disposition, as session $2 reported them in mode $1, `windows` or `threads`, with each window's
+# lines in one write to its own file. Retried thread workers keep the first complete line for each
+# pointer; an incomplete line does not cover it. Refuses before writing when the session's user
+# can write the directory.
 write_dispositions() {
 	if as_agent_user /usr/bin/test -w "$ledger_dir"; then
 		refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
@@ -170,14 +196,17 @@ write_dispositions() {
 	done
 }
 
-# How many pointers of JSON list $2 have no complete disposition in window $1's ledger,
-# or those pointers themselves when $3 is "pointers".
+# How many pointers of JSON list $2 have no complete disposition in window $1's ledger, or those
+# pointers themselves when $3 is "pointers": a complete line is in the shapes window_result keeps
+# (contract.jq's record_path, worker_reasons and window_id), or has a reason the runner writes for
+# a released thread or a declined handoff (ledger_reason). A window id of another shape has no
+# ledger file.
 undisposed() {
-	case "$1" in
-	"" | *[!0-9A-Za-z-]*) ledger_file=/dev/null ;;
-	*) ledger_file="$ledger_dir/$1.jsonl" ;;
-	esac
-	[ -f "$ledger_file" ] || ledger_file=/dev/null
+	ledger_file=/dev/null
+	if jq -en -L "$runner_lib" --arg window "$1" 'include "contract"; $window | window_id' \
+		>/dev/null 2>&1 && [ -f "$ledger_dir/$1.jsonl" ]; then
+		ledger_file="$ledger_dir/$1.jsonl"
+	fi
 	printf '%s' "$2" | jq -Rnr -L "$runner_lib" --arg window "$1" --slurpfile wanted /dev/stdin --arg output "${3-count}" '
 		include "contract";
 		$wanted[0] as $wanted
@@ -228,14 +257,16 @@ passable_windows() {
 
 # The moves that take the marker as far as pending answer $1 lets it, with $2 the windows it may
 # pass, one a line: `advance <window>` or `page <window> <ends_at>`. It takes the longest run of
-# the answer's windows, oldest first, that the marker may all pass. When the last of them is listed
-# as a page that is not its last, the moves are an advance past the window before it, when there is
-# one, and that page's record; otherwise they are an advance past the last of them.
+# the answer's windows, oldest first, without crossing a non-final page. For that page, the
+# moves are an advance past the window before it, when there is one, and the page's record;
+# otherwise they are an advance past the last window.
 marker_action() {
 	printf '%s\n' "$1" "$2" | jq -rs '
 		.[1] as $passable | .[0]
 		| (reduce (.data.windows[]? | objects) as $window ({run: [], open: true};
-			if .open and ($window.window | IN($passable[])) then .run += [$window] else .open = false end)
+			if .open and ($window.window | IN($passable[])) then
+				.run += [$window] | .open = (($window.page | type) != "object" or $window.page.last != false)
+			else .open = false end)
 		| .run) as $run
 		| ($run | last) as $last
 		| if $last == null then empty
@@ -290,6 +321,7 @@ pass_listed_windows() {
 	if [ "$status" -eq 0 ]; then
 		result="$(window_result "$session_dir" "$pending")" || result='{"windows":[]}'
 		result="$(drop_missing_records "$result")" || result='{"windows":[]}'
+		result="$(first_dispositions "$result")" || result='{"windows":[]}'
 	fi
 	if ! write_dispositions windows "${session_dir##*/}" "$result"; then
 		echo "run-cycle: could not write the disposition ledger under $ledger_dir" >&2
