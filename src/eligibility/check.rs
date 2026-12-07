@@ -76,6 +76,19 @@ pub struct Row {
     pub notification_mail: bool,
 }
 
+impl Row {
+    /// The row of `record`, which the rule judged `report`, marked as GitHub's notification mail
+    /// when the rule judges it so.
+    #[must_use]
+    pub fn new(report: MessageReport, record: Record, eligibility: &Eligibility) -> Self {
+        Self {
+            notification_mail: eligibility.judges_as_notification_mail(&record),
+            report,
+            record,
+        }
+    }
+}
+
 /// How the check ended.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -481,11 +494,7 @@ pub fn check(
                 missing.get_or_insert(report.pointer);
                 continue;
             };
-            all.push(Row {
-                notification_mail: eligibility.judges_as_notification_mail(&record),
-                report,
-                record,
-            });
+            all.push(Row::new(report, record, &eligibility));
         }
     }
     if let Some(path) = rows_out {

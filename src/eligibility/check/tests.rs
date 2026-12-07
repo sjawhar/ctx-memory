@@ -5,8 +5,10 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use super::{judge, mentions_person, Check, Expectations, Outcome, RequestLine, Row};
+use crate::config::TreeConfig;
 use crate::eligibility::report::MessageReport;
-use crate::eligibility::{AuthorKind, People, Reason};
+use crate::eligibility::tests::MAIL_WITH_ITS_OWN_SCHEME;
+use crate::eligibility::{AuthorKind, Eligibility, People, Reason};
 use crate::record::Record;
 use crate::source::github::{RequestTo, RequestVerdict, Wait, Why};
 
@@ -92,6 +94,38 @@ fn a_notification_mail_is_judged_as_mail_whatever_its_scheme() -> Result<()> {
         ["kept workmail:aaaaaaaaaaaaaaaa as names-person"],
         "{report:?}"
     );
+    Ok(())
+}
+
+/// `check` builds each row with `Row::new`, which asks the rule whether it judges the record as
+/// GitHub's notification mail: under a Gmail source that names its own scheme the row is marked,
+/// and the same record under `gmail:`, which no Gmail rule covers in that tree, is not.
+#[test]
+fn a_row_is_marked_as_mail_under_the_scheme_the_rule_covers() -> Result<()> {
+    let config: TreeConfig = toml::from_str(MAIL_WITH_ITS_OWN_SCHEME)?;
+    let eligibility = Eligibility::configured(&config)?;
+    for (pointer, marked) in [
+        ("workmail:aaaaaaaaaaaaaaaa", true),
+        ("gmail:aaaaaaaaaaaaaaaa", false),
+    ] {
+        let Row {
+            mut report,
+            mut record,
+            ..
+        } = mail_row(
+            Some("example-reviewer[bot]"),
+            Some("mention; review_requested"),
+            "a review comment",
+            Reason::NamesPerson,
+        );
+        pointer.clone_into(&mut report.pointer);
+        pointer.clone_into(&mut record.pointer);
+        assert_eq!(
+            Row::new(report, record, &eligibility).notification_mail,
+            marked,
+            "{pointer}"
+        );
+    }
     Ok(())
 }
 

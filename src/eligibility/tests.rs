@@ -65,7 +65,7 @@ github_notification_rule = "eligible-only"
 "#;
 
 /// A tree whose Gmail source rules GitHub's notification mail under a scheme of its own.
-const MAIL_WITH_ITS_OWN_SCHEME: &str = r#"
+pub(super) const MAIL_WITH_ITS_OWN_SCHEME: &str = r#"
 version = 1
 id = "example"
 
