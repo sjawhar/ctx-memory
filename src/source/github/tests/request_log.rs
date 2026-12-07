@@ -309,8 +309,7 @@ fn unread_lines(fake: &FakeGithub) -> Vec<Unread> {
 }
 
 #[test]
-fn each_unread_reason_is_named_as_json_names_it_and_only_the_fact_budget_is_retried() -> Result<()>
-{
+fn each_unread_reason_is_named_as_json_names_it_and_only_a_spent_budget_is_retried() -> Result<()> {
     for reason in [
         UnreadReason::GraphqlBudget,
         UnreadReason::IncompleteFacts,
@@ -330,7 +329,10 @@ fn each_unread_reason_is_named_as_json_names_it_and_only_the_fact_budget_is_retr
         assert_eq!(serde_json::to_value(reason)?, json!(reason.name()));
         assert_eq!(
             reason.retryable(),
-            reason == UnreadReason::GraphqlBudget,
+            matches!(
+                reason,
+                UnreadReason::GraphqlBudget | UnreadReason::RestBudget
+            ),
             "{reason:?}"
         );
     }

@@ -70,6 +70,23 @@ pub struct Expectations {
 pub struct Row {
     pub report: MessageReport,
     pub record: Record,
+    /// Whether the rule judges the record as GitHub's notification mail
+    /// ([`Eligibility::judges_as_notification_mail`]), under whatever scheme its Gmail source
+    /// names.
+    pub notification_mail: bool,
+}
+
+impl Row {
+    /// The row of `record`, which the rule judged `report`, marked as GitHub's notification mail
+    /// when the rule judges it so.
+    #[must_use]
+    pub fn new(report: MessageReport, record: Record, eligibility: &Eligibility) -> Self {
+        Self {
+            notification_mail: eligibility.judges_as_notification_mail(&record),
+            report,
+            record,
+        }
+    }
 }
 
 /// How the check ended.
@@ -112,12 +129,12 @@ impl CheckReport {
 }
 
 /// Whether `text` names `person` as `@login`: an occurrence no `[a-z0-9_.-]` stands before and
-/// no `[a-z0-9-]` follows, compared without case. A second reading of the rule's own pattern, so
-/// a fault in that pattern shows here.
+/// no `[a-z0-9-]` follows, compared without regard to ASCII case alone, as GitHub's logins are
+/// ASCII. A second reading of the rule's own pattern, so a fault in that pattern shows here.
 #[must_use]
 pub fn mentions_person(text: &str, person: &str) -> bool {
-    let text = text.to_lowercase();
-    let needle = format!("@{}", person.to_lowercase());
+    let text = text.to_ascii_lowercase();
+    let needle = format!("@{}", person.to_ascii_lowercase());
     text.match_indices(&needle).any(|(start, _)| {
         let before = text.get(..start).and_then(|head| head.chars().next_back());
         let after = text
@@ -183,9 +200,14 @@ fn is_kept(row: &Row) -> bool {
     row.report.verdict == Decision::Kept
 }
 
-/// Who wrote `row`, by the record's author and the account kind it carries, whatever its
-/// label says: judged apart from the report's own answer.
+/// Who wrote `row`, judged apart from the report's own answer: for GitHub's notification mail
+/// the account its `X-GitHub-Sender` names, since its author is the mail's `From`; for any other
+/// row the record's author and the account kind it carries, whatever its label says.
 fn author_kind(row: &Row, people: &People) -> AuthorKind {
+    if row.notification_mail {
+        let sender = super::header(&row.record.raw, "X-GitHub-Sender").map(str::trim);
+        return people.kind(sender, None);
+    }
     let accounts: AccountsRaw = raw::read(&row.record.raw);
     people.kind(
         row.record.author.as_deref(),
@@ -201,6 +223,38 @@ fn automated(row: &Row, people: &People) -> bool {
     )
 }
 
+/// Whether `row` names the person: GitHub's notification mail by its text alone, as the rule
+/// reads it, since its Subject carries the issue's title and not words of the mail; any other
+/// row by its text or title.
+fn names_the_person(row: &Row, people: &People) -> bool {
+    mentions_person(&row.record.text, people.person())
+        || (!row.notification_mail
+            && row
+                .record
+                .title
+                .as_deref()
+                .is_some_and(|title| mentions_person(title, people.person())))
+}
+
+/// Whether `row`, kept, was kept for nothing that needs the person. GitHub's notification mail
+/// that no person sent is, unless its text names the person, whatever reason it was kept for:
+/// its `X-GitHub-Reason` lists the thread's reasons, so none of them vouches for this mail. Any
+/// other row a bot or an agent wrote is, unless it was kept for a reason that needs the person.
+fn kept_without_the_person(row: &Row, people: &People) -> bool {
+    if row.notification_mail {
+        author_kind(row, people) != AuthorKind::Person && !names_the_person(row, people)
+    } else {
+        automated(row, people)
+            && !matches!(
+                row.report.reason,
+                Reason::NamesPerson
+                    | Reason::Assigned
+                    | Reason::ReviewRequestByName
+                    | Reason::ReviewRequestReady
+            )
+    }
+}
+
 /// `no-commit-kept` and `bots-kept-only-for-the-person`.
 fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -211,15 +265,7 @@ fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
                 text: format!("kept {}", row.report.pointer),
             });
         }
-        if automated(row, people)
-            && !matches!(
-                row.report.reason,
-                Reason::NamesPerson
-                    | Reason::Assigned
-                    | Reason::ReviewRequestByName
-                    | Reason::ReviewRequestReady
-            )
-        {
+        if kept_without_the_person(row, people) {
             findings.push(Finding {
                 check: Check::BotsKeptOnlyForThePerson,
                 text: format!(
@@ -248,21 +294,16 @@ fn commit(row: &Row) -> bool {
         || row.report.label.as_deref() == Some("commit")
 }
 
-/// `mentions-kept`: every GitHub row a bot or an agent wrote that names the person is kept.
+/// `mentions-kept`: every GitHub row a bot or an agent wrote that names the person is kept, and
+/// so is GitHub's notification mail that names the person, whoever sent it.
 fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     rows.iter()
         .filter(|row| {
-            let mentioned = mentions_person(&row.record.text, people.person())
-                || row
-                    .record
-                    .title
-                    .as_deref()
-                    .is_some_and(|title| mentions_person(title, people.person()));
-            row.report.pointer.starts_with("github:")
-                && !commit(row)
-                && automated(row, people)
-                && mentioned
-                && !is_kept(row)
+            let judged = row.notification_mail
+                || (row.report.pointer.starts_with("github:")
+                    && !commit(row)
+                    && automated(row, people));
+            judged && names_the_person(row, people) && !is_kept(row)
         })
         .map(|row| Finding {
             check: Check::MentionsKept,
@@ -398,8 +439,14 @@ fn ready_exclusion(raw: &ReviewRequestRaw, person: &str) -> Option<&'static str>
     None
 }
 
+/// The rows by verdict, reason and author kind, the review-request lines by recipient, verdict
+/// and why, and the rows judged as GitHub's notification mail, 0 included, so the report says
+/// when the mail checks saw no mail.
 fn counts(rows: &[Row], requests: &[RequestLine]) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
+    let mut counts = BTreeMap::from([(
+        "rows notification-mail".to_owned(),
+        rows.iter().filter(|row| row.notification_mail).count(),
+    )]);
     let mut count = |key: String| *counts.entry(key).or_insert(0) += 1;
     for row in rows {
         count(format!("rows verdict {}", row.report.verdict.name()));
@@ -453,7 +500,7 @@ pub fn check(
                 missing.get_or_insert(report.pointer);
                 continue;
             };
-            all.push(Row { report, record });
+            all.push(Row::new(report, record, &eligibility));
         }
     }
     if let Some(path) = rows_out {
@@ -557,287 +604,4 @@ pub fn print_check(report: &CheckReport, out: &mut dyn Write) -> std::io::Result
 }
 
 #[cfg(test)]
-mod tests {
-    use anyhow::{Context as _, Result};
-    use chrono::{DateTime, Utc};
-    use serde_json::Value;
-
-    use super::{judge, mentions_person, Check, Expectations, Outcome, RequestLine, Row};
-    use crate::eligibility::report::MessageReport;
-    use crate::eligibility::{AuthorKind, People, Reason};
-    use crate::record::Record;
-    use crate::source::github::{RequestTo, RequestVerdict, Wait, Why};
-
-    fn row(pointer: &str, author: &str, text: &str, reason: Reason) -> Row {
-        let kind = if author.ends_with("[bot]") {
-            AuthorKind::Bot
-        } else {
-            AuthorKind::Person
-        };
-        Row {
-            report: MessageReport {
-                pointer: pointer.to_owned(),
-                ts: DateTime::<Utc>::UNIX_EPOCH,
-                verdict: reason.decision(),
-                reason,
-                author: Some(author.to_owned()),
-                author_kind: kind,
-                label: None,
-            },
-            record: Record {
-                pointer: pointer.to_owned(),
-                stream: String::new(),
-                ts: DateTime::<Utc>::UNIX_EPOCH,
-                label: None,
-                author: Some(author.to_owned()),
-                author_id: None,
-                thread: None,
-                title: None,
-                url: None,
-                text: text.to_owned(),
-                aliases: Vec::new(),
-                context: false,
-                raw: Value::Null,
-            },
-        }
-    }
-
-    fn people() -> Result<People> {
-        People::new("example-person", &[])
-    }
-
-    #[test]
-    fn mentions_person_takes_only_a_whole_login() {
-        assert!(mentions_person("@Example-Person, please", "example-person"));
-        assert!(mentions_person("(@example-person)", "example-person"));
-        for text in [
-            "@example-person-agent",
-            "x@example-person.com",
-            "example-person",
-        ] {
-            assert!(!mentions_person(text, "example-person"), "{text}");
-        }
-    }
-
-    #[test]
-    fn judge_finds_a_dropped_mention() -> Result<()> {
-        let rows = [
-            row(
-                "github:example-org/tasks#7/comment/11",
-                "ada",
-                "fine",
-                Reason::Person,
-            ),
-            row(
-                "github:example-org/tasks#7/comment/12",
-                "example-reviewer[bot]",
-                "@example-person please look",
-                Reason::Bot,
-            ),
-        ];
-        let report = judge(&rows, &people()?, &Expectations::default());
-        assert_eq!(report.outcome, Outcome::Failed);
-        assert!(report
-            .findings
-            .iter()
-            .any(|finding| finding.check == Check::MentionsKept
-                && finding.text == "dropped github:example-org/tasks#7/comment/12"));
-        Ok(())
-    }
-
-    #[test]
-    fn judge_finds_a_dropped_mention_by_an_agent() -> Result<()> {
-        let with_agents = People::new("example-person", &["*-agent".to_owned()])?;
-        let mut agent = row(
-            "github:example-org/tasks#7/comment/14",
-            "example-agent",
-            "@example-person please look",
-            Reason::Agent,
-        );
-        agent.report.author_kind = AuthorKind::Agent;
-        let report = judge(&[agent], &with_agents, &Expectations::default());
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.check == Check::MentionsKept
-                    && finding.text == "dropped github:example-org/tasks#7/comment/14"),
-            "{report:?}"
-        );
-        // Control: the same login with no agent pattern is a person, whose dropped mention is
-        // no concern of this check.
-        let person = row(
-            "github:example-org/tasks#7/comment/14",
-            "example-agent",
-            "@example-person please look",
-            Reason::Agent,
-        );
-        let report = judge(&[person], &people()?, &Expectations::default());
-        assert!(
-            report
-                .findings
-                .iter()
-                .all(|finding| finding.check != Check::MentionsKept),
-            "{report:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn judge_finds_a_ready_record_for_a_waiting_request() -> Result<()> {
-        let rows = [row(
-            "github:example-org/tasks#60/review-request/1796534880",
-            "example-implementer[bot]",
-            "Ready",
-            Reason::ReviewRequestReady,
-        )];
-        let expectations = Expectations {
-            requests: Some(vec![RequestLine {
-                item: "github:example-org/tasks#60".into(),
-                to: RequestTo::Person,
-                verdict: RequestVerdict::Waiting,
-                why: Why::Waiting(Wait::UnreviewedHead),
-                checks: Vec::new(),
-            }]),
-            ..Expectations::default()
-        };
-        let report = judge(&rows, &people()?, &expectations);
-        assert_eq!(report.outcome, Outcome::Failed);
-        assert!(report
-            .findings
-            .iter()
-            .any(|finding| finding.check == Check::RequestsNotStored));
-        Ok(())
-    }
-
-    #[test]
-    fn judge_is_unknown_with_no_rows() -> Result<()> {
-        let report = judge(&[], &people()?, &Expectations::default());
-        assert!(matches!(report.outcome, Outcome::Unknown(_)));
-        let rows = [row(
-            "github:example-org/tasks#7/comment/11",
-            "ada",
-            "fine",
-            Reason::Person,
-        )];
-        let empty_log = Expectations {
-            requests: Some(Vec::new()),
-            ..Expectations::default()
-        };
-        assert!(matches!(
-            judge(&rows, &people()?, &empty_log).outcome,
-            Outcome::Unknown(_)
-        ));
-        Ok(())
-    }
-    #[test]
-    fn a_kept_commit_is_detected_independently_of_the_classifiers_reason() -> Result<()> {
-        for pointer in [
-            "github:example-org/tasks@d56570d",
-            "github:example-org/tasks#7/comment/1",
-        ] {
-            let mut item = row(pointer, "ada", "change", Reason::Person);
-            if pointer.contains('#') {
-                item.record.label = Some("commit".to_owned());
-            }
-            let report = judge(&[item], &people()?, &Expectations::default());
-            assert!(
-                report
-                    .findings
-                    .iter()
-                    .any(|finding| finding.check == Check::NoCommitKept),
-                "{report:?}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_bot_commit_mention_is_not_a_message_that_must_be_kept() -> Result<()> {
-        let item = row(
-            "github:example-org/tasks@d56570d",
-            "example-reviewer[bot]",
-            "@example-person fix",
-            Reason::Commit,
-        );
-        assert_eq!(
-            judge(&[item], &people()?, &Expectations::default()).outcome,
-            Outcome::Passed
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_kept_bot_without_a_person_reason_fails_the_control() -> Result<()> {
-        let mut item = row(
-            "github:example-org/tasks#7/comment/1",
-            "example-reviewer[bot]",
-            "lint passed",
-            Reason::Person,
-        );
-        item.report.author_kind = AuthorKind::Person;
-        let report = judge(&[item], &people()?, &Expectations::default());
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.check == Check::BotsKeptOnlyForThePerson),
-            "{report:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn raw_team_and_unreviewed_ready_records_fail_without_request_logs() -> Result<()> {
-        let valid = serde_json::json!({
-            "kind":"ready","requested":"example-person","as_code_owner":true,
-            "code_owner_required":true,"head":"new",
-            "review_requests":[{"reviewer":"example-person","team":false,"as_code_owner":true}],
-            "reviews":[{"author":"example-reviewer[bot]","state":"APPROVED","commit":"new"}]
-        });
-        let mut team = valid.clone();
-        *team.get_mut("review_requests").context("requests")? =
-            serde_json::json!([{"reviewer":"research","team":true,"as_code_owner":true}]);
-        let mut old = valid.clone();
-        *old.pointer_mut("/reviews/0/commit")
-            .context("review commit")? = serde_json::json!("old");
-        let mut anonymous = valid.clone();
-        anonymous
-            .pointer_mut("/reviews/0")
-            .and_then(serde_json::Value::as_object_mut)
-            .context("anonymous review")?
-            .remove("author");
-        for (raw, expected) in [
-            (valid, None),
-            (team, Some("team-request")),
-            (old, Some("unreviewed-head")),
-            (anonymous, Some("unreviewed-head")),
-        ] {
-            let mut item = row(
-                "github:example-org/tasks#7/review-request/1",
-                "example-implementer[bot]",
-                "ready",
-                Reason::ReviewRequestReady,
-            );
-            item.record.raw = raw;
-            let report = judge(&[item], &people()?, &Expectations::default());
-            if let Some(expected) = expected {
-                assert!(
-                    report
-                        .findings
-                        .iter()
-                        .any(|finding| finding.check == Check::RequestsNotStored
-                            && finding.text.contains(expected)),
-                    "{report:?}"
-                );
-                let mut printed = Vec::new();
-                super::print_check(&report, &mut printed)?;
-                let printed = String::from_utf8(printed)?;
-                assert!(printed.contains(expected), "{printed}");
-            } else {
-                assert_eq!(report.outcome, Outcome::Passed, "{report:?}");
-            }
-        }
-        Ok(())
-    }
-}
+mod tests;
