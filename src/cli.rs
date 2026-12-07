@@ -1184,7 +1184,7 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
     let slack = slack_schemes(&context.config.sources)?;
     if !slack.is_empty() {
         let store = Store::load(data, context.state()?)?;
-        shown.serve(&Mentions::new(&store, slack))?;
+        shown.serve(&Mentions::new(&store, &context.config.sources)?)?;
     }
     // What is printed is also what a server answers with, so it is cut to one answer's size;
     // `omitted_messages` counts what the window's own delta.json lists beyond it.
