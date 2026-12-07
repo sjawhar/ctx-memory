@@ -702,7 +702,6 @@ fn github_context_links_cover_item_events_but_not_commits_or_other_schemes() {
 }
 
 #[test]
-#[ignore = "needs Store::load read_share from feat/fetch-index-kept"]
 fn local_thread_and_context_see_a_window_published_after_the_index_was_built() -> Result<()> {
     use serde_json::json;
     let (tree, request) = scoped_fixture("context-late-local-window")?;
