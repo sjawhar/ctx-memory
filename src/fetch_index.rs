@@ -211,13 +211,16 @@ impl FetchIndex {
             .with_context(|| format!("committing the fetch index of window {id}"))
     }
 
-    /// Writes the index back to the share whole, and returns the bytes written.
+    /// Writes the index back to the share whole, and returns the bytes written. Call it only
+    /// while this copy holds the writer's lease, as the fetch does just after its lease check.
     ///
-    /// The copy goes to a temporary file beside the kept index, named for this process and a
-    /// random value, is synced, and is renamed over the kept index, so a reader finds the old
-    /// kept index or the new one, never part of one. `before_publish` checks the writer's lease
-    /// after the copy and sync, immediately before the rename; a copy can outlast its lease.
-    /// The temporary file is removed on any failure, including a refused lease check.
+    /// It first removes the temporary copies earlier saves left in the index's directory
+    /// ([`remove_leftovers`]), so they never take the room its own copy needs. Its copy goes to
+    /// a temporary file beside the kept index, named for this process and a random value, is
+    /// synced, and is renamed over the kept index, so a reader finds the old kept index or the
+    /// new one, never part of one. `before_publish` checks the writer's lease after the copy
+    /// and sync, immediately before the rename; a copy can outlast its lease. The temporary file
+    /// is removed on any failure, including a refused lease check.
     ///
     /// # Errors
     ///
@@ -234,11 +237,15 @@ impl FetchIndex {
             .ok_or_else(|| anyhow!("{} has no parent directory", kept.display()))?;
         fs::create_dir_all(directory)
             .with_context(|| format!("creating {}", directory.display()))?;
-        let temporary = directory.join(format!(
-            "index.sqlite3.{}.{}.tmp",
-            std::process::id(),
-            nonce()
-        ));
+        // A copy that cannot be removed costs room on the share, not this save: it is said in
+        // one line, as the lease says a renewal that failed, and the next save tries again.
+        for failure in remove_leftovers(directory, |path| fs::remove_file(path)) {
+            eprintln!(
+                "ctx fetch: index leftover not removed: {}",
+                one_line(&failure)
+            );
+        }
+        let temporary = directory.join(temporary_name(std::process::id(), nonce()));
         let written = write_whole(&local, &temporary).and_then(|bytes| {
             before_publish()?;
             fs::rename(&temporary, &kept)
@@ -406,12 +413,81 @@ fn write_whole(from: &Path, to: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-/// Sixteen hexadecimal digits of a value drawn at random, so two copies that share a process
-/// id, as Cloud Run containers do, do not name the same temporary file.
-fn nonce() -> String {
+/// A value drawn at random, so two copies that share a process id, as Cloud Run containers do,
+/// do not name the same temporary file.
+fn nonce() -> u64 {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u32(std::process::id());
-    format!("{:016x}", hasher.finish())
+    hasher.finish()
+}
+
+/// The name of the temporary copy a save writes beside the kept index: the kept index's name,
+/// the process id, a [`nonce`] as sixteen lowercase hexadecimal digits, and `.tmp`.
+fn temporary_name(process: u32, nonce: u64) -> String {
+    format!("index.sqlite3.{process}.{nonce:016x}.tmp")
+}
+
+/// Whether `name` is one [`temporary_name`] makes: a decimal process id and sixteen lowercase
+/// hexadecimal digits between `index.sqlite3.` and `.tmp`.
+fn is_temporary_name(name: &str) -> bool {
+    name.strip_prefix("index.sqlite3.")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|middle| middle.split_once('.'))
+        .is_some_and(|(process, nonce)| {
+            !process.is_empty()
+                && process.bytes().all(|byte| byte.is_ascii_digit())
+                && nonce.len() == 16
+                && nonce
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Removes from `directory` every regular file named as a save names its temporary copy, with
+/// `remove`, and returns, one line each, why each it found could not be removed.
+///
+/// Such a file is a copy a save never renamed: it stopped while it wrote the copy or before
+/// its rename, as a fetch killed at its time limit does, or it lost its lease. The caller holds
+/// the writer's lease, so no save that may still rename is writing one: a save that lost its
+/// lease is refused before its rename, and if its copy is removed under it, its write or rename
+/// fails and it keeps nothing. A symbolic link or directory of such a name, and a file of any
+/// other name, is left alone; a name that is not UTF-8 is never one a save makes. A file that
+/// cannot be removed stays, and the next save tries again.
+fn remove_leftovers(
+    directory: &Path,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Vec<String> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => return vec![format!("listing {}: {error}", directory.display())],
+    };
+    let mut failed = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failed.push(format!("listing {}: {error}", directory.display()));
+                continue;
+            }
+        };
+        if !entry.file_name().to_str().is_some_and(is_temporary_name) {
+            continue;
+        }
+        let path = entry.path();
+        let removed = entry.file_type().and_then(|kind| {
+            if kind.is_file() {
+                remove(&path)
+            } else {
+                Ok(())
+            }
+        });
+        match removed {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => failed.push(format!("removing {}: {error}", path.display())),
+        }
+    }
+    failed
 }
 
 #[cfg(test)]
@@ -422,7 +498,7 @@ mod tests {
     use anyhow::{Context as _, Result};
     use chrono::{DateTime, TimeZone as _, Utc};
 
-    use super::{FetchIndex, Opened};
+    use super::{is_temporary_name, nonce, remove_leftovers, temporary_name, FetchIndex, Opened};
     use crate::config::{DataDir, StateDir};
     use crate::record::Record;
     use crate::windows::{Manifest, SourcedRecord, Status, Window};
@@ -548,6 +624,10 @@ mod tests {
     }
 
     const MESSAGE: &str = "slack:C0EXAMPLE01/1";
+
+    /// Names of temporary copies saves stopped before their rename left behind.
+    const LEFTOVER: &str = "index.sqlite3.4242.0123456789abcdef.tmp";
+    const SECOND_LEFTOVER: &str = "index.sqlite3.7.fedcba9876543210.tmp";
 
     #[test]
     fn unchanged_answers_by_the_newest_window_that_delivered_a_pointer_whatever_the_indexing_order(
@@ -801,6 +881,100 @@ mod tests {
         assert_eq!(std::fs::read(dirs.data.fetch_index())?, previous);
         assert_eq!(names(&directory)?, vec!["index.sqlite3"]);
         Ok(())
+    }
+
+    /// A save stopped while it wrote its copy or before its rename, as at a job's timeout,
+    /// leaves its temporary copy beside the kept index. The next save removes every such copy
+    /// before it writes its own, and nothing else: not a file of another name in the index's
+    /// directory, not a directory or symbolic link of that name, nor a file of that name
+    /// outside the index's directory.
+    #[test]
+    fn keep_removes_the_copies_killed_saves_left_and_nothing_else() -> Result<()> {
+        let dirs = Dirs::new("leftovers")?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "A")],
+        )?;
+        let directory = dirs.data.root().join("fetch-index");
+        std::fs::create_dir_all(&directory)?;
+        let unrelated = [
+            "notes.txt",
+            "index.sqlite3.backup",
+            "index.sqlite3.4242.tmp",
+            "other.sqlite3.4242.0123456789abcdef.tmp",
+        ];
+        for name in [LEFTOVER, SECOND_LEFTOVER].iter().chain(&unrelated) {
+            std::fs::write(directory.join(name), b"bytes")?;
+        }
+        let named_directory = "index.sqlite3.8.00000000000000aa.tmp";
+        std::fs::create_dir(directory.join(named_directory))?;
+        let outside = dirs.data.root().join(LEFTOVER);
+        std::fs::write(&outside, b"not in the index's directory")?;
+        let named_link = "index.sqlite3.9.00000000000000bb.tmp";
+        std::os::unix::fs::symlink(&outside, directory.join(named_link))?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+
+        index.keep(&dirs.data, || Ok(()))?;
+
+        let mut expected = unrelated.to_vec();
+        expected.extend(["index.sqlite3", named_directory, named_link]);
+        expected.sort_unstable();
+        assert_eq!(names(&directory)?, expected);
+        assert_eq!(
+            std::fs::read(&outside)?,
+            b"not in the index's directory",
+            "a file outside the index's directory, or a link's target, was changed"
+        );
+        Ok(())
+    }
+
+    /// A copy that cannot be removed is said, and the others are removed all the same: one
+    /// stuck file costs room on the share, never the save. The first copy the sweep reaches,
+    /// whichever the directory lists first, is the one that cannot be removed.
+    #[test]
+    fn a_copy_that_cannot_be_removed_is_said_and_the_rest_are_removed() -> Result<()> {
+        let dirs = Dirs::new("stuck-leftover")?;
+        let directory = dirs.data.root().join("fetch-index");
+        std::fs::create_dir_all(&directory)?;
+        let third = "index.sqlite3.12.00000000000000cc.tmp";
+        for name in [LEFTOVER, SECOND_LEFTOVER, third] {
+            std::fs::write(directory.join(name), b"bytes")?;
+        }
+
+        let mut stuck = None;
+        let failed = remove_leftovers(&directory, |path| {
+            if stuck.is_none() {
+                stuck = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            std::fs::remove_file(path)
+        });
+
+        let stuck = stuck.context("the sweep reached no copy")?;
+        assert_eq!(names(&directory)?, vec![stuck.clone()]);
+        assert!(
+            matches!(failed.as_slice(), [line] if line.starts_with("removing ") && line.contains(&stuck)),
+            "{failed:?}"
+        );
+        Ok(())
+    }
+
+    /// Every name a save gives its copy is one a later save removes, so a change to either
+    /// cannot leave a killed save's copy on the share for good.
+    #[test]
+    fn a_save_s_own_temporary_names_are_ones_a_later_save_removes() {
+        // The shortest and longest process ids, the nonces whose digits are all zero and all
+        // `f`, and one drawn as a save draws it.
+        for (process, random) in [(0, 0), (u32::MAX, u64::MAX), (std::process::id(), nonce())] {
+            let name = temporary_name(process, random);
+            assert!(is_temporary_name(&name), "{name}");
+        }
+        assert!(is_temporary_name(LEFTOVER));
     }
 
     #[test]
