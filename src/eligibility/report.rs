@@ -7,6 +7,7 @@
 //! of a window are exactly what pending lists of it, and a row's `ts` places it against a
 //! page's boundary as pending places it.
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -89,17 +90,29 @@ pub struct MessageReport {
     pub label: Option<String>,
 }
 
-/// The records of `window`, by pointer, read once for every reader of its rows.
+/// The records of `window`, by pointer, read once for every reader of its rows. A message's own
+/// record is kept over a context record of it, whichever the window holds first, as the rule
+/// reads the window when `ctx pending` asks it ([`Eligibility::dropped_in`]).
 ///
 /// # Errors
 ///
 /// Returns an error when the window's records cannot be read.
 pub fn window_records(window: &Window) -> Result<BTreeMap<String, Record>> {
-    Ok(window
-        .records()?
-        .into_iter()
-        .map(|sourced| (sourced.record.pointer.clone(), sourced.record))
-        .collect())
+    let mut records = BTreeMap::new();
+    for sourced in window.records()? {
+        let record = sourced.record;
+        match records.entry(record.pointer.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(record);
+            }
+            Entry::Occupied(mut slot) => {
+                if !record.context || slot.get().context {
+                    slot.insert(record);
+                }
+            }
+        }
+    }
+    Ok(records)
 }
 
 /// Each new message of `window`, oldest first, with the verdict `exclusion`, the tree's

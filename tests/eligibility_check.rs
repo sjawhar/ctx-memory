@@ -143,6 +143,60 @@ impl Fixture {
         Ok(path)
     }
 
+    /// The file `name` of the share's window.
+    fn window_file(&self, name: &str) -> PathBuf {
+        self.path("share/windows").join(WINDOW).join(name)
+    }
+
+    /// Rewrites the window's `records.jsonl` with `edit`, which gets its lines as JSON.
+    fn edit_records(&self, edit: impl FnOnce(&mut Vec<Value>) -> Result<()>) -> Result<()> {
+        let path = self.window_file("records.jsonl");
+        let mut records = fs::read_to_string(&path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<Value>, _>>()?;
+        edit(&mut records)?;
+        let text = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, text + "\n")?;
+        Ok(())
+    }
+
+    /// Lists `pointer` a second time in the window's delta, right after its first entry, as a
+    /// fetch that read the message twice wrote it.
+    fn list_twice(&self, pointer: &str) -> Result<()> {
+        let path = self.window_file("delta.json");
+        let mut delta: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let messages = delta
+            .get_mut("new_messages")
+            .and_then(Value::as_array_mut)
+            .context("the delta's messages")?;
+        let at = messages
+            .iter()
+            .position(|message| message["pointer"] == pointer)
+            .context("the delta lists the message")?;
+        let copy = messages.get(at).cloned().context("the message")?;
+        messages.insert(at + 1, copy);
+        fs::write(&path, delta.to_string())?;
+        Ok(())
+    }
+
+    /// `ctx` and `arguments` on the share itself.
+    fn ctx(&self, arguments: &[&str]) -> Result<Output> {
+        Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(self.path("tree"))
+            .args(arguments)
+            .env("CTX_DATA_DIR", self.path("share"))
+            .env("CTX_STATE_DIR", self.path("state"))
+            .env_remove("CTX_EXCLUDE")
+            .output()
+            .context("running ctx")
+    }
+
     /// `ctx eligible --from WINDOW --check` and `arguments` on the share itself.
     fn check(&self, arguments: &[&str]) -> Result<Output> {
         Command::new(env!("CARGO_BIN_EXE_ctx"))
@@ -699,6 +753,157 @@ fn a_delta_pointer_without_a_record_is_unknown_and_pending_refuses_it() -> Resul
         .contains(PERSON_COMMENT),
         "{pending:?}"
     );
+    Ok(())
+}
+
+/// Whether `record`, a line of the window's `records.jsonl`, is the record of `pointer`.
+fn is_record_of(record: &Value, pointer: &str) -> bool {
+    record.pointer("/record/pointer").and_then(Value::as_str) == Some(pointer)
+}
+
+/// `record` as a context record: one a fetch wrote for a reply's sake, which is no new message.
+fn as_context(record: &mut Value) -> Result<()> {
+    record
+        .get_mut("record")
+        .and_then(Value::as_object_mut)
+        .context("a record line")?
+        .insert("context".to_owned(), json!(true));
+    Ok(())
+}
+
+/// The rows `--rows` wrote for `pointer`, as `(verdict, reason)`.
+fn rows_of(rows: &Path, pointer: &str) -> Result<Vec<(String, String)>> {
+    let mut found = Vec::new();
+    for line in fs::read_to_string(rows)?.lines() {
+        let row: Value = serde_json::from_str(line)?;
+        if row.get("pointer").and_then(Value::as_str) == Some(pointer) {
+            let text = |field: &str| {
+                row.get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            found.push((text("verdict"), text("reason")));
+        }
+    }
+    Ok(found)
+}
+
+/// A fetch that read one comment twice, because its issue changed while the fetch paged through
+/// GitHub's feed, wrote it as two records and two entries of the window's delta. The check judges
+/// it once, as every other reader of the window counts it, so the rule's drop of the bot's
+/// comment is judged rather than reported unknown.
+#[test]
+fn a_dropped_message_the_window_holds_twice_is_judged_once() -> Result<()> {
+    let fixture = Fixture::new("twice-dropped", false)?;
+    fixture.edit_records(|records| {
+        let copy = records
+            .iter()
+            .find(|record| is_record_of(record, PLAIN_BOT_COMMENT))
+            .cloned()
+            .context("the bot's record")?;
+        records.push(copy);
+        Ok(())
+    })?;
+    fixture.list_twice(PLAIN_BOT_COMMENT)?;
+    let rows = fixture.path("rows.jsonl");
+    let output = fixture.check(&["--rows", &rows.display().to_string()])?;
+    let printed = stdout(&output);
+
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    assert!(!printed.contains("UNKNOWN"), "{printed}");
+    assert_eq!(
+        rows_of(&rows, PLAIN_BOT_COMMENT)?,
+        vec![("dropped".to_owned(), "bot".to_owned())]
+    );
+    Ok(())
+}
+
+/// The controls of [`a_dropped_message_the_window_holds_twice_is_judged_once`]: a message the
+/// delta lists, once or twice, that the window holds no record of, or only a context record of,
+/// is still unknown to the check, and `ctx pending` still refuses the window.
+#[test]
+fn a_message_without_its_own_record_stays_unknown_however_often_the_delta_lists_it() -> Result<()> {
+    for context_only in [false, true] {
+        for twice in [false, true] {
+            let case = format!("context only: {context_only}, listed twice: {twice}");
+            let fixture = Fixture::new("unknown-controls", false)?;
+            fixture.edit_records(|records| {
+                if context_only {
+                    as_context(
+                        records
+                            .iter_mut()
+                            .find(|record| is_record_of(record, PERSON_COMMENT))
+                            .context("the person's record")?,
+                    )
+                } else {
+                    records.retain(|record| !is_record_of(record, PERSON_COMMENT));
+                    Ok(())
+                }
+            })?;
+            if twice {
+                fixture.list_twice(PERSON_COMMENT)?;
+            }
+            let checked = fixture.check(&[])?;
+            let pending = fixture.ctx(&["pending"])?;
+
+            assert_eq!(
+                checked.status.code(),
+                Some(1),
+                "{case}: {}",
+                stdout(&checked)
+            );
+            assert!(
+                stdout(&checked)
+                    .starts_with(&format!("UNKNOWN: no source record for {PERSON_COMMENT}")),
+                "{case}: {}",
+                stdout(&checked)
+            );
+            let refusal = String::from_utf8_lossy(&pending.stderr);
+            assert_eq!(pending.status.code(), Some(2), "{case}: {refusal}");
+            assert!(
+                refusal.contains(&format!(
+                    "UNKNOWN: window {WINDOW} has no source record for {PERSON_COMMENT}"
+                )),
+                "{case}: {refusal}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A window can hold a message's own record beside a context record of it, which a reply of the
+/// same fetch carried it as. The check judges the message by its own record, whichever comes
+/// first, as `ctx pending` does.
+#[test]
+fn the_check_judges_a_message_by_its_own_record_beside_a_context_copy() -> Result<()> {
+    for context_first in [false, true] {
+        let fixture = Fixture::new("context-copy", false)?;
+        fixture.edit_records(|records| {
+            let at = records
+                .iter()
+                .position(|record| is_record_of(record, PERSON_COMMENT))
+                .context("the person's record")?;
+            let mut copy = records.get(at).cloned().context("the person's record")?;
+            as_context(&mut copy)?;
+            records.insert(if context_first { at } else { at + 1 }, copy);
+            Ok(())
+        })?;
+        let rows = fixture.path("rows.jsonl");
+        let output = fixture.check(&["--rows", &rows.display().to_string()])?;
+        let printed = stdout(&output);
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "context first: {context_first}: {printed}"
+        );
+        assert_eq!(
+            rows_of(&rows, PERSON_COMMENT)?,
+            vec![("kept".to_owned(), "person".to_owned())],
+            "context first: {context_first}"
+        );
+    }
     Ok(())
 }
 

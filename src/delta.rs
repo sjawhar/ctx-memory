@@ -208,6 +208,18 @@ impl Delta {
         self.unreviewed.retain(|flag| !flag.replies.is_empty());
     }
 
+    /// Keeps the first entry of each message the delta lists, and of each reply an open flag
+    /// lists, in their order. A fetch that read one message twice, as the GitHub source read the
+    /// comments of an issue its feed listed twice, wrote both copies, and every reader of a
+    /// window counts its messages by pointer: the pages `ctx pending` cuts, the marker, the
+    /// eligibility rule and `ctx eligible` alike.
+    fn once_each(&mut self) {
+        first_of_each(&mut self.new_messages, |message| &message.pointer);
+        for flag in &mut self.unreviewed {
+            first_of_each(&mut flag.replies, |reply| &reply.pointer);
+        }
+    }
+
     /// The bytes this delta takes in a remote answer: printed the way `--json` prints it
     /// ([`output::write_json`]), and then escaped again into the JSON string the server answers
     /// with, where each `"` and `\` gains a backslash.
@@ -1130,7 +1142,8 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
 /// Reads one window's durable delta, if it has been written, without the messages `exclusion`
 /// names or `eligibility` refuses, for an answer that hands its messages to an agent
 /// (`ctx pending`, `ctx delta`). A window fetched before either existed is read this way, so
-/// its files are never rewritten.
+/// its files are never rewritten. A message the file lists more than once, as a fetch that read
+/// it twice wrote it, is read once, at its first entry.
 ///
 /// A message whose pointer is longer than [`MAX_POINTER_BYTES`], which only a delta written
 /// before sources were held to it can carry, is refused rather than left out: an answer
@@ -1193,7 +1206,8 @@ pub fn read_required(
     })
 }
 
-/// Reads one window's durable delta, if it has been written, as the file holds it.
+/// Reads one window's durable delta, if it has been written, as the file holds it, each message
+/// once ([`Delta::once_each`]).
 fn read_file(window: &Window) -> Result<Option<Delta>> {
     let path = window.dir.join("delta.json");
     let bytes = match fs::read(&path) {
@@ -1201,7 +1215,7 @@ fn read_file(window: &Window) -> Result<Option<Delta>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    let delta: Delta =
+    let mut delta: Delta =
         serde_json::from_slice(&bytes).with_context(|| format!("decoding {}", path.display()))?;
     if delta.version != 1 {
         bail!(
@@ -1210,7 +1224,21 @@ fn read_file(window: &Window) -> Result<Option<Delta>> {
             delta.version
         );
     }
+    delta.once_each();
     Ok(Some(delta))
+}
+
+/// Keeps the first of the `items` that `pointer` names alike, in their order.
+fn first_of_each<T>(items: &mut Vec<T>, pointer: impl Fn(&T) -> &str) {
+    let each_once = {
+        let mut seen = BTreeSet::new();
+        items.iter().all(|item| seen.insert(pointer(item)))
+    };
+    if each_once {
+        return;
+    }
+    let mut kept = BTreeSet::new();
+    items.retain(|item| kept.insert(pointer(item).to_owned()));
 }
 
 /// Combines the deltas of consecutive windows, oldest first, into one delta.
