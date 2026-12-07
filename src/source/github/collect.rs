@@ -1,5 +1,6 @@
 //! GitHub repository collection and request governance.
 
+use std::borrow::Borrow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -95,7 +96,8 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     // It stops early when the budget is no more than its open issues' own follow-ups will cost,
     // so a feed longer than the budget still leaves the run issues it can finish. GitHub pages
     // it by key (see `issues_url`), so following its next link skips nothing that changes
-    // meanwhile; an issue that does is listed again, and `finishable` keeps it once.
+    // meanwhile; an issue that does is listed again, and the reserve and the issues the run
+    // finishes both take it once, at its newest copy (`open_issues`).
     let reserve = |items: &[Value]| feed_reserve(items, &position);
     let (listed, feed_stop) = if exclusion.covers(&format!("{stream}#")) {
         (Vec::new(), None)
@@ -247,18 +249,15 @@ fn feed_key(item: &Value) -> Option<FeedKey> {
 }
 
 /// What the issues listed so far still cost in follow-ups, counting only those the run may
-/// finish, and nothing while those all share one second.
+/// finish, each once ([`open_issues`]), and nothing while those all share one second.
 ///
 /// The feed stops listing once the budget left is no more than this. While every open issue
 /// listed changed in the same second, that second may go on in the next page, and the run
 /// could finish none of it (see `finishable`), so the feed lists on until a later second or
-/// the end of the listing appears.
+/// the end of the listing appears. An issue the feed listed twice is one issue, in the second
+/// of its newest copy, as the run finishes it.
 fn feed_reserve(items: &[Value], position: &Position) -> u32 {
-    let open: Vec<(FeedKey, &Value)> = items
-        .iter()
-        .filter_map(|item| feed_key(item).map(|key| (key, item)))
-        .filter(|(key, _)| position.open(*key))
-        .collect();
+    let open = open_issues(items, position);
     let first = open.iter().map(|((time, _), _)| *time).min();
     let last = open.iter().map(|((time, _), _)| *time).max();
     if first == last {
@@ -267,23 +266,21 @@ fn feed_reserve(items: &[Value], position: &Position) -> u32 {
     follow_up_cost(open.into_iter().map(|(_, item)| item))
 }
 
-/// The listed issues this run may finish, in the order it finishes them, each once.
+/// The listed issues the run has still to finish, each once, with its newest copy's key, by
+/// number.
 ///
 /// GitHub's feed lists an issue again when the issue changes while the run reads the feed: it
-/// pages by key, so the changed issue moves to the end. Each issue is kept once, as its newest
-/// copy names it, so its follow-ups are read and stored once, and it is finished at the place
-/// that copy's key gives it.
-///
-/// It drops the issues an earlier run finished (up to the cursor's position) and, when the
-/// listing stopped early, the issues of the last second it reached, which may go on in a page
-/// not read. The rest is ordered by `updated_at` and then by number, the order a position names,
-/// so a run that stops can say exactly which issues it finished. GitHub's own order within a
-/// second is not documented (on 2026-10-28 it was by descending id), and nothing here relies on
-/// it: every issue of a second the run finishes from is listed before the run sorts them.
-fn finishable(listed: Vec<Value>, position: &Position, cut_short: bool) -> Vec<Value> {
-    let mut newest: BTreeMap<u64, (FeedKey, Value)> = BTreeMap::new();
-    for item in listed {
-        let Some(key) = feed_key(&item).filter(|key| position.open(*key)) else {
+/// pages by key, so the changed issue moves to the end. The run follows it once, at the place
+/// its newest copy's key gives it, so the reserve the feed keeps ([`feed_reserve`]) and the
+/// issues the run finishes ([`finishable`]) both count it once, there. An issue an earlier run
+/// finished (up to the cursor's position) is left out.
+fn open_issues<T: Borrow<Value>>(
+    items: impl IntoIterator<Item = T>,
+    position: &Position,
+) -> Vec<(FeedKey, T)> {
+    let mut newest: BTreeMap<u64, (FeedKey, T)> = BTreeMap::new();
+    for item in items {
+        let Some(key) = feed_key(item.borrow()).filter(|key| position.open(*key)) else {
             continue;
         };
         match newest.entry(key.1) {
@@ -297,7 +294,20 @@ fn finishable(listed: Vec<Value>, position: &Position, cut_short: bool) -> Vec<V
             }
         }
     }
-    let mut open: Vec<(FeedKey, Value)> = newest.into_values().collect();
+    newest.into_values().collect()
+}
+
+/// The listed issues this run may finish, in the order it finishes them, each once
+/// ([`open_issues`]).
+///
+/// When the listing stopped early, it drops the issues of the last second the listing reached,
+/// which may go on in a page not read. The rest is ordered by `updated_at` and then by number,
+/// the order a position names, so a run that stops can say exactly which issues it finished.
+/// GitHub's own order within a second is not documented (on 2026-10-28 it was by descending
+/// id), and nothing here relies on it: every issue of a second the run finishes from is listed
+/// before the run sorts them.
+fn finishable(listed: Vec<Value>, position: &Position, cut_short: bool) -> Vec<Value> {
+    let mut open = open_issues(listed, position);
     if cut_short {
         if let Some(last) = open.iter().map(|((time, _), _)| *time).max() {
             open.retain(|((time, _), _)| *time < last);

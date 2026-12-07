@@ -343,6 +343,65 @@ fn a_run_stopped_after_a_twice_listed_issue_resumes_after_the_newest_key_it_fini
     Ok(())
 }
 
+/// The feed lists issue 1, then issue 1 again on its second page, changed after the window
+/// ended while the run read the first, then issue 2 on a third page. The reserve the feed keeps
+/// for the issues it listed counts issue 1 once, as the run follows it once: one issue, in one
+/// second, costs no reserve, so the feed reads its third page, and a run with one request left
+/// after that follows issue 1 and stores its comment. Counted twice, the two copies made the
+/// feed stop after its second page, and the run then left issue 1's newest copy out with the
+/// last second the feed reached and finished nothing, at either budget.
+#[test]
+fn a_twice_listed_issue_is_reserved_once_under_a_tight_budget() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    let feed = issues_url(&base, &subject, SINCE);
+    let comments_of_1 = issue_comments_url(&base, &subject, 1);
+    let mut observed = Vec::new();
+    for budget in [3, 4] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        let mut first = page(vec![issue(1, "2026-10-25T10:00:00Z")]);
+        first.next = Some("page-2".to_owned());
+        fake.page(&feed, first);
+        let mut second = page(vec![issue(1, "2026-10-27T00:05:00Z")]);
+        second.next = Some("page-3".to_owned());
+        fake.page("page-2", second);
+        fake.page("page-3", page(vec![issue(2, "2026-10-27T00:06:00Z")]));
+        fake.page(
+            &comments_of_1,
+            page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+        );
+        fake.page(&issue_comments_url(&base, &subject, 2), page(Vec::new()));
+
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+        let outcome = run(&fake, &request, &config(vec![1], budget, 2000))?;
+        // (budget, requests sent, records stored, cursor)
+        observed.push((
+            budget,
+            fake.get_log.borrow().clone(),
+            pointers(&outcome),
+            cursor_of(&outcome, &stream_id(&subject))?,
+        ));
+    }
+
+    let pages = vec![feed, "page-2".to_owned(), "page-3".to_owned()];
+    assert_eq!(
+        observed,
+        vec![
+            (3, pages.clone(), BTreeSet::new(), Some(CURSOR.to_owned())),
+            (
+                4,
+                [pages, vec![comments_of_1]].concat(),
+                BTreeSet::from(["github:example-org/example-repo#1/comment/9001".to_owned()]),
+                Some(CURSOR.to_owned())
+            ),
+        ]
+    );
+    Ok(())
+}
+
 /// A page sent three times, because the first two tries got no answer, costs three requests of
 /// the budget: GitHub may have counted each one.
 #[test]
