@@ -417,6 +417,88 @@ fn a_kept_index_that_lacks_a_window_catches_it_up_and_still_dedupes() -> Result<
     Ok(())
 }
 
+/// The next fetch keeps the index when the window it read is left alone. When that window was
+/// removed, its records rewritten, or its records file given the mode it already had, which
+/// moves the file's change time, the fetch reads every window again and says why in its index
+/// line, so an operator who sees a slow run sees the cause.
+#[test]
+fn a_removed_or_changed_indexed_window_makes_the_next_fetch_say_it_rebuilt() -> Result<()> {
+    let root = scratch("index-window-changed")?;
+    let tree = tree(&root)?;
+    let mut said = Vec::new();
+    for case in ["untouched", "removed", "rewritten", "chmod"] {
+        let data = root.join(case).join("data");
+        let first = shared_fetch(
+            &tree,
+            &root.join(case).join("first"),
+            &data,
+            "2026-10-25T18:00:00Z",
+            &[],
+        )?;
+        let window = data.join("windows").join(window_id(&first)?);
+        let records = window.join("records.jsonl");
+        match case {
+            "removed" => fs::remove_dir_all(&window)?,
+            "rewritten" => {
+                let text = fs::read_to_string(&records)?;
+                let kept = text.lines().next().context("the window holds no record")?;
+                assert!(
+                    text.lines().count() > 1,
+                    "the window holds one record: {text}"
+                );
+                fs::write(&records, format!("{kept}\n"))?;
+            }
+            "chmod" => {
+                // The change time moves only when the file system's clock ticks: every few
+                // milliseconds on Linux, every second on some file systems.
+                use std::os::unix::fs::MetadataExt as _;
+                let changed = |metadata: &fs::Metadata| (metadata.ctime(), metadata.ctime_nsec());
+                let before = changed(&fs::metadata(&records)?);
+                let mut tries = 0;
+                while changed(&fs::metadata(&records)?) == before {
+                    if tries == 300 {
+                        bail!(
+                            "a chmod did not move the change time of {}",
+                            records.display()
+                        );
+                    }
+                    tries += 1;
+                    thread::sleep(Duration::from_millis(10));
+                    fs::set_permissions(&records, fs::metadata(&records)?.permissions())?;
+                }
+            }
+            _ => {}
+        }
+        let second = shared_fetch(
+            &tree,
+            &root.join(case).join("second"),
+            &data,
+            "2026-10-25T19:00:00Z",
+            &[],
+        )?;
+        let line = fetch_lines(&second)
+            .into_iter()
+            .find(|line| line.starts_with("ctx fetch: index: "))
+            .unwrap_or_default();
+        said.push((case, line));
+    }
+    remove_scratch(&root)?;
+
+    let rebuilt = "ctx fetch: index: rebuilt (indexed window removed or changed)";
+    for (case, line) in &said {
+        let expected = match *case {
+            "untouched" => {
+                line.starts_with("ctx fetch: index: kept, ")
+                    && line.ends_with(" bytes, 0 window(s) caught up")
+            }
+            "removed" => *line == format!("{rebuilt}, 0 window(s) caught up"),
+            _ => *line == format!("{rebuilt}, 1 window(s) caught up"),
+        };
+        assert!(expected, "{case}: {line}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_failed_index_write_back_still_publishes_and_a_fresh_fetch_catches_up() -> Result<()> {
     let root = scratch("index-write-failed")?;

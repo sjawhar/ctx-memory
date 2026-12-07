@@ -188,15 +188,26 @@ fn open_index(data: &DataDir, state: &StateDir) -> Result<FetchIndex> {
 /// lease, and says in one line whether it did. A run whose index was not kept costs the next
 /// run the reading of the windows the kept index lacks, and nothing else, so it fails nothing.
 fn keep_index(index: FetchIndex, data: &DataDir, lease: Option<&Lease>) {
-    match check_lease(lease, "keeping the fetch index")
-        .and_then(|()| index.keep(data, || check_lease(lease, "publishing the fetch index")))
-    {
+    match keep_under(index, data, |before| check_lease(lease, before)) {
         Ok(bytes) => eprintln!("ctx fetch: index kept: {bytes} bytes"),
         Err(error) => eprintln!(
             "ctx fetch: index not kept: {}",
             one_line(&format!("{error:#}"))
         ),
     }
+}
+
+/// Writes the fetch index back to the share, asking `may_write` whether this copy may still
+/// write before it touches the share, where it first removes the copies earlier saves left,
+/// and again once its own copy is written, immediately before the rename that publishes it: a
+/// copy can outlast the lease. A refusal at either leaves the share's index as it was.
+fn keep_under(
+    index: FetchIndex,
+    data: &DataDir,
+    mut may_write: impl FnMut(&str) -> Result<()>,
+) -> Result<u64> {
+    may_write("keeping the fetch index")?;
+    index.keep(data, || may_write("publishing the fetch index"))
 }
 
 /// A window this process published: its manifest and its delta.
