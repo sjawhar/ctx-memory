@@ -69,11 +69,13 @@ impl UnreadReason {
         }
     }
 
-    /// Whether the next fetch reads the facts by itself, so fetching again is worth it: only
-    /// a spent fact budget, which the next run's budget goes on from.
+    /// Whether the next fetch reads the facts by itself, so fetching again is worth it: only a
+    /// spent budget, of GraphQL fact queries or of REST requests, which the next run's budget
+    /// goes on from. A rate limit (`RestRateLimit`, `RestThrottled`) waits on GitHub's reset, not
+    /// on the next run.
     #[must_use]
     pub const fn retryable(self) -> bool {
-        matches!(self, Self::GraphqlBudget)
+        matches!(self, Self::GraphqlBudget | Self::RestBudget)
     }
 }
 

@@ -658,21 +658,22 @@ fn gmail_thread_resolution_works_without_a_slack_token_and_orders_messages() -> 
 }
 
 /// `gmail_message` as GitHub's notification mail: why GitHub sent it, and who acted.
-fn github_mail(id: &str, reason: &str) -> Value {
+fn github_mail(id: &str, reason: &str, sender: &str) -> Value {
     let mut message = gmail_message(id, "1792944000000");
     if let Some(headers) = message
         .pointer_mut("/payload/headers")
         .and_then(Value::as_array_mut)
     {
         headers.push(json!({"name": "X-GitHub-Reason", "value": reason}));
-        headers.push(json!({"name": "X-GitHub-Sender", "value": "ada"}));
+        headers.push(json!({"name": "X-GitHub-Sender", "value": sender}));
     }
     message
 }
 
 /// With `github_notification_rule = "eligible-only"`, `ctx fetch` stores GitHub's notification
-/// mail only when it names or needs the GitHub source's person. Control: without the key the
-/// same fetch stores both mails.
+/// mail only when it names or needs the GitHub source's person, or a person wrote on a thread
+/// the person is in, whether the thread lists one reason or several; a bot's mail on that thread
+/// is not stored. Control: without the key the same fetch stores every mail.
 #[test]
 fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Result<()> {
     let _environment = environment_lock();
@@ -686,16 +687,34 @@ fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Resul
                 json!({"emailAddress": "ada@example.com", "historyId": "4242"}),
             ),
             (
+                "/gmail/v1/users/me/messages/aaaaaaaaaaaaaaaa",
+                github_mail("aaaaaaaaaaaaaaaa", "author", "ada"),
+            ),
+            (
+                "/gmail/v1/users/me/messages/bbbbbbbbbbbbbbbb",
+                github_mail("bbbbbbbbbbbbbbbb", "author", "example-implementer[bot]"),
+            ),
+            (
+                "/gmail/v1/users/me/messages/dddddddddddddddd",
+                github_mail("dddddddddddddddd", "comment; author", "ada"),
+            ),
+            (
                 "/gmail/v1/users/me/messages/eeeeeeeeeeeeeeee",
-                github_mail("eeeeeeeeeeeeeeee", "mention"),
+                github_mail("eeeeeeeeeeeeeeee", "mention", "ada"),
             ),
             (
                 "/gmail/v1/users/me/messages/ffffffffffffffff",
-                github_mail("ffffffffffffffff", "subscribed"),
+                github_mail("ffffffffffffffff", "subscribed", "ada"),
             ),
             (
                 "/gmail/v1/users/me/messages",
-                json!({"messages": [{"id": "eeeeeeeeeeeeeeee"}, {"id": "ffffffffffffffff"}]}),
+                json!({"messages": [
+                    {"id": "aaaaaaaaaaaaaaaa"},
+                    {"id": "bbbbbbbbbbbbbbbb"},
+                    {"id": "dddddddddddddddd"},
+                    {"id": "eeeeeeeeeeeeeeee"},
+                    {"id": "ffffffffffffffff"}
+                ]}),
             ),
         ])?;
         let tree = root.join("tree");
@@ -732,9 +751,16 @@ fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Resul
             String::from_utf8_lossy(&output.stderr)
         );
         let expected = if ruled {
-            vec!["gmail:eeeeeeeeeeeeeeee".to_owned()]
+            vec![
+                "gmail:aaaaaaaaaaaaaaaa".to_owned(),
+                "gmail:dddddddddddddddd".to_owned(),
+                "gmail:eeeeeeeeeeeeeeee".to_owned(),
+            ]
         } else {
             vec![
+                "gmail:aaaaaaaaaaaaaaaa".to_owned(),
+                "gmail:bbbbbbbbbbbbbbbb".to_owned(),
+                "gmail:dddddddddddddddd".to_owned(),
                 "gmail:eeeeeeeeeeeeeeee".to_owned(),
                 "gmail:ffffffffffffffff".to_owned(),
             ]

@@ -1,6 +1,8 @@
 //! The driver's fill through the real `ctx fetch` against a fake GitHub, and the fill's reading
 //! of the facts-unread lines.
 
+use ctx_memory::source::github::UnreadReason;
+
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -39,10 +41,10 @@ impl FillFacts {
 }
 
 /// The head of every pull request a real fill reads.
-const FILL_HEAD: &str = "1111111111111111111111111111111111111111";
+pub(super) const FILL_HEAD: &str = "1111111111111111111111111111111111111111";
 
 /// The head GitHub answers for a pull request at `oid`, whose one check, `check`, passed.
-fn fill_head(oid: &str, check: &str, at: &str) -> Value {
+pub(super) fn fill_head(oid: &str, check: &str, at: &str) -> Value {
     let page = json!({"hasNextPage": false, "hasPreviousPage": false});
     json!({
         "headRefOid": oid,
@@ -324,27 +326,64 @@ fn the_real_cli_incomplete_item_leaves_counted_unread_facts_and_fails_the_driver
     Ok(())
 }
 
+/// A stopped REST feed, whose item count is unknown, never passes. A spent request budget is
+/// fetched again and is unknown once `--fill-runs` is reached; a rate limit is unknown at once.
 #[test]
 fn an_exhausted_rest_feed_budget_cannot_pass_with_an_unknown_item_count() -> Result<()> {
-    let fixture = Fixture::new("rest-feed-gap", true)?;
-    let calls = fixture.path("calls.log");
-    let fake = fake_ctx(
-        &fixture.root,
-        &calls,
-        &format!(
-            "echo 'warning: source github stream github:example-org/tasks: github:example-org/tasks: the run'\"'\"'s request budget ran out; the next fetch continues from the issues after #42'; echo '{}' >&2; echo '{REQUEST_LINE}' >&2",
-            unread_line(Some("github:example-org/tasks"), "rest-budget", None, false)
+    for (reason, warning, fetches, header) in [
+        (
+            UnreadReason::RestBudget,
+            "the run'\"'\"'s request budget ran out; the next fetch continues from the issues after #42",
+            2,
+            "UNKNOWN: the fill run limit was reached with GitHub facts unread",
         ),
-    )?;
-    let output = fixture.driver(&fake, &["--fill-runs", "1"], None)?;
-    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
-    let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
-    assert!(report.starts_with("UNKNOWN:"), "{report}");
-    assert!(
-        report.contains("item count unknown; reason=rest-budget"),
-        "{report}"
-    );
-    assert!(!fixture.path("out/rows.jsonl").exists());
+        (
+            UnreadReason::RestRateLimit,
+            "GitHub'\"'\"'s remaining rate limit is low; its cursor is held for the next fetch",
+            1,
+            "UNKNOWN: GitHub left facts unread",
+        ),
+    ] {
+        let name = reason.name();
+        let fixture = Fixture::new("rest-feed-gap", true)?;
+        let calls = fixture.path("calls.log");
+        let fake = fake_ctx(
+            &fixture.root,
+            &calls,
+            &format!(
+                "echo 'warning: source github stream github:example-org/tasks: github:example-org/tasks: {warning}'; echo '{}' >&2; echo '{REQUEST_LINE}' >&2",
+                unread_line(
+                    Some("github:example-org/tasks"),
+                    name,
+                    None,
+                    reason.retryable()
+                )
+            ),
+        )?;
+        let output = fixture.driver(&fake, &["--fill-runs", "2"], None)?;
+        assert_eq!(output.status.code(), Some(1), "{name}: {}", stdout(&output));
+        let report = std::fs::read_to_string(fixture.path("out/report.txt"))?;
+        assert!(
+            report.starts_with(&format!("{header}\n")),
+            "{name}: {report}"
+        );
+        assert!(
+            report.lines().any(|line| line
+                == format!("github:example-org/tasks: item count unknown; reason={name}")),
+            "{name}: {report}"
+        );
+        let calls = logged(&calls)?;
+        assert_eq!(
+            calls.iter().filter(|call| call.contains(" fetch ")).count(),
+            fetches,
+            "{name}: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call.contains(" eligible ")),
+            "{name}: {calls:?}"
+        );
+        assert!(!fixture.path("out/rows.jsonl").exists(), "{name}");
+    }
     Ok(())
 }
 

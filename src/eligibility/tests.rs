@@ -64,6 +64,23 @@ kind = "gmail"
 github_notification_rule = "eligible-only"
 "#;
 
+/// A tree whose Gmail source rules GitHub's notification mail under a scheme of its own.
+pub(super) const MAIL_WITH_ITS_OWN_SCHEME: &str = r#"
+version = 1
+id = "example"
+
+[[sources]]
+id = "github"
+kind = "github"
+person_login = "example-person"
+
+[[sources]]
+id = "mail"
+kind = "gmail"
+scheme = "workmail"
+github_notification_rule = "eligible-only"
+"#;
+
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
 fn tree_config(text: &str) -> Result<TreeConfig> {
@@ -372,24 +389,35 @@ fn a_record_stored_before_raw_facts_is_judged_by_login_and_text() -> Result<()> 
     Ok(())
 }
 
+/// GitHub's notification mail whose `X-GitHub-Reason` is `reasons`, with `sender` the account
+/// that acted.
+fn mail(reasons: &str, sender: &str, text: &str) -> Record {
+    notification(
+        "aaaaaaaaaaaaaaaa",
+        &[("x-github-reason", reasons), ("X-GitHub-Sender", sender)],
+        text,
+    )
+}
+
 #[test]
 fn github_notification_mail_is_kept_only_when_it_names_or_needs_the_person() -> Result<()> {
     let rule = Eligibility::configured(&tree_config(RULED_WITH_MAIL)?)?;
-    let mail = |reason: &str, sender: &str, text: &str| {
-        notification(
-            "aaaaaaaaaaaaaaaa",
-            &[("x-github-reason", reason), ("X-GitHub-Sender", sender)],
-            text,
-        )
-    };
     let cases = [
         (
             mail("mention", "example-implementer[bot]", "a mention"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
+        ),
+        (
+            mail(
+                "mention",
+                "example-implementer[bot]",
+                "@example-person a mention",
+            ),
             verdict(true, Reason::NamesPerson, AuthorKind::Bot),
         ),
         (
             mail("assign", "example-implementer[bot]", "an assignment"),
-            verdict(true, Reason::Assigned, AuthorKind::Bot),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
         ),
         (
             mail("review_requested", "ada", "@ada requested your review"),
@@ -420,6 +448,14 @@ fn github_notification_mail_is_kept_only_when_it_names_or_needs_the_person() -> 
             verdict(true, Reason::NamesPerson, AuthorKind::Person),
         ),
         (
+            mail("team_mention", "ada", "a note for the team"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Person),
+        ),
+        (
+            mail("state_change", "ada", "Closed as completed."),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Person),
+        ),
+        (
             mail("ci_activity", "example-implementer[bot]", "the run failed"),
             verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
         ),
@@ -436,6 +472,359 @@ fn github_notification_mail_is_kept_only_when_it_names_or_needs_the_person() -> 
         rule.verdict(&plain),
         verdict(true, Reason::NotRuled, AuthorKind::Unknown)
     );
+    Ok(())
+}
+
+/// GitHub sends `author` mail for a thread the person opened and `comment` mail for one the
+/// person commented in. A person's mail there is kept; a bot's or an agent's only when it names
+/// the person.
+#[test]
+fn thread_mail_is_kept_when_a_person_wrote_it() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(RULED_WITH_MAIL)?)?;
+    let cases = [
+        (
+            mail("author", "ada", "Closed as completed."),
+            verdict(true, Reason::ThreadInvolvesPerson, AuthorKind::Person),
+        ),
+        (
+            mail("comment", "ada", "the fix ships in the next release"),
+            verdict(true, Reason::ThreadInvolvesPerson, AuthorKind::Person),
+        ),
+        (
+            mail("author", "example-implementer[bot]", "the run failed"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
+        ),
+        (
+            mail("comment", "example-implementer[bot]", "lint passed"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
+        ),
+        (
+            mail("author", "example-agent", "a status update"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Agent),
+        ),
+        (
+            mail("comment", "example-agent", "a status update"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Agent),
+        ),
+        (
+            mail(
+                "author",
+                "example-implementer[bot]",
+                "@example-person the run failed",
+            ),
+            verdict(true, Reason::NamesPerson, AuthorKind::Bot),
+        ),
+        (
+            mail(
+                "comment",
+                "example-agent",
+                "@example-person a question for you",
+            ),
+            verdict(true, Reason::NamesPerson, AuthorKind::Agent),
+        ),
+    ];
+    for (record, expected) in cases {
+        assert_eq!(rule.verdict(&record), expected, "{}", record.text);
+    }
+    // A thread mail that names no sender has no person to keep it for.
+    let unsigned = notification(
+        "aaaaaaaaaaaaaaaa",
+        &[("X-GitHub-Reason", "author")],
+        "Closed as completed.",
+    );
+    assert_eq!(
+        rule.verdict(&unsigned),
+        verdict(false, Reason::NotificationNotForPerson, AuthorKind::Unknown)
+    );
+    Ok(())
+}
+
+/// Mail text that names nobody.
+const NOBODY: &str = "the fix ships in the next release";
+/// Mail text that names the person.
+const NAMED: &str = "@example-person what do you think?";
+/// The text of GitHub's mail when ada asks the person for a review by name.
+const BY_NAME: &str = "@ada requested your review on: example-org/tasks#58 A change";
+/// The text of GitHub's mail when ada merges a pull request.
+const MERGED: &str = "Merged #58 into main.";
+/// The text of GitHub's mail of a bot's review comment on a line of code, which names nobody.
+const REVIEW_COMMENT: &str = concat!(
+    "@example-reviewer[bot] commented on this pull request.\n\n",
+    "In src/lib.rs:\n\n> let unknown = read(path);\n\nThis read can fail; say which path."
+);
+/// The text of GitHub's mail when ada asks a team for a review.
+const TEAM: &str = "@ada requested review from @example-org/infra on: example-org/tasks#58";
+/// [`TEAM`] in a mail whose text also names the person.
+const TEAM_NAMED: &str =
+    "@example-person, @ada requested review from @example-org/infra on: example-org/tasks#58";
+
+/// The mail `sender` sent for each case's `X-GitHub-Reason` value and text, judged; every case
+/// whose verdict is not the one it expects is named in the failure.
+fn judge_reasons(
+    sender: &str,
+    author_kind: AuthorKind,
+    cases: &[(&str, &str, bool, Reason)],
+) -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(RULED_WITH_MAIL)?)?;
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|&(reasons, text, kept, reason)| {
+            let judged = rule.verdict(&mail(reasons, sender, text));
+            (judged != verdict(kept, reason, author_kind))
+                .then(|| format!("{reasons:?} from {sender}, {text:?}: {judged:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Since GitHub's change of 2026-12-01, `X-GitHub-Reason` lists every reason the thread involves
+/// the person for, separated by `;`, in any order, whatever this one mail is. A person's mail is
+/// kept when its text names the person or asks the person for a review by name, or when the
+/// thread lists `mention`, `assign`, `author`, `comment` or `review_requested`.
+#[test]
+fn a_persons_mail_is_kept_when_its_thread_involves_the_person() -> Result<()> {
+    judge_reasons(
+        "ada",
+        AuthorKind::Person,
+        &[
+            (
+                "comment; author",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            (
+                "author; comment",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            (
+                "Comment ;AUTHOR",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            (
+                "comment, author",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            ("comment; author", NAMED, true, Reason::NamesPerson),
+            ("mention", NOBODY, true, Reason::ThreadInvolvesPerson),
+            (
+                "mention; comment; author",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            ("assign", NOBODY, true, Reason::ThreadInvolvesPerson),
+            (
+                "assign; comment",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            (
+                "review_requested",
+                BY_NAME,
+                true,
+                Reason::ReviewRequestByName,
+            ),
+            (
+                "comment; review_requested",
+                BY_NAME,
+                true,
+                Reason::ReviewRequestByName,
+            ),
+            ("comment", BY_NAME, true, Reason::ThreadInvolvesPerson),
+            (
+                "review_requested",
+                MERGED,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+            (
+                "review_requested; comment",
+                NOBODY,
+                true,
+                Reason::ThreadInvolvesPerson,
+            ),
+        ],
+    )
+}
+
+/// A person's team review request is not kept, nor is a person's mail on a thread the person
+/// only follows, unless its text names the person.
+#[test]
+fn a_persons_team_request_or_mail_on_a_followed_thread_is_dropped() -> Result<()> {
+    judge_reasons(
+        "ada",
+        AuthorKind::Person,
+        &[
+            (
+                "review_requested; comment",
+                TEAM,
+                false,
+                Reason::ReviewRequestNotEligible,
+            ),
+            (
+                "team_mention; review_requested; comment",
+                TEAM,
+                false,
+                Reason::ReviewRequestNotEligible,
+            ),
+            (
+                "review_requested; comment",
+                TEAM_NAMED,
+                true,
+                Reason::NamesPerson,
+            ),
+            (
+                "subscribed; state_change",
+                NOBODY,
+                false,
+                Reason::NotificationNotForPerson,
+            ),
+            ("manual", NOBODY, false, Reason::NotificationNotForPerson),
+            (
+                "team_mention; ci_activity",
+                NOBODY,
+                false,
+                Reason::NotificationNotForPerson,
+            ),
+            ("subscribed; state_change", NAMED, true, Reason::NamesPerson),
+        ],
+    )
+}
+
+/// A bot's or an agent's mail is kept only when its text names the person, whatever reasons
+/// the thread lists: never for the thread alone, nor for a review request, the GitHub source
+/// deciding whether a change it asks for is ready.
+#[test]
+fn an_automated_mail_is_kept_only_when_its_text_names_the_person() -> Result<()> {
+    for (sender, author_kind) in [
+        ("example-implementer[bot]", AuthorKind::Bot),
+        ("example-agent", AuthorKind::Agent),
+    ] {
+        judge_reasons(
+            sender,
+            author_kind,
+            &[
+                (
+                    "comment; author",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                ("author; comment", NAMED, true, Reason::NamesPerson),
+                ("mention", NOBODY, false, Reason::NotificationNotForPerson),
+                (
+                    "mention; comment; author",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                (
+                    "comment; mention",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                (
+                    "assign; comment",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                (
+                    "comment; assign",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                (
+                    "review_requested; comment",
+                    BY_NAME,
+                    false,
+                    Reason::ReviewRequestNotEligible,
+                ),
+                (
+                    "review_requested; comment",
+                    NOBODY,
+                    false,
+                    Reason::ReviewRequestNotEligible,
+                ),
+                (
+                    "review_requested; comment",
+                    TEAM,
+                    false,
+                    Reason::ReviewRequestNotEligible,
+                ),
+                (
+                    "review_requested; comment",
+                    TEAM_NAMED,
+                    true,
+                    Reason::NamesPerson,
+                ),
+                (
+                    "comment; review_requested",
+                    NAMED,
+                    true,
+                    Reason::NamesPerson,
+                ),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// The shape of a bot's review comment as GitHub mails it since 2026-12-01: the thread lists
+/// `mention` because the person was mentioned in it once, and the comment names nobody.
+#[test]
+fn a_bots_review_comment_on_a_thread_that_mentions_the_person_is_dropped() -> Result<()> {
+    judge_reasons(
+        "example-reviewer[bot]",
+        AuthorKind::Bot,
+        &[(
+            "mention; review_requested",
+            REVIEW_COMMENT,
+            false,
+            Reason::ReviewRequestNotEligible,
+        )],
+    )
+}
+
+/// A Gmail source that names its own scheme has its mail ruled, and judged as GitHub's
+/// notification mail, under that scheme alone.
+#[test]
+fn a_gmail_source_with_its_own_scheme_is_ruled_under_that_scheme() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(MAIL_WITH_ITS_OWN_SCHEME)?)?;
+    let under = |pointer: &str, mut record: Record| {
+        record.pointer = pointer.to_owned();
+        record
+    };
+    let bot_mail = mail("mention; review_requested", "example-reviewer[bot]", NOBODY);
+    let own = under("workmail:aaaaaaaaaaaaaaaa", bot_mail.clone());
+    assert!(rule.judges_as_notification_mail(&own));
+    assert_eq!(
+        rule.verdict(&own),
+        verdict(false, Reason::ReviewRequestNotEligible, AuthorKind::Bot)
+    );
+    let other = under("gmail:aaaaaaaaaaaaaaaa", bot_mail);
+    assert!(!rule.judges_as_notification_mail(&other));
+    assert_eq!(
+        rule.verdict(&other),
+        verdict(true, Reason::NotRuled, AuthorKind::Unknown)
+    );
+    let plain = notification(
+        "bbbbbbbbbbbbbbbb",
+        &[("From", "Ada <ada@example.com>")],
+        "lunch?",
+    );
+    assert!(!rule.judges_as_notification_mail(&under("workmail:bbbbbbbbbbbbbbbb", plain)));
     Ok(())
 }
 

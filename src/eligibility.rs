@@ -42,6 +42,10 @@ pub const DROPPED_CACHE_WINDOWS: usize = 1024;
 /// What GitHub's mail says when a review is asked of a team rather than of the person.
 const TEAM_REQUEST: &str = r"(?i)requested review from @[a-z0-9-]+/[a-z0-9._-]+";
 
+/// What GitHub's mail says when a review is asked of the person by name: "@ada requested your
+/// review on: example-org/tasks#58 ...".
+const REVIEW_REQUEST_BY_NAME: &str = "requested your review";
+
 /// [`TEAM_REQUEST`], compiled once; [`Eligibility::configured`] refuses a rule it cannot build.
 static TEAM_REQUEST_SHAPE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(TEAM_REQUEST));
@@ -134,6 +138,7 @@ pub enum Reason {
     Assigned,
     ReviewRequestByName,
     ReviewRequestReady,
+    ThreadInvolvesPerson,
     Commit,
     Agent,
     Bot,
@@ -193,6 +198,7 @@ impl Reason {
             Self::Assigned => "assigned",
             Self::ReviewRequestByName => "review-request-by-name",
             Self::ReviewRequestReady => "review-request-ready",
+            Self::ThreadInvolvesPerson => "thread-involves-person",
             Self::Commit => "commit",
             Self::Agent => "agent",
             Self::Bot => "bot",
@@ -212,7 +218,8 @@ impl Reason {
             | Self::NamesPerson
             | Self::Assigned
             | Self::ReviewRequestByName
-            | Self::ReviewRequestReady => Decision::Kept,
+            | Self::ReviewRequestReady
+            | Self::ThreadInvolvesPerson => Decision::Kept,
             Self::Commit
             | Self::Agent
             | Self::Bot
@@ -379,11 +386,7 @@ impl Eligibility {
     /// The rule's answer for `record`, by the rule of its pointer's scheme.
     #[must_use]
     pub fn verdict(&self, record: &Record) -> Verdict {
-        let scheme = record
-            .pointer
-            .split_once(':')
-            .map_or(record.pointer.as_str(), |(scheme, _)| scheme);
-        match self.rules.get(scheme) {
+        match self.rule_of(record) {
             Some(Rule::Github(people)) => github_verdict(people, record),
             Some(Rule::GmailNotifications {
                 people,
@@ -391,6 +394,24 @@ impl Eligibility {
             }) => notification_verdict(people, team_request, record),
             None => Verdict::NOT_RULED,
         }
+    }
+
+    /// Whether the rule judges `record` as GitHub's notification mail: its pointer's scheme is
+    /// that of a Gmail source with `github_notification_rule = "eligible-only"`, whatever the
+    /// source names it, and it carries `X-GitHub-Reason`.
+    #[must_use]
+    pub fn judges_as_notification_mail(&self, record: &Record) -> bool {
+        matches!(self.rule_of(record), Some(Rule::GmailNotifications { .. }))
+            && header(&record.raw, "X-GitHub-Reason").is_some()
+    }
+
+    /// The rule of `record`'s pointer's scheme.
+    fn rule_of(&self, record: &Record) -> Option<&Rule> {
+        let scheme = record
+            .pointer
+            .split_once(':')
+            .map_or(record.pointer.as_str(), |(scheme, _)| scheme);
+        self.rules.get(scheme)
     }
 
     /// The pointers of `window`'s messages the rule drops, each judged by the record that stands
@@ -481,8 +502,10 @@ impl People {
                 Ok(pattern.to_lowercase())
             })
             .collect::<Result<Vec<_>>>()?;
+        // GitHub's logins are ASCII, so the login matches without regard to ASCII case alone
+        // (`-u`): Unicode folding would read `ſ` as `s`. Any character outside ASCII bounds it.
         let mention = Regex::new(&format!(
-            "(?i)(?:^|[^a-z0-9_.-])@{}(?:[^a-z0-9-]|$)",
+            "(?:^|[^a-zA-Z0-9_.-])@(?i-u:{})(?:[^a-zA-Z0-9-]|$)",
             regex::escape(&person)
         ))
         .context("building the person's mention pattern")?;
@@ -530,7 +553,7 @@ impl People {
     }
 
     /// Whether `text` names the person as `@login`, a whole login and not part of a longer
-    /// one or of an address.
+    /// one or of an address, without regard to ASCII case.
     #[must_use]
     pub fn names_person(&self, text: &str) -> bool {
         self.mention.is_match(text)
@@ -604,29 +627,49 @@ fn github_verdict(people: &People, record: &Record) -> Verdict {
     }
 }
 
-/// The verdict on a mail: GitHub's notification mail by why GitHub sent it, other mail not
-/// ruled. A review-request mail that `team_request` matches asks a team, not the person.
+/// The verdict on a mail: GitHub's notification mail by who sent it and what it says, other
+/// mail not ruled. `X-GitHub-Reason` lists the reasons the whole thread involves the person
+/// for, separated by `;` (a `,` is read the same way), not why GitHub sent this one mail: it
+/// says only that the person is in the thread. Text that names the person keeps the mail,
+/// whoever sent it. Otherwise a bot's, an agent's or an unknown sender's mail is dropped, a
+/// review request being the GitHub source's to decide. A person's mail is dropped when
+/// `team_request` matches its text (that request asks a team, not the person), is a review
+/// request by name when the thread lists `review_requested` and the text says so, is kept when
+/// the thread lists `mention`, `assign`, `author`, `comment` or `review_requested`, and is not
+/// for the person otherwise.
 fn notification_verdict(people: &People, team_request: &Regex, record: &Record) -> Verdict {
-    let Some(reason) = header(&record.raw, "X-GitHub-Reason") else {
+    let Some(reasons) = header(&record.raw, "X-GitHub-Reason") else {
         return Verdict::NOT_RULED;
+    };
+    let lists = |name: &str| {
+        reasons
+            .split([';', ','])
+            .any(|reason| reason.trim().eq_ignore_ascii_case(name))
     };
     let sender = header(&record.raw, "X-GitHub-Sender").map(str::trim);
     let author_kind = people.kind(sender, None);
+    let review_requested = lists("review_requested");
     let verdict = |reason| Verdict::new(reason, author_kind);
-    match reason.trim().to_ascii_lowercase().as_str() {
-        "mention" => verdict(Reason::NamesPerson),
-        "assign" => verdict(Reason::Assigned),
-        "review_requested" => {
-            if people.is_person(sender, None) && !team_request.is_match(&record.text) {
-                verdict(Reason::ReviewRequestByName)
-            } else if people.names_person(&record.text) {
-                verdict(Reason::NamesPerson)
-            } else {
-                verdict(Reason::ReviewRequestNotEligible)
-            }
-        }
-        _ if people.names_person(&record.text) => verdict(Reason::NamesPerson),
-        _ => verdict(Reason::NotificationNotForPerson),
+    if people.names_person(&record.text) {
+        verdict(Reason::NamesPerson)
+    } else if author_kind != AuthorKind::Person {
+        verdict(if review_requested {
+            Reason::ReviewRequestNotEligible
+        } else {
+            Reason::NotificationNotForPerson
+        })
+    } else if team_request.is_match(&record.text) {
+        verdict(Reason::ReviewRequestNotEligible)
+    } else if review_requested && record.text.contains(REVIEW_REQUEST_BY_NAME) {
+        verdict(Reason::ReviewRequestByName)
+    } else if review_requested
+        || ["mention", "assign", "author", "comment"]
+            .into_iter()
+            .any(lists)
+    {
+        verdict(Reason::ThreadInvolvesPerson)
+    } else {
+        verdict(Reason::NotificationNotForPerson)
     }
 }
 
