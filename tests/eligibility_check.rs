@@ -186,29 +186,30 @@ impl Fixture {
 
     /// `ctx` and `arguments` on the share itself.
     fn ctx(&self, arguments: &[&str]) -> Result<Output> {
-        Command::new(env!("CARGO_BIN_EXE_ctx"))
-            .arg("--memory")
-            .arg(self.path("tree"))
+        self.ctx_command()
             .args(arguments)
-            .env("CTX_DATA_DIR", self.path("share"))
-            .env("CTX_STATE_DIR", self.path("state"))
-            .env_remove("CTX_EXCLUDE")
             .output()
             .context("running ctx")
     }
 
     /// `ctx eligible --from WINDOW --check` and `arguments` on the share itself.
     fn check(&self, arguments: &[&str]) -> Result<Output> {
-        Command::new(env!("CARGO_BIN_EXE_ctx"))
-            .arg("--memory")
-            .arg(self.path("tree"))
+        self.ctx_command()
             .args(["eligible", "--from", WINDOW, "--check"])
             .args(arguments)
-            .env("CTX_DATA_DIR", self.path("share"))
-            .env("CTX_STATE_DIR", self.path("state"))
-            .env_remove("CTX_EXCLUDE")
             .output()
             .context("running ctx eligible --check")
+    }
+
+    fn ctx_command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
+        command
+            .arg("--memory")
+            .arg(self.path("tree"))
+            .env("CTX_DATA_DIR", self.path("share"))
+            .env("CTX_STATE_DIR", self.path("state"))
+            .env_remove("CTX_EXCLUDE");
+        command
     }
 
     /// `scripts/eligibility-check` on the share, with `CTX_BIN` and `arguments` after the
