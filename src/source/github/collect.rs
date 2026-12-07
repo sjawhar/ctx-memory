@@ -329,8 +329,8 @@ fn finishable(
 
 /// The warning about the issues the feed listed again, when the run followed any: of the
 /// `finished` issues, those whose numbers `relisted` holds, each once. One the run leaves to
-/// the next, with the last second a feed cut short reached or past the budget, is followed and
-/// counted then.
+/// the next, with the last second a feed cut short reached or past the budget, is followed then,
+/// and is warned of only if the feed lists it twice again.
 fn relisted_warning(finished: &[Value], relisted: &BTreeSet<u64>) -> Option<String> {
     let followed = finished
         .iter()
