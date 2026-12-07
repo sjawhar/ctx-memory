@@ -402,6 +402,85 @@ fn a_twice_listed_issue_is_reserved_once_under_a_tight_budget() -> Result<()> {
     Ok(())
 }
 
+/// The feed lists issues 1 and 2 on its first page, issue 3 and issue 1 again, changed after the
+/// window ended while the run read the first page, on its second, and issue 4 on its third. The
+/// warning about the issues the feed listed again names only those the run followed, so its
+/// "were each followed once" holds. At budgets 4 and 5 the feed stops after its second page,
+/// whose last second holds issue 1's newest copy, so the run follows issues 2 and 3 alone and
+/// leaves issue 1 to the next run: no warning. At budget 6 it reads the third page and follows
+/// issues 2, 3 and 1: one.
+#[test]
+fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    let comments_of_1 = issue_comments_url(&base, &subject, 1);
+    let mut observed = Vec::new();
+    for budget in [4, 5, 6] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        let mut first = page(vec![
+            issue(1, "2026-10-25T10:00:00Z"),
+            issue(2, "2026-10-25T10:30:00Z"),
+        ]);
+        first.next = Some("page-2".to_owned());
+        fake.page(&issues_url(&base, &subject, SINCE), first);
+        let mut second = page(vec![
+            issue(3, "2026-10-25T11:00:00Z"),
+            issue(1, "2026-10-27T00:05:00Z"),
+        ]);
+        second.next = Some("page-3".to_owned());
+        fake.page("page-2", second);
+        fake.page("page-3", page(vec![issue(4, "2026-10-27T00:06:00Z")]));
+        fake.page(
+            &comments_of_1,
+            page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+        );
+        for number in 2..=4 {
+            fake.page(
+                &issue_comments_url(&base, &subject, number),
+                page(Vec::new()),
+            );
+        }
+
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+        let outcome = run(&fake, &request, &config(vec![1], budget, 2000))?;
+        // (budget, the run followed issue 1, its warnings about issues the feed listed again)
+        observed.push((
+            budget,
+            fake.get_log.borrow().contains(&comments_of_1),
+            outcome
+                .warnings
+                .iter()
+                .filter(|warning| warning.message.contains("the feed listed again"))
+                .map(|warning| warning.message.clone())
+                .collect::<Vec<_>>(),
+        ));
+    }
+
+    let warned = "1 issue(s) the feed listed again, because they changed while the run read it, \
+                  were each followed once";
+    assert_eq!(
+        observed
+            .iter()
+            .map(|(budget, followed, warnings)| (
+                *budget,
+                *followed,
+                warnings.iter().any(|warning| warning.ends_with(warned)),
+                warnings.len()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (4, false, false, 0),
+            (5, false, false, 0),
+            (6, true, true, 1)
+        ],
+        "{observed:?}"
+    );
+    Ok(())
+}
+
 /// A page sent three times, because the first two tries got no answer, costs three requests of
 /// the budget: GitHub may have counted each one.
 #[test]

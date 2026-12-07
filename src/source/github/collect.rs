@@ -109,12 +109,6 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         )?
     };
     let (issues, relisted) = finishable(listed, &position, feed_stop.is_some());
-    if relisted > 0 {
-        collected.warnings.push(format!(
-            "{relisted} issue(s) the feed listed again, because they changed while the run read \
-             it, were each followed once"
-        ));
-    }
     for item in &issues {
         push_built(&mut collected, issue_built(item, repo, window_end));
     }
@@ -142,6 +136,10 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             finished += 1;
         }
     }
+    collected.warnings.extend(relisted_warning(
+        issues.get(..finished).unwrap_or_default(),
+        &relisted,
+    ));
     // Under the eligibility rule, the facts of each issue listed, and of each the watch list
     // holds, become review-request and assigned records.
     if let Facts::Read(facts) = facts {
@@ -273,7 +271,7 @@ fn feed_reserve(items: &[Value], position: &Position) -> u32 {
 }
 
 /// The listed issues the run has still to finish, each once, with its newest copy's key, by
-/// number, and how many of them the feed listed more than once.
+/// number, and the numbers of those the feed listed more than once.
 ///
 /// GitHub's feed lists an issue again when the issue changes while the run reads the feed: it
 /// pages by key, so the changed issue moves to the end. The run follows it once, at the place
@@ -283,7 +281,7 @@ fn feed_reserve(items: &[Value], position: &Position) -> u32 {
 fn open_issues<T: Borrow<Value>>(
     items: impl IntoIterator<Item = T>,
     position: &Position,
-) -> (Vec<(FeedKey, T)>, usize) {
+) -> (Vec<(FeedKey, T)>, BTreeSet<u64>) {
     let mut newest: BTreeMap<u64, (FeedKey, T)> = BTreeMap::new();
     let mut relisted = BTreeSet::new();
     for item in items {
@@ -302,11 +300,11 @@ fn open_issues<T: Borrow<Value>>(
             }
         }
     }
-    (newest.into_values().collect(), relisted.len())
+    (newest.into_values().collect(), relisted)
 }
 
-/// The listed issues this run may finish, in the order it finishes them, each once, and how
-/// many of them the feed listed more than once ([`open_issues`]).
+/// The listed issues this run may finish, in the order it finishes them, each once, and the
+/// numbers of the issues the feed listed more than once ([`open_issues`]).
 ///
 /// When the listing stopped early, it drops the issues of the last second the listing reached,
 /// which may go on in a page not read. The rest is ordered by `updated_at` and then by number,
@@ -314,7 +312,11 @@ fn open_issues<T: Borrow<Value>>(
 /// GitHub's own order within a second is not documented (on 2026-10-28 it was by descending
 /// id), and nothing here relies on it: every issue of a second the run finishes from is listed
 /// before the run sorts them.
-fn finishable(listed: Vec<Value>, position: &Position, cut_short: bool) -> (Vec<Value>, usize) {
+fn finishable(
+    listed: Vec<Value>,
+    position: &Position,
+    cut_short: bool,
+) -> (Vec<Value>, BTreeSet<u64>) {
     let (mut open, relisted) = open_issues(listed, position);
     if cut_short {
         if let Some(last) = open.iter().map(|((time, _), _)| *time).max() {
@@ -323,6 +325,24 @@ fn finishable(listed: Vec<Value>, position: &Position, cut_short: bool) -> (Vec<
     }
     open.sort_by_key(|(key, _)| *key);
     (open.into_iter().map(|(_, item)| item).collect(), relisted)
+}
+
+/// The warning about the issues the feed listed again, when the run followed any: of the
+/// `finished` issues, those whose numbers `relisted` holds, each once. One the run leaves to
+/// the next, with the last second a feed cut short reached or past the budget, is followed and
+/// counted then.
+fn relisted_warning(finished: &[Value], relisted: &BTreeSet<u64>) -> Option<String> {
+    let followed = finished
+        .iter()
+        .filter_map(|item| item.get("number").and_then(Value::as_u64))
+        .filter(|number| relisted.contains(number))
+        .count();
+    (followed > 0).then(|| {
+        format!(
+            "{followed} issue(s) the feed listed again, because they changed while the run read \
+             it, were each followed once"
+        )
+    })
 }
 
 /// Ends a stream that stopped. It keeps what it fetched, and its cursor names where the feed
