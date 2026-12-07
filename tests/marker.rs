@@ -133,59 +133,97 @@ fn marker_advance_rejects_older_window() -> Result<()> {
     Ok(())
 }
 
-/// `--no-records` says why a window's new messages needed no record. It moves the marker as a
-/// plain advance does and writes nothing else, and the answer carries the word it was given, in
-/// JSON and in text, so the session that ran it, and whoever reads the cycle afterwards, sees
-/// the declaration was taken. A word that is not one of the three is refused, so no declaration
-/// is made by a move that ctx never ran.
+/// The pointers one window's entry lists, `listed_pointers`.
+fn listed_pointers(window: &Value) -> Vec<String> {
+    window
+        .get("listed_pointers")
+        .and_then(Value::as_array)
+        .map_or_default(|pointers| {
+            pointers
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+/// Every `ctx pending` answer names, for each window, the pointers of the new messages it lists
+/// of that window, in the order the answer lists them, whether or not the answer was cut: the
+/// ingest runner passes a window only once each of them has a disposition.
 #[test]
-fn marker_advance_takes_a_declaration_that_the_window_needed_no_record() -> Result<()> {
-    let root = scratch("no-records")?;
-    let tree = tree(&root)?;
+fn pending_lists_each_windows_listed_pointers_in_answer_order() -> Result<()> {
+    let root = scratch("listed-pointers")?;
+    let tree = tree_with(&root, &["C0EXAMPLE01", "C0EXAMPLE02"], "")?;
     let state = root.join("state");
-    let window = fetch(&tree, &state, "2026-10-25T18:00:00Z")?;
+    let first = fetch(&tree, &state, "2026-10-25T18:00:00Z")?;
+    // The second fetch reads a third stream; the two it read before deliver nothing new.
+    fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\", \"C0EXAMPLE02\", \"C0EXAMPLE03\"]\n",
+    )?;
+    let second = fetch(&tree, &state, "2026-10-25T19:00:00Z")?;
+    let whole = data(&run(&tree, &state, &["pending"])?)?;
 
-    let unknown = command(&tree, &state)?
-        .args(["marker", "advance", &window, "--no-records", "it-was-noise"])
-        .output()
-        .context("advancing with a word that is no reason")?;
-    let unmarked = state.join("example/marker.json").exists();
-    let declared = command(&tree, &state)?
-        .args(["marker", "advance", &window, "--no-records", "nothing-new"])
-        .output()
-        .context("advancing with a declaration")?;
-    let text = Command::new(env!("CARGO_BIN_EXE_ctx"))
-        .args(["--memory", tree.to_str().context("tree path is UTF-8")?])
-        .args(["marker", "show"])
-        .env("CTX_STATE_DIR", &state)
-        .env("CTX_SESSION", "test-session")
-        .env("PATH", fixture_path()?)
-        .output()
-        .context("showing the marker")?;
+    let paged_root = scratch("listed-pointers-paged")?;
+    let names = streams(7);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let paged_tree = tree_with(&paged_root, &names, "page_messages = 3")?;
+    let paged_state = paged_root.join("state");
+    fetch(&paged_tree, &paged_state, "2026-10-25T18:00:00Z")?;
+    let paged = run(&paged_tree, &paged_state, &["pending"])?;
     remove_scratch(&root)?;
+    remove_scratch(&paged_root)?;
 
-    assert_ne!(unknown.status.code(), Some(0), "{unknown:?}");
     assert!(
-        !unmarked,
-        "a refused declaration moved the marker all the same"
+        whole.pointer("/delta/omitted_messages").is_none(),
+        "the answer over two small windows was cut: {whole}"
     );
-    assert_eq!(declared.status.code(), Some(0), "{declared:?}");
-    let answer = data(&declared)?;
+    let windows = whole
+        .get("windows")
+        .and_then(Value::as_array)
+        .context("pending lists windows")?;
+    let ids: Vec<&str> = windows
+        .iter()
+        .filter_map(|window| window.get("window").and_then(Value::as_str))
+        .collect();
+    assert_eq!(ids, [first.as_str(), second.as_str()]);
+    let per_window: Vec<Vec<String>> = windows.iter().map(listed_pointers).collect();
     assert_eq!(
-        answer
-            .get("marker")
-            .and_then(|marker| marker.get("window"))
-            .and_then(Value::as_str),
-        Some(window.as_str())
+        per_window,
+        [
+            vec![
+                "echo:C0EXAMPLE01/record".to_owned(),
+                "echo:C0EXAMPLE02/record".to_owned()
+            ],
+            vec!["echo:C0EXAMPLE03/record".to_owned()],
+        ]
     );
+    let answered: Vec<String> = whole
+        .pointer("/delta/new_messages")
+        .and_then(Value::as_array)
+        .map_or_default(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message.get("pointer").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        });
     assert_eq!(
-        answer.get("no_records").and_then(Value::as_str),
-        Some("nothing-new")
+        per_window.concat(),
+        answered,
+        "listed_pointers do not follow the answer's order"
     );
-    let shown = String::from_utf8(text.stdout).context("marker show prints text")?;
-    assert!(
-        !shown.contains("no records"),
-        "the declaration is about the cycle, not the marker, and is kept nowhere: {shown}"
+
+    let (page, page_pointers) = listed_page(&paged)?;
+    assert_eq!(page, Some((0, 3, false)));
+    let paged = data(&paged)?;
+    let first_window = paged.pointer("/windows/0").context("a window is pending")?;
+    assert_eq!(listed_pointers(first_window), page_pointers);
+    assert_eq!(
+        page_pointers,
+        (1..=3)
+            .map(|n| format!("echo:C0EXAMPLE{n:03}/record"))
+            .collect::<Vec<_>>()
     );
     Ok(())
 }
@@ -608,6 +646,36 @@ fn a_delta_read_prints_the_stored_delta_and_never_computes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_window_without_a_delta_is_not_empty_or_passable() -> Result<()> {
+    let root = scratch("missing-delta")?;
+    let tree = tree(&root)?;
+    let state = root.join("state");
+    let window = fetch(&tree, &state, "2026-10-25T18:00:00Z")?;
+    let directory = data_dir(&tree, &state)?;
+    fs::remove_file(directory.join("windows").join(&window).join("delta.json"))?;
+
+    let pending = command(&tree, &state)?.arg("pending").output()?;
+    let advance = command(&tree, &state)?
+        .args(["marker", "advance", &window])
+        .output()?;
+    let marker_exists = directory.join("marker.json").exists();
+    remove_scratch(&root)?;
+
+    assert!(
+        !pending.status.success(),
+        "a window with eligible messages but no delta was listed as empty: {}",
+        String::from_utf8_lossy(&pending.stdout)
+    );
+    assert!(error_message(&pending)?.contains("--write"));
+    assert!(
+        !advance.status.success(),
+        "the marker passed a window whose messages cannot be listed"
+    );
+    assert!(!marker_exists, "a refused move must leave the marker unset");
+    Ok(())
+}
+
 /// Runs `ctx` with `args` against the tree.
 fn run(tree: &Path, state: &Path, args: &[&str]) -> Result<Output> {
     run_env(tree, state, args, &[])
@@ -922,111 +990,6 @@ fn an_exclusion_added_mid_page_moves_the_page_end_nowhere() -> Result<()> {
             (4..=6).map(pointer).collect::<Vec<_>>()
         ),
         "a message after the page the session saw was passed unseen"
-    );
-    Ok(())
-}
-
-/// Writes under `data` a completed window `id` fetched before the eligibility rule, whose
-/// records and delta list a person's comment, a bot's comment and a commit.
-fn window_before_the_rule(data: &Path, id: &str) -> Result<()> {
-    let dir = data.join("windows").join(id);
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let end = "2026-10-25T12:00:00Z";
-    fs::write(
-        dir.join("manifest.json"),
-        serde_json::json!({"version": 1, "window": id, "generated_at": end, "window_end": end,
-            "sources": {}, "warnings": [], "exit_status": "ok"})
-        .to_string(),
-    )?;
-    let messages = [
-        (
-            "github:example-org/tasks#7/comment/11",
-            "comment",
-            "ada",
-            "User",
-        ),
-        (
-            "github:example-org/tasks#7/comment/12",
-            "comment",
-            "example-reviewer[bot]",
-            "Bot",
-        ),
-        ("github:example-org/tasks@d56570d", "commit", "ada", "User"),
-    ];
-    let mut records = String::new();
-    let mut new_messages = Vec::new();
-    for (pointer, label, author, kind) in messages {
-        let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
-        records.push_str(
-            &serde_json::json!({"source": "github", "record": {"pointer": pointer,
-                "stream": stream, "ts": "2026-10-25T11:00:00Z", "label": label,
-                "author": author, "text": "a message", "raw": {"author_type": kind}}})
-            .to_string(),
-        );
-        records.push('\n');
-        new_messages.push(serde_json::json!({"pointer": pointer, "label": label,
-            "ts": "2026-10-25T11:00:00Z", "author": author, "is_reply": false, "thread": null,
-            "excerpt": "a message", "matches": []}));
-    }
-    fs::write(dir.join("records.jsonl"), records)?;
-    fs::write(dir.join("rendered.md"), "# window\n")?;
-    fs::write(
-        dir.join("delta.json"),
-        serde_json::json!({"version": 1, "window": id, "window_end": end, "generated_at": end,
-            "previous_window": null, "new_messages": new_messages, "unreviewed": [],
-            "closed_since_previous": [], "opened_since_previous": []})
-        .to_string(),
-    )?;
-    Ok(())
-}
-
-/// `ctx delta` reads a window fetched before the rule through it: the bot's comment and the
-/// commit are left out. Control: a tree without `person_login` lists all three.
-#[test]
-fn ctx_delta_leaves_out_ineligible_messages() -> Result<()> {
-    let mut listed = Vec::new();
-    for ruled in [true, false] {
-        let root = scratch(&format!("delta-eligible-{ruled}"))?;
-        let tree = root.join("tree");
-        fs::create_dir(&tree)?;
-        let rule = if ruled {
-            "person_login = \"example-person\"\n"
-        } else {
-            ""
-        };
-        fs::write(
-            tree.join("ctx.toml"),
-            format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n{rule}"),
-        )?;
-        let data_dir = root.join("data");
-        window_before_the_rule(&data_dir, "20261025T120000Z-0000")?;
-        let output = command(&tree, &root.join("state"))?
-            .env("CTX_DATA_DIR", &data_dir)
-            .args(["delta", "--window", "20261025T120000Z-0000"])
-            .output()
-            .context("running ctx delta")?;
-        remove_scratch(&root)?;
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        let pointers: Vec<String> = data(&output)?
-            .get("new_messages")
-            .and_then(Value::as_array)
-            .context("the delta lists its new messages")?
-            .iter()
-            .filter_map(|message| message.get("pointer").and_then(Value::as_str))
-            .map(str::to_owned)
-            .collect();
-        listed.push(pointers);
-    }
-    assert_eq!(
-        listed,
-        vec![
-            vec!["github:example-org/tasks#7/comment/11".to_owned()],
-            vec![
-                "github:example-org/tasks#7/comment/11".to_owned(),
-                "github:example-org/tasks#7/comment/12".to_owned(),
-                "github:example-org/tasks@d56570d".to_owned(),
-            ],
-        ]
     );
     Ok(())
 }

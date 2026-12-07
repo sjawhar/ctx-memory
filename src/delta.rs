@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -254,7 +254,15 @@ impl Delta {
     /// passes the budget is listed with the open flags and record matches that fit
     /// (`fit_alone`).
     pub fn fit(&mut self, budget: usize) {
-        if self.answer_len() <= budget {
+        self.fit_listed(budget, |_| 0);
+    }
+
+    /// [`Delta::fit`], where each message the delta keeps also costs `listing` bytes elsewhere in
+    /// the answer, as `ctx pending` repeats each listed message's pointer in its window's
+    /// `listed_pointers`.
+    pub fn fit_listed(&mut self, budget: usize, listing: impl Fn(&NewMessage) -> usize) {
+        let listed: usize = self.new_messages.iter().map(&listing).sum();
+        if self.answer_len() + listed <= budget {
             return;
         }
         self.fit_changes(budget / CHANGES_SHARE);
@@ -307,7 +315,7 @@ impl Delta {
                 .filter(|index| !opened.get(**index).copied().unwrap_or(true))
                 .filter_map(|index| headers.get(*index))
                 .sum();
-            let cost = answer_len(message) + 1 + reply_bytes + header_bytes;
+            let cost = answer_len(message) + 1 + reply_bytes + header_bytes + listing(message);
             if kept > 0 && used + cost > budget {
                 break;
             }
@@ -323,7 +331,8 @@ impl Delta {
         self.omitted_messages = Some(self.omitted_messages.unwrap_or_default() + left_out);
         self.new_messages.truncate(kept);
         self.keep_replies_to_listed();
-        self.fit_alone(budget);
+        let listed: usize = self.new_messages.iter().map(&listing).sum();
+        self.fit_alone(budget.saturating_sub(listed));
     }
 
     /// Holds a delta whose one message, listed alone, still passes `budget` to it: it keeps
@@ -1140,12 +1149,12 @@ pub fn read(
     let Some(mut delta) = read_file(window)? else {
         return Ok(None);
     };
-    // What the deployment excludes is not handed to an agent, so it is not refused either.
-    delta.exclude(exclusion);
     if !eligibility.is_off() {
-        let dropped = eligibility.dropped_in(window)?;
+        let dropped = eligibility.dropped_in(window, &delta)?;
         delta.admit(&dropped);
     }
+    // What the deployment excludes is not handed to an agent, so it is not refused either.
+    delta.exclude(exclusion);
     if let Some(long) = delta
         .new_messages
         .iter()
@@ -1160,6 +1169,28 @@ pub fn read(
     }
     delta.bound_pointers();
     Ok(Some(delta))
+}
+
+/// Reads one window's durable delta as [`read`] does, for a caller that cannot go on without one.
+///
+/// # Errors
+///
+/// As [`read`], and when the window has no delta yet.
+pub fn read_required(
+    window: &Window,
+    exclusion: &Exclusion,
+    eligibility: &Eligibility,
+) -> Result<Delta> {
+    read(window, exclusion, eligibility)?.ok_or_else(|| {
+        anyhow!(
+            concat!(
+                "window {} has no delta; `ctx delta --window {} --write` computes one where the ",
+                "fetch lease can be taken"
+            ),
+            window.id,
+            window.id
+        )
+    })
 }
 
 /// Reads one window's durable delta, if it has been written, as the file holds it.

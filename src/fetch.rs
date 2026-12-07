@@ -23,7 +23,6 @@ use crate::record::Record;
 use crate::redact::one_line;
 use crate::render;
 use crate::replay::{self, Taken};
-use crate::source::github::{github_item, seed_watch};
 use crate::source::{
     self, FetchRequest, Request as SourceRequest, Session, SourceOutcome, SourceRef, StreamResult,
     StreamStatus,
@@ -40,6 +39,8 @@ pub struct FetchOptions {
     pub only: Vec<String>,
     /// Seed the GitHub watch list from the windows after the marker before the sources run.
     pub watch_waiting: bool,
+    /// Seed the GitHub watch list with the items this file names before the sources run.
+    pub watch_items: Option<PathBuf>,
 }
 
 /// The published window, source results, and cursor movement from a fetch execution.
@@ -69,10 +70,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let state = context.state()?;
     let data = context.data()?;
     validate_selection(&context.config.sources, &options.only)?;
-    if options.watch_waiting {
-        let (items, windows) = seed_from_waiting(context, data)?;
-        eprintln!("ctx fetch: watch: seeded {items} item(s) from {windows} window(s)");
-    }
+    seed::requested(context, data, options)?;
     let exclusion = Exclusion::configured(&context.config)?;
     let eligibility = Eligibility::configured(&context.config)?;
 
@@ -199,42 +197,6 @@ fn keep_index(index: FetchIndex, data: &DataDir, lease: Option<&Lease>) {
             one_line(&format!("{error:#}"))
         ),
     }
-}
-
-/// Adds each issue and pull request the windows after the marker name to the watch list of
-/// every GitHub source that names a `person_login`, so its fact reads bring back the review
-/// requests and assignments those windows were fetched without; returns how many items were
-/// new to a list, and how many windows were read.
-///
-/// # Errors
-///
-/// Returns an error when no GitHub source names a `person_login`, or the marker, a window or a
-/// watch list cannot be read or written.
-fn seed_from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
-    let ruled: Vec<&SourceConfig> = context
-        .config
-        .sources
-        .iter()
-        .filter(|spec| spec.kind == "github" && spec.settings.contains_key("person_login"))
-        .collect();
-    if ruled.is_empty() {
-        bail!("--watch-waiting needs a github source with person_login");
-    }
-    let (_, held) = crate::marker::held(data)?;
-    let waiting = windows::after(&data.windows(), held.as_ref())?;
-    let mut items: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    for window in &waiting {
-        for sourced in window.records()? {
-            if let Some((stream, number)) = github_item(&sourced.record.pointer) {
-                items.entry(stream).or_default().insert(number);
-            }
-        }
-    }
-    let mut added = 0;
-    for spec in ruled {
-        added += seed_watch(&data.source_state(&spec.id), &items)?;
-    }
-    Ok((added, waiting.len()))
 }
 
 /// A window this process published: its manifest and its delta.
@@ -947,73 +909,6 @@ fn eligible_records(records: Vec<Record>, eligibility: &Eligibility) -> (Vec<Rec
     (kept, refused)
 }
 
+mod seed;
 #[cfg(test)]
-mod tests {
-    use anyhow::Result;
-    use chrono::{DateTime, Utc};
-    use serde_json::{json, Value};
-
-    use super::eligible_records;
-    use crate::config::TreeConfig;
-    use crate::eligibility::Eligibility;
-    use crate::record::Record;
-
-    fn record(pointer: &str, label: &str, author: &str, raw: Value) -> Record {
-        Record {
-            pointer: pointer.to_owned(),
-            stream: "github:example-org/tasks".to_owned(),
-            ts: DateTime::<Utc>::UNIX_EPOCH,
-            label: Some(label.to_owned()),
-            author: Some(author.to_owned()),
-            author_id: None,
-            thread: None,
-            title: None,
-            url: None,
-            text: "a message".to_owned(),
-            aliases: Vec::new(),
-            context: false,
-            raw,
-        }
-    }
-
-    #[test]
-    fn eligible_records_drops_what_the_rule_refuses_and_counts_it() -> Result<()> {
-        let config: TreeConfig = toml::from_str(
-            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
-        )?;
-        let rule = Eligibility::configured(&config)?;
-        let (kept, refused) = eligible_records(
-            vec![
-                record(
-                    "github:example-org/tasks#7/comment/11",
-                    "comment",
-                    "ada",
-                    json!({"author_type": "User"}),
-                ),
-                record(
-                    "github:example-org/tasks#7/comment/12",
-                    "comment",
-                    "example-reviewer[bot]",
-                    json!({"author_type": "Bot"}),
-                ),
-                record(
-                    "github:example-org/tasks@d56570d",
-                    "commit",
-                    "ada",
-                    Value::Null,
-                ),
-            ],
-            &rule,
-        );
-        assert_eq!(
-            kept.iter()
-                .map(|record| record.pointer.as_str())
-                .collect::<Vec<_>>(),
-            vec!["github:example-org/tasks#7/comment/11"]
-        );
-        assert_eq!(refused, 2);
-        let (all, none) = eligible_records(kept, &Eligibility::off());
-        assert_eq!((all.len(), none), (1, 0));
-        Ok(())
-    }
-}
+mod tests;

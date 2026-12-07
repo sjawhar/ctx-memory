@@ -42,6 +42,31 @@ pub(super) fn script_function(name: &str) -> Result<String> {
     Ok(function.join("\n"))
 }
 
+/// The constants `runner/run-cycle.sh` defines once for the disposition ledger, the session's
+/// window-result line, the job log and the prompt: a record path's and a window id's regular
+/// expressions, and the reasons a message may have no record for, as a JSON array.
+const LEDGER_CONSTANTS: [&str; 3] = ["record_path_re", "disposition_reasons", "window_id_re"];
+
+/// The value `runner/run-cycle.sh` gives constant `name` on its line, `name='<value>'`.
+pub(super) fn script_constant(name: &str) -> Result<String> {
+    let prefix = format!("{name}='");
+    runner("run-cycle.sh")?
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix('\''))
+        .map(str::to_owned)
+        .with_context(|| format!("run-cycle.sh defines no constant {name}"))
+}
+
+/// The lines of `runner/run-cycle.sh` that define [`LEDGER_CONSTANTS`], for a test that runs one
+/// of the script's functions on its own.
+pub(super) fn ledger_constants() -> Result<String> {
+    let lines = LEDGER_CONSTANTS
+        .iter()
+        .map(|name| Ok(format!("{name}='{}'", script_constant(name)?)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(lines.join("\n"))
+}
+
 /// The maintenance passes `runner/run-cycle.sh` runs, as its `MAINTENANCE_PASSES` names them.
 pub(super) fn maintenance_passes() -> Result<Vec<String>> {
     let script = runner("run-cycle.sh")?;

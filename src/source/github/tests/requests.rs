@@ -1,18 +1,18 @@
-//! Review-request and assigned records, the watch list, and the review-request log.
+//! Review-request and assigned records, and the helpers the watch-list and request-log tests
+//! share.
 
 use super::fixtures::*;
 use crate::record::Record;
 
-use super::super::collect::LOGGED_REQUESTS;
-use super::super::{github_item, seed_watch};
+use super::super::seed_watch;
 
-const PERSON: &str = "example-person";
-const HEAD: &str = "1111111111111111111111111111111111111111";
-const OLDER: &str = "2222222222222222222222222222222222222222";
-const REQUESTED: &str = "2026-10-25T10:00:00Z";
-const UPDATED: &str = "2026-10-25T10:00:00Z";
+pub(super) const PERSON: &str = "example-person";
+pub(super) const HEAD: &str = "1111111111111111111111111111111111111111";
+pub(super) const OLDER: &str = "2222222222222222222222222222222222222222";
+pub(super) const REQUESTED: &str = "2026-10-25T10:00:00Z";
+pub(super) const UPDATED: &str = "2026-10-25T10:00:00Z";
 
-fn ruled(budget: u32) -> GithubConfig {
+pub(super) fn ruled(budget: u32) -> GithubConfig {
     GithubConfig {
         person_login: Some(PERSON.to_owned()),
         agent_logins: vec!["*-agent".to_owned()],
@@ -21,12 +21,12 @@ fn ruled(budget: u32) -> GithubConfig {
     }
 }
 
-fn tasks() -> Repo {
+pub(super) fn tasks() -> Repo {
     repo("example-org", "tasks")
 }
 
 /// A pull request as the REST issues feed lists it.
-fn rest_pull(number: u64) -> Value {
+pub(super) fn rest_pull(number: u64) -> Value {
     json!({
         "number": number,
         "title": format!("Change {number}"),
@@ -41,7 +41,7 @@ fn rest_pull(number: u64) -> Value {
 }
 
 /// An issue as the REST issues feed lists it.
-fn rest_issue(number: u64, assignees: &[&str]) -> Value {
+pub(super) fn rest_issue(number: u64, assignees: &[&str]) -> Value {
     let assignees: Vec<Value> = assignees
         .iter()
         .map(|login| json!({"login": login}))
@@ -59,7 +59,12 @@ fn rest_issue(number: u64, assignees: &[&str]) -> Value {
 }
 
 /// The feed lists `items` since the cursor, each with no follow-up.
-fn feed(fake: &FakeGithub, items: Vec<Value>) {
+pub(super) fn feed(fake: &FakeGithub, items: Vec<Value>) {
+    feed_since(fake, SINCE, items);
+}
+
+/// The feed lists `items` since `since`, each with no follow-up.
+pub(super) fn feed_since(fake: &FakeGithub, since: &str, items: Vec<Value>) {
     let base = api_base();
     let subject = tasks();
     for item in &items {
@@ -79,29 +84,29 @@ fn feed(fake: &FakeGithub, items: Vec<Value>) {
             );
         }
     }
-    fake.page(&issues_url(&base, &subject, SINCE), page(items));
+    fake.page(&issues_url(&base, &subject, since), page(items));
 }
 
-fn fake() -> FakeGithub {
+pub(super) fn fake() -> FakeGithub {
     FakeGithub {
         repos: BTreeMap::from([(1, vec![tasks()])]),
         ..FakeGithub::default()
     }
 }
 
-fn actor(kind: &str, login: &str) -> Value {
+pub(super) fn actor(kind: &str, login: &str) -> Value {
     json!({"__typename": kind, "login": login})
 }
 
-fn to_person(code_owner: bool) -> Value {
+pub(super) fn to_person(code_owner: bool) -> Value {
     json!({"asCodeOwner": code_owner, "requestedReviewer": {"__typename": "User", "login": PERSON}})
 }
 
-fn to_team(slug: &str) -> Value {
+pub(super) fn to_team(slug: &str) -> Value {
     json!({"asCodeOwner": true, "requestedReviewer": {"__typename": "Team", "slug": slug}})
 }
 
-fn asked(by: &Value) -> Value {
+pub(super) fn asked(by: &Value) -> Value {
     json!({
         "__typename": "ReviewRequestedEvent",
         "createdAt": REQUESTED,
@@ -111,7 +116,12 @@ fn asked(by: &Value) -> Value {
 }
 
 /// A pull request's facts as the GraphQL API answers them.
-fn fact_pull(number: u64, state: &str, requests: Vec<Value>, events: Vec<Value>) -> Value {
+pub(super) fn fact_pull(
+    number: u64,
+    state: &str,
+    requests: Vec<Value>,
+    events: Vec<Value>,
+) -> Value {
     json!({
         "__typename": "PullRequest",
         "number": number,
@@ -120,16 +130,18 @@ fn fact_pull(number: u64, state: &str, requests: Vec<Value>, events: Vec<Value>)
         "title": format!("Change {number}"),
         "url": format!("https://github.com/example-org/tasks/pull/{number}"),
         "headRefOid": HEAD,
-        "reviewDecision": null,
+        "baseRefName": "main",
+        "baseRef": {"branchProtectionRule": {"requiresCodeOwnerReviews": true, "requiredStatusCheckContexts": ["test"]}},
+        "reviewDecision": "REVIEW_REQUIRED",
         "author": actor("Bot", "example-implementer"),
-        "assignees": {"nodes": []},
-        "reviewRequests": {"nodes": Value::Array(requests)},
-        "timelineItems": {"nodes": Value::Array(events)},
+        "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": []},
+        "reviewRequests": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": Value::Array(requests)},
+        "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": Value::Array(events)},
     })
 }
 
 /// A code-owner request to the person on a change an agent wrote.
-fn owner_pull(number: u64) -> Value {
+pub(super) fn owner_pull(number: u64) -> Value {
     fact_pull(
         number,
         "OPEN",
@@ -139,16 +151,16 @@ fn owner_pull(number: u64) -> Value {
 }
 
 /// A head approved by an agent on `approved_on`, whose one required check is `status`.
-fn fact_head(approved_on: &str, status: &str, conclusion: Option<&str>) -> Value {
+pub(super) fn fact_head(approved_on: &str, status: &str, conclusion: Option<&str>) -> Value {
     json!({
         "headRefOid": HEAD,
-        "latestOpinionatedReviews": {"nodes": [{
+        "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
             "state": "APPROVED",
             "submittedAt": "2026-10-25T10:30:00Z",
             "author": actor("Bot", "example-reviewer"),
             "commit": {"oid": approved_on},
         }]},
-        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {"nodes": [{
+        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
             "__typename": "CheckRun",
             "name": "test",
             "status": status,
@@ -159,7 +171,7 @@ fn fact_head(approved_on: &str, status: &str, conclusion: Option<&str>) -> Value
     })
 }
 
-fn knows(fake: &FakeGithub, number: u64, item: Value, head: Option<Value>) {
+pub(super) fn knows(fake: &FakeGithub, number: u64, item: Value, head: Option<Value>) {
     let key = format!("example-org/tasks#{number}");
     fake.items.borrow_mut().insert(key.clone(), item);
     if let Some(head) = head {
@@ -167,11 +179,11 @@ fn knows(fake: &FakeGithub, number: u64, item: Value, head: Option<Value>) {
     }
 }
 
-fn first_request() -> Result<FetchRequest> {
+pub(super) fn first_request() -> Result<FetchRequest> {
     request(BTreeMap::from([(stream_id(&tasks()), CURSOR.to_owned())]))
 }
 
-fn labelled<'a>(outcome: &'a SourceOutcome, label: &str) -> Vec<&'a Record> {
+pub(super) fn labelled<'a>(outcome: &'a SourceOutcome, label: &str) -> Vec<&'a Record> {
     outcome
         .records
         .iter()
@@ -179,35 +191,43 @@ fn labelled<'a>(outcome: &'a SourceOutcome, label: &str) -> Vec<&'a Record> {
         .collect()
 }
 
-fn watch_file(request: &FetchRequest) -> Result<Value> {
+pub(super) fn watch_file(request: &FetchRequest) -> Result<Value> {
     let path = request.state_dir.join("watch.json");
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     Ok(serde_json::from_str(&text)?)
 }
 
-fn watched_numbers(request: &FetchRequest) -> Result<Vec<u64>> {
+pub(super) fn watched_numbers(request: &FetchRequest) -> Result<Vec<u64>> {
     Ok(watch_file(request)?
         .pointer("/items/github:example-org~1tasks")
         .and_then(Value::as_array)
-        .map(|numbers| numbers.iter().filter_map(Value::as_u64).collect())
-        .unwrap_or_default())
+        .map_or_default(|numbers| numbers.iter().filter_map(Value::as_u64).collect()))
 }
 
-fn requested_seconds() -> Result<i64> {
+pub(super) fn requested_seconds() -> Result<i64> {
     Ok(at(REQUESTED)?.timestamp())
 }
 
-fn take_logged() -> Result<Vec<Value>> {
-    LOGGED_REQUESTS
-        .with(|logged| std::mem::take(&mut *logged.borrow_mut()))
+/// The review-request lines the source logged, each as standard error carries it.
+pub(super) fn take_logged_lines(fake: &FakeGithub) -> Vec<String> {
+    fake.logged
+        .borrow()
+        .iter()
+        .filter(|event| matches!(event, Event::ReviewRequest(_)))
+        .map(Event::line)
+        .collect()
+}
+
+pub(super) fn take_logged(fake: &FakeGithub) -> Result<Vec<Value>> {
+    take_logged_lines(fake)
         .iter()
         .map(|line| serde_json::from_str(line).context("a logged line is JSON"))
         .collect()
 }
 
 /// The warnings the run gave for the repository's stream.
-fn stream_warnings(outcome: &SourceOutcome) -> Vec<String> {
+pub(super) fn stream_warnings(outcome: &SourceOutcome) -> Vec<String> {
     let stream = stream_id(&tasks());
     outcome
         .warnings
@@ -284,9 +304,11 @@ fn a_not_ready_code_owner_request_is_watched_and_emitted_once_ready() -> Result<
     let second_request = next_request(&first, &waiting)?;
     let ready = run(&fake, &second_request, &ruled(60))?;
 
-    assert_eq!(
-        fake.get_log.borrow().len(),
-        0,
+    assert!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .all(|url| url.contains("/rules/branches/")),
         "{:?}",
         fake.get_log.borrow()
     );
@@ -333,6 +355,10 @@ fn a_persons_request_by_name_becomes_a_record_at_once() -> Result<()> {
             "requested": PERSON,
             "as_code_owner": false,
             "head": HEAD,
+            "code_owner_required": true,
+            "classic_protection": "present",
+            "review_requests": [{"reviewer": PERSON, "team": false, "as_code_owner": false}],
+            "reviews": null,
         })
     );
     assert_eq!(record.ts, at(REQUESTED)?);
@@ -358,8 +384,8 @@ fn an_assignment_to_the_person_becomes_an_assigned_record() -> Result<()> {
             "state": "OPEN",
             "title": "Task 7",
             "url": "https://github.com/example-org/tasks/issues/7",
-            "assignees": {"nodes": [{"login": PERSON}]},
-            "timelineItems": {"nodes": [{
+            "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{"login": PERSON}]},
+            "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
                 "__typename": "AssignedEvent",
                 "createdAt": REQUESTED,
                 "actor": actor("Bot", "example-implementer"),
@@ -452,7 +478,7 @@ fn a_spent_facts_budget_leaves_the_rest_in_the_watch_list() -> Result<()> {
     let warned = stream_warnings(&outcome);
     assert!(
         warned.contains(
-            &"github:example-org/tasks: the run's GraphQL fact budget ran out; 2 item(s) wait in the watch list for the next fetch"
+            &"github:example-org/tasks: GitHub facts unread: 2 item(s); reason=graphql-budget; the run's GraphQL fact budget ran out"
                 .to_owned()
         ),
         "{warned:?}"
@@ -473,38 +499,10 @@ fn an_unanswered_fact_query_keeps_its_items_in_the_watch_list() -> Result<()> {
     let warned = stream_warnings(&outcome);
     assert!(
         warned.contains(
-            &"github:example-org/tasks: GitHub's GraphQL API did not answer the facts of 1 item(s); they wait in the watch list for the next fetch"
+            &"github:example-org/tasks: GitHub facts unread: 1 item(s); reason=unanswered-query; GitHub's GraphQL API did not answer the facts"
                 .to_owned()
         ),
         "{warned:?}"
-    );
-    Ok(())
-}
-
-#[test]
-fn seed_watch_merges_items_and_the_next_run_reads_their_facts() -> Result<()> {
-    let fake = fake();
-    feed(&fake, Vec::new());
-    knows(
-        &fake,
-        58,
-        owner_pull(58),
-        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
-    );
-    let first = first_request()?;
-    let items = BTreeMap::from([
-        ("github:example-org/tasks".to_owned(), BTreeSet::from([58])),
-        ("github:example-org/other".to_owned(), BTreeSet::from([3])),
-    ]);
-    assert_eq!(seed_watch(&first.state_dir, &items)?, 2);
-    assert_eq!(seed_watch(&first.state_dir, &items)?, 0);
-    let outcome = run(&fake, &first, &ruled(60))?;
-
-    assert_eq!(labelled(&outcome, "review-request").len(), 1);
-    // A repository the app does not read leaves the list once every installation answered.
-    assert_eq!(
-        watch_file(&first)?,
-        json!({"version": 1, "items": {"github:example-org/tasks": [58]}})
     );
     Ok(())
 }
@@ -539,6 +537,7 @@ fn facts_merge_into_the_pull_request_records_raw() -> Result<()> {
             "draft": false,
             "head": HEAD,
             "review_decision": "REVIEW_REQUIRED",
+            "classic_protection": "present",
             "review_requests": [
                 {"reviewer": PERSON, "team": false, "as_code_owner": true},
                 {"reviewer": "research", "team": true, "as_code_owner": true},
@@ -549,62 +548,630 @@ fn facts_merge_into_the_pull_request_records_raw() -> Result<()> {
 }
 
 #[test]
-fn each_pending_request_is_logged_with_its_verdict() -> Result<()> {
+fn a_ruleset_can_establish_the_required_code_owner_review() -> Result<()> {
     let fake = fake();
-    feed(&fake, vec![rest_pull(58), rest_pull(59), rest_pull(60)]);
+    feed(&fake, vec![rest_pull(58), rest_pull(59)]);
+    for number in [58, 59] {
+        let mut item = owner_pull(number);
+        *item.get_mut("baseRef").context("base ref")? = Value::Null;
+        *item.get_mut("baseRefName").context("base name")? = json!("release/topic");
+        knows(
+            &fake,
+            number,
+            item,
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+    }
+    let url = format!(
+        "{}/repos/example-org/tasks/rules/branches/release%2Ftopic?per_page=100",
+        api_base()
+    );
+    fake.page(&url, page(vec![
+        json!({"type":"pull_request","parameters":{"require_code_owner_review":true}}),
+        json!({"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"test"}]}}),
+    ]));
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        2,
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|read| **read == url)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_truncated_ruleset_answer_does_not_fall_back_to_an_incomplete_rule() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
     knows(
         &fake,
         58,
         owner_pull(58),
         Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
     );
-    knows(
-        &fake,
-        59,
-        fact_pull(59, "OPEN", vec![to_team("research")], Vec::new()),
-        None,
+    let url = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
     );
-    knows(
-        &fake,
-        60,
-        owner_pull(60),
-        Some(fact_head(OLDER, "COMPLETED", Some("SUCCESS"))),
-    );
-    take_logged()?;
-    run(&fake, &first_request()?, &ruled(60))?;
+    let mut answer = page(vec![
+        json!({"type":"pull_request","parameters":{"require_code_owner_review":true}}),
+    ]);
+    answer.next = Some(format!("{url}&page=2"));
+    fake.page(&url, answer);
+    let first = first_request()?;
+    let outcome = run(&fake, &first, &ruled(60))?;
+    assert!(labelled(&outcome, "review-request").is_empty());
+    assert_eq!(watched_numbers(&first)?, vec![58]);
+    Ok(())
+}
 
-    let line = |item: &str, to: &str, verdict: &str, why: &str| json!({"event": "review-request", "item": item, "to": to, "verdict": verdict, "why": why});
+#[test]
+fn branch_rule_reads_do_not_exceed_the_paid_rest_budget() -> Result<()> {
+    let fake = fake();
+    feed(&fake, Vec::new());
+    let first = first_request()?;
+    seed_watch(
+        &first.state_dir,
+        &BTreeMap::from([("github:example-org/tasks".to_owned(), BTreeSet::from([58]))]),
+    )?;
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let mut configured = ruled(60);
+    configured.request_budget = 1;
+    let outcome = run(&fake, &first, &configured)?;
+    assert!(
+        fake.get_log.borrow().len() <= 1,
+        "{:?}",
+        fake.get_log.borrow()
+    );
+    assert!(labelled(&outcome, "review-request").is_empty());
+    assert_eq!(watched_numbers(&first)?, vec![58]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_ruleset_read_leaves_the_request_waiting() -> Result<()> {
+    let url = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    let forbidden = format!(
+        r#"GitHub answered 403 Forbidden {{"message":"Resource not accessible by integration"}}, to GET {url}"#
+    );
+    let bad_gateway = format!("GitHub answered 502 Bad Gateway <html>, to GET {url}");
+    for failure in [None, Some("403"), Some("5xx"), Some("network")] {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        knows(
+            &fake,
+            58,
+            owner_pull(58),
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+        match failure {
+            Some("403") => {
+                fake.failures
+                    .borrow_mut()
+                    .insert(url.clone(), forbidden.clone());
+            }
+            Some("5xx") => {
+                fake.failures
+                    .borrow_mut()
+                    .insert(url.clone(), bad_gateway.clone());
+            }
+            Some(_) => {
+                fake.no_answer.borrow_mut().insert(url.clone(), 3);
+            }
+            None => {}
+        }
+        let first = first_request()?;
+        let outcome = run(&fake, &first, &ruled(60))?;
+        let records = labelled(&outcome, "review-request").len();
+        let warned = stream_warnings(&outcome)
+            .iter()
+            .any(|warning| warning.contains("1 item(s); reason=unread-branch-rules"));
+        if failure.is_none() {
+            // The control: the same request with the ruleset read is ready.
+            assert_eq!((records, warned), (1, false), "{:?}", outcome.warnings);
+            continue;
+        }
+        assert_eq!(
+            (records, warned),
+            (0, true),
+            "{failure:?}: {:?}",
+            outcome.warnings
+        );
+        assert_eq!(watched_numbers(&first)?, vec![58], "{failure:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn readable_classic_protection_is_used_when_the_rules_endpoint_is_missing() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        owner_pull(58),
+        Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+    );
+    let url = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    let mut answer = page(Vec::new());
+    answer.kind = PageKind::Missing;
+    fake.page(&url, answer);
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
     assert_eq!(
-        take_logged()?,
-        vec![
-            line("github:example-org/tasks#58", "person", "ready", "ready"),
-            line(
-                "github:example-org/tasks#59",
-                "team",
-                "not-eligible",
-                "team"
-            ),
-            line(
-                "github:example-org/tasks#60",
-                "person",
-                "waiting",
-                "unreviewed-head"
-            ),
-        ]
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
     );
     Ok(())
 }
 
 #[test]
-fn github_item_names_the_repository_and_number_of_an_item_pointer() {
+fn a_hidden_reviewer_warns_once_without_poisoning_its_ten_item_query() -> Result<()> {
+    let fake = fake();
+    feed(&fake, (58..68).map(rest_pull).collect());
+    for number in 58..68 {
+        let mut item = owner_pull(number);
+        if number == 58 {
+            item.pointer_mut("/reviewRequests/nodes")
+                .and_then(Value::as_array_mut)
+                .context("pending requests")?
+                .extend([
+                    json!({"asCodeOwner": true, "requestedReviewer": null}),
+                    json!({"asCodeOwner": false, "requestedReviewer": null}),
+                ]);
+        }
+        knows(
+            &fake,
+            number,
+            item,
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+    }
+    let first = first_request()?;
+    let outcome = run(&fake, &first, &ruled(60))?;
+    let pulls = labelled(&outcome, "pull_request");
+    assert_eq!(pulls.len(), 10);
+    for number in 58..68 {
+        let pointer = format!("github:example-org/tasks#{number}");
+        let pull = pulls
+            .iter()
+            .find(|record| record.pointer == pointer)
+            .context("each item retains its facts")?;
+        assert_eq!(pull.raw.get("head"), Some(&json!(HEAD)), "{pointer}");
+    }
+    let hidden = pulls
+        .iter()
+        .find(|record| record.pointer == "github:example-org/tasks#58")
+        .context("item with hidden reviewer")?;
+    let pending = hidden
+        .raw
+        .get("review_requests")
+        .and_then(Value::as_array)
+        .context("stored pending requests")?;
+    assert_eq!(pending.len(), 3);
     assert_eq!(
-        github_item("github:example-org/tasks#58/comment/1"),
-        Some(("github:example-org/tasks".to_owned(), 58))
+        pending.get(1),
+        Some(&json!({"reviewer": null, "team": null, "as_code_owner": true}))
+    );
+    let requests = labelled(&outcome, "review-request");
+    assert_eq!(requests.len(), 9);
+    assert!(requests
+        .iter()
+        .all(|record| !record.pointer.starts_with("github:example-org/tasks#58/")));
+    let warnings = stream_warnings(&outcome);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings.first().context("hidden reviewer warning")?;
+    assert!(warning.contains("github:example-org/tasks#58"), "{warning}");
+    assert!(
+        warning.contains("2 pending review request(s) with a hidden reviewer"),
+        "{warning}"
+    );
+    let log = take_logged(&fake)?;
+    assert!(
+        log.iter().any(
+            |line| line.get("item") == Some(&json!("github:example-org/tasks#58"))
+                && line.get("verdict") == Some(&json!("waiting"))
+                && line.get("why") == Some(&json!("hidden-code-owner-reviewer"))
+        ),
+        "{log:?}"
+    );
+    assert_eq!(watched_numbers(&first)?.len(), 10);
+    assert_eq!(fake.fact_queries(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_persons_direct_request_keeps_hidden_code_owner_facts() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    knows(
+        &fake,
+        58,
+        fact_pull(
+            58,
+            "OPEN",
+            vec![
+                to_person(false),
+                json!({"asCodeOwner": true, "requestedReviewer": null}),
+            ],
+            vec![asked(&actor("User", "ada"))],
+        ),
+        None,
+    );
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    let requests = labelled(&outcome, "review-request");
+    let record = requests.first().context("direct request is kept")?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(record.raw.get("kind"), Some(&json!("by_name")));
+    assert_eq!(
+        record.raw.pointer("/review_requests/1"),
+        Some(&json!({
+            "reviewer": null, "team": null, "as_code_owner": true,
+        }))
+    );
+    assert_eq!(stream_warnings(&outcome).len(), 1);
+    Ok(())
+}
+
+/// `value` with the field at `path` replaced.
+pub(super) fn changed(mut value: Value, path: &str, replacement: Value) -> Result<Value> {
+    *value.pointer_mut(path).context("fixture field")? = replacement;
+    Ok(value)
+}
+
+#[test]
+fn a_head_with_no_checks_is_ready_when_the_rules_require_none() -> Result<()> {
+    let no_contexts = |item: Value| {
+        changed(
+            item,
+            "/baseRef/branchProtectionRule/requiredStatusCheckContexts",
+            json!([]),
+        )
+    };
+    let rollup = "/commits/nodes/0/commit/statusCheckRollup";
+    let approved = || fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
+    let null_rollup = changed(approved(), rollup, Value::Null)?;
+    let empty_rollup = changed(approved(), &format!("{rollup}/contexts/nodes"), json!([]))?;
+    // Control: classic protection GitHub would not show, so a ruleset alone names the rules,
+    // and a check the classic rule requires could still be missing from the head.
+    let unreadable_classic = changed(owner_pull(58), "/baseRef", json!({}))?;
+    let ruleset = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    let cases = [
+        (no_contexts(owner_pull(58))?, null_rollup.clone(), false, 1),
+        (no_contexts(owner_pull(58))?, empty_rollup, false, 1),
+        (unreadable_classic, null_rollup.clone(), true, 0),
+        // Control: the rules name a check, which the head does not report yet.
+        (owner_pull(58), null_rollup, false, 0),
+    ];
+    for (index, (item, head, with_ruleset, expected)) in cases.into_iter().enumerate() {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        knows(&fake, 58, item, Some(head));
+        if with_ruleset {
+            fake.page(
+                &ruleset,
+                page(vec![json!({
+                    "type": "pull_request",
+                    "parameters": {"require_code_owner_review": true},
+                })]),
+            );
+        }
+        let first = first_request()?;
+        let outcome = run(&fake, &first, &ruled(60))?;
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            expected,
+            "case {index}: {:?}",
+            outcome.warnings
+        );
+        if expected == 0 {
+            assert!(
+                stream_warnings(&outcome)
+                    .iter()
+                    .any(|warning| warning.contains("1 item(s); reason=incomplete-facts")),
+                "case {index}: {:?}",
+                outcome.warnings
+            );
+            assert_eq!(watched_numbers(&first)?, vec![58], "case {index}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_limited_token_cannot_tell_a_head_with_no_checks() -> Result<()> {
+    for limited in [false, true] {
+        let fake = FakeGithub {
+            readiness_limited: limited,
+            ..fake()
+        };
+        feed(&fake, vec![rest_pull(58)]);
+        let item = changed(
+            owner_pull(58),
+            "/baseRef/branchProtectionRule/requiredStatusCheckContexts",
+            json!([]),
+        )?;
+        let head = changed(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            "/commits/nodes/0/commit/statusCheckRollup",
+            Value::Null,
+        )?;
+        knows(&fake, 58, item, Some(head));
+        let outcome = run(&fake, &first_request()?, &ruled(60))?;
+        let warned = stream_warnings(&outcome)
+            .iter()
+            .any(|warning| warning.contains("1 item(s); reason=unread-required-statuses"));
+        assert_eq!(
+            (labelled(&outcome, "review-request").len(), warned),
+            if limited { (0, true) } else { (1, false) },
+            "{:?}",
+            outcome.warnings
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_ruleset_gate_the_source_does_not_read_keeps_a_head_with_no_checks_waiting() -> Result<()> {
+    let pull_rule = json!({
+        "type": "pull_request",
+        "parameters": {"require_code_owner_review": true},
+    });
+    let status_rule = json!({
+        "type": "required_status_checks",
+        "parameters": {"required_status_checks": [{"context": "test"}]},
+    });
+    let workflow_rule = json!({
+        "type": "workflows",
+        "parameters": {"workflows": [{
+            "path": ".github/workflows/required.yml", "repository_id": 1, "ref": "refs/heads/main",
+        }]},
+    });
+    let ruleset = format!(
+        "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+        api_base()
+    );
+    // Each case: the rules, then why the request waits, or `None` when it is ready.
+    for (name, rules, waits) in [
+        // Controls: a ruleset with no check, or with a rule that never waits on a result.
+        ("no required check", vec![pull_rule.clone()], None),
+        (
+            "a deletion rule",
+            vec![pull_rule.clone(), json!({"type": "deletion"})],
+            None,
+        ),
+        (
+            "a required status",
+            vec![pull_rule.clone(), status_rule],
+            Some("incomplete-facts"),
+        ),
+        // A required workflow blocks the merge until it runs, and names no status context.
+        (
+            "a required workflow",
+            vec![pull_rule.clone(), workflow_rule],
+            Some("unread-gate:workflows"),
+        ),
+        // A rule type this build does not know fails closed.
+        (
+            "an unknown rule",
+            vec![pull_rule, json!({"type": "some_new_gate"})],
+            Some("unread-gate:some_new_gate"),
+        ),
+    ] {
+        let fake = fake();
+        feed(&fake, vec![rest_pull(58)]);
+        let item = changed(owner_pull(58), "/baseRef", Value::Null)?;
+        let head = changed(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            "/commits/nodes/0/commit/statusCheckRollup",
+            Value::Null,
+        )?;
+        knows(&fake, 58, item, Some(head));
+        fake.page(&ruleset, page(rules));
+        let first = first_request()?;
+        let outcome = run(&fake, &first, &ruled(60))?;
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            usize::from(waits.is_none()),
+            "{name}: {:?}",
+            outcome.warnings
+        );
+        let Some(why) = waits else {
+            continue;
+        };
+        assert_eq!(
+            whys(&fake)?,
+            vec![("github:example-org/tasks#58".to_owned(), why.to_owned())],
+            "{name}"
+        );
+        let warned = if why == "incomplete-facts" {
+            "1 item(s); reason=incomplete-facts"
+        } else {
+            "item count unknown; reason=unread-gate"
+        };
+        assert!(
+            stream_warnings(&outcome)
+                .iter()
+                .any(|warning| warning.contains(warned)),
+            "{name}: {:?}",
+            outcome.warnings
+        );
+        assert_eq!(watched_numbers(&first)?, vec![58], "{name}");
+    }
+    Ok(())
+}
+
+/// The facts-unread lines the source logged, as standard error carries them.
+fn facts_unread_lines(fake: &FakeGithub) -> Result<Vec<Value>> {
+    fake.logged
+        .borrow()
+        .iter()
+        .map(Event::line)
+        .map(|line| serde_json::from_str::<Value>(&line).context("a logged line is JSON"))
+        .filter(|line| {
+            line.as_ref().map_or(true, |line| {
+                line.get("event") == Some(&json!("facts-unread"))
+            })
+        })
+        .collect()
+}
+
+/// Pull requests `numbers` on `main`, each a code-owner request whose head has one passing
+/// required check, under a ruleset that requires code-owner review and holds `gates` too.
+/// Returns the run and the fake it read.
+fn passing_heads_under(numbers: &[u64], gates: &[Value]) -> Result<(FakeGithub, SourceOutcome)> {
+    let fake = fake();
+    feed(
+        &fake,
+        numbers.iter().map(|number| rest_pull(*number)).collect(),
+    );
+    for number in numbers {
+        knows(
+            &fake,
+            *number,
+            owner_pull(*number),
+            Some(fact_head(HEAD, "COMPLETED", Some("SUCCESS"))),
+        );
+    }
+    let mut rules = vec![json!({
+        "type": "pull_request",
+        "parameters": {"require_code_owner_review": true},
+    })];
+    rules.extend(gates.iter().cloned());
+    fake.page(
+        &format!(
+            "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+            api_base()
+        ),
+        page(rules),
+    );
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    Ok((fake, outcome))
+}
+
+/// The `why` of each logged review-request line, by item.
+fn whys(fake: &FakeGithub) -> Result<Vec<(String, String)>> {
+    Ok(take_logged(fake)?
+        .iter()
+        .filter(|line| line.get("to") == Some(&json!("person")))
+        .map(|line| {
+            (
+                line.get("item")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                line.get("why")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect())
+}
+
+#[test]
+fn a_head_with_a_passing_check_waits_on_a_required_workflow() -> Result<()> {
+    let (fake, outcome) = passing_heads_under(
+        &[58],
+        &[json!({
+            "type": "workflows",
+            "parameters": {"workflows": [{
+                "path": ".github/workflows/required.yml", "repository_id": 1, "ref": "refs/heads/main",
+            }]},
+        })],
+    )?;
+    assert!(
+        labelled(&outcome, "review-request").is_empty(),
+        "{:?}",
+        outcome.warnings
     );
     assert_eq!(
-        github_item("github:example-org/tasks#58"),
-        Some(("github:example-org/tasks".to_owned(), 58))
+        whys(&fake)?,
+        vec![(
+            "github:example-org/tasks#58".to_owned(),
+            "unread-gate:workflows".to_owned()
+        )]
     );
-    assert_eq!(github_item("github:example-org/tasks@d56570d"), None);
-    assert_eq!(github_item("slack:C0EXAMPLE01/1"), None);
+    Ok(())
+}
+
+#[test]
+fn a_head_with_a_passing_check_is_ready_under_a_deletion_rule() -> Result<()> {
+    // Control: a rule that never waits on a result leaves the request ready.
+    let (fake, outcome) = passing_heads_under(&[58], &[json!({"type": "deletion"})])?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&fake)?,
+        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
+    );
+    assert_eq!(facts_unread_lines(&fake)?, Vec::<Value>::new());
+    Ok(())
+}
+
+#[test]
+fn an_unknown_ruleset_gate_keeps_requests_waiting_and_is_logged_once_per_branch() -> Result<()> {
+    let (fake, outcome) = passing_heads_under(
+        &[58, 59],
+        &[
+            json!({"type": "some_new_gate"}),
+            json!({"type": "code_scanning", "parameters": {"code_scanning_tools": []}}),
+        ],
+    )?;
+    assert!(
+        labelled(&outcome, "review-request").is_empty(),
+        "{:?}",
+        outcome.warnings
+    );
+    let gate = "unread-gate:code_scanning,some_new_gate".to_owned();
+    assert_eq!(
+        whys(&fake)?,
+        vec![
+            ("github:example-org/tasks#58".to_owned(), gate.clone()),
+            ("github:example-org/tasks#59".to_owned(), gate),
+        ]
+    );
+    // One line for the repository's base branch, however many requests wait on it.
+    assert_eq!(
+        facts_unread_lines(&fake)?,
+        vec![json!({
+            "event": "facts-unread", "stream": "github:example-org/tasks",
+            "reason": "unread-gate", "count": null, "retryable": false,
+        })]
+    );
+    assert!(
+        stream_warnings(&outcome).iter().any(|warning| warning
+            .contains("GitHub facts unread: item count unknown; reason=unread-gate; branch main")),
+        "{:?}",
+        outcome.warnings
+    );
+    Ok(())
 }

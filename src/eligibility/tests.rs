@@ -119,12 +119,17 @@ fn notification(id: &str, headers: &[(&str, &str)], text: &str) -> Record {
     }
 }
 
+/// The verdict with `reason`; `kept` says what the test expects of it, and must agree with the
+/// decision the reason makes.
 fn verdict(kept: bool, reason: Reason, author_kind: AuthorKind) -> Verdict {
-    Verdict {
+    let expected = Verdict::new(reason, author_kind);
+    assert_eq!(
+        expected.kept(),
         kept,
-        reason,
-        author_kind,
-    }
+        "{reason:?} decides {:?}",
+        expected.decision()
+    );
+    expected
 }
 
 #[test]
@@ -294,27 +299,47 @@ fn review_request_records_are_kept_by_kind() -> Result<()> {
             raw,
         )
     };
+    let ready = json!({"kind": "ready", "actor": "example-implementer[bot]", "actor_type": "Bot",
+        "requested": "example-person"});
     assert_eq!(
-        rule.verdict(&request(
-            "example-implementer[bot]",
-            json!({"kind": "ready", "actor": "example-implementer[bot]", "actor_type": "Bot"})
-        )),
+        rule.verdict(&request("example-implementer[bot]", ready.clone())),
         verdict(true, Reason::ReviewRequestReady, AuthorKind::Bot)
     );
+    let by_name = json!({"kind": "by_name", "actor": "ada", "actor_type": "User",
+        "requested": "Example-Person"});
     assert_eq!(
-        rule.verdict(&request(
-            "ada",
-            json!({"kind": "by_name", "actor": "ada", "actor_type": "User"})
-        )),
+        rule.verdict(&request("ada", by_name.clone())),
         verdict(true, Reason::ReviewRequestByName, AuthorKind::Person)
     );
     assert_eq!(
         rule.verdict(&request(
             "example-implementer[bot]",
-            json!({"kind": "by_name", "actor": "example-implementer[bot]", "actor_type": "Bot"})
+            json!({"kind": "by_name", "actor": "example-implementer[bot]", "actor_type": "Bot",
+                "requested": "example-person"})
         )),
         verdict(false, Reason::ReviewRequestNotEligible, AuthorKind::Bot)
     );
+    // A request the record says was asked of someone else, or of no one it names, is not the
+    // person's, as when `person_login` changed after the window was fetched.
+    for (author, kind, raw) in [
+        ("example-implementer[bot]", AuthorKind::Bot, ready),
+        ("ada", AuthorKind::Person, by_name),
+    ] {
+        let Value::Object(fields) = raw else {
+            anyhow::bail!("the fixture's raw is not an object");
+        };
+        let mut elsewhere = fields.clone();
+        elsewhere.insert("requested".to_owned(), json!("someone-else"));
+        let mut unnamed = fields;
+        unnamed.remove("requested");
+        for raw in [Value::Object(elsewhere), Value::Object(unnamed)] {
+            assert_eq!(
+                rule.verdict(&request(author, raw.clone())),
+                verdict(false, Reason::ReviewRequestNotEligible, kind),
+                "{raw}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -496,11 +521,24 @@ fn dropped_in_reads_each_window_once_per_rule() -> Result<()> {
     let window = Window { id, dir };
     let rule = Eligibility::configured(&tree_config(RULED)?)?;
 
-    let first = rule.dropped_in(&window)?;
-    let second = rule.dropped_in(&window)?;
+    let delta = crate::delta::Delta {
+        version: 1,
+        window: window.id.to_string(),
+        window_end: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        generated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        previous_window: None,
+        new_messages: Vec::new(),
+        unreviewed: Vec::new(),
+        closed_since_previous: Vec::new(),
+        opened_since_previous: Vec::new(),
+        omitted_messages: None,
+        omitted_changes: None,
+    };
+    let first = rule.dropped_in(&window, &delta)?;
+    let second = rule.dropped_in(&window, &delta)?;
     fs::remove_file(window.dir.join("records.jsonl"))?;
-    let third = rule.dropped_in(&window);
-    let off = Eligibility::off().dropped_in(&window);
+    let third = rule.dropped_in(&window, &delta);
+    let off = Eligibility::off().dropped_in(&window, &delta);
     fs::remove_dir_all(&root)?;
 
     assert_eq!(
@@ -513,5 +551,27 @@ fn dropped_in_reads_each_window_once_per_rule() -> Result<()> {
     assert!(Arc::ptr_eq(&first, &second));
     assert!(third.is_ok_and(|third| Arc::ptr_eq(&first, &third)));
     assert!(off.is_ok_and(|off| off.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn review_request_mail_keeps_a_text_mention_even_when_an_agent_sent_it() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(RULED_WITH_MAIL)?)?;
+    for sender in ["example-implementer[bot]", "example-agent"] {
+        let record = notification(
+            "aaaaaaaaaaaaaaaa",
+            &[
+                ("X-GitHub-Reason", "review_requested"),
+                ("X-GitHub-Sender", sender),
+            ],
+            "@example-person please review this change",
+        );
+        assert_eq!(
+            rule.verdict(&record).reason,
+            Reason::NamesPerson,
+            "{sender}"
+        );
+        assert!(rule.admits(&record), "{sender}");
+    }
     Ok(())
 }

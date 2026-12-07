@@ -14,7 +14,9 @@ use std::process::{Command, Stdio};
 use anyhow::{anyhow, ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, scratch, script_function, write_executable};
+use crate::fixtures::{
+    ledger_constants, remove_scratch, scratch, script_function, write_executable,
+};
 
 /// The longest a job-log line may be: far under the about 100 KB at which Cloud Logging stops
 /// reading a line as JSON and stores it as text, its fields gone.
@@ -32,7 +34,8 @@ pub(crate) fn summarized(events: &str) -> Result<Vec<Value>> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "{}\n{}\nsummarize_events",
+            "{}\n{}\n{}\nsummarize_events",
+            ledger_constants()?,
             script_function("error_class_def")?,
             script_function("summarize_events")?
         ))
@@ -853,7 +856,8 @@ fn run_session_with_stand_ins(root: &Path) -> Result<Streamed> {
         ),
     )?;
     let script = format!(
-        "set -eu\n{classes}\n{summarize}\n{run}\nAGENT_USER=ctx-agent\nagent_group=0\nCTX_MODEL=anthropic/example-model\nSESSION_MINUTES=50\nprompt='Run the probe.'\nsession_dir=\"$1/data/agent-sessions/{SESSION}\"\nstatus=0\nrun_session >\"$1/job.log\" || status=$?\nexit \"$status\"\n",
+        "set -eu\n{constants}\n{classes}\n{summarize}\n{run}\nAGENT_USER=ctx-agent\nagent_group=0\nrunner_root=/opt/ctx-memory\nCTX_MODEL=anthropic/example-model\nSESSION_MINUTES=50\nprompt='Run the probe.'\nsession_dir=\"$1/data/agent-sessions/{SESSION}\"\nstatus=0\nrun_session >\"$1/job.log\" || status=$?\nexit \"$status\"\n",
+        constants = ledger_constants()?,
         classes = script_function("error_class_def")?,
         summarize = script_function("summarize_events")?,
         run = script_function("run_session")?,

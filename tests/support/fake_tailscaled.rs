@@ -8,25 +8,43 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
+use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-/// A fake local API listening at `socket` until the test process exits.
+/// A fake local API whose socket is removed when the fixture is dropped.
 pub struct FakeTailscaled {
     pub socket: PathBuf,
+    directory: PathBuf,
 }
 
 impl FakeTailscaled {
-    /// Serves `nodes` (address, tags) from a socket inside `dir`.
+    /// Serves `nodes` from a short, private directory, independent of `TMPDIR`.
     ///
     /// # Errors
     ///
     /// Returns an error when the socket cannot be bound.
-    pub fn start(dir: &std::path::Path, nodes: &[(&str, &[&str])]) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let socket = dir.join("tailscaled.sock");
-        let listener = UnixListener::bind(&socket)?;
+    pub fn start(nodes: &[(&str, &[&str])]) -> Result<Self> {
+        let output = Command::new("mktemp")
+            .args(["-d", "/tmp/ctx-tailscaled.XXXXXX"])
+            .output()
+            .context("creating a short socket directory")?;
+        ensure!(
+            output.status.success(),
+            "creating a short socket directory: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let directory = PathBuf::from(
+            String::from_utf8(output.stdout)
+                .context("socket directory is not UTF-8")?
+                .trim_end(),
+        );
+        let api = Self {
+            socket: directory.join("tailscaled.sock"),
+            directory,
+        };
+        let listener = UnixListener::bind(&api.socket)?;
         let nodes: Vec<(String, Vec<String>)> = nodes
             .iter()
             .map(|(address, tags)| {
@@ -72,6 +90,12 @@ impl FakeTailscaled {
                 );
             }
         });
-        Ok(Self { socket })
+        Ok(api)
+    }
+}
+
+impl Drop for FakeTailscaled {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
     }
 }

@@ -16,13 +16,14 @@ pub(super) use super::super::super::{
     FetchRequest, Session, SourceOutcome, SourceRef, StreamStatus,
 };
 pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
+pub(super) use super::super::events::Event;
 pub(super) use super::super::records::{
     commits_url, compare_url, head_url, issue_comments_url, issues_url, pull_review_comments_url,
     pull_reviews_url, stream_id,
 };
 pub(super) use super::super::{
     declared_list_ids, excluded_repositories, fetch_with_api, installations, parse_config,
-    Excluded, GithubApi, GithubConfig, Request, PROTOCOL_VERSION,
+    Excluded, GithubApi, GithubConfig, Out, Request, PROTOCOL_VERSION,
 };
 
 pub(super) const WINDOW_END: &str = "2026-10-27T00:00:00Z";
@@ -60,6 +61,9 @@ pub(super) struct FakeGithub {
     /// How many more requests for each URL GitHub refuses with `401`, as it refuses a token from
     /// the token secret that the minter has since replaced.
     pub(super) unauthorized: RefCell<BTreeMap<String, u32>>,
+    /// What GitHub answers to each URL it refuses with an HTTP status, as the client reports
+    /// that refusal: `GitHub answered <status> <body>, to GET <url>`.
+    pub(super) failures: RefCell<BTreeMap<String, String>>,
     /// For each time the source read the token secret again, how many reads it had sent then.
     pub(super) tokens_read_at: RefCell<Vec<usize>>,
     /// What the GraphQL API answers of each item (`owner/name#n`) to a fact query.
@@ -68,6 +72,10 @@ pub(super) struct FakeGithub {
     pub(super) heads: RefCell<BTreeMap<String, Value>>,
     /// Errors the GraphQL API answers to every fact query, with no data, when set.
     pub(super) fact_errors: RefCell<Option<Value>>,
+    /// Whether the token lacks the check and status permissions.
+    pub(super) readiness_limited: bool,
+    /// Every line the source logged, oldest first.
+    pub(super) logged: RefCell<Vec<Event>>,
 }
 
 impl FakeGithub {
@@ -204,11 +212,21 @@ impl GithubApi for FakeGithub {
                     .context(Unauthorized),
             );
         }
-        self.pages
-            .borrow()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| anyhow!("no fake page for {url}"))
+        if let Some(failure) = self.failures.borrow().get(url) {
+            return Err(anyhow!("{failure}"));
+        }
+        if let Some(page) = self.pages.borrow().get(url) {
+            return Ok(page.clone());
+        }
+        // A ruleset read the test does not answer finds no rules endpoint (`404`), so the
+        // branch's classic protection rule decides.
+        if url.contains("/rules/branches/") {
+            return Ok(Page {
+                kind: PageKind::Missing,
+                ..Page::default()
+            });
+        }
+        Err(anyhow!("no fake page for {url}"))
     }
 
     fn graphql(&self, _installation: u64, request: &Value) -> Result<Value> {
@@ -247,6 +265,10 @@ impl GithubApi for FakeGithub {
         let sent = self.get_log.borrow().len();
         self.tokens_read_at.borrow_mut().push(sent);
         Ok(())
+    }
+
+    fn readiness_limited(&self, _installation: u64) -> bool {
+        self.readiness_limited
     }
 }
 
@@ -334,7 +356,10 @@ pub(super) fn run_declaring(
         &installations,
         &excluded,
         api,
-        &mut |message| session.accept(message).map(|_| ()),
+        &mut Out {
+            sink: &mut |message| session.accept(message).map(|_| ()),
+            log: &mut |event| api.logged.borrow_mut().push(event),
+        },
     );
     Ok(session.finish(run))
 }

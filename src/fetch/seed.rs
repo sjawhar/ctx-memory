@@ -1,0 +1,127 @@
+//! Seeding the GitHub source's watch list before a fetch reads it: from the windows after the
+//! marker (`--watch-waiting`), or from a file of items (`--watch-items`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use anyhow::{bail, Context as _, Result};
+
+use crate::config::{DataDir, SourceConfig};
+use crate::context::Context;
+use crate::eligibility::PersonRule;
+use crate::source::github::{github_item, seed_watch, Event, Unread};
+use crate::windows;
+
+use super::FetchOptions;
+
+/// Seeds the watch lists as `options` asks, before the sources run: from the windows after the
+/// marker (`--watch-waiting`), then from a file of items (`--watch-items`), saying on standard
+/// error how many items each seed added.
+///
+/// # Errors
+///
+/// Returns an error when either seed asked for fails, as [`from_waiting`] and [`from_file`] say.
+pub(super) fn requested(context: &Context, data: &DataDir, options: &FetchOptions) -> Result<()> {
+    if options.watch_waiting {
+        let (items, windows) = from_waiting(context, data)?;
+        eprintln!("ctx fetch: watch: seeded {items} item(s) from {windows} window(s)");
+    }
+    if let Some(file) = &options.watch_items {
+        let items = from_file(context, data, file)?;
+        eprintln!(
+            "ctx fetch: watch: seeded {items} item(s) from {}",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+/// Adds each issue and pull request the windows after the marker name to the watch list of
+/// every GitHub source that names a `person_login`, so its fact reads bring back the review
+/// requests and assignments those windows were fetched without; returns how many items were
+/// new to a list, and how many windows were read.
+///
+/// # Errors
+///
+/// Returns an error when no GitHub source names a `person_login`, or the marker, a window or a
+/// watch list cannot be read or written.
+fn from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
+    let ruled = ruled_sources(context, "--watch-waiting")?;
+    let (_, held) = crate::marker::held(data)?;
+    let waiting = windows::after(&data.windows(), held.as_ref())?;
+    let mut items: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for window in &waiting {
+        for sourced in window.records()? {
+            if let Some((stream, number)) = github_item(&sourced.record.pointer) {
+                items.entry(stream).or_default().insert(number);
+            }
+        }
+    }
+    Ok((seed(data, &ruled, &items)?, waiting.len()))
+}
+
+/// Adds the issues and pull requests `file` names, one `github:<owner>/<repo>#<number>` a
+/// line, blank lines left out, to the watch list of every GitHub source that names a
+/// `person_login`; returns how many items were new to a list.
+///
+/// # Errors
+///
+/// Returns an error when no GitHub source names a `person_login`, a line names no item, or
+/// the file or a watch list cannot be read or written.
+fn from_file(context: &Context, data: &DataDir, file: &Path) -> Result<usize> {
+    let ruled = ruled_sources(context, "--watch-items")?;
+    let text = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let mut items: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let (stream, number) = github_item(line)
+            .filter(|(stream, number)| *line == format!("{stream}#{number}"))
+            .with_context(|| {
+                format!(
+                    "{}: {line} is not github:<owner>/<repo>#<number>",
+                    file.display()
+                )
+            })?;
+        items.entry(stream).or_default().insert(number);
+    }
+    seed(data, &ruled, &items)
+}
+
+/// The GitHub sources the eligibility rule reads, by the rule's own reading of their settings:
+/// a `person_login` it refuses, such as an empty one, refuses the seed too. `flag` names the
+/// seed in the refusal when there is none.
+fn ruled_sources<'a>(context: &'a Context, flag: &str) -> Result<Vec<&'a SourceConfig>> {
+    let mut ruled = Vec::new();
+    for spec in &context.config.sources {
+        if let Some(rule) = PersonRule::of(spec)? {
+            rule.people()
+                .with_context(|| format!("source {}", spec.id))?;
+            ruled.push(spec);
+        }
+    }
+    if ruled.is_empty() {
+        bail!("{flag} needs a github source with person_login");
+    }
+    Ok(ruled)
+}
+
+/// Adds `items` to the watch list of each of `ruled`; returns how many were new to a list.
+fn seed(
+    data: &DataDir,
+    ruled: &[&SourceConfig],
+    items: &BTreeMap<String, BTreeSet<u64>>,
+) -> Result<usize> {
+    let mut added = 0;
+    for spec in ruled {
+        added += seed_watch(&data.source_state(&spec.id), items).inspect_err(log_unread)?;
+    }
+    Ok(added)
+}
+
+/// Logs the facts a failed seed of the watch list leaves unread, as the source logs a set it
+/// leaves unread (`{"event":"facts-unread", …}`), beside the error that names it.
+fn log_unread(error: &anyhow::Error) {
+    if let Some(unread) = error.downcast_ref::<Unread>() {
+        eprintln!("{}", Event::FactsUnread(unread.clone()).line());
+    }
+}

@@ -1,0 +1,716 @@
+//! Item facts under the eligibility rule: the GraphQL reads of each listed or watched item, its
+//! base branch's rules and its head, and the review-request and assigned records they make.
+//! The REST feed reaches this only through [`Reader`].
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use crate::api::github::{api_base, PageKind, Repo};
+use crate::eligibility::raw::{self, PullFactsRaw};
+use crate::record::Record;
+
+use super::collect::Reader;
+use super::events::{Gates, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
+use super::pulls::{
+    append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
+    parse_items, watched, BranchRules, Completeness, HeadFacts, ItemFacts, Kind, RequiredCheck,
+    Reviewer, Wait, CONTEXTS_PATH, ITEMS_PER_QUERY,
+};
+use super::records::{assigned_built, review_request_built, stream_id, Built};
+use super::states::CheckState;
+use super::watch::Watch;
+use super::{GithubApi, SourceRule};
+
+/// What the run does about item facts under the eligibility rule.
+pub(super) enum Facts<'a> {
+    /// The rule is off: no fact is read and no watch list is kept.
+    Off,
+    /// The watch list cannot be read: no fact is read, the list stays as it is, and each
+    /// stream read holds the cursor it was given, so the items it lists are listed again, and
+    /// their facts read, once the list can be read.
+    Held,
+    Read(FactsRun<'a>),
+}
+
+impl<'a> Facts<'a> {
+    /// The fact reads, when the run reads facts.
+    pub(super) fn run(&mut self) -> Option<&mut FactsRun<'a>> {
+        match self {
+            Self::Read(run) => Some(run),
+            Self::Off | Self::Held => None,
+        }
+    }
+}
+
+/// What one run's fact reads carry from repository to repository under the eligibility rule:
+/// the rule, the fact queries left, and the watch list.
+pub(super) struct FactsRun<'a> {
+    pub(super) rule: &'a SourceRule,
+    pub(super) budget: FactsBudget,
+    pub(super) watch: Watch,
+    pub(super) first_unread: Option<(String, u64)>,
+    pub(super) rules: BTreeMap<(String, String), RulesRead>,
+}
+
+pub(super) enum RulesRead {
+    Known(BranchRules),
+    Unavailable,
+    Incomplete(Wait),
+}
+
+impl FactsRun<'_> {
+    /// Saves the watch list for the next run, first forgetting each stream not in `streams`
+    /// when the run knows every repository the app reads.
+    pub(super) fn finish(mut self, streams: Option<&[String]>, dir: &Path) -> Result<()> {
+        self.watch.set_resume(self.first_unread);
+        if let Some(streams) = streams {
+            self.watch.retain_streams(streams);
+        }
+        self.watch.save(dir)
+    }
+}
+
+/// How many GraphQL fact queries the run may still send.
+pub(super) struct FactsBudget(pub(super) u32);
+
+impl FactsBudget {
+    /// Spends one query, or answers `false` when none is left.
+    fn spend(&mut self) -> bool {
+        let left = self.0 > 0;
+        self.0 = self.0.saturating_sub(1);
+        left
+    }
+}
+
+/// What the facts of one repository's items made: the records, each item's facts, and the
+/// warnings for the stream, each set of facts left unread among them.
+#[derive(Default)]
+pub(super) struct Followed {
+    pub(super) records: Vec<Record>,
+    pub(super) facts: BTreeMap<u64, ItemFacts>,
+    pub(super) warnings: Vec<String>,
+    pub(super) unread: Vec<Unread>,
+    pub(super) requests: Vec<RequestLine>,
+}
+
+/// Reads the facts of `numbers`, then of each item the watch list holds for the repository
+/// that `numbers` leaves out, [`ITEMS_PER_QUERY`] a query, and the head of each pull request
+/// that waits on the person alone as code owner. Each query costs one unit of the run's
+/// budget; an item the budget does not reach, or whose query GitHub did not answer, stays on
+/// the watch list for the next fetch, with a warning. Each item read becomes a review-request
+/// record when its request needs the person, and an assigned record while it is open and
+/// assigned to the person; it stays on the watch list while a review is pending from the
+/// person, and leaves it otherwise, as an item GitHub no longer has does.
+pub(super) fn follow_items<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    numbers: &[u64],
+    facts: &mut FactsRun<'_>,
+    window_end: DateTime<Utc>,
+    reader: &mut Reader<'_, C>,
+) -> Followed {
+    let stream = stream_id(repo);
+    let rule: &SourceRule = facts.rule;
+    let people = &rule.people;
+    let person = people.person();
+    let mut gaps = BTreeMap::new();
+    let mut asked: Vec<u64> = numbers
+        .iter()
+        .copied()
+        .chain(facts.watch.items(&stream))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // The resume point only orders the reads: the run starts there and goes round, so an item
+    // listed fresh below it is read too, or kept for the next run when the budget runs out.
+    if let Some((resume_stream, number)) = facts.watch.resume() {
+        if resume_stream == stream {
+            let split = asked.partition_point(|candidate| *candidate < number);
+            asked.rotate_left(split);
+        }
+    }
+    let mut followed = Followed::default();
+    let mut unread = 0_usize;
+    let mut unanswered = 0_usize;
+    for chunk in asked.chunks(ITEMS_PER_QUERY) {
+        if !facts.budget.spend() {
+            if let Some(number) = chunk.first() {
+                facts
+                    .first_unread
+                    .get_or_insert_with(|| (stream.clone(), *number));
+            }
+            for number in chunk {
+                facts.watch.keep(&stream, *number);
+            }
+            unread += chunk.len();
+            continue;
+        }
+        let Ok(mut items) = reader
+            .api
+            .graphql(reader.installation, &items_query(repo, chunk))
+            .and_then(|answer| parse_items(&answer, chunk))
+        else {
+            for number in chunk {
+                facts.watch.keep(&stream, *number);
+            }
+            unanswered += chunk.len();
+            continue;
+        };
+        read_branch_rules(repo, &mut items, facts, reader, &mut followed);
+        let wanted: Vec<u64> = items
+            .iter()
+            .flatten()
+            .filter(|item| needs_head(item, person))
+            .map(|item| item.number)
+            .collect();
+        let mut heads = if wanted.is_empty() {
+            BTreeMap::new()
+        } else if !facts.budget.spend() {
+            unread += wanted.len();
+            BTreeMap::new()
+        } else if let Some(heads) = read_heads(reader, repo, &wanted, &mut facts.budget) {
+            unanswered += wanted.len().saturating_sub(heads.len());
+            heads
+        } else {
+            unanswered += wanted.len();
+            BTreeMap::new()
+        };
+        for (number, item) in chunk.iter().zip(items) {
+            let Some(mut item) = item else {
+                facts.watch.forget(&stream, *number);
+                continue;
+            };
+            warn_hidden_reviewers(&mut followed, &stream, &item);
+            item.read_head = heads.remove(number);
+            read_head_statuses(repo, &mut item, reader);
+            let found = kind(&item, item.read_head.as_ref(), people);
+            if let Some(reason) = unread_reason(&item, &found) {
+                *gaps.entry(reason).or_default() += 1;
+            }
+            request_lines(&stream, &item, &found, &mut followed.requests);
+            followed
+                .records
+                .extend(item_records(&item, &found, repo, person, window_end));
+            if watched(&item, person) {
+                facts.watch.keep(&stream, *number);
+            } else {
+                facts.watch.forget(&stream, *number);
+            }
+            followed.facts.insert(*number, item);
+        }
+    }
+    fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
+    followed
+}
+
+/// Reads what `item`'s head still needs for its rules: the required statuses its checks do
+/// not report. A token without the check permissions sees no check, so it can tell neither
+/// those nor a head with no check at all.
+fn read_head_statuses<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    item: &mut ItemFacts,
+    reader: &mut Reader<'_, C>,
+) {
+    let (Some(head), Some(rules)) = (&mut item.read_head, &item.rules) else {
+        return;
+    };
+    if !(head.complete || head.no_checks) || head.unread.is_some() {
+        return;
+    }
+    if head.complete {
+        head.unread = read_required_statuses(repo, head, rules, reader).err();
+    }
+    if reader.api.readiness_limited(reader.installation) {
+        head.unread.get_or_insert(Wait::RequiredStatuses);
+    }
+}
+
+fn unread_reason(item: &ItemFacts, found: &Kind) -> Option<UnreadReason> {
+    if let Some(reason) = item.read_head.as_ref().and_then(|head| head.unread) {
+        return reason.unread();
+    }
+    if let Completeness::Incomplete(reason) = item.completeness {
+        return reason.unread();
+    }
+    match found {
+        Kind::UnreadFacts => Some(UnreadReason::IncompleteFacts),
+        Kind::NoRequestEvent => Some(UnreadReason::NoRequestEvent),
+        // A head the run did not read is counted where its query was spent or unanswered.
+        Kind::Waiting {
+            why: Wait::NoHeadFacts,
+            ..
+        } if item.read_head.is_none() => None,
+        Kind::Waiting { why, .. } => why.unread(),
+        _ => None,
+    }
+}
+
+fn fact_warnings(
+    followed: &mut Followed,
+    stream: &str,
+    mut gaps: BTreeMap<UnreadReason, usize>,
+    unread: usize,
+    unanswered: usize,
+) {
+    if unread > 0 {
+        *gaps.entry(UnreadReason::GraphqlBudget).or_default() += unread;
+    }
+    if unanswered > 0 {
+        *gaps.entry(UnreadReason::UnansweredQuery).or_default() += unanswered;
+    }
+    for (reason, count) in gaps {
+        let detail = match reason {
+            UnreadReason::GraphqlBudget => "; the run's GraphQL fact budget ran out",
+            UnreadReason::UnansweredQuery => "; GitHub's GraphQL API did not answer the facts",
+            _ => "",
+        };
+        let gap = Unread::new(Some(stream), reason, Some(count));
+        followed.warnings.push(gap.warning(detail));
+        followed.unread.push(gap);
+    }
+}
+
+fn warn_hidden_reviewers(followed: &mut Followed, stream: &str, item: &ItemFacts) {
+    let hidden = item
+        .requests
+        .iter()
+        .filter(|request| request.reviewer == Reviewer::Hidden)
+        .count();
+    if hidden > 0 {
+        followed.warnings.push(format!(
+            concat!(
+                "{}#{}: GitHub returned {} pending review request(s) with a hidden ",
+                "reviewer"
+            ),
+            stream, item.number, hidden
+        ));
+    }
+}
+
+/// Reads the rules of each code-owner request's base branch, once a run for each repository
+/// and branch. A branch whose ruleset holds a gate the source does not read is warned of then,
+/// with its facts-unread line, once however many requests wait on it.
+fn read_branch_rules<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    items: &mut [Option<ItemFacts>],
+    facts: &mut FactsRun<'_>,
+    reader: &mut Reader<'_, C>,
+    followed: &mut Followed,
+) {
+    let stream = stream_id(repo);
+    let person = facts.rule.people.person();
+    for item in items.iter_mut().flatten().filter(|item| item.is_pull) {
+        if !item
+            .requests
+            .iter()
+            .any(|request| request.as_code_owner && request.reviewer.is_user(person))
+        {
+            continue;
+        }
+        let Some(base) = item.base.as_deref() else {
+            continue;
+        };
+        let rules = match facts.rules.entry((stream.clone(), base.to_owned())) {
+            Entry::Occupied(read) => read.into_mut(),
+            Entry::Vacant(unread) => {
+                let read = branch_rules(repo, base, reader);
+                if let RulesRead::Known(rules) = &read {
+                    warn_unread_gates(followed, &stream, base, &rules.unseen_gates);
+                }
+                unread.insert(read)
+            }
+        };
+        match rules {
+            RulesRead::Known(rules) => {
+                let mut combined = rules.clone();
+                if let Some(classic) = &item.rules {
+                    combined.code_owner |= classic.code_owner;
+                    combined.contexts.extend(classic.contexts.iter().cloned());
+                    combined.contexts.sort();
+                    combined.contexts.dedup();
+                }
+                item.rules = Some(combined);
+            }
+            RulesRead::Unavailable => {}
+            RulesRead::Incomplete(reason) => {
+                item.completeness = Completeness::Incomplete(*reason);
+            }
+        }
+    }
+}
+
+/// Warns that `base`'s ruleset holds `gates`, rule types the source does not read, so no
+/// request on it can be judged ready; the facts-unread line beside it makes the check report
+/// the branch unknown.
+fn warn_unread_gates(followed: &mut Followed, stream: &str, base: &str, gates: &BTreeSet<String>) {
+    if gates.is_empty() {
+        return;
+    }
+    let gap = Unread::new(Some(stream), UnreadReason::UnreadGate, None);
+    followed.warnings.push(gap.warning(&format!(
+        "; branch {base} has ruleset rule(s) the source does not read: {}",
+        gates.iter().map(String::as_str).collect::<Vec<_>>().join(",")
+    )));
+    followed.unread.push(gap);
+}
+
+fn branch_rules<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    branch: &str,
+    reader: &mut Reader<'_, C>,
+) -> RulesRead {
+    let url = format!(
+        "{}/repos/{}/{}/rules/branches/{}?per_page=100",
+        api_base(),
+        repo.owner,
+        repo.name,
+        crate::api::client::percent_encode(branch)
+    );
+    // Only GitHub's `404` says the branch has no rules endpoint; a read that failed — refused,
+    // a server error, no answer — leaves the rules unread, and the request waits for them.
+    let page = match reader.page(&url, 0, true) {
+        Ok(Ok(page)) => page,
+        Ok(Err(stop)) => return RulesRead::Incomplete(Wait::from(stop)),
+        Err(_) => return RulesRead::Incomplete(Wait::BranchRules),
+    };
+    if page.kind == PageKind::Missing {
+        return RulesRead::Unavailable;
+    }
+    if page.kind != PageKind::Items || page.next.is_some() {
+        return RulesRead::Incomplete(Wait::BranchRules);
+    }
+    let parse = || -> Option<BranchRules> {
+        let mut rules = BranchRules {
+            code_owner: false,
+            contexts: Vec::new(),
+            unseen_gates: BTreeSet::new(),
+        };
+        for rule in page.items {
+            match rule.get("type").and_then(Value::as_str)? {
+                "pull_request" => {
+                    rules.code_owner |= rule
+                        .pointer("/parameters/require_code_owner_review")
+                        .and_then(Value::as_bool)?;
+                }
+                "required_status_checks" => {
+                    for status in rule
+                        .pointer("/parameters/required_status_checks")
+                        .and_then(Value::as_array)?
+                    {
+                        rules
+                            .contexts
+                            .push(status.get("context").and_then(Value::as_str)?.to_owned());
+                    }
+                }
+                kind if NON_WAITING_RULES.contains(&kind) => {}
+                // `workflows`, `code_scanning`, `code_quality`, `code_coverage`,
+                // `required_deployments`, `license_compliance_scanning`, and any type this
+                // build does not know: it may block the merge until a result exists.
+                kind => {
+                    rules.unseen_gates.insert(kind.to_owned());
+                }
+            }
+        }
+        Some(rules)
+    };
+    parse().map_or(RulesRead::Incomplete(Wait::BranchRules), RulesRead::Known)
+}
+
+/// The ruleset rule types besides `pull_request` and `required_status_checks` that never wait
+/// on a result for a pull request's head: they restrict pushes, names, files or history, or
+/// change how the merge happens.
+const NON_WAITING_RULES: [&str; 17] = [
+    "creation",
+    "update",
+    "deletion",
+    "required_linear_history",
+    "required_signatures",
+    "non_fast_forward",
+    "commit_message_pattern",
+    "commit_author_email_pattern",
+    "committer_email_pattern",
+    "branch_name_pattern",
+    "tag_name_pattern",
+    "file_path_restriction",
+    "max_file_path_length",
+    "file_extension_restriction",
+    "max_file_size",
+    "merge_queue",
+    "copilot_code_review",
+];
+
+/// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer.
+fn read_heads<C: GithubApi + ?Sized>(
+    reader: &Reader<'_, C>,
+    repo: &Repo,
+    numbers: &[u64],
+    budget: &mut FactsBudget,
+) -> Option<BTreeMap<u64, HeadFacts>> {
+    let mut answer = reader
+        .api
+        .graphql(reader.installation, &heads_query(repo, numbers))
+        .ok()?;
+    let mut unread = BTreeMap::new();
+    for (index, number) in numbers.iter().enumerate() {
+        let Some(node) = answer.pointer_mut(&format!("/data/repository/i{index}")) else {
+            continue;
+        };
+        if let Err(reason) = read_contexts(node, reader, repo, *number, budget) {
+            unread.insert(*number, reason);
+        }
+    }
+    let found = parse_heads(&answer, numbers).ok()?;
+    Some(
+        numbers
+            .iter()
+            .zip(found)
+            .filter_map(|(number, head)| {
+                let mut head = head?;
+                head.unread = unread.remove(number);
+                Some((*number, head))
+            })
+            .collect(),
+    )
+}
+
+fn read_contexts<C: GithubApi + ?Sized>(
+    node: &mut Value,
+    reader: &Reader<'_, C>,
+    repo: &Repo,
+    number: u64,
+    budget: &mut FactsBudget,
+) -> Result<(), Wait> {
+    let mut seen = BTreeSet::new();
+    while node
+        .pointer(CONTEXTS_PATH)
+        .and_then(|c| c.pointer("/pageInfo/hasNextPage"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        let cursor = node
+            .pointer(CONTEXTS_PATH)
+            .and_then(|c| c.pointer("/pageInfo/endCursor"))
+            .and_then(Value::as_str)
+            .filter(|cursor| !cursor.is_empty())
+            .ok_or(Wait::IncompleteFacts)?
+            .to_owned();
+        if !seen.insert(cursor.clone()) {
+            return Err(Wait::IncompleteFacts);
+        }
+        if !budget.spend() {
+            return Err(Wait::GraphqlBudget);
+        }
+        let page = reader
+            .api
+            .graphql(reader.installation, &contexts_query(repo, number, &cursor))
+            .map_err(|_| Wait::IncompleteFacts)?;
+        append_contexts(node, &page).map_err(|_| Wait::IncompleteFacts)?;
+    }
+    Ok(())
+}
+
+fn read_required_statuses<C: GithubApi + ?Sized>(
+    repo: &Repo,
+    head: &mut HeadFacts,
+    rules: &BranchRules,
+    reader: &mut Reader<'_, C>,
+) -> Result<(), Wait> {
+    let missing: Vec<&String> = rules
+        .contexts
+        .iter()
+        .filter(|name| !head.required.iter().any(|check| check.name == **name))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut url = Some(format!(
+        "{}/repos/{}/{}/commits/{}/status?per_page=100",
+        api_base(),
+        repo.owner,
+        repo.name,
+        head.head
+    ));
+    let mut statuses = BTreeMap::new();
+    let mut count = 0_u64;
+    let mut expected = None;
+    let mut seen = BTreeSet::new();
+    while let Some(current) = url {
+        if !seen.insert(current.clone()) {
+            return Err(Wait::RequiredStatuses);
+        }
+        let page = reader
+            .page(&current, 0, true)
+            .map_err(|_| Wait::RequiredStatuses)?
+            .map_err(Wait::from)?;
+        if page.kind != PageKind::Items
+            || !page.combined_status
+            || page.total.is_none()
+            || expected.is_some_and(|total| Some(total) != page.total)
+        {
+            return Err(Wait::RequiredStatuses);
+        }
+        expected = page.total;
+        count += u64::try_from(page.items.len()).map_err(|_| Wait::RequiredStatuses)?;
+        for status in page.items {
+            let name = status
+                .get("context")
+                .and_then(Value::as_str)
+                .ok_or(Wait::RequiredStatuses)?;
+            let check = commit_status(&status, name)?;
+            statuses.entry(name.to_owned()).or_insert(check);
+        }
+        url = page.next;
+    }
+    if expected != Some(count) {
+        return Err(Wait::RequiredStatuses);
+    }
+    for name in missing {
+        head.required
+            .push(statuses.remove(name).unwrap_or_else(|| RequiredCheck {
+                name: name.clone(),
+                state: CheckState::Pending,
+                completed: None,
+            }));
+    }
+    Ok(())
+}
+
+fn commit_status(status: &Value, name: &str) -> Result<RequiredCheck, Wait> {
+    let state = status
+        .get("state")
+        .and_then(Value::as_str)
+        .and_then(CheckState::from_commit_status)
+        .ok_or(Wait::RequiredStatuses)?;
+    let completed = status
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc));
+    if state.completed() && completed.is_none() {
+        return Err(Wait::RequiredStatuses);
+    }
+    Ok(RequiredCheck {
+        name: name.to_owned(),
+        state,
+        completed,
+    })
+}
+
+/// The records one item's facts make: its review request, when it needs the person, and its
+/// newest assignment to the person.
+fn item_records(
+    item: &ItemFacts,
+    found: &Kind,
+    repo: &Repo,
+    person: &str,
+    window_end: DateTime<Utc>,
+) -> Vec<Record> {
+    let assignment = item
+        .assign_events
+        .iter()
+        .filter(|event| event.assignee.eq_ignore_ascii_case(person))
+        .max_by_key(|event| event.at);
+    [
+        Some(review_request_built(item, found, repo, person, window_end)),
+        assignment.map(|event| assigned_built(item, event, repo, person, window_end)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|built| match built {
+        Built::Record(record) => Some(*record),
+        Built::Held | Built::Skip => None,
+    })
+    .collect()
+}
+
+/// Puts what GitHub says of each pull request's review into the `raw` of the feed's own record
+/// of it: whether it is a draft, its head, its review decision, and its pending requests.
+pub(super) fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemFacts>) {
+    for (number, item) in facts {
+        let pointer = format!("{stream}#{number}");
+        let Some(fields) = records
+            .iter_mut()
+            .find(|record| {
+                record.pointer == pointer && record.label.as_deref() == Some("pull_request")
+            })
+            .and_then(|record| record.raw.as_object_mut())
+        else {
+            continue;
+        };
+        let added = raw::write(&PullFactsRaw {
+            draft: item.draft,
+            head: item.head.clone(),
+            review_decision: item
+                .review_decision
+                .as_ref()
+                .map(|decision| decision.as_str().to_owned()),
+            classic_protection: item.classic_protection,
+            review_requests: item
+                .requests
+                .iter()
+                .map(super::pulls::PendingRequest::raw)
+                .collect(),
+        });
+        if let Value::Object(added) = added {
+            fields.extend(added);
+        }
+    }
+}
+
+/// The lines of each pending review request of an item whose facts were read: the person's,
+/// with the verdict on it, and each team's, which never needs the person.
+fn request_lines(stream: &str, item: &ItemFacts, found: &Kind, lines: &mut Vec<RequestLine>) {
+    let name = format!("{stream}#{}", item.number);
+    let person = match found {
+        Kind::None => None,
+        Kind::ByName(_) => Some((RequestVerdict::ByName, Why::ByName)),
+        Kind::Ready { .. } => Some((RequestVerdict::Ready, Why::Ready)),
+        Kind::UnreadFacts => Some((RequestVerdict::Waiting, Why::Waiting(Wait::IncompleteFacts))),
+        Kind::Waiting {
+            why: Wait::UnreadGate,
+            ..
+        } => Some((
+            RequestVerdict::Waiting,
+            Why::UnreadGate(Gates(
+                item.rules
+                    .iter()
+                    .flat_map(|rules| rules.unseen_gates.iter().cloned())
+                    .collect(),
+            )),
+        )),
+        Kind::Waiting { why, .. } => Some((RequestVerdict::Waiting, Why::Waiting(*why))),
+        Kind::NoRequestEvent => Some((RequestVerdict::Waiting, Why::NoRequestEvent)),
+        Kind::NotEligible(_) => Some((RequestVerdict::NotEligible, Why::AgentRequest)),
+    };
+    if let Some((verdict, why)) = person {
+        lines.push(RequestLine {
+            item: name.clone(),
+            to: RequestTo::Person,
+            verdict,
+            why,
+            checks: item
+                .read_head
+                .as_ref()
+                .into_iter()
+                .flat_map(|head| &head.required)
+                .filter(|check| check.state == CheckState::Pending)
+                .map(|check| check.name.clone())
+                .collect(),
+        });
+    }
+    for request in &item.requests {
+        if matches!(request.reviewer, Reviewer::Team(_)) {
+            lines.push(RequestLine {
+                item: name.clone(),
+                to: RequestTo::Team,
+                verdict: RequestVerdict::NotEligible,
+                why: Why::Team,
+                checks: Vec::new(),
+            });
+        }
+    }
+}

@@ -1284,6 +1284,68 @@ fn watch_waiting_needs_a_person_login() -> Result<()> {
     Ok(())
 }
 
+/// `ctx fetch --watch-items` adds the items a file names to the GitHub source's watch list,
+/// each once, and refuses a line that names no item before it writes a list.
+#[test]
+fn watch_items_seeds_the_items_a_file_names() -> Result<()> {
+    let root = scratch("watch-items")?;
+    let tree = github_tree(&root, true)?;
+    let state = root.join("state");
+    let data = root.join("data");
+    let listed = root.join("items.txt");
+    fs::write(
+        &listed,
+        "github:example-org/tasks#58\n\ngithub:example-org/other#3\ngithub:example-org/tasks#58\n",
+    )?;
+    let bad = root.join("bad.txt");
+    fs::write(
+        &bad,
+        "github:example-org/tasks#58\ngithub:example-org/tasks@d56570d\n",
+    )?;
+    let fetch = |file: &Path| -> Result<std::process::Output> {
+        command(&tree, &state)?
+            .env("CTX_DATA_DIR", &data)
+            .args(["fetch", "--watch-items"])
+            .arg(file)
+            .args(["--source", "echo", "--window-end", "2026-10-25T18:00:00Z"])
+            .output()
+            .context("running ctx fetch --watch-items")
+    };
+    let refused = fetch(&bad);
+    let refused_watch = data.join("sources/github/watch.json").exists();
+    let fetched = fetch(&listed);
+    let watch = fs::read_to_string(data.join("sources/github/watch.json"));
+    remove_scratch(&root)?;
+
+    let refused = refused?;
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&refused.stdout)
+            .contains("github:example-org/tasks@d56570d is not github:<owner>/<repo>#<number>"),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert!(!refused_watch, "a refused file wrote a watch list");
+    let fetched = fetched?;
+    let stderr = String::from_utf8_lossy(&fetched.stderr);
+    assert_eq!(fetched.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("ctx fetch: watch: seeded 2 item(s) from ")),
+        "{stderr}"
+    );
+    let watch: Value = serde_json::from_str(&watch.context("the watch list was written")?)?;
+    assert_eq!(
+        watch,
+        serde_json::json!({"version": 1, "items": {
+            "github:example-org/other": [3],
+            "github:example-org/tasks": [58],
+        }})
+    );
+    Ok(())
+}
+
 /// Stopping a fetch, observed through `/proc`.
 #[cfg(target_os = "linux")]
 mod stopping {
