@@ -699,31 +699,16 @@ fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
     Ok(())
 }
 
-/// `ctx context` sends the context source the subjects of the messages `ctx pending` lists of a
-/// window, under the rule as pending applies it, whether or not the window is worked in pages,
-/// in pending's order, each message by the record that stands for it: a key in a message the
-/// rule drops, in a context record, in an older own version of a listed message or in a context
-/// copy of one, is not sent. Control: the keys in the person's comment and in the bot's comment
-/// that names the person, which pending lists, are, in that order, though the bot's record is
-/// first in `records.jsonl`.
-#[test]
-fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result<()> {
-    let fixture = Fixture::new("context-subjects", false)?;
-    let request = fixture.path("context-request.json");
-    let stub = fixture.path("context-stub");
-    support::write_executable(
-        &stub,
-        &format!(
-            "#!/bin/sh\ncat > '{}'\nprintf '%s' '{{\"items\":[]}}'\n",
-            request.display()
-        ),
-    )?;
-    let config = fixture.path("tree/ctx.toml");
-    let source = format!(
-        "\n[context_source]\ncommand = ['{}']\ncallers = ['cycle@example.com']\nkey_pattern = 'OPS-[0-9]+'\n",
-        stub.display()
-    );
-    fs::write(&config, fs::read_to_string(&config)? + &source)?;
+/// A person's comment the deployment excludes, the oldest message of the window that
+/// [`context_window`] plants.
+const EXCLUDED_COMMENT: &str = "github:example-org/private#1/comment/21";
+
+/// Plants in the fixture's window what `ctx context` must leave out: a bot's comment the rule
+/// drops (OPS-13), a context record (OPS-10), an older own version (OPS-98) and a context copy
+/// (OPS-99) of the person's comment, whose own line says OPS-11, and [`EXCLUDED_COMMENT`]
+/// (OPS-21), which the delta lists first. The bot's comment that names the person (OPS-44) is
+/// first in `records.jsonl`, though pending lists it after the person's.
+fn context_window(fixture: &Fixture) -> Result<()> {
     let named_bot = "github:example-org/tasks#7/comment/12";
     fixture.edit_records(|records| {
         for (pointer, text) in [
@@ -755,7 +740,6 @@ fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result
             .insert("context".to_owned(), json!(true));
         records.insert(at, copy);
         records.insert(at, older);
-        // The bot's comment first in the file, though pending lists it after the person's.
         let bot = records
             .iter()
             .position(|record| is_record_of(record, named_bot))
@@ -766,17 +750,87 @@ fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result
             "pointer": "github:example-org/tasks#7/comment/10", "stream": "github:example-org/tasks",
             "ts": "2026-10-25T10:00:00Z", "label": "comment", "author": "ada",
             "text": "the parent names OPS-10", "context": true, "raw": {"author_type": "User"}}}));
+        records.push(json!({"source": "github", "record": {
+            "pointer": EXCLUDED_COMMENT, "stream": "github:example-org/private",
+            "ts": "2026-10-25T10:59:00Z", "label": "comment", "author": "ada",
+            "text": "see OPS-21", "raw": {"author_type": "User"}}}));
         Ok(())
     })?;
-    let output = fixture.ctx(&["--json", "context", WINDOW])?;
+    fixture.edit_messages(|messages| {
+        messages.push(json!({"pointer": EXCLUDED_COMMENT, "label": "comment",
+            "ts": "2026-10-25T10:59:00Z", "author": "ada", "is_reply": false, "thread": null,
+            "excerpt": "see OPS-21", "matches": []}));
+        Ok(())
+    })
+}
 
-    assert!(output.status.success(), "{output:?}");
-    let sent: Value = serde_json::from_str(&fs::read_to_string(&request)?)?;
-    assert_eq!(
-        sent.get("subjects"),
-        Some(&json!(["OPS-11", "OPS-44"])),
-        "{sent}"
-    );
+/// `ctx context` sends the context source the subjects of the messages `ctx pending` lists of a
+/// window, under the rule and the exclusion as pending applies them, whether or not the window
+/// is worked in pages, in pending's order, each message by the record that stands for it. A key
+/// in a message the rule drops, in a context record, in an older own version of a listed
+/// message or in a context copy of one, or in a message the deployment excludes, through
+/// `ingest.exclude` or `CTX_EXCLUDE`, is never sent ([`context_window`]). Control: the keys in
+/// the person's comment and in the bot's comment that names the person, which pending lists,
+/// are, in that order, and with pages of one message the first page names the person's alone.
+#[test]
+fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result<()> {
+    let exclude = "github:example-org/private#*";
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for paged in [false, true] {
+        for by_environment in [false, true] {
+            let fixture = Fixture::new("context-subjects", false)?;
+            let request = fixture.path("context-request.json");
+            let stub = fixture.path("context-stub");
+            support::write_executable(
+                &stub,
+                &format!(
+                    "#!/bin/sh\ncat > '{}'\nprintf '%s' '{{\"items\":[]}}'\n",
+                    request.display()
+                ),
+            )?;
+            let page = if paged { "page_messages = 1\n" } else { "" };
+            let exclusion = if by_environment {
+                String::new()
+            } else {
+                format!("exclude = ['{exclude}']\n")
+            };
+            let ingest = format!("\n[ingest]\n{page}{exclusion}");
+            let source = format!(
+                "\n[context_source]\ncommand = ['{}']\ncallers = ['cycle@example.com']\nkey_pattern = 'OPS-[0-9]+'\n",
+                stub.display()
+            );
+            fs::write(
+                fixture.path("tree/ctx.toml"),
+                format!("{}{ingest}{source}", config()),
+            )?;
+            context_window(&fixture)?;
+            let mut command = fixture.ctx_command();
+            if by_environment {
+                command.env("CTX_EXCLUDE", exclude);
+            }
+            let output = command
+                .args(["--json", "context", WINDOW])
+                .output()
+                .context("running ctx context")?;
+
+            assert!(output.status.success(), "{output:?}");
+            let sent: Value = serde_json::from_str(&fs::read_to_string(&request)?)?;
+            // (paged, excluded through the environment, subjects sent)
+            observed.push((
+                paged,
+                by_environment,
+                sent.get("subjects").cloned().unwrap_or_default(),
+            ));
+            let subjects = if paged {
+                json!(["OPS-11"])
+            } else {
+                json!(["OPS-11", "OPS-44"])
+            };
+            expected.push((paged, by_environment, subjects));
+        }
+    }
+    assert_eq!(observed, expected);
     Ok(())
 }
 
