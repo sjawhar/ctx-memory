@@ -1,3 +1,7 @@
+# The one place the Rust version is named. rustup reads this file for every cargo run in a checkout,
+# ci.yml installs what it names, and release.yml builds with it; scripts/rust-version prints it and
+# fails CI when a workflow names another. README.md, "The Rust version", says how to move it.
 [toolchain]
-channel = "stable"
+channel = "1.99.1"
 components = ["rustfmt", "clippy"]
+profile = "minimal"

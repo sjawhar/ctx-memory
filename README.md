@@ -291,6 +291,25 @@ Unknown commands use the same convention: `ctx report ...` runs `ctx-report` fro
 
 Two agent skills ship with the package: [skills/ctx-memory/SKILL.md](skills/ctx-memory/SKILL.md) is the reading and writing protocol, and [skills/ctx-memory-ingest/SKILL.md](skills/ctx-memory-ingest/SKILL.md) is the ingest cycle. The reasoning behind their rules is in [docs/method.md](docs/method.md).
 
+## The Rust version
+
+[`rust-toolchain.toml`](rust-toolchain.toml) is the one place the Rust version is named. rustup reads it for every `cargo` run in a checkout, unless `cargo +<toolchain>`, `RUSTUP_TOOLCHAIN` or a `rustup override` for the directory names another (`rustup show active-toolchain` says which is in use and why); CI installs what it names, and the release workflow builds every target with it. [`scripts/rust-version`](scripts/rust-version) prints the file's version, and `scripts/rust-version check`, which CI runs, fails when a workflow names another version or a channel such as `stable`, gives `cargo +` or a rustup command a toolchain from a variable, pins a `rust` image by digest anywhere but `RUST_ALPINE`, uses a musl image with a Rust of its own (`clux/muslrust`, `messense/rust-musl-cross`), or uses an action whose name has a word starting with `rust` or `toolchain` (other than `Swatinem/rust-cache`); its header lists what it reads as naming a version. The Linux release builds run inside the `rust` Alpine image that `RUST_ALPINE` in [`.github/workflows/release.yml`](.github/workflows/release.yml) pins by digest, and the release workflow fails when that image's Rust is not the file's version.
+
+To move to another Rust release, change both in one commit:
+
+1. Set `channel` in `rust-toolchain.toml` to the new version, such as `"1.100.1"`.
+2. Set `RUST_ALPINE` to `rust@` and the digest of the `rust` image of that version on the Alpine release the comment above it names, which this prints:
+
+   ```bash
+   docker buildx imagetools inspect rust:1.100.1-alpine3.24 --format '{{json .Manifest}}' | jq -r .digest
+   ```
+
+   If that tag does not exist for the new Rust release, use its newest `alpine3.N` tag instead, and change the Alpine release in the comment above `RUST_ALPINE` in the same commit.
+
+3. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; rustup installs the new version for them on first use. Fixes the new compiler asks for go in the same pull request.
+
+The pull request runs CI and the release builds (`release.yml` runs on a change to `rust-toolchain.toml`), so a version the code does not build with, or an image that is not the file's version, fails on the pull request.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
