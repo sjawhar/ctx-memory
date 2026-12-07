@@ -558,6 +558,7 @@ fn a_persons_mail_with_several_reasons_is_kept_for_the_one_that_keeps_it() -> Re
             ("author; comment", NOBODY, true, Reason::PersonOnOwnThread),
             ("Comment ;AUTHOR", NOBODY, true, Reason::PersonOnOwnThread),
             ("comment, author", NOBODY, true, Reason::PersonOnOwnThread),
+            ("comment; author", NAMED, true, Reason::PersonOnOwnThread),
             (
                 "mention; comment; author",
                 NOBODY,
@@ -570,8 +571,10 @@ fn a_persons_mail_with_several_reasons_is_kept_for_the_one_that_keeps_it() -> Re
                 true,
                 Reason::NamesPerson,
             ),
+            ("assign; mention", NOBODY, true, Reason::NamesPerson),
             ("assign; comment", NOBODY, true, Reason::Assigned),
             ("comment; assign", NOBODY, true, Reason::Assigned),
+            ("review_requested; assign", BY_NAME, true, Reason::Assigned),
             (
                 "review_requested; comment",
                 BY_NAME,
