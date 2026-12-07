@@ -194,8 +194,8 @@ pub(super) struct HeadFacts {
     pub(super) reviews: Vec<HeadReview>,
     pub(super) required: Vec<RequiredCheck>,
     pub(super) complete: bool,
-    /// GitHub's `mergeStateStatus`, which only the head read asks for: computing it costs
-    /// GitHub a trial merge, which it would do for every item of a fact query.
+    /// GitHub's `mergeStateStatus`. Computing it costs GitHub a trial merge, so only the head
+    /// read of a request GitHub gives no review decision asks for it ([`heads_query`]).
     pub(super) merge_state: Option<MergeState>,
     /// GitHub reports no check and no status on the head (`statusCheckRollup` null or with no
     /// context), and every other fact of the head is read: the head has no required check
@@ -341,12 +341,21 @@ pub(super) fn items_query(repo: &Repo, numbers: &[u64]) -> Value {
 }
 
 /// The query for the heads of the pull requests `numbers` in `repo`: their reviewers' latest
-/// opinions, the head commit's check runs, each with whether it is required, and whether
-/// GitHub would merge the change now.
-pub(super) fn heads_query(repo: &Repo, numbers: &[u64]) -> Value {
+/// opinions and the head commit's check runs, each with whether it is required. For those in
+/// `asks_merge` alone it asks too whether GitHub would merge the change now
+/// (`mergeStateStatus`), which GitHub works out a merge to answer.
+pub(super) fn heads_query(repo: &Repo, numbers: &[u64], asks_merge: &BTreeSet<u64>) -> Value {
     aliased_query(repo, numbers, |index| {
+        let merge = if numbers
+            .get(index)
+            .is_some_and(|number| asks_merge.contains(number))
+        {
+            " mergeStateStatus"
+        } else {
+            ""
+        };
         format!(
-            "i{index}: pullRequest(number: $i{index}) {{ headRefOid mergeStateStatus \
+            "i{index}: pullRequest(number: $i{index}) {{ headRefOid{merge} \
              latestOpinionatedReviews(first: 100) {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ state submittedAt author {{ __typename login }} commit {{ oid }} }} }} \
              commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ {} }} }} }} }} }} }}",
             CHECK_FIELDS.replace("$i0", &format!("$i{index}"))

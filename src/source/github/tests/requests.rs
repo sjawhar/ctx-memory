@@ -1210,15 +1210,40 @@ fn ruleset_only(
     rules: Vec<Value>,
     reviews: &[Value],
 ) -> Result<(FakeGithub, SourceOutcome)> {
-    ruleset_only_then(base_ref, merge_state, None, rules, reviews)
+    ruleset_only_with(base_ref, HeadReads::answering(merge_state), rules, reviews)
 }
 
-/// As [`ruleset_only`], with `later` the merge state of every head read after the first, as
-/// GitHub answers once it has worked out whether the change merges.
-fn ruleset_only_then(
+/// What the head reads of a ruleset-only run answer, and what the run may spend on them.
+#[derive(Clone, Copy)]
+struct HeadReads<'a> {
+    /// The merge state the first head read answers, absent from the answer when `None`.
+    first: Option<&'a str>,
+    /// The merge state every later read answers, as GitHub does once it has worked out
+    /// whether the change merges.
+    later: Option<&'a str>,
+    /// The commit the head read answers for.
+    oid: &'a str,
+    /// The run's fact-query budget.
+    budget: u32,
+}
+
+impl<'a> HeadReads<'a> {
+    /// A head read at the pull request's head answering `first`, in a run that can pay for
+    /// every read.
+    const fn answering(first: Option<&'a str>) -> Self {
+        Self {
+            first,
+            later: None,
+            oid: HEAD,
+            budget: 60,
+        }
+    }
+}
+
+/// As [`ruleset_only`], with the head reads `reads` describes.
+fn ruleset_only_with(
     base_ref: Value,
-    merge_state: Option<&str>,
-    later: Option<&str>,
+    reads: HeadReads<'_>,
     rules: Vec<Value>,
     reviews: &[Value],
 ) -> Result<(FakeGithub, SourceOutcome)> {
@@ -1234,6 +1259,8 @@ fn ruleset_only_then(
             "/latestOpinionatedReviews/nodes",
             Value::Array(reviews.to_vec()),
         )?;
+        head = changed(head, "/headRefOid", json!(reads.oid))?;
+        head = changed(head, "/commits/nodes/0/commit/oid", json!(reads.oid))?;
         if let Some(state) = state {
             head.as_object_mut()
                 .context("the head fixture is an object")?
@@ -1241,8 +1268,8 @@ fn ruleset_only_then(
         }
         Ok(head)
     };
-    knows(&fake, 58, item, Some(with_state(merge_state)?));
-    if let Some(later) = later {
+    knows(&fake, 58, item, Some(with_state(reads.first)?));
+    if let Some(later) = reads.later {
         fake.heads_again
             .borrow_mut()
             .insert("example-org/tasks#58".to_owned(), with_state(Some(later))?);
@@ -1254,7 +1281,7 @@ fn ruleset_only_then(
         ),
         page(rules),
     );
-    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    let outcome = run(&fake, &first_request()?, &ruled(reads.budget))?;
     Ok((fake, outcome))
 }
 
@@ -1380,10 +1407,12 @@ fn a_merge_state_github_has_not_worked_out_is_asked_for_once_more() -> Result<()
     let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
     // GitHub answers UNKNOWN while it has not worked out whether the change merges, and the
     // question starts the work, so the run asks once more a moment later.
-    let (answered, outcome) = ruleset_only_then(
+    let (answered, outcome) = ruleset_only_with(
         unprotected(),
-        Some("UNKNOWN"),
-        Some("BLOCKED"),
+        HeadReads {
+            later: Some("BLOCKED"),
+            ..HeadReads::answering(Some("UNKNOWN"))
+        },
         vec![owner_rule(0)],
         &approved(),
     )?;
@@ -1400,10 +1429,12 @@ fn a_merge_state_github_has_not_worked_out_is_asked_for_once_more() -> Result<()
     assert_eq!(merge_state_queries(&answered), 2);
 
     // One that still does not know leaves the facts incomplete.
-    let (unknown, outcome) = ruleset_only_then(
+    let (unknown, outcome) = ruleset_only_with(
         unprotected(),
-        Some("UNKNOWN"),
-        Some("UNKNOWN"),
+        HeadReads {
+            later: Some("UNKNOWN"),
+            ..HeadReads::answering(Some("UNKNOWN"))
+        },
         vec![owner_rule(0)],
         &approved(),
     )?;
@@ -1419,8 +1450,72 @@ fn a_merge_state_github_has_not_worked_out_is_asked_for_once_more() -> Result<()
     Ok(())
 }
 
-/// How many of the run's GraphQL queries asked for a merge state, which only the head read
-/// does: GitHub computes it by trying the merge.
+#[test]
+fn the_second_read_of_an_uncomputed_merge_state_is_paid_from_the_fact_budget() -> Result<()> {
+    let approved = [head_review("APPROVED", "example-reviewer", HEAD)];
+    // The item query and the head read cost one fact query each, so a budget of 2 leaves
+    // nothing for the second head read and the merge state stays unknown; 3 pays for it.
+    for (budget, why, merge_reads) in [(2, "incomplete-facts", 1), (3, "ready", 2)] {
+        let (fake, outcome) = ruleset_only_with(
+            unprotected(),
+            HeadReads {
+                later: Some("BLOCKED"),
+                budget,
+                ..HeadReads::answering(Some("UNKNOWN"))
+            },
+            vec![owner_rule(0)],
+            &approved,
+        )?;
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            usize::from(why == "ready"),
+            "budget {budget}: {:?}",
+            outcome.warnings
+        );
+        assert_eq!(
+            whys(&fake)?,
+            vec![("github:example-org/tasks#58".to_owned(), why.to_owned())],
+            "budget {budget}"
+        );
+        assert_eq!(
+            (merge_state_queries(&fake), fake.fact_queries()),
+            (merge_reads, merge_reads + 1),
+            "budget {budget}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_head_read_at_another_commit_decides_nothing() -> Result<()> {
+    // GitHub answered the head read for a commit the pull request no longer points at: how
+    // mergeable it says that commit is says nothing of the change.
+    let (fake, outcome) = ruleset_only_with(
+        unprotected(),
+        HeadReads {
+            oid: OLDER,
+            ..HeadReads::answering(Some("CLEAN"))
+        },
+        vec![owner_rule(0)],
+        &[head_review("APPROVED", "example-reviewer", OLDER)],
+    )?;
+    assert!(
+        labelled(&outcome, "review-request").is_empty(),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&fake)?,
+        vec![(
+            "github:example-org/tasks#58".to_owned(),
+            "no-head-facts".to_owned()
+        )]
+    );
+    Ok(())
+}
+
+/// How many of the run's GraphQL queries asked for a merge state: GitHub works out a merge
+/// to answer one.
 fn merge_state_queries(fake: &FakeGithub) -> usize {
     fake.graphql_log
         .borrow()
@@ -1436,7 +1531,7 @@ fn merge_state_queries(fake: &FakeGithub) -> usize {
 
 #[test]
 fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Result<()> {
-    // The derived item's head is read, which asks GitHub for its merge state.
+    // The derived item's head read asks GitHub for its merge state.
     let (derived, _) = ruleset_only(
         unprotected(),
         Some("BLOCKED"),
@@ -1452,6 +1547,28 @@ fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Resu
         &[head_review("APPROVED", "example-reviewer", HEAD)],
     )?;
     assert_eq!(merge_state_queries(&undecided), 0);
+    // An item GitHub gives a review decision gets a head read for its checks and reviews,
+    // which asks for no merge state, nor asks again where GitHub would answer UNKNOWN, so the
+    // run never pauses for it.
+    let classic = fake();
+    feed(&classic, vec![rest_pull(58)]);
+    let mut head = fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
+    head.as_object_mut()
+        .context("the head fixture is an object")?
+        .insert("mergeStateStatus".to_owned(), json!("UNKNOWN"));
+    knows(&classic, 58, owner_pull(58), Some(head));
+    let started = std::time::Instant::now();
+    run(&classic, &first_request()?, &ruled(60))?;
+    let took = started.elapsed();
+    assert_eq!(
+        whys(&classic)?,
+        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
+    );
+    assert_eq!(
+        (merge_state_queries(&classic), classic.fact_queries()),
+        (0, 2)
+    );
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     Ok(())
 }
 

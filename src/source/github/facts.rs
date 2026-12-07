@@ -162,25 +162,35 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             continue;
         };
         read_branch_rules(repo, &mut items, facts, reader, &mut followed);
-        let wanted: Vec<u64> = items
+        // Only a request GitHub gives no review decision turns on the merge state, so only its
+        // head read asks for one: GitHub works out a merge to answer.
+        let mut wanted = Vec::new();
+        let mut asks_merge = BTreeSet::new();
+        for item in items
             .iter()
             .flatten()
             .filter(|item| needs_head(item, person))
-            .map(|item| item.number)
-            .collect();
+        {
+            wanted.push(item.number);
+            if item.review_decision.is_none() {
+                asks_merge.insert(item.number);
+            }
+        }
         let mut heads = if wanted.is_empty() {
             BTreeMap::new()
         } else if !facts.budget.spend() {
             unread += wanted.len();
             BTreeMap::new()
-        } else if let Some(heads) = read_heads(reader, repo, &wanted, &mut facts.budget) {
+        } else if let Some(heads) =
+            read_heads(reader, repo, &wanted, &asks_merge, &mut facts.budget)
+        {
             unanswered += wanted.len().saturating_sub(heads.len());
             heads
         } else {
             unanswered += wanted.len();
             BTreeMap::new()
         };
-        reread_uncomputed_merge_states(reader, repo, &mut heads, &mut facts.budget);
+        reread_uncomputed_merge_states(reader, repo, &asks_merge, &mut heads, &mut facts.budget);
         for (number, item) in chunk.iter().zip(items) {
             let Some(mut item) = item else {
                 facts.watch.forget(&stream, *number);
@@ -212,26 +222,32 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
 /// How long the run waits before it asks again for a merge state GitHub had not worked out.
 const MERGE_STATE_PAUSE: Duration = Duration::from_secs(3);
 
-/// Asks once more for the head of each pull request whose merge state GitHub answered
-/// `UNKNOWN`. The question itself starts GitHub working it out, so a moment later it usually
-/// answers; one that still does not leaves the request's facts incomplete. The second read
-/// costs one fact query, and is skipped when the budget cannot pay for it.
+/// Asks once more for the head of each pull request in `asks_merge` whose merge state GitHub
+/// answered `UNKNOWN`. The question itself starts GitHub working it out, so a moment later it
+/// usually answers; one that still does not leaves the request's facts incomplete. The second
+/// read costs one fact query, and is skipped when the budget cannot pay for it.
 fn reread_uncomputed_merge_states<C: GithubApi + ?Sized>(
     reader: &Reader<'_, C>,
     repo: &Repo,
+    asks_merge: &BTreeSet<u64>,
     heads: &mut BTreeMap<u64, HeadFacts>,
     budget: &mut FactsBudget,
 ) {
-    let uncomputed: Vec<u64> = heads
+    let uncomputed: BTreeSet<u64> = heads
         .iter()
-        .filter(|(_, head)| head.merge_state == Some(MergeState::NotComputed))
+        .filter(|(number, head)| {
+            asks_merge.contains(number) && head.merge_state == Some(MergeState::NotComputed)
+        })
         .map(|(number, _)| *number)
         .collect();
     if uncomputed.is_empty() || !budget.spend() {
         return;
     }
     std::thread::sleep(MERGE_STATE_PAUSE);
-    for (number, head) in read_heads(reader, repo, &uncomputed, budget).unwrap_or_default() {
+    let numbers: Vec<u64> = uncomputed.iter().copied().collect();
+    for (number, head) in
+        read_heads(reader, repo, &numbers, &uncomputed, budget).unwrap_or_default()
+    {
         heads.insert(number, head);
     }
 }
@@ -515,16 +531,18 @@ const NON_WAITING_RULES: [&str; 17] = [
 /// an `update` restriction, an unsigned commit, or a merge queue the change has not entered.
 const MERGE_BLOCKING_RULES: [&str; 3] = ["update", "required_signatures", "merge_queue"];
 
-/// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer.
+/// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer;
+/// for those in `asks_merge`, with whether GitHub would merge the change now.
 fn read_heads<C: GithubApi + ?Sized>(
     reader: &Reader<'_, C>,
     repo: &Repo,
     numbers: &[u64],
+    asks_merge: &BTreeSet<u64>,
     budget: &mut FactsBudget,
 ) -> Option<BTreeMap<u64, HeadFacts>> {
     let mut answer = reader
         .api
-        .graphql(reader.installation, &heads_query(repo, numbers))
+        .graphql(reader.installation, &heads_query(repo, numbers, asks_merge))
         .ok()?;
     let mut unread = BTreeMap::new();
     for (index, number) in numbers.iter().enumerate() {

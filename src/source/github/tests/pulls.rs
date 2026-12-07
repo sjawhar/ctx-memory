@@ -414,7 +414,7 @@ fn items_query_asks_for_each_number_under_its_alias() -> Result<()> {
 fn heads_query_asks_whether_each_check_is_required_for_its_own_pull_request() -> Result<()> {
     let numbers: Vec<u64> = (1..=10).collect();
     assert_eq!(numbers.len(), ITEMS_PER_QUERY);
-    let request = heads_query(&repo("example-org", "tasks"), &numbers);
+    let request = heads_query(&repo("example-org", "tasks"), &numbers, &BTreeSet::new());
     let query = request
         .get("query")
         .and_then(Value::as_str)
@@ -437,6 +437,35 @@ fn heads_query_asks_whether_each_check_is_required_for_its_own_pull_request() ->
     );
     assert!(query.contains("endCursor"), "{query}");
     assert_eq!(request.pointer("/variables/i9"), Some(&json!(10)));
+    Ok(())
+}
+
+#[test]
+fn heads_query_asks_the_merge_state_only_of_the_pull_requests_named() -> Result<()> {
+    // GitHub works out a merge to answer `mergeStateStatus`, so the head read asks it only of
+    // the requests whose readiness turns on it.
+    let request = heads_query(
+        &repo("example-org", "tasks"),
+        &[1, 2, 3],
+        &BTreeSet::from([2]),
+    );
+    let query = request
+        .get("query")
+        .and_then(Value::as_str)
+        .context("the request carries a query")?;
+    assert!(
+        query.contains("i1: pullRequest(number: $i1) { headRefOid mergeStateStatus "),
+        "{query}"
+    );
+    assert!(
+        query.contains("i0: pullRequest(number: $i0) { headRefOid latestOpinionatedReviews"),
+        "{query}"
+    );
+    assert!(
+        query.contains("i2: pullRequest(number: $i2) { headRefOid latestOpinionatedReviews"),
+        "{query}"
+    );
+    assert_eq!(query.matches("mergeStateStatus").count(), 1, "{query}");
     Ok(())
 }
 
@@ -528,7 +557,7 @@ fn an_empty_rollup_or_unread_required_status_is_waiting() -> Result<()> {
 fn fact_queries_include_every_readiness_decision_field() {
     let repo = repo("example-org", "tasks");
     let items = items_query(&repo, &[58]);
-    let heads = heads_query(&repo, &[58]);
+    let heads = heads_query(&repo, &[58], &BTreeSet::from([58]));
     for (query, fields) in [
         (
             &items,
