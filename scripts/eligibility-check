@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Runs C1, the eligibility rule's check, on a copy of a data directory: it links the share's
+# windows from --from on into a local copy, fills the copy with a fetch of the GitHub source that
+# reads the facts of every pull request those windows name, and runs `ctx eligible --check` on it.
+#
+# It never writes --share and copies no window: each window of the copy is a real directory of
+# symbolic links to the share's files, and every file a fetch writes is the copy's own. It needs
+# bash, env, cp, ln, mkdir, rm, du and cat, and the `ctx` that CTX_BIN names (default `ctx`).
+#
+# Usage: eligibility-check --share <data dir> --from <window id> --tree <tree dir>
+#          --config <ctx.toml> --work <local dir> --out <dir> [--github-source <id>]
+#          [--expect-kept <file>] [--expect-ready <file>] [--seed <file>] [--fill-runs <n>]
+#          [--no-fill]
+#
+# Exit status: the check's (0 every check passed, 1 a check failed or nothing could be judged),
+# 1 when a fill fetch failed or GitHub left facts unread, 2 on a usage error.
+set -euo pipefail
+export LC_ALL=C
+
+usage() {
+	printf 'eligibility-check: %s\n' "$1" >&2
+	exit 2
+}
+
+# Reads a fill fetch's standard error for the GitHub source's facts-unread lines, one for each
+# set of facts the fetch left unread:
+#   {"event":"facts-unread","stream":<stream or null>,"reason":<reason>,"count":<n or null>,"retryable":<bool>}
+# and nothing else: the warnings' words decide nothing. Prints one summary line for each, and
+# returns 0 when there is none, 2 when every one is retryable, 1 otherwise. A facts-unread line
+# of another shape counts as unread facts that are not retryable.
+fill_gaps() {
+	local line stream count summary="" retryable=1
+	local shape='^\{"event":"facts-unread","stream":(null|"([^"\\]*)"),"reason":"([a-z-]+)","count":(null|([0-9]+)),"retryable":(true|false)\}$'
+	while IFS= read -r line; do
+		[[ "$line" == *'"event":"facts-unread"'* ]] || continue
+		if ! [[ "$line" =~ $shape ]]; then
+			summary+="${summary:+$'\n'}item count unknown; reason=unreadable-facts-unread-line"
+			retryable=0
+			continue
+		fi
+		stream="${BASH_REMATCH[2]}"
+		count="item count unknown"
+		[ -z "${BASH_REMATCH[5]}" ] || count="${BASH_REMATCH[5]} item(s)"
+		[ "${BASH_REMATCH[6]}" = true ] || retryable=0
+		summary+="${summary:+$'\n'}${stream:+$stream: }$count; reason=${BASH_REMATCH[3]}"
+	done <"$1"
+	[[ -n "$summary" ]] || return 0
+	printf '%s\n' "$summary"
+	((retryable)) && return 2
+	return 1
+}
+
+share="" from="" tree="" config="" work="" out=""
+source_id="github" expect_kept="" expect_ready="" seed="" fill_runs=20 fill=1
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--share | --from | --tree | --config | --work | --out | --github-source | --expect-kept | --expect-ready | --seed | --fill-runs)
+		[ "$#" -ge 2 ] || usage "$1 needs a value"
+		case "$1" in
+		--share) share="$2" ;;
+		--from) from="$2" ;;
+		--tree) tree="$2" ;;
+		--config) config="$2" ;;
+		--work) work="$2" ;;
+		--out) out="$2" ;;
+		--github-source) source_id="$2" ;;
+		--expect-kept) expect_kept="$2" ;;
+		--expect-ready) expect_ready="$2" ;;
+		--seed) seed="$2" ;;
+		--fill-runs) fill_runs="$2" ;;
+		esac
+		shift 2
+		;;
+	--no-fill)
+		fill=0
+		shift
+		;;
+	*) usage "unknown argument $1" ;;
+	esac
+done
+for required in share from tree config work out; do
+	[ -n "${!required}" ] || usage "--$required is required"
+done
+[ -z "$seed" ] || [ "$fill" -eq 1 ] || usage "--seed and --no-fill exclude each other"
+[[ "$fill_runs" =~ ^[1-9][0-9]*$ ]] || usage "--fill-runs must be a positive number"
+[ -d "$share/windows" ] || usage "$share holds no windows directory"
+[ -e "$work/data" ] && usage "$work/data exists; give an empty --work"
+
+ctx_bin="${CTX_BIN:-ctx}"
+share="$(cd "$share" && pwd)"
+mkdir -p "$work" "$out"
+work="$(cd "$work" && pwd)"
+out="$(cd "$out" && pwd)"
+
+phase() {
+	TZ=UTC printf 'eligibility-check: %s %s %(%Y-%m-%dT%H:%M:%SZ)T\n' "$1" "$2" -1
+}
+
+# Every ctx runs on the copy alone: it takes no lease, manages no clone, embeds nothing, and
+# reaches no server.
+ctx() {
+	env -u CLOUD_RUN_JOB -u CTX_LEASE_BUCKET -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
+		-u CTX_EMBED_MODEL -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_IMPERSONATE_SA \
+		CTX_DATA_DIR="$work/data" CTX_STATE_DIR="$work/state" \
+		"$ctx_bin" --memory "$work/tree" --content-net "$@"
+}
+
+phase link started
+mkdir -p "$work/data/windows" "$work/state" "$work/tree"
+for name in marker.json marker-page.json cursors.json backfill.json sources.json; do
+	if [ -f "$share/$name" ]; then
+		cp "$share/$name" "$work/data/$name"
+	fi
+done
+for name in fetch-index sources; do
+	if [ -d "$share/$name" ]; then
+		cp -R "$share/$name" "$work/data/$name"
+	fi
+done
+for dir in "$share"/windows/*; do
+	[ -d "$dir" ] || continue
+	id="${dir##*/}"
+	[[ "$id" < "$from" ]] && continue
+	mkdir "$work/data/windows/$id"
+	for file in "$dir"/*; do
+		ln -s "$file" "$work/data/windows/$id/${file##*/}"
+	done
+done
+cp -R "$tree/." "$work/tree/"
+cp "$config" "$work/tree/ctx.toml"
+phase link finished
+
+phase fill started
+if [ "$fill" -eq 1 ]; then
+	requests="$out/requests.jsonl"
+	: >"$requests"
+	# The first fetch seeds the watch list: from the windows after the marker, or with the
+	# items --seed names, which `ctx fetch --watch-items` reads. A seed replaces the list the
+	# copy took from the share, so the check reads the seed's items alone; the share's own list
+	# is never touched.
+	seeding=(--watch-waiting)
+	if [ -n "$seed" ]; then
+		seeding=(--watch-items "$seed")
+		rm -f "$work/data/sources/$source_id/watch.json"
+	fi
+	run=1
+	while :; do
+		log="$out/fill-$run.log"
+		fetch_failed=0
+		if ! ctx fetch --source "$source_id" "${seeding[@]}" >"$out/fill-$run.json" 2>"$log"; then
+			printf 'eligibility-check: fill fetch %s failed; its standard error is %s\n' "$run" "$log" >&2
+			fetch_failed=1
+		fi
+		seeding=()
+		while IFS= read -r line; do
+			if [[ "$line" == '{'* && "$line" == *'"event":"review-request"'* ]]; then
+				printf '%s\n' "$line" >>"$requests"
+			fi
+		done <"$log"
+		if gaps="$(fill_gaps "$log")"; then
+			if ((fetch_failed == 0)); then
+				break
+			fi
+			gaps="item count unknown; reason=fetch-failed; see $log"
+			gap_status=1
+		else
+			gap_status=$?
+		fi
+		if ((fetch_failed != 0 || gap_status != 2 || run >= fill_runs)); then
+			phase fill finished
+			if ((fetch_failed == 0 && gap_status == 2)); then
+				printf 'UNKNOWN: the fill run limit was reached with GitHub facts unread\n%s\n' "$gaps" >"$out/report.txt"
+			else
+				printf 'UNKNOWN: GitHub left facts unread\n%s\n' "$gaps" >"$out/report.txt"
+			fi
+			cat "$out/report.txt"
+			exit 1
+		fi
+		run=$((run + 1))
+	done
+fi
+phase fill finished
+
+phase check started
+check=(eligible --from "$from" --check --rows "$out/rows.jsonl")
+[ -z "$expect_kept" ] || check+=(--expect-kept "$expect_kept")
+[ -z "$expect_ready" ] || check+=(--expect-ready "$expect_ready")
+[ "$fill" -eq 0 ] || check+=(--requests "$out/requests.jsonl")
+status=0
+ctx "${check[@]}" >"$out/report.txt" || status=$?
+cat "$out/report.txt"
+phase check finished
+used="$(du -s --block-size=1M "$work")"
+printf 'work used: %s MiB\n' "${used%%[[:space:]]*}"
+exit "$status"

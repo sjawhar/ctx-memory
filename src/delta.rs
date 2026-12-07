@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 use crate::config::SourceConfig;
+use crate::eligibility::Eligibility;
 use crate::embed::{cosine, Embed, MEANING_THRESHOLD};
 use crate::exclude::Exclusion;
 use crate::index;
@@ -167,6 +168,18 @@ impl Delta {
         self.retain_replies(|pointer| !exclusion.matches(pointer));
     }
 
+    /// Leaves out every message `dropped` names, the pointers the eligibility rule refuses, and
+    /// every reply it names from the open flags, dropping a flag left with no reply, as
+    /// [`Delta::exclude`] does for an exclusion.
+    pub fn admit(&mut self, dropped: &BTreeSet<String>) {
+        if dropped.is_empty() {
+            return;
+        }
+        self.new_messages
+            .retain(|message| !dropped.contains(&message.pointer));
+        self.retain_replies(|pointer| !dropped.contains(pointer));
+    }
+
     /// Holds a delta written before sources were held to [`MAX_POINTER_BYTES`] to it, as the
     /// protocol now holds every record: a message or reply whose own pointer is longer is left
     /// out, as no source may name it, and a thread pointer that is longer is dropped from the
@@ -241,7 +254,15 @@ impl Delta {
     /// passes the budget is listed with the open flags and record matches that fit
     /// (`fit_alone`).
     pub fn fit(&mut self, budget: usize) {
-        if self.answer_len() <= budget {
+        self.fit_listed(budget, |_| 0);
+    }
+
+    /// [`Delta::fit`], where each message the delta keeps also costs `listing` bytes elsewhere in
+    /// the answer, as `ctx pending` repeats each listed message's pointer in its window's
+    /// `listed_pointers`.
+    pub fn fit_listed(&mut self, budget: usize, listing: impl Fn(&NewMessage) -> usize) {
+        let listed: usize = self.new_messages.iter().map(&listing).sum();
+        if self.answer_len() + listed <= budget {
             return;
         }
         self.fit_changes(budget / CHANGES_SHARE);
@@ -294,7 +315,7 @@ impl Delta {
                 .filter(|index| !opened.get(**index).copied().unwrap_or(true))
                 .filter_map(|index| headers.get(*index))
                 .sum();
-            let cost = answer_len(message) + 1 + reply_bytes + header_bytes;
+            let cost = answer_len(message) + 1 + reply_bytes + header_bytes + listing(message);
             if kept > 0 && used + cost > budget {
                 break;
             }
@@ -310,7 +331,8 @@ impl Delta {
         self.omitted_messages = Some(self.omitted_messages.unwrap_or_default() + left_out);
         self.new_messages.truncate(kept);
         self.keep_replies_to_listed();
-        self.fit_alone(budget);
+        let listed: usize = self.new_messages.iter().map(&listing).sum();
+        self.fit_alone(budget.saturating_sub(listed));
     }
 
     /// Holds a delta whose one message, listed alone, still passes `budget` to it: it keeps
@@ -1106,7 +1128,9 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
 }
 
 /// Reads one window's durable delta, if it has been written, without the messages `exclusion`
-/// names, for an answer that hands its messages to an agent (`ctx pending`, `ctx delta`).
+/// names or `eligibility` refuses, for an answer that hands its messages to an agent
+/// (`ctx pending`, `ctx delta`). A window fetched before either existed is read this way, so
+/// its files are never rewritten.
 ///
 /// A message whose pointer is longer than [`MAX_POINTER_BYTES`], which only a delta written
 /// before sources were held to it can carry, is refused rather than left out: an answer
@@ -1114,12 +1138,21 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
 ///
 /// # Errors
 ///
-/// Returns an error when the delta cannot be read, decoded, or uses another format version,
-/// or lists a message whose pointer is past the bound.
-pub fn read(window: &Window, exclusion: &Exclusion) -> Result<Option<Delta>> {
+/// Returns an error when the delta or, under the rule, the window's records cannot be read or
+/// decoded, the delta uses another format version, or it lists a message whose pointer is past
+/// the bound.
+pub fn read(
+    window: &Window,
+    exclusion: &Exclusion,
+    eligibility: &Eligibility,
+) -> Result<Option<Delta>> {
     let Some(mut delta) = read_file(window)? else {
         return Ok(None);
     };
+    if !eligibility.is_off() {
+        let dropped = eligibility.dropped_in(window, &delta)?;
+        delta.admit(&dropped);
+    }
     // What the deployment excludes is not handed to an agent, so it is not refused either.
     delta.exclude(exclusion);
     if let Some(long) = delta
@@ -1136,6 +1169,28 @@ pub fn read(window: &Window, exclusion: &Exclusion) -> Result<Option<Delta>> {
     }
     delta.bound_pointers();
     Ok(Some(delta))
+}
+
+/// Reads one window's durable delta as [`read`] does, for a caller that cannot go on without one.
+///
+/// # Errors
+///
+/// As [`read`], and when the window has no delta yet.
+pub fn read_required(
+    window: &Window,
+    exclusion: &Exclusion,
+    eligibility: &Eligibility,
+) -> Result<Delta> {
+    read(window, exclusion, eligibility)?.ok_or_else(|| {
+        anyhow!(
+            concat!(
+                "window {} has no delta; `ctx delta --window {} --write` computes one where the ",
+                "fetch lease can be taken"
+            ),
+            window.id,
+            window.id
+        )
+    })
 }
 
 /// Reads one window's durable delta, if it has been written, as the file holds it.

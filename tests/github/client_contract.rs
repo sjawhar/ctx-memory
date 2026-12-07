@@ -115,10 +115,12 @@ fn mints_read_only_tokens_per_installation() -> Result<()> {
         assert_eq!(
             levels,
             BTreeMap::from([
+                ("checks".to_owned(), "read".to_owned()),
                 ("contents".to_owned(), "read".to_owned()),
                 ("issues".to_owned(), "read".to_owned()),
                 ("metadata".to_owned(), "read".to_owned()),
                 ("pull_requests".to_owned(), "read".to_owned()),
+                ("statuses".to_owned(), "read".to_owned()),
             ]),
             "the token is read-only"
         );
@@ -266,8 +268,7 @@ fn a_repository_listed_without_an_id_is_not_read_and_a_warning_says_so() -> Resu
             _ => None,
         })
         .collect::<Vec<_>>();
-    let expected =
-        "installation 1000002: GitHub listed 1 repository entry without an id; it is not read";
+    let expected = "GitHub facts unread: item count unknown; reason=missing-repository-id; installation 1000002: GitHub listed 1 repository entry without an id; it is not read";
     assert!(
         warnings.iter().any(|warning| warning == expected),
         "{warnings:?}"
@@ -588,5 +589,187 @@ fn a_plus_in_the_default_branch_reaches_github_percent_encoded() -> Result<()> {
         "a raw `+` must not be sent: {}",
         commits.target
     );
+    Ok(())
+}
+
+#[test]
+fn rest_pages_preserve_lists_comparisons_and_combined_statuses_but_reject_unknown_shapes(
+) -> Result<()> {
+    use ctx_memory::api::github::{App, GithubClient};
+    use ctx_memory::credentials::Secret;
+
+    let _guard = guard();
+    let api = FakeHttp::start()?;
+    api.json(
+        "/app/installations/1000002/access_tokens",
+        201,
+        &json!({
+            "token": "ghs_fixture",
+            "expires_at": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        })
+        .to_string(),
+    )?;
+    std::env::set_var("CTX_GITHUB_API", api.url(""));
+    let app = App::from_secret(&Secret::new(
+        crate::support::fake_github::FakeGithub::app_credential().clone(),
+    ))?;
+    let client = GithubClient::from_app(app);
+    let result = (|| -> Result<()> {
+        for (body, items, total) in [
+            (json!([]), json!([]), None),
+            (json!([{"id": 1}]), json!([{"id": 1}]), None),
+            (
+                json!({"commits": [{"sha": "head"}], "total_commits": 1}),
+                json!([{"sha": "head"}]),
+                Some(1),
+            ),
+            (
+                json!({"state":"pending","total_count":0,"statuses":[]}),
+                json!([]),
+                Some(0),
+            ),
+            (
+                json!({"state":"success","total_count":1,"statuses":[{"context":"ci-ok","state":"success"}]}),
+                json!([{"context":"ci-ok","state":"success"}]),
+                Some(1),
+            ),
+        ] {
+            api.json("/endpoint", 200, &body.to_string())?;
+            let page = client.get_page(1_000_002, &api.url("/endpoint"))?;
+            assert_eq!(json!(page.items), items, "{body}");
+            assert_eq!(page.total, total, "{body}");
+            assert_eq!(page.combined_status, body.get("state").is_some(), "{body}");
+        }
+        for body in [
+            json!({}),
+            json!({"messages":[{"id": 1}]}),
+            json!({"statuses":[]}),
+        ] {
+            api.json("/unknown-endpoint", 200, &body.to_string())?;
+            let error = client
+                .get_page(1_000_002, &api.url("/unknown-endpoint"))
+                .err()
+                .context("unknown successful body was accepted as empty")?;
+            assert!(
+                format!("{error:#}").contains("/unknown-endpoint"),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    })();
+    std::env::remove_var("CTX_GITHUB_API");
+    result
+}
+
+/// Set in the copy of this test binary that [`a_lacking_mint_is_reported_once_across_refreshes`]
+/// starts to run the mints, so their report reaches a standard error the parent reads.
+const MINT_CHILD: &str = "CTX_TEST_MINT_REPORT_CHILD";
+
+/// One run mints an installation's token four times, each token already expired: GitHub grants
+/// the readiness permissions, refuses them, grants them, and refuses them again. The run says
+/// which permissions a mint lacked once for the installation, however often it falls back, and
+/// says what was granted once; each token is limited exactly when its mint fell back.
+///
+/// The client reports on standard error, which the test harness captures inside its own
+/// process, so the mints run in a copy of this test binary started with `--nocapture`.
+#[test]
+fn a_lacking_mint_is_reported_once_across_refreshes() -> Result<()> {
+    if std::env::var_os(MINT_CHILD).is_some() {
+        return mint_four_times();
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "client_contract::a_lacking_mint_is_reported_once_across_refreshes",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(MINT_CHILD, "1")
+        .output()
+        .context("running the mints in a copy of this test binary")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "the mints failed: {stdout}{stderr}"
+    );
+    let saying = |words: &str| {
+        stderr
+            .lines()
+            .filter(|line| {
+                line.starts_with("github: installation 1000002: ") && line.contains(words)
+            })
+            .count()
+    };
+    assert_eq!(
+        saying("token mint lacks permissions: checks, statuses"),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(saying("token permissions granted:"), 1, "{stderr}");
+    Ok(())
+}
+
+/// The four mints of [`a_lacking_mint_is_reported_once_across_refreshes`], each made by a page
+/// read, with what each token's mint came to.
+fn mint_four_times() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use ctx_memory::api::github::{App, GithubClient};
+    use ctx_memory::credentials::Secret;
+
+    use crate::support::fake_http::{self, Response};
+
+    let _guard = guard();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let refusing = Arc::clone(&refuse);
+    let address = fake_http::serve("github mints", move |request, _| {
+        if request.path != "/app/installations/1000002/access_tokens" {
+            return Ok(Response::json(200, "[]"));
+        }
+        let full = request.body.contains("\"checks\"");
+        if full && refusing.load(Ordering::SeqCst) {
+            return Ok(Response::json(
+                422,
+                r#"{"message":"permissions not granted"}"#,
+            ));
+        }
+        let permissions = if full {
+            json!({
+                "metadata": "read", "contents": "read", "issues": "read", "pull_requests": "read",
+                "checks": "read", "statuses": "read"
+            })
+        } else {
+            json!({
+                "metadata": "read", "contents": "read", "issues": "read", "pull_requests": "read"
+            })
+        };
+        Ok(Response::json(
+            201,
+            json!({
+                "token": "ghs_fixture",
+                "expires_at": Utc::now().to_rfc3339(),
+                "permissions": permissions,
+            })
+            .to_string(),
+        ))
+    })?;
+    std::env::set_var("CTX_GITHUB_API", format!("http://{address}"));
+    let result = (|| -> Result<Vec<bool>> {
+        let app = App::from_secret(&Secret::new(
+            crate::support::fake_github::FakeGithub::app_credential().clone(),
+        ))?;
+        let client = GithubClient::from_app(app);
+        let mut limited = Vec::new();
+        for refused in [false, true, false, true] {
+            refuse.store(refused, Ordering::SeqCst);
+            client.get_page(1_000_002, &format!("http://{address}/endpoint"))?;
+            limited.push(client.readiness_limited(1_000_002));
+        }
+        Ok(limited)
+    })();
+    std::env::remove_var("CTX_GITHUB_API");
+    assert_eq!(result?, [false, true, false, true], "the tokens' limits");
     Ok(())
 }
