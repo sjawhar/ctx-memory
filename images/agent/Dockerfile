@@ -45,10 +45,12 @@ RUN apt-get update \
 # opt/ to /opt/ctx-memory. Each archive's digest is checked before anything in it is extracted; the
 # `ctx` archive holds that one file. Of the share archive only the files the image contract names
 # are installed: the two skills, the cycle script, policy.yml and ctx-record.ts, and, from a release
-# whose run-cycle.sh names its library (RUNNER_LIBRARY), the trial scripts and that library (each
-# file the list names, from runner/lib to the directory lib beside run-cycle.sh, where it sources
-# them; a file the list names that the archive lacks fails the build). A release from before the
-# library names none and ships neither, and a pull request's build installs the latest release,
+# whose runner has a library, the trial scripts and that library (each file run-cycle.sh's
+# RUNNER_LIBRARY names, from runner/lib to the directory lib beside run-cycle.sh, where it sources
+# them). A runner has a library when that line names files, when the archive holds runner/lib, or
+# when run-cycle.sh mentions RUNNER_LIBRARY at all; then a line the parse cannot read, and a file
+# the list names that the archive lacks, each fail the build. A release from before the library has
+# none of the three and ships neither, and a pull request's build installs the latest release,
 # which can be one of those.
 # runner/omp.lock is read below and not installed, and runner/models.example.yml is not installed,
 # because the provider file is the deployment's own.
@@ -70,10 +72,11 @@ RUN set -eu; \
     chmod 0755 /out/bin/ctx; \
     install -m 0755 /tmp/share/runner/run-cycle.sh /out/bin/; \
     library="$(sed -n 's/^RUNNER_LIBRARY="\(.*\)"$/\1/p' /tmp/share/runner/run-cycle.sh)"; \
-    install -d -m 0755 /out/bin/lib; \
-    if [ -n "$library" ]; then \
+    if [ -n "$library" ] || [ -e /tmp/share/runner/lib ] || grep -q RUNNER_LIBRARY /tmp/share/runner/run-cycle.sh; then \
+        test -n "$library" || { echo "run-cycle.sh has a library, but no line RUNNER_LIBRARY=\"<files>\" names it" >&2; exit 1; }; \
+        install -d -m 0755 /out/bin/lib; \
         install -m 0755 /tmp/share/runner/thread-report.sh /tmp/share/runner/thread-trial.sh /out/bin/; \
-        for file in $library; do install -m 0755 "/tmp/share/runner/lib/$file" /out/bin/lib/; done; \
+        for file in $library; do install -m 0644 "/tmp/share/runner/lib/$file" /out/bin/lib/; done; \
     fi; \
     install -m 0644 /tmp/share/runner/policy.yml /tmp/share/runner/ctx-record.ts /out/opt/; \
     cp -R /tmp/share/skills /out/opt/skills; \
