@@ -19,11 +19,6 @@ impl Fixture {
     }
 }
 
-/// Whether `record`, a line of the window's `records.jsonl`, is the record of `pointer`.
-fn is_record_of(record: &Value, pointer: &str) -> bool {
-    record.pointer("/record/pointer").and_then(Value::as_str) == Some(pointer)
-}
-
 /// `record` as a context record: one a fetch wrote for a reply's sake, which is no new message.
 fn as_context(record: &mut Value) -> Result<()> {
     record

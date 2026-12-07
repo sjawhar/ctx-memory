@@ -258,6 +258,11 @@ fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// Whether `record`, a line of the window's `records.jsonl`, is the record of `pointer`.
+fn is_record_of(record: &Value, pointer: &str) -> bool {
+    record.pointer("/record/pointer").and_then(Value::as_str) == Some(pointer)
+}
+
 /// A stand-in for `ctx` that logs each call's arguments to `log`, answers `fetch` with
 /// `fetch_script` (a shell snippet that sees the call count in `$n`), and runs the real binary
 /// for anything else.
@@ -723,7 +728,7 @@ fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result
         ] {
             *records
                 .iter_mut()
-                .find(|record| record.pointer("/record/pointer").and_then(Value::as_str) == Some(pointer))
+                .find(|record| is_record_of(record, pointer))
                 .and_then(|record| record.pointer_mut("/record/text"))
                 .context("the record's text")? = json!(text);
         }
