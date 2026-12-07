@@ -5,8 +5,9 @@
 //! input, `{"window": <id>, "subjects": [<subject>…]}`, and answers on standard output with
 //! `{"items": [{"ref", "title", "status", "updated_at", "links"}…], "unavailable": <reason>}`.
 //! A subject is a key the configured pattern matches or a web address under a configured
-//! prefix, found in the window's messages and in the `tracked_by` of every open record. Of a
-//! window worked in pages, only the messages of the page `ctx pending` lists are read.
+//! prefix, found in the messages `ctx pending` lists of the window, each by the record that
+//! stands for it, and in the `tracked_by` of every open record. Of a window worked in pages,
+//! only the messages of the page `ctx pending` lists are read.
 //!
 //! What it answers reaches an agent that reads text outside parties wrote, so every field is
 //! cut and cleaned here, whatever the program did: control characters go, a title is at most
@@ -17,7 +18,7 @@
 //! never an error: context is optional, and the cycle goes on without it. Each run is one line
 //! on standard error.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ use crate::pointer::{is_web_address, Schemes};
 use crate::proc;
 use crate::redact::one_line;
 use crate::tree::Tree;
-use crate::windows::{Window, WindowId};
+use crate::windows::{self, Window, WindowId};
 
 /// The most seconds one run of the program may take, and the default.
 pub const TOTAL_SECONDS: u64 = 60;
@@ -252,7 +253,8 @@ pub fn prepare(
         .map_err(|_| Refused::Missing(format!("window {id} does not exist or is incomplete")))?;
     // The context is of the messages an answer lists of the window now: what the eligibility
     // rule and the deployment leave of it, and of a window worked in pages, the page it lists,
-    // so a cycle on a later page is not handed what the window's first page named.
+    // so a cycle on a later page is not handed what the window's first page named. The
+    // subjects come in the answer's order, so the cap keeps those of its oldest messages.
     let listed = crate::marker::listed_pointers(context, &window)?;
     let mut subjects = subjects(&config, &window, &context.tree, &listed)?;
     subjects.truncate(limits.max_subjects);
@@ -272,9 +274,14 @@ pub fn prepare(
 }
 
 /// The subjects of one window: what the key pattern matches and the web addresses under a link
-/// prefix, in the records of the messages `listed` names, the messages an answer lists of the
-/// window, and then in the `tracked_by` of every open record, each once, at most
-/// [`MAX_SUBJECTS`].
+/// prefix, in the messages `listed` names, the messages an answer lists of the window, and then
+/// in the `tracked_by` of every open record, each once, at most [`MAX_SUBJECTS`].
+///
+/// Each message is read in the record that stands for it, its newest own record
+/// ([`windows::standing`]), which the delta lists and the eligibility rule judges: an older
+/// version of it and a context copy are not read. The subjects come out in `listed`'s order,
+/// the answer's oldest message first, then those of the open records, so a caller that keeps
+/// only the first of them keeps those of the oldest messages listed.
 ///
 /// # Errors
 ///
@@ -292,13 +299,14 @@ pub fn subjects(
         .map(Regex::new)
         .transpose()
         .context("key_pattern")?;
-    let listed: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+    let records = window.records()?;
+    let standing = windows::standing(&records);
     let mut found = Found::default();
-    for sourced in window.records()? {
+    for sourced in listed
+        .iter()
+        .filter_map(|pointer| standing.get(pointer.as_str()))
+    {
         let record = &sourced.record;
-        if !listed.contains(record.pointer.as_str()) {
-            continue;
-        }
         for text in [
             Some(record.text.as_str()),
             record.title.as_deref(),

@@ -700,9 +700,12 @@ fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
 }
 
 /// `ctx context` sends the context source the subjects of the messages `ctx pending` lists of a
-/// window, under the rule as pending applies it, whether or not the window is worked in pages:
-/// a key in a message the rule drops, or in a context record, is not sent. Control: the key in
-/// the person's comment, which pending lists, is.
+/// window, under the rule as pending applies it, whether or not the window is worked in pages,
+/// in pending's order, each message by the record that stands for it: a key in a message the
+/// rule drops, in a context record, in an older own version of a listed message or in a context
+/// copy of one, is not sent. Control: the keys in the person's comment and in the bot's comment
+/// that names the person, which pending lists, are, in that order, though the bot's record is
+/// first in `records.jsonl`.
 #[test]
 fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result<()> {
     let fixture = Fixture::new("context-subjects", false)?;
@@ -721,9 +724,11 @@ fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result
         stub.display()
     );
     fs::write(&config, fs::read_to_string(&config)? + &source)?;
+    let named_bot = "github:example-org/tasks#7/comment/12";
     fixture.edit_records(|records| {
         for (pointer, text) in [
             (PERSON_COMMENT, "looks fine, see OPS-11"),
+            (named_bot, "@example-person please take a look at OPS-44"),
             (PLAIN_BOT_COMMENT, "lint passed for OPS-13"),
         ] {
             *records
@@ -732,6 +737,31 @@ fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result
                 .and_then(|record| record.pointer_mut("/record/text"))
                 .context("the record's text")? = json!(text);
         }
+        // The person's comment as it read before an edit, and as a context copy, both before
+        // the line that stands for it.
+        let at = records
+            .iter()
+            .position(|record| is_record_of(record, PERSON_COMMENT))
+            .context("the person's record")?;
+        let mut older = records.get(at).cloned().context("the person's record")?;
+        *older
+            .pointer_mut("/record/text")
+            .context("the record's text")? = json!("see OPS-98");
+        let mut copy = older.clone();
+        *copy.pointer_mut("/record/text").context("the record's text")? = json!("see OPS-99");
+        copy.get_mut("record")
+            .and_then(Value::as_object_mut)
+            .context("a record line")?
+            .insert("context".to_owned(), json!(true));
+        records.insert(at, copy);
+        records.insert(at, older);
+        // The bot's comment first in the file, though pending lists it after the person's.
+        let bot = records
+            .iter()
+            .position(|record| is_record_of(record, named_bot))
+            .context("the bot's record")?;
+        let moved = records.remove(bot);
+        records.insert(0, moved);
         records.push(json!({"source": "github", "record": {
             "pointer": "github:example-org/tasks#7/comment/10", "stream": "github:example-org/tasks",
             "ts": "2026-10-25T10:00:00Z", "label": "comment", "author": "ada",
@@ -742,7 +772,11 @@ fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result
 
     assert!(output.status.success(), "{output:?}");
     let sent: Value = serde_json::from_str(&fs::read_to_string(&request)?)?;
-    assert_eq!(sent.get("subjects"), Some(&json!(["OPS-11"])), "{sent}");
+    assert_eq!(
+        sent.get("subjects"),
+        Some(&json!(["OPS-11", "OPS-44"])),
+        "{sent}"
+    );
     Ok(())
 }
 
