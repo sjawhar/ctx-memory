@@ -134,6 +134,9 @@ pub enum Reason {
     Assigned,
     ReviewRequestByName,
     ReviewRequestReady,
+    /// GitHub's notification mail of a person's comment, review or close on a thread the
+    /// person opened or commented in: a reply that can wait on the person.
+    PersonOnOwnThread,
     Commit,
     Agent,
     Bot,
@@ -193,6 +196,7 @@ impl Reason {
             Self::Assigned => "assigned",
             Self::ReviewRequestByName => "review-request-by-name",
             Self::ReviewRequestReady => "review-request-ready",
+            Self::PersonOnOwnThread => "person-on-own-thread",
             Self::Commit => "commit",
             Self::Agent => "agent",
             Self::Bot => "bot",
@@ -212,7 +216,8 @@ impl Reason {
             | Self::NamesPerson
             | Self::Assigned
             | Self::ReviewRequestByName
-            | Self::ReviewRequestReady => Decision::Kept,
+            | Self::ReviewRequestReady
+            | Self::PersonOnOwnThread => Decision::Kept,
             Self::Commit
             | Self::Agent
             | Self::Bot
@@ -605,7 +610,9 @@ fn github_verdict(people: &People, record: &Record) -> Verdict {
 }
 
 /// The verdict on a mail: GitHub's notification mail by why GitHub sent it, other mail not
-/// ruled. A review-request mail that `team_request` matches asks a team, not the person.
+/// ruled. A review-request mail that `team_request` matches asks a team, not the person. A
+/// person's mail on a thread the person opened (`author`) or commented in (`comment`) is kept;
+/// a bot's or an agent's there is kept only when it names the person.
 fn notification_verdict(people: &People, team_request: &Regex, record: &Record) -> Verdict {
     let Some(reason) = header(&record.raw, "X-GitHub-Reason") else {
         return Verdict::NOT_RULED;
@@ -624,6 +631,9 @@ fn notification_verdict(people: &People, team_request: &Regex, record: &Record) 
             } else {
                 verdict(Reason::ReviewRequestNotEligible)
             }
+        }
+        "author" | "comment" if author_kind == AuthorKind::Person => {
+            verdict(Reason::PersonOnOwnThread)
         }
         _ if people.names_person(&record.text) => verdict(Reason::NamesPerson),
         _ => verdict(Reason::NotificationNotForPerson),

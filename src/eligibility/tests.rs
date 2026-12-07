@@ -372,16 +372,18 @@ fn a_record_stored_before_raw_facts_is_judged_by_login_and_text() -> Result<()> 
     Ok(())
 }
 
+/// GitHub's notification mail sent for `reason`, with `sender` the account that acted.
+fn mail(reason: &str, sender: &str, text: &str) -> Record {
+    notification(
+        "aaaaaaaaaaaaaaaa",
+        &[("x-github-reason", reason), ("X-GitHub-Sender", sender)],
+        text,
+    )
+}
+
 #[test]
 fn github_notification_mail_is_kept_only_when_it_names_or_needs_the_person() -> Result<()> {
     let rule = Eligibility::configured(&tree_config(RULED_WITH_MAIL)?)?;
-    let mail = |reason: &str, sender: &str, text: &str| {
-        notification(
-            "aaaaaaaaaaaaaaaa",
-            &[("x-github-reason", reason), ("X-GitHub-Sender", sender)],
-            text,
-        )
-    };
     let cases = [
         (
             mail("mention", "example-implementer[bot]", "a mention"),
@@ -420,6 +422,14 @@ fn github_notification_mail_is_kept_only_when_it_names_or_needs_the_person() -> 
             verdict(true, Reason::NamesPerson, AuthorKind::Person),
         ),
         (
+            mail("team_mention", "ada", "a note for the team"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Person),
+        ),
+        (
+            mail("state_change", "ada", "Closed as completed."),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Person),
+        ),
+        (
             mail("ci_activity", "example-implementer[bot]", "the run failed"),
             verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
         ),
@@ -435,6 +445,70 @@ fn github_notification_mail_is_kept_only_when_it_names_or_needs_the_person() -> 
     assert_eq!(
         rule.verdict(&plain),
         verdict(true, Reason::NotRuled, AuthorKind::Unknown)
+    );
+    Ok(())
+}
+
+/// GitHub sends `author` mail for a thread the person opened and `comment` mail for one the
+/// person commented in. A person's mail there is kept; a bot's or an agent's only when it names
+/// the person.
+#[test]
+fn thread_mail_is_kept_when_a_person_wrote_it() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(RULED_WITH_MAIL)?)?;
+    let cases = [
+        (
+            mail("author", "ada", "Closed as completed."),
+            verdict(true, Reason::PersonOnOwnThread, AuthorKind::Person),
+        ),
+        (
+            mail("comment", "ada", "the fix ships in the next release"),
+            verdict(true, Reason::PersonOnOwnThread, AuthorKind::Person),
+        ),
+        (
+            mail("author", "example-implementer[bot]", "the run failed"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
+        ),
+        (
+            mail("comment", "example-implementer[bot]", "lint passed"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
+        ),
+        (
+            mail("author", "example-agent", "a status update"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Agent),
+        ),
+        (
+            mail("comment", "example-agent", "a status update"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Agent),
+        ),
+        (
+            mail(
+                "author",
+                "example-implementer[bot]",
+                "@example-person the run failed",
+            ),
+            verdict(true, Reason::NamesPerson, AuthorKind::Bot),
+        ),
+        (
+            mail(
+                "comment",
+                "example-agent",
+                "@example-person a question for you",
+            ),
+            verdict(true, Reason::NamesPerson, AuthorKind::Agent),
+        ),
+    ];
+    for (record, expected) in cases {
+        assert_eq!(rule.verdict(&record), expected, "{}", record.text);
+    }
+    // A thread mail that names no sender has no person to keep it for.
+    let unsigned = notification(
+        "aaaaaaaaaaaaaaaa",
+        &[("X-GitHub-Reason", "author")],
+        "Closed as completed.",
+    );
+    assert_eq!(
+        rule.verdict(&unsigned),
+        verdict(false, Reason::NotificationNotForPerson, AuthorKind::Unknown)
     );
     Ok(())
 }
