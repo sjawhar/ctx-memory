@@ -64,6 +64,23 @@ kind = "gmail"
 github_notification_rule = "eligible-only"
 "#;
 
+/// A tree whose Gmail source rules GitHub's notification mail under a scheme of its own.
+const MAIL_WITH_ITS_OWN_SCHEME: &str = r#"
+version = 1
+id = "example"
+
+[[sources]]
+id = "github"
+kind = "github"
+person_login = "example-person"
+
+[[sources]]
+id = "mail"
+kind = "gmail"
+scheme = "workmail"
+github_notification_rule = "eligible-only"
+"#;
+
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
 fn tree_config(text: &str) -> Result<TreeConfig> {
@@ -737,6 +754,37 @@ fn a_bots_review_comment_on_a_thread_that_mentions_the_person_is_dropped() -> Re
             Reason::ReviewRequestNotEligible,
         )],
     )
+}
+
+/// A Gmail source that names its own scheme has its mail ruled, and judged as GitHub's
+/// notification mail, under that scheme alone.
+#[test]
+fn a_gmail_source_with_its_own_scheme_is_ruled_under_that_scheme() -> Result<()> {
+    let rule = Eligibility::configured(&tree_config(MAIL_WITH_ITS_OWN_SCHEME)?)?;
+    let under = |pointer: &str, mut record: Record| {
+        record.pointer = pointer.to_owned();
+        record
+    };
+    let bot_mail = mail("mention; review_requested", "example-reviewer[bot]", NOBODY);
+    let own = under("workmail:aaaaaaaaaaaaaaaa", bot_mail.clone());
+    assert!(rule.judges_as_notification_mail(&own));
+    assert_eq!(
+        rule.verdict(&own),
+        verdict(false, Reason::ReviewRequestNotEligible, AuthorKind::Bot)
+    );
+    let other = under("gmail:aaaaaaaaaaaaaaaa", bot_mail);
+    assert!(!rule.judges_as_notification_mail(&other));
+    assert_eq!(
+        rule.verdict(&other),
+        verdict(true, Reason::NotRuled, AuthorKind::Unknown)
+    );
+    let plain = notification(
+        "bbbbbbbbbbbbbbbb",
+        &[("From", "Ada <ada@example.com>")],
+        "lunch?",
+    );
+    assert!(!rule.judges_as_notification_mail(&under("workmail:bbbbbbbbbbbbbbbb", plain)));
+    Ok(())
 }
 
 #[test]

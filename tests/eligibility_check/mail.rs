@@ -2,13 +2,14 @@
 
 use super::*;
 
-/// The share's window with a tree whose Gmail source `mail` rules GitHub's notification mail.
-fn ruled_mail_fixture(label: &str) -> Result<Fixture> {
+/// The share's window with a tree whose Gmail source `mail`, of pointer scheme `scheme`, rules
+/// GitHub's notification mail.
+fn ruled_mail_fixture(label: &str, scheme: &str) -> Result<Fixture> {
     let fixture = Fixture::new(label, false)?;
     fixture.write(
         "tree/ctx.toml",
         &format!(
-            "{}\n[[sources]]\nid = \"mail\"\nkind = \"gmail\"\ngithub_notification_rule = \"eligible-only\"\n",
+            "{}\n[[sources]]\nid = \"mail\"\nkind = \"gmail\"\nscheme = \"{scheme}\"\ngithub_notification_rule = \"eligible-only\"\n",
             config()
         ),
     )?;
@@ -24,13 +25,13 @@ fn add_mail(
     sender: &str,
     text: &str,
 ) -> Result<()> {
-    let id = pointer.trim_start_matches("gmail:");
+    let (scheme, id) = pointer.split_once(':').context("a mail pointer")?;
     let ts = "2026-10-25T11:30:00Z";
     fixture.edit_records(|records| {
         records.push(
             json!({"source": "mail", "record": {"pointer": pointer, "stream": "inbox",
             "ts": ts, "label": "gmail", "author": "notifications@github.com",
-            "thread": format!("gmail:thread/{id}"),
+            "thread": format!("{scheme}:thread/{id}"),
             "title": "Re: [example-org/tools] A crash on start (Issue #12)",
             "text": text,
             "raw": {"id": id, "threadId": id, "payload": {"headers": [
@@ -58,7 +59,7 @@ fn a_persons_comment_on_the_persons_own_thread_is_expected_kept() -> Result<()> 
         ("ada", 0, "expected-kept: passed"),
         ("example-implementer[bot]", 1, dropped.as_str()),
     ] {
-        let fixture = ruled_mail_fixture("check-own-thread")?;
+        let fixture = ruled_mail_fixture("check-own-thread", "gmail")?;
         add_mail(&fixture, pointer, "author", sender, "Closed as completed.")?;
         let kept = fixture.write("kept.txt", &format!("{pointer}\n"))?;
         let output = fixture.check(&["--expect-kept", &kept.display().to_string()])?;
@@ -73,30 +74,36 @@ fn a_persons_comment_on_the_persons_own_thread_is_expected_kept() -> Result<()> 
 }
 
 /// GitHub's mail of a bot's review comment that names nobody, on a thread whose reasons list
-/// `mention` (`mention; review_requested`), as GitHub mails it since 2026-12-01. The rule drops
-/// it, so the check passes; a rule that kept it, reading the thread's `mention` as this mail's,
-/// fails `bots-kept-only-for-the-person`.
+/// `mention` (`mention; review_requested`), as GitHub mails it since 2026-12-01, from a Gmail
+/// source of the default scheme and from one that names its own. The rule drops it, so the
+/// check passes; a rule that kept it, reading the thread's `mention` as this mail's, fails
+/// `bots-kept-only-for-the-person` under either scheme.
 #[test]
 fn a_bots_review_comment_on_a_thread_that_mentions_the_person_passes_the_check() -> Result<()> {
-    let fixture = ruled_mail_fixture("check-bot-review-comment")?;
-    add_mail(
-        &fixture,
-        "gmail:bbbbbbbbbbbbbbbb",
-        "mention; review_requested",
-        "example-reviewer[bot]",
-        concat!(
-            "@example-reviewer[bot] commented on this pull request.\n\n",
-            "In src/lib.rs:\n\n> let unknown = read(path);\n\nThis read can fail; say which path."
-        ),
-    )?;
-    let output = fixture.check(&[])?;
-    let printed = stdout(&output);
-    assert_eq!(output.status.code(), Some(0), "{printed}");
-    for line in [
-        "bots-kept-only-for-the-person: passed",
-        "  rows reason review-request-not-eligible: 1",
-    ] {
-        assert!(printed.lines().any(|found| found == line), "{printed}");
+    for scheme in ["workmail", "gmail"] {
+        let fixture = ruled_mail_fixture("check-bot-review-comment", scheme)?;
+        add_mail(
+            &fixture,
+            &format!("{scheme}:bbbbbbbbbbbbbbbb"),
+            "mention; review_requested",
+            "example-reviewer[bot]",
+            concat!(
+                "@example-reviewer[bot] commented on this pull request.\n\n",
+                "In src/lib.rs:\n\n> let unknown = read(path);\n\nThis read can fail; say which path."
+            ),
+        )?;
+        let output = fixture.check(&[])?;
+        let printed = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{scheme}: {printed}");
+        for line in [
+            "bots-kept-only-for-the-person: passed",
+            "  rows reason review-request-not-eligible: 1",
+        ] {
+            assert!(
+                printed.lines().any(|found| found == line),
+                "{scheme}: {printed}"
+            );
+        }
     }
     Ok(())
 }
@@ -106,7 +113,7 @@ fn a_bots_review_comment_on_a_thread_that_mentions_the_person_passes_the_check()
 /// passes `mentions-kept`.
 #[test]
 fn a_bots_mail_whose_subject_alone_names_the_person_passes_the_check() -> Result<()> {
-    let fixture = ruled_mail_fixture("check-subject-names-person")?;
+    let fixture = ruled_mail_fixture("check-subject-names-person", "gmail")?;
     let pointer = "gmail:cccccccccccccccc";
     add_mail(
         &fixture,

@@ -41,6 +41,7 @@ fn row(pointer: &str, author: &str, text: &str, reason: Reason) -> Row {
             context: false,
             raw: Value::Null,
         },
+        notification_mail: false,
     }
 }
 
@@ -49,7 +50,8 @@ fn people() -> Result<People> {
 }
 
 /// GitHub's notification mail as the Gmail source stores it, judged `reason`: from `sender`
-/// for `reasons`, each header left out when `None`.
+/// for `reasons`, each header left out when `None`; a mail without `reasons` is not GitHub's,
+/// as the rule judges it.
 fn mail_row(sender: Option<&str>, reasons: Option<&str>, text: &str, reason: Reason) -> Row {
     let pointer = "gmail:aaaaaaaaaaaaaaaa";
     let mut item = row(pointer, "GitHub <notifications@github.com>", text, reason);
@@ -58,6 +60,7 @@ fn mail_row(sender: Option<&str>, reasons: Option<&str>, text: &str, reason: Rea
         .filter_map(|(name, value)| Some(json!({"name": name, "value": value?})))
         .collect();
     item.record.raw = json!({"id": "aaaaaaaaaaaaaaaa", "payload": {"headers": headers}});
+    item.notification_mail = reasons.is_some();
     item
 }
 
@@ -69,6 +72,27 @@ fn findings(report: &super::CheckReport, check: Check) -> Vec<&str> {
         .filter(|finding| finding.check == check)
         .map(|finding| finding.text.as_str())
         .collect()
+}
+
+/// The check judges as GitHub's notification mail the rows the rule judges so, whatever their
+/// scheme: a Gmail source may name its own.
+#[test]
+fn a_notification_mail_is_judged_as_mail_whatever_its_scheme() -> Result<()> {
+    let mut item = mail_row(
+        Some("example-reviewer[bot]"),
+        Some("mention; review_requested"),
+        "a review comment",
+        Reason::NamesPerson,
+    );
+    "workmail:aaaaaaaaaaaaaaaa".clone_into(&mut item.report.pointer);
+    "workmail:aaaaaaaaaaaaaaaa".clone_into(&mut item.record.pointer);
+    let report = judge(&[item], &people()?, &Expectations::default());
+    assert_eq!(
+        findings(&report, Check::BotsKeptOnlyForThePerson),
+        ["kept workmail:aaaaaaaaaaaaaaaa as names-person"],
+        "{report:?}"
+    );
+    Ok(())
 }
 
 /// A notification mail is judged by its text alone, as the rule judges it: its Subject carries

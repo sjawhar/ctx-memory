@@ -386,11 +386,7 @@ impl Eligibility {
     /// The rule's answer for `record`, by the rule of its pointer's scheme.
     #[must_use]
     pub fn verdict(&self, record: &Record) -> Verdict {
-        let scheme = record
-            .pointer
-            .split_once(':')
-            .map_or(record.pointer.as_str(), |(scheme, _)| scheme);
-        match self.rules.get(scheme) {
+        match self.rule_of(record) {
             Some(Rule::Github(people)) => github_verdict(people, record),
             Some(Rule::GmailNotifications {
                 people,
@@ -398,6 +394,24 @@ impl Eligibility {
             }) => notification_verdict(people, team_request, record),
             None => Verdict::NOT_RULED,
         }
+    }
+
+    /// Whether the rule judges `record` as GitHub's notification mail: its pointer's scheme is
+    /// that of a Gmail source with `github_notification_rule = "eligible-only"`, whatever the
+    /// source names it, and it carries `X-GitHub-Reason`.
+    #[must_use]
+    pub fn judges_as_notification_mail(&self, record: &Record) -> bool {
+        matches!(self.rule_of(record), Some(Rule::GmailNotifications { .. }))
+            && header(&record.raw, "X-GitHub-Reason").is_some()
+    }
+
+    /// The rule of `record`'s pointer's scheme.
+    fn rule_of(&self, record: &Record) -> Option<&Rule> {
+        let scheme = record
+            .pointer
+            .split_once(':')
+            .map_or(record.pointer.as_str(), |(scheme, _)| scheme);
+        self.rules.get(scheme)
     }
 
     /// The pointers of `window`'s messages the rule drops, each judged by the record that stands

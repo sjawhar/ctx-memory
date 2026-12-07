@@ -70,6 +70,10 @@ pub struct Expectations {
 pub struct Row {
     pub report: MessageReport,
     pub record: Record,
+    /// Whether the rule judges the record as GitHub's notification mail
+    /// ([`Eligibility::judges_as_notification_mail`]), under whatever scheme its Gmail source
+    /// names.
+    pub notification_mail: bool,
 }
 
 /// How the check ended.
@@ -183,11 +187,11 @@ fn is_kept(row: &Row) -> bool {
     row.report.verdict == Decision::Kept
 }
 
-/// Who wrote `row`, judged apart from the report's own answer: for a `gmail:` row the account
-/// its `X-GitHub-Sender` names, since its author is the mail's `From`; for any other row the
-/// record's author and the account kind it carries, whatever its label says.
+/// Who wrote `row`, judged apart from the report's own answer: for GitHub's notification mail
+/// the account its `X-GitHub-Sender` names, since its author is the mail's `From`; for any other
+/// row the record's author and the account kind it carries, whatever its label says.
 fn author_kind(row: &Row, people: &People) -> AuthorKind {
-    if row.report.pointer.starts_with("gmail:") {
+    if row.notification_mail {
         let sender = super::header(&row.record.raw, "X-GitHub-Sender").map(str::trim);
         return people.kind(sender, None);
     }
@@ -206,18 +210,12 @@ fn automated(row: &Row, people: &People) -> bool {
     )
 }
 
-/// Whether `row` is GitHub's notification mail as the Gmail source stores it.
-fn notification_mail(row: &Row) -> bool {
-    row.report.pointer.starts_with("gmail:")
-        && super::header(&row.record.raw, "X-GitHub-Reason").is_some()
-}
-
 /// Whether `row` names the person: GitHub's notification mail by its text alone, as the rule
 /// reads it, since its Subject carries the issue's title and not words of the mail; any other
 /// row by its text or title.
 fn names_the_person(row: &Row, people: &People) -> bool {
     mentions_person(&row.record.text, people.person())
-        || (!notification_mail(row)
+        || (!row.notification_mail
             && row
                 .record
                 .title
@@ -230,7 +228,7 @@ fn names_the_person(row: &Row, people: &People) -> bool {
 /// its `X-GitHub-Reason` lists the thread's reasons, so none of them vouches for this mail. Any
 /// other row a bot or an agent wrote is, unless it was kept for a reason that needs the person.
 fn kept_without_the_person(row: &Row, people: &People) -> bool {
-    if notification_mail(row) {
+    if row.notification_mail {
         author_kind(row, people) != AuthorKind::Person && !names_the_person(row, people)
     } else {
         automated(row, people)
@@ -288,7 +286,7 @@ fn commit(row: &Row) -> bool {
 fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     rows.iter()
         .filter(|row| {
-            let judged = notification_mail(row)
+            let judged = row.notification_mail
                 || (row.report.pointer.starts_with("github:")
                     && !commit(row)
                     && automated(row, people));
@@ -483,7 +481,11 @@ pub fn check(
                 missing.get_or_insert(report.pointer);
                 continue;
             };
-            all.push(Row { report, record });
+            all.push(Row {
+                notification_mail: eligibility.judges_as_notification_mail(&record),
+                report,
+                record,
+            });
         }
     }
     if let Some(path) = rows_out {
