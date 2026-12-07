@@ -314,3 +314,58 @@ fn open_flag_replies_obey_the_rule_and_empty_flags_disappear() -> Result<()> {
     std::fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+/// A message a window's delta lists twice is one new message of the window, and its reply
+/// under the open record it matched, which that delta names twice too, is one reply. Control:
+/// the window's `delta.json` still names both.
+#[test]
+fn a_message_the_delta_lists_twice_is_one_message_with_one_reply() -> Result<()> {
+    let root = scratch()?;
+    let data = DataDir::new(root.clone());
+    window(
+        &data,
+        &[message(
+            "github:example-org/tasks#7/comment/11",
+            "ada",
+            json!("User"),
+        )],
+    )?;
+    let path = data.windows().join(WINDOW).join("delta.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let messages = value
+        .get_mut("new_messages")
+        .and_then(Value::as_array_mut)
+        .context("messages")?;
+    let first = messages.first().cloned().context("the message")?;
+    messages.push(first.clone());
+    let field = |name: &str| first.get(name).cloned().unwrap_or_default();
+    let reply = json!({
+        "pointer": field("pointer"), "ts": field("ts"), "author": field("author"),
+        "excerpt": field("excerpt"), "how": "thread"
+    });
+    *value.get_mut("unreviewed").context("unreviewed")? = json!([
+        {"record":"decisions/shared.md","kind":"decision","status":"open","title":"shared","owner":null,"last_reviewed":null,"replies":[reply, reply]}
+    ]);
+    let written = serde_json::to_vec(&value)?;
+    std::fs::write(&path, &written)?;
+    let exclusion = Exclusion::default();
+    let answer = pending_in(&data, None, &serving(&exclusion, &OFF, usize::MAX))?;
+    let after = std::fs::read(&path)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(
+        answer.windows.first().map(|window| window.new_messages),
+        Some(1)
+    );
+    assert_eq!(
+        listed(&answer),
+        vec!["github:example-org/tasks#7/comment/11".to_owned()]
+    );
+    let delta = answer.delta.context("a pending delta")?;
+    assert_eq!(
+        delta.unreviewed.first().map(|flag| flag.replies.len()),
+        Some(1)
+    );
+    assert_eq!(after, written, "the window's delta.json is not rewritten");
+    Ok(())
+}

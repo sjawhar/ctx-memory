@@ -431,6 +431,109 @@ fn eligible_kept_rows_are_the_pointers_pending_needs_a_disposition_for() -> Resu
     Ok(())
 }
 
+/// A later comment of the person, which a fetch that read its issue twice, because the issue
+/// changed while the fetch paged through GitHub's feed, stored twice in one window: two records
+/// and two entries of its delta.
+const TWICE: Listed<'static> = (
+    "github:example-org/tasks#7/comment/15",
+    "comment",
+    "ada",
+    "User",
+    5,
+);
+
+/// The rule keeps a message the window holds twice, and it is the window's newest kept message.
+/// Every reader counts it once: `ctx pending` lists the window whole, the message once and no
+/// page, and `ctx marker advance` passes the window. A `ctx marker page` that names it is
+/// refused as the end of the window's last page, which the marker passes instead.
+#[test]
+fn a_kept_message_a_window_holds_twice_is_listed_once_and_the_marker_passes_it() -> Result<()> {
+    let id = ELIGIBLE_WINDOWS[0];
+    let root = scratch()?;
+    let tree = eligible_tree(&root, "")?;
+    eligible_window(
+        &root,
+        id,
+        &[RULED_MESSAGES[0], RULED_MESSAGES[1], TWICE, TWICE],
+    )?;
+    let pending = eligible_ctx(&tree, &root, &["pending"], "");
+    let page = ctx_output(&tree, &root, &["marker", "page", id, TWICE.0]);
+    let advance = eligible_ctx(&tree, &root, &["marker", "advance", id], "");
+    remove_scratch(&root)?;
+    let (pending, page, advance) = (pending?, page?, advance?);
+
+    let kept = vec![RULED_MESSAGES[0].0.to_owned(), TWICE.0.to_owned()];
+    assert_eq!(
+        strings(&pending, "/windows/0/listed_pointers"),
+        kept,
+        "{pending}"
+    );
+    assert_eq!(pointers(&pending, "/delta/new_messages"), kept, "{pending}");
+    assert_eq!(
+        pending.pointer("/windows/0/new_messages"),
+        Some(&serde_json::json!(2)),
+        "{pending}"
+    );
+    assert_eq!(pending.pointer("/windows/0/page"), None, "{pending}");
+    let refusal = String::from_utf8_lossy(&page.stderr);
+    assert!(!page.status.success(), "{refusal}");
+    assert!(refusal.contains("ends the last page"), "{refusal}");
+    assert_eq!(
+        advance.pointer("/marker/window"),
+        Some(&serde_json::json!(id)),
+        "{advance}"
+    );
+    Ok(())
+}
+
+/// The same with pages of one message, where the message the window holds twice ends a page
+/// before the last: `ctx marker page` records that page, the next page lists the message after
+/// it, and `ctx marker advance` passes the window after its last page.
+#[test]
+fn a_page_that_ends_with_a_message_a_window_holds_twice_is_recorded() -> Result<()> {
+    let last: Listed<'static> = (
+        "github:example-org/tasks#7/comment/16",
+        "comment",
+        "ada",
+        "User",
+        6,
+    );
+    let id = ELIGIBLE_WINDOWS[0];
+    let root = scratch()?;
+    let tree = eligible_tree(&root, "page_messages = 1")?;
+    eligible_window(&root, id, &[RULED_MESSAGES[0], TWICE, TWICE, last])?;
+    let pages = pending_pages(&tree, &root, id, "");
+    let advance = eligible_ctx(&tree, &root, &["marker", "advance", id], "");
+    remove_scratch(&root)?;
+    let (pages, advance) = (pages?, advance?);
+
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| strings(page, "/windows/0/listed_pointers"))
+            .collect::<Vec<_>>(),
+        vec![
+            vec![RULED_MESSAGES[0].0.to_owned()],
+            vec![TWICE.0.to_owned()],
+            vec![last.0.to_owned()],
+        ],
+        "{pages:?}"
+    );
+    assert_eq!(
+        pages
+            .last()
+            .and_then(|page| page.pointer("/windows/0/page/last")),
+        Some(&serde_json::json!(true)),
+        "{pages:?}"
+    );
+    assert_eq!(
+        advance.pointer("/marker/window"),
+        Some(&serde_json::json!(id)),
+        "{advance}"
+    );
+    Ok(())
+}
+
 #[test]
 fn eligible_lists_each_message_of_a_window_with_its_verdict() -> Result<()> {
     let id = ELIGIBLE_WINDOWS[0];

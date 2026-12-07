@@ -232,6 +232,310 @@ fn stops_at_request_budget_and_names_only_what_it_finished() -> Result<()> {
     Ok(())
 }
 
+/// GitHub's feed lists an issue again when the issue changes while the run pages through the
+/// feed: it pages by key, so the changed issue moves to the end. The run follows the issue once,
+/// as its newest copy names it, so each comment is stored once; that copy changed after the
+/// window ended, so the issue's own record waits for the next fetch.
+#[test]
+fn an_issue_the_feed_lists_twice_is_followed_once() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let mut first = page(vec![issue(1, "2026-10-25T10:00:00Z")]);
+    first.next = Some("page-2".to_owned());
+    fake.page(&issues_url(&base, &subject, SINCE), first);
+    // Changed after the window ended, while the run read the first page.
+    fake.page("page-2", page(vec![issue(1, "2026-10-27T00:05:00Z")]));
+    fake.page(
+        &issue_comments_url(&base, &subject, 1),
+        page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+    );
+    fake.page(&head_url(&base, &subject), page(Vec::new()));
+
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let comment = "github:example-org/example-repo#1/comment/9001";
+    assert_eq!(
+        outcome
+            .records
+            .iter()
+            .filter(|record| record.pointer == comment)
+            .count(),
+        1,
+        "{:?}",
+        pointers(&outcome)
+    );
+    assert_eq!(pointers(&outcome), BTreeSet::from([comment.to_owned()]));
+    let comments_url = issue_comments_url(&base, &subject, 1);
+    assert_eq!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|url| **url == comments_url)
+            .count(),
+        1
+    );
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|warning| warning.message.contains("1 item(s)")
+                && warning.message.contains("changed after the window ended")),
+        "{:?}",
+        outcome.warnings
+    );
+    Ok(())
+}
+
+/// The feed lists issue 1, then issue 2 and issue 1 again, changed while the run read the first
+/// page. The run follows issue 1 at its newest copy's place, after issue 2, so a run the budget
+/// stops after one issue has finished issue 2 alone: its cursor names issue 2, the newest key it
+/// finished, and never passes issue 1's newest copy, which the next run reads.
+#[test]
+fn a_run_stopped_after_a_twice_listed_issue_resumes_after_the_newest_key_it_finished() -> Result<()>
+{
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let mut first = page(vec![issue(1, "2026-10-25T10:00:00Z")]);
+    first.next = Some("page-2".to_owned());
+    fake.page(&issues_url(&base, &subject, SINCE), first);
+    fake.page(
+        "page-2",
+        page(vec![
+            issue(2, "2026-10-25T11:00:00Z"),
+            issue(1, "2026-10-25T12:00:00Z"),
+        ]),
+    );
+    fake.page(&issue_comments_url(&base, &subject, 2), page(Vec::new()));
+    fake.page(
+        &issue_comments_url(&base, &subject, 1),
+        page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+    );
+
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    // Two feed pages and one issue's comments.
+    let outcome = run(&fake, &request, &config(vec![1], 3, 2000))?;
+
+    assert_eq!(
+        cursor_of(&outcome, &stream_id(&subject))?.as_deref(),
+        Some("feed=2026-10-25T11:00:00Z,issue=2@2026-10-01T00:00:00Z")
+    );
+    let comments_of_1 = issue_comments_url(&base, &subject, 1);
+    assert!(
+        !fake.get_log.borrow().contains(&comments_of_1),
+        "{:?}",
+        fake.get_log.borrow()
+    );
+    assert!(
+        !pointers(&outcome).contains("github:example-org/example-repo#1/comment/9001"),
+        "{:?}",
+        pointers(&outcome)
+    );
+    Ok(())
+}
+
+/// The feed lists issue 1, then issue 1 again on its second page, changed after the window
+/// ended while the run read the first, then issue 2 on a third page. The reserve the feed keeps
+/// for the issues it listed counts issue 1 once, as the run follows it once: one issue, in one
+/// second, costs no reserve, so the feed reads its third page, and a run with one request left
+/// after that follows issue 1 and stores its comment. Counted twice, the two copies made the
+/// feed stop after its second page, and the run then left issue 1's newest copy out with the
+/// last second the feed reached and finished nothing, at either budget.
+#[test]
+fn a_twice_listed_issue_is_reserved_once_under_a_tight_budget() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    let feed = issues_url(&base, &subject, SINCE);
+    let comments_of_1 = issue_comments_url(&base, &subject, 1);
+    let mut observed = Vec::new();
+    for budget in [3, 4] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        let mut first = page(vec![issue(1, "2026-10-25T10:00:00Z")]);
+        first.next = Some("page-2".to_owned());
+        fake.page(&feed, first);
+        let mut second = page(vec![issue(1, "2026-10-27T00:05:00Z")]);
+        second.next = Some("page-3".to_owned());
+        fake.page("page-2", second);
+        fake.page("page-3", page(vec![issue(2, "2026-10-27T00:06:00Z")]));
+        fake.page(
+            &comments_of_1,
+            page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+        );
+        fake.page(&issue_comments_url(&base, &subject, 2), page(Vec::new()));
+
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+        let outcome = run(&fake, &request, &config(vec![1], budget, 2000))?;
+        // (budget, requests sent, records stored, cursor)
+        observed.push((
+            budget,
+            fake.get_log.borrow().clone(),
+            pointers(&outcome),
+            cursor_of(&outcome, &stream_id(&subject))?,
+        ));
+    }
+
+    let pages = vec![feed, "page-2".to_owned(), "page-3".to_owned()];
+    assert_eq!(
+        observed,
+        vec![
+            (3, pages.clone(), BTreeSet::new(), Some(CURSOR.to_owned())),
+            (
+                4,
+                [pages, vec![comments_of_1]].concat(),
+                BTreeSet::from(["github:example-org/example-repo#1/comment/9001".to_owned()]),
+                Some(CURSOR.to_owned())
+            ),
+        ]
+    );
+    Ok(())
+}
+
+/// The feed lists issues 1 and 2 on its first page, issue 3 and issue 1 again, changed after the
+/// window ended while the run read the first page, on its second, and issue 4 on its third. The
+/// warning about the issues the feed listed again names only those the run followed, so its
+/// "were each followed once" holds. At budgets 4 and 5 the feed stops after its second page,
+/// whose last second holds issue 1's newest copy, so the run follows issues 2 and 3 alone and
+/// leaves issue 1 to the next run: no warning. At budget 6 it reads the third page and follows
+/// issues 2, 3 and 1: one.
+///
+/// Last, a run that stops while it follows an issue before the re-listed one: the feed lists
+/// issues 1 and 2, then issue 1 again, changed before the window ended, so no cut drops it.
+/// Issue 2's comments take two pages, which cost two requests more than the reserve counts for
+/// them, so at budget 4 the budget runs out while the run follows issue 2, and it never follows
+/// issue 1: no warning.
+#[test]
+fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    let comments_of_1 = issue_comments_url(&base, &subject, 1);
+    let mut observed = Vec::new();
+    for budget in [4, 5, 6] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        let mut first = page(vec![
+            issue(1, "2026-10-25T10:00:00Z"),
+            issue(2, "2026-10-25T10:30:00Z"),
+        ]);
+        first.next = Some("page-2".to_owned());
+        fake.page(&issues_url(&base, &subject, SINCE), first);
+        let mut second = page(vec![
+            issue(3, "2026-10-25T11:00:00Z"),
+            issue(1, "2026-10-27T00:05:00Z"),
+        ]);
+        second.next = Some("page-3".to_owned());
+        fake.page("page-2", second);
+        fake.page("page-3", page(vec![issue(4, "2026-10-27T00:06:00Z")]));
+        fake.page(
+            &comments_of_1,
+            page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+        );
+        for number in 2..=4 {
+            fake.page(
+                &issue_comments_url(&base, &subject, number),
+                page(Vec::new()),
+            );
+        }
+
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+        let outcome = run(&fake, &request, &config(vec![1], budget, 2000))?;
+        // (budget, the run followed issue 1, its warnings about issues the feed listed again)
+        observed.push((
+            budget,
+            fake.get_log.borrow().contains(&comments_of_1),
+            relisted_warnings(&outcome),
+        ));
+    }
+
+    let (fake, second_page) = feed_with_a_costly_issue(&base, &subject);
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let outcome = run(&fake, &request, &config(vec![1], 4, 2000))?;
+    let stopped_on_2 = fake.get_log.borrow().last() == Some(&second_page);
+    observed.push((
+        4,
+        fake.get_log.borrow().contains(&comments_of_1),
+        relisted_warnings(&outcome),
+    ));
+    assert!(stopped_on_2, "{:?}", fake.get_log.borrow());
+
+    let warned = "1 issue(s) the feed listed again, because they changed while the run read it, \
+                  were each followed once";
+    assert_eq!(
+        observed
+            .iter()
+            .map(|(budget, followed, warnings)| (
+                *budget,
+                *followed,
+                warnings.iter().any(|warning| warning.ends_with(warned)),
+                warnings.len()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (4, false, false, 0),
+            (5, false, false, 0),
+            (6, true, true, 1),
+            // The run that stops while it follows issue 2, at budget 4.
+            (4, false, false, 0)
+        ],
+        "{observed:?}"
+    );
+    Ok(())
+}
+
+/// The warnings of `outcome` about the issues the feed listed again.
+fn relisted_warnings(outcome: &SourceOutcome) -> Vec<String> {
+    outcome
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("the feed listed again"))
+        .map(|warning| warning.message.clone())
+        .collect()
+}
+
+/// A GitHub whose feed lists issues 1 and 2, then issue 1 again, changed before the window
+/// ended, and whose issue 2 has two pages of comments, with the URL of the second.
+fn feed_with_a_costly_issue(base: &str, subject: &Repo) -> (FakeGithub, String) {
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let mut first = page(vec![
+        issue(1, "2026-10-25T10:00:00Z"),
+        issue(2, "2026-10-25T10:30:00Z"),
+    ]);
+    first.next = Some("page-2".to_owned());
+    fake.page(&issues_url(base, subject, SINCE), first);
+    fake.page("page-2", page(vec![issue(1, "2026-10-25T11:00:00Z")]));
+    let comments_of_2 = issue_comments_url(base, subject, 2);
+    let second_page = format!("{comments_of_2}&page=2");
+    let mut opening = page(vec![comment(9002, "2026-10-25T10:20:00Z")]);
+    opening.next = Some(second_page.clone());
+    opening.last = Some(second_page.clone());
+    fake.page(&comments_of_2, opening);
+    fake.page(
+        &second_page,
+        page(vec![comment(9003, "2026-10-25T10:25:00Z")]),
+    );
+    fake.page(
+        &issue_comments_url(base, subject, 1),
+        page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
+    );
+    (fake, second_page)
+}
+
 /// A page sent three times, because the first two tries got no answer, costs three requests of
 /// the budget: GitHub may have counted each one.
 #[test]

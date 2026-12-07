@@ -515,8 +515,10 @@ fn pending_in(data: &DataDir, limit: Option<usize>, serving: &Serving<'_>) -> Re
     })
 }
 
-/// The pointers of the messages that the page `ctx pending` lists for `window` holds, when the
-/// window is worked in pages; `None` when an answer lists every new message of the window.
+/// The pointers of the messages a `ctx pending` answer lists of `window`, in the answer's order:
+/// its [`PendingWindow::listed_pointers`], those the ingest runner asks a disposition for. When
+/// the window is worked in pages, they are the page an answer lists now, and otherwise every new
+/// message of it that the deployment does not exclude and the eligibility rule keeps.
 ///
 /// The page is the one an answer would list with `window` the oldest window it holds, which it is
 /// whenever an answer lists only a page of it.
@@ -524,26 +526,16 @@ fn pending_in(data: &DataDir, limit: Option<usize>, serving: &Serving<'_>) -> Re
 /// # Errors
 ///
 /// Returns an error when the marker, the page record, the window or the store cannot be read.
-pub fn page_pointers(context: &Context, window: &Window) -> Result<Option<BTreeSet<String>>> {
+pub fn listed_pointers(context: &Context, window: &Window) -> Result<Vec<String>> {
     serving(context, |data, serving| {
         let (_, held) = held(data)?;
         let page = page_after(data, held.as_ref())?;
         let listed = answer(data, vec![window.clone()], serving, page.as_ref())?;
-        if listed
+        Ok(listed
             .windows
-            .first()
-            .and_then(|entry| entry.page.as_ref())
-            .is_none()
-        {
-            return Ok(None);
-        }
-        Ok(Some(listed.delta.map_or_default(|delta| {
-            delta
-                .new_messages
-                .into_iter()
-                .map(|message| message.pointer)
-                .collect()
-        })))
+            .into_iter()
+            .next()
+            .map_or_default(|entry| entry.listed_pointers))
     })
 }
 
