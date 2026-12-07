@@ -394,10 +394,7 @@ fn check_flags_keep_the_command_local() -> Result<()> {
 #[test]
 fn the_driver_links_windows_and_leaves_the_share_unchanged() -> Result<()> {
     let fixture = Fixture::new("driver-links", true)?;
-    let records = fixture
-        .path("share/windows")
-        .join(WINDOW)
-        .join("records.jsonl");
+    let records = fixture.window_file("records.jsonl");
     let before = std::fs::read(&records)?;
     let output = fixture.driver(Path::new(env!("CARGO_BIN_EXE_ctx")), &["--no-fill"], None)?;
     let printed = stdout(&output);
@@ -700,21 +697,14 @@ fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
 #[test]
 fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> Result<()> {
     let fixture = Fixture::new("delta-write-filter", false)?;
-    let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
-        .arg("--memory")
-        .arg(fixture.path("tree"))
-        .args([
-            "--json",
-            "--content-net",
-            "delta",
-            "--window",
-            WINDOW,
-            "--write",
-        ])
-        .env("CTX_DATA_DIR", fixture.path("share"))
-        .env("CTX_STATE_DIR", fixture.path("state"))
-        .env_remove("CTX_EXCLUDE")
-        .output()?;
+    let output = fixture.ctx(&[
+        "--json",
+        "--content-net",
+        "delta",
+        "--window",
+        WINDOW,
+        "--write",
+    ])?;
     assert!(output.status.success(), "{output:?}");
     let answer: Value = serde_json::from_slice(&output.stdout)?;
     let printed = answer
@@ -725,12 +715,7 @@ fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> R
     assert!(printed
         .iter()
         .all(|message| message["pointer"] != PLAIN_BOT_COMMENT));
-    let stored: Value = serde_json::from_slice(&std::fs::read(
-        fixture
-            .path("share/windows")
-            .join(WINDOW)
-            .join("delta.json"),
-    )?)?;
+    let stored: Value = serde_json::from_slice(&std::fs::read(fixture.window_file("delta.json"))?)?;
     assert_eq!(
         stored
             .get("new_messages")
