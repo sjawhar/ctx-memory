@@ -95,7 +95,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     // It stops early when the budget is no more than its open issues' own follow-ups will cost,
     // so a feed longer than the budget still leaves the run issues it can finish. GitHub pages
     // it by key (see `issues_url`), so following its next link skips nothing that changes
-    // meanwhile.
+    // meanwhile; an issue that does is listed again, and `finishable` keeps it once.
     let reserve = |items: &[Value]| feed_reserve(items, &position);
     let (listed, feed_stop) = if exclusion.covers(&format!("{stream}#")) {
         (Vec::new(), None)
@@ -267,7 +267,12 @@ fn feed_reserve(items: &[Value], position: &Position) -> u32 {
     follow_up_cost(open.into_iter().map(|(_, item)| item))
 }
 
-/// The listed issues this run may finish, in the order it finishes them.
+/// The listed issues this run may finish, in the order it finishes them, each once.
+///
+/// GitHub's feed lists an issue again when the issue changes while the run reads the feed: it
+/// pages by key, so the changed issue moves to the end. Each issue is kept once, as its newest
+/// copy names it, so its follow-ups are read and stored once, and it is finished at the place
+/// that copy's key gives it.
 ///
 /// It drops the issues an earlier run finished (up to the cursor's position) and, when the
 /// listing stopped early, the issues of the last second it reached, which may go on in a page
@@ -276,11 +281,23 @@ fn feed_reserve(items: &[Value], position: &Position) -> u32 {
 /// second is not documented (on 2026-10-28 it was by descending id), and nothing here relies on
 /// it: every issue of a second the run finishes from is listed before the run sorts them.
 fn finishable(listed: Vec<Value>, position: &Position, cut_short: bool) -> Vec<Value> {
-    let mut open: Vec<(FeedKey, Value)> = listed
-        .into_iter()
-        .filter_map(|item| feed_key(&item).map(|key| (key, item)))
-        .filter(|(key, _)| position.open(*key))
-        .collect();
+    let mut newest: BTreeMap<u64, (FeedKey, Value)> = BTreeMap::new();
+    for item in listed {
+        let Some(key) = feed_key(&item).filter(|key| position.open(*key)) else {
+            continue;
+        };
+        match newest.entry(key.1) {
+            Entry::Vacant(slot) => {
+                slot.insert((key, item));
+            }
+            Entry::Occupied(mut slot) => {
+                if key > slot.get().0 {
+                    slot.insert((key, item));
+                }
+            }
+        }
+    }
+    let mut open: Vec<(FeedKey, Value)> = newest.into_values().collect();
     if cut_short {
         if let Some(last) = open.iter().map(|((time, _), _)| *time).max() {
             open.retain(|((time, _), _)| *time < last);

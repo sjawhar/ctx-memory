@@ -4,7 +4,7 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use super::{eligible_records, keep_under};
+use super::{eligible_records, keep_under, window_records};
 use crate::config::{DataDir, StateDir, TreeConfig};
 use crate::eligibility::Eligibility;
 use crate::fetch_index::FetchIndex;
@@ -137,5 +137,59 @@ fn eligible_records_drops_what_the_rule_refuses_and_counts_it() -> Result<()> {
     assert_eq!(refused, 2);
     let (all, none) = eligible_records(kept, &Eligibility::off());
     assert_eq!((all.len(), none), (1, 0));
+    Ok(())
+}
+
+/// A source that sends one version of a message twice in one fetch, as GitHub's feed can make
+/// the GitHub source do, has it written to the window once, and its new copy is kept over a
+/// context copy of the same version. Control: a second version of a message, an edit, is
+/// written as well.
+#[test]
+fn window_records_writes_each_version_of_a_message_once() -> Result<()> {
+    let comment = record(
+        "github:example-org/tasks#7/comment/11",
+        "comment",
+        "ada",
+        json!({"author_type": "User"}),
+    );
+    let mut edited = comment.clone();
+    "a message, edited".clone_into(&mut edited.text);
+    let parent = record(
+        "github:example-org/tasks#7/comment/10",
+        "comment",
+        "ada",
+        json!({"author_type": "User"}),
+    );
+    let mut parent_as_context = parent.clone();
+    parent_as_context.context = true;
+    let fetched = vec![
+        comment.clone(),
+        parent_as_context,
+        comment.clone(),
+        edited,
+        parent,
+    ];
+    let (records, repeated) = window_records(&fetched, &vec![false; fetched.len()])?;
+
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| (
+                record.pointer.as_str(),
+                record.text.as_str(),
+                record.context
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("github:example-org/tasks#7/comment/11", "a message", false),
+            (
+                "github:example-org/tasks#7/comment/11",
+                "a message, edited",
+                false
+            ),
+            ("github:example-org/tasks#7/comment/10", "a message", false),
+        ]
+    );
+    assert!(repeated.is_empty(), "{repeated:?}");
     Ok(())
 }

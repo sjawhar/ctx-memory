@@ -771,7 +771,7 @@ fn collect_source_result(
         ));
     }
     let held = index.unchanged(&fetched)?;
-    let (records, repeated) = window_records(&fetched, &held);
+    let (records, repeated) = window_records(&fetched, &held)?;
     for (stream, count) in repeated {
         collected.warnings.push(format!(
             "source {} stream {stream}: {count} message(s) were delivered again unchanged since an earlier window and are not new",
@@ -827,13 +827,22 @@ fn collect_source_result(
 /// a new message, only when a new message of this fetch replies to it, so the reply keeps the
 /// text it answers; otherwise it is left out. A changed message has a new version and is new
 /// again. A record the source itself sent as context is kept as it is.
-fn window_records(fetched: &[Record], held: &[bool]) -> (Vec<Record>, BTreeMap<String, usize>) {
+///
+/// Each version of a message is written once ([`extra_copies`]).
+///
+/// # Errors
+///
+/// Returns an error when the version of a message written more than once cannot be serialized.
+fn window_records(
+    fetched: &[Record],
+    held: &[bool],
+) -> Result<(Vec<Record>, BTreeMap<String, usize>)> {
     let answered = fetched
         .iter()
         .zip(held)
         .filter(|(record, held)| !**held && !record.context)
         .filter_map(|(record, _)| record.thread.as_deref())
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     let mut repeated = BTreeMap::<String, usize>::new();
     let mut records = Vec::with_capacity(fetched.len());
     for (record, held) in fetched.iter().zip(held) {
@@ -847,7 +856,48 @@ fn window_records(fetched: &[Record], held: &[bool]) -> (Vec<Record>, BTreeMap<S
             *repeated.entry(record.stream.clone()).or_default() += 1;
         }
     }
-    (records, repeated)
+    let extra = extra_copies(&records)?;
+    if !extra.is_empty() {
+        let mut places = 0..;
+        records.retain(|_| places.next().is_some_and(|at| !extra.contains(&at)));
+    }
+    Ok((records, repeated))
+}
+
+/// The places in `records` of those a window leaves out because another of them carries the
+/// same version of the same message ([`store::version_digest`]): every copy after the first,
+/// and a context copy beside a new one, so the message is still new. A source can send a message
+/// twice in one fetch, as the GitHub source did when its feed listed an issue again that changed
+/// while the run paged through the feed. Two versions of a message, an edit between the reads,
+/// are both kept. Only a message that `records` holds more than once is hashed.
+fn extra_copies(records: &[Record]) -> Result<BTreeSet<usize>> {
+    let mut copies = BTreeMap::<&str, usize>::new();
+    for record in records {
+        *copies.entry(record.pointer.as_str()).or_default() += 1;
+    }
+    let mut versions = BTreeMap::new();
+    for (index, record) in records.iter().enumerate() {
+        if copies
+            .get(record.pointer.as_str())
+            .is_some_and(|count| *count > 1)
+        {
+            let version = (record.pointer.as_str(), store::version_digest(record)?);
+            versions.insert(index, (record.context, version));
+        }
+    }
+    let new = versions
+        .values()
+        .filter(|(context, _)| !context)
+        .map(|(_, version)| *version)
+        .collect::<BTreeSet<_>>();
+    let mut kept = BTreeSet::new();
+    Ok(versions
+        .into_iter()
+        .filter(|(_, (context, version))| {
+            (*context && new.contains(version)) || !kept.insert(*version)
+        })
+        .map(|(index, _)| index)
+        .collect())
 }
 
 fn stream_manifest<'r>(

@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
+use ctx_memory::source::Message;
 use serde_json::{json, Value};
 
 use crate::fixtures::{
-    busy_comment, busy_issue, fetch_busy, guard, id_of, minute, Busy, Change, BUSY,
+    against, busy_comment, busy_issue, fetch_busy, guard, id_of, minute, run_fetch, scratch, Busy,
+    Change, BUSY, BUSY_STREAM,
 };
 
 /// GitHub pages the issues feed by key: its next link names the last item read, so an issue
@@ -38,6 +40,55 @@ fn an_issue_changed_while_the_feed_is_read_hides_no_other_issue() -> Result<()> 
         let pointer = format!("github:example-org/busy#{number}");
         assert!(stored.contains(&pointer), "{pointer} is read");
     }
+    Ok(())
+}
+
+/// What that change does to the records: the feed lists the changed issue a second time, on
+/// its next page, changed after the window ended. The run follows the issue once, so its
+/// comments are listed once and each is sent once.
+#[test]
+fn an_issue_changed_while_the_feed_is_read_is_followed_once() -> Result<()> {
+    let _guard = guard();
+    let busy = Busy {
+        issues: (1..=150)
+            .map(|number| busy_issue(number, &minute(number)))
+            .collect(),
+        comments: BTreeMap::from([(10, vec![busy_comment(9001, &minute(20))])]),
+        change: Some((
+            format!("{BUSY}/issues"),
+            Box::new(|busy: &mut Busy| {
+                if let Some(issue) = busy.issues.get_mut(9) {
+                    *issue = busy_issue(10, "2026-10-27T00:05:00Z");
+                }
+            }),
+        )),
+        ..Busy::default()
+    };
+    let (address, served) = busy.serve()?;
+
+    let messages = against(address, || {
+        run_fetch(
+            json!({ "installations": [1_000_002] }),
+            scratch("busy-feed-twice")?,
+            BTreeMap::from([(BUSY_STREAM.to_owned(), "2026-10-01T00:00:00Z".to_owned())]),
+        )
+    })?;
+
+    let comment = "github:example-org/busy#10/comment/9001";
+    let sent = messages
+        .iter()
+        .filter(|message| matches!(message, Message::Record(record) if record.pointer == comment))
+        .count();
+    assert_eq!(sent, 1);
+    let comments = format!("{BUSY}/issues/10/comments");
+    let listed = served
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .requests
+        .iter()
+        .filter(|target| target.starts_with(&comments))
+        .count();
+    assert_eq!(listed, 1);
     Ok(())
 }
 
