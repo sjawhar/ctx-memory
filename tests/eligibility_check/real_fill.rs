@@ -327,9 +327,7 @@ fn the_real_cli_incomplete_item_leaves_counted_unread_facts_and_fails_the_driver
 }
 
 /// A stopped REST feed, whose item count is unknown, never passes. A spent request budget is
-/// fetched again, since the next fetch reads on from where the run stopped, and is unknown once
-/// `--fill-runs` is reached; a rate limit, which waits on GitHub rather than on the next run, is
-/// unknown at once. Each line says `retryable` as the source decides it.
+/// fetched again and is unknown once `--fill-runs` is reached; a rate limit is unknown at once.
 #[test]
 fn an_exhausted_rest_feed_budget_cannot_pass_with_an_unknown_item_count() -> Result<()> {
     for (reason, warning, fetches, header) in [

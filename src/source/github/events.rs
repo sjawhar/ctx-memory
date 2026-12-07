@@ -71,12 +71,8 @@ impl UnreadReason {
 
     /// Whether the next fetch reads the facts by itself, so fetching again is worth it: only a
     /// spent budget, of GraphQL fact queries or of REST requests, which the next run's budget
-    /// goes on from. The next run starts at the watch list's resume point, the first item whose
-    /// facts the GraphQL budget left unread, else at the first repository whose feed or
-    /// follow-ups the REST budget stopped; each stopped stream resumes after the last issue it
-    /// finished, and an open item whose facts wait on REST stays on the watch list and is read
-    /// when the run reaches its repository. A rate limit (`RestRateLimit`, `RestThrottled`)
-    /// waits on GitHub's reset, not on the next run.
+    /// goes on from. A rate limit (`RestRateLimit`, `RestThrottled`) waits on GitHub's reset, not
+    /// on the next run.
     #[must_use]
     pub const fn retryable(self) -> bool {
         matches!(self, Self::GraphqlBudget | Self::RestBudget)
