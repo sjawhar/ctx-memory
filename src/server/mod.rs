@@ -1030,15 +1030,12 @@ fn follow_main(repo: Repo, tree: &mut Context, root: &Path, shared: &Shared) -> 
 
 /// Reads into this copy's index every completed window it has not read yet, oldest first.
 ///
-/// The index keeps that watermark itself, under a key of the server's own
-/// ([`Store::read_share`]), so a copy replays the share once, when it builds its index, and
-/// reads only what appeared since on every pass after that. The follow loop used to keep the
-/// watermark in memory, where every copy starts with nothing: a copy's first pass then
-/// re-read every window on the share, however many there were, and the deployment's took
-/// 157 s of a restart on 2026-11-01 with the tree held.
+/// [`Store::load`] records each window it reads, so later passes read only missing windows,
+/// including backfills whose identifiers precede windows the index already holds.
 fn index_windows(data: &DataDir, state: &StateDir) -> Result<()> {
-    let store = Store::load(data, state).context("opening this copy's record index")?;
-    store.read_share(data)
+    Store::load(data, state)
+        .map(drop)
+        .context("bringing this copy's record index up to the share")
 }
 
 /// Prints one bound address, so a caller that asked for port 0 can find it.
@@ -1467,12 +1464,15 @@ mod tests {
         holder.execute_batch("ROLLBACK")?;
         drop(holder);
         let passed = pass.join();
-        let found = Store::load(&share, &index).and_then(|store| {
-            store.get(&Pointer {
-                scheme: "echo".to_owned(),
-                locator: "C0EXAMPLE01/record".to_owned(),
-            })
-        });
+        // Read as the pass left it: `Store::load` reads the share itself, so it would find the
+        // window whether the pass had indexed it or not.
+        let found =
+            Store::open(&index.store(), &share.sources(), &index.resolved()).and_then(|store| {
+                store.get(&Pointer {
+                    scheme: "echo".to_owned(),
+                    locator: "C0EXAMPLE01/record".to_owned(),
+                })
+            });
         std::fs::remove_dir_all(&root)?;
         std::fs::remove_dir_all(&state)?;
 
@@ -1488,6 +1488,63 @@ mod tests {
         assert!(
             found?.is_some(),
             "the pass did not index the window it found on the share"
+        );
+        Ok(())
+    }
+
+    /// A pass reads in a window the fetch published after this copy built its index. The
+    /// index is read as each pass left it, with `Store::open`: `Store::load` reads the share
+    /// itself, so it would find the window whether the pass had read it or not.
+    #[test]
+    fn a_pass_reads_a_window_published_after_the_index_was_built() -> Result<()> {
+        let id = format!("ctx-index-catch-up-{}", std::process::id());
+        let root = std::env::temp_dir().join(&id);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data)?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            format!(
+                "version = 1\nid = \"{id}\"\ndata_dir = \"{}\"\n",
+                data.display()
+            ),
+        )?;
+        std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+        window(&data, "20260102T000000Z-0000", "C0EXAMPLE01")?;
+        let shared = Shared::new(Context::open(&root)?)?;
+        let (share, index) = dirs_of(&*shared.tree()?)?;
+        let state = index.root().to_path_buf();
+        if state.exists() {
+            std::fs::remove_dir_all(&state)?;
+        }
+        let as_left = |stream: &str| -> Result<Option<String>> {
+            let store = Store::open(&index.store(), &share.sources(), &index.resolved())?;
+            Ok(store
+                .get(&Pointer {
+                    scheme: "echo".to_owned(),
+                    locator: format!("{stream}/record"),
+                })?
+                .map(|record| record.text))
+        };
+
+        let built = follow_once(&shared).and_then(|()| as_left("C0EXAMPLE01"));
+        let published = window(&data, "20260102T001500Z-0000", "C0EXAMPLE02");
+        let caught_up = published
+            .and_then(|()| follow_once(&shared))
+            .and_then(|()| as_left("C0EXAMPLE02"));
+        std::fs::remove_dir_all(&root)?;
+        if state.exists() {
+            std::fs::remove_dir_all(&state)?;
+        }
+
+        assert_eq!(
+            built?.as_deref(),
+            Some("echo C0EXAMPLE01"),
+            "the first pass did not build the index from the share, so this test proves nothing"
+        );
+        assert_eq!(
+            caught_up?.as_deref(),
+            Some("echo C0EXAMPLE02"),
+            "the pass did not read the window published after the index was built"
         );
         Ok(())
     }

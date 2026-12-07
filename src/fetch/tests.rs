@@ -1,13 +1,84 @@
 //! Unit tests for the fetch.
 
-use anyhow::Result;
+use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use super::eligible_records;
-use crate::config::TreeConfig;
+use super::{eligible_records, keep_under};
+use crate::config::{DataDir, StateDir, TreeConfig};
 use crate::eligibility::Eligibility;
+use crate::fetch_index::FetchIndex;
 use crate::record::Record;
+
+/// The fetch asks whether it may still write before it saves the fetch index, and again once
+/// the copy is written, immediately before the rename that puts it on the share. A copy that
+/// lost the lease before the copy changes nothing on the share, not even the copy an earlier
+/// save left; one that lost it during the copy leaves the share without its index; one that
+/// held the lease throughout puts it there.
+#[test]
+fn saving_the_fetch_index_checks_the_lease_again_before_its_rename() -> Result<()> {
+    // A directory of its own, made new: one another test run left or still uses is an error
+    // here, never a result.
+    let root = std::env::temp_dir().join(format!(
+        "ctx-memory-fetch-keep-lease-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root).with_context(|| format!("creating {}", root.display()))?;
+    let data = DataDir::new(root.join("data"));
+    let leftover = root.join("data/fetch-index/index.sqlite3.4242.0123456789abcdef.tmp");
+    let save = |run: &str, refuse: Option<&str>| -> Result<(Result<u64>, Vec<String>, bool)> {
+        std::fs::create_dir_all(root.join("data/fetch-index"))?;
+        std::fs::write(&leftover, b"a copy a killed save left")?;
+        let index = FetchIndex::open(&data, &StateDir::new(root.join(run)))?;
+        let mut asked = Vec::new();
+        let saved = keep_under(index, &data, |before| {
+            asked.push(before.to_owned());
+            if refuse == Some(before) {
+                bail!("the fetch lease was lost before {before}");
+            }
+            Ok(())
+        });
+        Ok((saved, asked, leftover.try_exists()?))
+    };
+
+    let (before_copy, asked_before, left_before) =
+        save("lost-before", Some("keeping the fetch index"))?;
+    let (during_copy, asked_during, _) = save("lost-during", Some("publishing the fetch index"))?;
+    let kept_after_refusals = data.fetch_index().try_exists()?;
+    let (held, asked_held, left_held) = save("held", None)?;
+    let kept_when_held = data.fetch_index().is_file();
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(before_copy.is_err(), "{before_copy:?}");
+    assert_eq!(asked_before, ["keeping the fetch index"]);
+    assert!(
+        left_before,
+        "a copy that lost the lease removed an earlier save's copy"
+    );
+    assert!(
+        during_copy.is_err_and(|error| error.to_string().contains("lease was lost")),
+        "a copy that lost the lease during the copy still saved"
+    );
+    assert_eq!(
+        asked_during,
+        ["keeping the fetch index", "publishing the fetch index"]
+    );
+    assert!(
+        !kept_after_refusals,
+        "a copy that lost the lease put its index on the share"
+    );
+    assert!(held.is_ok(), "{held:?}");
+    assert_eq!(
+        asked_held,
+        ["keeping the fetch index", "publishing the fetch index"]
+    );
+    assert!(kept_when_held, "a copy that held the lease kept no index");
+    assert!(
+        !left_held,
+        "a copy that held the lease left an earlier save's copy"
+    );
+    Ok(())
+}
 
 fn record(pointer: &str, label: &str, author: &str, raw: Value) -> Record {
     Record {

@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde_json::json;
 
 use super::{withheld, ContentNet, Hit, NetLists};
@@ -459,5 +459,44 @@ fn the_environment_adds_keys_to_the_configurations() -> Result<()> {
     ] {
         assert!(refused.is_err(), "{refused:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn invalid_ingest_exclusions_still_fail_with_a_structured_setting() -> Result<()> {
+    let keys = ["bad-private-key".to_owned()];
+    let lists = NetLists {
+        keys: &keys,
+        ..NetLists::default()
+    };
+    let error = ContentNet::configured(&lists)
+        .err()
+        .context("ingest must refuse an invalid key")?;
+    assert_eq!(
+        error
+            .downcast_ref::<super::NetSetting>()
+            .map(|setting| setting.name()),
+        Some("exclude_keys / CTX_EXCLUDE_KEYS")
+    );
+    assert!(
+        format!("{error:#}").contains("bad-private-key"),
+        "{error:#}"
+    );
+    let terms = ["XQ".to_owned()];
+    let lists = NetLists {
+        terms: &terms,
+        ..NetLists::default()
+    };
+    let error = ContentNet::build(&lists, &|_| Ok(None))
+        .err()
+        .context("an invalid term must be refused")?;
+    assert_eq!(
+        error
+            .downcast_ref::<super::NetSetting>()
+            .map(|setting| setting.name()),
+        Some("exclude_terms / CTX_EXCLUDE_TERMS")
+    );
+    assert!(format!("{error:#}").contains("XQ"), "{error:#}");
+    assert!(ContentNet::build(&NetLists::default(), &|_| Ok(None))?.is_empty());
     Ok(())
 }

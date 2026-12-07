@@ -11,7 +11,11 @@
 //! next run lists that file in its own window. A file dated later than any clock has reached
 //! ([`crate::source::latest_believable`]) is stored at the window end with a warning, so a wrong date
 //! cannot hold the cursor. The `meet` stream follows the Meet artifacts folder, whose cursor is
-//! a timestamp.
+//! a timestamp. Each shared drive in `shared_drives` is a stream of its own, `shared-drive:<id>`,
+//! followed through that drive's changes feed with the `drive` stream's cursor forms. The Meet
+//! folder is read first, then each shared drive, then the `drive` stream: a shared drive's feed
+//! leaves to the `meet` stream a file it stored for the window, and the `drive` stream leaves
+//! such a file to whichever of them stored it.
 //!
 //! A Doc, Sheet or Slides file is stored as its exported text, capped at `max_export_bytes`; any
 //! other file is stored as metadata with a warning, so one large recording cannot stall a fetch.
@@ -26,6 +30,8 @@
 mod api;
 mod fetch;
 mod records;
+
+use std::collections::BTreeSet;
 
 use anyhow::{bail, Context as _, Result};
 use serde::Deserialize;
@@ -85,6 +91,8 @@ struct DriveConfig {
     /// Follow Meet transcripts and notes.
     #[serde(default = "enabled")]
     meet: bool,
+    #[serde(default)]
+    shared_drives: BTreeSet<String>,
     #[serde(default = "default_meet_folder")]
     meet_folder: String,
     #[serde(default = "default_export_bytes")]
@@ -140,6 +148,17 @@ fn parse_config(value: &Value) -> Result<DriveConfig> {
     }
     if config.max_export_bytes == 0 {
         bail!("Drive source max_export_bytes must be greater than zero");
+    }
+    for drive in &config.shared_drives {
+        let well_formed = !drive.is_empty()
+            && drive
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if !well_formed {
+            bail!(
+                "Drive source shared_drives holds {drive:?}, which is not a shared drive's id: an id is letters, digits, underscores and dashes, such as 0AExampleSharedDrive"
+            );
+        }
     }
     Ok(config)
 }

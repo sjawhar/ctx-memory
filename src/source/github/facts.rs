@@ -5,6 +5,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -22,7 +23,7 @@ use super::pulls::{
     Reviewer, Wait, CONTEXTS_PATH, ITEMS_PER_QUERY,
 };
 use super::records::{assigned_built, review_request_built, stream_id, Built};
-use super::states::CheckState;
+use super::states::{CheckState, MergeState};
 use super::watch::Watch;
 use super::{GithubApi, SourceRule};
 
@@ -161,24 +162,35 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             continue;
         };
         read_branch_rules(repo, &mut items, facts, reader, &mut followed);
-        let wanted: Vec<u64> = items
+        // Only a request GitHub gives no review decision turns on the merge state, so only its
+        // head read asks for one: GitHub works out a merge to answer.
+        let mut wanted = Vec::new();
+        let mut asks_merge = BTreeSet::new();
+        for item in items
             .iter()
             .flatten()
             .filter(|item| needs_head(item, person))
-            .map(|item| item.number)
-            .collect();
+        {
+            wanted.push(item.number);
+            if item.review_decision.is_none() {
+                asks_merge.insert(item.number);
+            }
+        }
         let mut heads = if wanted.is_empty() {
             BTreeMap::new()
         } else if !facts.budget.spend() {
             unread += wanted.len();
             BTreeMap::new()
-        } else if let Some(heads) = read_heads(reader, repo, &wanted, &mut facts.budget) {
+        } else if let Some(heads) =
+            read_heads(reader, repo, &wanted, &asks_merge, &mut facts.budget)
+        {
             unanswered += wanted.len().saturating_sub(heads.len());
             heads
         } else {
             unanswered += wanted.len();
             BTreeMap::new()
         };
+        reread_uncomputed_merge_states(reader, repo, &asks_merge, &mut heads, &mut facts.budget);
         for (number, item) in chunk.iter().zip(items) {
             let Some(mut item) = item else {
                 facts.watch.forget(&stream, *number);
@@ -205,6 +217,39 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     }
     fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
     followed
+}
+
+/// How long the run waits before it asks again for a merge state GitHub had not worked out.
+const MERGE_STATE_PAUSE: Duration = Duration::from_secs(3);
+
+/// Asks once more for the head of each pull request in `asks_merge` whose merge state GitHub
+/// answered `UNKNOWN`. The question itself starts GitHub working it out, so a moment later it
+/// usually answers; one that still does not leaves the request's facts incomplete. The second
+/// read costs one fact query, and is skipped when the budget cannot pay for it.
+fn reread_uncomputed_merge_states<C: GithubApi + ?Sized>(
+    reader: &Reader<'_, C>,
+    repo: &Repo,
+    asks_merge: &BTreeSet<u64>,
+    heads: &mut BTreeMap<u64, HeadFacts>,
+    budget: &mut FactsBudget,
+) {
+    let uncomputed: BTreeSet<u64> = heads
+        .iter()
+        .filter(|(number, head)| {
+            asks_merge.contains(number) && head.merge_state == Some(MergeState::NotComputed)
+        })
+        .map(|(number, _)| *number)
+        .collect();
+    if uncomputed.is_empty() || !budget.spend() {
+        return;
+    }
+    std::thread::sleep(MERGE_STATE_PAUSE);
+    let numbers: Vec<u64> = uncomputed.iter().copied().collect();
+    for (number, head) in
+        read_heads(reader, repo, &numbers, &uncomputed, budget).unwrap_or_default()
+    {
+        heads.insert(number, head);
+    }
 }
 
 /// Reads what `item`'s head still needs for its rules: the required statuses its checks do
@@ -387,6 +432,9 @@ fn branch_rules<C: GithubApi + ?Sized>(
         let mut rules = BranchRules {
             code_owner: false,
             contexts: Vec::new(),
+            required_approvals: Some(0),
+            unjudged_reviews: false,
+            merge_blockers: false,
             unseen_gates: BTreeSet::new(),
         };
         for rule in page.items {
@@ -395,6 +443,17 @@ fn branch_rules<C: GithubApi + ?Sized>(
                     rules.code_owner |= rule
                         .pointer("/parameters/require_code_owner_review")
                         .and_then(Value::as_bool)?;
+                    // Of several rulesets on one branch, GitHub requires the largest count; a
+                    // rule that does not say leaves the count unknown.
+                    let count = rule
+                        .pointer("/parameters/required_approving_review_count")
+                        .and_then(Value::as_u64)
+                        .and_then(|count| u32::try_from(count).ok());
+                    rules.required_approvals = rules
+                        .required_approvals
+                        .zip(count)
+                        .map(|(required, count)| required.max(count));
+                    rules.unjudged_reviews |= unjudged_reviews(&rule);
                 }
                 "required_status_checks" => {
                     for status in rule
@@ -406,7 +465,9 @@ fn branch_rules<C: GithubApi + ?Sized>(
                             .push(status.get("context").and_then(Value::as_str)?.to_owned());
                     }
                 }
-                kind if NON_WAITING_RULES.contains(&kind) => {}
+                kind if NON_WAITING_RULES.contains(&kind) => {
+                    rules.merge_blockers |= MERGE_BLOCKING_RULES.contains(&kind);
+                }
                 // `workflows`, `code_scanning`, `code_quality`, `code_coverage`,
                 // `required_deployments`, `license_compliance_scanning`, and any type this
                 // build does not know: it may block the merge until a result exists.
@@ -418,6 +479,28 @@ fn branch_rules<C: GithubApi + ?Sized>(
         Some(rules)
     };
     parse().map_or(RulesRead::Incomplete(Wait::BranchRules), RulesRead::Known)
+}
+
+/// Whether a `pull_request` rule requires reviews the source does not judge: approvals from
+/// listed reviewers (`required_reviewers` with an entry whose `minimum_approvals` is above 0,
+/// or not a number), or resolved review threads (`required_review_thread_resolution` anything
+/// but `false`).
+fn unjudged_reviews(rule: &Value) -> bool {
+    let reviewers = rule
+        .pointer("/parameters/required_reviewers")
+        .is_some_and(|reviewers| {
+            reviewers
+                .as_array()
+                .map_or(!reviewers.is_null(), |reviewers| {
+                    reviewers.iter().any(|reviewer| {
+                        reviewer.get("minimum_approvals").and_then(Value::as_u64) != Some(0)
+                    })
+                })
+        });
+    let threads = rule
+        .pointer("/parameters/required_review_thread_resolution")
+        .is_some_and(|resolution| resolution != &Value::Bool(false));
+    reviewers || threads
 }
 
 /// The ruleset rule types besides `pull_request` and `required_status_checks` that never wait
@@ -443,16 +526,23 @@ const NON_WAITING_RULES: [&str; 17] = [
     "copilot_code_review",
 ];
 
-/// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer.
+/// The rule types among [`NON_WAITING_RULES`] that can keep a pull request's merge state
+/// `BLOCKED` for a reason that is neither a review nor a check: a base branch moved on under
+/// an `update` restriction, an unsigned commit, or a merge queue the change has not entered.
+const MERGE_BLOCKING_RULES: [&str; 3] = ["update", "required_signatures", "merge_queue"];
+
+/// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer;
+/// for those in `asks_merge`, with whether GitHub would merge the change now.
 fn read_heads<C: GithubApi + ?Sized>(
     reader: &Reader<'_, C>,
     repo: &Repo,
     numbers: &[u64],
+    asks_merge: &BTreeSet<u64>,
     budget: &mut FactsBudget,
 ) -> Option<BTreeMap<u64, HeadFacts>> {
     let mut answer = reader
         .api
-        .graphql(reader.installation, &heads_query(repo, numbers))
+        .graphql(reader.installation, &heads_query(repo, numbers, asks_merge))
         .ok()?;
     let mut unread = BTreeMap::new();
     for (index, number) in numbers.iter().enumerate() {

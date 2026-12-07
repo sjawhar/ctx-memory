@@ -421,7 +421,8 @@ fn scoped_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
     commit(&tree, "thread context fixture")?;
     let data = ctx_memory::config::DataDir::new(root.join("data"));
     let state = ctx_memory::config::StateDir::new(root.join("state/server-write"));
-    ctx_memory::store::Store::load(&data, &state)?.read_share(&data)?;
+    // Loading the store reads every window of the share into it.
+    ctx_memory::store::Store::load(&data, &state)?;
     git(&tree, &["push", "--quiet", "origin", "main"])?;
     Ok((tree, request))
 }

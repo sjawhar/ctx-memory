@@ -1175,3 +1175,583 @@ fn an_unknown_ruleset_gate_keeps_requests_waiting_and_is_logged_once_per_branch(
     );
     Ok(())
 }
+
+/// One reviewer's latest opinion of a head.
+fn head_review(state: &str, login: &str, commit: &str) -> Value {
+    json!({
+        "state": state,
+        "submittedAt": "2026-10-25T10:30:00Z",
+        "author": actor("Bot", login),
+        "commit": {"oid": commit},
+    })
+}
+
+/// A `pull_request` ruleset rule that requires code-owner review and `count` approving reviews.
+fn owner_rule(count: u64) -> Value {
+    json!({"type": "pull_request", "parameters": {
+        "require_code_owner_review": true,
+        "required_approving_review_count": count,
+    }})
+}
+
+/// What GitHub answers as the `baseRef` of a branch with no classic protection.
+fn unprotected() -> Value {
+    json!({"branchProtectionRule": null})
+}
+
+/// Pull request 58 with `base_ref` as GitHub's `baseRef` and no review decision, as GitHub
+/// answers for a branch without classic protection whose ruleset requires no approving
+/// review. `rules` are the branch's ruleset rules; `reviews` the latest opinionated reviews
+/// of its head, whose one required check passed; and `merge_state` the head's
+/// `mergeStateStatus`, absent from the answer when `None`.
+fn ruleset_only(
+    base_ref: Value,
+    merge_state: Option<&str>,
+    rules: Vec<Value>,
+    reviews: &[Value],
+) -> Result<(FakeGithub, SourceOutcome)> {
+    ruleset_only_with(base_ref, HeadReads::answering(merge_state), rules, reviews)
+}
+
+/// What the head reads of a ruleset-only run answer, and what the run may spend on them.
+#[derive(Clone, Copy)]
+struct HeadReads<'a> {
+    /// The merge state the first head read answers, absent from the answer when `None`.
+    first: Option<&'a str>,
+    /// The merge state every later read answers, as GitHub does once it has worked out
+    /// whether the change merges.
+    later: Option<&'a str>,
+    /// The commit the head read answers for.
+    oid: &'a str,
+    /// The run's fact-query budget.
+    budget: u32,
+}
+
+impl<'a> HeadReads<'a> {
+    /// A head read at the pull request's head answering `first`, in a run that can pay for
+    /// every read.
+    const fn answering(first: Option<&'a str>) -> Self {
+        Self {
+            first,
+            later: None,
+            oid: HEAD,
+            budget: 60,
+        }
+    }
+}
+
+/// As [`ruleset_only`], with the head reads `reads` describes.
+fn ruleset_only_with(
+    base_ref: Value,
+    reads: HeadReads<'_>,
+    rules: Vec<Value>,
+    reviews: &[Value],
+) -> Result<(FakeGithub, SourceOutcome)> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    let mut item = changed(owner_pull(58), "/baseRef", base_ref)?;
+    item.as_object_mut()
+        .context("the fixture is an object")?
+        .insert("reviewDecision".to_owned(), Value::Null);
+    let with_state = |state: Option<&str>| -> Result<Value> {
+        let mut head = changed(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            "/latestOpinionatedReviews/nodes",
+            Value::Array(reviews.to_vec()),
+        )?;
+        head = changed(head, "/headRefOid", json!(reads.oid))?;
+        head = changed(head, "/commits/nodes/0/commit/oid", json!(reads.oid))?;
+        if let Some(state) = state {
+            head.as_object_mut()
+                .context("the head fixture is an object")?
+                .insert("mergeStateStatus".to_owned(), json!(state));
+        }
+        Ok(head)
+    };
+    knows(&fake, 58, item, Some(with_state(reads.first)?));
+    if let Some(later) = reads.later {
+        fake.heads_again
+            .borrow_mut()
+            .insert("example-org/tasks#58".to_owned(), with_state(Some(later))?);
+    }
+    fake.page(
+        &format!(
+            "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+            api_base()
+        ),
+        page(rules),
+    );
+    let outcome = run(&fake, &first_request()?, &ruled(reads.budget))?;
+    Ok((fake, outcome))
+}
+
+/// One ruleset-only case: its name, the `baseRef`, the merge state, the ruleset rules, the
+/// head's reviews, and the reason the request is logged with.
+type RulesetCase<'a> = (
+    &'a str,
+    Value,
+    Option<&'a str>,
+    Vec<Value>,
+    Vec<Value>,
+    &'a str,
+);
+
+/// Runs each case, and checks the request's logged reason, and that a record is made only for
+/// `ready`.
+fn ruleset_only_cases(cases: Vec<RulesetCase<'_>>) -> Result<()> {
+    for (name, base_ref, merge_state, rules, reviews, why) in cases {
+        let (fake, outcome) = ruleset_only(base_ref, merge_state, rules, &reviews)?;
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            usize::from(why == "ready"),
+            "{name}: {:?}",
+            outcome.warnings
+        );
+        assert_eq!(
+            whys(&fake)?,
+            vec![("github:example-org/tasks#58".to_owned(), why.to_owned())],
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_ruleset_only_change_blocked_on_the_persons_review_is_ready() -> Result<()> {
+    // The shape of a real change: no classic protection, a ruleset that requires code-owner
+    // review and no approving review, so GitHub answers no review decision; the merge is
+    // blocked, someone else approved the head, and the required check passed.
+    ruleset_only_cases(vec![(
+        "blocked, approved at the head",
+        unprotected(),
+        Some("BLOCKED"),
+        vec![owner_rule(0)],
+        vec![head_review("APPROVED", "example-reviewer", HEAD)],
+        "ready",
+    )])
+}
+
+#[test]
+fn a_ruleset_only_change_github_would_merge_does_not_need_the_person() -> Result<()> {
+    // A code-owner request GitHub keeps pending after the rule is met: another owner of the
+    // path approved, or the owned file left the diff. Only the merge state tells.
+    let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
+    ruleset_only_cases(vec![
+        (
+            "another code owner approved",
+            unprotected(),
+            Some("CLEAN"),
+            vec![owner_rule(0)],
+            vec![head_review("APPROVED", "example-other-owner", HEAD)],
+            "approved",
+        ),
+        (
+            "the owned file left the diff",
+            unprotected(),
+            Some("CLEAN"),
+            vec![owner_rule(0)],
+            approved(),
+            "approved",
+        ),
+        (
+            "mergeable with hooks",
+            unprotected(),
+            Some("HAS_HOOKS"),
+            vec![owner_rule(0)],
+            approved(),
+            "approved",
+        ),
+        (
+            "mergeable with a failing optional check",
+            unprotected(),
+            Some("UNSTABLE"),
+            vec![owner_rule(0)],
+            approved(),
+            "approved",
+        ),
+    ])
+}
+
+#[test]
+fn a_change_that_cannot_merge_waits_with_the_reason_its_merge_state_gives() -> Result<()> {
+    let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
+    let case = |name, merge_state, why| {
+        (
+            name,
+            unprotected(),
+            merge_state,
+            vec![owner_rule(0)],
+            approved(),
+            why,
+        )
+    };
+    ruleset_only_cases(vec![
+        // No review merges a change that conflicts with its base, or one the branch requires
+        // to take its base first, so neither is an unread fact.
+        case("conflicting", Some("DIRTY"), "merge-conflict"),
+        case("behind its base", Some("BEHIND"), "behind-base"),
+        // A state the source cannot read, and a head read that answered none at all.
+        case(
+            "a state this build does not know",
+            Some("DRAFT"),
+            "incomplete-facts",
+        ),
+        case("no merge state", None, "incomplete-facts"),
+        // Control: a blocked merge still derives.
+        case("blocked", Some("BLOCKED"), "ready"),
+    ])
+}
+
+#[test]
+fn a_merge_state_github_has_not_worked_out_is_asked_for_once_more() -> Result<()> {
+    let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
+    // GitHub answers UNKNOWN while it has not worked out whether the change merges, and the
+    // question starts the work, so the run asks once more a moment later.
+    let (answered, outcome) = ruleset_only_with(
+        unprotected(),
+        HeadReads {
+            later: Some("BLOCKED"),
+            ..HeadReads::answering(Some("UNKNOWN"))
+        },
+        vec![owner_rule(0)],
+        &approved(),
+    )?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&answered)?,
+        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
+    );
+    assert_eq!(merge_state_queries(&answered), 2);
+
+    // One that still does not know leaves the facts incomplete.
+    let (unknown, outcome) = ruleset_only_with(
+        unprotected(),
+        HeadReads {
+            later: Some("UNKNOWN"),
+            ..HeadReads::answering(Some("UNKNOWN"))
+        },
+        vec![owner_rule(0)],
+        &approved(),
+    )?;
+    assert!(labelled(&outcome, "review-request").is_empty());
+    assert_eq!(
+        whys(&unknown)?,
+        vec![(
+            "github:example-org/tasks#58".to_owned(),
+            "incomplete-facts".to_owned()
+        )]
+    );
+    assert_eq!(merge_state_queries(&unknown), 2);
+    Ok(())
+}
+
+#[test]
+fn the_second_read_of_an_uncomputed_merge_state_is_paid_from_the_fact_budget() -> Result<()> {
+    let approved = [head_review("APPROVED", "example-reviewer", HEAD)];
+    // The item query and the head read cost one fact query each, so a budget of 2 leaves
+    // nothing for the second head read and the merge state stays unknown; 3 pays for it.
+    for (budget, why, merge_reads) in [(2, "incomplete-facts", 1), (3, "ready", 2)] {
+        let (fake, outcome) = ruleset_only_with(
+            unprotected(),
+            HeadReads {
+                later: Some("BLOCKED"),
+                budget,
+                ..HeadReads::answering(Some("UNKNOWN"))
+            },
+            vec![owner_rule(0)],
+            &approved,
+        )?;
+        assert_eq!(
+            labelled(&outcome, "review-request").len(),
+            usize::from(why == "ready"),
+            "budget {budget}: {:?}",
+            outcome.warnings
+        );
+        assert_eq!(
+            whys(&fake)?,
+            vec![("github:example-org/tasks#58".to_owned(), why.to_owned())],
+            "budget {budget}"
+        );
+        assert_eq!(
+            (merge_state_queries(&fake), fake.fact_queries()),
+            (merge_reads, merge_reads + 1),
+            "budget {budget}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_head_read_at_another_commit_decides_nothing() -> Result<()> {
+    // GitHub answered the head read for a commit the pull request no longer points at: how
+    // mergeable it says that commit is says nothing of the change.
+    let (fake, outcome) = ruleset_only_with(
+        unprotected(),
+        HeadReads {
+            oid: OLDER,
+            ..HeadReads::answering(Some("CLEAN"))
+        },
+        vec![owner_rule(0)],
+        &[head_review("APPROVED", "example-reviewer", OLDER)],
+    )?;
+    assert!(
+        labelled(&outcome, "review-request").is_empty(),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&fake)?,
+        vec![(
+            "github:example-org/tasks#58".to_owned(),
+            "no-head-facts".to_owned()
+        )]
+    );
+    Ok(())
+}
+
+/// How many of the run's GraphQL queries asked for a merge state: GitHub works out a merge
+/// to answer one.
+fn merge_state_queries(fake: &FakeGithub) -> usize {
+    fake.graphql_log
+        .borrow()
+        .iter()
+        .filter(|request| {
+            request
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|query| query.contains("mergeStateStatus"))
+        })
+        .count()
+}
+
+#[test]
+fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Result<()> {
+    // The derived item's head read asks GitHub for its merge state.
+    let (derived, _) = ruleset_only(
+        unprotected(),
+        Some("BLOCKED"),
+        vec![owner_rule(0)],
+        &[head_review("APPROVED", "example-reviewer", HEAD)],
+    )?;
+    assert_eq!(merge_state_queries(&derived), 1);
+    // An item the source cannot derive gets no head read, so GitHub tries no merge for it.
+    let (undecided, _) = ruleset_only(
+        unprotected(),
+        Some("BLOCKED"),
+        vec![owner_rule(1)],
+        &[head_review("APPROVED", "example-reviewer", HEAD)],
+    )?;
+    assert_eq!(merge_state_queries(&undecided), 0);
+    // An item GitHub gives a review decision gets a head read for its checks and reviews,
+    // which asks for no merge state, nor asks again where GitHub would answer UNKNOWN, so the
+    // run never pauses for it.
+    let classic = fake();
+    feed(&classic, vec![rest_pull(58)]);
+    let mut head = fact_head(HEAD, "COMPLETED", Some("SUCCESS"));
+    head.as_object_mut()
+        .context("the head fixture is an object")?
+        .insert("mergeStateStatus".to_owned(), json!("UNKNOWN"));
+    knows(&classic, 58, owner_pull(58), Some(head));
+    let started = std::time::Instant::now();
+    run(&classic, &first_request()?, &ruled(60))?;
+    let took = started.elapsed();
+    assert_eq!(
+        whys(&classic)?,
+        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
+    );
+    assert_eq!(
+        (merge_state_queries(&classic), classic.fact_queries()),
+        (0, 2)
+    );
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    Ok(())
+}
+
+#[test]
+fn review_rules_the_source_cannot_judge_leave_the_review_state_unknown() -> Result<()> {
+    let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
+    let rule = |parameters: Value| {
+        let mut rule = owner_rule(0);
+        if let (Some(into), Some(from)) = (
+            rule.pointer_mut("/parameters")
+                .and_then(Value::as_object_mut),
+            parameters.as_object(),
+        ) {
+            into.extend(from.clone());
+        }
+        rule
+    };
+    let team = json!({"minimum_approvals": 1, "file_patterns": ["*"],
+        "reviewer": {"id": 1, "type": "Team"}});
+    ruleset_only_cases(vec![
+        // GitHub answers a review decision when the ruleset requires approvals, so a null one
+        // with a count is no state the source knows.
+        (
+            "one approving review required",
+            unprotected(),
+            Some("BLOCKED"),
+            vec![owner_rule(1)],
+            approved(),
+            "incomplete-facts",
+        ),
+        (
+            "a count-0 rule beside a count-2 rule",
+            unprotected(),
+            Some("BLOCKED"),
+            vec![owner_rule(0), owner_rule(2)],
+            approved(),
+            "incomplete-facts",
+        ),
+        (
+            "a count-2 rule beside a count-0 rule",
+            unprotected(),
+            Some("BLOCKED"),
+            vec![owner_rule(2), owner_rule(0)],
+            approved(),
+            "incomplete-facts",
+        ),
+        (
+            "no approving review count",
+            unprotected(),
+            Some("BLOCKED"),
+            vec![json!({"type": "pull_request",
+                "parameters": {"require_code_owner_review": true}})],
+            approved(),
+            "incomplete-facts",
+        ),
+        // A merge blocked by a reviewer team or by unresolved threads is no sign the person
+        // is needed.
+        (
+            "a required reviewer team",
+            unprotected(),
+            Some("BLOCKED"),
+            vec![rule(json!({"required_reviewers": [team]}))],
+            approved(),
+            "incomplete-facts",
+        ),
+        (
+            "review threads must be resolved",
+            unprotected(),
+            Some("BLOCKED"),
+            vec![rule(json!({"required_review_thread_resolution": true}))],
+            approved(),
+            "incomplete-facts",
+        ),
+        // Control: the same rules switched off still derive.
+        (
+            "a reviewer team with no minimum, threads not required",
+            unprotected(),
+            Some("BLOCKED"),
+            vec![rule(json!({
+                "required_reviewers": [{"minimum_approvals": 0, "file_patterns": ["*"],
+                    "reviewer": {"id": 1, "type": "Team"}}],
+                "required_review_thread_resolution": false,
+            }))],
+            approved(),
+            "ready",
+        ),
+    ])
+}
+
+#[test]
+fn a_rule_that_blocks_a_merge_for_another_reason_leaves_the_review_state_unknown() -> Result<()> {
+    // A branch rule can keep the merge state BLOCKED with every review in place, so BLOCKED
+    // then says nothing about the code-owner review.
+    let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
+    let case = |name, rules, why| (name, unprotected(), Some("BLOCKED"), rules, approved(), why);
+    ruleset_only_cases(vec![
+        case(
+            "the base branch may not be updated",
+            vec![owner_rule(0), json!({"type": "update"})],
+            "incomplete-facts",
+        ),
+        case(
+            "commits must be signed",
+            vec![owner_rule(0), json!({"type": "required_signatures"})],
+            "incomplete-facts",
+        ),
+        case(
+            "the branch has a merge queue",
+            vec![owner_rule(0), json!({"type": "merge_queue"})],
+            "incomplete-facts",
+        ),
+        // Control: the rule types a real guarded branch uses today, where BLOCKED does mean
+        // the code-owner review is missing.
+        case(
+            "rules that block no merge of their own",
+            vec![
+                owner_rule(0),
+                json!({"type": "deletion"}),
+                json!({"type": "non_fast_forward"}),
+                json!({"type": "required_linear_history"}),
+                json!({"type": "copilot_code_review"}),
+                json!({"type": "required_status_checks",
+                    "parameters": {"required_status_checks": [{"context": "test"}]}}),
+            ],
+            "ready",
+        ),
+    ])
+}
+
+#[test]
+fn a_ruleset_only_change_counts_only_another_reviewers_approval_of_the_head() -> Result<()> {
+    let case = |name, reviews, why| {
+        (
+            name,
+            unprotected(),
+            Some("BLOCKED"),
+            vec![owner_rule(0)],
+            reviews,
+            why,
+        )
+    };
+    ruleset_only_cases(vec![
+        case(
+            "changes requested at the head",
+            vec![
+                head_review("APPROVED", "example-reviewer", HEAD),
+                head_review("CHANGES_REQUESTED", "example-other", HEAD),
+            ],
+            "changes-requested",
+        ),
+        case(
+            "an approval of an older commit",
+            vec![head_review("APPROVED", "example-reviewer", OLDER)],
+            "unreviewed-head",
+        ),
+        case(
+            "a dismissed review",
+            vec![head_review("DISMISSED", "example-reviewer", HEAD)],
+            "unreviewed-head",
+        ),
+        case(
+            "the person's own approval",
+            vec![json!({
+                "state": "APPROVED",
+                "submittedAt": "2026-10-25T10:30:00Z",
+                "author": actor("User", PERSON),
+                "commit": {"oid": HEAD},
+            })],
+            "unreviewed-head",
+        ),
+    ])
+}
+
+#[test]
+fn a_change_whose_classic_protection_is_unreadable_stays_incomplete() -> Result<()> {
+    // Control: GitHub would not say whether the base has classic protection, so no rule the
+    // source read is the whole rule, and no review state can be derived.
+    ruleset_only_cases(vec![(
+        "classic protection unreadable",
+        json!({}),
+        Some("BLOCKED"),
+        vec![owner_rule(0)],
+        vec![head_review("APPROVED", "example-reviewer", HEAD)],
+        "incomplete-facts",
+    )])
+}
