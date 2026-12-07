@@ -878,28 +878,28 @@ fn extra_copies(records: &[Record]) -> Result<BTreeSet<usize>> {
     for record in records {
         *copies.entry(record.pointer.as_str()).or_default() += 1;
     }
-    let mut versions = BTreeMap::new();
+    let mut versions = Vec::new();
     for (index, record) in records.iter().enumerate() {
         if copies
             .get(record.pointer.as_str())
             .is_some_and(|count| *count > 1)
         {
             let version = (record.pointer.as_str(), store::version_digest(record)?);
-            versions.insert(index, (record.context, version));
+            versions.push((index, record.context, version));
         }
     }
     let new = versions
-        .values()
-        .filter(|(context, _)| !context)
-        .map(|(_, version)| *version)
+        .iter()
+        .filter(|(_, context, _)| !context)
+        .map(|(_, _, version)| *version)
         .collect::<BTreeSet<_>>();
     let mut kept = BTreeSet::new();
     Ok(versions
         .into_iter()
-        .filter(|(_, (context, version))| {
+        .filter(|(_, context, version)| {
             (*context && new.contains(version)) || !kept.insert(*version)
         })
-        .map(|(index, _)| index)
+        .map(|(index, _, _)| index)
         .collect())
 }
 
