@@ -1,6 +1,16 @@
 //! Built-in Slack source.
+//!
+//! A fetch reads the public channels the signed-in user is in, the private channels `channels`
+//! lists or, with `private_channels = "member"`, every private channel they are in, and, with
+//! `direct_messages`, their direct and group direct messages. A resolve answers only for a
+//! conversation that same discovery names.
+//!
+//! A message whose record names a key, a term or a repository of the content net
+//! ([`super::content_net`]), or whose text names an excluded address, is never stored, on a
+//! fetch and on a resolve alike, and the drop is logged to standard error by its pointer.
 
 mod auth;
+mod content;
 mod fetch;
 mod records;
 mod serve;
@@ -12,6 +22,7 @@ use serde_json::Value;
 
 use crate::api::slack::SlackClient;
 
+use super::content_net::{ContentNet, NetLists};
 use super::{Message, Request, Source};
 use auth::{fetch_authenticator, load_credential};
 use fetch::{emit_resolve_hello, resolve_with_api, run_fetch};
@@ -52,13 +63,15 @@ impl Source for SlackSource {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()> {
         match request {
             Request::Fetch(request) => {
-                let config = parse_config(&request.config)?;
+                let mut config = parse_config(&request.config)?;
+                config.net = ContentNet::configured(&config.exclusions.net_lists())?;
                 let credential = load_credential()?;
                 let auth = fetch_authenticator(credential, Utc::now());
                 run_fetch(request, &config, self.api.as_deref(), &auth, sink)
             }
             Request::Resolve(request) => {
-                let config = parse_config(&request.config)?;
+                let mut config = parse_config(&request.config)?;
+                config.net = ContentNet::configured(&config.exclusions.net_lists())?;
                 emit_resolve_hello(request, sink)?;
                 // A live resolve never rotates the token: only the fetch job renews the Slack
                 // credential (contract C6), so another holder is not raced here.
@@ -76,16 +89,53 @@ impl Source for SlackSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum PrivateChannels {
+    #[default]
+    Listed,
+    Member,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SlackConfig {
     workspace: String,
-    /// Private channels to fetch. Public channels the signed-in user is in are discovered from
-    /// the API; a private channel is fetched only when it is listed here.
     #[serde(default)]
     channels: Vec<String>,
+    #[serde(default)]
+    direct_messages: bool,
+    #[serde(default)]
+    private_channels: PrivateChannels,
+    #[serde(flatten)]
+    exclusions: Exclusions,
+    #[serde(skip)]
+    net: ContentNet,
     #[serde(default = "default_thread_poll_days")]
     thread_poll_days: u32,
+}
+
+#[derive(Deserialize)]
+struct Exclusions {
+    #[serde(default, rename = "exclude_keys")]
+    keys: Vec<String>,
+    #[serde(default, rename = "exclude_terms")]
+    terms: Vec<String>,
+    #[serde(default, rename = "exclude_repositories")]
+    repositories: Vec<String>,
+    #[serde(default, rename = "exclude_emails")]
+    addresses: Vec<String>,
+}
+
+impl Exclusions {
+    fn net_lists(&self) -> NetLists<'_> {
+        NetLists {
+            keys: &self.keys,
+            terms: &self.terms,
+            repositories: &self.repositories,
+            addresses: &self.addresses,
+        }
+    }
 }
 
 const fn default_thread_poll_days() -> u32 {

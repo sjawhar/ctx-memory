@@ -22,20 +22,55 @@ pub const SLACK_AUTHORIZE_URL: &str = "https://slack.com/oauth/v2/authorize";
 pub const SLACK_ACCESS_URL: &str = "https://slack.com/api/oauth.v2.access";
 /// The redirect URI the ctx-memory app registers (`slack/app-manifest.yaml`).
 pub const SLACK_REDIRECT_URI: &str = "http://localhost:3118/callback";
-/// The user scopes `ctx` needs: public and private channel listing and history, and user
-/// names. They are the manifest's `oauth_config.scopes.user`, in the same order.
-pub const SLACK_SCOPES: [&str; 5] = [
+/// The user scopes `ctx` needs: public and private channel listing and history, direct and
+/// group direct message listing and history, and user names. They are the manifest's
+/// `oauth_config.scopes.user`, in the same order.
+pub const SLACK_SCOPES: [&str; 9] = [
     "channels:history",
     "channels:read",
     "groups:history",
     "groups:read",
     "users:read",
+    "im:history",
+    "im:read",
+    "mpim:history",
+    "mpim:read",
 ];
 /// Longest permitted `ctx fetch` run: the deployment's fetch job timeout, which must not be
 /// longer than this, so a token renewed at fetch start cannot expire during the fetch.
 const FETCH_JOB_MAX_RUNTIME_SECONDS: i64 = 3_600;
 /// Slack's token lifetime, used when a refresh response omits `expires_in`.
 const DEFAULT_EXPIRES_IN_SECONDS: i64 = 43_200;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SlackFailure {
+    pub(crate) method: String,
+    pub(crate) code: String,
+}
+
+impl SlackFailure {
+    pub(crate) fn new(method: &str, code: &str) -> Self {
+        Self {
+            method: method.to_owned(),
+            code: code.to_owned(),
+        }
+    }
+}
+
+impl std::fmt::Display for SlackFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "slack {}: {:?}", self.method, self.code)?;
+        if let Some(cause) = lost_sign_in(&self.code) {
+            write!(
+                formatter,
+                ": run `ctx slack login` to sign in again. {cause}"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SlackFailure {}
 
 pub struct SlackClient<'a> {
     token: &'a str,
@@ -111,12 +146,7 @@ impl<'a> SlackClient<'a> {
             return Ok(body);
         }
         let error = slack_error(&body).map_or("unknown", |value| value);
-        // The fix comes before the cause, so a log line cut to its first few hundred characters
-        // still says what to run.
-        if let Some(cause) = lost_sign_in(error) {
-            bail!("slack {method}: {error:?}: run `ctx slack login` to sign in again. {cause}");
-        }
-        bail!("slack {method}: {error:?}")
+        Err(SlackFailure::new(method, error).into())
     }
 
     /// Fetch messages in a channel's inclusive timestamp range.
@@ -1202,6 +1232,35 @@ mod tests {
             .map_err(|_| anyhow::anyhow!("fake API server failed"))??;
         let error = result.err().map_or_default(|error| format!("{error:#}"));
         assert_eq!(error, r#"slack conversations.info: "channel_not_found""#);
+        Ok(())
+    }
+
+    #[test]
+    fn web_api_failures_keep_their_method_code_and_diagnostic() -> Result<()> {
+        for (method, code) in [
+            ("conversations.list", "missing_scope"),
+            ("conversations.info", "channel_not_found"),
+            ("conversations.history", "channel_not_found"),
+        ] {
+            let (api, server) = fake_api(vec![json!({"ok": false, "error": code}).to_string()])?;
+            let result = SlackClient::with_api("test-token", &api).call(method, &[]);
+            server
+                .join()
+                .map_err(|_| anyhow!("fake API server failed"))??;
+            let error = result
+                .err()
+                .context("Slack refused the method")?
+                .context("outer context");
+            let failure = error
+                .downcast_ref::<SlackFailure>()
+                .context("structured Slack failure")?;
+            assert_eq!(failure.method, method);
+            assert_eq!(failure.code, code);
+            assert_eq!(
+                format!("{error:#}"),
+                format!("outer context: slack {method}: {code:?}")
+            );
+        }
         Ok(())
     }
 

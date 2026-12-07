@@ -2,19 +2,21 @@
 //! out, by the project's key or by a term of it, or because a person outside it takes part in
 //! them, by address.
 //!
-//! A project's own items carry no pointer a pattern could name: a mail, a document or a meeting
-//! about it lives in a mailbox, a drive or a calendar shared with everything else. What marks it
-//! is its key in the text: an issue of the project, `<KEY>-<number>`, or a link into it,
-//! `dispatch://<KEY>` or a Dispatch web link `/projects/<KEY>`; a term of it, such as one of its
-//! repositories as `owner/name` or its name; or an address of a person only that project shares
-//! with. The Gmail, Drive and Calendar sources each drop an item that the net names, before it
-//! is a record, and log the drop to standard error by reason and pointer ([`withheld`]). An item
-//! about the project that names no key, term or link, and that no excluded address takes part
-//! in, is not caught.
+//! A project's own items carry no pointer a pattern could name: a mail, a message, a document
+//! or a meeting about it lives in a mailbox, a workspace, a drive or a calendar shared with
+//! everything else. What marks it is its key in the text: an issue of the project,
+//! `<KEY>-<number>`, or a link into it, `dispatch://<KEY>` or a Dispatch web link
+//! `/projects/<KEY>`; a term of it, such as one of its repositories as `owner/name` or its
+//! name; or an address of a person only that project shares with. The Gmail, Slack, Drive and
+//! Calendar sources each drop an item that the net names, before it is a record, and log the
+//! drop to standard error by reason and pointer ([`withheld`]). A Slack message carries no
+//! address of its own, so an address is read in its text, where Slack writes one as
+//! `<mailto:ada@example.com|ada@example.com>`. An item about the project that names no key,
+//! term or link, and that no excluded address takes part in, is not caught.
 //!
-//! The net, and every other exclusion setting of a source (List-IDs, repository ids), is
-//! refused unless `--content-net` turned them on ([`enable`]): only a ctx that applies them
-//! takes that argument, so a deployment that sets them never runs a ctx that would ignore them.
+//! An ingest source refuses the net and its other exclusion settings (List-IDs, repository
+//! ids) unless `--content-net` turned them on ([`enable`]): only a ctx that applies them takes
+//! that argument, so a deployment never runs an ingest source that would ignore them.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,8 +31,8 @@ mod normalize;
 #[cfg(test)]
 pub(super) mod tests;
 
-pub(super) use normalize::decode_hex_escapes;
 use normalize::normalized;
+pub(super) use normalize::{decode_hex_escapes, decode_percents};
 
 /// The environment variable that adds keys, one per comma, to a source's `exclude_keys`.
 pub(super) const EXCLUDE_KEYS_ENV: &str = "CTX_EXCLUDE_KEYS";
@@ -158,6 +160,36 @@ struct Keys {
 /// Reads one environment variable: its value, or `None` when it is not set.
 pub(super) type Environment<'a> = &'a dyn Fn(&str) -> Result<Option<String>>;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NetSetting {
+    Keys,
+    Terms,
+    Repositories,
+    Addresses,
+}
+
+impl NetSetting {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Keys => "exclude_keys / CTX_EXCLUDE_KEYS",
+            Self::Terms => "exclude_terms / CTX_EXCLUDE_TERMS",
+            Self::Repositories => "exclude_repositories / CTX_EXCLUDE_REPOSITORIES",
+            Self::Addresses => "exclude_emails / CTX_EXCLUDE_EMAILS",
+        }
+    }
+}
+
+impl std::fmt::Display for NetSetting {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Keys => "reading the excluded keys",
+            Self::Terms => "reading the excluded terms",
+            Self::Repositories => "reading the excluded repositories",
+            Self::Addresses => "reading the excluded addresses",
+        })
+    }
+}
+
 impl ContentNet {
     /// The net `lists` make with what [`EXCLUDE_KEYS_ENV`], [`EXCLUDE_TERMS_ENV`],
     /// [`EXCLUDE_REPOSITORIES_ENV`] and [`EXCLUDE_EMAILS_ENV`] add, in the environment of the
@@ -182,17 +214,27 @@ impl ContentNet {
     /// Returns an error when a variable cannot be read, or an entry is not a key, term,
     /// repository or address.
     pub(super) fn build(lists: &NetLists<'_>, environment: Environment<'_>) -> Result<Self> {
-        Self::from_parts(lists.keys, environment(EXCLUDE_KEYS_ENV)?.as_deref())
-            .context("reading the excluded keys")?
-            .with_terms(lists.terms, environment(EXCLUDE_TERMS_ENV)?.as_deref())
-            .context("reading the excluded terms")?
-            .with_repositories(
-                lists.repositories,
-                environment(EXCLUDE_REPOSITORIES_ENV)?.as_deref(),
-            )
-            .context("reading the excluded repositories")?
-            .with_addresses(lists.addresses, environment(EXCLUDE_EMAILS_ENV)?.as_deref())
-            .context("reading the excluded addresses")
+        let read = |variable, setting| environment(variable).context(setting);
+        Self::from_parts(
+            lists.keys,
+            read(EXCLUDE_KEYS_ENV, NetSetting::Keys)?.as_deref(),
+        )
+        .context(NetSetting::Keys)?
+        .with_terms(
+            lists.terms,
+            read(EXCLUDE_TERMS_ENV, NetSetting::Terms)?.as_deref(),
+        )
+        .context(NetSetting::Terms)?
+        .with_repositories(
+            lists.repositories,
+            read(EXCLUDE_REPOSITORIES_ENV, NetSetting::Repositories)?.as_deref(),
+        )
+        .context(NetSetting::Repositories)?
+        .with_addresses(
+            lists.addresses,
+            read(EXCLUDE_EMAILS_ENV, NetSetting::Addresses)?.as_deref(),
+        )
+        .context(NetSetting::Addresses)
     }
 
     /// The keys of a configuration list and of an environment value, comma-separated. Both lists
@@ -418,7 +460,9 @@ impl ContentNet {
 
     /// Whether `address`, one address alone, is an excluded one, in any case.
     pub(super) fn is_excluded_address(&self, address: &str) -> bool {
-        self.addresses.contains(&address.to_ascii_lowercase())
+        self.addresses
+            .iter()
+            .any(|excluded| excluded.eq_ignore_ascii_case(address))
     }
 }
 

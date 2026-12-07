@@ -1,5 +1,6 @@
 //! Drive feed and backfill fetching.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context as _, Result};
@@ -13,7 +14,7 @@ use crate::source::{
 };
 
 use super::super::content_net::{self, Hit};
-use super::api::{DriveApi, Permissions};
+use super::api::{Corpus, DriveApi, Permissions};
 use super::records::{file_timestamp, record_from_file, required_file_string, Bounds, Place, Read};
 use super::DriveConfig;
 
@@ -30,6 +31,10 @@ const REFERENCE_MIMES: [&str; 2] = [
 /// several runs, a page at a time: the cursor names the page the next run starts at.
 pub(super) const MAX_CHANGED_FILES: usize = 500;
 
+fn shared_stream(drive: &str) -> String {
+    format!("shared-drive:{drive}")
+}
+
 fn fetch_streams(config: &DriveConfig) -> Vec<String> {
     let mut streams = Vec::new();
     if config.changes {
@@ -38,6 +43,12 @@ fn fetch_streams(config: &DriveConfig) -> Vec<String> {
     if config.meet {
         streams.push(STREAM_MEET.to_owned());
     }
+    streams.extend(
+        config
+            .shared_drives
+            .iter()
+            .map(|drive| shared_stream(drive)),
+    );
     streams
 }
 
@@ -72,10 +83,9 @@ pub(super) fn emit_resolve_hello(
 #[derive(Default)]
 struct Collected {
     records: Vec<Record>,
+    withheld_revisions: BTreeSet<(String, String)>,
     warnings: Vec<String>,
     cursor: String,
-    /// Folders this stream already read, which another stream must not repeat.
-    covered_parents: BTreeSet<String>,
     /// The addresses holding a permission on each shared drive this stream asked about, or
     /// `None` when Drive refused to list them: each drive is asked once a stream.
     drive_members: BTreeMap<String, Option<Vec<String>>>,
@@ -86,6 +96,21 @@ struct Collected {
 const PEOPLE_FIELDS: [&str; 4] = ["owners", "lastModifyingUser", "sharingUser", "permissions"];
 
 impl Collected {
+    fn handled_in_window_revisions(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.records
+            .iter()
+            .filter(|record| !record.context)
+            .filter_map(|record| {
+                let (_, id) = record.pointer.split_once(':')?;
+                Some((id, record.raw.get("modifiedTime")?.as_str()?))
+            })
+            .chain(
+                self.withheld_revisions
+                    .iter()
+                    .map(|(id, modified)| (id.as_str(), modified.as_str())),
+            )
+    }
+
     /// Reads `file` into a record of `stream` and keeps it, with the warnings reading it raised,
     /// unless the content net (`config.net`) withholds it: then neither is kept, so the window
     /// holds nothing of the file, not even a warning naming it, and the drop is logged by its
@@ -117,7 +142,7 @@ impl Collected {
             None => self.address_hit(file, api, config)?,
         };
         if let Some(hit) = hit {
-            content_net::withheld(&hit, &pointer());
+            self.withhold(file, bounds, &hit, &pointer());
             return Ok(());
         }
         let mut warnings = Vec::new();
@@ -134,17 +159,33 @@ impl Collected {
         let record = match read {
             Read::Kept(record) => record,
             Read::Withheld(hit) => {
-                content_net::withheld(&hit, &pointer());
+                self.withhold(file, bounds, &hit, &pointer());
                 return Ok(());
             }
         };
         if let Some(hit) = net.hit_in_record(&record) {
-            content_net::withheld(&hit, &record.pointer);
+            self.withhold(file, bounds, &hit, &record.pointer);
             return Ok(());
         }
         self.records.push(*record);
         self.warnings.extend(warnings);
         Ok(())
+    }
+
+    fn withhold(&mut self, file: &Value, bounds: Bounds, hit: &Hit, pointer: &str) {
+        content_net::withheld(hit, pointer);
+        if let Some((id, modified)) = file
+            .get("id")
+            .and_then(Value::as_str)
+            .zip(file.get("modifiedTime").and_then(Value::as_str))
+        {
+            if file_timestamp(file, "modifiedTime")
+                .is_ok_and(|modified| bounds.place(modified) != Place::After)
+            {
+                self.withheld_revisions
+                    .insert((id.to_owned(), modified.to_owned()));
+            }
+        }
     }
 
     /// Why the net withholds `file` by who takes part in it, while it names an address: one is
@@ -239,14 +280,37 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
-    // Meet runs first: the folders it read are the ones the changes stream must not repeat.
-    let meet = config.meet.then(|| collect_meet(request, config, api));
-    let covered = match meet.as_ref() {
-        Some(Ok(collected)) => collected.covered_parents.clone(),
-        _ => BTreeSet::new(),
-    };
-    if config.changes {
-        let collected = collect_changes(request, config, api, &covered);
+    let mut meet = config.meet.then(|| collect_meet(request, config, api));
+    let mut covered = meet
+        .iter()
+        .filter_map(|collected| collected.as_ref().ok())
+        .flat_map(Collected::handled_in_window_revisions)
+        .collect::<BTreeSet<_>>();
+    let mut shared = config
+        .shared_drives
+        .iter()
+        .map(|drive| {
+            let feed = Feed::shared(drive);
+            let collected = collect_changes(request, config, api, &covered, &feed);
+            (feed, collected)
+        })
+        .collect::<Vec<_>>();
+    covered.extend(
+        shared
+            .iter()
+            .filter_map(|(_, collected)| collected.as_ref().ok())
+            .flat_map(Collected::handled_in_window_revisions),
+    );
+    let mut user = config
+        .changes
+        .then(|| collect_changes(request, config, api, &covered, &Feed::user()));
+    keep_in_window_then_newest_revisions(
+        meet.iter_mut()
+            .chain(shared.iter_mut().map(|(_, collected)| collected))
+            .chain(user.iter_mut())
+            .filter_map(|collected| collected.as_mut().ok()),
+    );
+    if let Some(collected) = user {
         super::emit_stream(
             STREAM_CHANGES,
             collected.map(|c| (c.warnings, c.records, c.cursor)),
@@ -260,20 +324,84 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
             sink,
         )?;
     }
+    for (feed, collected) in shared {
+        super::emit_stream(
+            &feed.stream,
+            collected.map(|c| (c.warnings, c.records, c.cursor)),
+            sink,
+        )?;
+    }
     Ok(())
 }
 
-/// Follows the changes feed when the cursor is a changes token, or lists by time when it names a
-/// time or this is the first fetch.
+fn keep_in_window_then_newest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected>) {
+    let mut collections = collections.collect::<Vec<_>>();
+    let mut keep = Vec::new();
+    {
+        let mut latest = BTreeMap::<&str, ((bool, DateTime<Utc>), usize)>::new();
+        for record in collections.iter().flat_map(|collected| &collected.records) {
+            let index = keep.len();
+            keep.push(true);
+            let rank = (!record.context, record.ts);
+            if let Some((previous_rank, previous)) = latest.get_mut(record.pointer.as_str()) {
+                if rank > *previous_rank {
+                    if let Some(previous) = keep.get_mut(*previous) {
+                        *previous = false;
+                    }
+                    *previous_rank = rank;
+                    *previous = index;
+                } else if let Some(current) = keep.last_mut() {
+                    *current = false;
+                }
+            } else {
+                latest.insert(&record.pointer, (rank, index));
+            }
+        }
+    }
+    let mut keep = keep.into_iter();
+    for collected in &mut collections {
+        collected.records.retain(|_| keep.next() == Some(true));
+    }
+}
+
+struct Feed<'a> {
+    corpus: Corpus<'a>,
+    stream: Cow<'a, str>,
+}
+
+impl<'a> Feed<'a> {
+    const fn user() -> Self {
+        Self {
+            corpus: Corpus::User,
+            stream: Cow::Borrowed(STREAM_CHANGES),
+        }
+    }
+
+    fn shared(drive: &'a str) -> Self {
+        Self {
+            corpus: Corpus::Drive(drive),
+            stream: Cow::Owned(shared_stream(drive)),
+        }
+    }
+}
+
+fn is_covered(file: &Value, covered: &BTreeSet<(&str, &str)>) -> bool {
+    file.get("id")
+        .and_then(Value::as_str)
+        .zip(file.get("modifiedTime").and_then(Value::as_str))
+        .is_some_and(|revision| covered.contains(&revision))
+}
+
 fn collect_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<String>,
+    covered: &BTreeSet<(&str, &str)>,
+    feed: &Feed<'_>,
 ) -> Result<Collected> {
-    let Some(cursor) = request.cursors.get(STREAM_CHANGES).map(String::as_str) else {
+    let Some(cursor) = request.cursors.get(&*feed.stream).map(String::as_str) else {
         let start = window_start(None, request.window_end, request.backfill_hours)?;
-        return list_changes(request, config, api, covered, start, None);
+        return list_changes(request, config, api, covered, feed, start, None);
     };
     if let Some(slice) = SliceCursor::parse(cursor) {
         return list_changes(
@@ -281,6 +409,7 @@ fn collect_changes<C: DriveApi + ?Sized>(
             config,
             api,
             covered,
+            feed,
             slice.through,
             Some(slice.token),
         );
@@ -288,14 +417,16 @@ fn collect_changes<C: DriveApi + ?Sized>(
     let (token, stored_through) = match TokenCursor::parse(cursor) {
         // A bare time, which an earlier build wrote, carries no token yet.
         TokenCursor::Time(time) => {
-            return list_changes(request, config, api, covered, time, None);
+            return list_changes(request, config, api, covered, feed, time, None);
         }
         TokenCursor::Token {
             token,
             stored_through,
         } => (token, stored_through),
     };
-    if let Some(collected) = follow_changes(request, config, api, covered, token, stored_through)? {
+    if let Some(collected) =
+        follow_changes(request, config, api, covered, feed, token, stored_through)?
+    {
         return Ok(collected);
     }
     // Drive refused the token, so the feed it opened is gone. Only the time the cursor carries
@@ -306,7 +437,7 @@ fn collect_changes<C: DriveApi + ?Sized>(
             "Drive refused changes token {token}, and the cursor names no time through which Drive is stored; set the cursor to the RFC 3339 time to list from"
         );
     };
-    let mut collected = list_changes(request, config, api, covered, stored_through, None)?;
+    let mut collected = list_changes(request, config, api, covered, feed, stored_through, None)?;
     collected.warnings.insert(
         0,
         format!(
@@ -330,7 +461,8 @@ fn follow_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<String>,
+    covered: &BTreeSet<(&str, &str)>,
+    feed: &Feed<'_>,
     token: &str,
     stored_through: Option<DateTime<Utc>>,
 ) -> Result<Option<Collected>> {
@@ -344,7 +476,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
     let mut page_token = token.to_owned();
     let mut read = 0_usize;
     loop {
-        let Some(page) = api.changes(&page_token)? else {
+        let Some(page) = api.changes(feed.corpus, &page_token)? else {
             if page_token == token {
                 return Ok(None);
             }
@@ -353,14 +485,17 @@ fn follow_changes<C: DriveApi + ?Sized>(
         let bounds = Bounds::read_now(request.window_end);
         let mut held = 0_usize;
         for file in &page.files {
-            if is_reference(file) || has_parent_in(file, covered) {
+            if is_reference(file) {
                 continue;
             }
             if bounds.place(file_timestamp(file, "modifiedTime")?) == Place::After {
                 held += 1;
                 continue;
             }
-            collected.read(file, STREAM_CHANGES, request, api, config, bounds)?;
+            if is_covered(file, covered) {
+                continue;
+            }
+            collected.read(file, &feed.stream, request, api, config, bounds)?;
             read += 1;
         }
         if held > 0 {
@@ -407,14 +542,15 @@ fn list_changes<C: DriveApi + ?Sized>(
     request: &FetchRequest,
     config: &DriveConfig,
     api: &C,
-    covered: &BTreeSet<String>,
+    covered: &BTreeSet<(&str, &str)>,
+    feed: &Feed<'_>,
     start: DateTime<Utc>,
     carried: Option<&str>,
 ) -> Result<Collected> {
     let end = slice_end(start, request.window_end);
     let token = match carried {
         Some(carried) => carried.to_owned(),
-        None => api.start_page_token()?,
+        None => api.start_page_token(feed.corpus)?,
     };
     let mut collected = Collected::default();
     let files = if end < request.window_end {
@@ -424,15 +560,15 @@ fn list_changes<C: DriveApi + ?Sized>(
             end.to_rfc3339_opts(SecondsFormat::Secs, true)
         ));
         collected.cursor = slice_cursor(None, end, &token);
-        api.files(&window_query(start, end))?
+        api.files(feed.corpus, &window_query(start, end))?
     } else {
         collected.cursor = token_cursor(&token, request.window_end);
-        api.files(&since_query(start))?
+        api.files(feed.corpus, &since_query(start))?
     };
     let bounds = Bounds::read_now(request.window_end);
     let mut after_window = 0_usize;
     for file in &files {
-        if is_reference(file) || has_parent_in(file, covered) {
+        if is_reference(file) {
             continue;
         }
         // Only the listing with no upper bound names such a file.
@@ -440,7 +576,10 @@ fn list_changes<C: DriveApi + ?Sized>(
             after_window += 1;
             continue;
         }
-        collected.read(file, STREAM_CHANGES, request, api, config, bounds)?;
+        if is_covered(file, covered) {
+            continue;
+        }
+        collected.read(file, &feed.stream, request, api, config, bounds)?;
     }
     if after_window > 0 {
         collected.warnings.push(format!(
@@ -471,10 +610,13 @@ fn collect_meet<C: DriveApi + ?Sized>(
         cursor: end.to_rfc3339_opts(SecondsFormat::Secs, true),
         ..Collected::default()
     };
-    let folders = api.files(&format!(
-        "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-        quoted(&config.meet_folder)
-    ))?;
+    let folders = api.files(
+        Corpus::User,
+        &format!(
+            "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+            quoted(&config.meet_folder)
+        ),
+    )?;
     if folders.is_empty() {
         // Nothing of this window was read, so the cursor must not move past it: a folder that
         // is missing because Drive answered thinly would otherwise cost the whole window.
@@ -491,12 +633,14 @@ fn collect_meet<C: DriveApi + ?Sized>(
     }
     for folder in &folders {
         let id = required_file_string(folder, "id")?;
-        collected.covered_parents.insert(id.to_owned());
-        let entries = api.files(&format!(
-            "'{}' in parents and {}",
-            quoted(id),
-            window_query(start, end)
-        ))?;
+        let entries = api.files(
+            Corpus::User,
+            &format!(
+                "'{}' in parents and {}",
+                quoted(id),
+                window_query(start, end)
+            ),
+        )?;
         let bounds = Bounds::read_now(request.window_end);
         for entry in &entries {
             if is_folder(entry) {
@@ -525,8 +669,10 @@ fn collect_meeting_folder<C: DriveApi + ?Sized>(
     collected: &mut Collected,
 ) -> Result<()> {
     let id = required_file_string(folder, "id")?;
-    collected.covered_parents.insert(id.to_owned());
-    let files = api.files(&format!("'{}' in parents and trashed = false", quoted(id)))?;
+    let files = api.files(
+        Corpus::User,
+        &format!("'{}' in parents and trashed = false", quoted(id)),
+    )?;
     let bounds = Bounds::read_now(request.window_end);
     for file in &files {
         if is_reference(file) {
@@ -546,18 +692,6 @@ fn is_reference(file: &Value) -> bool {
 
 fn is_folder(file: &Value) -> bool {
     file.get("mimeType").and_then(Value::as_str) == Some("application/vnd.google-apps.folder")
-}
-
-/// Whether another stream already read the folder this file sits in.
-fn has_parent_in(file: &Value, covered: &BTreeSet<String>) -> bool {
-    file.get("parents")
-        .and_then(Value::as_array)
-        .is_some_and(|parents| {
-            parents
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|parent| covered.contains(parent))
-        })
 }
 
 /// Quotes one value inside a Drive query string.

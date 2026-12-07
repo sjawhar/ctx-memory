@@ -12,7 +12,7 @@ pub(super) use crate::record::Record;
 
 pub(super) use super::super::super::content_net::ContentNet;
 pub(super) use super::super::super::{FetchRequest, SourceRef, StreamStatus, PROTOCOL_VERSION};
-pub(super) use super::super::api::{Changes, DriveApi, Permissions};
+pub(super) use super::super::api::{Changes, Corpus, DriveApi, Permissions};
 pub(super) use super::super::fetch::{MAX_CHANGED_FILES, STREAM_CHANGES, STREAM_MEET};
 pub(super) use super::super::{emit_fetch_hello, fetch_with_api, parse_config, Message};
 
@@ -26,8 +26,10 @@ pub(super) struct FakeDriveApi {
     pub(super) pages: BTreeMap<String, Changes>,
     /// Changes tokens Drive refuses.
     pub(super) refused_tokens: BTreeSet<String>,
-    /// Query substring to the files it answers with.
+    /// Query substring to the files it answers with, for the user's own corpus.
     pub(super) files: Vec<(String, Vec<Value>)>,
+    /// Shared drive id and query substring to the files that drive's corpus answers with.
+    pub(super) drive_files: Vec<(String, String, Vec<Value>)>,
     pub(super) exports: BTreeMap<String, (String, bool)>,
     /// Files Drive will not export, with the status it answers.
     pub(super) refused: BTreeMap<String, u16>,
@@ -45,30 +47,47 @@ pub(super) struct FakeDriveApi {
 }
 
 impl DriveApi for FakeDriveApi {
-    fn start_page_token(&self) -> Result<String> {
-        self.calls.borrow_mut().push("start_page_token".to_owned());
+    fn start_page_token(&self, corpus: Corpus<'_>) -> Result<String> {
+        self.calls.borrow_mut().push(match corpus {
+            Corpus::User => "start_page_token".to_owned(),
+            Corpus::Drive(drive) => format!("start_page_token drive={drive}"),
+        });
         Ok(self.start_page_token.clone())
     }
 
-    fn changes(&self, page_token: &str) -> Result<Option<Changes>> {
-        self.calls
-            .borrow_mut()
-            .push(format!("changes {page_token}"));
-        if self.refused_tokens.contains(page_token) {
+    fn changes(&self, corpus: Corpus<'_>, page_token: &str) -> Result<Option<Changes>> {
+        let key = match corpus {
+            Corpus::User => page_token.to_owned(),
+            Corpus::Drive(drive) => format!("drive={drive} {page_token}"),
+        };
+        self.calls.borrow_mut().push(format!("changes {key}"));
+        if self.refused_tokens.contains(&key) {
             return Ok(None);
         }
-        Ok(Some(
-            self.pages.get(page_token).unwrap_or(&self.changes).clone(),
-        ))
+        Ok(Some(self.pages.get(&key).unwrap_or(&self.changes).clone()))
     }
 
-    fn files(&self, query: &str) -> Result<Vec<Value>> {
-        self.calls.borrow_mut().push(format!("files {query}"));
-        Ok(self
-            .files
-            .iter()
-            .find(|(pattern, _)| query.contains(pattern.as_str()))
-            .map_or_default(|(_, files)| files.clone()))
+    fn files(&self, corpus: Corpus<'_>, query: &str) -> Result<Vec<Value>> {
+        match corpus {
+            Corpus::User => {
+                self.calls.borrow_mut().push(format!("files {query}"));
+                Ok(self
+                    .files
+                    .iter()
+                    .find(|(pattern, _)| query.contains(pattern.as_str()))
+                    .map_or_default(|(_, files)| files.clone()))
+            }
+            Corpus::Drive(drive) => {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("files drive={drive} {query}"));
+                Ok(self
+                    .drive_files
+                    .iter()
+                    .find(|(id, pattern, _)| id == drive && query.contains(pattern.as_str()))
+                    .map_or_default(|(_, _, files)| files.clone()))
+            }
+        }
     }
 
     fn export(&self, id: &str, mime: &str, limit: usize) -> Result<Text> {

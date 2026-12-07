@@ -16,7 +16,7 @@ use crate::context::Context;
 use crate::output::printable;
 use crate::pointer::Pointer;
 use crate::source;
-use crate::source::slack::{slack_schemes, Mentions};
+use crate::source::slack::Mentions;
 use crate::store::Store;
 use crate::tree::{Doc, Tree};
 
@@ -74,7 +74,7 @@ pub struct Verification {
 pub fn resolve(context: &Context, pointers: &[String], thread: bool) -> Result<Vec<Resolved>> {
     let schemes = source::configured_schemes(&context.config.sources)?;
     let store = Store::load(context.data()?, context.state()?)?;
-    let mentions = Mentions::new(&store, slack_schemes(&context.config.sources)?);
+    let mentions = Mentions::new(&store, &context.config.sources)?;
     let lookup = Lookup {
         context,
         store: &store,
@@ -154,7 +154,7 @@ pub fn verify(
 pub fn verify_documents(context: &Context, documents: &[&Doc], live: bool) -> Result<Verification> {
     let schemes = source::configured_schemes(&context.config.sources)?;
     let store = Store::load(context.data()?, context.state()?)?;
-    let mentions = Mentions::new(&store, slack_schemes(&context.config.sources)?);
+    let mentions = Mentions::new(&store, &context.config.sources)?;
     let mut verification = Verification::default();
     let lookup = Lookup {
         context,
