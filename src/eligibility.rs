@@ -629,18 +629,19 @@ fn notification_verdict(people: &People, team_request: &Regex, record: &Record) 
     let sender = header(&record.raw, "X-GitHub-Sender").map(str::trim);
     let author_kind = people.kind(sender, None);
     let by_person = author_kind == AuthorKind::Person;
+    let review_requested = lists("review_requested");
     let verdict = |reason| Verdict::new(reason, author_kind);
     if lists("mention") {
         verdict(Reason::NamesPerson)
     } else if lists("assign") {
         verdict(Reason::Assigned)
-    } else if lists("review_requested") && by_person && !team_request.is_match(&record.text) {
+    } else if review_requested && by_person && !team_request.is_match(&record.text) {
         verdict(Reason::ReviewRequestByName)
     } else if (lists("author") || lists("comment")) && by_person {
         verdict(Reason::PersonOnOwnThread)
     } else if people.names_person(&record.text) {
         verdict(Reason::NamesPerson)
-    } else if lists("review_requested") {
+    } else if review_requested {
         verdict(Reason::ReviewRequestNotEligible)
     } else {
         verdict(Reason::NotificationNotForPerson)
