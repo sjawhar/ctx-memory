@@ -134,8 +134,6 @@ pub enum Reason {
     Assigned,
     ReviewRequestByName,
     ReviewRequestReady,
-    /// GitHub's notification mail of a person's comment, review or close on a thread the
-    /// person opened or commented in: a reply that can wait on the person.
     PersonOnOwnThread,
     Commit,
     Agent,
