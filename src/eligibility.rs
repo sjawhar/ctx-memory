@@ -502,8 +502,10 @@ impl People {
                 Ok(pattern.to_lowercase())
             })
             .collect::<Result<Vec<_>>>()?;
+        // GitHub's logins are ASCII, so the login matches without regard to ASCII case alone
+        // (`-u`): Unicode folding would read `ſ` as `s`. Any character outside ASCII bounds it.
         let mention = Regex::new(&format!(
-            "(?i)(?:^|[^a-z0-9_.-])@{}(?:[^a-z0-9-]|$)",
+            "(?:^|[^a-zA-Z0-9_.-])@(?i-u:{})(?:[^a-zA-Z0-9-]|$)",
             regex::escape(&person)
         ))
         .context("building the person's mention pattern")?;
@@ -551,7 +553,7 @@ impl People {
     }
 
     /// Whether `text` names the person as `@login`, a whole login and not part of a longer
-    /// one or of an address.
+    /// one or of an address, without regard to ASCII case.
     #[must_use]
     pub fn names_person(&self, text: &str) -> bool {
         self.mention.is_match(text)

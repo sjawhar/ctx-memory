@@ -201,6 +201,35 @@ fn a_kept_notification_mail_no_person_sent_must_name_the_person() -> Result<()> 
     Ok(())
 }
 
+/// The rule's mention pattern and the check's second reading of it agree, and both fold case in
+/// ASCII alone, as GitHub's logins are ASCII: `ſ` (U+017F) is not `s`, and a character outside
+/// ASCII is no part of a login, so it bounds a mention.
+#[test]
+fn the_rule_and_the_check_read_a_mention_alike() -> Result<()> {
+    let people = people()?;
+    let wrong: Vec<String> = [
+        ("@example-person, please", true),
+        ("@EXAMPLE-PERSON please look", true),
+        ("@example-perſon please look", false),
+        ("x@example-person.com", false),
+        ("@example-person-agent", false),
+        ("ſ@example-person", true),
+        ("@example-personſ", true),
+        ("@example-person\u{212A}", true),
+    ]
+    .into_iter()
+    .filter_map(|(text, names)| {
+        let read = (
+            people.names_person(text),
+            mentions_person(text, people.person()),
+        );
+        (read != (names, names)).then(|| format!("{text:?}: (rule, check) {read:?}, want {names}"))
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
 /// A dropped GitHub notification mail whose text names the person is reported, whoever sent
 /// it.
 #[test]

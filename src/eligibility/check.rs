@@ -116,12 +116,12 @@ impl CheckReport {
 }
 
 /// Whether `text` names `person` as `@login`: an occurrence no `[a-z0-9_.-]` stands before and
-/// no `[a-z0-9-]` follows, compared without case. A second reading of the rule's own pattern, so
-/// a fault in that pattern shows here.
+/// no `[a-z0-9-]` follows, compared without regard to ASCII case alone, as GitHub's logins are
+/// ASCII. A second reading of the rule's own pattern, so a fault in that pattern shows here.
 #[must_use]
 pub fn mentions_person(text: &str, person: &str) -> bool {
-    let text = text.to_lowercase();
-    let needle = format!("@{}", person.to_lowercase());
+    let text = text.to_ascii_lowercase();
+    let needle = format!("@{}", person.to_ascii_lowercase());
     text.match_indices(&needle).any(|(start, _)| {
         let before = text.get(..start).and_then(|head| head.chars().next_back());
         let after = text
