@@ -10,6 +10,9 @@ mod readiness;
 #[path = "eligibility_check/real_fill.rs"]
 mod real_fill;
 
+#[path = "eligibility_check/repeats.rs"]
+mod repeats;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,18 +146,69 @@ impl Fixture {
         Ok(path)
     }
 
+    /// The file `name` of the share's window.
+    fn window_file(&self, name: &str) -> PathBuf {
+        self.path("share/windows").join(WINDOW).join(name)
+    }
+
+    /// Rewrites the window's `records.jsonl` with `edit`, which gets its lines as JSON.
+    fn edit_records(&self, edit: impl FnOnce(&mut Vec<Value>) -> Result<()>) -> Result<()> {
+        let path = self.window_file("records.jsonl");
+        let mut records = fs::read_to_string(&path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<Value>, _>>()?;
+        edit(&mut records)?;
+        let text = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, text + "\n")?;
+        Ok(())
+    }
+
+    /// Rewrites the new messages of the window's `delta.json` with `edit`, which gets them as
+    /// JSON.
+    fn edit_messages(&self, edit: impl FnOnce(&mut Vec<Value>) -> Result<()>) -> Result<()> {
+        let path = self.window_file("delta.json");
+        let mut delta: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        edit(
+            delta
+                .get_mut("new_messages")
+                .and_then(Value::as_array_mut)
+                .context("the delta's messages")?,
+        )?;
+        fs::write(&path, delta.to_string())?;
+        Ok(())
+    }
+
+    /// `ctx` and `arguments` on the share itself.
+    fn ctx(&self, arguments: &[&str]) -> Result<Output> {
+        self.ctx_command()
+            .args(arguments)
+            .output()
+            .context("running ctx")
+    }
+
     /// `ctx eligible --from WINDOW --check` and `arguments` on the share itself.
     fn check(&self, arguments: &[&str]) -> Result<Output> {
-        Command::new(env!("CARGO_BIN_EXE_ctx"))
-            .arg("--memory")
-            .arg(self.path("tree"))
+        self.ctx_command()
             .args(["eligible", "--from", WINDOW, "--check"])
             .args(arguments)
-            .env("CTX_DATA_DIR", self.path("share"))
-            .env("CTX_STATE_DIR", self.path("state"))
-            .env_remove("CTX_EXCLUDE")
             .output()
             .context("running ctx eligible --check")
+    }
+
+    fn ctx_command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
+        command
+            .arg("--memory")
+            .arg(self.path("tree"))
+            .env("CTX_DATA_DIR", self.path("share"))
+            .env("CTX_STATE_DIR", self.path("state"))
+            .env_remove("CTX_EXCLUDE");
+        command
     }
 
     /// `scripts/eligibility-check` on the share, with `CTX_BIN` and `arguments` after the
@@ -202,6 +256,21 @@ fn config() -> &'static str {
 
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Whether `record`, a line of the window's `records.jsonl`, is the record of `pointer`.
+fn is_record_of(record: &Value, pointer: &str) -> bool {
+    record.pointer("/record/pointer").and_then(Value::as_str) == Some(pointer)
+}
+
+/// `record` as a context record: one a fetch wrote for a reply's sake, which is no new message.
+fn as_context(record: &mut Value) -> Result<()> {
+    record
+        .get_mut("record")
+        .and_then(Value::as_object_mut)
+        .context("a record line")?
+        .insert("context".to_owned(), json!(true));
+    Ok(())
 }
 
 /// A stand-in for `ctx` that logs each call's arguments to `log`, answers `fetch` with
@@ -340,10 +409,7 @@ fn check_flags_keep_the_command_local() -> Result<()> {
 #[test]
 fn the_driver_links_windows_and_leaves_the_share_unchanged() -> Result<()> {
     let fixture = Fixture::new("driver-links", true)?;
-    let records = fixture
-        .path("share/windows")
-        .join(WINDOW)
-        .join("records.jsonl");
+    let records = fixture.window_file("records.jsonl");
     let before = std::fs::read(&records)?;
     let output = fixture.driver(Path::new(env!("CARGO_BIN_EXE_ctx")), &["--no-fill"], None)?;
     let printed = stdout(&output);
@@ -643,83 +709,149 @@ fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
     Ok(())
 }
 
+/// A person's comment the deployment excludes, the oldest message of the window that
+/// [`context_window`] plants.
+const EXCLUDED_COMMENT: &str = "github:example-org/private#1/comment/21";
+
+/// Plants in the fixture's window what `ctx context` must leave out: a bot's comment the rule
+/// drops (OPS-13), a context record (OPS-10), an older own version (OPS-98) and a context copy
+/// (OPS-99) of the person's comment, whose own line says OPS-11, and [`EXCLUDED_COMMENT`]
+/// (OPS-21), which the delta lists first. The bot's comment that names the person (OPS-44) is
+/// first in `records.jsonl`, though pending lists it after the person's.
+fn context_window(fixture: &Fixture) -> Result<()> {
+    let named_bot = "github:example-org/tasks#7/comment/12";
+    fixture.edit_records(|records| {
+        for (pointer, text) in [
+            (PERSON_COMMENT, "looks fine, see OPS-11"),
+            (named_bot, "@example-person please take a look at OPS-44"),
+            (PLAIN_BOT_COMMENT, "lint passed for OPS-13"),
+        ] {
+            *records
+                .iter_mut()
+                .find(|record| is_record_of(record, pointer))
+                .and_then(|record| record.pointer_mut("/record/text"))
+                .context("the record's text")? = json!(text);
+        }
+        // The person's comment as it read before an edit, and as a context copy, both before
+        // the line that stands for it.
+        let at = records
+            .iter()
+            .position(|record| is_record_of(record, PERSON_COMMENT))
+            .context("the person's record")?;
+        let mut older = records.get(at).cloned().context("the person's record")?;
+        *older
+            .pointer_mut("/record/text")
+            .context("the record's text")? = json!("see OPS-98");
+        let mut copy = older.clone();
+        *copy.pointer_mut("/record/text").context("the record's text")? = json!("see OPS-99");
+        as_context(&mut copy)?;
+        records.insert(at, copy);
+        records.insert(at, older);
+        let bot = records
+            .iter()
+            .position(|record| is_record_of(record, named_bot))
+            .context("the bot's record")?;
+        let moved = records.remove(bot);
+        records.insert(0, moved);
+        records.push(json!({"source": "github", "record": {
+            "pointer": "github:example-org/tasks#7/comment/10", "stream": "github:example-org/tasks",
+            "ts": "2026-10-25T10:00:00Z", "label": "comment", "author": "ada",
+            "text": "the parent names OPS-10", "context": true, "raw": {"author_type": "User"}}}));
+        records.push(json!({"source": "github", "record": {
+            "pointer": EXCLUDED_COMMENT, "stream": "github:example-org/private",
+            "ts": "2026-10-25T10:59:00Z", "label": "comment", "author": "ada",
+            "text": "see OPS-21", "raw": {"author_type": "User"}}}));
+        Ok(())
+    })?;
+    fixture.edit_messages(|messages| {
+        messages.push(json!({"pointer": EXCLUDED_COMMENT, "label": "comment",
+            "ts": "2026-10-25T10:59:00Z", "author": "ada", "is_reply": false, "thread": null,
+            "excerpt": "see OPS-21", "matches": []}));
+        Ok(())
+    })
+}
+
+/// `ctx context` sends the context source the subjects of the messages `ctx pending` lists of a
+/// window, under the rule and the exclusion as pending applies them, whether or not the window
+/// is worked in pages, in pending's order, each message by the record that stands for it. A key
+/// in a message the rule drops, in a context record, in an older own version of a listed
+/// message or in a context copy of one, or in a message the deployment excludes, through
+/// `ingest.exclude` or `CTX_EXCLUDE`, is never sent ([`context_window`]). Control: the keys in
+/// the person's comment and in the bot's comment that names the person, which pending lists,
+/// are, in that order, and with pages of one message the first page names the person's alone.
 #[test]
-fn a_delta_pointer_without_a_record_is_unknown_and_pending_refuses_it() -> Result<()> {
-    let fixture = Fixture::new("missing-record", true)?;
-    let path = fixture
-        .path("share/windows")
-        .join(WINDOW)
-        .join("records.jsonl");
-    let records = std::fs::read_to_string(&path)?;
-    std::fs::write(
-        &path,
-        records
-            .lines()
-            .filter(|line| !line.contains(PERSON_COMMENT))
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n",
-    )?;
-    let command = |args: &[&str]| -> Result<Output> {
-        Ok(Command::new(env!("CARGO_BIN_EXE_ctx"))
-            .arg("--memory")
-            .arg(fixture.path("tree"))
-            .args(args)
-            .env("CTX_DATA_DIR", fixture.path("share"))
-            .env("CTX_STATE_DIR", fixture.path("state"))
-            .env_remove("CTX_EXCLUDE")
-            .output()?)
-    };
-    let rows = command(&["--json", "eligible", "--window", WINDOW])?;
-    let answer: Value = serde_json::from_slice(&rows.stdout)?;
-    let missing = answer
-        .pointer("/data/windows/0/messages")
-        .and_then(Value::as_array)
-        .context("eligible rows")?
-        .iter()
-        .find(|row| row["pointer"] == PERSON_COMMENT)
-        .context("missing pointer row")?;
-    assert_eq!(missing["verdict"], "unknown");
-    assert_eq!(missing["reason"], "missing-record");
-    let checked = fixture.check(&[])?;
-    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
-    assert!(
-        stdout(&checked).starts_with("UNKNOWN:"),
-        "{}",
-        stdout(&checked)
-    );
-    let pending = command(&["pending"])?;
-    assert!(!pending.status.success(), "{}", stdout(&pending));
-    assert!(
-        format!(
-            "{}{}",
-            stdout(&pending),
-            String::from_utf8_lossy(&pending.stderr)
-        )
-        .contains(PERSON_COMMENT),
-        "{pending:?}"
-    );
+fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result<()> {
+    let exclude = "github:example-org/private#*";
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for paged in [false, true] {
+        for by_environment in [false, true] {
+            let fixture = Fixture::new("context-subjects", false)?;
+            let request = fixture.path("context-request.json");
+            let stub = fixture.path("context-stub");
+            support::write_executable(
+                &stub,
+                &format!(
+                    "#!/bin/sh\ncat > '{}'\nprintf '%s' '{{\"items\":[]}}'\n",
+                    request.display()
+                ),
+            )?;
+            let page = if paged { "page_messages = 1\n" } else { "" };
+            let exclusion = if by_environment {
+                String::new()
+            } else {
+                format!("exclude = ['{exclude}']\n")
+            };
+            let ingest = format!("\n[ingest]\n{page}{exclusion}");
+            let source = format!(
+                "\n[context_source]\ncommand = ['{}']\ncallers = ['cycle@example.com']\nkey_pattern = 'OPS-[0-9]+'\n",
+                stub.display()
+            );
+            fs::write(
+                fixture.path("tree/ctx.toml"),
+                format!("{}{ingest}{source}", config()),
+            )?;
+            context_window(&fixture)?;
+            let mut command = fixture.ctx_command();
+            if by_environment {
+                command.env("CTX_EXCLUDE", exclude);
+            }
+            let output = command
+                .args(["--json", "context", WINDOW])
+                .output()
+                .context("running ctx context")?;
+
+            assert!(output.status.success(), "{output:?}");
+            let sent: Value = serde_json::from_str(&fs::read_to_string(&request)?)?;
+            // (paged, excluded through the environment, subjects sent)
+            observed.push((
+                paged,
+                by_environment,
+                sent.get("subjects").cloned().unwrap_or_default(),
+            ));
+            let subjects = if paged {
+                json!(["OPS-11"])
+            } else {
+                json!(["OPS-11", "OPS-44"])
+            };
+            expected.push((paged, by_environment, subjects));
+        }
+    }
+    assert_eq!(observed, expected);
     Ok(())
 }
 
 #[test]
 fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> Result<()> {
     let fixture = Fixture::new("delta-write-filter", false)?;
-    let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
-        .arg("--memory")
-        .arg(fixture.path("tree"))
-        .args([
-            "--json",
-            "--content-net",
-            "delta",
-            "--window",
-            WINDOW,
-            "--write",
-        ])
-        .env("CTX_DATA_DIR", fixture.path("share"))
-        .env("CTX_STATE_DIR", fixture.path("state"))
-        .env_remove("CTX_EXCLUDE")
-        .output()?;
+    let output = fixture.ctx(&[
+        "--json",
+        "--content-net",
+        "delta",
+        "--window",
+        WINDOW,
+        "--write",
+    ])?;
     assert!(output.status.success(), "{output:?}");
     let answer: Value = serde_json::from_slice(&output.stdout)?;
     let printed = answer
@@ -730,12 +862,7 @@ fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> R
     assert!(printed
         .iter()
         .all(|message| message["pointer"] != PLAIN_BOT_COMMENT));
-    let stored: Value = serde_json::from_slice(&std::fs::read(
-        fixture
-            .path("share/windows")
-            .join(WINDOW)
-            .join("delta.json"),
-    )?)?;
+    let stored: Value = serde_json::from_slice(&std::fs::read(fixture.window_file("delta.json"))?)?;
     assert_eq!(
         stored
             .get("new_messages")

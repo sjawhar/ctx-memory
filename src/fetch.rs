@@ -31,6 +31,7 @@ use crate::store::{self, Store};
 use crate::windows::{
     self, Manifest, SourceManifest, SourcedRecord, Status, StreamManifest, Window,
 };
+use window_records::{eligible_records, window_records, WindowRecords};
 
 /// Parameters controlling one fetch execution.
 #[derive(Clone, Debug)]
@@ -771,10 +772,20 @@ fn collect_source_result(
         ));
     }
     let held = index.unchanged(&fetched)?;
-    let (records, repeated) = window_records(&fetched, &held);
+    let WindowRecords {
+        records,
+        repeated,
+        copies,
+    } = window_records(&fetched, &held)?;
     for (stream, count) in repeated {
         collected.warnings.push(format!(
             "source {} stream {stream}: {count} message(s) were delivered again unchanged since an earlier window and are not new",
+            spec.id
+        ));
+    }
+    for (stream, count) in copies {
+        collected.warnings.push(format!(
+            "source {} stream {stream}: {count} record(s) repeated a version of a message the source sent more than once in this fetch and are not written again",
             spec.id
         ));
     }
@@ -815,39 +826,6 @@ fn collect_source_result(
             record,
         }));
     Ok(())
-}
-
-/// The records of `fetched` that go into the window, and how many of each stream's were left
-/// out because the store already held them (`held`, in `fetched`'s order).
-///
-/// A message whose newest delivered version is this one was handed to the agent by an earlier
-/// window, so it is not new: a source that reads a stretch of its feed again — a cursor held
-/// after a stopped run, a listing restarted from its top — must not hand the agent the same
-/// messages as new in every window. Such a message stays in the window, as context and not as
-/// a new message, only when a new message of this fetch replies to it, so the reply keeps the
-/// text it answers; otherwise it is left out. A changed message has a new version and is new
-/// again. A record the source itself sent as context is kept as it is.
-fn window_records(fetched: &[Record], held: &[bool]) -> (Vec<Record>, BTreeMap<String, usize>) {
-    let answered = fetched
-        .iter()
-        .zip(held)
-        .filter(|(record, held)| !**held && !record.context)
-        .filter_map(|(record, _)| record.thread.as_deref())
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut repeated = BTreeMap::<String, usize>::new();
-    let mut records = Vec::with_capacity(fetched.len());
-    for (record, held) in fetched.iter().zip(held) {
-        if !*held || record.context {
-            records.push(record.clone());
-        } else if answered.contains(record.pointer.as_str()) {
-            let mut context = record.clone();
-            context.context = true;
-            records.push(context);
-        } else {
-            *repeated.entry(record.stream.clone()).or_default() += 1;
-        }
-    }
-    (records, repeated)
 }
 
 fn stream_manifest<'r>(
@@ -908,18 +886,7 @@ impl SourceRun {
     }
 }
 
-/// The records of `records` the eligibility rule keeps, a source's context records kept as they
-/// are, and how many it refused.
-fn eligible_records(records: Vec<Record>, eligibility: &Eligibility) -> (Vec<Record>, usize) {
-    let before = records.len();
-    let kept: Vec<Record> = records
-        .into_iter()
-        .filter(|record| record.context || eligibility.admits(record))
-        .collect();
-    let refused = before - kept.len();
-    (kept, refused)
-}
-
 mod seed;
 #[cfg(test)]
 mod tests;
+mod window_records;

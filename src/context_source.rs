@@ -5,8 +5,9 @@
 //! input, `{"window": <id>, "subjects": [<subject>…]}`, and answers on standard output with
 //! `{"items": [{"ref", "title", "status", "updated_at", "links"}…], "unavailable": <reason>}`.
 //! A subject is a key the configured pattern matches or a web address under a configured
-//! prefix. A window uses its listed messages and every open record's `tracked_by`; a thread
-//! or record uses only its own messages and citations.
+//! prefix. A window uses the messages `ctx pending` lists of it, each by the record that stands
+//! for it (of a window worked in pages, the page `ctx pending` lists), and every open record's
+//! `tracked_by`; a thread or record uses only its own messages and citations.
 //!
 //! What it answers reaches an agent that reads text outside parties wrote, so every field is
 //! cut and cleaned here, whatever the program did: control characters go, a title is at most

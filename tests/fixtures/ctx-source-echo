@@ -76,7 +76,13 @@ for stream in $(printf '%s' "$streams" | tr ',' ' ' | tr -d '"'); do
     if [ "${ECHO_BAD_SCHEME-}" = "1" ]; then
         pointer_scheme=other
     fi
-    printf '{"type":"record","pointer":"%s:%s/record","stream":"%s","ts":"%s","text":"echo %s%s"%s,"raw":null}\n' "$pointer_scheme" "$stream" "$stream" "$record_time" "$stream" "$text_suffix" "$context_field"
+    record=$(printf '{"type":"record","pointer":"%s:%s/record","stream":"%s","ts":"%s","text":"echo %s%s"%s,"raw":null}' "$pointer_scheme" "$stream" "$stream" "$record_time" "$stream" "$text_suffix" "$context_field")
+    printf '%s\n' "$record"
+    # With ECHO_TWICE naming a stream, the source sends that stream's record a second time, as
+    # a source that read one message twice in a fetch does.
+    if [ "${ECHO_TWICE-}" = "$stream" ]; then
+        printf '%s\n' "$record"
+    fi
     # With ECHO_THREAD_STATE the source behaves like Slack: a reply whose parent is older than
     # the window is reachable only through the file the previous fetch left in state_dir.
     if [ "${ECHO_THREAD_STATE-}" = "1" ]; then

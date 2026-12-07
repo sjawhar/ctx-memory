@@ -1,7 +1,7 @@
 //! What a context read asks about: the subjects of a window, thread or record, found in the
 //! stored messages and records it names, in the order they are found and within their limits.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context as _, Result};
 use regex::Regex;
@@ -13,14 +13,13 @@ use super::{
 use crate::config::ContextSourceConfig;
 use crate::delta::cited_pointers;
 use crate::eligibility::Eligibility;
-use crate::exclude::Exclusion;
 use crate::pointer::Schemes;
 use crate::redact::one_line;
 use crate::store::Store;
 use crate::thread::{self, Citing};
 use crate::tree::Doc;
 use crate::tree::Tree;
-use crate::windows::{Window, WindowId};
+use crate::windows::{self, Window, WindowId};
 
 /// Reads what asking for `scope`'s context needs, while the tree is held, so the program
 /// itself runs without it. At most `limits.max_subjects` subjects are kept. A window names the
@@ -58,11 +57,12 @@ fn prepare_window(
     let dir = context.data()?.windows().join(id.as_str());
     let window = Window::open(dir)
         .map_err(|_| Refused::Missing(format!("window {id} does not exist or is incomplete")))?;
-    let exclusion = Exclusion::configured(&context.config)?;
-    // A window worked in pages has the context of the page an answer lists now, so a cycle on a
-    // later page is not handed what the window's first page named.
-    let page = crate::marker::page_pointers(context, &window)?;
-    let mut subjects = subjects(&config, &window, &context.tree, &exclusion, page.as_ref())?;
+    // The context is of the messages an answer lists of the window now: what the eligibility
+    // rule and the deployment leave of it, and of a window worked in pages, the page it lists,
+    // so a cycle on a later page is not handed what the window's first page named. The
+    // subjects come in the answer's order, so the cap keeps those of its oldest messages.
+    let listed = crate::marker::listed_pointers(context, &window)?;
+    let mut subjects = subjects(&config, &window, &context.tree, &listed)?;
     subjects.truncate(limits.max_subjects);
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
     Ok(Some(Prepared {
@@ -220,9 +220,14 @@ pub fn github_link(pointer: &str) -> Option<String> {
 }
 
 /// The subjects of one window: what the key pattern matches and the web addresses under a link
-/// prefix, in the window's messages (less those the deployment excludes, and, when `only` names
-/// the messages of the page an answer lists, less every other) and then in the `tracked_by` of
-/// every open record, each once, at most [`MAX_SUBJECTS`].
+/// prefix, in the messages `listed` names, the messages an answer lists of the window, and then
+/// in the `tracked_by` of every open record, each once, at most [`MAX_SUBJECTS`].
+///
+/// Each message is read in the record that stands for it, its newest own record
+/// ([`windows::standing`]), which the delta lists and the eligibility rule judges: an older
+/// version of it and a context copy are not read. The subjects come out in `listed`'s order,
+/// the answer's oldest message first, then those of the open records, so a caller that keeps
+/// only the first of them keeps those of the oldest messages listed.
 ///
 /// # Errors
 ///
@@ -232,8 +237,7 @@ pub fn subjects(
     config: &ContextSourceConfig,
     window: &Window,
     tree: &Tree,
-    exclusion: &Exclusion,
-    only: Option<&BTreeSet<String>>,
+    listed: &[String],
 ) -> Result<Vec<String>> {
     let pattern = config
         .key_pattern
@@ -241,14 +245,14 @@ pub fn subjects(
         .map(Regex::new)
         .transpose()
         .context("key_pattern")?;
+    let records = window.records()?;
+    let standing = windows::standing(&records);
     let mut found = Found::default();
-    for sourced in window.records()? {
+    for sourced in listed
+        .iter()
+        .filter_map(|pointer| standing.get(pointer.as_str()))
+    {
         let record = &sourced.record;
-        if exclusion.matches(&record.pointer)
-            || only.is_some_and(|only| !only.contains(&record.pointer))
-        {
-            continue;
-        }
         for text in [
             Some(record.text.as_str()),
             record.title.as_deref(),

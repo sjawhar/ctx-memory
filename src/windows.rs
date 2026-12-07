@@ -1,5 +1,6 @@
 //! Completed fetch-window storage and lookup.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead as _, BufReader};
@@ -222,6 +223,42 @@ impl Status {
 pub struct SourcedRecord {
     pub source: String,
     pub record: Record,
+}
+
+/// Whether `later`, a record a window holds after `earlier`, a record of the same message,
+/// stands for that message instead of it ([`standing`]).
+///
+/// A window's records are in the order the fetch received them, so a later record of a message
+/// is its newer version: a store that reads the window adds the versions it lacks in that order
+/// ([`crate::store::Store::versions`]), and the fetch index notes the last own record of a
+/// message as the version the window delivered. A message's own record stands over any context
+/// record of it, whatever their order, and a context record stands only for a message the
+/// window holds no own record of.
+#[must_use]
+pub fn supersedes(later: &Record, earlier: &Record) -> bool {
+    !later.context || earlier.context
+}
+
+/// The record that stands for each message of `records`, a window's records in its order, by
+/// pointer: the newest of its own records, or the newest of its context records when it has
+/// none ([`supersedes`]). The delta lists that record, and the eligibility rule and
+/// `ctx eligible` judge it.
+#[must_use]
+pub fn standing(records: &[SourcedRecord]) -> BTreeMap<&str, &SourcedRecord> {
+    let mut standing = BTreeMap::new();
+    for sourced in records {
+        match standing.entry(sourced.record.pointer.as_str()) {
+            Entry::Vacant(slot) => {
+                slot.insert(sourced);
+            }
+            Entry::Occupied(mut slot) => {
+                if supersedes(&sourced.record, &slot.get().record) {
+                    slot.insert(sourced);
+                }
+            }
+        }
+    }
+    standing
 }
 
 /// Persisted details of one completed fetch window.
