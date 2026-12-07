@@ -140,10 +140,10 @@ fn eligible_records_drops_what_the_rule_refuses_and_counts_it() -> Result<()> {
     Ok(())
 }
 
-/// A source that sends one version of a message twice in one fetch, as GitHub's feed can make
-/// the GitHub source do, has it written to the window once, and its new copy is kept over a
-/// context copy of the same version. Control: a second version of a message, an edit, is
-/// written as well.
+/// A source that sends one version of a message twice in one fetch, as the GitHub source did
+/// when its feed listed an issue twice, has it written to the window once, and its new copy is
+/// kept over a context copy of the same version. Control: a second version of a message, an
+/// edit, is written as well.
 #[test]
 fn window_records_writes_each_version_of_a_message_once() -> Result<()> {
     let comment = record(

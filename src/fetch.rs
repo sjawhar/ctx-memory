@@ -826,13 +826,14 @@ fn collect_source_result(
 /// messages as new in every window. Such a message stays in the window, as context and not as
 /// a new message, only when a new message of this fetch replies to it, so the reply keeps the
 /// text it answers; otherwise it is left out. A changed message has a new version and is new
-/// again. A record the source itself sent as context is kept as it is.
+/// again. A record the source itself sent as context is kept as it is, held or not.
 ///
 /// Each version of a message is written once ([`extra_copies`]).
 ///
 /// # Errors
 ///
-/// Returns an error when the version of a message written more than once cannot be serialized.
+/// Returns an error when the version of a message the window would hold more than once cannot
+/// be serialized.
 fn window_records(
     fetched: &[Record],
     held: &[bool],

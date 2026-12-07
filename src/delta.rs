@@ -213,7 +213,7 @@ impl Delta {
     /// comments of an issue its feed listed twice, wrote both copies, and every reader of a
     /// window counts its messages by pointer: the pages `ctx pending` cuts, the marker, the
     /// eligibility rule and `ctx eligible` alike. The last entry is the newer version, when the
-    /// copies differ: [`compute`] lists a window's arrivals by time and, at one time, in the
+    /// copies differ: [`compute`] listed a message's copies by time and, at one time, in the
     /// order the window holds them, and a later record of a message is its newer version
     /// ([`windows::supersedes`]).
     fn once_each(&mut self) {

@@ -229,11 +229,11 @@ pub struct SourcedRecord {
 /// stands for that message instead of it ([`standing`]).
 ///
 /// A window's records are in the order the fetch received them, so a later record of a message
-/// is its newer version: the order the store keeps a message's versions in
-/// ([`crate::store::Store::versions`]), whose newest is the one `ctx resolve` answers, and the
-/// order in which the fetch index notes the version a window delivered. A message's own record
-/// stands over any context record of it, whatever their order, and a context record stands
-/// only for a message the window holds no own record of.
+/// is its newer version: a store that reads the window adds the versions it lacks in that order
+/// ([`crate::store::Store::versions`]), and the fetch index notes the last own record of a
+/// message as the version the window delivered. A message's own record stands over any context
+/// record of it, whatever their order, and a context record stands only for a message the
+/// window holds no own record of.
 #[must_use]
 pub fn supersedes(later: &Record, earlier: &Record) -> bool {
     !later.context || earlier.context

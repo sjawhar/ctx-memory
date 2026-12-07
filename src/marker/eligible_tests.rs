@@ -315,9 +315,9 @@ fn open_flag_replies_obey_the_rule_and_empty_flags_disappear() -> Result<()> {
     Ok(())
 }
 
-/// A message a fetch stored twice in one window is one new message of the window, and its reply
-/// under the open record it matched, which that fetch's delta named twice too, is one reply.
-/// Control: the window's `delta.json` still names both.
+/// A message a window's delta lists twice is one new message of the window, and its reply
+/// under the open record it matched, which that delta names twice too, is one reply. Control:
+/// the window's `delta.json` still names both.
 #[test]
 fn a_message_the_delta_lists_twice_is_one_message_with_one_reply() -> Result<()> {
     let root = scratch()?;
