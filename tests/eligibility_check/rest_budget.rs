@@ -296,8 +296,10 @@ impl Scenario {
             "CTX_SECRET_GITHUB_APP",
             "CTX_CREDENTIAL_GITHUB_APP_FILE",
             "CTX_SECRET_GITHUB_TOKENS",
-            "CTX_GITHUB_EXCLUDE_REPOSITORY_IDS",
         ] {
+            command.env_remove(name);
+        }
+        for name in ctx_memory::source::EXCLUSION_VARIABLES {
             command.env_remove(name);
         }
     }
