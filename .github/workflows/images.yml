@@ -177,11 +177,13 @@ jobs:
             exit 1
           fi
           # Past the provider file, run-cycle.sh checks its library (each file RUNNER_LIBRARY names,
-          # closed to the session's user), the share and the session's user, and only then waits for
-          # the server, so the run above sees none of them. This run gives the image this checkout's
-          # example provider file, installed as root, as a deployment's own: a whole image reaches
-          # the wait for the server, which with no network cannot answer, and says so; an image
-          # whose library is missing or open to the session's user is refused before it.
+          # closed to the session's user) and that it runs as root with the session's user present,
+          # and only then waits for the server. The share, HOME and omp's directories are checked
+          # after the wait, which neither run reaches. The run above sees none of these checks. This
+          # run gives the image this checkout's example provider file, installed as root, as a
+          # deployment's own: a whole image reaches the wait for the server, which with no network
+          # cannot answer, and says so; an image whose library is missing or open to the session's
+          # user is refused before it.
           name="smoke-$IMAGE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker run -d --name "$name" --network none \
             -v "$PWD/runner/models.example.yml:/smoke/models.yml:ro" \
