@@ -284,7 +284,7 @@ pub fn subjects(
     config: &ContextSourceConfig,
     window: &Window,
     tree: &Tree,
-    listed: &BTreeSet<String>,
+    listed: &[String],
 ) -> Result<Vec<String>> {
     let pattern = config
         .key_pattern
@@ -292,10 +292,11 @@ pub fn subjects(
         .map(Regex::new)
         .transpose()
         .context("key_pattern")?;
+    let listed: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
     let mut found = Found::default();
     for sourced in window.records()? {
         let record = &sourced.record;
-        if !listed.contains(&record.pointer) {
+        if !listed.contains(record.pointer.as_str()) {
             continue;
         }
         for text in [
