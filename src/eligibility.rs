@@ -42,6 +42,10 @@ pub const DROPPED_CACHE_WINDOWS: usize = 1024;
 /// What GitHub's mail says when a review is asked of a team rather than of the person.
 const TEAM_REQUEST: &str = r"(?i)requested review from @[a-z0-9-]+/[a-z0-9._-]+";
 
+/// What GitHub's mail says when a review is asked of the person by name: "@ada requested your
+/// review on: example-org/tasks#58 ...".
+const REVIEW_REQUEST_BY_NAME: &str = "requested your review";
+
 /// [`TEAM_REQUEST`], compiled once; [`Eligibility::configured`] refuses a rule it cannot build.
 static TEAM_REQUEST_SHAPE: LazyLock<Result<Regex, regex::Error>> =
     LazyLock::new(|| Regex::new(TEAM_REQUEST));
@@ -607,14 +611,16 @@ fn github_verdict(people: &People, record: &Record) -> Verdict {
     }
 }
 
-/// The verdict on a mail: GitHub's notification mail by why GitHub sent it, other mail not
-/// ruled. `X-GitHub-Reason` may list several reasons, separated by `;` (`mention; comment;
-/// author`). The first of these rules that the mail meets decides: it lists `mention`; it lists
-/// `assign`; it lists `review_requested`, a person sent it, and `team_request` does not match
-/// its text (that request asks a team, not the person); it lists `author` (a thread the person
-/// opened) or `comment` (one the person commented in) and a person sent it; its text names the
-/// person. A review request that none of these keeps is not eligible; other mail is not for the
-/// person.
+/// The verdict on a mail: GitHub's notification mail by who sent it and what it says, other
+/// mail not ruled. `X-GitHub-Reason` lists the reasons the whole thread involves the person
+/// for, separated by `;` (a `,` is read the same way), not why GitHub sent this one mail: it
+/// says only that the person is in the thread. Text that names the person keeps the mail,
+/// whoever sent it. Otherwise a bot's, an agent's or an unknown sender's mail is dropped, a
+/// review request being the GitHub source's to decide. A person's mail is dropped when
+/// `team_request` matches its text (that request asks a team, not the person), is a review
+/// request by name when the thread lists `review_requested` and the text says so, is kept when
+/// the thread lists `mention`, `assign`, `author`, `comment` or `review_requested`, and is not
+/// for the person otherwise.
 fn notification_verdict(people: &People, team_request: &Regex, record: &Record) -> Verdict {
     let Some(reasons) = header(&record.raw, "X-GitHub-Reason") else {
         return Verdict::NOT_RULED;
@@ -626,21 +632,26 @@ fn notification_verdict(people: &People, team_request: &Regex, record: &Record) 
     };
     let sender = header(&record.raw, "X-GitHub-Sender").map(str::trim);
     let author_kind = people.kind(sender, None);
-    let by_person = author_kind == AuthorKind::Person;
     let review_requested = lists("review_requested");
     let verdict = |reason| Verdict::new(reason, author_kind);
-    if lists("mention") {
+    if people.names_person(&record.text) {
         verdict(Reason::NamesPerson)
-    } else if lists("assign") {
-        verdict(Reason::Assigned)
-    } else if review_requested && by_person && !team_request.is_match(&record.text) {
-        verdict(Reason::ReviewRequestByName)
-    } else if (lists("author") || lists("comment")) && by_person {
-        verdict(Reason::PersonOnOwnThread)
-    } else if people.names_person(&record.text) {
-        verdict(Reason::NamesPerson)
-    } else if review_requested {
+    } else if author_kind != AuthorKind::Person {
+        verdict(if review_requested {
+            Reason::ReviewRequestNotEligible
+        } else {
+            Reason::NotificationNotForPerson
+        })
+    } else if team_request.is_match(&record.text) {
         verdict(Reason::ReviewRequestNotEligible)
+    } else if review_requested && record.text.contains(REVIEW_REQUEST_BY_NAME) {
+        verdict(Reason::ReviewRequestByName)
+    } else if review_requested
+        || ["mention", "assign", "author", "comment"]
+            .into_iter()
+            .any(lists)
+    {
+        verdict(Reason::PersonOnOwnThread)
     } else {
         verdict(Reason::NotificationNotForPerson)
     }

@@ -372,11 +372,12 @@ fn a_record_stored_before_raw_facts_is_judged_by_login_and_text() -> Result<()> 
     Ok(())
 }
 
-/// GitHub's notification mail sent for `reason`, with `sender` the account that acted.
-fn mail(reason: &str, sender: &str, text: &str) -> Record {
+/// GitHub's notification mail whose `X-GitHub-Reason` is `reasons`, with `sender` the account
+/// that acted.
+fn mail(reasons: &str, sender: &str, text: &str) -> Record {
     notification(
         "aaaaaaaaaaaaaaaa",
-        &[("x-github-reason", reason), ("X-GitHub-Sender", sender)],
+        &[("x-github-reason", reasons), ("X-GitHub-Sender", sender)],
         text,
     )
 }
@@ -387,11 +388,19 @@ fn github_notification_mail_is_kept_only_when_it_names_or_needs_the_person() -> 
     let cases = [
         (
             mail("mention", "example-implementer[bot]", "a mention"),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
+        ),
+        (
+            mail(
+                "mention",
+                "example-implementer[bot]",
+                "@example-person a mention",
+            ),
             verdict(true, Reason::NamesPerson, AuthorKind::Bot),
         ),
         (
             mail("assign", "example-implementer[bot]", "an assignment"),
-            verdict(true, Reason::Assigned, AuthorKind::Bot),
+            verdict(false, Reason::NotificationNotForPerson, AuthorKind::Bot),
         ),
         (
             mail("review_requested", "ada", "@ada requested your review"),
@@ -518,7 +527,14 @@ const NOBODY: &str = "the fix ships in the next release";
 /// Mail text that names the person.
 const NAMED: &str = "@example-person what do you think?";
 /// The text of GitHub's mail when ada asks the person for a review by name.
-const BY_NAME: &str = "@ada requested your review";
+const BY_NAME: &str = "@ada requested your review on: example-org/tasks#58 A change";
+/// The text of GitHub's mail when ada merges a pull request.
+const MERGED: &str = "Merged #58 into main.";
+/// The text of GitHub's mail of a bot's review comment on a line of code, which names nobody.
+const REVIEW_COMMENT: &str = concat!(
+    "@example-reviewer[bot] commented on this pull request.\n\n",
+    "In src/lib.rs:\n\n> let unknown = read(path);\n\nThis read can fail; say which path."
+);
 /// The text of GitHub's mail when ada asks a team for a review.
 const TEAM: &str = "@ada requested review from @example-org/infra on: example-org/tasks#58";
 /// [`TEAM`] in a mail whose text also names the person.
@@ -545,11 +561,13 @@ fn judge_reasons(
     Ok(())
 }
 
-/// GitHub's `X-GitHub-Reason` can list several reasons, separated by `;`, in any order. A
-/// person's mail is kept for the first of them that keeps it: a mention, an assignment, a
-/// review asked by name, then the person's own thread.
+/// Since GitHub's change of 2026-12-01, `X-GitHub-Reason` lists every reason the thread involves
+/// the person for, separated by `;`, in any order, whatever this one mail is. A person's mail is
+/// kept when its text names the person or asks the person for a review by name, or when the
+/// thread lists `mention`, `assign`, `author`, `comment` or `review_requested`; a team's review
+/// request is not kept, nor is mail on a thread the person only follows.
 #[test]
-fn a_persons_mail_with_several_reasons_is_kept_for_the_one_that_keeps_it() -> Result<()> {
+fn a_persons_mail_is_kept_when_its_thread_involves_the_person() -> Result<()> {
     judge_reasons(
         "ada",
         AuthorKind::Person,
@@ -558,25 +576,18 @@ fn a_persons_mail_with_several_reasons_is_kept_for_the_one_that_keeps_it() -> Re
             ("author; comment", NOBODY, true, Reason::PersonOnOwnThread),
             ("Comment ;AUTHOR", NOBODY, true, Reason::PersonOnOwnThread),
             ("comment, author", NOBODY, true, Reason::PersonOnOwnThread),
-            ("comment; author", NAMED, true, Reason::PersonOnOwnThread),
+            ("comment; author", NAMED, true, Reason::NamesPerson),
+            ("mention", NOBODY, true, Reason::PersonOnOwnThread),
             (
                 "mention; comment; author",
                 NOBODY,
                 true,
-                Reason::NamesPerson,
+                Reason::PersonOnOwnThread,
             ),
+            ("assign", NOBODY, true, Reason::PersonOnOwnThread),
+            ("assign; comment", NOBODY, true, Reason::PersonOnOwnThread),
             (
-                "comment; author; mention",
-                NOBODY,
-                true,
-                Reason::NamesPerson,
-            ),
-            ("assign; mention", NOBODY, true, Reason::NamesPerson),
-            ("assign; comment", NOBODY, true, Reason::Assigned),
-            ("comment; assign", NOBODY, true, Reason::Assigned),
-            ("review_requested; assign", BY_NAME, true, Reason::Assigned),
-            (
-                "review_requested; comment",
+                "review_requested",
                 BY_NAME,
                 true,
                 Reason::ReviewRequestByName,
@@ -587,20 +598,41 @@ fn a_persons_mail_with_several_reasons_is_kept_for_the_one_that_keeps_it() -> Re
                 true,
                 Reason::ReviewRequestByName,
             ),
+            ("comment", BY_NAME, true, Reason::PersonOnOwnThread),
+            ("review_requested", MERGED, true, Reason::PersonOnOwnThread),
             (
                 "review_requested; comment",
-                TEAM,
+                NOBODY,
                 true,
                 Reason::PersonOnOwnThread,
             ),
             (
-                "review_requested; subscribed",
+                "review_requested; comment",
                 TEAM,
                 false,
                 Reason::ReviewRequestNotEligible,
             ),
             (
+                "team_mention; review_requested; comment",
+                TEAM,
+                false,
+                Reason::ReviewRequestNotEligible,
+            ),
+            (
+                "review_requested; comment",
+                TEAM_NAMED,
+                true,
+                Reason::NamesPerson,
+            ),
+            (
                 "subscribed; state_change",
+                NOBODY,
+                false,
+                Reason::NotificationNotForPerson,
+            ),
+            ("manual", NOBODY, false, Reason::NotificationNotForPerson),
+            (
+                "team_mention; ci_activity",
                 NOBODY,
                 false,
                 Reason::NotificationNotForPerson,
@@ -610,11 +642,11 @@ fn a_persons_mail_with_several_reasons_is_kept_for_the_one_that_keeps_it() -> Re
     )
 }
 
-/// A bot's or an agent's mail with several reasons is kept for a mention, an assignment, or
-/// text that names the person, never for the thread alone or a review request, a team's
-/// included.
+/// A bot's or an agent's mail is kept only when its text names the person, whatever reasons
+/// the thread lists: never for the thread alone, nor for a review request, the GitHub source
+/// deciding whether a change it asks for is ready.
 #[test]
-fn an_automated_mail_with_several_reasons_is_kept_only_when_it_needs_the_person() -> Result<()> {
+fn an_automated_mail_is_kept_only_when_its_text_names_the_person() -> Result<()> {
     for (sender, author_kind) in [
         ("example-implementer[bot]", AuthorKind::Bot),
         ("example-agent", AuthorKind::Agent),
@@ -630,15 +662,37 @@ fn an_automated_mail_with_several_reasons_is_kept_only_when_it_needs_the_person(
                     Reason::NotificationNotForPerson,
                 ),
                 ("author; comment", NAMED, true, Reason::NamesPerson),
+                ("mention", NOBODY, false, Reason::NotificationNotForPerson),
                 (
                     "mention; comment; author",
                     NOBODY,
-                    true,
-                    Reason::NamesPerson,
+                    false,
+                    Reason::NotificationNotForPerson,
                 ),
-                ("comment; mention", NOBODY, true, Reason::NamesPerson),
-                ("assign; comment", NOBODY, true, Reason::Assigned),
-                ("comment; assign", NOBODY, true, Reason::Assigned),
+                (
+                    "comment; mention",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                (
+                    "assign; comment",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                (
+                    "comment; assign",
+                    NOBODY,
+                    false,
+                    Reason::NotificationNotForPerson,
+                ),
+                (
+                    "review_requested; comment",
+                    BY_NAME,
+                    false,
+                    Reason::ReviewRequestNotEligible,
+                ),
                 (
                     "review_requested; comment",
                     NOBODY,
@@ -667,6 +721,22 @@ fn an_automated_mail_with_several_reasons_is_kept_only_when_it_needs_the_person(
         )?;
     }
     Ok(())
+}
+
+/// The shape of a bot's review comment as GitHub mails it since 2026-12-01: the thread lists
+/// `mention` because the person was mentioned in it once, and the comment names nobody.
+#[test]
+fn a_bots_review_comment_on_a_thread_that_mentions_the_person_is_dropped() -> Result<()> {
+    judge_reasons(
+        "example-reviewer[bot]",
+        AuthorKind::Bot,
+        &[(
+            "mention; review_requested",
+            REVIEW_COMMENT,
+            false,
+            Reason::ReviewRequestNotEligible,
+        )],
+    )
 }
 
 #[test]

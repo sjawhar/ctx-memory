@@ -672,8 +672,8 @@ fn github_mail(id: &str, reason: &str, sender: &str) -> Value {
 
 /// With `github_notification_rule = "eligible-only"`, `ctx fetch` stores GitHub's notification
 /// mail only when it names or needs the GitHub source's person, or a person wrote on a thread
-/// the person opened, whether the mail gives that as its one reason or among several; a bot's
-/// mail on that thread is not stored. Control: without the key the same fetch stores every mail.
+/// the person is in, whether the thread lists one reason or several; a bot's mail on that thread
+/// is not stored. Control: without the key the same fetch stores every mail.
 #[test]
 fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Result<()> {
     let _environment = environment_lock();
