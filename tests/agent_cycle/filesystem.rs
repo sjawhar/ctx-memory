@@ -2179,12 +2179,12 @@ fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
 }
 
 /// The window [`ruled_tree`] writes.
-const RULED_WINDOW: &str = "20261102T080000Z-0001";
+pub(crate) const RULED_WINDOW: &str = "20261102T080000Z-0001";
 
 /// A real tree beside `rig` whose GitHub source names `example-person`, and [`RULED_WINDOW`]
 /// under its data directory ([`write_ruled_window`]). The runner's `ctx` is the real binary on
 /// that tree, run locally. Returns the pointers `ctx eligible --window <id> --only kept` lists.
-fn ruled_tree(rig: &CycleRig) -> Result<Vec<String>> {
+pub(crate) fn ruled_tree(rig: &CycleRig) -> Result<Vec<String>> {
     let tree = rig.root.join("tree");
     let state = rig.root.join("state");
     std::fs::create_dir_all(&tree)?;
