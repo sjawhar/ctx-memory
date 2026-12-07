@@ -183,9 +183,14 @@ fn is_kept(row: &Row) -> bool {
     row.report.verdict == Decision::Kept
 }
 
-/// Who wrote `row`, by the record's author and the account kind it carries, whatever its
-/// label says: judged apart from the report's own answer.
+/// Who wrote `row`, judged apart from the report's own answer: for a `gmail:` row the account
+/// its `X-GitHub-Sender` names, since its author is the mail's `From`; for any other row the
+/// record's author and the account kind it carries, whatever its label says.
 fn author_kind(row: &Row, people: &People) -> AuthorKind {
+    if row.report.pointer.starts_with("gmail:") {
+        let sender = super::header(&row.record.raw, "X-GitHub-Sender").map(str::trim);
+        return people.kind(sender, None);
+    }
     let accounts: AccountsRaw = raw::read(&row.record.raw);
     people.kind(
         row.record.author.as_deref(),
@@ -201,6 +206,41 @@ fn automated(row: &Row, people: &People) -> bool {
     )
 }
 
+/// Whether `row` is GitHub's notification mail as the Gmail source stores it.
+fn notification_mail(row: &Row) -> bool {
+    row.report.pointer.starts_with("gmail:")
+        && super::header(&row.record.raw, "X-GitHub-Reason").is_some()
+}
+
+/// Whether `row`'s text or title names the person.
+fn names_the_person(row: &Row, people: &People) -> bool {
+    mentions_person(&row.record.text, people.person())
+        || row
+            .record
+            .title
+            .as_deref()
+            .is_some_and(|title| mentions_person(title, people.person()))
+}
+
+/// Whether `row`, kept, was kept for nothing that needs the person. GitHub's notification mail
+/// that no person sent is, unless its text names the person, whatever reason it was kept for:
+/// its `X-GitHub-Reason` lists the thread's reasons, so none of them vouches for this mail. Any
+/// other row a bot or an agent wrote is, unless it was kept for a reason that needs the person.
+fn kept_without_the_person(row: &Row, people: &People) -> bool {
+    if notification_mail(row) {
+        author_kind(row, people) != AuthorKind::Person && !names_the_person(row, people)
+    } else {
+        automated(row, people)
+            && !matches!(
+                row.report.reason,
+                Reason::NamesPerson
+                    | Reason::Assigned
+                    | Reason::ReviewRequestByName
+                    | Reason::ReviewRequestReady
+            )
+    }
+}
+
 /// `no-commit-kept` and `bots-kept-only-for-the-person`.
 fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -211,15 +251,7 @@ fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
                 text: format!("kept {}", row.report.pointer),
             });
         }
-        if automated(row, people)
-            && !matches!(
-                row.report.reason,
-                Reason::NamesPerson
-                    | Reason::Assigned
-                    | Reason::ReviewRequestByName
-                    | Reason::ReviewRequestReady
-            )
-        {
+        if kept_without_the_person(row, people) {
             findings.push(Finding {
                 check: Check::BotsKeptOnlyForThePerson,
                 text: format!(
@@ -248,21 +280,16 @@ fn commit(row: &Row) -> bool {
         || row.report.label.as_deref() == Some("commit")
 }
 
-/// `mentions-kept`: every GitHub row a bot or an agent wrote that names the person is kept.
+/// `mentions-kept`: every GitHub row a bot or an agent wrote that names the person is kept, and
+/// so is GitHub's notification mail that names the person, whoever sent it.
 fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     rows.iter()
         .filter(|row| {
-            let mentioned = mentions_person(&row.record.text, people.person())
-                || row
-                    .record
-                    .title
-                    .as_deref()
-                    .is_some_and(|title| mentions_person(title, people.person()));
-            row.report.pointer.starts_with("github:")
-                && !commit(row)
-                && automated(row, people)
-                && mentioned
-                && !is_kept(row)
+            let judged = notification_mail(row)
+                || (row.report.pointer.starts_with("github:")
+                    && !commit(row)
+                    && automated(row, people));
+            judged && names_the_person(row, people) && !is_kept(row)
         })
         .map(|row| Finding {
             check: Check::MentionsKept,
@@ -560,7 +587,7 @@ pub fn print_check(report: &CheckReport, out: &mut dyn Write) -> std::io::Result
 mod tests {
     use anyhow::{Context as _, Result};
     use chrono::{DateTime, Utc};
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     use super::{judge, mentions_person, Check, Expectations, Outcome, RequestLine, Row};
     use crate::eligibility::report::MessageReport;
@@ -604,6 +631,135 @@ mod tests {
 
     fn people() -> Result<People> {
         People::new("example-person", &[])
+    }
+
+    /// GitHub's notification mail as the Gmail source stores it, judged `reason`: from `sender`
+    /// for `reasons`, each header left out when `None`.
+    fn mail_row(sender: Option<&str>, reasons: Option<&str>, text: &str, reason: Reason) -> Row {
+        let pointer = "gmail:aaaaaaaaaaaaaaaa";
+        let mut item = row(pointer, "GitHub <notifications@github.com>", text, reason);
+        let headers: Vec<Value> = [("X-GitHub-Reason", reasons), ("X-GitHub-Sender", sender)]
+            .into_iter()
+            .filter_map(|(name, value)| Some(json!({"name": name, "value": value?})))
+            .collect();
+        item.record.raw = json!({"id": "aaaaaaaaaaaaaaaa", "payload": {"headers": headers}});
+        item
+    }
+
+    /// The texts of `report`'s findings of `check`.
+    fn findings(report: &super::CheckReport, check: Check) -> Vec<&str> {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.check == check)
+            .map(|finding| finding.text.as_str())
+            .collect()
+    }
+
+    /// A kept GitHub notification mail that no person sent is reported unless its text names
+    /// the person, whatever reason the rule gave: a rule that read the thread's `mention` as this
+    /// mail's kept a bot's review comment as `names-person`.
+    #[test]
+    fn a_kept_notification_mail_no_person_sent_must_name_the_person() -> Result<()> {
+        let with_agents = People::new("example-person", &["*-agent".to_owned()])?;
+        let bot = Some("example-reviewer[bot]");
+        let reported = "kept gmail:aaaaaaaaaaaaaaaa as";
+        for (item, expected) in [
+            (
+                mail_row(
+                    bot,
+                    Some("mention; review_requested"),
+                    "a review comment",
+                    Reason::NamesPerson,
+                ),
+                Some("names-person"),
+            ),
+            (
+                mail_row(
+                    Some("example-agent"),
+                    Some("comment"),
+                    "a status update",
+                    Reason::PersonOnOwnThread,
+                ),
+                Some("person-on-own-thread"),
+            ),
+            (
+                mail_row(
+                    None,
+                    Some("author"),
+                    "Closed as completed.",
+                    Reason::PersonOnOwnThread,
+                ),
+                Some("person-on-own-thread"),
+            ),
+            (
+                mail_row(
+                    bot,
+                    Some("mention"),
+                    "@example-person please look",
+                    Reason::NamesPerson,
+                ),
+                None,
+            ),
+            (
+                mail_row(
+                    Some("ada"),
+                    Some("comment; author"),
+                    "a reply",
+                    Reason::PersonOnOwnThread,
+                ),
+                None,
+            ),
+            (
+                mail_row(
+                    bot,
+                    Some("mention"),
+                    "a review comment",
+                    Reason::NotificationNotForPerson,
+                ),
+                None,
+            ),
+            (mail_row(None, None, "lunch?", Reason::NotRuled), None),
+        ] {
+            let report = judge(&[item], &with_agents, &Expectations::default());
+            let found = findings(&report, Check::BotsKeptOnlyForThePerson);
+            let wanted: Vec<String> = expected
+                .map(|reason| format!("{reported} {reason}"))
+                .into_iter()
+                .collect();
+            assert_eq!(found, wanted, "{report:?}");
+        }
+        Ok(())
+    }
+
+    /// A dropped GitHub notification mail whose text names the person is reported, whoever sent
+    /// it.
+    #[test]
+    fn a_dropped_notification_mail_that_names_the_person_fails_mentions_kept() -> Result<()> {
+        for (sender, text, reported) in [
+            (Some("ada"), "@example-person what do you think?", true),
+            (
+                Some("example-reviewer[bot]"),
+                "@example-person please look",
+                true,
+            ),
+            (Some("ada"), "a comment for everyone", false),
+        ] {
+            let item = mail_row(
+                sender,
+                Some("subscribed"),
+                text,
+                Reason::NotificationNotForPerson,
+            );
+            let report = judge(&[item], &people()?, &Expectations::default());
+            let wanted = if reported {
+                vec!["dropped gmail:aaaaaaaaaaaaaaaa"]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(findings(&report, Check::MentionsKept), wanted, "{report:?}");
+        }
+        Ok(())
     }
 
     #[test]
