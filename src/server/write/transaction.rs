@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context as _, Result};
 use crate::config::RULES_FILE;
 use crate::context::Context;
 use crate::git::{Access, Author, Push, Repo};
-use crate::protocol::{Committed, Finding, RecordChange};
+use crate::protocol::{names_a_record_state, sha256_hex, Committed, Finding, RecordChange, ABSENT};
 use crate::redact::one_line;
 use crate::tree::record_path;
 
@@ -226,8 +226,8 @@ fn warn_ingest_notes(context: &Context) -> bool {
 }
 
 /// The files `change` writes, each path made a record path, and the findings that refuse a
-/// path no file can have. A path this server never writes, a batch that names one path twice
-/// and a batch that names none are the caller's error.
+/// path no file can have. A path this server never writes, a batch that names one path twice,
+/// a batch that names none and an expected hash that is no hash are the caller's error.
 fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
     let named = change.files();
     if named.is_empty() {
@@ -237,7 +237,7 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
     }
     let mut edits: Vec<Edit<'_>> = Vec::with_capacity(named.len());
     let mut refused = Vec::new();
-    for (named, content) in named {
+    for (named, content, expect) in named {
         let path = record_path(named).map_err(ApplyError::Caller)?;
         // The rules page binds every cycle, so a write that rewrote it would steer every later
         // one. It changes only through a reviewed pull request on GitHub, which the follow loop
@@ -271,9 +271,90 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
         if let Some(finding) = too_long(&path) {
             refused.push(finding);
         }
-        edits.push(Edit { path, content });
+        // The caller's value is not quoted: it is not a hash, so it may be anything at all.
+        if expect.is_some_and(|expect| !names_a_record_state(expect)) {
+            return Err(ApplyError::Caller(anyhow!(
+                "the expect_sha256 of {path} is neither 64 lowercase hexadecimal digits nor \
+                 `{ABSENT}`: name the sha256 `ctx record show --json` gave for the record, or \
+                 `{ABSENT}` when there was none"
+            )));
+        }
+        edits.push(Edit {
+            path,
+            content,
+            expect,
+        });
     }
     Ok((edits, refused))
+}
+
+/// The paths of `edits` whose record is no longer what its writer read, as the clone holds it
+/// at `absolutes`: a file whose [`sha256_hex`] is not the one expected, a file where
+/// [`ABSENT`] was expected, or no file where a hash was. A request each of whose files already
+/// holds the text it writes is not stale: it is the same write sent again after it landed, and
+/// has nothing left to change. A request that would change any file is checked against every
+/// expectation it names, so a batch that holds one record another writer already wrote is
+/// still refused whole.
+fn stale_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Result<Vec<String>, ApplyError> {
+    if edits.iter().all(|edit| edit.expect.is_none()) {
+        return Ok(Vec::new());
+    }
+    let held = absolutes
+        .iter()
+        .map(|absolute| match std::fs::read(absolute) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ApplyError::Server(
+                anyhow::Error::new(error).context(format!("reading {}", absolute.display())),
+            )),
+        })
+        .collect::<Result<Vec<Option<Vec<u8>>>, ApplyError>>()?;
+    let sent_again = edits
+        .iter()
+        .zip(&held)
+        .all(|(edit, held)| held.as_deref() == edit.content.map(str::as_bytes));
+    if sent_again {
+        return Ok(Vec::new());
+    }
+    Ok(edits
+        .iter()
+        .zip(&held)
+        .filter(|(edit, held)| {
+            edit.expect.is_some_and(|expect| {
+                held.as_deref()
+                    .map_or_else(|| ABSENT.to_owned(), sha256_hex)
+                    != expect
+            })
+        })
+        .map(|(edit, _)| edit.path.clone())
+        .collect())
+}
+
+/// [`Applied::Stale`] for each record of `edits` whose writer named the text it read and that
+/// a commit between `before` and `upstream`, the remote's `main` as the last fetch found it,
+/// changed, or `None` when there is none. The writer never read what that commit wrote, so its
+/// write is stale however cleanly git would join the two. The clone is put on `upstream`, which
+/// the remote has published, so the server serves what the writer is to read again.
+fn stale_upstream(
+    repo: &Repo,
+    tree: &mut Context,
+    root: &Path,
+    before: &str,
+    upstream: &str,
+    edits: &[Edit<'_>],
+) -> Result<Option<Applied>, ApplyError> {
+    let guarded: Vec<String> = edits
+        .iter()
+        .filter(|edit| edit.expect.is_some())
+        .map(|edit| edit.path.clone())
+        .collect();
+    let changed = repo.changed_between(before, upstream, &guarded)?;
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    repo.reset_to(upstream)?;
+    *tree = Context::open(root)?;
+    Ok(Some(Applied::Stale(changed)))
 }
 
 /// The body of one write, from the first change on disk to the push that publishes it.
@@ -337,6 +418,13 @@ fn attempt(
         *tree = Context::open(root)?;
         return Ok(Applied::Refused(ignored));
     }
+    // The clone holds `main` as the pull found it, so a record whose writer read another text
+    // than this one is stale. The tree served is read again, so the writer reads it anew.
+    let stale = stale_paths(edits, &absolutes)?;
+    if !stale.is_empty() {
+        *tree = Context::open(root)?;
+        return Ok(Applied::Stale(stale));
+    }
     for (edit, absolute) in edits.iter().zip(&absolutes) {
         apply_to_disk(absolute, edit)?;
     }
@@ -374,6 +462,10 @@ fn attempt(
     // than that (`git::NETWORK_TIMEOUT`), so a push that lands, lands while this copy still
     // holds it. A failed check is undone like any other failure, before the caller is answered.
     if let Some(why) = publish(shared, repo, retries)? {
+        // The remote's `main` the rebase replays this write onto, named while `HEAD` is still
+        // on the branch: a rebase that stops part-way leaves it detached.
+        let upstream = repo.remote_branch()?;
+        let guard = |tree: &mut Context| stale_upstream(repo, tree, root, before, &upstream, edits);
         if let Err(error) = repo.pull_rebase(&author) {
             if !repo.rebase_in_progress() {
                 // No rebase started: the pull never reached the remote, or failed before it
@@ -382,6 +474,11 @@ fn attempt(
                 return Err(ApplyError::Server(
                     error.context("rebasing the write onto the newer main"),
                 ));
+            }
+            // A guarded record a commit on the newer main changed is stale, whether or not
+            // the rebase could have joined the two.
+            if let Some(stale) = guard(tree)? {
+                return Ok(stale);
             }
             // A record a person edited on GitHub and this write touch the same lines. git
             // stopped part-way through the rebase and is waiting for a person, which no
@@ -393,6 +490,9 @@ fn attempt(
             repo.reset_to(before)?;
             *tree = Context::open(root)?;
             return Ok(Applied::Conflict(why));
+        }
+        if let Some(stale) = guard(tree)? {
+            return Ok(stale);
         }
         candidate = Context::open(root)?;
         if !warned_ingest_notes {
@@ -410,6 +510,9 @@ fn attempt(
         commit = repo.head()?;
         diff = record_diff(repo, "refs/remotes/origin/main")?;
         if let Some(why) = publish(shared, repo, retries)? {
+            if let Some(stale) = guard(tree)? {
+                return Ok(stale);
+            }
             repo.reset_to(before)?;
             *tree = Context::open(root)?;
             return Ok(Applied::Conflict(why));

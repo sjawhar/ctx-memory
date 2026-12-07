@@ -350,7 +350,7 @@ pub(super) fn ingest_notes_path(context: &Context) -> Option<String> {
 /// every credential taken out of it. A finding about the session names the write's first path.
 pub(super) fn credential_findings(change: &Change, session: &str) -> Result<Vec<Finding>> {
     let mut carried = Vec::new();
-    for (index, (path, content)) in change.files().into_iter().enumerate() {
+    for (index, (path, content, _)) in change.files().into_iter().enumerate() {
         let shown = redacted(path)?;
         carried.push((shown.clone(), "the record path", path));
         if index == 0 {

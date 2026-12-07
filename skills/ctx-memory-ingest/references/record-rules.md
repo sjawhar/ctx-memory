@@ -77,10 +77,12 @@ Read this before the first write in either ingest procedure or a maintenance pas
     sources name nobody. Never set or keep a name by inference.
 - A new signal updates the record or open item it belongs to before a new record is
   created. An update, also of the index or parent page that links a new record, starts
-  with `ctx record show <path> --json`, retaining `data.sha256`; the write puts back the
-  whole record with the new evidence and that `expect_sha256` (`"absent"` for a new path):
-  `ctx_record_put` replaces the file, so text left out is lost. An update
-  checks the record's existing `owner`, `decided_by` and `waiting_on` by the rules above,
+  with `ctx record show <path> --json`, and the write puts back the whole record
+  (`data.text`) with the new evidence added, naming its `data.sha256` as `expect_sha256`
+  (`"absent"` for a new path): `ctx_record_put` replaces the file, so text left out is lost,
+  and the server refuses the write as `stale_record` when the record changed since that read.
+  An update checks the record's existing `owner`, `decided_by` and `waiting_on` by the rules
+  above,
   and corrects them when the sources it cites do not establish them or a newer cited source
   settles the item. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
   as `skill://ctx-memory-ingest/references/context.md` allows.
