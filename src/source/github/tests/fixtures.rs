@@ -70,6 +70,9 @@ pub(super) struct FakeGithub {
     pub(super) items: RefCell<BTreeMap<String, Value>>,
     /// What the GraphQL API answers of each pull request's head (`owner/name#n`).
     pub(super) heads: RefCell<BTreeMap<String, Value>>,
+    /// What it answers of a pull request's head from the second read on, when GitHub answers
+    /// a later read differently: a merge state it had not worked out the first time.
+    pub(super) heads_again: RefCell<BTreeMap<String, Value>>,
     /// Errors the GraphQL API answers to every fact query, with no data, when set.
     pub(super) fact_errors: RefCell<Option<Value>>,
     /// Whether the token lacks the check and status permissions.
@@ -142,10 +145,13 @@ impl FakeGithub {
             .get("query")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let known = if query.contains("latestOpinionatedReviews") {
-            self.heads.borrow()
-        } else {
-            self.items.borrow()
+        let heads = query.contains("latestOpinionatedReviews");
+        let known = |key: &str| {
+            if heads {
+                self.heads.borrow().get(key).cloned()
+            } else {
+                self.items.borrow().get(key).cloned()
+            }
         };
         let variable = |name: &str| request.pointer(&format!("/variables/{name}")).cloned();
         let repository = format!(
@@ -162,8 +168,16 @@ impl FakeGithub {
             let Some(number) = variable(&format!("i{index}")).and_then(|n| n.as_u64()) else {
                 break;
             };
-            if let Some(node) = known.get(&format!("{repository}#{number}")) {
-                nodes.insert(format!("i{index}"), node.clone());
+            let key = format!("{repository}#{number}");
+            if let Some(node) = known(&key) {
+                nodes.insert(format!("i{index}"), node);
+            }
+            // What a later read of this head answers, once GitHub has worked the merge out.
+            if let Some(later) = heads
+                .then(|| self.heads_again.borrow_mut().remove(&key))
+                .flatten()
+            {
+                self.heads.borrow_mut().insert(key, later);
             }
         }
         json!({"data": {"repository": nodes}})

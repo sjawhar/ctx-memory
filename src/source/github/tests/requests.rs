@@ -1199,31 +1199,54 @@ fn unprotected() -> Value {
     json!({"branchProtectionRule": null})
 }
 
-/// Pull request 58 with `base_ref` as GitHub's `baseRef`, no review decision, as GitHub answers
-/// for a branch without classic protection whose ruleset requires no approving review, and
-/// `merge_state` as its `mergeStateStatus` (absent when `None`). `rules` are the branch's
-/// ruleset rules, and `reviews` the latest opinionated reviews of its head, whose one required
-/// check passed.
+/// Pull request 58 with `base_ref` as GitHub's `baseRef` and no review decision, as GitHub
+/// answers for a branch without classic protection whose ruleset requires no approving
+/// review. `rules` are the branch's ruleset rules; `reviews` the latest opinionated reviews
+/// of its head, whose one required check passed; and `merge_state` the head's
+/// `mergeStateStatus`, absent from the answer when `None`.
 fn ruleset_only(
     base_ref: Value,
     merge_state: Option<&str>,
     rules: Vec<Value>,
-    reviews: Vec<Value>,
+    reviews: &[Value],
+) -> Result<(FakeGithub, SourceOutcome)> {
+    ruleset_only_then(base_ref, merge_state, None, rules, reviews)
+}
+
+/// As [`ruleset_only`], with `later` the merge state of every head read after the first, as
+/// GitHub answers once it has worked out whether the change merges.
+fn ruleset_only_then(
+    base_ref: Value,
+    merge_state: Option<&str>,
+    later: Option<&str>,
+    rules: Vec<Value>,
+    reviews: &[Value],
 ) -> Result<(FakeGithub, SourceOutcome)> {
     let fake = fake();
     feed(&fake, vec![rest_pull(58)]);
     let mut item = changed(owner_pull(58), "/baseRef", base_ref)?;
-    let fields = item.as_object_mut().context("the fixture is an object")?;
-    fields.insert("reviewDecision".to_owned(), Value::Null);
-    if let Some(merge_state) = merge_state {
-        fields.insert("mergeStateStatus".to_owned(), json!(merge_state));
+    item.as_object_mut()
+        .context("the fixture is an object")?
+        .insert("reviewDecision".to_owned(), Value::Null);
+    let with_state = |state: Option<&str>| -> Result<Value> {
+        let mut head = changed(
+            fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+            "/latestOpinionatedReviews/nodes",
+            Value::Array(reviews.to_vec()),
+        )?;
+        if let Some(state) = state {
+            head.as_object_mut()
+                .context("the head fixture is an object")?
+                .insert("mergeStateStatus".to_owned(), json!(state));
+        }
+        Ok(head)
+    };
+    knows(&fake, 58, item, Some(with_state(merge_state)?));
+    if let Some(later) = later {
+        fake.heads_again
+            .borrow_mut()
+            .insert("example-org/tasks#58".to_owned(), with_state(Some(later))?);
     }
-    let head = changed(
-        fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
-        "/latestOpinionatedReviews/nodes",
-        Value::Array(reviews),
-    )?;
-    knows(&fake, 58, item, Some(head));
     fake.page(
         &format!(
             "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
@@ -1250,7 +1273,7 @@ type RulesetCase<'a> = (
 /// `ready`.
 fn ruleset_only_cases(cases: Vec<RulesetCase<'_>>) -> Result<()> {
     for (name, base_ref, merge_state, rules, reviews, why) in cases {
-        let (fake, outcome) = ruleset_only(base_ref, merge_state, rules, reviews)?;
+        let (fake, outcome) = ruleset_only(base_ref, merge_state, rules, &reviews)?;
         assert_eq!(
             labelled(&outcome, "review-request").len(),
             usize::from(why == "ready"),
@@ -1323,23 +1346,113 @@ fn a_ruleset_only_change_github_would_merge_does_not_need_the_person() -> Result
 }
 
 #[test]
-fn a_ruleset_only_change_whose_merge_state_says_nothing_stays_incomplete() -> Result<()> {
+fn a_change_that_cannot_merge_waits_with_the_reason_its_merge_state_gives() -> Result<()> {
     let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
-    ruleset_only_cases(
-        [Some("BEHIND"), Some("DIRTY"), Some("UNKNOWN"), None]
-            .into_iter()
-            .map(|merge_state| {
-                (
-                    merge_state.unwrap_or("no merge state"),
-                    unprotected(),
-                    merge_state,
-                    vec![owner_rule(0)],
-                    approved(),
-                    "incomplete-facts",
-                )
-            })
-            .collect(),
-    )
+    let case = |name, merge_state, why| {
+        (
+            name,
+            unprotected(),
+            merge_state,
+            vec![owner_rule(0)],
+            approved(),
+            why,
+        )
+    };
+    ruleset_only_cases(vec![
+        // No review merges a change that conflicts with its base, or one the branch requires
+        // to take its base first, so neither is an unread fact.
+        case("conflicting", Some("DIRTY"), "merge-conflict"),
+        case("behind its base", Some("BEHIND"), "behind-base"),
+        // A state the source cannot read, and a head read that answered none at all.
+        case(
+            "a state this build does not know",
+            Some("DRAFT"),
+            "incomplete-facts",
+        ),
+        case("no merge state", None, "incomplete-facts"),
+        // Control: a blocked merge still derives.
+        case("blocked", Some("BLOCKED"), "ready"),
+    ])
+}
+
+#[test]
+fn a_merge_state_github_has_not_worked_out_is_asked_for_once_more() -> Result<()> {
+    let approved = || vec![head_review("APPROVED", "example-reviewer", HEAD)];
+    // GitHub answers UNKNOWN while it has not worked out whether the change merges, and the
+    // question starts the work, so the run asks once more a moment later.
+    let (answered, outcome) = ruleset_only_then(
+        unprotected(),
+        Some("UNKNOWN"),
+        Some("BLOCKED"),
+        vec![owner_rule(0)],
+        &approved(),
+    )?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&answered)?,
+        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
+    );
+    assert_eq!(merge_state_queries(&answered), 2);
+
+    // One that still does not know leaves the facts incomplete.
+    let (unknown, outcome) = ruleset_only_then(
+        unprotected(),
+        Some("UNKNOWN"),
+        Some("UNKNOWN"),
+        vec![owner_rule(0)],
+        &approved(),
+    )?;
+    assert!(labelled(&outcome, "review-request").is_empty());
+    assert_eq!(
+        whys(&unknown)?,
+        vec![(
+            "github:example-org/tasks#58".to_owned(),
+            "incomplete-facts".to_owned()
+        )]
+    );
+    assert_eq!(merge_state_queries(&unknown), 2);
+    Ok(())
+}
+
+/// How many of the run's GraphQL queries asked for a merge state, which only the head read
+/// does: GitHub computes it by trying the merge.
+fn merge_state_queries(fake: &FakeGithub) -> usize {
+    fake.graphql_log
+        .borrow()
+        .iter()
+        .filter(|request| {
+            request
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|query| query.contains("mergeStateStatus"))
+        })
+        .count()
+}
+
+#[test]
+fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Result<()> {
+    // The derived item's head is read, which asks GitHub for its merge state.
+    let (derived, _) = ruleset_only(
+        unprotected(),
+        Some("BLOCKED"),
+        vec![owner_rule(0)],
+        &[head_review("APPROVED", "example-reviewer", HEAD)],
+    )?;
+    assert_eq!(merge_state_queries(&derived), 1);
+    // An item the source cannot derive gets no head read, so GitHub tries no merge for it.
+    let (undecided, _) = ruleset_only(
+        unprotected(),
+        Some("BLOCKED"),
+        vec![owner_rule(1)],
+        &[head_review("APPROVED", "example-reviewer", HEAD)],
+    )?;
+    assert_eq!(merge_state_queries(&undecided), 0);
+    Ok(())
 }
 
 #[test]

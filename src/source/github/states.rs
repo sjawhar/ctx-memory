@@ -74,8 +74,15 @@ pub(super) enum MergeState {
     Mergeable,
     /// `BLOCKED`: a requirement of the branch is not met.
     Blocked,
-    /// `BEHIND`, `DIRTY`, `DRAFT`, `UNKNOWN`, or a state this build does not know: nothing it
-    /// says decides whether a review is still required.
+    /// `DIRTY`: the change conflicts with its base, so no review can merge it.
+    Conflicting,
+    /// `BEHIND`: the base moved on and the branch requires an update first.
+    Behind,
+    /// `UNKNOWN`: GitHub has not worked out whether the change merges. Asking starts the
+    /// work, so the run asks once more a moment later.
+    NotComputed,
+    /// `DRAFT`, or a state this build does not know: nothing it says decides whether a review
+    /// is still required.
     Other,
 }
 
@@ -84,6 +91,9 @@ impl MergeState {
         match state {
             "CLEAN" | "HAS_HOOKS" | "UNSTABLE" => Self::Mergeable,
             "BLOCKED" => Self::Blocked,
+            "DIRTY" => Self::Conflicting,
+            "BEHIND" => Self::Behind,
+            "UNKNOWN" => Self::NotComputed,
             _ => Self::Other,
         }
     }

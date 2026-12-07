@@ -5,6 +5,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -22,7 +23,7 @@ use super::pulls::{
     Reviewer, Wait, CONTEXTS_PATH, ITEMS_PER_QUERY,
 };
 use super::records::{assigned_built, review_request_built, stream_id, Built};
-use super::states::CheckState;
+use super::states::{CheckState, MergeState};
 use super::watch::Watch;
 use super::{GithubApi, SourceRule};
 
@@ -179,6 +180,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             unanswered += wanted.len();
             BTreeMap::new()
         };
+        reread_uncomputed_merge_states(reader, repo, &mut heads, &mut facts.budget);
         for (number, item) in chunk.iter().zip(items) {
             let Some(mut item) = item else {
                 facts.watch.forget(&stream, *number);
@@ -205,6 +207,33 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     }
     fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
     followed
+}
+
+/// How long the run waits before it asks again for a merge state GitHub had not worked out.
+const MERGE_STATE_PAUSE: Duration = Duration::from_secs(3);
+
+/// Asks once more for the head of each pull request whose merge state GitHub answered
+/// `UNKNOWN`. The question itself starts GitHub working it out, so a moment later it usually
+/// answers; one that still does not leaves the request's facts incomplete. The second read
+/// costs one fact query, and is skipped when the budget cannot pay for it.
+fn reread_uncomputed_merge_states<C: GithubApi + ?Sized>(
+    reader: &Reader<'_, C>,
+    repo: &Repo,
+    heads: &mut BTreeMap<u64, HeadFacts>,
+    budget: &mut FactsBudget,
+) {
+    let uncomputed: Vec<u64> = heads
+        .iter()
+        .filter(|(_, head)| head.merge_state == Some(MergeState::NotComputed))
+        .map(|(number, _)| *number)
+        .collect();
+    if uncomputed.is_empty() || !budget.spend() {
+        return;
+    }
+    std::thread::sleep(MERGE_STATE_PAUSE);
+    for (number, head) in read_heads(reader, repo, &uncomputed, budget).unwrap_or_default() {
+        heads.insert(number, head);
+    }
 }
 
 /// Reads what `item`'s head still needs for its rules: the required statuses its checks do

@@ -539,7 +539,6 @@ fn fact_queries_include_every_readiness_decision_field() {
                 "isDraft",
                 "headRefOid",
                 "reviewDecision",
-                "mergeStateStatus",
                 "asCodeOwner",
                 "requestedReviewer",
                 "createdAt",
@@ -552,6 +551,7 @@ fn fact_queries_include_every_readiness_decision_field() {
             &heads,
             &[
                 "headRefOid",
+                "mergeStateStatus",
                 "latestOpinionatedReviews",
                 "state",
                 "submittedAt",
@@ -572,6 +572,49 @@ fn fact_queries_include_every_readiness_decision_field() {
         for field in fields {
             assert!(text.split(|character: char| !character.is_ascii_alphanumeric() && character != '_').any(|token| token == *field), "query omits {field}");
         }
+    }
+}
+
+/// A field GitHub computes for every item it answers — `mergeStateStatus` makes it try the
+/// merge — belongs in the head read, which the run makes only for the items whose readiness
+/// turns on it. This pins the item query to v0.4.1's text, with the fields read since.
+#[test]
+fn the_item_query_asks_for_no_field_beyond_the_facts_v0_4_1_read() {
+    let batch: Vec<u64> = (1..=10).collect();
+    let query = items_query(&repo("example-org", "tasks"), &batch);
+    let text = query
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        !text.contains("mergeStateStatus"),
+        "the item query asks GitHub to compute a merge for every item: {text}"
+    );
+    // v0.4.1's item fields, which this query still asks for and no more.
+    let released = "__typename \
+        ... on Issue { number state title url assignees(first: 20) { pageInfo { hasNextPage hasPreviousPage } nodes { login } } \
+          timelineItems(itemTypes: [ASSIGNED_EVENT], last: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { __typename ... on AssignedEvent { \
+            createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } } \
+        ... on PullRequest { number state isDraft title url headRefOid baseRefName reviewDecision author { __typename login } \
+          baseRef { branchProtectionRule { requiresCodeOwnerReviews requiredStatusCheckContexts } } \
+          assignees(first: 20) { pageInfo { hasNextPage hasPreviousPage } nodes { login } } \
+          reviewRequests(first: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { asCodeOwner requestedReviewer { __typename \
+            ... on User { login } ... on Team { slug } ... on Bot { login } } } } \
+          timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT, ASSIGNED_EVENT], last: 100) { pageInfo { hasNextPage hasPreviousPage } nodes { __typename \
+            ... on ReviewRequestedEvent { createdAt actor { __typename login } \
+              requestedReviewer { __typename ... on User { login } ... on Team { slug } } } \
+            ... on AssignedEvent { createdAt actor { __typename login } assignee { __typename ... on User { login } } } } } }";
+    let words =
+        |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
+    for index in 0..batch.len() {
+        let asked = format!("i{index}: issueOrPullRequest(number: $i{index}) {{ {released} }}");
+        assert!(
+            words(&text)
+                .windows(words(&asked).len())
+                .any(|window| window == words(&asked)),
+            "item {index} asks for fields v0.4.1 did not: {text}"
+        );
     }
 }
 
