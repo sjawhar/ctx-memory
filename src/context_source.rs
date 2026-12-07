@@ -26,7 +26,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ContextSourceConfig;
-use crate::exclude::Exclusion;
 use crate::pointer::{is_web_address, Schemes};
 use crate::proc;
 use crate::redact::one_line;
@@ -251,11 +250,11 @@ pub fn prepare(
     let dir = context.data()?.windows().join(id.as_str());
     let window = Window::open(dir)
         .map_err(|_| Refused::Missing(format!("window {id} does not exist or is incomplete")))?;
-    let exclusion = Exclusion::configured(&context.config)?;
-    // A window worked in pages has the context of the page an answer lists now, so a cycle on a
-    // later page is not handed what the window's first page named.
-    let page = crate::marker::page_pointers(context, &window)?;
-    let mut subjects = subjects(&config, &window, &context.tree, &exclusion, page.as_ref())?;
+    // The context is of the messages an answer lists of the window now: what the eligibility
+    // rule and the deployment leave of it, and of a window worked in pages, the page it lists,
+    // so a cycle on a later page is not handed what the window's first page named.
+    let listed = crate::marker::listed_pointers(context, &window)?;
+    let mut subjects = subjects(&config, &window, &context.tree, &listed)?;
     subjects.truncate(limits.max_subjects);
     let schemes = crate::source::configured_schemes(&context.config.sources)?;
     let seconds = config
@@ -273,9 +272,9 @@ pub fn prepare(
 }
 
 /// The subjects of one window: what the key pattern matches and the web addresses under a link
-/// prefix, in the window's messages (less those the deployment excludes, and, when `only` names
-/// the messages of the page an answer lists, less every other) and then in the `tracked_by` of
-/// every open record, each once, at most [`MAX_SUBJECTS`].
+/// prefix, in the records of the messages `listed` names, the messages an answer lists of the
+/// window, and then in the `tracked_by` of every open record, each once, at most
+/// [`MAX_SUBJECTS`].
 ///
 /// # Errors
 ///
@@ -285,8 +284,7 @@ pub fn subjects(
     config: &ContextSourceConfig,
     window: &Window,
     tree: &Tree,
-    exclusion: &Exclusion,
-    only: Option<&BTreeSet<String>>,
+    listed: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
     let pattern = config
         .key_pattern
@@ -297,9 +295,7 @@ pub fn subjects(
     let mut found = Found::default();
     for sourced in window.records()? {
         let record = &sourced.record;
-        if exclusion.matches(&record.pointer)
-            || only.is_some_and(|only| !only.contains(&record.pointer))
-        {
+        if !listed.contains(&record.pointer) {
             continue;
         }
         for text in [

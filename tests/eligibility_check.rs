@@ -694,6 +694,53 @@ fn exhausting_fill_runs_is_unknown_and_does_not_run_the_check() -> Result<()> {
     Ok(())
 }
 
+/// `ctx context` sends the context source the subjects of the messages `ctx pending` lists of a
+/// window, under the rule as pending applies it, whether or not the window is worked in pages:
+/// a key in a message the rule drops, or in a context record, is not sent. Control: the key in
+/// the person's comment, which pending lists, is.
+#[test]
+fn ctx_context_sends_only_the_subjects_of_the_messages_pending_lists() -> Result<()> {
+    let fixture = Fixture::new("context-subjects", false)?;
+    let request = fixture.path("context-request.json");
+    let stub = fixture.path("context-stub");
+    support::write_executable(
+        &stub,
+        &format!(
+            "#!/bin/sh\ncat > '{}'\nprintf '%s' '{{\"items\":[]}}'\n",
+            request.display()
+        ),
+    )?;
+    let config = fixture.path("tree/ctx.toml");
+    let source = format!(
+        "\n[context_source]\ncommand = ['{}']\ncallers = ['cycle@example.com']\nkey_pattern = 'OPS-[0-9]+'\n",
+        stub.display()
+    );
+    fs::write(&config, fs::read_to_string(&config)? + &source)?;
+    fixture.edit_records(|records| {
+        for (pointer, text) in [
+            (PERSON_COMMENT, "looks fine, see OPS-11"),
+            (PLAIN_BOT_COMMENT, "lint passed for OPS-13"),
+        ] {
+            *records
+                .iter_mut()
+                .find(|record| record.pointer("/record/pointer").and_then(Value::as_str) == Some(pointer))
+                .and_then(|record| record.pointer_mut("/record/text"))
+                .context("the record's text")? = json!(text);
+        }
+        records.push(json!({"source": "github", "record": {
+            "pointer": "github:example-org/tasks#7/comment/10", "stream": "github:example-org/tasks",
+            "ts": "2026-10-25T10:00:00Z", "label": "comment", "author": "ada",
+            "text": "the parent names OPS-10", "context": true, "raw": {"author_type": "User"}}}));
+        Ok(())
+    })?;
+    let output = fixture.ctx(&["--json", "context", WINDOW])?;
+
+    assert!(output.status.success(), "{output:?}");
+    let sent: Value = serde_json::from_str(&fs::read_to_string(&request)?)?;
+    assert_eq!(sent.get("subjects"), Some(&json!(["OPS-11"])), "{sent}");
+    Ok(())
+}
+
 #[test]
 fn writing_a_delta_prints_only_eligible_messages_but_stores_every_message() -> Result<()> {
     let fixture = Fixture::new("delta-write-filter", false)?;
