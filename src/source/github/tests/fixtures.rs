@@ -16,13 +16,14 @@ pub(super) use super::super::super::{
     FetchRequest, Session, SourceOutcome, SourceRef, StreamStatus,
 };
 pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
+pub(super) use super::super::events::Event;
 pub(super) use super::super::records::{
     commits_url, compare_url, head_url, issue_comments_url, issues_url, pull_review_comments_url,
     pull_reviews_url, stream_id,
 };
 pub(super) use super::super::{
-    declared_list_ids, excluded_repositories, fetch_with_api, installations, Excluded, GithubApi,
-    GithubConfig, Request, PROTOCOL_VERSION,
+    declared_list_ids, excluded_repositories, fetch_with_api, installations, parse_config,
+    Excluded, GithubApi, GithubConfig, Out, Request, PROTOCOL_VERSION,
 };
 
 pub(super) const WINDOW_END: &str = "2026-10-27T00:00:00Z";
@@ -60,8 +61,21 @@ pub(super) struct FakeGithub {
     /// How many more requests for each URL GitHub refuses with `401`, as it refuses a token from
     /// the token secret that the minter has since replaced.
     pub(super) unauthorized: RefCell<BTreeMap<String, u32>>,
+    /// What GitHub answers to each URL it refuses with an HTTP status, as the client reports
+    /// that refusal: `GitHub answered <status> <body>, to GET <url>`.
+    pub(super) failures: RefCell<BTreeMap<String, String>>,
     /// For each time the source read the token secret again, how many reads it had sent then.
     pub(super) tokens_read_at: RefCell<Vec<usize>>,
+    /// What the GraphQL API answers of each item (`owner/name#n`) to a fact query.
+    pub(super) items: RefCell<BTreeMap<String, Value>>,
+    /// What the GraphQL API answers of each pull request's head (`owner/name#n`).
+    pub(super) heads: RefCell<BTreeMap<String, Value>>,
+    /// Errors the GraphQL API answers to every fact query, with no data, when set.
+    pub(super) fact_errors: RefCell<Option<Value>>,
+    /// Whether the token lacks the check and status permissions.
+    pub(super) readiness_limited: bool,
+    /// Every line the source logged, oldest first.
+    pub(super) logged: RefCell<Vec<Event>>,
 }
 
 impl FakeGithub {
@@ -109,6 +123,56 @@ impl FakeGithub {
             })
             .collect()
     }
+
+    /// How many fact queries the source sent.
+    pub(super) fn fact_queries(&self) -> usize {
+        self.graphql_log
+            .borrow()
+            .iter()
+            .filter(|request| is_fact_query(request))
+            .count()
+    }
+
+    /// The answer to a fact query: each asked item this fake knows, under its alias.
+    fn facts(&self, request: &Value) -> Value {
+        if let Some(errors) = self.fact_errors.borrow().clone() {
+            return json!({"data": null, "errors": errors});
+        }
+        let query = request
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let known = if query.contains("latestOpinionatedReviews") {
+            self.heads.borrow()
+        } else {
+            self.items.borrow()
+        };
+        let variable = |name: &str| request.pointer(&format!("/variables/{name}")).cloned();
+        let repository = format!(
+            "{}/{}",
+            variable("o")
+                .and_then(|o| o.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            variable("n")
+                .and_then(|n| n.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+        );
+        let mut nodes = serde_json::Map::new();
+        for index in 0.. {
+            let Some(number) = variable(&format!("i{index}")).and_then(|n| n.as_u64()) else {
+                break;
+            };
+            if let Some(node) = known.get(&format!("{repository}#{number}")) {
+                nodes.insert(format!("i{index}"), node.clone());
+            }
+        }
+        json!({"data": {"repository": nodes}})
+    }
+}
+
+/// Whether `request` asks for item or head facts rather than when repositories changed.
+pub(super) fn is_fact_query(request: &Value) -> bool {
+    request.pointer("/variables/o").is_some()
 }
 
 impl GithubApi for FakeGithub {
@@ -148,15 +212,28 @@ impl GithubApi for FakeGithub {
                     .context(Unauthorized),
             );
         }
-        self.pages
-            .borrow()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| anyhow!("no fake page for {url}"))
+        if let Some(failure) = self.failures.borrow().get(url) {
+            return Err(anyhow!("{failure}"));
+        }
+        if let Some(page) = self.pages.borrow().get(url) {
+            return Ok(page.clone());
+        }
+        // A ruleset read the test does not answer finds no rules endpoint (`404`), so the
+        // branch's classic protection rule decides.
+        if url.contains("/rules/branches/") {
+            return Ok(Page {
+                kind: PageKind::Missing,
+                ..Page::default()
+            });
+        }
+        Err(anyhow!("no fake page for {url}"))
     }
 
     fn graphql(&self, _installation: u64, request: &Value) -> Result<Value> {
         self.graphql_log.borrow_mut().push(request.clone());
+        if is_fact_query(request) {
+            return Ok(self.facts(request));
+        }
         let variables = request
             .get("variables")
             .and_then(Value::as_object)
@@ -188,6 +265,10 @@ impl GithubApi for FakeGithub {
         let sent = self.get_log.borrow().len();
         self.tokens_read_at.borrow_mut().push(sent);
         Ok(())
+    }
+
+    fn readiness_limited(&self, _installation: u64) -> bool {
+        self.readiness_limited
     }
 }
 
@@ -275,7 +356,10 @@ pub(super) fn run_declaring(
         &installations,
         &excluded,
         api,
-        &mut |message| session.accept(message).map(|_| ()),
+        &mut Out {
+            sink: &mut |message| session.accept(message).map(|_| ()),
+            log: &mut |event| api.logged.borrow_mut().push(event),
+        },
     );
     Ok(session.finish(run))
 }
@@ -286,6 +370,9 @@ pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> Github
         request_budget: budget,
         rate_limit_floor: floor,
         exclude_repository_ids: Vec::new(),
+        person_login: None,
+        agent_logins: Vec::new(),
+        facts_query_budget: 60,
     }
 }
 

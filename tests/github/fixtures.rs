@@ -155,6 +155,9 @@ pub(super) struct Busy {
     pub(super) main: Option<String>,
     /// The repository's answer to the GraphQL pre-pass; without one, `/graphql` answers 404.
     pub(super) activity: Option<Value>,
+    /// The first item's answer to a fact query (a body that asks `issueOrPullRequest`); without
+    /// one, the answer holds no item.
+    pub(super) facts: Option<Value>,
     /// The most commits a comparison lists across its pages; its `total_commits` still counts
     /// them all.
     pub(super) compare_cap: Option<usize>,
@@ -210,6 +213,16 @@ impl Busy {
             ));
         }
         if path == "/graphql" {
+            if request.body.contains("issueOrPullRequest") {
+                let items = self
+                    .facts
+                    .as_ref()
+                    .map_or_else(|| json!({}), |node| json!({ "i0": node }));
+                return Ok(Response::json(
+                    200,
+                    json!({ "data": { "repository": items } }).to_string(),
+                ));
+            }
             return Ok(self.activity.as_ref().map_or_else(
                 || Response::json(404, "{}"),
                 |node| Response::json(200, json!({ "data": { "r0": node } }).to_string()),

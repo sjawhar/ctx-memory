@@ -12,6 +12,9 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
+use super::events::{RequestLine, Unread};
+use super::facts::{follow_items, merge_facts, Facts};
+use super::pulls::Wait;
 use super::records::{
     comment_built, comment_time, commit_built, commit_time, commits_url, compare_url, head_url,
     issue_built, issue_comments_url, issues_url, item_time, pull_review_comments_url,
@@ -23,42 +26,70 @@ use super::{FetchRequest, GithubApi};
 pub(super) struct Collected {
     pub(super) records: Vec<Record>,
     pub(super) warnings: Vec<String>,
+    /// The facts the stream's reads left unread, each one a warning too.
+    pub(super) unread: Vec<Unread>,
+    /// What became of each pending review request the stream's fact reads found.
+    pub(super) requests: Vec<RequestLine>,
     pub(super) held: usize,
     pub(super) cursor: String,
     /// Why the stream stopped before it read everything it planned, when it did.
     pub(super) stop: Option<Stop>,
 }
 
+impl Collected {
+    /// A stream with nothing read yet, which `cursor` follows.
+    pub(super) const fn new(cursor: String) -> Self {
+        Self {
+            records: Vec::new(),
+            warnings: Vec::new(),
+            unread: Vec::new(),
+            requests: Vec::new(),
+            held: 0,
+            cursor,
+            stop: None,
+        }
+    }
+
+    /// Ends the read of `stream`: while its item facts cannot be read, it holds `held_cursor`,
+    /// the cursor it was given; under the rule (`ruled`), a stream that stopped leaves unread
+    /// the facts of every item it did not list, however many those are.
+    fn finish(mut self, held_cursor: Option<&str>, ruled: bool, stream: &str) -> Self {
+        if let Some(cursor) = held_cursor {
+            cursor.clone_into(&mut self.cursor);
+        }
+        if let Some(reason) = self
+            .stop
+            .filter(|_| ruled)
+            .and_then(|stop| Wait::from(stop).unread())
+        {
+            self.unread.push(Unread::new(Some(stream), reason, None));
+        }
+        self
+    }
+}
+
 /// Reads one repository's stream. A part of it the deployment excludes whole — every issue
 /// and pull request with their follow-ups (`github:<owner>/<repo>#…`), or every commit
 /// (`github:<owner>/<repo>@…`) — is not read at all: the fetch would drop all of it, and a
 /// repository whose agents commit thousands of times an hour would spend the run's budget on
-/// it.
+/// it. Under the eligibility rule (`facts`) no commit is read either, since the rule drops
+/// every one, and the facts of each issue listed are read ([`follow_items`]); while they
+/// cannot be ([`Facts::Held`]), the stream holds the cursor it was given.
 pub(super) fn collect_repo<C: GithubApi + ?Sized>(
-    installation: u64,
     repo: &Repo,
     request: &FetchRequest,
     exclusion: &Exclusion,
-    governor: &mut Governor,
-    api: &C,
+    facts: &mut Facts<'_>,
+    reader: &mut Reader<'_, C>,
 ) -> Result<Collected> {
     let stream = stream_id(repo);
     let window_end = request.window_end;
     let input_cursor = request.cursors.get(&stream).map(String::as_str);
     let position = Position::read(input_cursor, window_end, request.backfill_hours)?;
     let base = api_base();
-    let mut collected = Collected {
-        records: Vec::new(),
-        warnings: Vec::new(),
-        held: 0,
-        cursor: rfc3339(window_end),
-        stop: None,
-    };
-    let mut reader = Reader {
-        api,
-        installation,
-        governor,
-    };
+    let mut collected = Collected::new(rfc3339(window_end));
+    let ruled = !matches!(facts, Facts::Off);
+    let held_cursor = matches!(facts, Facts::Held).then(|| given_cursor(input_cursor, &position));
 
     // Phase one: the issues feed carries both issues and pull requests, the oldest change first.
     // It stops early when the budget is no more than its open issues' own follow-ups will cost,
@@ -93,7 +124,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
                 repo,
                 position.stored,
                 window_end,
-                &mut reader,
+                reader,
                 &mut collected,
             )?;
             if halt.is_some() {
@@ -102,6 +133,20 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             }
             finished += 1;
         }
+    }
+    // Under the eligibility rule, the facts of each issue listed, and of each the watch list
+    // holds, become review-request and assigned records.
+    if let Facts::Read(facts) = facts {
+        let numbers: Vec<u64> = issues
+            .iter()
+            .filter_map(|item| item.get("number").and_then(Value::as_u64))
+            .collect();
+        let followed = follow_items(repo, &numbers, facts, window_end, reader);
+        merge_facts(&mut collected.records, &stream, &followed.facts);
+        collected.records.extend(followed.records);
+        collected.warnings.extend(followed.warnings);
+        collected.unread.extend(followed.unread);
+        collected.requests.extend(followed.requests);
     }
     if let Some(stop) = stop {
         // The feed resumes after the last issue the run finished. An issue changed after the
@@ -112,7 +157,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             .filter_map(feed_key)
             .rfind(|(time, _)| *time <= window_end)
             .map(|(time, number)| (time, Some(number)));
-        return Ok(stopped(
+        let collected = stopped(
             collected,
             &position,
             resume,
@@ -120,7 +165,8 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             input_cursor,
             stop,
             &stream,
-        ));
+        );
+        return Ok(collected.finish(held_cursor.as_deref(), ruled, &stream));
     }
 
     // Phase three: the default branch's commits, once every issue is stored.
@@ -128,12 +174,12 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let commits = if exclusion.covers(&format!("{stream}@")) {
         Commits::default()
     } else {
-        read_commits(&base, repo, &position, window_end, &mut reader)?
+        read_commits(&base, repo, &position, window_end, reader)?
     };
     for item in &commits.items {
         push_built(&mut collected, commit_built(item, repo, window_end));
     }
-    Ok(after_commits(
+    let collected = after_commits(
         collected,
         &position,
         commits,
@@ -141,7 +187,8 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         input_cursor,
         &stream,
         window_end,
-    ))
+    );
+    Ok(collected.finish(held_cursor.as_deref(), ruled, &stream))
 }
 
 /// Ends a stream once its commits are read, or the run stopped in them.
@@ -274,11 +321,17 @@ fn stopped(
             .warnings
             .push(stop.warning(stream, Some(&next.describe())));
     } else {
-        collected.cursor = input_cursor.map_or_else(|| rfc3339(position.stored), str::to_owned);
+        collected.cursor = given_cursor(input_cursor, position);
         collected.warnings.push(stop.warning(stream, None));
     }
     collected.stop = Some(stop);
     collected
+}
+
+/// The cursor a stream holds: the one the run was given, or for a stream read the first time,
+/// the time it reads from.
+fn given_cursor(input_cursor: Option<&str>, position: &Position) -> String {
+    input_cursor.map_or_else(|| rfc3339(position.stored), str::to_owned)
 }
 
 /// What the commits phase read: the commits, the head they belong to, why it stopped, where
@@ -620,13 +673,21 @@ fn short_comparison(
 }
 
 /// What one stream reads GitHub with: the client and installation, and the run's governor.
-struct Reader<'r, C: ?Sized> {
-    api: &'r C,
-    installation: u64,
+pub(super) struct Reader<'r, C: ?Sized> {
+    pub(super) api: &'r C,
+    pub(super) installation: u64,
     governor: &'r mut Governor,
 }
 
-impl<C: GithubApi + ?Sized> Reader<'_, C> {
+impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
+    pub(super) const fn new(api: &'r C, installation: u64, governor: &'r mut Governor) -> Self {
+        Self {
+            api,
+            installation,
+            governor,
+        }
+    }
+
     fn drain(
         &mut self,
         first: String,
@@ -742,7 +803,12 @@ impl<C: GithubApi + ?Sized> Reader<'_, C> {
     /// budget has a request left; when it has none, the read fails with that try's error. A try
     /// GitHub refused with a token from the token secret ([`Unauthorized`]) is sent once more,
     /// after the secret is read again, on the same terms.
-    fn page(&mut self, url: &str, needed: u32, missing_ok: bool) -> Result<Result<Page, Stop>> {
+    pub(super) fn page(
+        &mut self,
+        url: &str,
+        needed: u32,
+        missing_ok: bool,
+    ) -> Result<Result<Page, Stop>> {
         if let Some(stop) = self.governor.blocked(self.installation) {
             return Ok(Err(stop));
         }
@@ -995,6 +1061,17 @@ pub(super) enum Stop {
     Truncated,
     RateLimit,
     Throttled,
+}
+
+/// What a request waits on when a stream's stop leaves its facts unread.
+impl From<Stop> for Wait {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Budget | Stop::Truncated => Self::RestBudget,
+            Stop::RateLimit => Self::RestRateLimit,
+            Stop::Throttled => Self::RestThrottled,
+        }
+    }
 }
 
 impl Stop {

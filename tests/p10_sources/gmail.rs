@@ -656,3 +656,114 @@ fn gmail_thread_resolution_works_without_a_slack_token_and_orders_messages() -> 
     assert!(first < second);
     Ok(())
 }
+
+/// `gmail_message` as GitHub's notification mail: why GitHub sent it, and who acted.
+fn github_mail(id: &str, reason: &str) -> Value {
+    let mut message = gmail_message(id, "1792944000000");
+    if let Some(headers) = message
+        .pointer_mut("/payload/headers")
+        .and_then(Value::as_array_mut)
+    {
+        headers.push(json!({"name": "X-GitHub-Reason", "value": reason}));
+        headers.push(json!({"name": "X-GitHub-Sender", "value": "ada"}));
+    }
+    message
+}
+
+/// With `github_notification_rule = "eligible-only"`, `ctx fetch` stores GitHub's notification
+/// mail only when it names or needs the GitHub source's person. Control: without the key the
+/// same fetch stores both mails.
+#[test]
+fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Result<()> {
+    let _environment = environment_lock();
+    for ruled in [true, false] {
+        let root = scratch(&format!("gmail-eligible-{ruled}"))?;
+        // The fake answers the first route a request line holds, so each message comes before
+        // the listing whose path it extends.
+        let server = FakeGoogle::start(vec![
+            (
+                "/gmail/v1/users/me/profile",
+                json!({"emailAddress": "ada@example.com", "historyId": "4242"}),
+            ),
+            (
+                "/gmail/v1/users/me/messages/eeeeeeeeeeeeeeee",
+                github_mail("eeeeeeeeeeeeeeee", "mention"),
+            ),
+            (
+                "/gmail/v1/users/me/messages/ffffffffffffffff",
+                github_mail("ffffffffffffffff", "subscribed"),
+            ),
+            (
+                "/gmail/v1/users/me/messages",
+                json!({"messages": [{"id": "eeeeeeeeeeeeeeee"}, {"id": "ffffffffffffffff"}]}),
+            ),
+        ])?;
+        let tree = root.join("tree");
+        std::fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+        let rule = if ruled {
+            "github_notification_rule = \"eligible-only\"\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            tree.join("ctx.toml"),
+            format!(
+                "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"gmail\"\nkind = \"gmail\"\n{rule}\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n"
+            ),
+        )?;
+        let output = run_ctx(
+            &root,
+            server.base(),
+            &[
+                "fetch",
+                "--source",
+                "gmail",
+                "--window-end",
+                "2026-10-25T18:00:00Z",
+            ],
+            &[],
+        )?;
+        let stored = window_pointers(&root.join("data/windows"));
+        remove_scratch(&root)?;
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = if ruled {
+            vec!["gmail:eeeeeeeeeeeeeeee".to_owned()]
+        } else {
+            vec![
+                "gmail:eeeeeeeeeeeeeeee".to_owned(),
+                "gmail:ffffffffffffffff".to_owned(),
+            ]
+        };
+        assert_eq!(stored?, expected, "ruled: {ruled}");
+    }
+    Ok(())
+}
+
+/// The pointers of the records every window under `windows` holds, sorted.
+fn window_pointers(windows: &std::path::Path) -> Result<Vec<String>> {
+    let mut pointers = Vec::new();
+    for entry in std::fs::read_dir(windows)
+        .with_context(|| format!("reading {}", windows.display()))?
+        .filter_map(Result::ok)
+    {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("records.jsonl")) else {
+            continue;
+        };
+        for line in text.lines() {
+            let value: Value = serde_json::from_str(line)?;
+            pointers.extend(
+                value
+                    .pointer("/record/pointer")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    pointers.sort();
+    Ok(pointers)
+}

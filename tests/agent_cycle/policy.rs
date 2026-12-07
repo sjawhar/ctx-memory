@@ -9,7 +9,7 @@ use ctx_memory::cli::{parse_argv, Cli, Command as CtxCommand, Remote};
 use serde_json::Value;
 
 use crate::fixtures::{
-    maintenance_passes, remove_scratch, repo, runner, scratch, script_function,
+    ledger_constants, maintenance_passes, remove_scratch, repo, runner, scratch, script_function,
     session_instructions,
 };
 
@@ -90,7 +90,7 @@ fn the_cycle_approves_no_tool_call_by_itself() -> Result<()> {
         "the cycle does not name the approval mode its session runs under"
     );
     assert!(
-        script.contains("--config /opt/ctx-memory/policy.yml"),
+        script.contains("--config \"$runner_root/policy.yml\""),
         "the cycle does not load the policy that bounds its shell"
     );
     Ok(())
@@ -177,8 +177,6 @@ fn the_shell_admits_only_the_ctx_subcommands_the_cycle_needs() -> Result<()> {
     let expected: BTreeSet<String> = [
         "cite verify",
         "dossier",
-        "marker advance",
-        "marker page",
         "open",
         "pending",
         "record show",
@@ -194,6 +192,19 @@ fn the_shell_admits_only_the_ctx_subcommands_the_cycle_needs() -> Result<()> {
         subcommands, expected,
         "the policy admits a different set of subcommands than the cycle needs"
     );
+    // The runner moves the marker once the session has ended, past what the disposition ledger
+    // covers; a session's own move would pass messages no ledger line covers.
+    for probe in [
+        "ctx marker advance 20261101T010000Z-0001",
+        "ctx marker page 20261101T010000Z-0001 'echo:C0EXAMPLE01/1'",
+    ] {
+        for pattern in &allowed {
+            ensure!(
+                !admits(pattern, probe)?,
+                "the allow `{pattern}` admits `{probe}`, a move only the runner makes"
+            );
+        }
+    }
 
     for probe in [
         "ctx a/../../../bin/sh /workspace/x.sh",
@@ -510,7 +521,8 @@ fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "set -eu\n{}\n{}\n{}\n{}\n{call}",
+            "set -eu\n{}\n{}\n{}\n{}\n{}\n{call}",
+            ledger_constants()?,
             script_function("shell_rule")?,
             script_function("pass_complete_line")?,
             script_function("maintenance_prompt")?,

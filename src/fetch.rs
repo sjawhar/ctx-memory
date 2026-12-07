@@ -14,6 +14,7 @@ use crate::config::{DataDir, SourceConfig, StateDir};
 use crate::context::Context;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta::{self, Delta};
+use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::lease::{self, Lease};
 use crate::record::Record;
@@ -34,6 +35,10 @@ use crate::windows::{
 pub struct FetchOptions {
     pub window_end: DateTime<Utc>,
     pub only: Vec<String>,
+    /// Seed the GitHub watch list from the windows after the marker before the sources run.
+    pub watch_waiting: bool,
+    /// Seed the GitHub watch list with the items this file names before the sources run.
+    pub watch_items: Option<PathBuf>,
 }
 
 /// The published window, source results, and cursor movement from a fetch execution.
@@ -57,7 +62,19 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let state = context.state()?;
     let data = context.data()?;
     validate_selection(&context.config.sources, &options.only)?;
+    if options.watch_waiting {
+        let (items, windows) = seed::from_waiting(context, data)?;
+        eprintln!("ctx fetch: watch: seeded {items} item(s) from {windows} window(s)");
+    }
+    if let Some(file) = &options.watch_items {
+        let items = seed::from_file(context, data, file)?;
+        eprintln!(
+            "ctx fetch: watch: seeded {items} item(s) from {}",
+            file.display()
+        );
+    }
     let exclusion = Exclusion::configured(&context.config)?;
+    let eligibility = Eligibility::configured(&context.config)?;
 
     let cursors = cursor::load(&data.cursors())?;
     // Read before the window is staged, so a file this build cannot read stops the fetch with
@@ -95,7 +112,14 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
             &exclusion,
         )?;
         collected.warnings.extend(span.warning(&spec.id, &result));
-        collect_source_result(spec, result, &mut collected, &store, &exclusion)?;
+        collect_source_result(
+            spec,
+            result,
+            &mut collected,
+            &store,
+            &exclusion,
+            &eligibility,
+        )?;
     }
 
     let Collected {
@@ -704,6 +728,7 @@ fn collect_source_result(
     collected: &mut Collected,
     store: &Store,
     exclusion: &Exclusion,
+    eligibility: &Eligibility,
 ) -> Result<()> {
     let SourceRun {
         cursors,
@@ -734,6 +759,13 @@ fn collect_source_result(
         .into_iter()
         .filter(|record| !exclusion.matches(&record.pointer))
         .collect::<Vec<_>>();
+    let (fetched, refused) = eligible_records(fetched, eligibility);
+    if refused > 0 {
+        collected.warnings.push(format!(
+            "source {}: {refused} message(s) were not eligible and are not stored",
+            spec.id
+        ));
+    }
     let held = store.unchanged(&fetched)?;
     let (records, repeated) = window_records(&fetched, &held);
     for (stream, count) in repeated {
@@ -871,3 +903,19 @@ impl SourceRun {
             .any(|stream| !self.cursors.contains_key(stream))
     }
 }
+
+/// The records of `records` the eligibility rule keeps, a source's context records kept as they
+/// are, and how many it refused.
+fn eligible_records(records: Vec<Record>, eligibility: &Eligibility) -> (Vec<Record>, usize) {
+    let before = records.len();
+    let kept: Vec<Record> = records
+        .into_iter()
+        .filter(|record| record.context || eligibility.admits(record))
+        .collect();
+    let refused = before - kept.len();
+    (kept, refused)
+}
+
+mod seed;
+#[cfg(test)]
+mod tests;

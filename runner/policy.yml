@@ -85,7 +85,9 @@ bash:
     # is refused with everything else. `ctx record show` reads one record of the server's tree;
     # `ctx record put` and `ctx record rm` have no rule: the session writes only through the
     # record tools above, and at the shell `ctx record put <path> <file>` would read any file
-    # the session's user can read into a record.
+    # the session's user can read into a record. `ctx marker advance` and `ctx marker page` have
+    # none either: the runner moves the marker after the session, past what the disposition
+    # ledger covers, and a session that moved it fails the cycle.
     - match: "ctx rules"
       approval: allow
     - match: "ctx pending"
@@ -111,8 +113,4 @@ bash:
     - match: "ctx cite verify *"
       approval: allow
     - match: "ctx sweep"
-      approval: allow
-    - match: "ctx marker advance *"
-      approval: allow
-    - match: "ctx marker page *"
       approval: allow
