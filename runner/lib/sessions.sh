@@ -183,10 +183,12 @@ summarize_events() {
 			| capture("^(?:.*?: )??(?<kind>[a-z][a-z0-9-]{0,63}) — ").kind
 			| . as $kind | if any(known_kinds[]; . == $kind) then $kind else "other" end;
 		# The record tool runs `ctx --json record put`, whose answer to a write the server did not
-		# make is the JSON envelope of the CLI: the stale_record error of the record guard as
-		# {"error":{"message":"stale_record: …"}}, the findings of a refused write as
-		# {"data":{"findings":[{"kind":…},…]}}. omp may put "Error: " before the text of the tool.
-		def envelope: ltrimstr("Error: ") | (try fromjson catch null) | objects;
+		# make is the JSON envelope of the CLI, on one line, first: the stale_record error of the
+		# record guard as {"error":{"message":"stale_record: …"}}, the findings of a refused write
+		# as {"data":{"findings":[{"kind":…},…]}}. omp may put "Error: " before the text of the
+		# tool, and the tool puts the standard error of ctx after it, such as the line ctx writes
+		# each time the server defers the write; only the first line is read as the answer.
+		def envelope: ltrimstr("Error: ") | split("\n")[0] | (try fromjson catch null) | objects;
 		def stale_answer: ltrimstr("Error: ") as $text
 			| ($text | startswith("stale_record: "))
 				or any($text | envelope | .error | objects | .message | strings; startswith("stale_record: "));

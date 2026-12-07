@@ -904,6 +904,7 @@ if grep -q REFUSE "$call/stdin" 2>/dev/null; then
     exit 1
 fi
 if grep -q STALE "$call/stdin" 2>/dev/null; then
+    echo 'ctx: /v1/records/put: the server answered 503 Service Unavailable: this copy does not hold the write lease yet; sending it again in 1 s' >&2
     jq -nc --arg path "$path" '{{version:1,command:"record put",error:{{message:"stale_record: \($path) changed since the writer read it; read it again with ctx record show and write it again"}}}}'
     exit 1
 fi

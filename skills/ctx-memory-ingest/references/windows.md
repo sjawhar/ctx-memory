@@ -41,9 +41,11 @@
    again. A write that fails with `stale_record` changes nothing either: a record it names
    changed since you read it, so read that record again with
    `ctx record show <path> --json`, make your change to the text it holds now, and write
-   again with its new `sha256`. Write a record before the page that links to it, or in the
-   same call; new records that link each other go in one call, which the server commits all
-   or none of.
+   again with its new `sha256`. A record whose write you could not land does not hold what
+   you meant to write: name it in no disposition of the `window-result` line, so those
+   messages' window waits for the next cycle. Write a record before the page that links to
+   it, or in the same call; new records that link each other go in one call, which the server
+   commits all or none of.
 10. Once every record is written, run `ctx sweep` for the whole tree, fix each structural
     finding you can with another write, and report the rest to whoever runs the cycle.
 11. End your last message with the `window-result` line in

@@ -564,6 +564,7 @@ fn each_prompt_states_how_a_write_names_its_hash_and_answers_a_stale_one() -> Re
             "stale_record changed nothing",
             "read that record again",
             "write it again with its new sha256",
+            "names it for none of those messages",
         ] {
             ensure!(
                 prompt.contains(wanted),

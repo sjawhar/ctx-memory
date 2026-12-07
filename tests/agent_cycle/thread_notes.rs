@@ -862,3 +862,56 @@ fn a_failed_record_tool_result_does_not_acknowledge_a_note_but_success_does() ->
     }
     Ok(())
 }
+
+/// `undisposed` opens `<window>.jsonl` only for a window id of the contract's shape
+/// (`window_id`), so a window named `../outside` cannot be covered by a file beside the ledger
+/// directory that holds a complete line for it. Control: a window id of the shape, whose file
+/// holds such a line, is covered.
+#[test]
+fn a_window_id_of_another_shape_reads_no_ledger_file() -> Result<()> {
+    let h = Harness::new("window-id-ledger")?;
+    for (window, path) in [
+        ("../outside", "data/outside.jsonl"),
+        ("w1", "data/dispositions/w1.jsonl"),
+    ] {
+        let line = json!({"pointer":"p","window":window,"at":"2026-12-01T00:00:00Z",
+            "disposition":"none","reason":"nothing-new","mode":"windows","session":"s"});
+        std::fs::write(h.root.join(path), format!("{line}\n"))?;
+    }
+    let outside = h.json(r#"printf %s "$(undisposed ../outside '["p"]')""#)?;
+    let inside = h.json(r#"printf %s "$(undisposed w1 '["p"]')""#)?;
+    ensure!(
+        outside == json!(1) && inside == json!(0),
+        "a window id of another shape read a ledger file, or one of the shape did not: \
+         outside {outside}, inside {inside}"
+    );
+    Ok(())
+}
+
+/// `window_result` keeps a window only when its id has the contract's shape, so
+/// `write_dispositions` never appends to `<ledger>/../outside.jsonl`. Control: the same result
+/// for a window of the shape is kept.
+#[test]
+fn window_result_keeps_only_window_ids_of_the_shape() -> Result<()> {
+    let h = Harness::new("window-id-result")?;
+    let window_result = crate::fixtures::script_function("window_result")?;
+    for (window, kept) in [("../outside", false), ("w1", true)] {
+        let pending =
+            json!({"data":{"windows":[{"window":window,"listed_pointers":["p"]}],"threads":[]}});
+        let result = json!({"windows":[{"window":window,"dispositions":[{"reason":"nothing-new","pointers":["p"]}]}]});
+        let event = json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":format!("done\n\nwindow-result {result}")}]}});
+        std::fs::write(h.root.join("s.events.json"), format!("{event}\n"))?;
+        h.put("window-pending", &pending)?;
+        let out = h.json(&format!(
+            "{window_result}\nwindow_result \"$TEST_ROOT/s\" \"$(cat \"$TEST_ROOT/window-pending\")\""
+        ))?;
+        let has = out
+            .pointer("/windows/0/window")
+            .is_some_and(|w| w == &json!(window));
+        ensure!(
+            has == kept,
+            "window {window}: kept {has}, not {kept}: {out}"
+        );
+    }
+    Ok(())
+}

@@ -1043,3 +1043,60 @@ fn run_session_with_stand_ins(root: &Path) -> Result<Streamed> {
         written: before + &after,
     })
 }
+
+/// The record tool fails a call with standard output and standard error joined by a newline, and
+/// `ctx` writes a line on standard error each time the server defers a write (src/remote.rs,
+/// `answer_write`: `ctx: <route>: the server answered 503 …; sending it again in <n> s`). A stale
+/// or refused write sent again after such a pause keeps its own result: the CLI's one-line JSON
+/// answer comes first, and the deferral line after it decides nothing.
+#[test]
+fn a_guarded_write_sent_again_after_a_deferral_keeps_its_result() -> Result<()> {
+    let deferral = "ctx: /v1/records/put: the server answered 503 Service Unavailable: this copy \
+                    does not hold the write lease yet; sending it again in 30 s";
+    let stale = json!({"version": 1, "command": "record put", "error": {"message":
+        "stale_record: decisions/ok.md changed since the writer read it; read it again with ctx \
+         record show and write it again"}})
+    .to_string();
+    let refused = json!({"version": 1, "command": "record put", "data": {"path": "decisions/q.md",
+        "findings": [{"kind": "quote", "detail": "SECRET"}]}})
+    .to_string();
+    let args = |path: &str| json!({"records": [{"path": path, "content": "SECRET record", "expect_sha256": "absent"}]});
+    let events = vec![
+        start("s0", "ctx_record_put", &args("decisions/ok.md")),
+        end(
+            "s0",
+            "ctx_record_put",
+            &format!("{stale}\n{deferral}"),
+            &json!({}),
+            true,
+        ),
+        start("s1", "ctx_record_put", &args("decisions/q.md")),
+        end(
+            "s1",
+            "ctx_record_put",
+            &format!("Error: {refused}\n{deferral}"),
+            &json!({}),
+            true,
+        ),
+    ];
+    let log = summarized(&stdout_of(&events))?;
+    let calls = lines_of(&log, "tool_call")?;
+    let expected = vec![
+        tool_line(
+            "INFO",
+            &json!({"tool": "ctx_record_put", "command": "record put",
+                "paths": ["decisions/ok.md"], "result": "stale"}),
+        ),
+        tool_line(
+            "WARNING",
+            &json!({"tool": "ctx_record_put", "command": "record put",
+                "paths": ["decisions/q.md"], "result": "refused", "refusals": ["quote"]}),
+        ),
+    ];
+    ensure!(
+        calls == expected,
+        "a write sent again after a deferral lost its result:\n{}",
+        serde_json::to_string_pretty(&calls)?
+    );
+    Ok(())
+}
