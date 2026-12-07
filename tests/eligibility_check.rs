@@ -165,23 +165,33 @@ impl Fixture {
         Ok(())
     }
 
+    /// Rewrites the new messages of the window's `delta.json` with `edit`, which gets them as
+    /// JSON.
+    fn edit_messages(&self, edit: impl FnOnce(&mut Vec<Value>) -> Result<()>) -> Result<()> {
+        let path = self.window_file("delta.json");
+        let mut delta: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        edit(
+            delta
+                .get_mut("new_messages")
+                .and_then(Value::as_array_mut)
+                .context("the delta's messages")?,
+        )?;
+        fs::write(&path, delta.to_string())?;
+        Ok(())
+    }
+
     /// Lists `pointer` a second time in the window's delta, right after its first entry, as a
     /// fetch that read the message twice wrote it.
     fn list_twice(&self, pointer: &str) -> Result<()> {
-        let path = self.window_file("delta.json");
-        let mut delta: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        let messages = delta
-            .get_mut("new_messages")
-            .and_then(Value::as_array_mut)
-            .context("the delta's messages")?;
-        let at = messages
-            .iter()
-            .position(|message| message["pointer"] == pointer)
-            .context("the delta lists the message")?;
-        let copy = messages.get(at).cloned().context("the message")?;
-        messages.insert(at + 1, copy);
-        fs::write(&path, delta.to_string())?;
-        Ok(())
+        self.edit_messages(|messages| {
+            let at = messages
+                .iter()
+                .position(|message| message["pointer"] == pointer)
+                .context("the delta lists the message")?;
+            let copy = messages.get(at).cloned().context("the message")?;
+            messages.insert(at + 1, copy);
+            Ok(())
+        })
     }
 
     /// `ctx` and `arguments` on the share itself.
@@ -1025,19 +1035,15 @@ fn a_delta_that_lists_two_versions_of_a_message_is_read_at_the_newer() -> Result
         }
         Ok(())
     })?;
-    let path = fixture.window_file("delta.json");
-    let mut delta: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let messages = delta
-        .get_mut("new_messages")
-        .and_then(Value::as_array_mut)
-        .context("the delta's messages")?;
-    for (ts, text) in versions {
-        messages.push(
-            json!({"pointer": EDITED, "label": "comment", "ts": ts, "author": "ada",
-            "is_reply": false, "thread": null, "excerpt": text, "matches": []}),
-        );
-    }
-    fs::write(&path, delta.to_string())?;
+    fixture.edit_messages(|messages| {
+        for (ts, text) in versions {
+            messages.push(
+                json!({"pointer": EDITED, "label": "comment", "ts": ts, "author": "ada",
+                "is_reply": false, "thread": null, "excerpt": text, "matches": []}),
+            );
+        }
+        Ok(())
+    })?;
     let pending = fixture.ctx(&["--json", "pending"])?;
     let rows = fixture.ctx(&["--json", "eligible", "--window", WINDOW])?;
 
