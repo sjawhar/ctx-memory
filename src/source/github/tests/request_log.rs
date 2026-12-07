@@ -54,6 +54,8 @@ fn each_why_is_named_as_json_names_it_and_reads_back() -> Result<()> {
         Wait::RestBudget,
         Wait::RestRateLimit,
         Wait::RestThrottled,
+        Wait::MergeConflict,
+        Wait::BehindBase,
     ];
     let whys = [
         Why::ByName,
