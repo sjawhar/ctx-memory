@@ -387,6 +387,7 @@ fn branch_rules<C: GithubApi + ?Sized>(
         let mut rules = BranchRules {
             code_owner: false,
             contexts: Vec::new(),
+            required_approvals: None,
             unseen_gates: BTreeSet::new(),
         };
         for rule in page.items {
@@ -395,6 +396,12 @@ fn branch_rules<C: GithubApi + ?Sized>(
                     rules.code_owner |= rule
                         .pointer("/parameters/require_code_owner_review")
                         .and_then(Value::as_bool)?;
+                    // Of several rulesets on one branch, GitHub requires the strictest count.
+                    rules.required_approvals = rules.required_approvals.max(
+                        rule.pointer("/parameters/required_approving_review_count")
+                            .and_then(Value::as_u64)
+                            .and_then(|count| u32::try_from(count).ok()),
+                    );
                 }
                 "required_status_checks" => {
                     for status in rule

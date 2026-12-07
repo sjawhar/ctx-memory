@@ -1175,3 +1175,143 @@ fn an_unknown_ruleset_gate_keeps_requests_waiting_and_is_logged_once_per_branch(
     );
     Ok(())
 }
+
+/// One reviewer's latest opinion of a head.
+fn head_review(state: &str, login: &str, commit: &str) -> Value {
+    json!({
+        "state": state,
+        "submittedAt": "2026-10-25T10:30:00Z",
+        "author": actor("Bot", login),
+        "commit": {"oid": commit},
+    })
+}
+
+/// Pull request 58 as a repository with a ruleset and no classic branch protection answers it:
+/// `base_ref` is GitHub's `baseRef`, and the review decision is null, as GitHub answers for
+/// such a branch whatever its ruleset says. The ruleset requires code-owner review, and
+/// `required` approving reviews when it says how many. `reviews` are the latest opinionated
+/// reviews of its head, whose one required check passed.
+fn ruleset_only(
+    base_ref: Value,
+    required: Option<u64>,
+    reviews: Vec<Value>,
+) -> Result<(FakeGithub, SourceOutcome)> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(58)]);
+    let mut item = changed(owner_pull(58), "/baseRef", base_ref)?;
+    *item
+        .get_mut("reviewDecision")
+        .context("the fixture has a review decision")? = Value::Null;
+    let head = changed(
+        fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+        "/latestOpinionatedReviews/nodes",
+        Value::Array(reviews),
+    )?;
+    knows(&fake, 58, item, Some(head));
+    let parameters = match required {
+        Some(required) => json!({
+            "require_code_owner_review": true,
+            "required_approving_review_count": required,
+        }),
+        None => json!({"require_code_owner_review": true}),
+    };
+    fake.page(
+        &format!(
+            "{}/repos/example-org/tasks/rules/branches/main?per_page=100",
+            api_base()
+        ),
+        page(vec![
+            json!({"type": "pull_request", "parameters": parameters}),
+        ]),
+    );
+    let outcome = run(&fake, &first_request()?, &ruled(60))?;
+    Ok((fake, outcome))
+}
+
+#[test]
+fn a_ruleset_only_change_with_no_review_decision_is_ready() -> Result<()> {
+    // The shape of a real change: no classic protection, so GitHub answers no review decision,
+    // while the ruleset requires code-owner review; someone else approved the head and the
+    // required check passed.
+    let (fake, outcome) = ruleset_only(
+        Value::Null,
+        Some(1),
+        vec![head_review("APPROVED", "example-reviewer", HEAD)],
+    )?;
+    assert_eq!(
+        labelled(&outcome, "review-request").len(),
+        1,
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&fake)?,
+        vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_ruleset_only_change_waits_on_requested_changes_and_on_missing_approvals() -> Result<()> {
+    for (name, required, reviews, why) in [
+        (
+            "changes requested at the head",
+            1,
+            vec![
+                head_review("APPROVED", "example-reviewer", HEAD),
+                head_review("CHANGES_REQUESTED", "example-other", HEAD),
+            ],
+            "changes-requested",
+        ),
+        (
+            "fewer approvals than the ruleset requires",
+            3,
+            vec![head_review("APPROVED", "example-reviewer", HEAD)],
+            "unreviewed-head",
+        ),
+        (
+            "no approving review count in the ruleset",
+            0,
+            vec![head_review("APPROVED", "example-reviewer", HEAD)],
+            "incomplete-facts",
+        ),
+    ] {
+        let (fake, outcome) =
+            ruleset_only(Value::Null, (required > 0).then_some(required), reviews)?;
+        assert!(
+            labelled(&outcome, "review-request").is_empty(),
+            "{name}: {:?}",
+            outcome.warnings
+        );
+        assert_eq!(
+            whys(&fake)?,
+            vec![("github:example-org/tasks#58".to_owned(), (*why).to_owned())],
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_whose_classic_protection_is_unreadable_stays_incomplete() -> Result<()> {
+    // Control: GitHub would not say whether the base has classic protection, so no rule the
+    // source read is the whole rule, and no review state can be derived.
+    let (fake, outcome) = ruleset_only(
+        json!({}),
+        Some(1),
+        vec![head_review("APPROVED", "example-reviewer", HEAD)],
+    )?;
+    assert!(
+        labelled(&outcome, "review-request").is_empty(),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        whys(&fake)?,
+        vec![(
+            "github:example-org/tasks#58".to_owned(),
+            "incomplete-facts".to_owned()
+        )]
+    );
+    Ok(())
+}

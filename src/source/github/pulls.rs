@@ -150,6 +150,9 @@ pub(super) enum Completeness {
 pub(super) struct BranchRules {
     pub(super) code_owner: bool,
     pub(super) contexts: Vec<String>,
+    /// How many approving reviews the branch needs, when a ruleset says. Classic protection
+    /// never sets it: GitHub answers a review decision for a branch that has it.
+    pub(super) required_approvals: Option<u32>,
     /// The ruleset rule types the source does not read that may block the merge until a result
     /// exists (`workflows`, `code_scanning`, `required_deployments`, or a type this build does
     /// not know). While any is set, no head fact can make the request ready: it waits with
@@ -209,7 +212,8 @@ pub enum Wait {
     /// A required check has not passed.
     Checks,
     RequiredCheckPending,
-    /// No one else approved the current head.
+    /// No one else approved the current head, or its approvals with the person's own would not
+    /// meet the count the branch requires.
     UnreviewedHead,
     /// Someone else requested changes.
     ChangesRequested,
@@ -625,6 +629,7 @@ fn classic_rules(node: &Value) -> Result<Option<BranchRules>> {
                             .context("invalid required status context")
                     })
                     .collect::<Result<_>>()?,
+                required_approvals: None,
                 unseen_gates: BTreeSet::new(),
             })
         })
@@ -793,6 +798,72 @@ fn only_owner_request(item: &ItemFacts, person: &str) -> bool {
             .all(|request| request.reviewer.is_user(person))
 }
 
+/// What the source makes of a pull request's review state.
+enum Review {
+    /// GitHub's own `reviewDecision`, or the state its other facts give when GitHub gives none.
+    State(ReviewDecision),
+    /// The head holds fewer approving reviews than the branch requires beside the person's own.
+    ShortOfApprovals,
+    /// Nothing the source read says what the review state is.
+    Unknown,
+}
+
+/// The review state of `item` for `person`, with the facts of its head when the run has them.
+///
+/// GitHub answers `reviewDecision: null` for a pull request whose base branch has no classic
+/// protection, whatever a ruleset on that branch requires, so a change under a ruleset alone
+/// would never be ready. Where classic protection was read and is absent, the state is derived
+/// from the facts the source already reads: the ruleset requires code-owner review, the
+/// person's code-owner request is the only one pending, no reviewer asks for changes, and the
+/// approvals of the head with the person's own would meet the count the ruleset requires. A
+/// ruleset that does not say that count leaves the state unknown, as unreadable classic
+/// protection does.
+fn review_state(item: &ItemFacts, head: Option<&HeadFacts>, person: &str) -> Review {
+    if let Some(decision) = &item.review_decision {
+        return Review::State(decision.clone());
+    }
+    if item.classic_protection != ClassicProtection::Absent {
+        return Review::Unknown;
+    }
+    let Some(rules) = &item.rules else {
+        return Review::Unknown;
+    };
+    let Some(required) = rules.required_approvals else {
+        return Review::Unknown;
+    };
+    if !rules.code_owner || !only_owner_request(item, person) {
+        return Review::Unknown;
+    }
+    // Before the head is read, the facts so far leave the person's review pending, so the run
+    // reads the head and decides there.
+    let Some(head) = head.filter(|head| item.head.as_deref() == Some(head.head.as_str())) else {
+        return Review::State(ReviewDecision::ReviewRequired);
+    };
+    if head.reviews.iter().any(|review| {
+        review.state == ReviewState::ChangesRequested
+            && !review.author.login.eq_ignore_ascii_case(person)
+    }) {
+        return Review::State(ReviewDecision::ChangesRequested);
+    }
+    let approvals = head
+        .reviews
+        .iter()
+        .filter(|review| {
+            review.state == ReviewState::Approved
+                && review.commit.as_deref() == Some(head.head.as_str())
+                && !review.author.login.eq_ignore_ascii_case(person)
+        })
+        .count();
+    if u32::try_from(approvals)
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
+        < required
+    {
+        return Review::ShortOfApprovals;
+    }
+    Review::State(ReviewDecision::ReviewRequired)
+}
+
 /// Whether the pull request's head facts can decide it: it is open, not a draft, not approved
 /// yet, the person is the one code owner whose review is pending, and the branch's ruleset
 /// holds no gate the source does not read.
@@ -805,10 +876,10 @@ pub(super) fn needs_head(item: &ItemFacts, person: &str) -> bool {
             .is_some_and(|rules| rules.code_owner && rules.unseen_gates.is_empty())
         && item.open
         && !item.draft
-        && item
-            .review_decision
-            .as_ref()
-            .is_some_and(ReviewDecision::awaits_review)
+        && matches!(
+            review_state(item, None, person),
+            Review::State(decision) if decision.awaits_review()
+        )
         && only_owner_request(item, person)
 }
 
@@ -884,10 +955,11 @@ fn code_owner_kind(
     if !only_owner_request(item, person) {
         return waiting(Wait::OtherCodeOwner);
     }
-    match &item.review_decision {
-        Some(ReviewDecision::Approved) => return waiting(Wait::Approved),
-        Some(decision) if decision.awaits_review() => {}
-        _ => return waiting(Wait::IncompleteFacts),
+    match review_state(item, head, person) {
+        Review::State(ReviewDecision::Approved) => return waiting(Wait::Approved),
+        Review::State(decision) if decision.awaits_review() => {}
+        Review::ShortOfApprovals => return waiting(Wait::UnreviewedHead),
+        Review::State(_) | Review::Unknown => return waiting(Wait::IncompleteFacts),
     }
     if !rules.unseen_gates.is_empty() {
         return waiting(Wait::UnreadGate);
