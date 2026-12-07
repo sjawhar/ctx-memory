@@ -610,8 +610,7 @@ fn the_driver_fills_again_after_a_rest_budget_stop_and_runs_the_check() -> Resul
     Ok(())
 }
 
-/// A fill still stopped at `--fill-runs` is unknown, and the check does not run: at a budget of
-/// 4, each fill follows one more of busy's pull requests and stops again.
+/// A fill still stopped at `--fill-runs` is unknown, and the check does not run.
 #[test]
 fn a_fill_still_stopped_at_the_fill_run_limit_is_unknown() -> Result<()> {
     let scenario = Scenario::settled("rest-budget-limit")?;
