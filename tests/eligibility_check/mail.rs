@@ -100,3 +100,42 @@ fn a_bots_review_comment_on_a_thread_that_mentions_the_person_passes_the_check()
     }
     Ok(())
 }
+
+/// A bot's mail whose text names nobody, on an issue whose title, and so the mail's Subject,
+/// names the person: the rule reads the text and drops it, and the check, reading the text too,
+/// passes `mentions-kept`.
+#[test]
+fn a_bots_mail_whose_subject_alone_names_the_person_passes_the_check() -> Result<()> {
+    let fixture = ruled_mail_fixture("check-subject-names-person")?;
+    let pointer = "gmail:cccccccccccccccc";
+    add_mail(
+        &fixture,
+        pointer,
+        "comment",
+        "example-reviewer[bot]",
+        "lint passed",
+    )?;
+    fixture.edit_records(|records| {
+        let mail = records
+            .iter_mut()
+            .find(|record| is_record_of(record, pointer))
+            .and_then(|record| record.get_mut("record"))
+            .and_then(Value::as_object_mut)
+            .context("the mail's record")?;
+        mail.insert(
+            "title".to_owned(),
+            json!("Re: [example-org/tools] Ask @example-person about the crash (Issue #12)"),
+        );
+        Ok(())
+    })?;
+    let output = fixture.check(&[])?;
+    let printed = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    for line in [
+        "mentions-kept: passed",
+        "  rows reason notification-not-for-person: 1",
+    ] {
+        assert!(printed.lines().any(|found| found == line), "{printed}");
+    }
+    Ok(())
+}

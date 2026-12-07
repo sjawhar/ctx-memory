@@ -71,6 +71,36 @@ fn findings(report: &super::CheckReport, check: Check) -> Vec<&str> {
         .collect()
 }
 
+/// A notification mail is judged by its text alone, as the rule judges it: its Subject carries
+/// the issue's title, not words of the mail, and the GitHub source gives a comment no title.
+#[test]
+fn a_notification_mail_is_judged_by_its_text_not_its_subject() -> Result<()> {
+    let subject = "Re: [example-org/tools] Ask @example-person about the crash (Issue #12)";
+    let bot = Some("example-reviewer[bot]");
+    let mut dropped = mail_row(
+        bot,
+        Some("comment"),
+        "lint passed",
+        Reason::NotificationNotForPerson,
+    );
+    dropped.record.title = Some(subject.to_owned());
+    let report = judge(&[dropped], &people()?, &Expectations::default());
+    assert_eq!(
+        findings(&report, Check::MentionsKept),
+        Vec::<&str>::new(),
+        "{report:?}"
+    );
+    let mut kept = mail_row(bot, Some("comment"), "lint passed", Reason::NamesPerson);
+    kept.record.title = Some(subject.to_owned());
+    let report = judge(&[kept], &people()?, &Expectations::default());
+    assert_eq!(
+        findings(&report, Check::BotsKeptOnlyForThePerson),
+        ["kept gmail:aaaaaaaaaaaaaaaa as names-person"],
+        "{report:?}"
+    );
+    Ok(())
+}
+
 /// A kept GitHub notification mail that no person sent is reported unless its text names
 /// the person, whatever reason the rule gave: a rule that read the thread's `mention` as this
 /// mail's kept a bot's review comment as `names-person`.

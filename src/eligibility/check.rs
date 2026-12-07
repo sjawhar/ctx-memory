@@ -212,14 +212,17 @@ fn notification_mail(row: &Row) -> bool {
         && super::header(&row.record.raw, "X-GitHub-Reason").is_some()
 }
 
-/// Whether `row`'s text or title names the person.
+/// Whether `row` names the person: GitHub's notification mail by its text alone, as the rule
+/// reads it, since its Subject carries the issue's title and not words of the mail; any other
+/// row by its text or title.
 fn names_the_person(row: &Row, people: &People) -> bool {
     mentions_person(&row.record.text, people.person())
-        || row
-            .record
-            .title
-            .as_deref()
-            .is_some_and(|title| mentions_person(title, people.person()))
+        || (!notification_mail(row)
+            && row
+                .record
+                .title
+                .as_deref()
+                .is_some_and(|title| mentions_person(title, people.person())))
 }
 
 /// Whether `row`, kept, was kept for nothing that needs the person. GitHub's notification mail
