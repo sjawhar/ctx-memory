@@ -10,7 +10,7 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::filesystem::{assert_refused, share_ledger_lines, CycleRig};
-use crate::fixtures::{script_constant, write_executable};
+use crate::fixtures::{contract_value, write_executable};
 use crate::outcome::{
     answer, ended_on_a_model_error, events, listed_pointer, paged_answer, pending_answer, prompt,
     verdict, wrote, Around, Attempt, Verdict, FIRST_PENDING,
@@ -819,12 +819,12 @@ fn a_whole_cycle_passes_only_the_windows_its_ledger_covers() -> Result<()> {
 
 /// What the runner keeps of a window-result line it writes to the ledger, and what it then reads
 /// back from the ledger as a complete disposition, rest on one definition of a record path, of
-/// the reasons and of a window id. So every disposition the runner keeps, at the edges of each
-/// shape and with each reason the script defines, counts as complete: no line is ignored as
-/// incomplete, and every window is passed.
+/// the reasons and of a window id, in `contract.jq`. So every disposition the runner keeps, at the
+/// edges of each shape and with each reason the contract defines, counts as complete: no line is
+/// ignored as incomplete, and every window is passed.
 #[test]
 fn every_disposition_the_runner_keeps_counts_as_complete_in_the_ledger() -> Result<()> {
-    let reasons: Vec<String> = serde_json::from_str(&script_constant("disposition_reasons")?)?;
+    let reasons: Vec<String> = serde_json::from_str(&contract_value("worker_reasons")?)?;
     let longest_window = format!("20261101T020000Z-{}", "9".repeat(64 - 17));
     let records = [
         "a.md".to_owned(),

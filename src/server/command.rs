@@ -30,7 +30,7 @@ use crate::tree::Doc;
 /// `record rm` parse as writes and are refused.
 const ALLOWED: &[&str] = &[
     "rules", "sweep", "search", "dossier", "open", "resolve", "cite", "delta", "marker", "pending",
-    "record", "eligible",
+    "record", "eligible", "thread",
 ];
 
 /// Runs one command against a loaded tree and captures what it would have printed.

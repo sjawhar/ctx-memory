@@ -576,6 +576,34 @@ fn record_show_prints_the_whole_record() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn record_show_json_exposes_parsed_frontmatter_without_changing_text() -> Result<()> {
+    let tree = fixture_tree()?;
+    let text="---\ntype: question\nstatus: answered\nquotes:\n  - source: echo:C0EXAMPLE01/old\n    quote: 'The answer is yes: proceed.'\n    tier: 2\n---\n# Answer\nThe body stays intact.\n";
+    std::fs::write(tree.join("decisions/open.md"), text)?;
+    let shown = ctx_output(&tree, &["--json", "record", "show", "decisions/open.md"])?;
+    let plain = ctx_output(&tree, &["record", "show", "decisions/open.md"])?;
+    remove_scratch(&tree)?;
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(
+        shown.pointer("/data/frontmatter/status"),
+        Some(&serde_json::json!("answered"))
+    );
+    assert_eq!(
+        shown.pointer("/data/frontmatter/quotes/0/source"),
+        Some(&serde_json::json!("echo:C0EXAMPLE01/old"))
+    );
+    assert_eq!(shown.pointer("/data/text"), Some(&serde_json::json!(text)));
+    assert!(plain.status.success());
+    assert_eq!(String::from_utf8(plain.stdout)?, text);
+    Ok(())
+}
+
 /// A path that names no record of the tree is an error, never empty text: a cycle that read
 /// nothing must not take it for an empty record.
 #[test]
@@ -642,6 +670,51 @@ fn record_show_refuses_a_path_outside_the_tree() -> Result<()> {
             stderr.contains(&path),
             "the refusal does not name {path}: {stderr}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn starter_schemas_require_an_owner_or_an_owner_note_on_open_records() -> Result<()> {
+    let root = scratch()?;
+    let tree = root.join("starter");
+    let copied = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("starter"))
+        .arg(&tree)
+        .status()?;
+    anyhow::ensure!(copied.success(), "copying the starter tree failed");
+    let rules = std::fs::read_to_string(tree.join("rules.md"))?;
+    std::fs::write(tree.join("rules.md"), format!("{rules}\n[[questions/q]]\n"))?;
+    let mut outputs = Vec::new();
+    for (status, extra, wanted, field) in [
+        ("open", "", 1, "owner"),
+        ("open", "owner: unassigned\n", 1, "owner_note"),
+        (
+            "open",
+            "owner: unassigned\nowner_note: the thread names no one\n",
+            0,
+            "",
+        ),
+        ("answered", "", 0, ""),
+        (
+            "superseded",
+            "superseded_by: questions/source-coverage.md\n",
+            0,
+            "",
+        ),
+    ] {
+        std::fs::write(tree.join("questions/q.md"),format!("---\ntype: question\nstatus: {status}\nquestion: Who owns the work?\nrevisit_by: 2027-01-22\ntier: 3\nquote: Who owns the work?\nsource: example-person discussion\n{extra}---\n# Ownership\n"))?;
+        let output = binary().arg("--memory").arg(&tree).arg("sweep").output()?;
+        outputs.push((output, wanted, field));
+    }
+    remove_scratch(&root)?;
+    for (output, wanted, field) in outputs {
+        let text = String::from_utf8(output.stdout)?;
+        assert_eq!(output.status.code(), Some(wanted), "{text}");
+        if !field.is_empty() {
+            assert!(text.contains(field), "{text}");
+        }
     }
     Ok(())
 }

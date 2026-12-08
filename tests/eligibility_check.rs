@@ -22,6 +22,12 @@ mod repeats;
 #[path = "eligibility_check/rest_budget.rs"]
 mod rest_budget;
 
+#[path = "eligibility_check/thread_rule.rs"]
+mod thread_rule;
+
+#[path = "eligibility_check/threads.rs"]
+mod threads;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};

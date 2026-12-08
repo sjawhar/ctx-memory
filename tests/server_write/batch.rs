@@ -200,3 +200,57 @@ fn a_batch_that_cannot_be_written_as_named_is_refused_before_the_tree_is_touched
     assert_eq!(status, "", "a refused batch left files behind: {status}");
     Ok(())
 }
+
+#[test]
+fn a_mixed_batch_reports_which_record_contents_actually_changed() -> Result<()> {
+    let tree = fixture_clone("write-batch-change-evidence")?;
+    fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let first = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch_body(&[("decisions/same.md", &good_record())], "seed"),
+    )?;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let changed = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch_body(
+            &[
+                ("decisions/same.md", &good_record()),
+                ("decisions/new.md", &good_record()),
+            ],
+            "mixed",
+        ),
+    )?;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert_eq!(
+        changed.body.get("changes"),
+        Some(&json!([
+            {"path":"decisions/same.md","changed":false},
+            {"path":"decisions/new.md","changed":true}
+        ]))
+    );
+    let again = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch_body(
+            &[
+                ("decisions/same.md", &good_record()),
+                ("decisions/new.md", &good_record()),
+            ],
+            "unchanged",
+        ),
+    )?;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.text("commit")?, changed.text("commit")?);
+    assert_eq!(
+        again.body.get("changes"),
+        Some(&json!([
+            {"path":"decisions/same.md","changed":false},
+            {"path":"decisions/new.md","changed":false}
+        ]))
+    );
+    drop(server);
+    remove_fixture(&tree)
+}

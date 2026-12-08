@@ -1,0 +1,271 @@
+//! The thread runner's harness and the builders of its inputs, shared by the thread-mode checks
+//! (`threads`), the note checks (`thread_notes`) and the trial's report check (`trial`): the
+//! runner's own thread functions run under `sh`, with stand-ins for `ctx` and the sessions.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use anyhow::{ensure, Context as _, Result};
+use serde_json::{json, Value};
+
+use crate::fixtures::{remove_scratch, runner_lib, scratch, script_function};
+
+const FUNCTIONS: &[&str] = &[
+    "assign_threads",
+    "thread_result",
+    "drop_missing_thread_records",
+    "thread_dispositions",
+    "ledger_complete",
+    "undisposed",
+    "window_gaps",
+    "passable_windows",
+    "marker_action",
+    "write_dispositions",
+    "drop_missing_records",
+    "missing_records",
+    "last_model_message",
+    "last_answer_line",
+    "load_thread_state",
+    "save_thread_state",
+    "prune_thread_state",
+    "done_thread_keys",
+    "update_thread_state",
+    "drop_stale_notes",
+    "merge_thread_notes",
+    "report_blocked_threads",
+    "write_thread_context",
+    "worker_prompt",
+    "write_session_result",
+    "run_thread_round",
+    "run_threads",
+    "cross_complete_line",
+    "cross_prompt",
+    "record_writes",
+    "run_cross_thread",
+    "cross_result",
+    "finalize_handoffs",
+    "read_thread_pending",
+    "read_replay_threads",
+    "release_thread",
+    "session_refused",
+    "shell_rule",
+    "record_changes",
+    "sweep_findings",
+    "refuse",
+    "judge_session",
+    "error_class_def",
+    "read_marker_before",
+    "check_session_marker",
+    "move_marker",
+    "read_marker_window",
+    "validate_pending",
+];
+
+pub(super) fn thread(key: &str, count: usize, windows: &[&str]) -> Value {
+    json!({"thread_key":key,"new_pointers":(0..count).map(|n|format!("{key}/{n}")).collect::<Vec<_>>(),
+        "windows":windows,"records":[],"stored_messages":count,"streams":["example"]})
+}
+
+pub(super) fn field<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value> {
+    value
+        .pointer(pointer)
+        .with_context(|| format!("missing {pointer} in {value}"))
+}
+
+pub(super) struct Harness {
+    pub(super) root: PathBuf,
+}
+
+const THREAD_PRELUDE: &str = r#"
+CTX_DATA_DIR="$TEST_ROOT/data"
+runner_lib="$RUNNER_LIB"
+ledger_dir="$CTX_DATA_DIR/dispositions"
+thread_state_file="$CTX_DATA_DIR/agent-sessions/thread-state.json"
+execution=trial-test
+run_name="$execution"
+AGENT_USER=ctx-agent
+SESSION_MINUTES=50
+WORKER_MINUTES=25
+CROSS_MINUTES=15
+MIN_WORKER_MINUTES=10
+RUN_MINUTES=50
+MAX_ROUNDS=9
+MESSAGES_PER_SESSION=150
+CTX_INGEST_WORKERS=4
+CTX_THREADS_PER_SESSION=8
+replay_file=
+replay_mode=false
+worker_minutes=25
+pass=
+status=0
+run_failed=0
+reported_blocked='[]'
+round_context_seconds_left=300
+round_session_dirs=
+cycle_checked_through=
+passed_unreadable=
+CTX_SESSION="$run_name"
+CTX_INGEST_MODE=threads
+nonce=0123456789abcdef0123456789abcdef
+as_agent_user() { return 1; }
+chown() { :; }
+timeout() { [ "$1" != --foreground ] || shift; shift; "$@"; }
+check_passed_windows() { :; }
+date() {
+    if [ "$*" = +%s ]; then cat "$TEST_ROOT/clock" 2>/dev/null || echo 100; else command date "$@"; fi
+}
+ctx() {
+    printf '%s\n' "$*" >> "$TEST_ROOT/calls"
+    printf '%s %s\n' "${CTX_SESSION-}" "$*" >> "$TEST_ROOT/ctx-sessions"
+    [ "${1-}" != --json ] || shift
+    case "$*" in
+    *pending*)
+        if [ -f "$TEST_ROOT/pending-answers" ]; then
+            q=$(cat "$TEST_ROOT/reads" 2>/dev/null || echo 0)
+            echo $((q+1)) > "$TEST_ROOT/reads"
+            jq -c --argjson n "$q" '.[$n] // {"data":{"windows":[],"threads":[]}}' "$TEST_ROOT/pending-answers"
+        else cat "$TEST_ROOT/pending"; fi ;;
+    'thread '*) cat "$TEST_ROOT/thread-answer" ;;
+    'rules '*) if [ -f "$TEST_ROOT/rules" ]; then cat "$TEST_ROOT/rules"; else echo '{"data":{"cycle_log":null}}'; fi ;;
+    *'marker show'*) cat "$TEST_ROOT/marker" ;;
+    'marker advance '*) jq -n --arg w "$3" '{data:{marker:{window:$w}}}' > "$TEST_ROOT/marker" ;;
+    'marker page '*) jq -n --arg w "$3" --arg p "$4" '{data:{marker:{window:$w,page:{ends_at:$p}}}}' > "$TEST_ROOT/marker" ;;
+    'record show '*missing*) return 1 ;;
+    'record show '*)
+        if [ -f "$TEST_ROOT/missing-records" ] && jq -e --arg path "$3" 'index($path)!=null' "$TEST_ROOT/missing-records" >/dev/null; then return 1; fi
+        printf '%s\n' '{"data":{}}' ;;
+    *context*) printf '%s\n' '{"data":{"subjects":[],"items":[]}}' ;;
+    sweep*)
+        if [ -f "$TEST_ROOT/sweep-fails" ]; then
+            if [ "$(cat "$TEST_ROOT/sweep-fails")" = true ]; then echo '{"data":{"findings":["planted"]}}'; else cat "$TEST_ROOT/sweep-fails"; fi
+            return 1
+        fi ;;
+    *) printf '%s\n' '{"data":{}}' ;;
+    esac
+}
+start_session() {
+    session_dir="$1"
+    mkdir -p "$session_dir"
+    : > "$session_dir/.started"
+    printf '%s\n' "$2" > "$session_dir.minutes"
+    printf '%s\n' "start ${session_dir##*/}" >> "$TEST_ROOT/calls"
+    n=$(cat "$TEST_ROOT/starts" 2>/dev/null || echo 0)
+    echo $((n + 1)) > "$TEST_ROOT/starts"
+    answer=$(jq -c --argjson n "$n" '.[$n] // {}' "$TEST_ROOT/answers")
+    case "$session_dir" in *x | *xr)
+      answer=$(printf '%s\n' "$answer" "$round_notes" | jq -cs '
+        .[0] as $answer | .[1] as $notes | $answer
+        | .text //= ("cross-thread-result "+({applied:[$notes[]|select(.record|IN($answer.written[]?))|{thread,record,pointer}+(if has("for") then {for} else {} end)],declined:[]}|tojson)+"\ncross-thread step complete")') ;;
+    esac
+    if printf '%s' "$answer" | jq -e 'has("elapsed")' >/dev/null; then
+        printf '%s' "$answer" | jq -r '.elapsed+100' > "$TEST_ROOT/clock"
+    fi
+    printf '%s' "$answer" | jq -c '. as $answer | .written[]? | . as $path |
+        {type:"tool_execution_start",toolName:"ctx_record_put",toolCallId:$path,args:{records:[{path:$path}]}},
+        {type:"tool_execution_end",toolName:"ctx_record_put",toolCallId:$path,isError:($answer.write_error//false),result:{details:{changes:($answer.write_changes//[{path:$path,changed:true}]|map(select(.path==$path)))}}}' > "$session_dir.events.json"
+    printf '%s\n' "$answer" | jq -c --slurpfile assignment "$session_dir.threads.json" '
+      . as $answer
+      | ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
+      | {done:[$selected[] | {thread:.thread_key,dispositions:(if (.new_pointers|length)>0 then [{reason:"nothing-new",pointers:.new_pointers}] else [] end)}],notes:($answer.notes//[])} as $result
+      | {type:"message_end",message:{role:"assistant",stopReason:($answer.stop//"stop"),
+        content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}}' >> "$session_dir.events.json"
+    printf '%s\n' "$answer" | jq -r '.exit // 0' > "$session_dir.status"
+    if [ "$(printf '%s' "$answer" | jq -r '.terminated//false')" = true ]; then
+        : > "$session_dir.terminated"
+    fi
+    date +%s > "$session_dir.ended"
+    if [ -f "$TEST_ROOT/after-session" ]; then sh "$TEST_ROOT/after-session" "$session_dir" "$answer"; fi
+    if [ "$(printf '%s' "$answer" | jq -r '.moves_marker // false')" = true ]; then
+        printf '%s\n' '{"data":{"marker":{"window":"w9"}}}' > "$TEST_ROOT/marker"
+    fi
+}
+wait_sessions() { :; }
+pending=$(cat "$TEST_ROOT/pending" 2>/dev/null || echo '{"data":{"windows":[],"threads":[]}}')
+load_thread_state
+"#;
+impl Harness {
+    pub(super) fn new(label: &str) -> Result<Self> {
+        let root = scratch(label)?;
+        std::fs::create_dir_all(root.join("data/agent-sessions"))?;
+        std::fs::create_dir_all(root.join("data/dispositions"))?;
+        std::fs::write(root.join("answers"), "[]")?;
+        std::fs::write(root.join("marker"), r#"{"data":{"marker":null}}"#)?;
+        Ok(Self { root })
+    }
+
+    pub(super) fn put(&self, name: &str, value: &Value) -> Result<()> {
+        std::fs::write(self.root.join(name), value.to_string())?;
+        Ok(())
+    }
+
+    pub(super) fn get(&self, name: &str) -> Result<Value> {
+        serde_json::from_str(&std::fs::read_to_string(self.root.join(name))?).map_err(Into::into)
+    }
+
+    pub(super) fn calls(&self) -> String {
+        std::fs::read_to_string(self.root.join("calls")).unwrap_or_default()
+    }
+
+    pub(super) fn command(&self, body: &str) -> Result<Command> {
+        let functions = FUNCTIONS
+            .iter()
+            .map(|name| script_function(name))
+            .collect::<Result<Vec<_>>>()?
+            .join("\n");
+        let mut command = Command::new("sh");
+        command
+            .args(["-eu", "-c"])
+            .arg(format!("{functions}\n{THREAD_PRELUDE}\n{body}\n"))
+            .env("TEST_ROOT", &self.root)
+            .env("RUNNER_LIB", runner_lib());
+        Ok(command)
+    }
+
+    pub(super) fn run(&self, body: &str) -> Result<Output> {
+        self.command(body)?
+            .output()
+            .context("running thread runner functions")
+    }
+
+    pub(super) fn json(&self, body: &str) -> Result<Value> {
+        let out = self.run(body)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).context("thread function JSON")
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = remove_scratch(&self.root);
+    }
+}
+
+pub(super) fn answer(windows: &[(&str, Option<Value>)], threads: &[Value]) -> Value {
+    json!({"data":{"windows":windows.iter().map(|(window,page)| {
+        let pointers: Vec<_> = threads.iter().filter(|t| t.get("windows").and_then(Value::as_array)
+            .is_some_and(|ws|ws.iter().any(|w|w==window)))
+            .flat_map(|t|t.get("new_pointers").and_then(Value::as_array).into_iter().flatten().cloned()).collect();
+        let mut w=json!({"window":window,"listed_pointers":pointers});
+        if let (Some(page), Some(object)) = (page, w.as_object_mut()) { object.insert("page".to_owned(), page.clone()); }
+        w
+    }).collect::<Vec<_>>(),"threads":threads}})
+}
+
+/// Pending threads A and B in window w1 and C in w2, one new message each.
+pub(super) fn stage_round(h: &Harness) -> Result<()> {
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None), ("w2", None)],
+            &[
+                thread("A", 1, &["w1"]),
+                thread("B", 1, &["w1"]),
+                thread("C", 1, &["w2"]),
+            ],
+        ),
+    )
+}

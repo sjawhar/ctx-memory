@@ -7,7 +7,8 @@ use std::process::Command;
 use anyhow::{ensure, Context as _, Result};
 
 use crate::fixtures::{
-    remove_scratch, repo, runner, scratch, script_function, write_executable, EXAMPLE_MODEL,
+    install_runner, remove_scratch, repo, runner, runner_code, runner_lib, runner_lib_setting,
+    runner_library, scratch, script_function, write_executable, EXAMPLE_MODEL,
 };
 use crate::outcome::{answer, listed_pointer, pending_answer, wrote};
 
@@ -58,6 +59,9 @@ impl CycleRig {
         std::fs::set_permissions(&models, std::fs::Permissions::from_mode(0o444))?;
         std::fs::set_permissions(root.join("opt"), std::fs::Permissions::from_mode(0o555))?;
         make_runner_root(&root.join("runner"))?;
+        // The runner itself, with its library beside it, as the image installs both: root's here
+        // stands for the test's own user, and the library is closed to writes.
+        install_runner(&root.join("entry"), &runner("run-cycle.sh")?)?;
         let omp_log = root.join("omp-started");
         write_ctx(
             &bin,
@@ -176,7 +180,7 @@ impl CycleRig {
     }
 
     pub(crate) fn command(&self) -> Result<Command> {
-        self.command_for(&repo().join("runner/run-cycle.sh"))
+        self.command_for(&self.root.join("entry/run-cycle.sh"))
     }
 
     /// [`Self::command`] running `script` in place of the repository's `run-cycle.sh`.
@@ -199,6 +203,7 @@ impl CycleRig {
             .env("ANTHROPIC_API_KEY", "not-a-key")
             .env("CTX_EXECUTION", "ctx-agent-test-1")
             .env_remove("CLOUD_RUN_EXECUTION")
+            .env_remove("CLOUD_RUN_TASK_ATTEMPT")
             .env_remove("CLOUD_RUN_JOB")
             .env_remove("CTX_LEASE_BUCKET")
             .env_remove("CTX_RUN_CYCLE_LEASED")
@@ -274,9 +279,10 @@ impl CycleRig {
             "KEY_FILE=/run/ctx-agent/model-key",
             &format!("KEY_FILE='{}'", key_file.display()),
         );
+        // Executable, as the image installs it: the runner runs itself again under its lease. Its
+        // library goes beside it, where it sources it.
+        install_runner(&self.root, &script)?;
         let copy = self.root.join("run-cycle.sh");
-        // Executable, as the image installs it: the runner runs itself again under its lease.
-        write_executable(&copy, &script)?;
         // The provider file names the key file the runner writes, so it moves with it.
         self.replace_models(
             &runner("models.example.yml")?
@@ -701,7 +707,7 @@ fn the_cycle_refuses_a_session_user_that_can_write_the_share() -> Result<()> {
 /// Its one `exec` runs the script itself again under its lease, before anything else is done.
 #[test]
 fn the_cycle_seals_its_transcript_after_the_session() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let code: Vec<&str> = script
         .lines()
         .map(str::trim)
@@ -812,7 +818,7 @@ fn sealing_moves_the_event_capture_into_the_transcript() -> Result<()> {
 /// retry, not a loop, so a second refusal or error is the outcome.
 #[test]
 fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let code: Vec<&str> = script
         .lines()
         .map(str::trim)
@@ -833,7 +839,9 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
     );
     ensure!(
         code.iter()
-            .filter(|line| line.contains("run_session || status="))
+            .filter(
+                |line| line.contains("run_session \"$session_dir\"") && line.contains("|| status=")
+            )
             .count()
             == 2,
         "run-cycle.sh must run exactly two sessions at most: the cycle and its one retry"
@@ -841,11 +849,6 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
     ensure!(
         has("session_refused() {") && has("stopDetails") && has("refusal"),
         "run-cycle.sh does not read the refusal by its stopDetails"
-    );
-    ensure!(
-        has("\"$@\" >\"$event_log\" &") && has("event_log=\"$session_dir.events.json\""),
-        "run-cycle.sh does not capture omp's stdout, where the runtime emits a refusal, to a file \
-         beside the sealed transcript"
     );
     ensure!(
         !has("cat \"$event_log\""),
@@ -878,7 +881,7 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
         "the fresh session does not start on the retry's reason alone"
     );
     ensure!(
-        has("-retry\"") && has("session_dir=\"$CTX_DATA_DIR/agent-sessions/$execution-retry\""),
+        has("-retry\"") && has("session_dir=\"$CTX_DATA_DIR/agent-sessions/$run_name-retry\""),
         "the retry does not open its own transcript directory"
     );
     Ok(())
@@ -892,7 +895,7 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
 /// cannot drift from it.
 #[test]
 fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let line = script
         .lines()
         .map(str::trim)
@@ -953,7 +956,9 @@ fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Resul
 /// marker, to check the windows after the marker and those it passed.
 #[test]
 fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?
+        .replace(&script_function("run_thread_round")?, "")
+        .replace(&script_function("run_cross_thread")?, "");
     let code: Vec<&str> = script
         .lines()
         .map(str::trim)
@@ -1215,6 +1220,88 @@ fn the_runner_refuses_a_window_cap_that_is_not_a_positive_number() -> Result<()>
     result
 }
 
+/// The runner's library is code the runner runs as root, so `run-cycle.sh` refuses to start
+/// unless the directory `lib` beside the path it was started by holds every file
+/// `RUNNER_LIBRARY` names, each a file of its own, closed to the session's user as
+/// `CTX_RUNNER_ROOT` is, in a directory named with no symbolic link. The rig's installed copy,
+/// with its library, gets past the check to the next one.
+#[test]
+fn the_runner_refuses_a_missing_or_open_library() -> Result<()> {
+    let rig = CycleRig::new("lib-check")?;
+    rig.pretend_root()?;
+    let script = runner("run-cycle.sh")?;
+    let set_mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    let first = runner_library()?
+        .into_iter()
+        .next()
+        .context("RUNNER_LIBRARY names no file")?;
+    let bare = rig.root.join("bare");
+    std::fs::create_dir(&bare)?;
+    write_executable(&bare.join("run-cycle.sh"), &script)?;
+    let missing = rig.command_for(&bare.join("run-cycle.sh"))?.output()?;
+    let partial = rig.root.join("partial");
+    install_runner(&partial, &script)?;
+    set_mode(&partial.join("lib"), 0o755)?;
+    std::fs::remove_file(partial.join("lib").join(&first))?;
+    set_mode(&partial.join("lib"), 0o555)?;
+    let incomplete = rig.command_for(&partial.join("run-cycle.sh"))?.output()?;
+    let linked = rig.root.join("linked");
+    std::fs::create_dir(&linked)?;
+    write_executable(&linked.join("run-cycle.sh"), &script)?;
+    std::os::unix::fs::symlink(rig.root.join("entry/lib"), linked.join("lib"))?;
+    let through_link = rig.command_for(&linked.join("run-cycle.sh"))?.output()?;
+    let open = rig.root.join("open");
+    install_runner(&open, &script)?;
+    set_mode(&open.join("lib").join(&first), 0o664)?;
+    let writable = rig.command_for(&open.join("run-cycle.sh"))?.output()?;
+    let control = rig.run()?;
+    let result = assert_refused(&rig, &missing, "must have its library beside it")
+        .context("no library beside the runner")
+        .and_then(|()| {
+            assert_refused(&rig, &incomplete, &format!("must hold {first} as a file"))
+                .context("a library without one of its files")
+        })
+        .and_then(|()| {
+            assert_refused(&rig, &through_link, "with no symbolic link")
+                .context("a library through a symbolic link")
+        })
+        .and_then(|()| {
+            assert_refused(&rig, &writable, "on the way to the runner library")
+                .context("a library file the group can rewrite")
+        })
+        .and_then(|()| {
+            let stderr = String::from_utf8_lossy(&control.stderr);
+            ensure!(
+                !stderr.contains("its library beside it")
+                    && !stderr.contains("the runner library")
+                    && stderr.contains("can write"),
+                "the installed runner did not get past the library check to the share's: {stderr}"
+            );
+            Ok(())
+        });
+    rig.remove()?;
+    result
+}
+
+/// `RUNNER_LIBRARY`, the list the runner checks before it sources its library and the image
+/// installs, names every file of `runner/lib` and nothing else, so no library file ships
+/// unchecked or is left out of the image.
+#[test]
+fn the_runner_library_names_every_file_of_runner_lib() -> Result<()> {
+    let mut files = std::fs::read_dir(runner_lib())?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    files.sort();
+    let mut named = runner_library()?;
+    named.sort();
+    ensure!(
+        !named.is_empty() && named == files,
+        "RUNNER_LIBRARY names {named:?}, and runner/lib holds {files:?}"
+    );
+    Ok(())
+}
 /// The execution's name is `CTX_EXECUTION`, which any platform can set, or, when that is unset
 /// or empty, `CLOUD_RUN_EXECUTION`, which Cloud Run sets. It is the session every request names
 /// (`CTX_SESSION`) and the transcript directory's name. With neither, no session runs.
@@ -1243,9 +1330,9 @@ fn the_cycle_takes_its_execution_name_from_ctx_execution_else_cloud_run() -> Res
             }
             Ok((output, named))
         };
-    // The longest name a session id still fits with `-retry`, and one of every kind of character
-    // a name may hold, are taken as they are.
-    let longest = "a".repeat(122);
+    // The longest name a session id still fits with a later attempt's `.a99` and `-retry`, and one
+    // of every kind of character a name may hold, are taken as they are.
+    let longest = "a".repeat(118);
     let cases = [
         (Some("cycle-own"), Some("cycle-cloud-run"), "cycle-own"),
         (None, Some("cycle-fallback"), "cycle-fallback"),
@@ -1290,19 +1377,85 @@ fn the_cycle_takes_its_execution_name_from_ctx_execution_else_cloud_run() -> Res
     Ok(())
 }
 
+/// Cloud Run runs a failed execution's task again under the same execution name, as attempt 1, 2,
+/// … (`CLOUD_RUN_TASK_ATTEMPT`). Each attempt names its sessions, its transcripts and its
+/// requests apart from every other: the first attempt (0, or unset) with the execution's name, a
+/// later one N with `<execution>.a<N>`, which no other execution's name can be, since a name holds
+/// no `.`. An attempt that is not a whole number up to 99, written plainly, is refused.
+#[test]
+fn each_task_attempt_names_its_sessions_apart() -> Result<()> {
+    let rig = CycleRig::new("execution-attempt")?;
+    rig.pretend_root()?;
+    let calls = rig.record_sessions()?;
+    let sessions = rig.data.join("agent-sessions");
+    let longest = "a".repeat(118);
+    let longest_later = format!("{longest}.a99");
+    let mut result = Ok(());
+    for (name, attempt, expected) in [
+        ("cycle-1", None, "cycle-1"),
+        ("cycle-1", Some(""), "cycle-1"),
+        ("cycle-1", Some("0"), "cycle-1"),
+        ("cycle-1", Some("3"), "cycle-1.a3"),
+        (longest.as_str(), Some("99"), longest_later.as_str()),
+    ] {
+        let output = rig
+            .command()?
+            .env("CTX_EXECUTION", name)
+            .envs(attempt.map(|attempt| ("CLOUD_RUN_TASK_ATTEMPT", attempt)))
+            .output()
+            .context("running run-cycle.sh")?;
+        let named = std::fs::read_to_string(&calls).unwrap_or_default();
+        if calls.exists() {
+            std::fs::remove_file(&calls)?;
+        }
+        let checked = (|| -> Result<()> {
+            assert_refused(&rig, &output, "can write")?;
+            ensure!(
+                !named.is_empty() && named.lines().all(|session| session == expected),
+                "the cycle's requests named {named:?}, not {expected:?}"
+            );
+            ensure!(
+                sessions.join(expected).is_dir(),
+                "the cycle made no transcript directory named {expected:?}"
+            );
+            Ok(())
+        })()
+        .with_context(|| format!("CTX_EXECUTION={name:?} CLOUD_RUN_TASK_ATTEMPT={attempt:?}"));
+        result = result.and(checked);
+    }
+    for attempt in ["x", "-1", "100", "01", "1 ", "2.0"] {
+        let output = rig
+            .command()?
+            .env("CLOUD_RUN_TASK_ATTEMPT", attempt)
+            .output()
+            .context("running run-cycle.sh with a bad attempt")?;
+        let named = std::fs::read_to_string(&calls).unwrap_or_default();
+        result = result.and_then(|()| {
+            assert_refused(&rig, &output, "CLOUD_RUN_TASK_ATTEMPT")?;
+            ensure!(
+                named.is_empty(),
+                "a refused attempt still called ctx: {named:?}"
+            );
+            Ok(())
+        });
+    }
+    rig.remove()?;
+    result
+}
+
 /// The execution's name is a directory root makes and gives away on the share, and the session
 /// every request names, so it is one plain name: letters, digits, `_` and `-`, starting with a
-/// letter or digit, short enough that its retry's `-retry` still fits the 128 characters a
-/// session id may hold. The runner keeps `<name>.events.json` and `<name>.context.json` beside
-/// that directory and gives a retry `<name>-retry`, so a name holds no `.` and does not end in
-/// `-retry`: it would be another execution's file or retry. Anything else is refused before
-/// anything is touched, in one line, whatever the name holds.
+/// letter or digit, short enough that a later attempt's `.a99` and its retry's `-retry` still fit
+/// the 128 characters a session id may hold. The runner keeps `<name>.events.json` and
+/// `<name>.context.json` beside that directory and gives a retry `<name>-retry`, so a name holds
+/// no `.` and does not end in `-retry`: it would be another execution's file or retry. Anything
+/// else is refused before anything is touched, in one line, whatever the name holds.
 #[test]
 fn the_cycle_refuses_an_execution_name_that_is_not_one_plain_name() -> Result<()> {
     let rig = CycleRig::new("execution-name-bad")?;
     rig.pretend_root()?;
     let calls = rig.nothing_pending()?;
-    let long = "a".repeat(123);
+    let long = "a".repeat(119);
     let mut result = Ok(());
     for name in [
         "../escape",
@@ -2026,12 +2179,12 @@ fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
 }
 
 /// The window [`ruled_tree`] writes.
-const RULED_WINDOW: &str = "20261102T080000Z-0001";
+pub(crate) const RULED_WINDOW: &str = "20261102T080000Z-0001";
 
 /// A real tree beside `rig` whose GitHub source names `example-person`, and [`RULED_WINDOW`]
 /// under its data directory ([`write_ruled_window`]). The runner's `ctx` is the real binary on
 /// that tree, run locally. Returns the pointers `ctx eligible --window <id> --only kept` lists.
-fn ruled_tree(rig: &CycleRig) -> Result<Vec<String>> {
+pub(crate) fn ruled_tree(rig: &CycleRig) -> Result<Vec<String>> {
     let tree = rig.root.join("tree");
     let state = rig.root.join("state");
     std::fs::create_dir_all(&tree)?;
@@ -2269,10 +2422,16 @@ fn under_the_eligibility_rule_the_runner_needs_dispositions_for_the_kept_rows_al
 /// The session's user, `ctx-agent`, made for [`an_unreadable_window_fails_the_cycle_as_root`] and
 /// removed once the test is done with it. The test makes a system user, so it runs only on a
 /// machine made for it, and never beside a `ctx-agent` it did not make: it removes only its own.
-struct AgentUser;
+struct AgentUser {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
 
 impl AgentUser {
     fn make() -> Result<Self> {
+        static USER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = USER_LOCK
+            .lock()
+            .map_err(|_| anyhow::anyhow!("root test user lock was poisoned"))?;
         let set = |name: &str, value: &str| std::env::var(name).is_ok_and(|set| set == value);
         ensure!(
             set("CI", "true") || set("CTX_TEST_THROWAWAY_MACHINE", "1"),
@@ -2302,7 +2461,7 @@ impl AgentUser {
             .status()
             .context("running useradd")?;
         ensure!(status.success(), "useradd ctx-agent failed: {status}");
-        Ok(Self)
+        Ok(Self { _guard: guard })
     }
 }
 
@@ -2567,4 +2726,492 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
          fail naming it ({code:?}, sessions started: {started:?}): {said}"
     );
     Ok(())
+}
+
+fn parallel_session_fixture(
+    long: bool,
+) -> Result<(PathBuf, std::process::Output, std::time::Duration)> {
+    let root = scratch("parallel-sessions")?;
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("setpriv"),
+        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+    )?;
+    write_executable(
+        &bin.join("omp"),
+        r#"#!/bin/sh
+printf '%s\n' "$CTX_SESSION" >> "$SESSION_TEST_ROOT/started"
+date +%s%N > "$SESSION_TEST_ROOT/$CTX_SESSION.start"
+attempt=0
+while [ ! -f "$SESSION_TEST_ROOT/d1.start" ] || [ ! -f "$SESSION_TEST_ROOT/d2.start" ]; do
+    attempt=$((attempt+1))
+    [ "$attempt" -lt 500 ] || exit 9
+    sleep 0.02
+done
+case "$SESSION_TEST_LONG:$CTX_SESSION" in true:d1) sleep 3;; true:d2) sleep 1;; *) sleep 0.2;; esac
+date +%s%N > "$SESSION_TEST_ROOT/$CTX_SESSION.end"
+printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"%s"}]}}\n' "$CTX_SESSION"
+case "$CTX_SESSION" in d2) exit 3 ;; esac
+"#,
+    )?;
+    let definitions = [
+        "start_session",
+        "wait_sessions",
+        "summarize_events",
+        "error_class_def",
+        "seal_session",
+        "terminate_sessions",
+        "seal_opened_sessions",
+        "write_session_result",
+    ]
+    .iter()
+    .map(|name| script_function(name))
+    .collect::<Result<Vec<_>>>()?
+    .join("\n");
+    let script = format!(
+        r#"set -eu
+{lib}
+{definitions}
+SESSION_MINUTES=50
+AGENT_USER=test-agent
+agent_group=0
+CTX_DATA_DIR="$SESSION_TEST_ROOT"
+runner_root="$SESSION_TEST_ROOT"
+CTX_MODEL=example/model
+running_sessions=
+running_summaries=
+opened_sessions=
+chown() {{ :; }}
+start_session "$SESSION_TEST_ROOT/d1" 25 p1
+start_session "$SESSION_TEST_ROOT/d2" 25 p2
+wait_sessions
+for d in d1 d2; do
+    printf '%s\n' '{{"threads":[]}}' > "$SESSION_TEST_ROOT/$d.threads.json"
+    write_session_result "$SESSION_TEST_ROOT/$d" "$SESSION_TEST_ROOT/$d.threads.json" '{{"done":[],"notes":[]}}' "$(cat "$SESSION_TEST_ROOT/$d.status")"
+done
+test -f "$SESSION_TEST_ROOT/d1.events.json"
+test -f "$SESSION_TEST_ROOT/d2.events.json"
+test -z "$running_sessions"
+"#,
+        lib = runner_lib_setting(),
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .env("SESSION_TEST_ROOT", &root)
+        .env("SESSION_TEST_LONG", long.to_string())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .output()?;
+    let stamp = |name: &str| -> Result<u64> {
+        Ok(std::fs::read_to_string(root.join(name))?.trim().parse()?)
+    };
+    let start = stamp("d1.start")?.min(stamp("d2.start")?);
+    let end = stamp("d1.end")?.max(stamp("d2.end")?);
+    Ok((root, output, std::time::Duration::from_nanos(end - start)))
+}
+
+#[test]
+fn the_runner_starts_two_sessions_at_once_and_waits_for_both() -> Result<()> {
+    let (root, output, _) = parallel_session_fixture(false)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(root.join("d1.status"))?, "0\n");
+    assert_eq!(std::fs::read_to_string(root.join("d2.status"))?, "3\n");
+    for name in ["d1", "d2"] {
+        assert!(
+            std::fs::read_to_string(root.join(name).join("events.jsonl"))?.contains("message_end")
+        );
+        assert!(root.join(name).join(".started").is_file());
+    }
+    remove_scratch(&root)
+}
+
+#[test]
+fn each_session_names_itself_in_ctx_session_and_its_job_log_lines() -> Result<()> {
+    let (root, output, _) = parallel_session_fixture(false)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in ["d1", "d2"] {
+        let capture = std::fs::read_to_string(root.join(name).join("events.jsonl"))?;
+        assert!(
+            capture.contains(&format!("\"text\":\"{name}\"")),
+            "{capture}"
+        );
+        let summaries: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        assert!(
+            summaries
+                .iter()
+                .any(|line| line.get("session").and_then(serde_json::Value::as_str) == Some(name)),
+            "{summaries:?}"
+        );
+    }
+    remove_scratch(&root)
+}
+
+#[test]
+#[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+fn a_run_starts_beside_a_live_session_of_another_run_as_root() -> Result<()> {
+    let _user = AgentUser::make()?;
+    let rig = CycleRig::new("live-sibling")?;
+    rig.lock_home()?;
+    rig.lock_xdg()?;
+    rig.lock_share()?;
+    let sibling = rig.data.join("agent-sessions/other.c1");
+    std::fs::create_dir(&sibling)?;
+    ensure!(
+        Command::new("chown")
+            .arg("ctx-agent")
+            .arg(&sibling)
+            .status()?
+            .success(),
+        "chown sibling"
+    );
+    std::fs::write(sibling.join(".started"), "")?;
+    let finished = wrote(&[], answer("Finished.\nwindow-result {\"windows\":[]}"));
+    let omp = format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", finished.trim());
+    let ctx = "#!/bin/sh\nprintf '%s\\n' '{\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}'\n";
+    let output = rig.run_with_stand_ins(ctx, &omp)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(session_started(&rig, "ctx-agent-test-1"));
+    let agent_uid: u32 = String::from_utf8(
+        Command::new("id")
+            .args(["-u", "ctx-agent"])
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .parse()?;
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&sibling)?),
+        agent_uid
+    );
+    ensure!(
+        Command::new("touch")
+            .args(["-d", "2 hours ago"])
+            .arg(sibling.join(".started"))
+            .status()?
+            .success(),
+        "aging sibling stamp"
+    );
+    let output = rig.run_with_stand_ins(ctx, &omp)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&sibling)?),
+        0
+    );
+    rig.remove()
+}
+
+#[test]
+fn the_whole_runner_in_thread_mode_works_two_windows() -> Result<()> {
+    let rig = CycleRig::new("threads-whole-run")?;
+    rig.pretend_root()?;
+    let first = real_tree(&rig, 2, 500)?;
+    let config = rig.root.join("tree/ctx.toml");
+    let text = std::fs::read_to_string(&config)?;
+    std::fs::write(
+        &config,
+        text.replace("\"C0EXAMPLE02\"", "\"C0EXAMPLE02\", \"C0EXAMPLE03\""),
+    )?;
+    let fetched = Command::new("sh")
+        .arg(rig.root.join("real-ctx"))
+        .args(["--json", "fetch", "--window-end", "2026-11-02T09:00:00Z"])
+        .env("CTX_DATA_DIR", &rig.data)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                repo().join("tests/fixtures").display(),
+                std::env::var("PATH")?
+            ),
+        )
+        .output()?;
+    ensure!(
+        fetched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let fetched: serde_json::Value = serde_json::from_slice(&fetched.stdout)?;
+    let second = fetched
+        .pointer("/data/window")
+        .and_then(serde_json::Value::as_str)
+        .context("second window")?;
+    let omp = r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
+jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
+"#;
+    let out = rig.run_through_the_session_with(
+        &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+        omp,
+        &[
+            ("CTX_INGEST_MODE", "threads"),
+            ("CTX_THREADS_PER_SESSION", "1"),
+        ],
+    )?;
+    ensure!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(!share_ledger_lines(&rig, &first).is_empty());
+    ensure!(!share_ledger_lines(&rig, second).is_empty());
+    let shown = Command::new("sh")
+        .arg(rig.root.join("real-ctx"))
+        .args(["--json", "marker", "show"])
+        .env("CTX_DATA_DIR", &rig.data)
+        .output()?;
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(
+        shown.pointer("/data/marker/window"),
+        Some(&serde_json::json!(second))
+    );
+    rig.remove()
+}
+
+#[test]
+fn the_whole_runner_acknowledges_a_handoff_before_passing_its_real_window() -> Result<()> {
+    for acknowledge in [true, false] {
+        let rig = CycleRig::new("thread-whole-handoff")?;
+        rig.pretend_root()?;
+        let window = real_tree(&rig, 2, 500)?;
+        std::fs::create_dir_all(rig.root.join("tree/decisions"))?;
+        std::fs::write(rig.root.join("tree/decisions/renewal.md"),
+            "---\ntype: question\nstatus: open\n---\n# Earlier item\nThe messages' information is already recorded here.\n")?;
+        let omp = r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+case "$dir" in
+*x)
+    if [ "$TEST_ACK" = yes ]; then
+        result=$(jq -c '{applied:[],declined:[.notes[]|{thread,record,pointer,for,reason:"already-recorded"}]}' "$dir.round.json")
+    else result='{"applied":[],"declined":[]}'; fi
+    text=$(printf 'cross-thread-result %s\ncross-thread step complete' "$result") ;;
+*)
+    result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{handed_on:"decisions/renewal.md",pointers:.new_pointers}]}],notes:[.threads[]|. as $origin|.new_pointers[]|{thread:$origin.thread_key,record:"decisions/renewal.md",pointer:.,for:.,change:"update"}]}' "$dir.threads.json")
+    text="thread-result $result" ;;
+esac
+jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
+"#;
+        let out = rig.run_through_the_session_with(
+            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+            omp,
+            &[
+                ("CTX_INGEST_MODE", "threads"),
+                ("TEST_ACK", if acknowledge { "yes" } else { "no" }),
+            ],
+        )?;
+        assert_eq!(
+            out.status.success(),
+            acknowledge,
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines = share_ledger_lines(&rig, &window)
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if acknowledge {
+            assert_ne!(lines, [] as [serde_json::Value; 0]);
+            assert!(lines.iter().all(|line| line
+                .get("session")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.ends_with('x'))));
+            assert!(lines.iter().all(|line| line.get("reason")
+                == Some(&serde_json::json!("handoff-declined:already-recorded"))));
+        } else {
+            assert!(lines.is_empty(), "{lines:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("thread blocked:"));
+        }
+        let shown = Command::new("sh")
+            .arg(rig.root.join("real-ctx"))
+            .args(["--json", "marker", "show"])
+            .env("CTX_DATA_DIR", &rig.data)
+            .output()?;
+        ensure!(
+            shown.status.success(),
+            "{}",
+            String::from_utf8_lossy(&shown.stderr)
+        );
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+        let expected = acknowledge.then(|| serde_json::json!(window));
+        assert_eq!(shown.pointer("/data/marker/window"), expected.as_ref());
+        rig.remove()?;
+    }
+    Ok(())
+}
+
+/// The stand-in omp of [`a_stale_write_is_read_again_and_written_again_through_the_whole_runner`]:
+/// every session puts `decisions/renewal.md` and gets the record guard's `stale_record` answer,
+/// in the JSON envelope `ctx --json record put` prints; a worker then writes it again and it
+/// lands, and the cross-thread step does so only when `TEST_RETRY` is `yes`. The worker hands
+/// each new message on to that record, and the cross-thread step reports every note applied.
+const STALE_THEN_RETRY_OMP: &str = r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+stale='{"version":1,"command":"record put","error":{"message":"stale_record: decisions/renewal.md changed since the writer read it; read it again with ctx record show and write it again"}}'
+landed='{"exitCode":0,"changes":[{"path":"decisions/renewal.md","changed":true}]}'
+put() {
+    jq -nc --arg id "$1" '{type:"tool_execution_start",toolCallId:$id,toolName:"ctx_record_put",args:{records:[{path:"decisions/renewal.md",content:"x",expect_sha256:"absent"}]}}'
+    jq -nc --arg id "$1" --argjson error "$2" --arg text "$3" --argjson details "$4" '{type:"tool_execution_end",toolCallId:$id,toolName:"ctx_record_put",result:{content:[{type:"text",text:$text}],details:$details},isError:$error}'
+}
+case "$dir" in
+*x)
+    put stale true "$stale" '{}'
+    [ "$TEST_RETRY" != yes ] || put again false '{"data":{"commit":"c0ffee"}}' "$landed"
+    result=$(jq -c '{applied:[.notes[]|{thread,record,pointer,for}],declined:[]}' "$dir.round.json")
+    text=$(printf 'cross-thread-result %s\ncross-thread step complete' "$result") ;;
+*)
+    put stale true "$stale" '{}'
+    put again false '{"data":{"commit":"c0ffee"}}' "$landed"
+    result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{handed_on:"decisions/renewal.md",pointers:.new_pointers}]}],notes:[.threads[]|. as $origin|.new_pointers[]|{thread:$origin.thread_key,record:"decisions/renewal.md",pointer:.,for:.,change:"update"}]}' "$dir.threads.json")
+    text="thread-result $result" ;;
+esac
+jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
+"#;
+
+/// A worker's or the cross-thread step's write the record guard refuses as stale changed
+/// nothing: the job log names it `stale`, at `INFO`, and it fails nothing. The session reads the
+/// record again and writes it again, and the runner counts only the write that landed: a
+/// cross-thread step that wrote the record again acknowledges its notes, the ledger gets their
+/// lines and the marker passes the window. Control: a cross-thread step that left the record
+/// stale acknowledges nothing, so no line is written and the marker waits.
+#[test]
+fn a_stale_write_is_read_again_and_written_again_through_the_whole_runner() -> Result<()> {
+    for retry in [true, false] {
+        let rig = CycleRig::new("thread-whole-stale")?;
+        rig.pretend_root()?;
+        let window = real_tree(&rig, 2, 500)?;
+        std::fs::create_dir_all(rig.root.join("tree/decisions"))?;
+        std::fs::write(rig.root.join("tree/decisions/renewal.md"),
+            "---\ntype: question\nstatus: open\n---\n# Earlier item\nThe messages' information is recorded here.\n")?;
+        let out = rig.run_through_the_session_with(
+            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+            STALE_THEN_RETRY_OMP,
+            &[
+                ("CTX_INGEST_MODE", "threads"),
+                ("TEST_RETRY", if retry { "yes" } else { "no" }),
+            ],
+        )?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let calls: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line.get("type") == Some(&serde_json::json!("tool_call")))
+            .collect();
+        let stale: Vec<&serde_json::Value> = calls
+            .iter()
+            .filter(|line| line.get("result") == Some(&serde_json::json!("stale")))
+            .collect();
+        let session_of = |line: &serde_json::Value| {
+            line.get("session")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        ensure!(
+            stale.iter().any(|line| session_of(line).ends_with("w1"))
+                && stale.iter().any(|line| session_of(line).ends_with('x'))
+                && stale.iter().all(|line| line.get("severity")
+                    == Some(&serde_json::json!("INFO"))
+                    && line.get("paths") == Some(&serde_json::json!(["decisions/renewal.md"])))
+                && !calls
+                    .iter()
+                    .any(|line| line.get("result") == Some(&serde_json::json!("error"))),
+            "retry {retry}: the stale writes are not logged as stale at INFO: {calls:?}"
+        );
+        let lines = share_ledger_lines(&rig, &window)
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let shown = Command::new("sh")
+            .arg(rig.root.join("real-ctx"))
+            .args(["--json", "marker", "show"])
+            .env("CTX_DATA_DIR", &rig.data)
+            .output()?;
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+        let marker = shown.pointer("/data/marker/window").cloned();
+        rig.remove()?;
+        if retry {
+            ensure!(
+                out.status.success()
+                    && !lines.is_empty()
+                    && lines.iter().all(|line| line.get("record")
+                        == Some(&serde_json::json!("decisions/renewal.md")))
+                    && marker == Some(serde_json::json!(window)),
+                "the write written again did not acknowledge its notes and pass the window \
+                 ({}, marker {marker:?}): {lines:?}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            ensure!(
+                !out.status.success() && lines.is_empty() && marker.is_none(),
+                "a write left stale counted as applied ({}, marker {marker:?}): {lines:?}",
+                out.status
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_written() -> Result<()>
+{
+    let (root, output, _) = parallel_session_fixture(true)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("d1.result.json"))?)?;
+    let second: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("d2.result.json"))?)?;
+    let difference = first
+        .get("ended")
+        .and_then(serde_json::Value::as_i64)
+        .context("first end")?
+        - second
+            .get("ended")
+            .and_then(serde_json::Value::as_i64)
+            .context("second end")?;
+    assert!(
+        (1..=3).contains(&difference),
+        "3s and 1s children ended {difference}s apart: {first}, {second}"
+    );
+    remove_scratch(&root)
 }

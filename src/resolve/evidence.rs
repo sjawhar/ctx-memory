@@ -7,13 +7,14 @@ use anyhow::Result;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::eligibility::Eligibility;
 use crate::pointer::{self, Pointer, Schemes};
 use crate::record::Record;
 use crate::source::slack::{Mentions, Spelled};
 use crate::store::Store;
 use crate::tree::{Doc, Tier};
 
-use super::lookup::local_records;
+use super::lookup::{local_records, Reach};
 use super::text_start;
 /// What resolving one cited source pointer learned about the text behind it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,8 +87,7 @@ pub(super) struct QuoteSource {
 }
 
 impl QuoteSource {
-    /// Reads the thread of a pointer as `ctx resolve --thread` serves it, with every earlier
-    /// version of its records.
+    /// Reads a pointer and its reply thread, with every earlier version of its records.
     ///
     /// Each message reads in the thread with its mentions spelled, which spells its stored
     /// text and the text ctx serves for it too wherever the stored text reads as Slack's. When
@@ -101,7 +101,13 @@ impl QuoteSource {
         pointer: Pointer,
         start: usize,
     ) -> Result<Self> {
-        let records = local_records(store, schemes, &pointer, true)?;
+        let (records, _) = local_records(
+            store,
+            schemes,
+            &Eligibility::off(),
+            &pointer,
+            Reach::Replies,
+        )?;
         let slack = mentions.is_slack_scheme(&pointer.scheme);
         let mut seen = BTreeSet::new();
         let mut each = Vec::with_capacity(records.len());

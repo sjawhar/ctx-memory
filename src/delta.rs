@@ -777,7 +777,17 @@ fn open_flags(
 }
 
 fn cited(document: &Doc, schemes: &Schemes) -> Cited {
-    let pointers = schemes
+    let pointers = cited_pointers(document, schemes);
+    Cited {
+        rel: document.rel.to_string_lossy().into_owned(),
+        pointers,
+        tokens: tokens(&document.raw),
+        quotes: quote_fragments(document.front.quote.as_deref(), document.body()),
+    }
+}
+
+pub(crate) fn cited_pointers(document: &Doc, schemes: &Schemes) -> BTreeSet<String> {
+    schemes
         .find_all(&document.raw)
         .into_iter()
         .flat_map(|found| {
@@ -787,13 +797,7 @@ fn cited(document: &Doc, schemes: &Schemes) -> Cited {
             }
             pointers
         })
-        .collect();
-    Cited {
-        rel: document.rel.to_string_lossy().into_owned(),
-        pointers,
-        tokens: tokens(&document.raw),
-        quotes: quote_fragments(document.front.quote.as_deref(), document.body()),
-    }
+        .collect()
 }
 
 fn is_open(document: &Doc) -> bool {

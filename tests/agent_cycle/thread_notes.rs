@@ -1,0 +1,917 @@
+use super::thread_fixtures::{answer, thread, Harness};
+use crate::fixtures::runner_lib;
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+
+const KEY: &str = "echo:C0EXAMPLE01";
+const NEW: &str = "echo:C0EXAMPLE01/0";
+const PROOF: &str = "echo:C0EXAMPLE09/proof";
+fn note(record: &str, for_pointer: bool) -> Value {
+    let mut value = json!({"thread":KEY,"record":record,"pointer":PROOF,"change":"update"});
+    if let Some(object) = value.as_object_mut().filter(|_| for_pointer) {
+        object.insert("for".to_owned(), json!(NEW));
+    }
+    value
+}
+fn worker(disposition: Value, notes: &[Value]) -> Value {
+    let dispositions = Value::Array(vec![disposition]);
+    let result = json!({"done":[{"thread":KEY,"dispositions":dispositions}],"notes":notes});
+    json!({"text":format!("thread-result {result}")})
+}
+fn cross(applied: Vec<Value>, declined: Vec<Value>, written: &[&str]) -> Value {
+    let result = json!({"applied":Value::Array(applied),"declined":Value::Array(declined)});
+    json!({"written":written,"text":format!("cross-thread-result {result}\ncross-thread step complete")})
+}
+fn ack(record: &str, reason: Option<&str>) -> Value {
+    let mut value = json!({"thread":KEY,"record":record,"pointer":PROOF,"for":NEW});
+    if let (Some(reason), Some(object)) = (reason, value.as_object_mut()) {
+        object.insert("reason".to_owned(), json!(reason));
+    }
+    value
+}
+fn fixture(label: &str) -> Result<Harness> {
+    let h = Harness::new(label)?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread(KEY, 1, &["w1"])]),
+    )?;
+    Ok(h)
+}
+fn json_output(h: &Harness, body: &str) -> Result<Value> {
+    let output = h.run(body)?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+fn state_count(h: &Harness) -> Result<Option<u64>> {
+    Ok(h.get("data/agent-sessions/thread-state.json")?
+        .pointer("/failed/echo:C0EXAMPLE01/count")
+        .and_then(Value::as_u64))
+}
+fn delivered(windows: &[&str], version: &str) -> Result<Value> {
+    let mut entry = thread(KEY, 1, windows);
+    let occurrences = windows
+        .iter()
+        .map(|window| json!({"pointer":NEW,"window":window,"version":version}))
+        .collect();
+    entry
+        .as_object_mut()
+        .context("thread entry")?
+        .insert("delivered".to_owned(), Value::Array(occurrences));
+    Ok(entry)
+}
+fn proved(record: &str, pointer: &str) -> Value {
+    json!({"thread":KEY,"record":record,"pointer":pointer,"for":NEW,"change":"update"})
+}
+fn saved_notes(h: &Harness) -> Result<Vec<Value>> {
+    h.get("data/agent-sessions/thread-state.json")?
+        .get("notes")
+        .and_then(Value::as_array)
+        .cloned()
+        .context("saved notes")
+}
+fn acks(notes: &[Value]) -> Vec<(Option<&str>, bool)> {
+    notes
+        .iter()
+        .map(|n| {
+            (
+                n.get("record").and_then(Value::as_str),
+                n.get("ack").is_some(),
+            )
+        })
+        .collect()
+}
+fn sent_to_cross(h: &Harness, session: &str) -> Result<Vec<String>> {
+    Ok(h.get(&format!("data/agent-sessions/{session}.round.json"))?
+        .get("notes")
+        .and_then(Value::as_array)
+        .context("round notes")?
+        .iter()
+        .filter_map(|n| n.get("record").and_then(Value::as_str).map(str::to_owned))
+        .collect())
+}
+fn ledger(h: &Harness, window: &str) -> Result<Value> {
+    json_output(h, &format!("jq -sc . \"$ledger_dir/{window}.jsonl\""))
+}
+
+#[test]
+fn every_note_holds_its_window_even_when_the_worker_already_recorded_its_own_item() -> Result<()> {
+    let h = fixture("notes-own-record-hold")?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"record":"decisions/own.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true), note("decisions/y.md", true)]
+            ),
+            cross(
+                vec![ack("decisions/x.md", None)],
+                vec![],
+                &["decisions/x.md"]
+            )
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(state_count(&h)?, Some(1));
+    Ok(())
+}
+
+#[test]
+fn a_handed_on_pointer_waits_for_every_note_and_keeps_partial_acks_across_runs() -> Result<()> {
+    let h = fixture("notes-persist-and-aggregate")?;
+    let result = worker(
+        json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+        &[note("decisions/x.md", true), note("decisions/y.md", true)],
+    );
+    h.put(
+        "answers",
+        &json!([
+            result,
+            cross(
+                vec![ack("decisions/x.md", None)],
+                vec![],
+                &["decisions/x.md"]
+            ),
+            {},
+            cross(
+                vec![],
+                vec![ack("decisions/y.md", Some("unsupported"))],
+                &[]
+            )
+        ]),
+    )?;
+    let first = h.run("run_thread_round 1")?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"));
+    let gap = json_output(
+        &h,
+        r#"printf %s "$(undisposed w1 '["echo:C0EXAMPLE01/0"]')""#,
+    )?;
+    assert_eq!(gap, json!(1));
+    let saved = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(
+        saved.get("notes").and_then(Value::as_array).map(Vec::len),
+        Some(2)
+    );
+    let second = h.run("run_thread_round 2")?;
+    ensure!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    assert_eq!(state_count(&h)?, None);
+    let ledger = json_output(&h, "jq -sc . \"$ledger_dir/w1.jsonl\"")?;
+    assert_eq!(ledger.as_array().map(Vec::len), Some(1));
+    assert_eq!(ledger.pointer("/0/pointer"), Some(&json!(NEW)));
+    assert_eq!(ledger.pointer("/0/record"), Some(&json!("decisions/x.md")));
+    Ok(())
+}
+
+/// Notes belong to the delivered version of their `for` pointer. When the message at a
+/// handed-on pointer is edited and the new version's worker emits the same notes again, the
+/// cross-thread step must get every one of them again, whether a note's proving pointer is the
+/// edited message itself or another message, or the marker passes the new version's windows on
+/// the old version's acknowledgement.
+#[test]
+fn a_note_emitted_again_after_a_same_pointer_edit_reaches_the_cross_step_again() -> Result<()> {
+    for proof in [NEW, PROOF] {
+        let h = Harness::new("notes-same-pointer-edit")?;
+        let handed = worker(
+            json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+            &[
+                proved("decisions/x.md", proof),
+                proved("decisions/y.md", proof),
+            ],
+        );
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[delivered(&["w1"], "v1")?]),
+        )?;
+        h.put("answers", &json!([handed, {"written":["decisions/x.md"]}]))?;
+        let first = h.run("run_thread_round 1")?;
+        ensure!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert!(!h.calls().contains("marker advance"));
+        let notes = saved_notes(&h)?;
+        assert_eq!(
+            acks(&notes),
+            [
+                (Some("decisions/x.md"), true),
+                (Some("decisions/y.md"), false)
+            ],
+            "{proof}"
+        );
+        for n in &notes {
+            assert_eq!(
+                n.get("delivered"),
+                Some(&json!([{"pointer":NEW,"window":"w1","version":"v1"}])),
+                "{proof}: {n}"
+            );
+        }
+
+        h.put(
+            "pending",
+            &answer(
+                &[("w1", None), ("w2", None)],
+                &[delivered(&["w1", "w2"], "v2")?],
+            ),
+        )?;
+        h.put("starts", &json!(0))?;
+        h.put(
+            "answers",
+            &json!([handed, {"written":["decisions/x.md","decisions/y.md"]}]),
+        )?;
+        let second = h.run("run_thread_round 2")?;
+        ensure!(
+            second.status.success(),
+            "{}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let sent = sent_to_cross(&h, "trial-test.r2x")?;
+        assert!(
+            sent.iter().any(|r| r == "decisions/x.md"),
+            "{proof}: the new version's note for decisions/x.md never reached the cross step: {sent:?}; {}",
+            h.calls()
+        );
+        assert_eq!(sent, ["decisions/x.md", "decisions/y.md"], "{proof}");
+        assert!(
+            h.calls().contains("marker advance w2"),
+            "{proof}: {}",
+            h.calls()
+        );
+    }
+    Ok(())
+}
+
+/// When a later version of a handed-on pointer no longer gives a note the old version gave,
+/// that note is dropped, named on stderr, and never acknowledged into the ledger: the marker
+/// waits for the new version's own note, and the ledger line comes from that note's
+/// acknowledgement.
+#[test]
+fn a_note_the_new_version_does_not_emit_again_is_dropped_and_never_reaches_the_ledger() -> Result<()>
+{
+    for y_acknowledged in [true, false] {
+        let h = Harness::new("notes-new-version-drops")?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[delivered(&["w1"], "v1")?]),
+        )?;
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                    &[note("decisions/x.md", true), note("decisions/y.md", true)]
+                ),
+                cross(
+                    vec![ack("decisions/x.md", None)],
+                    vec![],
+                    &["decisions/x.md"]
+                )
+            ]),
+        )?;
+        let first = h.run("run_thread_round 1")?;
+        ensure!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        ensure!(
+            acks(&saved_notes(&h)?)
+                == [
+                    (Some("decisions/x.md"), true),
+                    (Some("decisions/y.md"), false)
+                ]
+        );
+
+        h.put(
+            "pending",
+            &answer(
+                &[("w1", None), ("w2", None)],
+                &[delivered(&["w1", "w2"], "v2")?],
+            ),
+        )?;
+        h.put("starts", &json!(0))?;
+        let y_cross = if y_acknowledged {
+            cross(
+                vec![ack("decisions/y.md", None)],
+                vec![],
+                &["decisions/y.md"],
+            )
+        } else {
+            cross(vec![], vec![], &[])
+        };
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"handed_on":"decisions/y.md","pointers":[NEW]}),
+                    &[note("decisions/y.md", true)]
+                ),
+                y_cross
+            ]),
+        )?;
+        let second = h.run("run_thread_round 2")?;
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        ensure!(second.status.success(), "{stderr}");
+        let notes = saved_notes(&h)?;
+        let calls = h.calls();
+        if y_acknowledged {
+            assert!(calls.contains("marker advance w2"), "{calls}");
+            for window in ["w1", "w2"] {
+                let lines = ledger(&h, window)?;
+                assert_eq!(lines.as_array().map(Vec::len), Some(1), "{window}: {lines}");
+                assert_eq!(lines.pointer("/0/pointer"), Some(&json!(NEW)));
+                assert_eq!(
+                    lines.pointer("/0/record"),
+                    Some(&json!("decisions/y.md")),
+                    "{window}: {lines}"
+                );
+            }
+            assert!(notes.is_empty(), "{notes:?}");
+        } else {
+            assert!(!calls.contains("marker advance"), "{calls}");
+            assert!(!h.root.join("data/dispositions/w1.jsonl").exists());
+            assert!(!h.root.join("data/dispositions/w2.jsonl").exists());
+            assert_eq!(acks(&notes), [(Some("decisions/y.md"), false)], "{notes:?}");
+        }
+        assert!(
+            stderr.contains(&format!(
+                "run-cycle: thread {KEY}: dropped the note for decisions/x.md (pointer {PROOF}, for {NEW}), emitted for an earlier version of {NEW}"
+            )),
+            "{y_acknowledged}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// Notes are keyed by the version of their `for` pointer, so a worker that runs again for the
+/// same version and emits an acknowledged note again keeps that acknowledgement: only the
+/// unacknowledged note goes to the cross-thread step.
+#[test]
+fn a_note_emitted_again_for_the_same_version_keeps_its_acknowledgement() -> Result<()> {
+    let h = Harness::new("notes-same-version-again")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[delivered(&["w1"], "v1")?]),
+    )?;
+    let handed = worker(
+        json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+        &[note("decisions/x.md", true), note("decisions/y.md", true)],
+    );
+    h.put(
+        "answers",
+        &json!([
+            handed,
+            {"written":["decisions/x.md"]},
+            handed,
+            {"written":["decisions/y.md"]}
+        ]),
+    )?;
+    for round in 1..=2 {
+        let out = h.run(&format!("run_thread_round {round}"))?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(sent_to_cross(&h, "trial-test.r2x")?, ["decisions/y.md"]);
+    assert!(h.calls().contains("marker advance w1"), "{}", h.calls());
+    let lines = ledger(&h, "w1")?;
+    assert_eq!(lines.as_array().map(Vec::len), Some(1), "{lines}");
+    assert_eq!(lines.pointer("/0/record"), Some(&json!("decisions/x.md")));
+    Ok(())
+}
+
+#[test]
+fn every_declined_handoff_uses_the_aggregate_decline_reason() -> Result<()> {
+    let h = fixture("notes-all-declined")?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true), note("decisions/y.md", true)]
+            ),
+            cross(
+                vec![],
+                vec![
+                    ack("decisions/x.md", Some("unsupported")),
+                    ack("decisions/y.md", Some("conflict"))
+                ],
+                &[]
+            )
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    let ledger = json_output(&h, "jq -sc . \"$ledger_dir/w1.jsonl\"")?;
+    assert_eq!(ledger.as_array().map(Vec::len), Some(1));
+    assert_eq!(ledger.pointer("/0/disposition"), Some(&json!("none")));
+    assert_eq!(
+        ledger.pointer("/0/reason"),
+        Some(&json!("handoff-declined:conflict,unsupported"))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_own_record_disposition_takes_precedence_over_acknowledged_notes() -> Result<()> {
+    let h = fixture("notes-own-record-precedence")?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"record":"decisions/own.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true)]
+            ),
+            cross(
+                vec![ack("decisions/x.md", None)],
+                vec![],
+                &["decisions/x.md"]
+            )
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    let ledger = json_output(&h, "jq -sc . \"$ledger_dir/w1.jsonl\"")?;
+    assert_eq!(ledger.as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        ledger.pointer("/0/record"),
+        Some(&json!("decisions/own.md"))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_origin_note_without_for_has_no_ledger_line_but_holds_its_windows() -> Result<()> {
+    let h = fixture("notes-no-for-hold")?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"record":"decisions/own.md","pointers":[NEW]}),
+                &[note("decisions/x.md", false)]
+            ),
+            cross(vec![], vec![], &[])
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(state_count(&h)?, Some(1));
+    Ok(())
+}
+
+#[test]
+fn a_note_with_an_origin_outside_the_assignment_is_refused() -> Result<()> {
+    let h = fixture("notes-bad-origin")?;
+    h.put("assignment", &json!({"threads":[thread(KEY,1,&["w1"])]}))?;
+    let result = json!({"done":[],"notes":[{"thread":"echo:other","record":"decisions/x.md","pointer":PROOF,"change":"update"}]});
+    h.put("capture.events.json",&json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("thread-result {result}")}]}}))?;
+    let got = json_output(
+        &h,
+        "thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0",
+    )?;
+    assert_eq!(got.get("notes"), Some(&json!([])));
+    Ok(())
+}
+
+#[test]
+fn a_note_cannot_complete_a_pointer_outside_its_origin_thread() -> Result<()> {
+    let h = fixture("notes-bad-for")?;
+    h.put("assignment", &json!({"threads":[thread(KEY,1,&["w1"])]}))?;
+    let result = json!({"done":[],"notes":[{"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"for":"echo:other/0","change":"update"}]});
+    h.put("capture.events.json",&json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("thread-result {result}")}]}}))?;
+    let got = json_output(
+        &h,
+        "thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0",
+    )?;
+    assert_eq!(got.get("notes"), Some(&json!([])));
+    Ok(())
+}
+
+#[test]
+fn an_unacknowledged_note_holds_the_next_run_even_when_no_worker_repeats_it() -> Result<()> {
+    let h = fixture("notes-next-run-hold")?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"record":"decisions/own.md","pointers":[NEW]}),
+                &[note("decisions/x.md", false)]
+            ),
+            cross(vec![], vec![], &[])
+        ]),
+    )?;
+    let first = h.run("run_thread_round 1")?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = h.run("run_thread_round 2")?;
+    ensure!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(state_count(&h)?, Some(2));
+    let notes = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(notes.pointer("/notes/0/windows"), Some(&json!(["w1"])));
+    Ok(())
+}
+
+#[test]
+fn cross_declines_accept_exactly_the_five_supported_reasons() -> Result<()> {
+    for reason in [
+        "nothing-new",
+        "not-a-record",
+        "already-recorded",
+        "unsupported",
+        "conflict",
+        "maybe",
+    ] {
+        let h = fixture("notes-decline-vocabulary")?;
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                    &[note("decisions/x.md", true)]
+                ),
+                cross(vec![], vec![ack("decisions/x.md", Some(reason))], &[])
+            ]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            h.calls().contains("marker advance w1"),
+            reason != "maybe",
+            "{reason}"
+        );
+        assert_eq!(
+            state_count(&h)?,
+            (reason == "maybe").then_some(1),
+            "{reason}"
+        );
+    }
+    Ok(())
+}
+
+/// The decline reasons are defined once, in `runner/lib/contract.jq`: a reason added there and
+/// nowhere else is accepted by the cross-thread acknowledgement and written and counted complete
+/// in the disposition ledger, so the marker passes the window. The contract as shipped refuses it.
+#[test]
+fn a_decline_reason_added_only_to_the_contract_is_accepted_by_the_acknowledgement_and_the_ledger(
+) -> Result<()> {
+    let contract = std::fs::read_to_string(runner_lib().join("contract.jq"))?;
+    let listed = "\"unsupported\", \"conflict\"]";
+    ensure!(
+        contract.contains(listed),
+        "contract.jq no longer lists the decline reasons as this test expects: {contract}"
+    );
+    for added in [false, true] {
+        let h = fixture("notes-decline-contract")?;
+        let lib = h.root.join("lib");
+        std::fs::create_dir(&lib)?;
+        for entry in std::fs::read_dir(runner_lib())? {
+            let entry = entry?;
+            std::fs::copy(entry.path(), lib.join(entry.file_name()))?;
+        }
+        if added {
+            std::fs::write(
+                lib.join("contract.jq"),
+                contract.replace(listed, "\"unsupported\", \"conflict\", \"superseded\"]"),
+            )?;
+        }
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                    &[note("decisions/x.md", true)]
+                ),
+                cross(vec![], vec![ack("decisions/x.md", Some("superseded"))], &[])
+            ]),
+        )?;
+        let out = h.run("runner_lib=\"$TEST_ROOT/lib\"; run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(h.calls().contains("marker advance w1"), added, "{added}");
+        assert_eq!(state_count(&h)?, (!added).then_some(1), "{added}");
+        if added {
+            assert_eq!(
+                ledger(&h, "w1")?.pointer("/0/reason"),
+                Some(&json!("handoff-declined:superseded"))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retrying_a_thread_with_an_unacknowledged_note_keeps_one_ledger_line_per_pointer() -> Result<()> {
+    let h = fixture("notes-retry-ledger-once")?;
+    let result = worker(
+        json!({"record":"decisions/own.md","pointers":[NEW]}),
+        &[note("decisions/x.md", false)],
+    );
+    let applied = json!({"thread":KEY,"record":"decisions/x.md","pointer":PROOF});
+    h.put(
+        "answers",
+        &json!([
+            result,
+            cross(vec![], vec![], &[]),
+            result,
+            cross(vec![applied], vec![], &["decisions/x.md"])
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1; run_thread_round 2")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ledger = json_output(&h, "jq -sc . \"$ledger_dir/w1.jsonl\"")?;
+    assert_eq!(ledger.as_array().map(Vec::len), Some(1), "{ledger}");
+    assert_eq!(
+        ledger.pointer("/0/record"),
+        Some(&json!("decisions/own.md"))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_malformed_note_cannot_be_discarded_while_its_origin_window_passes() -> Result<()> {
+    for notes in [
+        json!([{"thread":KEY,"record":"/bad/target","pointer":PROOF,"change":"update"}]),
+        json!([{"thread":KEY,"record":"decisions/x.md","pointer":"not a pointer","change":"update"}]),
+        json!([{"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"for":"echo:other/0","change":"update"}]),
+        json!({"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"change":"update"}),
+    ] {
+        let h = fixture("notes-malformed-hold")?;
+        let result = json!({
+            "done":[{"thread":KEY,"dispositions":[{"record":"decisions/own.md","pointers":[NEW]}]}],
+            "notes":notes
+        });
+        h.put(
+            "answers",
+            &json!([{"text":format!("thread-result {result}")}]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!h.calls().contains("marker advance"), "{notes}");
+        assert_eq!(state_count(&h)?, Some(1), "{notes}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_round_handles_worker_notes_larger_than_one_process_argument() -> Result<()> {
+    let h = fixture("notes-large-result")?;
+    let notes: Vec<_> = (0..400)
+        .map(|n| {
+            json!({
+                "thread":KEY,"record":"decisions/x.md",
+                "pointer":format!("echo:proof/{}/{n}", "x".repeat(500)),"change":"update"
+            })
+        })
+        .collect();
+    let applied: Vec<_> = notes
+        .iter()
+        .map(|note| json!({"thread":KEY,"record":"decisions/x.md","pointer":note.get("pointer")}))
+        .collect();
+    let result = worker(
+        json!({"record":"decisions/own.md","pointers":[NEW]}),
+        &notes,
+    );
+    ensure!(result.to_string().len() > 131_072);
+    h.put(
+        "answers",
+        &json!([result, cross(applied, vec![], &["decisions/x.md"])]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        h.calls().contains("marker advance w1"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.get("data/agent-sessions/thread-state.json")?.get("notes"),
+        Some(&json!([]))
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_cross_sessions_count_against_origins_and_termination_does_not() -> Result<()> {
+    for failure in [
+        json!({"text":"required write exhausted"}),
+        json!({"stop":"error"}),
+        json!({"terminated":true,"exit":143}),
+    ] {
+        let h = fixture("notes-cross-failure-count")?;
+        let w = worker(
+            json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+            &[note("decisions/x.md", true)],
+        );
+        h.put("answers", &json!([w, failure, failure]))?;
+        let first = h.run("run_thread_round 1 || :")?;
+        ensure!(first.status.success());
+        h.put("starts", &json!(0))?;
+        let out = h.run("run_thread_round 2 || :")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let state = h.get("data/agent-sessions/thread-state.json")?;
+        if failure.get("terminated").is_some() {
+            assert_eq!(state_count(&h)?, None, "{state}");
+        } else {
+            assert_eq!(state_count(&h)?, Some(2), "{state}");
+            assert_eq!(
+                state.pointer("/failed/echo:C0EXAMPLE01/window"),
+                Some(&json!("w1"))
+            );
+            assert!(state
+                .pointer("/failed/echo:C0EXAMPLE01/sessions")
+                .and_then(Value::as_array)
+                .is_some_and(|v| v.len() == 2));
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("run-cycle: thread blocked:"),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(!h.calls().contains("marker advance"));
+    }
+    Ok(())
+}
+
+/// A successful worker does not erase the count a failed cross-thread step set for its thread's
+/// unacknowledged notes. Only a round the runner's own termination stops skips the recount at the
+/// round's end, so a terminated cross-thread step after a successful worker leaves the count the
+/// worker kept.
+#[test]
+fn a_successful_worker_keeps_a_cross_failure_count_through_a_terminated_cross_step() -> Result<()> {
+    let h = fixture("notes-cross-count-kept")?;
+    let w = worker(
+        json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+        &[note("decisions/x.md", true)],
+    );
+    h.put("answers", &json!([w, {"text":"required write exhausted"}]))?;
+    let first = h.run("run_thread_round 1 || :")?;
+    ensure!(first.status.success());
+    ensure!(state_count(&h)? == Some(1), "{:?}", state_count(&h)?);
+    h.put("starts", &json!(0))?;
+    h.put("answers", &json!([w, {"terminated":true,"exit":143}]))?;
+    let second = h.run("run_thread_round 2 || :")?;
+    ensure!(second.status.success());
+    assert_eq!(
+        state_count(&h)?,
+        Some(1),
+        "{}",
+        h.get("data/agent-sessions/thread-state.json")?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_record_tool_result_does_not_acknowledge_a_note_but_success_does() -> Result<()> {
+    for failed in [true, false] {
+        let h = fixture("notes-failed-tool-end")?;
+        let mut x = cross(
+            vec![ack("decisions/x.md", None)],
+            vec![],
+            &["decisions/x.md"],
+        );
+        x.as_object_mut()
+            .context("cross answer")?
+            .insert("write_error".into(), json!(failed));
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                    &[note("decisions/x.md", true)]
+                ),
+                x
+            ]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(h.calls().contains("marker advance w1"), !failed);
+        assert_eq!(h.root.join("data/dispositions/w1.jsonl").exists(), !failed);
+        assert_eq!(state_count(&h)?, failed.then_some(1));
+    }
+    Ok(())
+}
+
+/// `undisposed` opens `<window>.jsonl` only for a window id of the contract's shape
+/// (`window_id`), so a window named `../outside` cannot be covered by a file beside the ledger
+/// directory that holds a complete line for it. Control: a window id of the shape, whose file
+/// holds such a line, is covered.
+#[test]
+fn a_window_id_of_another_shape_reads_no_ledger_file() -> Result<()> {
+    let h = Harness::new("window-id-ledger")?;
+    for (window, path) in [
+        ("../outside", "data/outside.jsonl"),
+        ("w1", "data/dispositions/w1.jsonl"),
+    ] {
+        let line = json!({"pointer":"p","window":window,"at":"2026-12-01T00:00:00Z",
+            "disposition":"none","reason":"nothing-new","mode":"windows","session":"s"});
+        std::fs::write(h.root.join(path), format!("{line}\n"))?;
+    }
+    let outside = h.json(r#"printf %s "$(undisposed ../outside '["p"]')""#)?;
+    let inside = h.json(r#"printf %s "$(undisposed w1 '["p"]')""#)?;
+    ensure!(
+        outside == json!(1) && inside == json!(0),
+        "a window id of another shape read a ledger file, or one of the shape did not: \
+         outside {outside}, inside {inside}"
+    );
+    Ok(())
+}
+
+/// `window_result` keeps a window only when its id has the contract's shape, so
+/// `write_dispositions` never appends to `<ledger>/../outside.jsonl`. Control: the same result
+/// for a window of the shape is kept.
+#[test]
+fn window_result_keeps_only_window_ids_of_the_shape() -> Result<()> {
+    let h = Harness::new("window-id-result")?;
+    let window_result = crate::fixtures::script_function("window_result")?;
+    for (window, kept) in [("../outside", false), ("w1", true)] {
+        let pending =
+            json!({"data":{"windows":[{"window":window,"listed_pointers":["p"]}],"threads":[]}});
+        let result = json!({"windows":[{"window":window,"dispositions":[{"reason":"nothing-new","pointers":["p"]}]}]});
+        let event = json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":format!("done\n\nwindow-result {result}")}]}});
+        std::fs::write(h.root.join("s.events.json"), format!("{event}\n"))?;
+        h.put("window-pending", &pending)?;
+        let out = h.json(&format!(
+            "{window_result}\nwindow_result \"$TEST_ROOT/s\" \"$(cat \"$TEST_ROOT/window-pending\")\""
+        ))?;
+        let has = out
+            .pointer("/windows/0/window")
+            .is_some_and(|w| w == &json!(window));
+        ensure!(
+            has == kept,
+            "window {window}: kept {has}, not {kept}: {out}"
+        );
+    }
+    Ok(())
+}

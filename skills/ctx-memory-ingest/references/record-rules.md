@@ -1,12 +1,13 @@
 # Record rules
 
-Read this before you write or update the first record of a cycle (step 6 of the ingest skill).
+Read this before the first write in either ingest procedure or a maintenance pass.
 
 ## Citations and tiers
 
 - Only configured sources are citable.
 - A citation points to committed tree content or to a pointer `ctx resolve` answers, copied
-  from a window's `records.jsonl`. A web address a message holds is text of that message:
+  from a window, an assignment, resolve output or a linked source resolved through context.
+  A web address a message holds is text of that message:
   never a record's source, nor a `tracked_by` entry but as
   `skill://ctx-memory-ingest/references/context.md` allows.
 - Typical tiers: a counterparty's own message or a signed document is tier 1; a colleague's
@@ -16,20 +17,45 @@ Read this before you write or update the first record of a cycle (step 6 of the 
 
 ## Records
 
-- A commitment is a person's own undertaking in a source. A system alert or someone
-  describing a problem is an open question, not a commitment.
-- Read each human Slack message with its whole thread, one-line replies included. A direct
-  question no later message answers is an open question; first-person future wording, such
-  as "I will", "I'll" or "will let you know", is a commitment by its author.
-- A human-written GitHub issue, pull request or comment that lists open points or open
-  questions holds one question per item that can be answered on its own: mint one for each,
-  unless a cited reply settles it.
-- Name a person as `owner` or `decided_by` only when the cited source names that person as
-  the one who undertook the commitment, made the decision or owns the question. A recipient,
-  someone copied or mentioned, a document's author or owner, the person a question seems
-  addressed to, a meeting's chair, someone who owns adjacent work or "the team" is not
-  enough: write `owner: unassigned`, leave `decided_by` out, and say in the body what the
-  source does not establish.
+- A commitment is a person's own undertaking, or an explicit named-person meeting action
+  under meetings.md. A system alert or a problem report is a question, not a commitment.
+- Read human Slack messages with their thread, one-line replies included. Thread mode
+  follows the newest-200 plus quoted-pointer coverage rule in
+  `skill://ctx-memory-ingest/references/threads.md` and states the unread count as a gap.
+  A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
+
+### One item, its owner and its existing record
+
+- Keep one record per decision, commitment or question of a thread. A step, review point,
+  checklist or action row belongs in the record of the substantive item it serves. If no
+  such record exists and the step serves no open item, give `not-a-record`; do not invent
+  a generic change record. The named-person meeting action exception is in
+  `skill://ctx-memory-ingest/references/meetings.md`.
+- Every open record names `owner`, or `owner: unassigned` with a non-empty `owner_note`
+  explaining why no one owns it: nobody is named, or nobody undertook it. A question's owner answers;
+  a commitment's is the person who does it; a decision's is the person who decides.
+- Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
+  account or a message that says an agent wrote it identifies such text. It names a person
+  as owner only when that person's own message undertakes or decides, with two exceptions:
+  a meeting action row that names a person, and a formal GitHub review request or assignment
+  naming the person asked. Agent-authored text stays tier 3 in both exceptions. A bot's
+  "we'll link it when it merges" is not a person's commitment. It needs an open item only
+  when the thread waits on something no record holds; keep that item unassigned with
+  `owner_note`. Otherwise retain the step in its existing item's record or give `not-a-record`.
+- A later decision updates or closes the record it settles. Search before minting, and
+  keep superseded values and their citations, with `superseded_by` when another record
+  replaces the item.
+- A GitHub review request (`…#<n>/review-request/<seconds>`, `raw.kind` `by_name` or
+  `ready`) or assignment (`…#<n>/assigned/<seconds>`) is one `question` record citing that
+  pointer. Its `question` names the pull request or issue and the head; `owner` and
+  `waiting_on` name the person asked. Newer `ready` text at the same pointer updates the
+  same record to the new head. Mark it `answered` once that person's review of that head,
+  or the request's withdrawal, is in the thread. When context names an open tracker item
+  covering the pull request, add that item's link to `tracked_by` by the exact-match rules
+  in `skill://ctx-memory-ingest/references/context.md`.
+- Name `decided_by` only when a cited source names the person who decided. A recipient,
+  a mention that asks nothing, a document owner, a meeting chair, an adjacent owner or
+  "the team" does not establish ownership.
 - Set `waiting_on` on an open question, decision or commitment to the people a cited
   source puts the question, the decision or the request to by name: addressed, @-mentioned,
   or someone's own message saying they will answer.
@@ -51,17 +77,29 @@ Read this before you write or update the first record of a cycle (step 6 of the 
     sources name nobody. Never set or keep a name by inference.
 - A new signal updates the record or open item it belongs to before a new record is
   created. An update, also of the index or parent page that links a new record, starts
-  with `ctx record show <path>`, and the write puts back the whole record with the new
-  evidence added: `ctx_record_put` replaces the file, so text left out is lost. An update
-  checks the record's existing `owner`, `decided_by` and `waiting_on` by the rules above,
+  with `ctx record show <path> --json`, and the write puts back the whole record
+  (`data.text`) with the new evidence added, naming its `data.sha256` as `expect_sha256`
+  (`"absent"` for a new path): `ctx_record_put` replaces the file, so text left out is lost,
+  and the server refuses the write as `stale_record` when the record changed since that read.
+  An update checks the record's existing `owner`, `decided_by` and `waiting_on` by the rules
+  above,
   and corrects them when the sources it cites do not establish them or a newer cited source
   settles the item. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
   as `skill://ctx-memory-ingest/references/context.md` allows.
-- Keep superseded values with their citations; mark them superseded and link the
-  replacement.
-- Give every decision and question a `revisit_by` date and every commitment a `due` date,
-  and keep it when the record is answered, decided or closed. Give each record every other
-  field its type's schema requires (`ctx rules` prints them): a decision's `statement`, a
-  metric's `name`, `value`, `unit` and `as_of`.
+- Give decisions/questions `revisit_by` and commitments `due`, including after closure.
+  Use a date the source states; resolve relative dates against the source message's time
+  and stated timezone, not the run's date. Retain the existing cited or operational date
+  when no new source replaces it; only new source evidence or the daily revisit review
+  resets it. If no source gives the required date, use an operational review date: 14 days
+  after the source message, unless the tree's ingest notes set another horizon. Add the
+  body line `No date stated; review by <date>`. If stated words such as "next Friday" cannot
+  be resolved from the source's time and timezone, use that same default review horizon,
+  retain the ambiguous words and explain why they could not be resolved. Label the date
+  as a review date, not a promise or source deadline. The daily revisit pass acts on these
+  dates; an absent or ambiguous date never blocks. Keep every other required schema field.
+  - Stated: a source says "due 2026-11-10"; use `due: 2026-11-10`.
+  - Relative: a source dated 2026-11-02 says "tomorrow"; use 2026-11-03.
+  - Absent: a source dated 2026-11-02 states no date; the default review date is 2026-11-16,
+    in `due` or `revisit_by`, with `No date stated; review by 2026-11-16` in the body.
 - When a record carries a current-state date, use the date of its newest underlying
   fact, not the date the cycle ran.

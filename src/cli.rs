@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::api::github;
 use crate::context::Context;
+use crate::context_source::Scope;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta;
 use crate::eligibility::check::{
@@ -32,10 +33,11 @@ use crate::open::{
 use crate::output::{self, Outcome, Sink};
 use crate::plugin::{run_external, PluginEnv};
 use crate::proc;
+use crate::protocol::{names_a_record_state, ABSENT};
 use crate::records_schema;
 use crate::redact;
 use crate::remote;
-use crate::resolve::{self, Resolved};
+use crate::resolve::{self, Reach, Resolved};
 use crate::schema::today_utc;
 use crate::search;
 use crate::server;
@@ -47,6 +49,7 @@ use crate::source::{
 };
 use crate::store::Store;
 use crate::sweep;
+use crate::thread::{self, Citing, ThreadInfo, ThreadView};
 use crate::tree::Doc;
 use crate::windows::{self, SourceManifest, Status, Window, WindowId};
 
@@ -121,6 +124,8 @@ pub enum Command {
         /// Keep the items whose `revisit_by` or `due` date has passed.
         #[arg(long)]
         overdue: bool,
+        #[arg(long)]
+        threads: bool,
     },
     /// Fetch all configured sources into a durable window, or with --replay deliver a cohort's
     /// messages again.
@@ -131,6 +136,8 @@ pub enum Command {
         window: Option<String>,
         #[arg(long)]
         write: bool,
+        #[arg(long, conflicts_with = "write")]
+        threads: bool,
     },
 
     /// Inspect durable source cursors.
@@ -145,13 +152,25 @@ pub enum Command {
         /// cycle. Omitted, every pending window is listed.
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long)]
+        threads: bool,
+    },
+    /// Describe the threads named by source pointers or record paths.
+    Thread {
+        pointers: Vec<String>,
+        #[arg(long = "record", value_name = "PATH")]
+        records: Vec<String>,
     },
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
-    /// Print what the tree's context source says about the subjects one window names.
+    /// Print context for exactly one window, thread or record.
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record"])))]
     Context {
-        /// The completed window's id.
-        window: String,
+        window: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        record: Option<String>,
         /// Send at most this many subjects (at most 30): what is left of a cycle's budget.
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
@@ -170,6 +189,8 @@ pub enum Command {
     Resolve {
         #[arg(long)]
         thread: bool,
+        #[arg(long, requires = "thread", value_name = "N")]
+        newest: Option<NonZeroUsize>,
         pointers: Vec<String>,
     },
     /// Verify citations in tree documents.
@@ -326,9 +347,20 @@ pub enum RecordCommand {
         /// `-` reads the record from standard input; anything else names a file.
         #[arg(default_value = "-")]
         source: String,
+        /// The `sha256` `ctx record show --json` gave for the record this write changes, or
+        /// `absent` for a new one. The server refuses the write as `stale_record` when the
+        /// record no longer is what was read; read it again and write it again.
+        #[arg(
+            long,
+            value_name = "HEX|absent",
+            value_parser = parse_expect_sha256,
+            conflicts_with = "batch"
+        )]
+        expect_sha256: Option<String>,
         /// Write several records in one commit, each checked against the tree with all of them
         /// in it, so new records may link each other. `-` reads them from standard input,
-        /// anything else names a file: a JSON list of `{"path": …, "content": …}` objects.
+        /// anything else names a file: a JSON list of `{"path": …, "content": …}` objects, each
+        /// with an optional `"expect_sha256"`.
         #[arg(long, value_name = "SOURCE", conflicts_with_all = ["path", "source"])]
         batch: Option<String>,
     },
@@ -406,6 +438,7 @@ impl Command {
                 command: CursorCommand::Show,
             } => "cursor show".to_owned(),
             Self::Pending { .. } => "pending".to_owned(),
+            Self::Thread { .. } => "thread".to_owned(),
             Self::Eligible(_) => "eligible".to_owned(),
             Self::Context { .. } => "context".to_owned(),
             Self::Marker {
@@ -467,6 +500,7 @@ impl Command {
             | Self::Dossier { .. }
             | Self::Open { .. }
             | Self::Pending { .. }
+            | Self::Thread { .. }
             | Self::Eligible(EligibleArgs { check: false, .. })
             | Self::Resolve { .. }
             | Self::Marker {
@@ -491,12 +525,14 @@ impl Command {
                     RecordCommand::Put {
                         path,
                         source,
+                        expect_sha256,
                         batch: None,
                     },
             } => Remote::Put {
                 // clap requires a path whenever `--batch` is absent.
                 path: path.as_deref().unwrap_or_default(),
                 source,
+                expect_sha256: expect_sha256.as_deref(),
             },
             Self::Record {
                 command: RecordCommand::Rm { path },
@@ -509,12 +545,17 @@ impl Command {
             } => Remote::MarkerPage { window, ends_at },
             Self::Context {
                 window,
+                thread,
+                record,
                 max_subjects,
                 seconds,
-            } => Remote::Context {
-                window,
-                limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
-            },
+            } => context_scope(window.as_deref(), thread.as_deref(), record.as_deref()).map_or(
+                Remote::Local,
+                |scope| Remote::Context {
+                    scope,
+                    limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
+                },
+            ),
             Self::Protocol => Remote::Protocol,
             // `--write` replaces the window's `delta.json`, `delta.md` and
             // `open-snapshot.json`, which the fetch job owns.
@@ -547,8 +588,12 @@ pub enum Remote<'a> {
     /// A read the server runs through `/v1/command`, answering with what it printed.
     Forward,
     /// `record put`: the record goes to `/v1/records/put`, read from `source` (`-` is
-    /// standard input).
-    Put { path: &'a str, source: &'a str },
+    /// standard input), with the hash of the record its writer read when it names one.
+    Put {
+        path: &'a str,
+        source: &'a str,
+        expect_sha256: Option<&'a str>,
+    },
     /// `record put --batch`: the records go to `/v1/records/put-batch` together, read as a
     /// JSON list from `source` (`-` is standard input).
     PutBatch { source: &'a str },
@@ -558,10 +603,9 @@ pub enum Remote<'a> {
     MarkerAdvance { window: &'a str },
     /// `marker page`: `/v1/marker/page`, under the server's write lease.
     MarkerPage { window: &'a str, ends_at: &'a str },
-    /// `context`: `GET /v1/windows/{id}/context`, which only the callers the tree's
-    /// `[context_source]` names may read.
+    /// Context scoped to a window, thread or record, restricted to the tree's callers.
     Context {
-        window: &'a str,
+        scope: Scope<&'a str>,
         limits: crate::context_source::Limits,
     },
     /// `protocol`: the client's own protocol version, and `GET /v1/protocol` for the server's,
@@ -578,6 +622,8 @@ struct RulesPayload<'a> {
     /// each ingest cycle writes its entry, so the runner can tell that entry from the records a
     /// cycle wrote for its windows; `null` when the page names none.
     cycle_log: Option<&'a str>,
+    ingest_notes: Option<&'a str>,
+    ingest_notes_status: Option<&'static str>,
     /// The tree's own record schemas, so a writer sees which fields its record type requires
     /// before it writes, rather than after the server refuses the write.
     schemas: Vec<records_schema::SchemaFile>,
@@ -586,12 +632,29 @@ struct RulesPayload<'a> {
 #[derive(Serialize)]
 struct RecordShowPayload<'a> {
     path: String,
+    /// The hash a write of this record names as the text it read (`ctx record put
+    /// --expect-sha256`).
+    sha256: String,
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frontmatter: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
 struct OpenPayload {
     items: Vec<OpenItemView>,
+}
+
+#[derive(Serialize)]
+struct ThreadPayload {
+    threads: Vec<ThreadInfo>,
+}
+
+#[derive(Serialize)]
+struct DeltaThreadPayload<'a> {
+    #[serde(flatten)]
+    delta: &'a delta::Delta,
+    threads: Vec<ThreadView>,
 }
 
 #[derive(Serialize)]
@@ -840,46 +903,45 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             owner,
             waiting_on,
             overdue,
-        } => {
-            let stale = if run.context.config.sources.is_empty() {
-                BTreeMap::new()
-            } else {
-                delta::staleness(
-                    &run.context.data()?.windows(),
-                    &run.context.tree,
-                    &Exclusion::configured(&run.context.config)?,
-                )?
-            };
-            let filter = OpenFilter {
+            threads,
+        } => run_open(
+            run,
+            &OpenFilter {
                 linked,
                 owners: owner,
                 waiting_on,
                 overdue: *overdue,
-            };
-            let mut items = open_items_with_filters(&run.context.tree, &filter, today_utc())?;
-            apply_staleness(&mut items, &stale);
-            let payload = OpenPayload { items };
-            run.emit("open", &payload, |payload, out| {
-                open::print(&payload.items, out)
-            })?;
-            Ok(Outcome::Pass)
-        }
+            },
+            *threads,
+        ),
         Command::Fetch(arguments) => run_fetch_command(run, arguments),
-        Command::Delta { window, write } => run_delta(run, window.as_deref(), *write),
+        Command::Delta {
+            window,
+            write,
+            threads,
+        } => run_delta(run, window.as_deref(), *write, *threads),
         Command::Cursor { command } => run_cursor(run, command),
-        Command::Pending { limit } => run_pending(run, *limit),
+        Command::Pending { limit, threads } => run_pending(run, *limit, *threads),
+        Command::Thread { pointers, records } => run_thread(run, pointers, records),
         Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
             window,
+            thread,
+            record,
             max_subjects,
             seconds,
         } => run_context(
             run,
-            window,
+            context_scope(window.as_deref(), thread.as_deref(), record.as_deref())
+                .context("context needs one window, thread or record")?,
             crate::context_source::Limits::capped(*max_subjects, *seconds),
         ),
         Command::Marker { command } => run_marker(run, command),
-        Command::Resolve { thread, pointers } => run_resolve(run, pointers, *thread),
+        Command::Resolve {
+            thread,
+            newest,
+            pointers,
+        } => run_resolve(run, pointers, resolve_reach(*thread, *newest)),
         Command::Cite {
             command: CiteCommand::Verify { live, files },
         } => run_verify(run, files, *live),
@@ -1138,7 +1200,12 @@ fn run_replay(run: &mut Run<'_, '_>, options: &ReplayOptions) -> Result<Outcome>
 /// many minutes, and a server answers this read to anyone who may read the tree. A window
 /// without a delta is refused; `--write`, which only runs where the fetch lease can be taken,
 /// is what computes one.
-fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Result<Outcome> {
+fn run_delta(
+    run: &mut Run<'_, '_>,
+    requested: Option<&str>,
+    write: bool,
+    threads: bool,
+) -> Result<Outcome> {
     // `--write` replaces the window's `delta.json`, `delta.md` and `open-snapshot.json`, which
     // the fetch writes under its lease, on the share every machine reads. So a write takes the
     // fetch lease first, and computes nothing while another copy holds it.
@@ -1189,6 +1256,29 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
     // What is printed is also what a server answers with, so it is cut to one answer's size;
     // `omitted_messages` counts what the window's own delta.json lists beyond it.
     shown.fit(delta::ANSWER_DELTA_BYTES);
+    if threads {
+        let store = Store::load(data, context.state()?)?;
+        let schemes = source::configured_schemes(&context.config.sources)?;
+        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        let threads = thread::view(
+            shown
+                .new_messages
+                .iter()
+                .map(|message| (window.id.as_str(), message)),
+            &citing,
+            &store,
+            &eligibility,
+        )?;
+        let payload = DeltaThreadPayload {
+            delta: &shown,
+            threads,
+        };
+        run.emit("delta", &payload, |payload, out| {
+            writeln!(out, "{}", output::printable(&delta::render(payload.delta)))?;
+            thread::print_view(&payload.threads, out)
+        })?;
+        return Ok(Outcome::Pass);
+    }
     // A delta quotes each new message, which is a source's text.
     run.emit("delta", &shown, |delta, out| {
         writeln!(out, "{}", output::printable(&delta::render(delta)))
@@ -1224,15 +1314,24 @@ fn run_cursor(run: &mut Run<'_, '_>, command: &CursorCommand) -> Result<Outcome>
     Ok(Outcome::Pass)
 }
 
-/// `ctx context <window>` on a tree of this machine's own: the context source runs here, as
-/// the server would run it. A tree with none answers an empty list.
+fn context_scope<'a>(
+    window: Option<&'a str>,
+    thread: Option<&'a str>,
+    record: Option<&'a str>,
+) -> Option<Scope<&'a str>> {
+    window
+        .map(Scope::Window)
+        .or_else(|| thread.map(Scope::Thread))
+        .or_else(|| record.map(Scope::Record))
+}
+
 fn run_context(
     run: &mut Run<'_, '_>,
-    window: &str,
+    scope: Scope<&str>,
     limits: crate::context_source::Limits,
 ) -> Result<Outcome> {
-    let payload = crate::context_source::prepare(run.context, window, limits)?.map_or_else(
-        || crate::context_source::WindowContext::empty(window),
+    let payload = crate::context_source::scope::prepare(run.context, scope, limits)?.map_or_else(
+        || crate::context_source::WindowContext::empty(&scope.label()),
         crate::context_source::read,
     );
     run.emit("context", &payload, crate::context_source::print)?;
@@ -1301,8 +1400,8 @@ fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outco
     })
 }
 
-fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>) -> Result<Outcome> {
-    let payload = marker::pending(run.context, limit)?;
+fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>, threads: bool) -> Result<Outcome> {
+    let payload = marker::pending(run.context, limit, threads)?;
     run.emit("pending", &payload, marker::print_pending)?;
     Ok(Outcome::Pass)
 }
@@ -1367,6 +1466,14 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
         bytes: document.raw.len(),
         text: &document.raw,
         cycle_log: document.front.extra_str("cycle_log"),
+        ingest_notes: document.front.extra_str("ingest_notes"),
+        ingest_notes_status: run.context.tree.ingest_notes().map(|notes| {
+            if notes.is_ok() {
+                "valid"
+            } else {
+                "invalid"
+            }
+        }),
         schemas: records_schema::files(&run.context.tree)?,
     };
     // The rules page and each schema are the tree's own text, printed without the control
@@ -1387,7 +1494,9 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
     let document = run.context.tree.record(path)?;
     let payload = RecordShowPayload {
         path: document.rel.to_string_lossy().into_owned(),
+        sha256: crate::protocol::sha256_hex(document.raw.as_bytes()),
         text: &document.raw,
+        frontmatter: run.json.then(|| document.frontmatter_json()).transpose()?,
     };
     // The record is the tree's text, printed whole without its control characters.
     run.emit("record show", &payload, |payload, out| {
@@ -1402,9 +1511,18 @@ fn run_dossier(run: &mut Run<'_, '_>, entity: &str) -> Result<Outcome> {
     Ok(Outcome::Pass)
 }
 
-fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], thread: bool) -> Result<Outcome> {
+/// What `ctx resolve` reads of each pointer: clap takes `--newest` only with `--thread`.
+fn resolve_reach(thread: bool, newest: Option<NonZeroUsize>) -> Reach {
+    if thread {
+        Reach::Thread { newest }
+    } else {
+        Reach::One
+    }
+}
+
+fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], reach: Reach) -> Result<Outcome> {
     let payload = ResolvePayload {
-        results: resolve::resolve(run.context, pointers, thread)?,
+        results: resolve::resolve(run.context, pointers, reach)?,
     };
     let source_errors = payload.results.iter().any(|result| result.source_error);
     let unresolvable = payload
@@ -1456,6 +1574,18 @@ fn parse_window_end(value: &str) -> std::result::Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(value)
         .map(|timestamp| timestamp.with_timezone(&Utc))
         .map_err(|error| format!("window end must be RFC 3339: {error}"))
+}
+
+/// `--expect-sha256`, taken only as the server takes it ([`names_a_record_state`]), so a value
+/// it would refuse is refused here, before anything is sent.
+fn parse_expect_sha256(value: &str) -> std::result::Result<String, String> {
+    if names_a_record_state(value) {
+        return Ok(value.to_owned());
+    }
+    Err(format!(
+        "neither 64 lowercase hexadecimal digits nor `{ABSENT}`: name the sha256 \
+         `ctx record show --json` gave for the record, or `{ABSENT}` when there was none"
+    ))
 }
 
 fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Result<()> {
@@ -1536,4 +1666,42 @@ fn print_replay(payload: &ReplayPayload<'_>, out: &mut dyn Write) -> std::io::Re
         )?;
     }
     writeln!(out, "{} origin window(s) left to replay", payload.remaining)
+}
+
+fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Result<Outcome> {
+    let context = run.context;
+    let stale = if context.config.sources.is_empty() {
+        BTreeMap::new()
+    } else {
+        delta::staleness(
+            &context.data()?.windows(),
+            &context.tree,
+            &Exclusion::configured(&context.config)?,
+        )?
+    };
+    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
+    apply_staleness(&mut items, &stale);
+    if threads {
+        let store = Store::load(context.data()?, context.state()?)?;
+        let schemes = source::configured_schemes(&context.config.sources)?;
+        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        for item in &mut items {
+            item.threads = Some(citing.keys_of(&item.path).map(str::to_owned).collect());
+        }
+    }
+    let payload = OpenPayload { items };
+    run.emit("open", &payload, |payload, out| {
+        open::print(&payload.items, out)
+    })?;
+    Ok(Outcome::Pass)
+}
+
+fn run_thread(run: &mut Run<'_, '_>, pointers: &[String], records: &[String]) -> Result<Outcome> {
+    let payload = ThreadPayload {
+        threads: thread::inspect(run.context, pointers, records)?,
+    };
+    run.emit("thread", &payload, |payload, out| {
+        thread::print(&payload.threads, out)
+    })?;
+    Ok(Outcome::Pass)
 }

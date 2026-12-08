@@ -40,5 +40,6 @@ pub mod slack_login;
 pub mod source;
 pub mod store;
 pub mod sweep;
+pub mod thread;
 pub mod tree;
 pub mod windows;

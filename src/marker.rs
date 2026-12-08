@@ -28,6 +28,7 @@ use crate::exclude::Exclusion;
 use crate::output::printable;
 use crate::source::slack::{slack_schemes, Mentions};
 use crate::store::Store;
+use crate::thread::{self, Citing, ThreadView};
 use crate::windows::{self, Status, Window, WindowId};
 
 /// The newest window an agent has turned into committed records.
@@ -152,6 +153,8 @@ pub struct Pending {
     /// deltas would take it past one answer's size or their messages past one page. Once the
     /// marker passes the windows listed here, the next answer starts with them.
     pub later_windows: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<ThreadView>>,
 }
 
 /// Reads the marker without changing it.
@@ -493,8 +496,32 @@ fn page_in(
 ///
 /// Returns an error when the marker, the page record, a window manifest, a window delta, or
 /// the store cannot be read.
-pub fn pending(context: &Context, limit: Option<usize>) -> Result<Pending> {
-    serving(context, |data, serving| pending_in(data, limit, serving))
+pub fn pending(context: &Context, limit: Option<usize>, threads: bool) -> Result<Pending> {
+    serving(context, |data, serving| {
+        let mut pending = pending_in(data, limit, serving)?;
+        if threads {
+            let store = Store::load(data, context.state()?)?;
+            let schemes = crate::source::configured_schemes(&context.config.sources)?;
+            let citing = Citing::build(&context.tree, &schemes, &store)?;
+            let messages = pending.delta.as_ref().map_or_default(|delta| {
+                delta
+                    .new_messages
+                    .iter()
+                    .map(|message| (message.pointer.as_str(), message))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            });
+            let listed = pending.windows.iter().flat_map(|window| {
+                window.listed_pointers.iter().filter_map(|pointer| {
+                    messages
+                        .get(pointer.as_str())
+                        .map(|message| (window.window.as_str(), *message))
+                })
+            });
+            let threads = thread::view(listed, &citing, &store, serving.eligibility)?;
+            pending.threads = Some(threads);
+        }
+        Ok(pending)
+    })
 }
 
 /// [`pending`] over a data directory, with what an answer is held to.
@@ -512,6 +539,7 @@ fn pending_in(data: &DataDir, limit: Option<usize>, serving: &Serving<'_>) -> Re
         later_windows: waiting - windows.len(),
         windows,
         delta,
+        threads: None,
     })
 }
 
@@ -803,6 +831,9 @@ pub fn print_pending(pending: &Pending, out: &mut dyn Write) -> std::io::Result<
     }
     if let Some(delta) = pending.delta.as_ref() {
         writeln!(out, "{}", delta::summary(delta))?;
+    }
+    if let Some(threads) = &pending.threads {
+        thread::print_view(threads, out)?;
     }
     Ok(())
 }

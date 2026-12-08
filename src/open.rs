@@ -63,6 +63,9 @@ pub struct OpenFilter<'a> {
 #[derive(Debug, Serialize)]
 pub struct OpenItemView {
     pub path: String,
+    /// The [`sha256_hex`](crate::protocol::sha256_hex) of the record's text, which a write of
+    /// it names as the text it read (`ctx record put --expect-sha256`).
+    pub sha256: String,
     pub kind: String,
     pub status: String,
     pub owner: Option<String>,
@@ -73,6 +76,8 @@ pub struct OpenItemView {
     pub title: String,
     pub opened: Option<NaiveDate>,
     pub unreviewed: Option<Vec<Staleness>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<String>>,
 }
 
 /// Returns the currently open items using today's UTC date.
@@ -192,6 +197,7 @@ fn is_open(document: &Doc) -> bool {
 fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {
     OpenItemView {
         path: document.rel.to_string_lossy().into_owned(),
+        sha256: crate::protocol::sha256_hex(document.raw.as_bytes()),
         kind: document.front.kind.clone().unwrap_or_default(),
         status: document.front.status.clone().unwrap_or_default(),
         owner: document.front.owner.clone(),
@@ -202,6 +208,7 @@ fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {
         opened: document.front.opened.or(document.front.date),
         title: document.label(),
         unreviewed: None,
+        threads: None,
     }
 }
 
@@ -397,6 +404,9 @@ pub fn print(items: &[OpenItemView], out: &mut dyn Write) -> std::io::Result<()>
                     same_day
                 )?;
             }
+        }
+        if let Some(threads) = &item.threads {
+            writeln!(out, "     threads {}", printable(&threads.join(", ")))?;
         }
         writeln!(out)?;
     }

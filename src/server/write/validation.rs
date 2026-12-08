@@ -332,6 +332,15 @@ pub(super) fn is_rules_page(path: &str) -> bool {
     path.eq_ignore_ascii_case(RULES_FILE)
 }
 
+/// The record path the rules page names as the ingest notes, whether or not the tree holds a
+/// record there. A write is checked against the served tree, which can be older than the rules
+/// page that names the notes, and against the tree the write leaves, which a delete leaves
+/// without them: so the name alone decides.
+pub(super) fn ingest_notes_path(context: &Context) -> Option<String> {
+    let named = context.tree.rules()?.front.extra_str("ingest_notes")?;
+    crate::tree::named_record_path(named).ok()
+}
+
 /// One finding for each kind of credential a write carries, in each place the write would
 /// store it: each record's path, which becomes a file name and part of the commit message; the
 /// session, which becomes the commit's `Session:` line; and each record a put writes.
@@ -341,7 +350,7 @@ pub(super) fn is_rules_page(path: &str) -> bool {
 /// every credential taken out of it. A finding about the session names the write's first path.
 pub(super) fn credential_findings(change: &Change, session: &str) -> Result<Vec<Finding>> {
     let mut carried = Vec::new();
-    for (index, (path, content)) in change.files().into_iter().enumerate() {
+    for (index, (path, content, _)) in change.files().into_iter().enumerate() {
         let shown = redacted(path)?;
         carried.push((shown.clone(), "the record path", path));
         if index == 0 {

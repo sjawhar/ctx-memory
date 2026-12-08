@@ -22,7 +22,8 @@ use crate::record::Record;
 use crate::windows::{self, Window, WindowId};
 
 /// The schema this build reads. A store written by another one is rebuilt from the files.
-const SCHEMA_VERSION: u32 = 5;
+/// Schema 6 is schema 5 with each record's thread key (`thread_key` and its index).
+const SCHEMA_VERSION: u32 = 6;
 
 /// Numbers the staging files of rebuilds that run at the same time in one process.
 static NEXT_REBUILD: AtomicUsize = AtomicUsize::new(0);
@@ -173,6 +174,7 @@ impl Store {
                 source TEXT NOT NULL,
                 stream TEXT NOT NULL,
                 thread TEXT,
+                thread_key TEXT NOT NULL,
                 ts TEXT NOT NULL,
                 fetched_at TEXT NOT NULL,
                 last_seen TEXT NOT NULL,
@@ -180,6 +182,7 @@ impl Store {
                 PRIMARY KEY (pointer, version)
             );
             CREATE INDEX IF NOT EXISTS record_thread ON record(thread);
+            CREATE INDEX IF NOT EXISTS record_thread_key ON record(thread_key, ts);
             CREATE INDEX IF NOT EXISTS record_author
                 ON record(json_extract(json, '$.author_id'), ts);
             CREATE TABLE IF NOT EXISTS source_metadata (
@@ -332,9 +335,9 @@ impl Store {
             let mut insert = transaction
                 .prepare(
                     "INSERT OR IGNORE INTO record(
-                         pointer, version, scheme, source, stream, thread, ts,
+                         pointer, version, scheme, source, stream, thread, thread_key, ts,
                          fetched_at, last_seen, json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
                 )
                 .context("preparing record insertion")?;
             let mut touch = transaction
@@ -362,6 +365,7 @@ impl Store {
                         source,
                         record.stream,
                         record.thread,
+                        record.thread_key(),
                         record.ts.to_rfc3339(),
                         fetched_at.to_rfc3339(),
                         json,
@@ -665,6 +669,49 @@ impl Store {
             .collect()
     }
 
+    /// The newest version of each message in a thread, in source-time order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read or a stored record cannot be decoded.
+    pub fn thread_records(&self, key: &str) -> Result<Vec<Record>> {
+        let mut statement = self
+            .conn
+            .prepare_cached(
+                "SELECT json FROM record AS newest
+             WHERE thread_key = ?1
+               AND rowid = (
+                   SELECT rowid FROM record
+                   WHERE pointer = newest.pointer
+                   ORDER BY last_seen DESC, rowid DESC
+                   LIMIT 1)
+             ORDER BY ts ASC, pointer ASC",
+            )
+            .context("preparing thread-key lookup")?;
+        let rows = statement.query_map([key], |row| row.get::<_, String>(0))?;
+        rows.map(|row| decode_record(&row?)).collect()
+    }
+
+    /// The thread key of the newest stored version of a message.
+    ///
+    /// A thread view asks this of every message an answer lists and every pointer a record
+    /// cites, so the statement is prepared once per connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when SQLite cannot read.
+    pub fn thread_key_of(&self, pointer: &str) -> Result<Option<String>> {
+        self.conn
+            .prepare_cached(
+                "SELECT thread_key FROM record WHERE pointer = ?1
+                 ORDER BY last_seen DESC, rowid DESC LIMIT 1",
+            )
+            .context("preparing the thread-key lookup")?
+            .query_row([pointer], |row| row.get(0))
+            .optional()
+            .context("reading a message's thread key")
+    }
+
     /// The newest text the records `author_id` wrote, under one of `schemes`, hold at `path`, a
     /// JSON path into the stored record such as `$.author`: the newest that is neither empty nor
     /// the author's id, which a source writes when it could not learn the name.
@@ -950,8 +997,9 @@ pub(crate) fn version_digest(record: &Record) -> Result<[u8; 32]> {
     Ok(Sha256::digest(&canonical).into())
 }
 
-/// [`version_digest`] in hexadecimal, as the record table keeps it.
-fn version(record: &Record) -> Result<String> {
+/// [`version_digest`] in hexadecimal, as the record table keeps it and a thread view names each
+/// delivered occurrence's version.
+pub(crate) fn version(record: &Record) -> Result<String> {
     Ok(version_digest(record)?
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
@@ -1207,6 +1255,106 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn thread_records_lists_each_pointer_once_at_its_newest_version_in_time_order() -> Result<()> {
+        let root = scratch("thread-records")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        let store = Store::load(&data, &state)?;
+        let mut parent = record("echo:C0EXAMPLE01/1", "parent");
+        parent.ts = at(1);
+        let mut reply = record("echo:C0EXAMPLE01/2", "original");
+        reply.thread = Some(parent.pointer.clone());
+        reply.ts = at(2);
+        store.put_all("echo", &[reply.clone(), parent], at(2))?;
+        reply.text = "edited".to_owned();
+        let mut other = record("echo:C0EXAMPLE01/9", "unrelated");
+        other.ts = at(1) + chrono::Duration::minutes(30);
+        store.put_all("echo", &[reply, other], at(3))?;
+        let records: Vec<_> = store
+            .thread_records("echo:C0EXAMPLE01/1")?
+            .into_iter()
+            .map(|record| (record.pointer, record.text))
+            .collect();
+        assert_eq!(
+            records,
+            vec![
+                ("echo:C0EXAMPLE01/1".to_owned(), "parent".to_owned()),
+                ("echo:C0EXAMPLE01/2".to_owned(), "edited".to_owned()),
+            ]
+        );
+        assert_eq!(
+            store.thread_key_of("echo:C0EXAMPLE01/2")?.as_deref(),
+            Some("echo:C0EXAMPLE01/1")
+        );
+        assert_eq!(store.thread_key_of("echo:C0EXAMPLE01/404")?, None);
+        remove_scratch(&root)
+    }
+
+    /// The store the build before thread keys wrote: schema 5, whose record table has no
+    /// `thread_key`, as `Store::open` of that build created it.
+    const SCHEMA_5: &str = "
+        CREATE TABLE record (
+            pointer TEXT NOT NULL,
+            version TEXT NOT NULL,
+            scheme TEXT NOT NULL,
+            source TEXT NOT NULL,
+            stream TEXT NOT NULL,
+            thread TEXT,
+            ts TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            json TEXT NOT NULL,
+            PRIMARY KEY (pointer, version)
+        );
+        CREATE INDEX record_thread ON record(thread);
+        CREATE INDEX record_author ON record(json_extract(json, '$.author_id'), ts);
+        CREATE TABLE source_metadata (
+            source TEXT PRIMARY KEY,
+            verbatim INTEGER NOT NULL CHECK (verbatim IN (0, 1))
+        );
+        CREATE TABLE indexed (window TEXT PRIMARY KEY);
+        PRAGMA user_version = 5;
+    ";
+
+    /// A store of schema 5 holds no thread key, so this build reads it as another schema's and
+    /// rebuilds it from the windows: every record then has its thread key, and nothing of the
+    /// old file is read. Control: the store this build wrote is used as it is the next time.
+    #[test]
+    fn a_schema_5_store_without_thread_keys_is_rebuilt_and_this_schema_is_reused() -> Result<()> {
+        let root = scratch("thread-migration")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        let parent = record("echo:C0EXAMPLE01/1", "parent");
+        let mut reply = record("echo:C0EXAMPLE01/2", "reply");
+        reply.thread = Some(parent.pointer.clone());
+        window(&data, "20261025T020000Z-0000", at(2), &[parent, reply])?;
+        std::fs::create_dir_all(state.root())?;
+        let old = rusqlite::Connection::open(state.store())?;
+        old.execute_batch(SCHEMA_5)?;
+        old.execute(
+            "INSERT INTO record(pointer, version, scheme, source, stream, thread, ts, fetched_at,
+                 last_seen, json)
+             VALUES ('echo:C0EXAMPLE01/old', 'v', 'echo', 'echo', 's', NULL, ?1, ?1, ?1, '{}')",
+            [at(1).to_rfc3339()],
+        )?;
+        drop(old);
+        let first = Store::load(&data, &state)?;
+        let rebuilt = first.rebuilt().is_some();
+        let threaded = first.thread_records("echo:C0EXAMPLE01/1")?.len();
+        let old_row = first.get(&pointer("echo:C0EXAMPLE01/old")?)?.is_some();
+        drop(first);
+        let second = Store::load(&data, &state)?;
+        let reused = second.rebuilt().is_none();
+        drop(second);
+        remove_scratch(&root)?;
+        assert!(rebuilt, "a schema 5 store was opened as it was");
+        assert_eq!(threaded, 2, "the rebuilt store holds no thread keys");
+        assert!(!old_row, "the rebuilt store kept the schema 5 file's rows");
+        assert!(reused, "the store this build wrote was rebuilt again");
+        Ok(())
+    }
+
     /// A store a reader built before the fetch published a window reads that window the next
     /// time it is loaded: the fetch does not write into this machine's store, so a machine that
     /// fetches and reads locally would otherwise answer from the windows of its last rebuild.
@@ -1317,7 +1465,7 @@ mod tests {
             loaded
                 .conn
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-            5
+            super::SCHEMA_VERSION
         );
         drop(loaded);
         remove_scratch(&root)?;

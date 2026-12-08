@@ -170,7 +170,7 @@ fn healthz_reports_the_loaded_tree() -> Result<()> {
 
 /// The protocol version this release's server speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "1";
+const PROTOCOL: &str = "2";
 
 /// The server names its protocol version in `/healthz` and in `X-Ctx-Protocol` on every answer,
 /// a refusal and an unknown path among them, so a deployment and a client can each read it
@@ -188,7 +188,7 @@ fn healthz_and_every_answer_name_the_server_s_protocol_version() -> Result<()> {
     remove_fixture(&tree)?;
 
     assert_eq!(health.status, 200, "{}", health.body);
-    assert_eq!(health.field("protocol")?, &json!(1), "{}", health.body);
+    assert_eq!(health.field("protocol")?, &json!(2), "{}", health.body);
     assert_eq!(anonymous.status, 401, "{}", anonymous.body);
     assert_eq!(unknown.0, 404);
     for (what, status, protocol) in [
@@ -221,7 +221,7 @@ fn the_protocol_route_names_the_version_at_either_door_without_an_identity() -> 
 
     for (door, reply) in [("tailnet", &tailnet), ("identity-token", &ingress)] {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
-        assert_eq!(reply.body, json!({ "protocol": 1 }), "{door}");
+        assert_eq!(reply.body, json!({ "protocol": 2 }), "{door}");
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
     }
     let lines = request_lines(&printed)?;
@@ -2962,4 +2962,40 @@ fn allowed_tags_need_a_tailnet_listener_and_a_socket() -> Result<()> {
         assert!(stderr.contains(expected), "{label}: {stderr}");
     }
     Ok(())
+}
+
+#[test]
+fn the_read_door_answers_ctx_thread() -> Result<()> {
+    let tree = fixture_tree("server-thread")?;
+    std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"server-test\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n")?;
+    let root = tree.parent().context("fixture root")?;
+    let id = "20261025T120000Z-0000";
+    let dir = root.join("data/windows").join(id);
+    std::fs::create_dir_all(&dir)?;
+    let at = "2026-10-25T12:00:00Z";
+    std::fs::write(dir.join("manifest.json"), json!({"version":1,"window":id,"generated_at":at,"window_end":at,"sources":{},"warnings":[],"exit_status":"ok"}).to_string())?;
+    let records = [
+        json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/record","stream":"C0EXAMPLE01","ts":at,"text":"parent"}}),
+        json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/reply","thread":"echo:C0EXAMPLE01/record","stream":"C0EXAMPLE01","ts":at,"text":"reply"}}),
+    ];
+    std::fs::write(
+        dir.join("records.jsonl"),
+        records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.command(&["thread", "echo:C0EXAMPLE01/reply", "--json"])?;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.field("exit_code")?, &json!(0));
+    let out: Value = serde_json::from_str(reply.text("stdout")?)?;
+    assert_eq!(
+        out.pointer("/data/threads/0/thread_key"),
+        Some(&json!("echo:C0EXAMPLE01/record"))
+    );
+    drop(server);
+    remove_fixture(&tree)
 }

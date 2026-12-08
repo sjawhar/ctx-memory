@@ -5,7 +5,7 @@ use anyhow::Result;
 use super::evidence::{
     record_sources, source_pointers, CitedSource, Evidence, QuoteSource, SourceStatus,
 };
-use super::lookup::{resolve_with_live, source_verbatim_unknown, Lookup, ResolutionMode};
+use super::lookup::{resolve_with_live, source_verbatim_unknown, Lookup, Reach, ResolutionMode};
 use super::{broken, Verification};
 use crate::pointer::Found;
 use crate::tree::Doc;
@@ -25,6 +25,7 @@ pub(super) fn verify_pointers(
         store,
         schemes,
         mentions,
+        ..
     } = lookup;
     let source_pointers = source_pointers(document, schemes)?;
     let mode = ResolutionMode::Verify {
@@ -35,7 +36,7 @@ pub(super) fn verify_pointers(
     let mut quote_sources: Vec<QuoteSource> = Vec::new();
     for found in schemes.find_all(&document.raw) {
         let is_source_pointer = source_pointers.contains(&found.pointer);
-        let resolved = resolve_with_live(lookup, &found.pointer, false, mode)?;
+        let resolved = resolve_with_live(lookup, &found.pointer, Reach::One, mode)?;
         if let Some(error) = resolved.source_error {
             verification.source_errors = true;
             verification
@@ -82,7 +83,7 @@ pub(super) fn verify_pointers(
         if !is_source_pointer {
             continue;
         }
-        let thread_resolved = resolve_with_live(lookup, &found.pointer, true, mode)?;
+        let thread_resolved = resolve_with_live(lookup, &found.pointer, Reach::Replies, mode)?;
         if let Some(error) = thread_resolved.source_error {
             verification.source_errors = true;
             verification

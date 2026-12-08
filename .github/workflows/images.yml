@@ -176,6 +176,39 @@ jobs:
             echo "run-cycle.sh without CTX_MODELS_FILE exited $status, not 1 with the refusal: $expected" >&2
             exit 1
           fi
+          # Past the provider file, run-cycle.sh checks its library (each file RUNNER_LIBRARY names,
+          # closed to the session's user) and that it runs as root with the session's user present,
+          # and only then waits for the server. The share, HOME and omp's directories are checked
+          # after the wait, which neither run reaches. The run above sees none of these checks. This
+          # run gives the image this checkout's example provider file, installed as root, as a
+          # deployment's own: a whole image reaches the wait for the server, which with no network
+          # cannot answer, and says so; an image whose library is missing or open to the session's
+          # user is refused before it.
+          name="smoke-$IMAGE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker run -d --name "$name" --network none \
+            -v "$PWD/runner/models.example.yml:/smoke/models.yml:ro" \
+            -e CTX_MODELS_FILE=/etc/ctx-memory/models.yml -e CTX_MODEL=anthropic/example-model \
+            -e CTX_DATA_DIR=/tmp/data -e CTX_SERVER=https://ctx.invalid \
+            -e CTX_MODEL_BASE_URL=https://models.invalid \
+            -e ANTHROPIC_API_KEY=unused -e CLOUD_RUN_EXECUTION=smoke --entrypoint sh "$LOCAL" \
+            -c 'install -m 0644 /smoke/models.yml /etc/ctx-memory/models.yml && exec run-cycle.sh' > /dev/null
+          waiting='run-cycle: the server has not answered a read'
+          for _ in $(seq 60); do
+            out="$(docker logs "$name" 2>&1)"
+            case "$out" in *"$waiting"*) break ;; esac
+            [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
+            sleep 1
+          done
+          out="$(docker logs "$name" 2>&1)"
+          docker rm -f "$name" > /dev/null
+          printf '%s\n' "$out"
+          case "$out" in
+            *"$waiting"*) ;;
+            *)
+              echo "run-cycle.sh with a provider file did not reach the wait for the server: $waiting" >&2
+              exit 1
+              ;;
+          esac
       - name: Push
         id: push
         if: needs.release.outputs.publish == 'true'

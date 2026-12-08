@@ -1,0 +1,9 @@
+//! Thread mode: how a round assigns threads and reads worker results (`assignment`), its rounds,
+//! cross-thread step and marker (`rounds`), the operator's replay and release (`replay`), and the
+//! lifecycle of its sessions: termination, task attempts and session names (`lifecycle`). The
+//! harness and builders they share are in `thread_fixtures`.
+
+mod assignment;
+mod lifecycle;
+mod replay;
+mod rounds;

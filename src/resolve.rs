@@ -7,12 +7,14 @@ mod quotes;
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde::Serialize;
 
 use crate::context::Context;
+use crate::eligibility::Eligibility;
 use crate::output::printable;
 use crate::pointer::Pointer;
 use crate::source;
@@ -20,6 +22,7 @@ use crate::source::slack::Mentions;
 use crate::store::Store;
 use crate::tree::{Doc, Tree};
 
+pub use lookup::Reach;
 use lookup::{resolve_with_live, Lookup, ResolutionMode};
 use provenance::verify_pointers;
 use quotes::{quote_claims, refresh_quote_sources, verify_quotes};
@@ -30,9 +33,30 @@ pub struct Resolved {
     pub input: String,
     pub pointer: Option<String>,
     pub text: Option<String>,
+    /// The source identity and timestamp of each message included in `text`, in the same order.
+    pub records: Vec<ResolvedRecord>,
     pub error: Option<String>,
+    /// The older messages of the thread `--newest` leaves out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted_messages: Option<NonZeroUsize>,
     #[serde(skip)]
     pub source_error: bool,
+}
+
+/// One source message selected by a resolve, independent of its human-readable rendering.
+#[derive(Debug, Serialize)]
+pub struct ResolvedRecord {
+    pub pointer: String,
+    /// UTC with fixed nanosecond precision, so ordered timestamps also sort as strings.
+    #[serde(serialize_with = "serialize_source_time")]
+    pub ts: chrono::DateTime<chrono::Utc>,
+}
+
+fn serialize_source_time<S: serde::Serializer>(
+    timestamp: &chrono::DateTime<chrono::Utc>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_str(&timestamp.format("%Y-%m-%dT%H:%M:%S%.9fZ"))
 }
 
 /// A citation whose target or quoted text cannot be verified locally.
@@ -65,34 +89,38 @@ pub struct Verification {
     pub source_errors: bool,
 }
 
-/// Resolves `pointers` from the local store, then through each owning source's `resolve` operation.
+/// Resolves `pointers` from the local store, then through each owning source's `resolve`
+/// operation, each as far as `reach` goes.
 ///
 /// # Errors
 ///
 /// Returns an error when the context has no state directory, a configured source cannot run, or
 /// the local store cannot be opened, updated, or read.
-pub fn resolve(context: &Context, pointers: &[String], thread: bool) -> Result<Vec<Resolved>> {
+pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<Vec<Resolved>> {
     let schemes = source::configured_schemes(&context.config.sources)?;
     let store = Store::load(context.data()?, context.state()?)?;
     let mentions = Mentions::new(&store, &context.config.sources)?;
+    let eligibility = Eligibility::configured(&context.config)?;
     let lookup = Lookup {
         context,
         store: &store,
         schemes: &schemes,
         mentions: &mentions,
+        eligibility: &eligibility,
     };
     pointers
         .iter()
         .map(|input| match schemes.parse(input) {
             Some(pointer) => {
-                let resolved =
-                    resolve_with_live(lookup, &pointer, thread, ResolutionMode::Resolve)?;
+                let resolved = resolve_with_live(lookup, &pointer, reach, ResolutionMode::Resolve)?;
                 let source_error = resolved.source_error;
                 Ok(Resolved {
                     input: input.clone(),
                     pointer: Some(pointer.to_string()),
                     text: resolved.text,
+                    records: resolved.records,
                     error: source_error.clone(),
+                    omitted_messages: resolved.omitted_messages,
                     source_error: source_error.is_some(),
                 })
             }
@@ -100,8 +128,10 @@ pub fn resolve(context: &Context, pointers: &[String], thread: bool) -> Result<V
                 input: input.clone(),
                 pointer: None,
                 text: None,
+                records: Vec::new(),
                 error: Some("invalid or unregistered pointer".to_owned()),
                 source_error: false,
+                omitted_messages: None,
             }),
         })
         .collect()
@@ -156,11 +186,13 @@ pub fn verify_documents(context: &Context, documents: &[&Doc], live: bool) -> Re
     let store = Store::load(context.data()?, context.state()?)?;
     let mentions = Mentions::new(&store, &context.config.sources)?;
     let mut verification = Verification::default();
+    let eligibility = Eligibility::off();
     let lookup = Lookup {
         context,
         store: &store,
         schemes: &schemes,
         mentions: &mentions,
+        eligibility: &eligibility,
     };
     for document in documents {
         verify_document(lookup, document, live, &mut verification)?;
@@ -254,6 +286,12 @@ pub fn print_resolved(results: &[Resolved], out: &mut dyn Write) -> std::io::Res
     // its control characters.
     for result in results {
         writeln!(out, "{}", printable(&result.input))?;
+        if let Some(omitted) = result.omitted_messages {
+            writeln!(
+                out,
+                "({omitted} older messages of this thread are not shown)"
+            )?;
+        }
         if let Some(error) = result.error.as_deref() {
             writeln!(out, "  error: {}", printable(error))?;
         } else if let Some(text) = result.text.as_deref() {

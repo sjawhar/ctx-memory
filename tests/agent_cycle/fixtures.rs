@@ -20,51 +20,129 @@ pub(super) fn runner(name: &str) -> Result<String> {
     std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
 }
 
-/// The shell function `name` of `runner/run-cycle.sh`, from its `name() {` line to the first line
-/// that is `}`, so a test can run the script's own code with `sh`.
-pub(super) fn script_function(name: &str) -> Result<String> {
+/// The runner's library in this checkout, `runner/lib`, which `run-cycle.sh` sources and includes
+/// from the directory `lib` beside it; the functions a test runs read their jq programs from it.
+pub(super) fn runner_lib() -> PathBuf {
+    repo().join("runner/lib")
+}
+
+/// The files of the runner's library, as `run-cycle.sh`'s `RUNNER_LIBRARY` names them.
+pub(super) fn runner_library() -> Result<Vec<String>> {
     let script = runner("run-cycle.sh")?;
-    let opening = format!("{name}() {{");
-    let mut function = Vec::new();
-    for line in script
+    let line = script
         .lines()
-        .skip_while(|line| !line.starts_with(&opening))
-    {
-        function.push(line);
-        if line == "}" {
-            break;
+        .find_map(|line| line.strip_prefix("RUNNER_LIBRARY="))
+        .context("run-cycle.sh names no RUNNER_LIBRARY")?;
+    Ok(line
+        .trim_matches('"')
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Installs `script` as `dir/run-cycle.sh`, executable, with this checkout's runner library beside
+/// it in `dir/lib`, closed to writes as the image keeps it. A library already there stays.
+pub(super) fn install_runner(dir: &Path, script: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    write_executable(&dir.join("run-cycle.sh"), script)?;
+    let lib = dir.join("lib");
+    if lib.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir(&lib)?;
+    for entry in std::fs::read_dir(runner_lib())? {
+        let entry = entry?;
+        let copy = lib.join(entry.file_name());
+        std::fs::copy(entry.path(), &copy)?;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o444))?;
+    }
+    std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o555))?;
+    Ok(())
+}
+
+/// The runner's shell code, each file as `(name, text)`: `run-cycle.sh`, then each shell file of
+/// its library (`lib/<name>.sh`) in the order `RUNNER_LIBRARY` names them.
+pub(super) fn runner_scripts() -> Result<Vec<(String, String)>> {
+    let mut scripts = vec![("run-cycle.sh".to_owned(), runner("run-cycle.sh")?)];
+    for name in runner_library()? {
+        if Path::new(&name).extension().is_some_and(|e| e == "sh") {
+            let text = runner(&format!("lib/{name}"))?;
+            scripts.push((format!("lib/{name}"), text));
         }
     }
+    Ok(scripts)
+}
+
+/// The whole of the runner's shell code, `run-cycle.sh` and its library's shell files one after
+/// the other, for a test that reads what the runner does from its text.
+pub(super) fn runner_code() -> Result<String> {
+    Ok(runner_scripts()?
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// The shell function `name` of the runner (`run-cycle.sh` or a shell file of its library), from
+/// its `name() {` line to the first line that is `}`, so a test can run the script's own code with
+/// `sh`. A name the runner defines in more than one place is an error.
+pub(super) fn script_function(name: &str) -> Result<String> {
+    let opening = format!("{name}() {{");
+    let mut found = Vec::new();
+    for (file, script) in runner_scripts()? {
+        let mut function = Vec::new();
+        for line in script
+            .lines()
+            .skip_while(|line| !line.starts_with(&opening))
+        {
+            function.push(line);
+            if line == "}" {
+                break;
+            }
+        }
+        if function.is_empty() {
+            continue;
+        }
+        ensure!(
+            function.last() == Some(&"}"),
+            "{file}'s {name} function does not end"
+        );
+        found.push((file, function.join("\n")));
+    }
     ensure!(
-        function.last() == Some(&"}"),
-        "run-cycle.sh has no {name} function"
+        found.len() <= 1,
+        "the runner defines {name} in {:?}",
+        found.iter().map(|(file, _)| file).collect::<Vec<_>>()
     );
-    Ok(function.join("\n"))
+    found
+        .pop()
+        .map(|(_, function)| function)
+        .with_context(|| format!("the runner has no {name} function"))
 }
 
-/// The constants `runner/run-cycle.sh` defines once for the disposition ledger, the session's
-/// window-result line, the job log and the prompt: a record path's and a window id's regular
-/// expressions, and the reasons a message may have no record for, as a JSON array.
-const LEDGER_CONSTANTS: [&str; 3] = ["record_path_re", "disposition_reasons", "window_id_re"];
-
-/// The value `runner/run-cycle.sh` gives constant `name` on its line, `name='<value>'`.
-pub(super) fn script_constant(name: &str) -> Result<String> {
-    let prefix = format!("{name}='");
-    runner("run-cycle.sh")?
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix('\''))
-        .map(str::to_owned)
-        .with_context(|| format!("run-cycle.sh defines no constant {name}"))
+/// The shell line that sets `runner_lib` to this checkout's runner library, as `run-cycle.sh` sets
+/// it before it sources the library: a test that runs one of the runner's functions on its own
+/// puts it first, since the function's jq programs include `contract.jq` from there.
+pub(super) fn runner_lib_setting() -> String {
+    format!("runner_lib='{}'", runner_lib().display())
 }
 
-/// The lines of `runner/run-cycle.sh` that define [`LEDGER_CONSTANTS`], for a test that runs one
-/// of the script's functions on its own.
-pub(super) fn ledger_constants() -> Result<String> {
-    let lines = LEDGER_CONSTANTS
-        .iter()
-        .map(|name| Ok(format!("{name}='{}'", script_constant(name)?)))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(lines.join("\n"))
+/// What jq expression `expression` answers, as compact JSON, with the runner's `contract.jq`
+/// included: the disposition vocabulary the ledger, the session's result lines, the job log and
+/// the prompts share, such as `worker_reasons`.
+pub(super) fn contract_value(expression: &str) -> Result<String> {
+    let output = Command::new("jq")
+        .args(["-nc", "-L"])
+        .arg(runner_lib())
+        .arg(format!("include \"contract\"; {expression}"))
+        .output()
+        .context("running jq over contract.jq")?;
+    ensure!(
+        output.status.success(),
+        "contract.jq does not answer {expression}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 /// The maintenance passes `runner/run-cycle.sh` runs, as its `MAINTENANCE_PASSES` names them.

@@ -2,11 +2,12 @@
 //! or one `run-cycle:` line says why it did not.
 //!
 //! The script runs as its container's root, so this pretend-root harness cannot take it through a
-//! session (`filesystem.rs`). It runs instead everything the script runs after its `run_session`
-//! function, the post-session code itself, read from the script, with `run_session` standing in
-//! for omp: each session it starts leaves the events and exit status a test gives it, where the
-//! real one leaves omp's stdout and status. The events are in the shape the pinned omp writes
-//! them; `live_session.rs` runs the same reading over that omp's own output.
+//! session (`filesystem.rs`). It runs instead what the script runs once its checks have passed,
+//! from its mode selection on, read from the script, with the runner's library sourced as the
+//! script sources it and `run_session` standing in for omp: each session it starts leaves the
+//! events and exit status a test gives it, where the real one leaves omp's stdout and status. The
+//! events are in the shape the pinned omp writes them; `live_session.rs` runs the same reading
+//! over that omp's own output.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,7 +16,7 @@ use std::process::{Command, ExitStatus};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{ledger_constants, remove_scratch, runner, scratch, script_function};
+use crate::fixtures::{remove_scratch, runner, runner_lib, scratch, script_function};
 use crate::policy::pass_complete_line;
 
 /// One session the runner starts: omp's exit status and what omp wrote to its stdout.
@@ -119,7 +120,21 @@ pub(crate) struct Around<'a> {
     pub(crate) records: &'a [&'a str],
     /// Ledger files on the share when the runner starts: `(window, lines)`.
     pub(crate) ledger: &'a [(&'a str, &'a str)],
+    /// Where a termination signal reaches the runner once its first session has run and the
+    /// trap that `start_session` installs is in place: `"session"` right as that session ends,
+    /// `"pending"` inside the `ctx pending` read that prepares the fresh session.
+    pub(crate) term_at: Option<&'a str>,
+    /// What the first session's status file holds in place of its exit status, as a write of it
+    /// that failed partway leaves it.
+    pub(crate) status_written: Option<&'a str>,
+    /// The first session is stopped by the termination trap: its transcript directory is marked
+    /// terminated and the run records the signal, as `terminate_sessions` leaves them.
+    pub(crate) terminated: bool,
 }
+
+/// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
+/// have passed, which these tests run with its library's functions and stand-ins for the sessions.
+const MODE_SELECTION: &str = "if [ \"${CTX_INGEST_MODE:-windows}\" = threads ]";
 
 /// Runs the post-session code with what `around` sets up.
 pub(crate) fn verdict(
@@ -129,18 +144,11 @@ pub(crate) fn verdict(
 ) -> Result<Verdict> {
     let script = runner("run-cycle.sh")?;
     let lines: Vec<&str> = script.lines().collect();
-    let launch = lines
+    let selection = lines
         .iter()
-        .position(|line| line.starts_with("run_session() {"))
-        .context("run-cycle.sh has no run_session function")?;
-    let launch_end = lines
-        .get(launch..)
-        .unwrap_or_default()
-        .iter()
-        .position(|line| *line == "}")
-        .map(|offset| launch + offset)
-        .context("run-cycle.sh's run_session function does not end")?;
-    let after_launch = lines.get(launch_end + 1..).unwrap_or_default().join("\n");
+        .position(|line| line.starts_with(MODE_SELECTION))
+        .context("run-cycle.sh has no mode selection")?;
+    let after_launch = lines.get(selection..).unwrap_or_default().join("\n");
     let minutes = lines
         .iter()
         .find_map(|line| line.strip_prefix("SESSION_MINUTES="))
@@ -239,6 +247,15 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
     if around.marker_unreadable {
         std::fs::write(dir.join("marker-unreadable"), "")?;
     }
+    if let Some(at) = around.term_at {
+        std::fs::write(dir.join(format!("term-{at}")), "")?;
+    }
+    if let Some(written) = around.status_written {
+        std::fs::write(dir.join("status-written-1"), written)?;
+    }
+    if around.terminated {
+        std::fs::write(dir.join("terminated-1"), "")?;
+    }
     std::fs::write(dir.join("records"), around.records.join("\n") + "\n")?;
     let ledger = dir.join("data/dispositions");
     std::fs::create_dir_all(&ledger)?;
@@ -257,6 +274,33 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
     Ok(())
 }
 
+/// The stand-in for `run_session`: it leaves the session's events in the capture beside its
+/// transcript directory, its status beside it (or what `status-written-<n>` holds) and its time
+/// limit there as `start_session` keeps it, installs the termination trap `start_session`
+/// installs, marks the session terminated as `terminate_sessions` does when `terminated-<n>` is
+/// there, and sends the runner that signal as the first session ends when `term-session` is there.
+const SESSION_STAND_IN: &str = r#"run_session() {
+	trap terminate_sessions TERM INT HUP
+	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
+	echo "$attempt" >"$VERDICT_DIR/sessions"
+	if [ ! -f "$VERDICT_DIR/events-$attempt" ]; then
+		echo "the runner started session $attempt, which this test did not expect" >&2
+		return 99
+	fi
+	cp "$VERDICT_DIR/events-$attempt" "$1.events.json"
+	cp "$VERDICT_DIR/status-$attempt" "$1.status"
+	printf '%s\n' "$2" >"$1.minutes"
+	if [ -f "$VERDICT_DIR/status-written-$attempt" ]; then
+		cp "$VERDICT_DIR/status-written-$attempt" "$1.status"
+	fi
+	if [ -f "$VERDICT_DIR/terminated-$attempt" ]; then
+		: >"$1.terminated"
+		run_terminated=1
+	fi
+	if [ "$attempt" = 1 ] && [ -f "$VERDICT_DIR/term-session" ]; then kill -TERM $$; fi
+	return "$(cat "$VERDICT_DIR/status-$attempt")"
+}"#;
+
 fn run_after_launch(
     dir: &Path,
     pass: Option<&str>,
@@ -266,19 +310,22 @@ fn run_after_launch(
     around: &Around<'_>,
 ) -> Result<Verdict> {
     stage(dir, attempts, around)?;
-    // What the script holds when its sessions start, and stand-ins for what reaches past this
-    // machine: ctx-agent's checks pass, chown changes nothing, `ctx` answers as `ctx_stand_in`
-    // says, and a session leaves its events in the capture beside its transcript directory, where
-    // the real run_session's omp writes them. `timeout` runs the command it is handed, so a
-    // context read reaches the `ctx` stand-in and not a real one.
+    // What the script holds when its sessions start: the runner's library, sourced as the script
+    // sources it, the script's own functions its post-session code calls, and stand-ins for what
+    // reaches past this machine: ctx-agent's checks pass, chown changes nothing, `ctx` answers as
+    // `ctx_stand_in` says, and a session leaves its events in the capture beside its transcript
+    // directory, where the real run_session's omp writes them, and installs the termination trap
+    // start_session installs, sending the runner that signal as it ends when `term-session` is
+    // there. `timeout` runs the command it is handed, so a context read reaches the `ctx` stand-in
+    // and not a real one.
     let prelude = format!(
         r#"set -eu
-{constants}
-{error_class}
+. '{runner_lib}/sessions.sh'
+. '{runner_lib}/ledger.sh'
+. '{runner_lib}/threads.sh'
 {refuse}
 {validate_pending}
 {complete}
-{seal}
 {write_context}
 {prepare_context}
 {shell_rule}
@@ -296,12 +343,15 @@ AGENT_USER=ctx-agent
 pass='{pass}'
 windows=1
 CTX_DATA_DIR="$VERDICT_DIR/data"
+runner_lib='{runner_lib}'
 ledger_dir="$CTX_DATA_DIR/dispositions"
 execution=ctx-agent-test-1
-CTX_SESSION="$execution"
-session_dir="$CTX_DATA_DIR/agent-sessions/$execution"
+run_name="$execution"
+CTX_SESSION="$run_name"
+session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
 nonce=0123456789abcdef0123456789abcdef
+prompt='The prompt the script sets before its mode selection.'
 context_prompt=
 CONTEXT_BYTES=49152
 context_seconds_left=60
@@ -311,23 +361,11 @@ as_agent_user() {{ case "$*" in *"test -w "*context.json | *"test -w "*dispositi
 chown() {{ :; }}
 timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
 {ctx}
-run_session() {{
-	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
-	echo "$attempt" >"$VERDICT_DIR/sessions"
-	if [ ! -f "$VERDICT_DIR/events-$attempt" ]; then
-		echo "the runner started session $attempt, which this test did not expect" >&2
-		return 99
-	fi
-	cp "$VERDICT_DIR/events-$attempt" "$session_dir.events.json"
-	return "$(cat "$VERDICT_DIR/status-$attempt")"
-}}
+{session_stand_in}
 "#,
-        constants = ledger_constants()?,
         refuse = script_function("refuse")?,
         validate_pending = script_function("validate_pending")?,
-        error_class = script_function("error_class_def")?,
         complete = script_function("pass_complete_line")?,
-        seal = script_function("seal_session")?,
         write_context = script_function("write_context")?,
         prepare_context = script_function("prepare_context")?,
         shell_rule = script_function("shell_rule")?,
@@ -339,7 +377,9 @@ run_session() {{
         refuse_unreadable_windows = script_function("refuse_unreadable_windows")?,
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),
+        session_stand_in = SESSION_STAND_IN,
         pass = pass.unwrap_or_default(),
+        runner_lib = runner_lib().display(),
     );
     let output = Command::new("sh")
         .arg("-c")
@@ -392,7 +432,9 @@ fn ledger_files(dir: &Path) -> Result<BTreeMap<String, String>> {
 
 /// The `ctx` the runner's post-session code calls, as a shell function. `ctx pending` answers
 /// what `pending-<sessions run so far>` holds (`pending-0` when there is no such file; an empty
-/// file fails the read). `ctx record show <path>` answers for the paths the `records` file lists,
+/// file fails the read); once one session has run, its first read sends the runner a termination
+/// signal when `term-pending` is there. `ctx record show <path>` answers for the paths the
+/// `records` file lists,
 /// and refuses every other one. `ctx marker advance` and
 /// `ctx marker page` note the move in `moves`, with how many lines the ledger held, and move the
 /// marker or its page. `ctx marker show` answers [`MARKER_BEFORE`], or what `marker-0` names, until
@@ -430,6 +472,10 @@ fn ctx_stand_in() -> String {
 	esac
 	case "$*" in
 	*pending*)
+		if [ "$ran" = 1 ] && [ -f "$VERDICT_DIR/term-pending" ] && [ ! -f "$VERDICT_DIR/termed" ]; then
+			: >"$VERDICT_DIR/termed"
+			kill -TERM $$
+		fi
 		answer="$VERDICT_DIR/pending-$ran"
 		[ -f "$answer" ] || answer="$VERDICT_DIR/pending-0"
 		if [ ! -s "$answer" ]; then
@@ -1192,6 +1238,128 @@ fn a_refused_cycle_gets_one_fresh_session_judged_like_the_first() -> Result<()> 
         verdict.sessions == 1,
         "the runner retried a session that was stopped by its time limit, not refused: {}",
         verdict.stderr
+    );
+    Ok(())
+}
+
+/// A termination signal that reaches the runner after a refused first session starts no fresh
+/// session: neither when it arrives as that session ends, nor when it arrives while the runner
+/// reads what is pending for the fresh session. The cycle fails with the first session's status,
+/// and one line says the signal is why. A signal that arrived before the retry was decided starts
+/// no preparation for it either, so the runner does not say it starts a fresh session.
+#[test]
+fn a_termination_after_a_refused_session_starts_no_fresh_session() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 2 windows.");
+    for term_at in ["session", "pending"] {
+        let outcome = verdict(
+            None,
+            &[
+                Attempt {
+                    status: 1,
+                    events: &refused,
+                },
+                Attempt {
+                    status: 0,
+                    events: &finished,
+                },
+            ],
+            &Around {
+                term_at: Some(term_at),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            outcome.sessions == 1 && outcome.status.code() == Some(1),
+            "{term_at}: the runner started {} session(s) and exited with {} after a termination \
+             signal: {}{}",
+            outcome.sessions,
+            outcome.status,
+            outcome.stdout,
+            outcome.stderr
+        );
+        ensure!(
+            outcome
+                .lines_saying("termination signal; starting no fresh session")
+                .len()
+                == 1,
+            "{term_at}: no line says the signal stopped the fresh session: {}{}",
+            outcome.stdout,
+            outcome.stderr
+        );
+        ensure!(
+            (term_at == "pending") != outcome.lines_saying(FRESH_SESSION).is_empty(),
+            "{term_at}: {}{}",
+            outcome.stdout,
+            outcome.stderr
+        );
+    }
+    Ok(())
+}
+
+/// A session whose status file holds no number, as a write of it that failed partway leaves it,
+/// counts as a failure, status 1, whatever its last message says: a cycle passes no window for it,
+/// a maintenance pass fails, and the runner neither reads the text as a status nor stops on it.
+#[test]
+fn a_session_whose_status_file_holds_no_number_fails_with_status_1() -> Result<()> {
+    let cycle = finished_cycle("Handled 1 window.");
+    let pass = finished(&report(Some(&pass_complete_line("waiting-on")?)));
+    for (mode, events) in [(None, &cycle), (Some("waiting-on"), &pass)] {
+        for written in ["", "garbage\n"] {
+            let outcome = verdict(
+                mode,
+                &[Attempt { status: 0, events }],
+                &Around {
+                    status_written: Some(written),
+                    ..Around::default()
+                },
+            )?;
+            ensure!(
+                outcome.status.code() == Some(1)
+                    && outcome.sessions == 1
+                    && outcome.moves.is_empty()
+                    && !outcome.stderr.contains("Illegal number")
+                    && !outcome.stderr.contains("integer expression"),
+                "{mode:?}, status file {written:?}: exit {}, {} session(s), moves {:?}: {}{}",
+                outcome.status,
+                outcome.sessions,
+                outcome.moves,
+                outcome.stdout,
+                outcome.stderr
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A session the termination trap stopped has no stop reason, and the runner, which runs under
+/// `set -u`, reads that as empty: the cycle fails with the session's status, starts no fresh
+/// session and passes no window, rather than stopping on an unset variable.
+#[test]
+fn a_terminated_session_fails_the_cycle_with_its_status() -> Result<()> {
+    let cycle = finished_cycle("Handled 1 window.");
+    let outcome = verdict(
+        None,
+        &[Attempt {
+            status: 143,
+            events: &cycle,
+        }],
+        &Around {
+            terminated: true,
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        outcome.status.code() == Some(143)
+            && outcome.sessions == 1
+            && outcome.moves.is_empty()
+            && !outcome.stderr.contains("parameter not set"),
+        "exit {}, {} session(s), moves {:?}: {}{}",
+        outcome.status,
+        outcome.sessions,
+        outcome.moves,
+        outcome.stdout,
+        outcome.stderr
     );
     Ok(())
 }

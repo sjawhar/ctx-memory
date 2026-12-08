@@ -1,0 +1,1037 @@
+//! A thread run's rounds: failure counts and blocked threads, the cross-thread step and its
+//! handoffs, the round sweep and cycle log, and the marker the runner moves past finished windows.
+
+use std::process::Command;
+
+use anyhow::{ensure, Context as _, Result};
+use serde_json::{json, Value};
+
+use crate::thread_fixtures::{answer, field, stage_round, thread, Harness};
+
+fn action(h: &Harness, done: &[&str]) -> Result<String> {
+    h.put("done", &json!(done))?;
+    let out=h.run(r#"
+all=$(printf '%s' "$pending" | jq -c '{windows:[.data.windows[]|{window,dispositions:[{reason:"nothing-new",pointers:.listed_pointers}]}]}')
+write_dispositions threads previous "$all"
+marker_action "$pending" "$(passable_windows "$pending" "$(cat "$TEST_ROOT/done")")"
+"#)?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).map_err(Into::into)
+}
+
+#[test]
+fn marker_action_passes_a_window_only_when_every_thread_in_it_is_done() -> Result<()> {
+    let h = Harness::new("thread-marker-all")?;
+    stage_round(&h)?;
+    for (done, want) in [
+        (vec!["A", "C"], ""),
+        (vec!["A", "B"], "advance w1\n"),
+        (vec!["A", "B", "C"], "advance w2\n"),
+        (vec!["C"], ""),
+    ] {
+        assert_eq!(action(&h, &done)?, want);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_empty_window_is_passed_with_the_finished_ones() -> Result<()> {
+    let h = Harness::new("thread-empty-window")?;
+    h.put(
+        "pending",
+        &answer(
+            &[("w0", None), ("w1", None), ("w2", None), ("w3", None)],
+            &[thread("A", 1, &["w1"]), thread("B", 1, &["w3"])],
+        ),
+    )?;
+    assert_eq!(action(&h, &["A"])?, "advance w2\n");
+    Ok(())
+}
+
+#[test]
+fn marker_action_records_a_page_and_never_passes_a_paged_window() -> Result<()> {
+    let h = Harness::new("thread-marker-page")?;
+    for (last, want) in [(false, "advance w0\npage w1 A/0\n"), (true, "advance w1\n")] {
+        h.put(
+            "pending",
+            &answer(
+                &[
+                    ("w0", None),
+                    (
+                        "w1",
+                        Some(json!({"worked":0,"through":1,"last":last,"ends_at":"A/0"})),
+                    ),
+                ],
+                &[thread("A", 1, &["w1"])],
+            ),
+        )?;
+        assert_eq!(action(&h, &["A"])?, want);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_thread_round_moves_the_marker_only_past_finished_windows() -> Result<()> {
+    let h = Harness::new("thread-round-prefix")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([{}, {"stop":"error"}]))?;
+    let out = h.run("CTX_THREADS_PER_SESSION=2; run_thread_round 1; save_thread_state")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = h.calls();
+    assert!(calls.contains("marker advance w1"), "{calls}");
+    assert!(!calls.contains("marker advance w2"), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn a_thread_round_keeps_the_marker_before_a_window_with_one_thread_not_done() -> Result<()> {
+    let h = Harness::new("thread-round-half-done")?;
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None), ("w2", None)],
+            &[
+                thread("A", 1, &["w1"]),
+                thread("B", 1, &["w1"]),
+                thread("C", 1, &["w2"]),
+            ],
+        ),
+    )?;
+    h.put("answers", &json!([{}, {"stop":"error"}, {}]))?;
+    let out = h.run("CTX_THREADS_PER_SESSION=1; run_thread_round 1; save_thread_state")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    ensure!(
+        state.pointer("/failed/B/count") == Some(&json!(1))
+            && state.pointer("/handled/A").is_some(),
+        "{state}"
+    );
+    let calls = h.calls();
+    assert!(!calls.contains("marker advance"), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn a_thread_that_fails_twice_is_blocked_across_runs_and_its_session_mates_finish() -> Result<()> {
+    let h = Harness::new("thread-blocked")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([{"stop":"error"},{"stop":"error"},{},{}]))?;
+    let out = h.run(
+        "run_thread_round 1; run_thread_round 2; save_thread_state; test \"$run_failed\" -eq 1",
+    )?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(field(&state, "/failed/A/count")?, &json!(2));
+    assert_eq!(field(&state, "/failed/A/window")?, &json!("w1"));
+    assert!(
+        state.pointer("/handled/B").is_some() && state.pointer("/handled/C").is_some(),
+        "{state}"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("thread blocked: A in window w1, failed 2 times since"));
+    Ok(())
+}
+
+#[test]
+fn a_blocked_thread_is_named_every_run_and_holds_the_marker() -> Result<()> {
+    let h = Harness::new("thread-still-blocked")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    h.put("data/agent-sessions/thread-state.json",&json!({"version":1,"handled":{},"failed":{"A":{"count":2,"window":"w1","since":"2026-01-01T00:00:00Z","sessions":["earlier"]}}}))?;
+    let out = h.run("run_thread_round 1; save_thread_state")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("thread blocked: A in window w1"));
+    assert!(!h.calls().contains("start "));
+    assert!(!h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_session_the_runner_stopped_counts_no_failure() -> Result<()> {
+    let h = Harness::new("thread-termination")?;
+    h.put(
+        "assignment",
+        &json!({"threads":[thread("A",1,&["w1"]),thread("B",1,&["w1"])]}),
+    )?;
+    let out=h.run("update_thread_state test \"$TEST_ROOT/assignment\" '{\"done\":[],\"notes\":[]}' terminated; save_thread_state")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        field(&h.get("data/agent-sessions/thread-state.json")?, "/failed")?,
+        &json!({})
+    );
+    h.put("assignment", &json!({"threads":[thread("C",1,&["w1"])]}))?;
+    let out=h.run("update_thread_state test \"$TEST_ROOT/assignment\" '{\"done\":[],\"notes\":[]}' time-limit; save_thread_state")?;
+    ensure!(out.status.success());
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/thread-state.json")?,
+            "/failed/C/count"
+        )?,
+        &json!(1)
+    );
+    Ok(())
+}
+
+/// Makes each worker session whose directory name matches shell pattern `pattern` end as omp ends
+/// one its time limit stopped while a tool ran: exit 0, with a last message that still asks for a
+/// tool.
+fn stop_workers_at_the_time_limit(h: &Harness, pattern: &str) -> Result<()> {
+    std::fs::write(
+        h.root.join("after-session"),
+        format!(
+            "case \"$1\" in {pattern}) ;; *) exit 0 ;; esac\n\
+             printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}}}}' >> \"$1.events.json\"\n"
+        ),
+    )?;
+    Ok(())
+}
+
+fn shared_window(h: &Harness) -> Result<()> {
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None)],
+            &[thread("A", 1, &["w1"]), thread("B", 1, &["w1"])],
+        ),
+    )
+}
+
+/// A shared worker session its time limit stopped gives each of its threads a failure count of at
+/// least 1, with the window, start and session a model error records, so the next round works each
+/// alone instead of packing them the same way again; a model error still counts as before.
+#[test]
+fn a_shared_session_stopped_at_its_time_limit_counts_each_thread_failed_once() -> Result<()> {
+    for (case, answers, hook) in [
+        ("time-limit", json!([{"done":[]}]), true),
+        ("model-error", json!([{"done":[],"exit":1}]), false),
+    ] {
+        let h = Harness::new(&format!("thread-shared-{case}"))?;
+        shared_window(&h)?;
+        h.put("answers", &answers)?;
+        if hook {
+            stop_workers_at_the_time_limit(&h, "*w[0-9]*")?;
+        }
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let state = h.get("data/agent-sessions/thread-state.json")?;
+        for key in ["A", "B"] {
+            let failed = field(&state, &format!("/failed/{key}"))?;
+            assert_eq!(field(failed, "/count")?, &json!(1), "{case}: {state}");
+            assert_eq!(field(failed, "/window")?, &json!("w1"), "{case}: {state}");
+            assert_eq!(
+                field(failed, "/sessions")?,
+                &json!(["trial-test.r1w1"]),
+                "{case}: {state}"
+            );
+            ensure!(
+                field(failed, "/since")?.is_string(),
+                "{case}: no start in {state}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Threads whose shared session stopped at its time limit are worked alone in the next round; one
+/// that then stops alone at its limit counts a second failure and blocks with the alert, so the run
+/// fails rather than repeating the same packing with exit 0.
+#[test]
+fn threads_a_shared_session_ran_out_of_time_on_run_alone_and_then_block() -> Result<()> {
+    let h = Harness::new("thread-time-limit-livelock")?;
+    shared_window(&h)?;
+    h.put("answers", &json!(vec![json!({"done":[]}); 20]))?;
+    stop_workers_at_the_time_limit(&h, "*w[0-9]*")?;
+    let out = h.run("run_threads")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(!out.status.success(), "the run passed: {stderr}");
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r1w1.threads.json")?,
+            "/threads"
+        )?
+        .as_array()
+        .map(Vec::len),
+        Some(2)
+    );
+    for (session, key) in [("r2w1", "A"), ("r2w2", "B")] {
+        let threads = h.get(&format!(
+            "data/agent-sessions/trial-test.{session}.threads.json"
+        ))?;
+        assert_eq!(field(&threads, "/threads/0/thread_key")?, &json!(key));
+        assert_eq!(
+            field(&threads, "/threads")?.as_array().map(Vec::len),
+            Some(1)
+        );
+        ensure!(
+            stderr.contains(&format!(
+                "thread blocked: {key} in window w1, failed 2 times"
+            )),
+            "{stderr}"
+        );
+    }
+    let starts = h
+        .calls()
+        .lines()
+        .filter(|c| c.starts_with("start "))
+        .count();
+    assert_eq!(starts, 3, "{}", h.calls());
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(
+        field(&state, "/failed/A/sessions")?,
+        &json!(["trial-test.r1w1", "trial-test.r2w1"])
+    );
+    Ok(())
+}
+
+/// A thread isolated after its shared session ran out of time that then finishes alone is handled
+/// and its failure is cleared.
+#[test]
+fn a_thread_isolated_after_a_shared_time_limit_that_finishes_alone_is_cleared() -> Result<()> {
+    let h = Harness::new("thread-time-limit-cleared")?;
+    shared_window(&h)?;
+    h.put("answers", &json!([{"done":[]}, {}, {}]))?;
+    stop_workers_at_the_time_limit(&h, "*.r1w1")?;
+    let out = h.run("run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(field(&state, "/failed")?, &json!({}), "{state}");
+    for (session, key) in [("r2w1", "A"), ("r2w2", "B")] {
+        let threads = h.get(&format!(
+            "data/agent-sessions/trial-test.{session}.threads.json"
+        ))?;
+        assert_eq!(field(&threads, "/threads/0/thread_key")?, &json!(key));
+        assert_eq!(
+            field(&threads, "/threads")?.as_array().map(Vec::len),
+            Some(1)
+        );
+    }
+    assert!(h.calls().contains("marker advance w1"), "{}", h.calls());
+    Ok(())
+}
+
+#[test]
+fn a_thread_handled_beyond_the_page_is_kept_until_the_marker_passes_its_windows() -> Result<()> {
+    let h = Harness::new("thread-prune")?;
+    h.put("data/agent-sessions/thread-state.json",&json!({"version":1,"handled":{"D":{"pointers":["D/0"],"windows":["w9"],"outcome":"none","at":"2026-01-01T00:00:00Z"}},"failed":{}}))?;
+    let got = h.json("prune_thread_state w0; printf '%s' \"$thread_state\"")?;
+    assert!(got.pointer("/handled/D").is_some());
+    let got = h.json("prune_thread_state w9; printf '%s' \"$thread_state\"")?;
+    assert!(got.pointer("/handled/D").is_none());
+    Ok(())
+}
+
+#[test]
+fn a_worker_that_moves_the_marker_fails_the_run() -> Result<()> {
+    let h = Harness::new("thread-marker-moved")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([{"moves_marker":true}]))?;
+    let out = h.run("run_thread_round 1")?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a worker session moved the marker"));
+    assert!(!h.calls().contains("marker advance"));
+    Ok(())
+}
+
+#[test]
+fn the_cross_thread_step_runs_once_after_the_workers_and_before_the_marker_moves() -> Result<()> {
+    let h = Harness::new("thread-cross-order")?;
+    stage_round(&h)?;
+    h.put("answers",&json!([{"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]},{"notes":[{"thread":"C","record":"decisions/y.md","pointer":"echo:C0EXAMPLE02/1","change":"settle"}]},{"written":["decisions/x.md","decisions/y.md"]}]))?;
+    let out = h.run("CTX_THREADS_PER_SESSION=2; run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = h.calls();
+    let cross = calls.find("start trial-test.r1x").context("cross start")?;
+    ensure!(calls.find("start trial-test.r1w2").context("worker2")? < cross);
+    ensure!(cross < calls.find("marker advance").context("marker")?);
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r1x.round.json")?,
+            "/notes"
+        )?
+        .as_array()
+        .map(Vec::len),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+fn no_window_is_passed_when_the_cross_thread_step_does_not_finish() -> Result<()> {
+    let h = Harness::new("thread-cross-incomplete")?;
+    stage_round(&h)?;
+    h.put("answers",&json!([{"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]},{"text":"unfinished"}]))?;
+    let out = h.run("run_thread_round 1")?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no window of this round is passed"));
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(
+        field(&h.get("data/agent-sessions/thread-state.json")?, "/handled")?,
+        &json!({})
+    );
+    Ok(())
+}
+
+#[test]
+fn a_round_with_no_notes_and_no_cycle_log_starts_no_cross_session() -> Result<()> {
+    let h = Harness::new("thread-cross-empty")?;
+    stage_round(&h)?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(out.status.success());
+    assert!(!h.calls().contains("start trial-test.r1x"));
+    Ok(())
+}
+
+#[test]
+fn the_cross_thread_step_adds_a_ledger_line_only_for_the_assigned_pointer_it_completes(
+) -> Result<()> {
+    let h = Harness::new("thread-cross-ledger")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("echo:C0EXAMPLE01", 2, &["w1"])]),
+    )?;
+    let worker = json!({"done":[{"thread":"echo:C0EXAMPLE01","dispositions":[{"handed_on":"decisions/x.md","pointers":["echo:C0EXAMPLE01/0"]},{"reason":"nothing-new","pointers":["echo:C0EXAMPLE01/1"]}]}],"notes":[{"thread":"echo:C0EXAMPLE01","record":"decisions/x.md","pointer":"echo:C0EXAMPLE09/proof","for":"echo:C0EXAMPLE01/0","change":"settle"},{"thread":"echo:C0EXAMPLE01","record":"decisions/y.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]});
+    h.put(
+        "answers",
+        &json!([{"text":format!("thread-result {worker}")},{"written":["decisions/x.md"]}]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = std::fs::read_to_string(h.root.join("data/dispositions/w1.jsonl"))?;
+    let records = lines
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let cross: Vec<_> = records
+        .iter()
+        .filter(|r| r.get("session") == Some(&json!("trial-test.r1x")))
+        .collect();
+    assert_eq!(cross.len(), 1);
+    assert_eq!(
+        cross.first().and_then(|r| r.get("record")),
+        Some(&json!("decisions/x.md"))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_run_starts_another_round_while_threads_wait_and_time_is_left() -> Result<()> {
+    let h = Harness::new("thread-round-loop")?;
+    let first = answer(&[("w1", None)], &[thread("A", 1, &["w1"])]);
+    h.put("pending", &first)?;
+    h.put(
+        "pending-answers",
+        &json!([
+            first,
+            answer(&[("w2", None)], &[thread("B", 1, &["w2"])]),
+            answer(&[], &[])
+        ]),
+    )?;
+    let out = h.run("pending=; run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.calls()
+            .lines()
+            .filter(|c| c.starts_with("start "))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn no_round_starts_without_ten_worker_minutes_left() -> Result<()> {
+    let h = Harness::new("thread-round-budget")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([{"elapsed":1560}]))?;
+    let out = h.run("run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.calls()
+            .lines()
+            .filter(|c| c.starts_with("start "))
+            .count(),
+        1
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("worker minutes"));
+    Ok(())
+}
+
+#[test]
+fn a_thread_done_in_an_earlier_round_is_not_assigned_again() -> Result<()> {
+    let h = Harness::new("thread-round-handled")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([{"done":["B","C"]},{}]))?;
+    let out = h.run("run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r2w1.threads.json")?,
+            "/threads"
+        )?
+        .as_array()
+        .map(Vec::len),
+        Some(1)
+    );
+    assert!(h
+        .get("data/agent-sessions/trial-test.r2w1.threads.json")?
+        .to_string()
+        .contains("\"A\""));
+    Ok(())
+}
+
+#[test]
+fn a_model_error_in_the_cross_thread_step_gets_only_one_fresh_session() -> Result<()> {
+    for (last, success) in [("stop", true), ("error", false)] {
+        let h = Harness::new("thread-cross-retry")?;
+        stage_round(&h)?;
+        h.put("answers",&json!([{"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]},{"stop":"error"},{"stop":last,"written":["decisions/x.md"]}]))?;
+        let out = h.run("run_thread_round 1")?;
+        assert_eq!(
+            out.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            h.calls()
+                .lines()
+                .filter(|c| c.starts_with("start trial-test.r1x"))
+                .count(),
+            2
+        );
+        assert_eq!(h.calls().contains("marker advance"), success);
+    }
+    Ok(())
+}
+
+fn handed_worker() -> Value {
+    let result = json!({"done":[{"thread":"echo:C0EXAMPLE01","dispositions":[{"handed_on":"decisions/x.md","pointers":["echo:C0EXAMPLE01/0"]}]}],"notes":[{"thread":"echo:C0EXAMPLE01","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/0","for":"echo:C0EXAMPLE01/0","change":"update"}]});
+    json!({"text":format!("thread-result {result}")})
+}
+
+#[test]
+fn a_handed_on_update_reaches_the_ledger_only_after_an_acknowledged_cross_write() -> Result<()> {
+    let h = Harness::new("thread-handed-on-applied")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("echo:C0EXAMPLE01", 1, &["w1"])]),
+    )?;
+    h.put("answers",&json!([handed_worker(),{"written":["decisions/x.md"],"text":"cross-thread-result {\"applied\":[{\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/x.md\",\"pointer\":\"echo:C0EXAMPLE01/0\",\"for\":\"echo:C0EXAMPLE01/0\"}],\"declined\":[]}\ncross-thread step complete"}]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = std::fs::read_to_string(h.root.join("data/dispositions/w1.jsonl"))?;
+    let ledger = lines
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(ledger.len(), 1, "{lines}");
+    assert_eq!(
+        ledger.first().and_then(|r| r.get("session")),
+        Some(&json!("trial-test.r1x"))
+    );
+    assert_eq!(
+        ledger.first().and_then(|r| r.get("record")),
+        Some(&json!("decisions/x.md"))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r1x.round.json")?,
+            "/notes/0/change"
+        )?,
+        &json!("update")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cross_decline_gives_a_handed_on_pointer_its_explicit_none_reason() -> Result<()> {
+    let h = Harness::new("thread-handed-on-declined")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("echo:C0EXAMPLE01", 1, &["w1"])]),
+    )?;
+    h.put("answers",&json!([handed_worker(),{"text":"cross-thread-result {\"applied\":[],\"declined\":[{\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/x.md\",\"pointer\":\"echo:C0EXAMPLE01/0\",\"for\":\"echo:C0EXAMPLE01/0\",\"reason\":\"already-recorded\"}]}\ncross-thread step complete"}]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = std::fs::read_to_string(h.root.join("data/dispositions/w1.jsonl"))?;
+    let value: Value = serde_json::from_str(line.trim())?;
+    assert_eq!(value.get("disposition"), Some(&json!("none")));
+    assert_eq!(
+        value.get("reason"),
+        Some(&json!("handoff-declined:already-recorded"))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn an_unapplied_handoff_is_retried_then_blocked_and_never_passes_its_window() -> Result<()> {
+    let h = Harness::new("thread-handed-on-missing")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("echo:C0EXAMPLE01", 1, &["w1"])]),
+    )?;
+    h.put(
+        "answers",
+        &json!([handed_worker(), {}, handed_worker(), {}]),
+    )?;
+    let out = h.run(
+        "run_thread_round 1; load_thread_state; run_thread_round 2; [ \"$run_failed\" -eq 0 ]",
+    )?;
+    assert!(!out.status.success());
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(field(&state, "/failed/echo:C0EXAMPLE01/count")?, &json!(2));
+    assert_eq!(field(&state, "/handled")?, &json!({}));
+    assert!(!h.calls().contains("marker advance"));
+    Ok(())
+}
+
+#[test]
+fn a_cross_claim_without_a_successful_record_write_does_not_acknowledge_a_handoff() -> Result<()> {
+    let h = Harness::new("thread-handed-on-false-write")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("echo:C0EXAMPLE01", 1, &["w1"])]),
+    )?;
+    h.put("answers",&json!([handed_worker(),{"text":"cross-thread-result {\"applied\":[{\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/x.md\",\"pointer\":\"echo:C0EXAMPLE01/0\",\"for\":\"echo:C0EXAMPLE01/0\"}],\"declined\":[]}\ncross-thread step complete"}]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/thread-state.json")?,
+            "/failed/echo:C0EXAMPLE01/count"
+        )?,
+        &json!(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_note_target_cannot_be_acknowledged_as_declined() -> Result<()> {
+    let h = Harness::new("thread-handed-on-missing-target")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("echo:C0EXAMPLE01", 1, &["w1"])]),
+    )?;
+    h.put("missing-records", &json!(["decisions/x.md"]))?;
+    h.put("answers",&json!([handed_worker(),{"text":"cross-thread-result {\"applied\":[],\"declined\":[{\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/x.md\",\"pointer\":\"echo:C0EXAMPLE01/0\",\"for\":\"echo:C0EXAMPLE01/0\",\"reason\":\"already-recorded\"}]}\ncross-thread step complete"}]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/thread-state.json")?,
+            "/failed/echo:C0EXAMPLE01/count"
+        )?,
+        &json!(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn handed_on_requires_its_note_and_preserves_the_context_restriction() -> Result<()> {
+    let h = Harness::new("thread-handed-on-note-contract")?;
+    h.put(
+        "assignment",
+        &json!({"threads":[thread("echo:C0EXAMPLE01",1,&["w1"])]}),
+    )?;
+    for present in [false, true] {
+        let result = json!({"done":[{"thread":"echo:C0EXAMPLE01","dispositions":[{"handed_on":"decisions/x.md","pointers":["echo:C0EXAMPLE01/0"]}]}],"notes":if present {json!([{"thread":"echo:C0EXAMPLE01","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/0","for":"echo:C0EXAMPLE01/0","change":"update","from_context":true}])} else {json!([])}});
+        h.put("capture.events.json",&json!({"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("thread-result {result}")}]}}))?;
+        let got = h.json("thread_result \"$TEST_ROOT/capture\" \"$TEST_ROOT/assignment\" 0")?;
+        assert_eq!(
+            field(&got, "/done")?.as_array().map(Vec::len),
+            Some(usize::from(present))
+        );
+        if present {
+            assert_eq!(field(&got, "/notes/0/from_context")?, &json!(true));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_thread_round_handles_state_larger_than_one_process_argument() -> Result<()> {
+    let h = Harness::new("thread-large-saved-state")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    let old_pointers: Vec<_> = (0..5000)
+        .map(|n| format!("echo:C0EXAMPLE01/historical-message-{n:06}"))
+        .collect();
+    let state = json!({
+        "version":1,"handled":{"A":{"pointers":old_pointers,"windows":["w1"],"outcome":"record","at":"2026-01-01T00:00:00Z"}},
+        "failed":{},"notes":[]
+    });
+    ensure!(state.to_string().len() > 131_072);
+    h.put("data/agent-sessions/thread-state.json", &state)?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        h.calls().contains("marker advance w1"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        h.get("data/agent-sessions/thread-state.json")?
+            .pointer("/handled/A/pointers")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(5001)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_thread_round_handles_citing_records_larger_than_one_process_argument() -> Result<()> {
+    let h = Harness::new("thread-large-citing-records")?;
+    let mut entry = thread("A", 1, &["w1"]);
+    *entry.get_mut("records").context("thread records")? = json!((0..5000)
+        .map(|n| format!("decisions/historical-record-{n:06}.md"))
+        .collect::<Vec<_>>());
+    ensure!(entry.to_string().len() > 131_072);
+    h.put("pending", &answer(&[("w1", None)], &[entry]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        h.calls().contains("marker advance w1"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_thread_run_fails_when_its_passed_window_check_reports_an_unreadable_window() -> Result<()> {
+    let h = Harness::new("thread-passed-window-unreadable")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    h.put("pending-answers", &json!([answer(&[], &[])]))?;
+    let out = h.run("check_passed_windows() { passed_unreadable=1; }; run_threads")?;
+    assert!(h.calls().contains("marker advance w1"));
+    assert!(
+        !out.status.success(),
+        "the run ignored its unreadable-window report: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_and_unchanged_rounds_write_no_cycle_log_but_a_changed_round_does() -> Result<()> {
+    for (replay, written, wants_log) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let h = Harness::new("thread-cycle-log")?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
+        h.put("rules", &json!({"data":{"cycle_log":"metrics/cycles.md"}}))?;
+        h.put(
+            "answers",
+            &json!([{"written":if written {vec!["decisions/x.md"]} else {vec![]}},{}]),
+        )?;
+        let out = h.run(&format!("replay_mode={replay}; run_thread_round 1"))?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let round = h.root.join("data/agent-sessions/trial-test.r1x.round.json");
+        let log = if round.exists() {
+            h.get("data/agent-sessions/trial-test.r1x.round.json")?
+                .get("cycle_log")
+                .cloned()
+        } else {
+            None
+        };
+        assert_eq!(
+            log.filter(|v| !v.is_null()),
+            wants_log.then(|| json!("metrics/cycles.md")),
+            "replay={replay}, written={written}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_worker_only_round_sweeps_and_a_finding_starts_repair_before_any_marker_move() -> Result<()> {
+    for finding in [true, false] {
+        let h = Harness::new("thread-worker-sweep")?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
+        if finding {
+            h.put("sweep-fails", &json!(true))?;
+        }
+        h.put("answers", &json!([{},{"text":"repair did not finish"}]))?;
+        let out = h.run("run_thread_round 1")?;
+        assert_eq!(
+            out.status.success(),
+            !finding,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(h.calls().contains("sweep"), "{}", h.calls());
+        assert_eq!(h.calls().contains("start trial-test.r1x"), finding);
+        assert_eq!(h.calls().contains("marker advance w1"), !finding);
+    }
+    Ok(())
+}
+
+/// The job log holds no record text: a round sweep that finds problems is logged as one line that
+/// counts each kind of finding, never as the sweep's answer, whose negative findings quote the
+/// record (a real answer's shape below). The cross-thread step still starts, and its session runs
+/// the sweep itself.
+#[test]
+fn a_failed_round_sweep_logs_its_finding_counts_and_no_record_text() -> Result<()> {
+    let h = Harness::new("thread-sweep-privacy")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    h.put(
+        "sweep-fails",
+        &json!({"version":1,"command":"sweep","data":{"files":3,"gaps":[],"ambiguous":[],"stale":[],
+            "untiered":[],"unquoted":[],"negatives":[{"path":"decisions/diagnostic.md","line":4,
+            "snippet":"Nobody informed Alice about REVIEW_PRIVATE_MESSAGE_SNIPPET. "}],
+            "orphans":["decisions/diagnostic.md","index.md"],"rules_missing":false,
+            "rules_wrong_type":false,"rules_oversize":null,"ingest_notes_invalid":null,
+            "schema_violations":[],"frontmatter_invalid":[]}}),
+    )?;
+    h.put("answers", &json!([{},{"text":"repair did not finish"}]))?;
+    let out = h.run("run_thread_round 1")?;
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !log.contains("REVIEW_PRIVATE_MESSAGE_SNIPPET") && !log.contains("Nobody informed"),
+        "the job log holds the sweep's record text: {log}"
+    );
+    assert!(
+        log.lines().any(|line| line
+            == "run-cycle: round sweep found problems (negatives 1, orphans 2); starting the cross-thread step"),
+        "the job log does not count the sweep's findings: {log}"
+    );
+    assert!(h.calls().contains("start trial-test.r1x"), "{}", h.calls());
+    Ok(())
+}
+
+#[test]
+fn a_configured_cycle_log_adds_a_real_commit_for_a_changed_round_but_not_two_reconciled_replays(
+) -> Result<()> {
+    let h = Harness::new("thread-replay-real-commits")?;
+    let tree = h.root.join("graph");
+    std::fs::create_dir_all(tree.join("decisions"))?;
+    std::fs::create_dir_all(tree.join("metrics"))?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&tree)
+            .args([
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=example@example.com",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&["init", "--initial-branch=main"])?;
+    std::fs::write(
+        tree.join("rules.md"),
+        "---\ntype: rules\ncycle_log: metrics/cycles.md\n---\n",
+    )?;
+    std::fs::write(tree.join("decisions/x.md"), "original record\n")?;
+    git(&["add", "rules.md", "decisions/x.md"])?;
+    git(&["commit", "-m", "initial graph"])?;
+    let before = git(&["rev-parse", "HEAD"])?;
+    std::fs::write(
+        h.root.join("after-session"),
+        r#"#!/bin/sh
+set -eu
+tree="$TEST_ROOT/graph"
+if [ -f "$1.round.json" ]; then
+    jq -e '.cycle_log != null' "$1.round.json" >/dev/null || exit 0
+    printf '%s\n' 'round entry' >> "$tree/metrics/cycles.md"
+    git -C "$tree" add metrics/cycles.md
+    git -C "$tree" -c user.name=Example -c user.email=example@example.com commit -qm 'cycle entry'
+elif printf '%s' "$2" | jq -e '(.written//[])|length>0' >/dev/null; then
+    printf '%s\n' 'updated record' > "$tree/decisions/x.md"
+    git -C "$tree" add decisions/x.md
+    git -C "$tree" -c user.name=Example -c user.email=example@example.com commit -qm 'update record'
+fi
+"#,
+    )?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+    )?;
+    h.put("rules", &json!({"data":{"cycle_log":"metrics/cycles.md"}}))?;
+    h.put("answers", &json!([{"written":["decisions/x.md"]},{}]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reconciled = git(&["rev-parse", "HEAD"])?;
+    assert_ne!(reconciled, before);
+    assert_eq!(
+        git(&["rev-list", "--count", &format!("{before}..{reconciled}")])?,
+        "2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.join("metrics/cycles.md"))?,
+        "round entry\n"
+    );
+    for round in 2..=3 {
+        h.put("starts", &json!(0))?;
+        h.put("answers", &json!([{}]))?;
+        let out=h.run(&format!("replay_mode=true; thread_state=$(printf '%s' \"$thread_state\" | jq -c '.handled={{}}'); run_thread_round {round}"))?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"])?, reconciled);
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_worker_puts_write_no_cycle_entry_and_one_changed_put_writes_one() -> Result<()> {
+    for changed in [false, true] {
+        let h = Harness::new("thread-cycle-change-evidence")?;
+        h.put(
+            "pending",
+            &answer(&[("w1", None)], &[thread("A", 1, &["w1"])]),
+        )?;
+        h.put("rules", &json!({"data":{"cycle_log":"metrics/cycles.md"}}))?;
+        h.put("answers",&json!([{
+            "written":["decisions/same.md","decisions/edited.md"],
+            "write_changes":[{"path":"decisions/same.md","changed":false},{"path":"decisions/edited.md","changed":changed}]
+        },{}]))?;
+        std::fs::write(
+            h.root.join("after-session"),
+            r#"#!/bin/sh
+if [ -f "$1.round.json" ] && jq -e '.cycle_log != null' "$1.round.json" >/dev/null; then
+    printf '%s\n' 'cycle entry' >> "$TEST_ROOT/cycle-log"
+fi
+"#,
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = std::fs::read_to_string(h.root.join("cycle-log")).unwrap_or_default();
+        assert_eq!(log.lines().count(), usize::from(changed));
+        if changed {
+            let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+            assert_eq!(
+                round.pointer("/changes/trial-test.r1w1"),
+                Some(&json!([
+                    {"path":"decisions/edited.md","changed":true},{"path":"decisions/same.md","changed":false}
+                ]))
+            );
+        }
+    }
+    Ok(())
+}

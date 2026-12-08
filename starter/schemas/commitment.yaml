@@ -3,9 +3,20 @@ type: object
 required:
   - type
   - status
-  - owner
   - what
   - due
+allOf:
+  - if:
+      properties:
+        status: {enum: [open, deferred, proposed]}
+      required: [status]
+    then:
+      required: [owner]
+      if:
+        properties:
+          owner: {const: unassigned}
+      then:
+        required: [owner_note]
 anyOf:
   - required: [quote, source, tier]
   - required: [quotes]
@@ -17,6 +28,8 @@ properties:
   owner:
     type: string
     minLength: 1
+  owner_note: {type: string, minLength: 1}
+  superseded_by: {type: string, minLength: 1}
   what:
     type: string
     minLength: 1
