@@ -10,6 +10,9 @@ mod mail;
 #[path = "eligibility_check/readiness.rs"]
 mod readiness;
 
+#[path = "eligibility_check/ready_bot_change.rs"]
+mod ready_bot_change;
+
 #[path = "eligibility_check/real_fill.rs"]
 mod real_fill;
 
