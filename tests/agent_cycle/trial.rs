@@ -78,11 +78,16 @@ fn thread_report_refuses_an_empty_population_instead_of_reporting_zero_cost() ->
 }
 
 mod driver {
-    use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
+    use crate::filesystem::{make_runner_root, AgentUser};
+    use crate::fixtures::{
+        install_runner, remove_scratch, repo, runner, scratch, write_executable, EXAMPLE_MODEL,
+    };
     use anyhow::{ensure, Context as _, Result};
     use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
 
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
@@ -194,11 +199,16 @@ mod driver {
                     "2026-11-27T03:00:00Z",
                 ),
             ] {
+                // Each line as the fetch writes it: the source and the record (SourcedRecord).
+                let stream = key.trim_start_matches("echo:");
                 std::fs::write(
                     root.join(format!(
                         "data/windows/20261127T{id}0000Z-0000/records.jsonl"
                     )),
-                    format!("{}\n", json!({"pointer":pointer,"thread":key,"ts":ts})),
+                    format!(
+                        "{}\n",
+                        json!({"source":"echo","record":{"pointer":pointer,"stream":stream,"thread":key,"ts":ts,"text":"Source message"}})
+                    ),
                 )?;
             }
             write_resolve_tree(&root)?;
@@ -208,38 +218,49 @@ mod driver {
             write_executable(&root.join("s1/runner/run-cycle.sh"), RUNNER)?;
             Ok(Self { root })
         }
-        fn run(&self, commit_c: bool, lease: bool) -> Result<Output> {
+        /// The trial over this rig: `commit_c` makes run C commit, and `lease` passes a lease
+        /// bucket and the principal its servers admit. `TEST_UMASK`, when a test sets it, is the
+        /// umask the trial starts with.
+        fn command(&self, commit_c: bool, lease: bool) -> Result<Command> {
             let mut cmd = Command::new("sh");
-            cmd.arg(repo().join("runner/thread-trial.sh"))
-                .arg("--tree-remote")
-                .arg(self.root.join("base"))
-                .arg("--data")
-                .arg(self.root.join("data"))
-                .arg("--threads")
-                .arg(self.root.join("threads.txt"))
-                .arg("--records")
-                .arg(self.root.join("records.txt"))
-                .arg("--c3-records")
-                .arg(self.root.join("records.txt"))
-                .arg("--windows-root")
-                .arg(self.root.join("s1"))
-                .arg("--out")
-                .arg(self.root.join("out"))
-                .env("TEST_ROOT", &self.root)
-                .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
-                .env("TEST_COMMIT_C", if commit_c { "1" } else { "0" })
-                .env(
-                    "PATH",
-                    format!(
-                        "{}:{}",
-                        self.root.join("bin").display(),
-                        std::env::var("PATH")?
-                    ),
-                )
-                .env_remove("CTX_SERVER")
-                .env_remove("CTX_MEMORY")
-                .env_remove("CTX_SERVER_AUDIENCE")
-                .env_remove("CTX_IMPERSONATE_SA");
+            cmd.args([
+                "-c",
+                "[ -z \"${TEST_UMASK-}\" ] || umask \"$TEST_UMASK\"; exec sh \"$@\"",
+                "sh",
+            ])
+            .arg(repo().join("runner/thread-trial.sh"))
+            .arg("--tree-remote")
+            .arg(self.root.join("base"))
+            .arg("--data")
+            .arg(self.root.join("data"))
+            .arg("--threads")
+            .arg(self.root.join("threads.txt"))
+            .arg("--records")
+            .arg(self.root.join("records.txt"))
+            .arg("--c3-records")
+            .arg(self.root.join("records.txt"))
+            .arg("--windows-root")
+            .arg(self.root.join("s1"))
+            .arg("--out")
+            .arg(self.root.join("out"))
+            .env("TEST_ROOT", &self.root)
+            .env("TEST_SHARE", self.root.join("data").canonicalize()?)
+            .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
+            .env("TEST_COMMIT_C", if commit_c { "1" } else { "0" })
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.root.join("bin").display(),
+                    std::env::var("PATH")?
+                ),
+            )
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_MEMORY")
+            .env_remove("CTX_SERVER_AUDIENCE")
+            .env_remove("CTX_IMPERSONATE_SA")
+            .env_remove("TEST_BUILD_SECONDS")
+            .env_remove("TEST_UMASK");
             if lease {
                 cmd.args([
                     "--lease-bucket",
@@ -248,7 +269,10 @@ mod driver {
                     "example-person@example.org",
                 ]);
             }
-            Ok(cmd.output()?)
+            Ok(cmd)
+        }
+        fn run(&self, commit_c: bool, lease: bool) -> Result<Output> {
+            Ok(self.command(commit_c, lease)?.output()?)
         }
         fn json(&self, name: &str) -> Result<Value> {
             Ok(serde_json::from_slice(&std::fs::read(
@@ -261,31 +285,70 @@ mod driver {
             let _ = remove_scratch(&self.root);
         }
     }
+    /// The `ctx` the trial and its runners call. `serve` notes in `server-starts` whether its
+    /// state directory held anything, and binds (writes `server-<port>`) once its index is built:
+    /// at once, or, over the whole share with no index in its state directory, after
+    /// `TEST_BUILD_SECONDS`, as the real server builds its index before it binds. It binds
+    /// earlier only at its `--index-wait` (90 seconds unless named), and a thread read before the
+    /// build ends then fails, as the real client gives up a request after 120 seconds. `thread`
+    /// refuses a pointer that names `refused`, as the real one refuses an unregistered pointer.
     const CTX: &str = r#"#!/bin/sh
 set -eu
 memory=
 if [ "${1-}" = --memory ]; then memory="$2";shift 2;fi
 [ "${1-}" != --json ] || shift
 case "$1" in
+lease) while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;
 rules) git clone -q "$CTX_MEMORY_REMOTE" "$memory";echo '{"data":{}}' ;;
-serve) case "$*" in *8182*) slot=8182;;*) slot=8181;;esac; echo "$CTX_MEMORY_REMOTE" > "$TEST_ROOT/server-$slot";exec sleep 600 ;;
-protocol) test -f "$TEST_ROOT/server-${CTX_SERVER##*:}";echo '{"data":{}}' ;;
+serve)
+ case "$*" in *8182*) slot=8182;;*) slot=8181;;esac
+ if [ -n "$(ls -A "$CTX_STATE_DIR" 2>/dev/null)" ]; then echo "$slot kept" >> "$TEST_ROOT/server-starts"; else echo "$slot empty" >> "$TEST_ROOT/server-starts"; fi
+ rm -f "$TEST_ROOT/server-$slot.pid" "$TEST_ROOT/server-$slot"
+ wait=90 previous=
+ for arg in "$@"; do [ "$previous" != --index-wait ] || wait="$arg"; previous="$arg"; done
+ build=0
+ if [ "$CTX_DATA_DIR" = "$TEST_SHARE" ] && [ ! -e "$CTX_STATE_DIR/built" ]; then build="${TEST_BUILD_SECONDS:-0}"; fi
+ if [ "$wait" -lt "$build" ]; then sleep "$wait"; : > "$TEST_ROOT/index-building-$slot"; else sleep "$build"; fi
+ echo "$CTX_MEMORY_REMOTE" > "$TEST_ROOT/server-$slot"
+ echo "$$" > "$TEST_ROOT/server-$slot.pid"
+ if [ -e "$TEST_ROOT/index-building-$slot" ]; then sleep $((build-wait)); rm -f "$TEST_ROOT/index-building-$slot"; fi
+ mkdir -p "$CTX_STATE_DIR"; : > "$CTX_STATE_DIR/built"
+ exec sleep 600 ;;
+protocol)
+ # The server answers once it has bound: its pid file, written after its server file, names a
+ # live process. Read in that order, a stopped server's files never pass for a new one's.
+ slot="${CTX_SERVER##*:}"
+ kill -0 "$(cat "$TEST_ROOT/server-$slot.pid" 2>/dev/null)" 2>/dev/null
+ test -f "$TEST_ROOT/server-$slot"
+ echo '{"data":{"client":1,"server":1}}' ;;
+marker) echo '{"data":{"marker":{"version":1,"window":"20261127T010000Z-0000"}}}' ;;
 thread)
- case "$*" in *--record*) keys='["echo:C0EXAMPLE01"]';;*echo:C0EXAMPLE09/*) keys='["echo:C0EXAMPLE09"]';;*echo:C0EXAMPLE02*) keys='["echo:C0EXAMPLE02"]';;*) keys='["echo:C0EXAMPLE01"]';;esac
+ server="${CTX_SERVER-}"
+ if [ -n "$server" ] && [ -e "$TEST_ROOT/index-building-${server##*:}" ]; then echo 'ctx: the server did not answer within 120s' >&2; exit 1; fi
+ case "$*" in
+ *--record*) keys='["echo:C0EXAMPLE01"]' ;;
+ *refused*) echo '{"version":1,"command":"thread","error":{"message":"invalid or unregistered pointer"}}'; exit 1 ;;
+ *echo:C0EXAMPLE09/x*) if [ -f "$TEST_ROOT/hold-records" ]; then : > "$TEST_ROOT/records-started"; sleep 5; fi; keys='["echo:C0EXAMPLE09"]' ;;
+ *) eval "last=\${$#}"; keys="$(jq -nc --arg key "${last%%/*}" '[$key]')" ;;
+ esac
  jq -nc --argjson keys "$keys" '{data:{threads:[$keys[]|{thread_key:.,records:[],stored_messages:2}]}}' ;;
 record)
  path="$3"
- status=$(git -C "$memory" show "HEAD:$path" | jq -Rsr 'split("\n")|map(select(startswith("status: ")))|first|sub("status: ";"")')
- pointer=$(git -C "$memory" show "HEAD:$path" | jq -Rsr 'split("\n")|map(select(startswith("source: ")))|first|sub("source: ";"")')
- jq -nc --arg status "$status" --arg pointer "$pointer" '{data:{frontmatter:{status:$status,source:$pointer}}}' ;;
+ text=$(git -C "$memory" show "HEAD:$path")
+ status=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("status: ")))|first|sub("status: ";"")')
+ pointer=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("source: ")))|first|sub("source: ";"")')
+ cites=$(printf '%s\n' "$text" | grep -o 'echo:[A-Za-z0-9._/-]*' | jq -Rsc 'split("\n")|map(select(length>0))|unique')
+ jq -nc --arg status "$status" --arg pointer "$pointer" --argjson cites "$cites" '{data:{frontmatter:{status:$status,source:$pointer},cites:$cites}}' ;;
 resolve)
  shift
  exec env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
   CTX_DATA_DIR="$TEST_ROOT/resolve-data" CTX_STATE_DIR="$TEST_ROOT/resolve-state" \
   "$TEST_CTX_BIN" --memory "$TEST_ROOT/resolve-tree" resolve "$@" ;;
 pending)
- if [ -f "$TEST_ROOT/w-finished" ];then echo '{"data":{"windows":[]}}';else echo '{"data":{"windows":[{"window":"20261127T020000Z-0000"}]}}';fi ;;
+ if [ -f "$TEST_ROOT/w-finished" ] || grep -qs '^trial-W ' "$TEST_ROOT/agent-log/started"; then echo '{"data":{"windows":[]}}'
+ else echo '{"data":{"windows":[{"window":"20261127T020000Z-0000","listed_pointers":["echo:C0EXAMPLE01/reply"]}]}}'; fi ;;
 delta)
+ echo "$*" >> "$TEST_ROOT/delta-calls"
  case "$*" in *T03*) if [ -f "$TEST_ROOT/delta-override.json" ];then cat "$TEST_ROOT/delta-override.json";exit 0;fi;;esac
  case "$*" in *T01*) key=echo:C0EXAMPLE01;p=echo:C0EXAMPLE01/old;;*T02*) key=echo:C0EXAMPLE01;p=echo:C0EXAMPLE01/reply;;*) key=echo:C0EXAMPLE02;p=echo:C0EXAMPLE02/reply;;esac
  jq -nc --arg key "$key" --arg p "$p" '{data:{new_messages:[{pointer:$p}],threads:[{thread_key:$key,new_pointers:[$p]}]}}' ;;
@@ -316,24 +379,574 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
  [ ! -f "$TEST_ROOT/fail-w" ] || exit 1
  exit 0
 fi
+run_name="$CTX_EXECUTION"
+[ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ] || run_name="$CTX_EXECUTION.a$CLOUD_RUN_TASK_ATTEMPT"
+echo "$run_name $(tr '\n' ' ' < "$2")" >> "$TEST_ROOT/replays"
+[ ! -e "$CTX_DATA_DIR/agent-sessions/thread-state.json" ] || echo "$run_name" >> "$TEST_ROOT/inherited-state"
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/hold-b" ]; then : > "$TEST_ROOT/b-started"; sleep 60 > /dev/null 2>&1; fi
 remote=$(cat "$TEST_ROOT/server-8181")
-clone="$TEST_ROOT/work-$CTX_EXECUTION"
+clone="$TEST_ROOT/work-$run_name"
 git clone -q "$remote" "$clone"
 git -C "$clone" config user.email example-person@example.org
 git -C "$clone" config user.name 'Example Person'
 if [ "$CTX_EXECUTION" != trial-C ] || [ "$TEST_COMMIT_C" = 1 ]; then
  for name in example other; do
   case "$name" in other) source=echo:C0EXAMPLE09/x;;*) source=echo:C0EXAMPLE01/reply;;esac
+  if [ "$name" = other ] && [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/refuse-citation" ]; then source=echo:C0EXAMPLE09/refused; fi
   printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# new reply' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
  done
- git -C "$clone" add .;git -C "$clone" commit -qm "$CTX_EXECUTION";git -C "$clone" push -q origin main
+ git -C "$clone" add .
+ if ! git -C "$clone" diff --cached --quiet; then git -C "$clone" commit -qm "$run_name"; git -C "$clone" push -q origin main; fi
 fi
 mkdir -p "$CTX_DATA_DIR/agent-sessions"
+echo '{"version":1,"handled":{},"failed":{},"notes":[]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
+if [ "$CTX_EXECUTION" = trial-A ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-A.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:3,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-A.r1x.result.json"; fi
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-B.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:2,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.result.json"; fi
 [ ! -f "$TEST_ROOT/no-results" ] || exit 0
 cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
-jq -nc --argjson cost "$cost" --arg session "$CTX_EXECUTION.r1w1" '{session:$session,kind:"worker",threads:["echo:C0EXAMPLE01","echo:C0EXAMPLE02"],done:[{thread:"echo:C0EXAMPLE01",dispositions:[]},{thread:"echo:C0EXAMPLE02",dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1.result.json"
+threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
+jq -nc --argjson cost "$cost" --argjson threads "$threads" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n' '{"notes":[{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE09/x","change":"update"}]}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.round.json";fi
 "#;
+    /// A stop signal while a run works, such as Cloud Run's at the task timeout, reaches the trial
+    /// at once and not after the runner it waits on, and the trial prints what it has: run A's
+    /// report and a summary of the runs so far.
+    #[test]
+    fn thread_trial_prints_its_results_so_far_when_it_is_stopped() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("hold-b"), "")?;
+        let stdout = rig.root.join("trial-stdout");
+        let mut child = rig
+            .command(false, false)?
+            .stdout(Stdio::from(std::fs::File::create(&stdout)?))
+            .stderr(Stdio::from(std::fs::File::create(
+                rig.root.join("trial-stderr"),
+            )?))
+            .spawn()?;
+        let started = Instant::now();
+        while !rig.root.join("b-started").exists() {
+            if started.elapsed() > Duration::from_secs(60) {
+                let _ = child.kill();
+                anyhow::bail!("run B never started");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let signalled = Instant::now();
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()?;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if signalled.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let printed = std::fs::read_to_string(&stdout)?;
+        ensure!(
+            status.is_some_and(|status| !status.success()),
+            "the trial did not stop within 20 seconds of the signal ({status:?}): {printed}"
+        );
+        for name in ["report-A.tsv", "summary.json"] {
+            ensure!(
+                printed.contains(&format!("thread-trial: end {name}\n")),
+                "the stopped trial printed no {name}: {printed}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Each run starts with an empty thread state, so no note another run's cross-thread step
+    /// left unapplied is applied in it.
+    #[test]
+    fn thread_trial_starts_each_run_with_an_empty_thread_state() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let inherited =
+            std::fs::read_to_string(rig.root.join("inherited-state")).unwrap_or_default();
+        assert_eq!(
+            inherited, "",
+            "runs that started with another run's thread state"
+        );
+        Ok(())
+    }
+
+    /// The summary reports a run's worker cost and its cross-thread cost apart, and the cost per
+    /// thread is the worker sessions' alone: a cross-thread session runs once a call, whatever
+    /// the number of threads, so it says nothing about a thread's cost.
+    #[test]
+    fn thread_trial_reports_worker_and_cross_thread_cost_apart() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("cross-cost"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary = rig.json("summary.json")?;
+        assert_eq!(summary.pointer("/runs/A/worker_cost"), Some(&json!(1)));
+        assert_eq!(summary.pointer("/runs/A/cross_cost"), Some(&json!(3)));
+        assert_eq!(
+            rig.json("projection.json")?.get("cost_per_thread"),
+            Some(&json!(0.5))
+        );
+        Ok(())
+    }
+
+    /// The projected daily cost counts the cross-thread step as the ingest runs it: run B, which
+    /// runs with the ingest's settings, gives its cross-thread cost per thread (2 over its 2
+    /// threads), summary.json names it, and it is added to run A's worker cost per thread (0.5)
+    /// for each of the 3 threads a day.
+    #[test]
+    fn thread_trial_projects_daily_cost_with_run_bs_cross_thread_cost() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("cross-cost"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // jq writes 2 / 2 as the integer 1.
+        assert_eq!(
+            rig.json("summary.json")?.get("cross_cost_per_thread"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            rig.json("projection.json")?.get("cost_per_day"),
+            Some(&json!(4.5))
+        );
+        Ok(())
+    }
+
+    /// A stop while the last step writes records.tsv prints no records block: the file reaches
+    /// the output directory only once every row is written, so no partial file is printed as
+    /// complete.
+    #[test]
+    fn thread_trial_prints_no_partial_records_when_it_is_stopped() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("hold-records"), "")?;
+        let stdout = rig.root.join("trial-stdout");
+        let mut child = rig
+            .command(false, false)?
+            .stdout(Stdio::from(std::fs::File::create(&stdout)?))
+            .stderr(Stdio::null())
+            .spawn()?;
+        let started = Instant::now();
+        while !rig.root.join("records-started").exists() {
+            if started.elapsed() > Duration::from_secs(60) {
+                let _ = child.kill();
+                anyhow::bail!("the records step never started");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()?;
+        let signalled = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if signalled.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let printed = std::fs::read_to_string(&stdout)?;
+        ensure!(
+            status.is_some_and(|status| !status.success()),
+            "the trial did not stop within 20 seconds of the signal ({status:?}): {printed}"
+        );
+        ensure!(
+            printed.contains("thread-trial: end summary.json\n"),
+            "{printed}"
+        );
+        ensure!(
+            !printed.contains("thread-trial: begin records.tsv\n"),
+            "a partly written records.tsv was printed: {printed}"
+        );
+        Ok(())
+    }
+
+    /// The windows control reads every source its records cite through server A before run W
+    /// spends anything, and one it cannot read stops the trial there, named.
+    #[test]
+    fn thread_trial_names_each_cited_source_it_cannot_read_before_run_w() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("base/decisions/other.md"),
+            "---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/missing\n---\n# Record\n",
+        )?;
+        git(
+            &rig.root.join("base"),
+            &["commit", "-qam", "cite a source the share lacks"],
+        )?;
+        let out = rig.run(false, false)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(!out.status.success(), "{stderr}");
+        ensure!(
+            stderr.contains("decisions/other.md cites echo:C0EXAMPLE01/missing"),
+            "{stderr}"
+        );
+        ensure!(
+            !rig.root.join("runs").exists() && !rig.root.join("server-8182").exists(),
+            "run W started: {stderr}"
+        );
+        Ok(())
+    }
+
+    /// The last step reads the deltas of the windows its projection counts, each dated from
+    /// --project-from up to --project-to or after the marker, and no other.
+    #[test]
+    fn thread_trial_reads_only_the_windows_its_projection_counts() -> Result<()> {
+        let rig = Rig::new()?;
+        let early = rig.root.join("data/windows/20261120T000000Z-0000");
+        std::fs::create_dir_all(&early)?;
+        std::fs::write(
+            early.join("records.jsonl"),
+            format!(
+                "{}\n",
+                json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE02/early","stream":"C0EXAMPLE02","thread":"echo:C0EXAMPLE02","ts":"2026-11-20T00:00:00Z","text":"Early"}})
+            ),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = std::fs::read_to_string(rig.root.join("delta-calls"))?;
+        assert!(!calls.contains("20261120T000000Z-0000"), "{calls}");
+        assert!(calls.contains("20261127T030000Z-0000"), "{calls}");
+        Ok(())
+    }
+    /// A server over the whole share binds only once it has built its index of the share, which
+    /// took the fetch job 8.9 minutes for the 5.04 GB store on 2026-12-05. The trial waits for
+    /// servers that bind 100 seconds after they start: past the 30 seconds thread-trial.sh
+    /// v0.4.6 waited, and past the 90-second default --index-wait, at which a server started
+    /// without the flag binds while it still builds and fails the reads sent to it then.
+    #[test]
+    fn thread_trial_waits_for_a_server_that_binds_once_its_index_is_built() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig
+            .command(false, false)?
+            .env("TEST_BUILD_SECONDS", "100")
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(rig.root.join("out/summary.json").is_file());
+        Ok(())
+    }
+
+    /// Every server starts from the share alone, server B as much as server A: with a state
+    /// directory of its own, empty, so no record server A fetched live from a source, for the
+    /// windows control or run A's sessions, reaches run B's index.
+    #[test]
+    fn thread_trial_starts_each_server_with_an_empty_state_directory() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let starts = std::fs::read_to_string(rig.root.join("server-starts"))?;
+        assert_eq!(
+            starts.lines().collect::<Vec<_>>(),
+            ["8181 empty", "8182 empty", "8181 empty"],
+            "server A, the windows control's server and server B, in order"
+        );
+        Ok(())
+    }
+
+    /// A citation run B added that `ctx thread` refuses is named on standard error, and its
+    /// record's own-thread reading is `?`, unknown; the trial goes on to write the projection,
+    /// copy the sessions and print every result.
+    #[test]
+    fn thread_trial_goes_on_past_a_citation_ctx_thread_refuses() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("refuse-citation"), "")?;
+        let out = rig.run(false, false)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("decisions/other.md") && stderr.contains("echo:C0EXAMPLE09/refused"),
+            "{stderr}"
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/records.tsv"))?;
+        assert!(
+            rows.lines()
+                .any(|line| line.starts_with("decisions/other.md\t") && line.ends_with("\t?")),
+            "{rows}"
+        );
+        assert!(rig.root.join("out/projection.json").is_file());
+        assert!(rig.root.join("out/sessions").is_dir());
+        assert!(String::from_utf8(out.stdout)?.contains("thread-trial: end report-B.tsv\n"));
+        Ok(())
+    }
+
+    /// One replay call works its threads in rounds within the runner's 50-minute budget, and
+    /// only its first round is sure to run, so a call gets no more threads than its four workers
+    /// take in one round. Run A, one thread a session, replays six threads in calls of four and
+    /// two, task attempts 0 and 1 of execution trial-A, and every thread has its cost; B and C,
+    /// eight threads a session, replay them in one call.
+    #[test]
+    fn thread_trial_replays_a_run_in_calls_of_one_round_each() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("threads.txt"),
+            (1..=6)
+                .map(|n| format!("echo:C0EXAMPLE{n:02}/reply\n"))
+                .collect::<Vec<_>>()
+                .concat(),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let replays = std::fs::read_to_string(rig.root.join("replays"))?;
+        let calls: Vec<(String, usize)> = replays
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                Some((fields.next()?.to_owned(), fields.count()))
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("trial-A".to_owned(), 4),
+                ("trial-A.a1".to_owned(), 2),
+                ("trial-B".to_owned(), 6),
+                ("trial-C".to_owned(), 6)
+            ],
+            "{replays}"
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/A/threads"),
+            Some(&json!(6))
+        );
+        Ok(())
+    }
+
+    /// Closes `home` as the image closes a session's HOME: omp's settings and the shell's
+    /// startup files there, every file and directory closed to writes.
+    fn close_home(home: &Path) -> Result<()> {
+        let agent = home.join(".omp/agent");
+        std::fs::create_dir_all(&agent)?;
+        std::fs::write(agent.join("config.yml"), "{}\n")?;
+        let mut files = vec![agent.join("config.yml")];
+        for file in [".bashrc", ".profile", ".bash_profile", ".bash_logout"] {
+            std::fs::write(home.join(file), "")?;
+            files.push(home.join(file));
+        }
+        for file in files {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444))?;
+        }
+        for dir in [agent.clone(), home.join(".omp"), home.to_path_buf()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))?;
+        }
+        Ok(())
+    }
+
+    /// The HOME thread-trial.sh gives the S1 release's windows-mode runner, as the trial image
+    /// holds it: `/home/ctx-agent-s1`, root's and closed to writes. Made for
+    /// [`thread_trial_starts_each_runners_session_as_root`] where there is none, and removed
+    /// after it, so the test removes only its own.
+    struct S1Home;
+    impl S1Home {
+        const PATH: &'static str = "/home/ctx-agent-s1";
+        fn make() -> Result<Self> {
+            let home = Path::new(Self::PATH);
+            ensure!(
+                !home.exists(),
+                "{} already exists here; this test makes its own and removes it, so it does not \
+                 run beside one it did not make",
+                Self::PATH
+            );
+            std::fs::create_dir_all(home)?;
+            let made = Self;
+            close_home(home)?;
+            Ok(made)
+        }
+    }
+    impl Drop for S1Home {
+        fn drop(&mut self) {
+            let _ = remove_scratch(Path::new(Self::PATH));
+        }
+    }
+
+    /// The file `runner/<file>` of release v0.4.5, the S1 release whose windows-mode runner run W
+    /// runs in the trial image. CI fetches the tag (`.github/workflows/ci.yml`).
+    fn s1_runner_file(file: &str) -> Result<String> {
+        let out = Command::new("git")
+            .arg("-c")
+            .arg(format!("safe.directory={}", repo().display()))
+            .arg("-C")
+            .arg(repo())
+            .args(["show", &format!("v0.4.5:runner/{file}")])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "cannot read runner/{file} of v0.4.5, the S1 release run W runs; fetch the tag \
+             (git fetch --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    /// Installs v0.4.5's run-cycle.sh in `dir`, its key file moved to `key_file`, with v0.4.5's
+    /// policy and record tools beside it, closed to writes as the trial image installs the S1
+    /// release's runner.
+    fn install_s1_runner(dir: &Path, key_file: &Path) -> Result<()> {
+        let script = s1_runner_file("run-cycle.sh")?;
+        ensure!(
+            script.contains("KEY_FILE=/run/ctx-agent/model-key\n"),
+            "v0.4.5's run-cycle.sh names its key file another way"
+        );
+        write_executable(
+            &dir.join("run-cycle.sh"),
+            &script.replace(
+                "KEY_FILE=/run/ctx-agent/model-key",
+                &format!("KEY_FILE='{}'", key_file.display()),
+            ),
+        )?;
+        for file in ["policy.yml", "ctx-record.ts"] {
+            std::fs::write(dir.join(file), s1_runner_file(file)?)?;
+            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o444))?;
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))?;
+        Ok(())
+    }
+
+    /// Every runner the trial starts gets past its own checks and starts its session as
+    /// `ctx-agent`: the S1 release's windows-mode runner for run W, v0.4.5's run-cycle.sh with its
+    /// policy and record tools as the trial image installs them, and this checkout's for the
+    /// replays A, B and C, each with the key file it writes moved into the rig. The session's
+    /// user is a real second user, so each check is the kernel's: v0.4.6 made its scratch with
+    /// `mktemp -d`, root's and 0700, so every runner refused before its session. The trial starts
+    /// with umask 077, so the directories it makes have the modes the runners need whatever the
+    /// job's umask.
+    ///
+    /// The test makes and removes the system user `ctx-agent` and `/home/ctx-agent-s1`, so it
+    /// runs as root only where `CI=true` or `CTX_TEST_THROWAWAY_MACHINE=1` says the machine is a
+    /// throwaway one (`.github/workflows/ci.yml`).
+    #[test]
+    #[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+    fn thread_trial_starts_each_runners_session_as_root() -> Result<()> {
+        let _user = AgentUser::make()?;
+        let _home = S1Home::make()?;
+        let rig = Rig::new()?;
+        let root = &rig.root;
+        let key_file = root.join("run/model-key");
+        let script = runner("run-cycle.sh")?.replace(
+            "KEY_FILE=/run/ctx-agent/model-key",
+            &format!("KEY_FILE='{}'", key_file.display()),
+        );
+        // The replays' runner on PATH, as the image installs it, and v0.4.5's windows-mode runner
+        // under --windows-root with v0.4.5's policy and record tools beside it (CTX_RUNNER_ROOT).
+        install_runner(&root.join("bin"), &script)?;
+        install_s1_runner(&root.join("s1/runner"), &key_file)?;
+        make_runner_root(&root.join("runner"))?;
+        let opt = root.join("opt");
+        std::fs::create_dir_all(&opt)?;
+        std::fs::write(
+            opt.join("models.yml"),
+            runner("models.example.yml")?
+                .replace("/run/ctx-agent/model-key", &key_file.display().to_string()),
+        )?;
+        std::fs::set_permissions(
+            opt.join("models.yml"),
+            std::fs::Permissions::from_mode(0o444),
+        )?;
+        std::fs::set_permissions(&opt, std::fs::Permissions::from_mode(0o555))?;
+        close_home(&root.join("home"))?;
+        let closed = [
+            "workspace",
+            "xdg/data/omp/plugins",
+            "xdg/data/omp/natives",
+            "xdg/state/omp",
+            "xdg/cache/omp",
+        ];
+        for dir in closed {
+            std::fs::create_dir_all(root.join(dir))?;
+        }
+        for dir in closed.iter().chain(&["xdg/data/omp"]) {
+            std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(0o555))?;
+        }
+        std::fs::create_dir_all(root.join("tmp"))?;
+        // Where the stand-in session, which runs as ctx-agent, notes that it started.
+        std::fs::create_dir_all(root.join("agent-log"))?;
+        std::fs::set_permissions(
+            root.join("agent-log"),
+            std::fs::Permissions::from_mode(0o1777),
+        )?;
+        write_executable(
+            &root.join("bin/omp"),
+            &format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$CTX_SESSION\" \"$(id -un)\" >> '{}'\n",
+                root.join("agent-log/started").display()
+            ),
+        )?;
+        let out = rig
+            .command(false, false)?
+            .env("TEST_UMASK", "077")
+            .current_dir(root.join("workspace"))
+            .env("PWD", root.join("workspace"))
+            .env("HOME", root.join("home"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("XDG_DATA_HOME", root.join("xdg/data"))
+            .env("XDG_STATE_HOME", root.join("xdg/state"))
+            .env("XDG_CACHE_HOME", root.join("xdg/cache"))
+            .env("CTX_MODELS_FILE", opt.join("models.yml"))
+            .env("CTX_MODEL", EXAMPLE_MODEL)
+            .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+            .env("ANTHROPIC_API_KEY", "not-a-key")
+            .env("CTX_RUNNER_ROOT", root.join("runner"))
+            .env_remove("CLOUD_RUN_EXECUTION")
+            .env_remove("CLOUD_RUN_TASK_ATTEMPT")
+            .env_remove("CLOUD_RUN_JOB")
+            .env_remove("CTX_LEASE_BUCKET")
+            .env_remove("CTX_RUN_CYCLE_LEASED")
+            .output()?;
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let started = std::fs::read_to_string(root.join("agent-log/started")).unwrap_or_default();
+        for run in ["trial-W ", "trial-A.", "trial-B.", "trial-C."] {
+            ensure!(
+                started
+                    .lines()
+                    .any(|line| line.starts_with(run) && line.ends_with(" ctx-agent")),
+                "no session of {run} started as ctx-agent (started: {started:?}): {said}"
+            );
+        }
+        ensure!(
+            !said.contains("refusing to start the session"),
+            "a runner refused its session: {said}"
+        );
+        Ok(())
+    }
     #[test]
     fn thread_trial_reads_real_resolve_results_without_parsing_source_text() -> Result<()> {
         let rig = Rig::new()?;
@@ -415,11 +1028,12 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
         let text = String::from_utf8(out.stdout)?;
         let mut cursor = 0;
         for name in [
-            "summary.json",
-            "projection.json",
-            "records.tsv",
             "report-A.tsv",
             "report-B.tsv",
+            "report-C.tsv",
+            "summary.json",
+            "records.tsv",
+            "projection.json",
         ] {
             let begin = format!("thread-trial: begin {name}\n");
             let end = format!("thread-trial: end {name}\n");

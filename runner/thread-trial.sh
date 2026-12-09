@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 export LC_ALL=C
+# Every directory this makes for a runner (the scratch's data directories, the windows control's
+# window directories) is root's and readable by the session's user whatever the job's umask, as
+# run-cycle.sh checks before each session.
+umask 022
 
 fail() { echo "thread-trial: $*" >&2; exit 1; }
 remote='' data='' threads='' records='' c3='' out='' bucket='' principal=''
@@ -45,7 +49,11 @@ mkdir -p "$out"
 out="$(realpath "$out")"
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 runner="$(command -v run-cycle.sh || printf '%s/run-cycle.sh' "$script_dir")"
+# Every runner takes its data directory from inside the scratch and checks, as ctx-agent, that it
+# can read it (run-cycle.sh). mktemp makes the scratch root's and 0700; it is opened for reading
+# only, and stays root's, so ctx-agent can write nothing in it.
 scratch="$(mktemp -d)"
+chmod 0755 "$scratch"
 pid_main='' pid_w=''
 stop_server() {
     [ -n "$1" ] || return 0
@@ -53,8 +61,52 @@ stop_server() {
     wait "$1" 2>/dev/null || :
 }
 cleanup() { stop_server "$pid_main"; stop_server "$pid_w"; rm -rf "$scratch"; }
+# The job log is where the trial's results are read, so each result file is printed between its
+# begin and end lines as soon as it is complete, once.
+printed=' '
+print_block() {
+    case "$printed" in *" $1 "*) return 0 ;; esac
+    [ -f "$out/$1" ] || return 0
+    printf 'thread-trial: begin %s\n' "$1"
+    cat "$out/$1"
+    printf 'thread-trial: end %s\n' "$1"
+    printed="$printed$1 "
+}
+# summary.json from the runs read so far; second_run_commits is null until run C has ended. Run B
+# runs with the ingest's settings, so its cross-thread cost per thread, cross_cost_per_thread, is
+# what the ingest's cross-thread step would add to each thread; null until B has ended.
+write_summary() {
+    jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "${c_commits:-null}" \
+        '{base:$base,runs:($runs+{W:$w}),
+        cross_cost_per_thread:(if ($runs.B.threads//0)>0 and $runs.B.cross_cost!=null then $runs.B.cross_cost/$runs.B.threads else null end),
+        second_run_commits:$commits}' >"$out/summary.json"
+}
+# Every runner call runs in the background while the trial waits for it, so a stop signal (the
+# job's task timeout, say, which Cloud Run follows with SIGKILL ten seconds later) runs the trap
+# below at once, and not after the call: the runner is told to stop, and the trial prints what it
+# has.
+runner_pid=''
+run_in_background() {
+    "$@" &
+    runner_pid=$!
+    background_status=0
+    wait "$runner_pid" || background_status=$?
+    runner_pid=''
+    return "$background_status"
+}
+# shellcheck disable=SC2329 # run by the trap on HUP, INT and TERM below
+stopped() {
+    trap - HUP INT TERM
+    [ -z "$runner_pid" ] || kill -TERM "$runner_pid" 2>/dev/null || :
+    echo 'thread-trial: stopped by a signal; printing the results it has' >&2
+    if [ -n "${runs-}" ]; then write_summary || :; fi
+    for file in report-A.tsv report-B.tsv report-C.tsv summary.json records.tsv projection.json; do
+        print_block "$file"
+    done
+    exit 1
+}
 trap 'cleanup' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'stopped' HUP INT TERM
 unset CTX_SERVER CTX_SERVER_AUDIENCE CTX_MEMORY CTX_MEMORY_REMOTE CTX_LEASE_BUCKET
 [ -z "$bucket" ] || export CTX_LEASE_BUCKET="$bucket"
 
@@ -63,37 +115,45 @@ git clone -q --bare "$scratch/source" "$scratch/tree.git"
 base="$(git --git-dir="$scratch/tree.git" rev-parse refs/heads/main)"
 git clone -q "$scratch/tree.git" "$scratch/inspect"
 
+# The tree at one commit, read here rather than through a server: `record show` reads the record
+# alone, so it is given no data directory and builds no index of the share.
 local_ctx() {
-    env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
-        CTX_DATA_DIR="$data" CTX_STATE_DIR="$scratch/inspect-state" \
-        ctx --memory "$scratch/inspect" "$@"
+    env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE -u CTX_DATA_DIR \
+        CTX_STATE_DIR="$scratch/inspect-state" ctx --memory "$scratch/inspect" "$@"
 }
+# Record $3 as the tree holds it at commit $2 of $1: its frontmatter, and the pointers it cites
+# anywhere in its text, as ctx reads citations (`record show --json`'s data.cites); a path the
+# commit lacks is {"frontmatter":{},"cites":[]}.
 record_at() (
     git -C "$scratch/inspect" fetch -q "$1" "$2"
     git -C "$scratch/inspect" checkout -q --detach FETCH_HEAD
     if git -C "$scratch/inspect" cat-file -e "FETCH_HEAD:$3" 2>/dev/null; then
-        local_ctx record show "$3" --json | jq -ce '.data.frontmatter | objects'
+        local_ctx record show "$3" --json | jq -ce '.data | {frontmatter:(.frontmatter|objects), cites:(.cites|arrays)}'
     else
-        printf '%s\n' '{}'
+        printf '%s\n' '{"frontmatter":{},"cites":[]}'
     fi
 )
-record_pointers() {
-    jq -c '[.source?,.sources?,(.quotes? | .. | objects | .source?)]
-        | [.. | strings | scan("[a-z][a-z0-9+.-]*:[^[:space:]<>`\"\\[\\]{}]+")]|unique'
-}
+# How long a server may take to build its index of the share before it binds its listeners:
+# `ctx serve` binds once the index is built or --index-wait seconds have passed, and a request it
+# answers before the build ends waits for it, past the 120 seconds the client waits. A cold build
+# of the 5.04 GB store took the fetch job 8.9 minutes on 2026-12-05. The trial waits for the
+# listeners while the server runs, that long and ten minutes more for its clone of the tree.
+index_wait=3600
+# Starts `$1 serve` of tree $2, named $3, on port $4, over data directory $5 with state directory
+# $6, where it keeps its index, and sets new_pid once it answers.
 start_server() {
-    server_bin="$1" server_tree="$2" server_name="$3" server_port="$4" server_data="$5"
-    set -- serve
+    server_bin="$1" server_tree="$2" server_name="$3" server_port="$4" server_data="$5" server_state="$6"
+    set -- serve --index-wait "$index_wait"
     if [ -n "$bucket" ]; then
         set -- "$@" --listen "127.0.0.1:$server_port" --audience "http://127.0.0.1:$server_port" --allow-principal "$principal"
     else
         set -- "$@" --local-listen "127.0.0.1:$server_port" --local-caller 'thread trial <trial@example.org>'
     fi
     CTX_DATA_DIR="$server_data" CTX_MEMORY_REMOTE="$server_tree" CTX_MEMORY="$scratch/served-$server_name" \
-        CTX_STATE_DIR="$scratch/state-$server_name" "$server_bin" "$@" >"$scratch/$server_name.log" 2>&1 &
+        CTX_STATE_DIR="$server_state" "$server_bin" "$@" >"$scratch/$server_name.log" 2>&1 &
     new_pid=$!
     ready_attempt=0
-    while [ "$ready_attempt" -lt 30 ]; do
+    while [ "$ready_attempt" -lt "$((index_wait + 600))" ]; do
         if ! kill -0 "$new_pid" 2>/dev/null; then cat "$scratch/$server_name.log" >&2; wait "$new_pid" || :; fail "$server_name server exited"; fi
         if CTX_SERVER="http://127.0.0.1:$server_port" CTX_SERVER_AUDIENCE="${bucket:+http://127.0.0.1:$server_port}" ctx protocol >/dev/null 2>&1 && kill -0 "$new_pid" 2>/dev/null; then return 0; fi
         ready_attempt=$((ready_attempt+1))
@@ -103,7 +163,10 @@ start_server() {
     cat "$scratch/$server_name.log" >&2
     fail "$server_name server did not answer protocol"
 }
-start_server ctx "$scratch/tree.git" A 8181 "$data"
+# The index of the whole share, about 5 GB, which server A builds here; server B builds its own
+# in the same place once A's is removed, so the disk holds one at a time.
+share_state="$scratch/share-state"
+start_server ctx "$scratch/tree.git" A 8181 "$data" "$share_state"
 pid_main="$new_pid"
 export CTX_SERVER=http://127.0.0.1:8181
 [ -z "$bucket" ] || export CTX_SERVER_AUDIENCE=http://127.0.0.1:8181
@@ -112,14 +175,26 @@ while IFS= read -r pointer || [ -n "$pointer" ]; do
     [ -n "$pointer" ] || continue
     ctx thread --json "$pointer" | jq -er '.data.threads[].thread_key' >>"$scratch/keys"
 done <"$threads"
+# Each record's threads as the tree has them at the base commit, which the last step compares run
+# B's citations with: read now, from server A, so the trial builds no other index of the share.
+: >"$scratch/record-threads.jsonl"
 if [ -n "$records" ]; then
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
-        ctx thread --json --record "$record" | jq -er '.data.threads[].thread_key' >>"$scratch/keys"
+        ctx thread --json --record "$record" >"$scratch/record-threads.json"
+        jq -er '.data.threads[].thread_key' "$scratch/record-threads.json" >>"$scratch/keys"
+        jq -c --arg record "$record" '{record:$record,answer:.}' "$scratch/record-threads.json" >>"$scratch/record-threads.jsonl"
     done <"$records"
 fi
 sort -u "$scratch/keys" >"$scratch/threads"
 [ -s "$scratch/threads" ] || fail 'no trial threads were enumerated'
+# A replay call takes as many threads as its workers take in one round, and each call is a task
+# attempt of its run, numbered 0 to 99 (run-cycle.sh), so run A, one thread a session to each of
+# four workers, holds at most 400 threads. Checked before the windows control and before any model
+# run.
+workers=4
+[ "$(wc -l <"$scratch/threads")" -le $((100 * workers)) ] ||
+    fail "$(wc -l <"$scratch/threads") trial threads are more than the $((100 * workers)) run A can replay"
 
 resolved_messages() {
     jq -ce '.data.results
@@ -133,23 +208,40 @@ w_head="$base"
 if [ -n "$c3" ]; then
     [ -x "$windows_root/bin/ctx" ] && [ -x "$windows_root/runner/run-cycle.sh" ] || fail 'the S1 release is missing under --windows-root'
     : >"$scratch/settling-pointers"
+    # Every source a control record cites, and every message of each thread it cites, is read
+    # from the share through server A before run W spends anything; each one it cannot read is
+    # named, and the trial stops there.
+    : >"$scratch/unread"
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
-        metadata="$(record_at "$scratch/tree.git" "$base" "$record")"
-        cited="$(printf '%s' "$metadata" | record_pointers)"
-        [ "$cited" != '[]' ] || fail "no cited source in $record for the windows control"
+        record_at "$scratch/tree.git" "$base" "$record" | jq -r '.cites[]' >"$scratch/cited"
+        [ -s "$scratch/cited" ] || fail "no cited source in $record for the windows control"
         : >"$scratch/cited-messages"
-        printf '%s' "$cited" | jq -r '.[]' | while IFS= read -r pointer; do
-            ctx resolve --json "$pointer" | resolved_messages
-        done >"$scratch/cited-messages"
-        latest="$(jq -ser 'map(.ts)|max//empty' "$scratch/cited-messages")" || fail "no source time for $record"
+        while IFS= read -r pointer; do
+            if ! answer="$(ctx resolve --json "$pointer")" ||
+                ! printf '%s' "$answer" | resolved_messages >>"$scratch/cited-messages"; then
+                printf '%s cites %s\n' "$record" "$pointer" >>"$scratch/unread"
+            fi
+        done <"$scratch/cited"
+        if ! latest="$(jq -ser 'map(.ts)|max//empty' "$scratch/cited-messages")"; then
+            [ -s "$scratch/unread" ] || fail "no source time for $record"
+            continue
+        fi
         ctx thread --json --record "$record" | jq -er '.data.threads[].thread_key' >"$scratch/cited-keys"
         while IFS= read -r key; do
-            resolved="$(ctx resolve --json --thread "$key")"
-            messages="$(printf '%s' "$resolved" | resolved_messages)"
-            printf '%s\n' "$messages" | jq -r --arg latest "$latest" 'select(.ts>$latest)|.pointer'
-        done <"$scratch/cited-keys" >>"$scratch/settling-pointers"
+            if ! resolved="$(ctx resolve --json --thread "$key")" ||
+                ! messages="$(printf '%s' "$resolved" | resolved_messages)"; then
+                printf '%s cites thread %s\n' "$record" "$key" >>"$scratch/unread"
+                continue
+            fi
+            printf '%s\n' "$messages" | jq -r --arg latest "$latest" 'select(.ts>$latest)|.pointer' >>"$scratch/settling-pointers"
+        done <"$scratch/cited-keys"
     done <"$c3"
+    if [ -s "$scratch/unread" ]; then
+        echo 'thread-trial: the windows control cannot read these sources from the share through server A:' >&2
+        cat "$scratch/unread" >&2
+        fail 'stopping before run W spends anything'
+    fi
     sort -u "$scratch/settling-pointers" >"$scratch/settling-unique"
     [ -s "$scratch/settling-unique" ] || fail 'no newer source messages for the windows control'
     mkdir -p "$scratch/w-data/windows"
@@ -160,8 +252,9 @@ if [ -n "$c3" ]; then
         found=0
         grep -lF -f "$scratch/settling-unique" "$dir/records.jsonl" >/dev/null || found=$?
         case "$found" in 0) ;; 1) continue ;; *) fail "could not inspect $dir" ;; esac
+        # Each line of a window is {"source":…,"record":{"pointer":…,…}}, as the fetch writes it.
         matched=0
-        jq -ne --rawfile pointers "$scratch/settling-unique" 'any(inputs;.pointer|IN($pointers|split("\n")[]))' "$dir/records.jsonl" || matched=$?
+        jq -ne --rawfile pointers "$scratch/settling-unique" 'any(inputs;.record.pointer|IN($pointers|split("\n")[]))' "$dir/records.jsonl" || matched=$?
         case "$matched" in 0) ;; 1) continue ;; *) fail "could not decode $dir/records.jsonl" ;; esac
         linked="$scratch/w-data/windows/${dir##*/}"
         mkdir "$linked"
@@ -173,14 +266,14 @@ if [ -n "$c3" ]; then
     done
     [ "$w_windows" -gt 0 ] || fail 'no windows were enumerated for the windows control'
     git clone -q --bare "$scratch/source" "$scratch/w-tree.git"
-    start_server "$windows_root/bin/ctx" "$scratch/w-tree.git" W 8182 "$scratch/w-data"
+    start_server "$windows_root/bin/ctx" "$scratch/w-tree.git" W 8182 "$scratch/w-data" "$scratch/state-W"
     pid_w="$new_pid"
     cycles=0 w_exit=0
     while [ "$cycles" -lt 12 ]; do
         w_pending="$(CTX_SERVER=http://127.0.0.1:8182 CTX_SERVER_AUDIENCE="${bucket:+http://127.0.0.1:8182}" "$windows_root/bin/ctx" pending --json)"
         [ "$(printf '%s' "$w_pending" | jq -er '.data.windows|length')" -gt 0 ] || break
         cycles=$((cycles+1))
-        HOME=/home/ctx-agent-s1 CTX_RUNNER_ROOT="$windows_root/runner" PATH="$windows_root/bin:$PATH" \
+        run_in_background env HOME=/home/ctx-agent-s1 CTX_RUNNER_ROOT="$windows_root/runner" PATH="$windows_root/bin:$PATH" \
             CTX_INGEST_MODE=windows CTX_DATA_DIR="$scratch/w-data" CTX_SERVER=http://127.0.0.1:8182 \
             CTX_SERVER_AUDIENCE="${bucket:+http://127.0.0.1:8182}" CTX_EXECUTION=trial-W \
             "$windows_root/runner/run-cycle.sh" || w_exit=$?
@@ -206,18 +299,40 @@ runs='{}'
 trial_status="$(printf '%s' "$w_summary" | jq 'if (.exit//0)==0 then 0 else 1 end')"
 for run in A B C; do
     if [ "$run" = B ]; then
+        # Server B serves the tree reset to the base commit, from a clone of its own, and builds
+        # its own index of the share: server A's is removed first, because it holds what A
+        # fetched live from the sources (for the windows control and run A's sessions), and run B
+        # starts from the share alone. The build ends before B's clock starts.
         stop_server "$pid_main"; pid_main=
+        rm -rf "$share_state"
         git --git-dir="$scratch/tree.git" update-ref refs/heads/main "$base"
-        start_server ctx "$scratch/tree.git" B 8181 "$data"
+        start_server ctx "$scratch/tree.git" B 8181 "$data" "$share_state"
         pid_main="$new_pid"
     fi
     before="$(git --git-dir="$scratch/tree.git" rev-parse main)"
+    # Each run starts with an empty thread state, so no note another run's cross-thread step left
+    # unapplied is applied in this one.
+    rm -f "$scratch/runner-data/agent-sessions/thread-state.json"
     started="$(date +%s.%N)"
     run_exit=0
+    # Every run has the ingest's four workers. Run A gives each session one thread, so its cost per
+    # thread is exact; B and C give eight threads a session, as the ingest does.
     per=8; [ "$run" != A ] || per=1
-    CTX_INGEST_MODE=threads CTX_THREADS_PER_SESSION="$per" CTX_INGEST_WORKERS=4 \
-        CTX_DATA_DIR="$scratch/runner-data" CTX_EXECUTION="trial-$run" \
-        "$runner" replay "$scratch/threads" || run_exit=$?
+    # One replay call works its threads in rounds within the runner's 50-minute budget
+    # (runner/lib/threads.sh), and only its first round is sure to start, so a call gets as many
+    # threads as its workers take in one round, and the run replays every thread in as many calls
+    # as that takes. Each call is a task attempt of the run's execution (CLOUD_RUN_TASK_ATTEMPT),
+    # so its sessions are named apart from the other calls' and still count as the run's
+    # (contract.jq's session_name).
+    rm -f "$scratch"/batch-*
+    split -l "$((workers * per))" "$scratch/threads" "$scratch/batch-"
+    attempt=0
+    for batch in "$scratch"/batch-*; do
+        run_in_background env CLOUD_RUN_TASK_ATTEMPT="$attempt" CTX_INGEST_MODE=threads CTX_THREADS_PER_SESSION="$per" \
+            CTX_INGEST_WORKERS="$workers" CTX_DATA_DIR="$scratch/runner-data" CTX_EXECUTION="trial-$run" \
+            "$runner" replay "$batch" || run_exit=$?
+        attempt=$((attempt + 1))
+    done
     ended="$(date +%s.%N)"
     head="$(git --git-dir="$scratch/tree.git" rev-parse main)"
     commits="$(git --git-dir="$scratch/tree.git" rev-list --count "$before..$head")"
@@ -234,25 +349,33 @@ for run in A B C; do
         results="$(jq -sc -L "$script_dir/lib" --arg execution "trial-$run" 'include "contract";
             map(select(.session | session_name($execution)))' "$@")"
     fi
+    # A run's cost, its worker sessions' cost and its cross-thread sessions' cost: a cross-thread
+    # session runs once a round whatever its threads, so only the workers' cost is a thread's.
     if [ "$results" != '[]' ]; then
         stats="$(printf '%s' "$results" | jq -c --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" '
+            def total: if any(.[];.cost==null) then null else map(.cost)|add//0 end;
             {exit:$exit,threads:([.[].threads[]]|unique|length),done:([.[]|select(.kind!="cross")|.done[].thread]|unique|length),
-            cost:(if any(.[];.cost==null) then null else [.[].cost]|add end),wall_seconds:($ended-$started)}')"
+            cost:total,worker_cost:(map(select(.kind!="cross"))|total),cross_cost:(map(select(.kind=="cross"))|total),
+            wall_seconds:($ended-$started)}')"
         missing="$(printf '%s' "$results" | jq -r --rawfile keys "$scratch/threads" '[.[].threads[]]|unique as $seen|$keys|split("\n")[]|select(length>0)|select(IN($seen[])|not)')"
     else
-        stats="$(jq -nc --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" '{exit:$exit,threads:0,done:0,cost:null,wall_seconds:($ended-$started)}')"
+        stats="$(jq -nc --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" '{exit:$exit,threads:0,done:0,cost:null,worker_cost:null,cross_cost:null,wall_seconds:($ended-$started)}')"
         missing="$(cat "$scratch/threads")"
     fi
     if [ -n "$missing" ]; then printf 'thread-trial: run %s has no cost result for:\n%s\n' "$run" "$missing" >&2; trial_status=1; fi
     runs="$(printf '%s' "$runs" | jq -c --arg run "$run" --argjson stats "$stats" '.[$run]=$stats')"
     [ "$run_exit" -eq 0 ] || { echo "thread-trial: run $run exited $run_exit" >&2; trial_status=1; }
     if [ "$run" != C ]; then git --git-dir="$scratch/tree.git" bundle create "$out/tree-$run.bundle" --all; fi
+    printf 'thread-trial: run %s %s\n' "$run" "$stats"
+    print_block "report-$run.tsv"
 done
 head_b="$(cat "$scratch/head-B")" head_c="$(cat "$scratch/head-C")"
 c_commits="$(git --git-dir="$scratch/tree.git" rev-list --count "$head_b..$head_c")"
-jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "$c_commits" \
-    '{base:$base,runs:($runs+{W:$w}),second_run_commits:$commits}' >"$out/summary.json"
-printf 'path\tstatus_base\tstatus_after_W\tstatus_after_B\tstatus_after_C\tchanged_B\tchanged_C\tcites_own_thread\n' >"$out/records.tsv"
+write_summary
+print_block summary.json
+# The rows are written in the scratch, and the file reaches the output directory only once every
+# row is there, so a stop before then prints no records block rather than a partial one.
+printf 'path\tstatus_base\tstatus_after_W\tstatus_after_B\tstatus_after_C\tchanged_B\tchanged_C\tcites_own_thread\n' >"$scratch/records.tsv"
 if [ -n "$records" ]; then
     # Run B's cross-thread round files, one path a line: each <session>.round.json whose session
     # is one of execution trial-B's (contract.jq's session_name), in any task attempt of it.
@@ -265,37 +388,52 @@ if [ -n "$records" ]; then
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
         original="$(record_at "$scratch/tree.git" "$base" "$record")"
-        local_ctx thread --json --record "$record" >"$scratch/own-keys.json"
+        jq -sc --arg record "$record" 'map(select(.record==$record))|first|.answer' "$scratch/record-threads.jsonl" >"$scratch/own-keys.json"
         after_b="$(record_at "$scratch/tree.git" "$head_b" "$record")"
         after_c="$(record_at "$scratch/tree.git" "$head_c" "$record")"
         after_w="$original"
         [ -z "$c3" ] || after_w="$(record_at "$scratch/w-tree.git" "$w_head" "$record")"
-        old_pointers="$(printf '%s' "$original" | record_pointers)"
-        added="$(printf '%s' "$after_b" | record_pointers | jq -c --argjson old "$old_pointers" '.-$old')"
-        own=n
+        old_pointers="$(printf '%s' "$original" | jq -c '.cites')"
+        added="$(printf '%s' "$after_b" | jq -c --argjson old "$old_pointers" '.cites-$old')"
+        own=n unread=
         printf '%s' "$added" | jq -r '.[]' >"$scratch/added-pointers"
         while IFS= read -r pointer; do
-            keys="$(ctx thread --json "$pointer")"
+            # A citation `ctx thread` refuses (an unregistered pointer, say) leaves the reading
+            # unknown rather than stopping the trial after its runs, before its results.
+            if ! keys="$(ctx thread --json "$pointer")"; then
+                printf 'thread-trial: %s cites %s, which ctx thread refused, so whether it cites its own thread is unknown: %s\n' \
+                    "$record" "$pointer" "$keys" >&2
+                unread=1
+                continue
+            fi
             if printf '%s' "$keys" | jq -e --slurpfile own "$scratch/own-keys.json" 'any(.data.threads[];.thread_key|IN($own[0].data.threads[].thread_key))' >/dev/null; then own=y; fi
             printf '%s\n' "$b_rounds" | while IFS= read -r round_file; do
                 [ -n "$round_file" ] || continue
                 if jq -e --arg record "$record" --arg pointer "$pointer" 'any(.notes[];.record==$record and .pointer==$pointer)' "$round_file" >/dev/null; then echo y; fi
             done | grep -q y && own=y
         done <"$scratch/added-pointers"
+        [ "$own" = y ] || [ -z "$unread" ] || own='?'
         changed_b=n changed_c=n
         git --git-dir="$scratch/tree.git" diff --quiet "$base" "$head_b" -- "$record" || changed_b=y
         git --git-dir="$scratch/tree.git" diff --quiet "$head_b" "$head_c" -- "$record" || changed_c=y
         jq -nr --arg path "$record" --argjson base "$original" --argjson w "$after_w" --argjson b "$after_b" --argjson c "$after_c" \
-            --arg cb "$changed_b" --arg cc "$changed_c" --arg own "$own" '[$path,($base.status//""),($w.status//""),($b.status//""),($c.status//""),$cb,$cc,$own]|@tsv' >>"$out/records.tsv"
+            --arg cb "$changed_b" --arg cc "$changed_c" --arg own "$own" '[$path,($base.frontmatter.status//""),($w.frontmatter.status//""),($b.frontmatter.status//""),($c.frontmatter.status//""),$cb,$cc,$own]|@tsv' >>"$scratch/records.tsv"
     done <"$records"
 fi
+mv "$scratch/records.tsv" "$out/records.tsv"
+print_block records.tsv
+cp -R "$scratch/runner-data/agent-sessions" "$out/sessions"
 
+# The windows the projection counts: each dated from --project-from up to --project-to, for the
+# daily inflow, and each after the marker, for the backlog. No other window's delta is read.
 : >"$scratch/windows.jsonl"
 marker="$(if [ -f "$data/marker.json" ]; then jq -er '.window//""' "$data/marker.json"; fi)"
 for dir in "$data"/windows/*; do
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/records.jsonl" ] || continue
     window="${dir##*/}"
     date="$(window_date "$window")" || fail "cannot date window $window"
+    awk -v date="$date" -v from="$project_from" -v to="$project_to" -v window="$window" -v marker="$marker" \
+        'BEGIN { exit !((date >= from && date < to) || window > marker) }' || continue
     ctx --json delta --window "$window" --threads | jq -ce --arg window "$window" --arg date "$date" '
         .data
         | (reduce .threads[] as $thread ({};reduce $thread.new_pointers[] as $pointer (.;.[$pointer]=$thread.thread_key))) as $keys
@@ -310,17 +448,14 @@ jq -sn --slurpfile summary "$out/summary.json" --slurpfile windows "$scratch/win
     | ([$daily[].threads]|if length>0 then add/length else null end) as $mean
     | [$windows[]|select(.window>$marker)|.pairs[].thread_key] as $backlog
     | ([range(0;$backlog|length;500) as $i|$backlog[$i:$i+500]|unique|length]|add//0) as $pairs
-    | $summary[0].runs as $r | (if $r.A.threads>0 and $r.A.cost!=null then $r.A.cost/$r.A.threads else null end) as $cost
+    | $summary[0].runs as $r | (if $r.A.threads>0 and $r.A.worker_cost!=null then $r.A.worker_cost/$r.A.threads else null end) as $cost
     | (if $r.B.wall_seconds>0 then $r.B.done/($r.B.wall_seconds/3600) else null end) as $throughput
     | (if $mean==null then null else $mean/24 end) as $inflow
-    | {per_day:$daily,backlog_pairs:$pairs,cost_per_thread:$cost,cost_per_day:(if $cost==null or $mean==null then null else $cost*$mean end),
+    | $summary[0].cross_cost_per_thread as $cross
+    | {per_day:$daily,backlog_pairs:$pairs,cost_per_thread:$cost,
+        cost_per_day:(if $cost==null or $cross==null or $mean==null then null else ($cost+$cross)*$mean end),
         throughput_threads_per_hour:$throughput,inflow_threads_per_hour:$inflow,drain_hours:(if $throughput==null or $inflow==null or $throughput<=$inflow then null else $pairs/($throughput-$inflow) end)}' >"$out/projection.json"
-cp -R "$scratch/runner-data/agent-sessions" "$out/sessions"
-for file in summary.json projection.json records.tsv report-A.tsv report-B.tsv; do
-    printf 'thread-trial: begin %s\n' "$file"
-    cat "$out/$file"
-    printf 'thread-trial: end %s\n' "$file"
-done
+print_block projection.json
 cleanup
 trap - EXIT
 exit "$trial_status"

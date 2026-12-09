@@ -604,6 +604,42 @@ fn record_show_json_exposes_parsed_frontmatter_without_changing_text() -> Result
     Ok(())
 }
 
+/// `ctx record show --json` names in `data.cites` every pointer the record cites, read as ctx
+/// reads citations everywhere: anywhere in its text, the body included, and a Slack permalink as
+/// the message it links. A record that cites nothing gives `[]`, and the text form is unchanged.
+#[test]
+fn record_show_json_lists_every_pointer_the_record_cites() -> Result<()> {
+    let tree = fixture_tree()?;
+    let cited = "---\ntype: decision\nstatus: open\ntitle: Cited decision\n---\nAgreed in \
+                 slack:C0EXAMPLE01/1700000000.000001 and in \
+                 https://acme.slack.com/archives/C0EXAMPLE02/p1700000000000002 too.\n";
+    std::fs::write(tree.join("decisions/cited.md"), cited)?;
+    let shown = ctx_output(&tree, &["--json", "record", "show", "decisions/cited.md"]);
+    let none = ctx_output(&tree, &["--json", "record", "show", "decisions/open.md"]);
+    let plain = ctx_output(&tree, &["record", "show", "decisions/cited.md"]);
+    remove_scratch(&tree)?;
+    let (shown, none, plain) = (shown?, none?, plain?);
+    for output in [&shown, &none, &plain] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(
+        shown.pointer("/data/cites"),
+        Some(&serde_json::json!([
+            "slack:C0EXAMPLE01/1700000000.000001",
+            "slack:C0EXAMPLE02/1700000000.000002"
+        ]))
+    );
+    let none: Value = serde_json::from_slice(&none.stdout)?;
+    assert_eq!(none.pointer("/data/cites"), Some(&serde_json::json!([])));
+    assert_eq!(String::from_utf8(plain.stdout)?, cited);
+    Ok(())
+}
+
 /// A path that names no record of the tree is an error, never empty text: a cycle that read
 /// nothing must not take it for an empty record.
 #[test]

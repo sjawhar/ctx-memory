@@ -15,3 +15,4 @@ mod thread_fixtures;
 mod thread_notes;
 mod threads;
 mod trial;
+mod trial_stores;

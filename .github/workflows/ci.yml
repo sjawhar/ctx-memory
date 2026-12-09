@@ -51,11 +51,15 @@ jobs:
           tar -xzf "$RUNNER_TEMP/omp.tar.gz" -C "$RUNNER_TEMP/omp" --strip-components=2 --no-same-owner
           CTX_TEST_OMP="$RUNNER_TEMP/omp/omp" cargo test --test agent_cycle -- --ignored --skip as_root
       # run-cycle.sh checks, as ctx-agent, that the session can read every window after the
-      # marker. Only a real second user makes that check the kernel's, so this test runs as root,
-      # which makes ctx-agent and hands the session to it; the plain run above skips it
+      # marker, and thread-trial.sh hands every runner it starts a data directory of its own.
+      # Only a real second user makes those checks the kernel's, so these tests run as root,
+      # which makes ctx-agent and hands the session to it; the plain run above skips them
       # (#[ignore]). sudo drops CI=true, so the runner names this machine a throwaway one itself.
+      # The trial's windows control runs the S1 release's runner, v0.4.5's, as the trial image
+      # does, so the test reads it from that tag, which the shallow checkout lacks.
       - name: agent cycle as root, with a real second user
         run: |
+          git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E env CTX_TEST_THROWAWAY_MACHINE=1 $PWD/scripts/test-runner" \
             cargo test --test agent_cycle -- --ignored as_root
       # The starter tree is what a new tree is copied from, so it must pass both checks its own
