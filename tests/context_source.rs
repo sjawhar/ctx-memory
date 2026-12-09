@@ -324,6 +324,33 @@ fn a_failed_context_source_that_wrote_no_stderr_relays_nothing() -> Result<()> {
     Ok(())
 }
 
+/// A program that fails after a long stderr, a stack dump of many goroutines say, still has its
+/// last line relayed: the server keeps the end of what the program wrote there, not the start,
+/// and a stderr past that size is no reason to call the program one that could not be run.
+#[test]
+fn a_failed_context_source_with_a_long_stderr_relays_its_last_line() -> Result<()> {
+    let (reply, log, program) = failed_read(
+        "context-long-stderr",
+        "head -c 65536 /dev/zero | tr '\\0' x >&2; printf '\\ntracker: panic in the search\\n' >&2; exit 3",
+        "",
+    )?;
+    assert_eq!(
+        reply.text("unavailable")?,
+        "the context source exited with status 3",
+        "{}",
+        reply.body
+    );
+    let lines = relayed(&log);
+    assert_eq!(lines.len(), 1, "{log}");
+    let line = lines.first().copied().unwrap_or_default();
+    assert!(
+        line.contains(&program)
+            && line.ends_with(&format!("{RELAYED}tracker: panic in the search")),
+        "{line}"
+    );
+    Ok(())
+}
+
 /// A program stopped by a signal, or stopped at its time limit, has its last line on standard
 /// error relayed too, with how it ended: the time limit's line is often the only clue to what
 /// the program was waiting on.

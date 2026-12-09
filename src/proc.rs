@@ -212,11 +212,23 @@ fn poll_until_ready(
     }
 }
 
-/// Reads `pipe` to its end, or fails once the deadline passes or it has held more than `limit`
-/// bytes. A failure drops the pipe, so a writer that goes on writing gets `EPIPE` rather than
-/// filling this process's memory. What it read comes back beside how the read ended, also when
-/// it failed, so a run stopped at its deadline still shows what the program wrote before then.
-fn read_pipe_until<R>(mut pipe: R, deadline: Instant, limit: usize) -> PipeRead
+/// What a reader does with a stream that runs past its limit.
+#[derive(Clone, Copy)]
+enum Past {
+    /// Fail, and drop the pipe: a standard output past its limit is no answer to read.
+    Fail,
+    /// Keep reading, and keep only the last `limit` bytes: the end of a standard error is where
+    /// a failing program says why.
+    KeepEnd,
+}
+
+/// Reads `pipe` to its end, or fails once the deadline passes or, for [`Past::Fail`], once it
+/// has held more than `limit` bytes; [`Past::KeepEnd`] keeps reading and holds only the last
+/// `limit` bytes. A failure drops the pipe, so a writer that goes on writing gets `EPIPE` rather
+/// than filling this process's memory. What it read comes back beside how the read ended, also
+/// when it failed, so a run stopped at its deadline still shows what the program wrote before
+/// then.
+fn read_pipe_until<R>(mut pipe: R, deadline: Instant, limit: usize, past: Past) -> PipeRead
 where
     R: Read + AsRawFd,
 {
@@ -241,8 +253,14 @@ where
             return (buffer, Err(error));
         };
         if buffer.len().saturating_add(bytes.len()) > limit {
-            let error = std::io::Error::other(format!("output exceeds {limit} bytes"));
-            return (buffer, Err(error));
+            if let Past::Fail = past {
+                let error = std::io::Error::other(format!("output exceeds {limit} bytes"));
+                return (buffer, Err(error));
+            }
+            buffer.extend_from_slice(bytes);
+            let excess = buffer.len().saturating_sub(limit);
+            buffer.drain(..excess);
+            continue;
         }
         buffer.extend_from_slice(bytes);
     }
@@ -417,14 +435,16 @@ pub fn run_command(
 }
 
 /// Run a prepared command as [`run_command`] does, reading at most `stdout_limit` bytes of its
-/// standard output and `stderr_limit` of its standard error. A stream past its limit is an
-/// error naming the limit: the pipe is closed, so the program stops on its next write or
-/// runs into the deadline.
+/// standard output and keeping the last `stderr_limit` bytes of its standard error. A standard
+/// output past its limit is an error naming the limit: the pipe is closed, so the program stops
+/// on its next write or runs into the deadline. A standard error past its limit is read to its
+/// end, and only its last `stderr_limit` bytes are kept, because the end is where a failing
+/// program says why.
 ///
 /// # Errors
 ///
 /// Returns an error when the program cannot start, stdin cannot be written, a pipe cannot be
-/// read or holds more than its limit, or the process group exceeds the deadline.
+/// read, standard output holds more than its limit, or the process group exceeds the deadline.
 pub fn run_command_limited(
     mut command: Command,
     program: &str,
@@ -468,8 +488,10 @@ pub fn run_command_limited(
     let started = Instant::now();
     let deadline =
         run_deadline(started, timeout).ok_or_else(|| anyhow!("{program}: timeout is too large"))?;
-    let stdout_reader = thread::spawn(move || read_pipe_until(stdout_pipe, deadline, stdout_limit));
-    let stderr_reader = thread::spawn(move || read_pipe_until(stderr_pipe, deadline, stderr_limit));
+    let stdout_reader =
+        thread::spawn(move || read_pipe_until(stdout_pipe, deadline, stdout_limit, Past::Fail));
+    let stderr_reader =
+        thread::spawn(move || read_pipe_until(stderr_pipe, deadline, stderr_limit, Past::KeepEnd));
     if !stdin.is_empty() {
         let stdin_pipe = child
             .stdin
@@ -592,6 +614,26 @@ mod tests {
             .downcast_ref::<TimedOut>()
             .ok_or_else(|| anyhow!("not a timeout: {error:#}"))?;
         assert_eq!(stopped.stderr(), "waiting on the tracker\n");
+        Ok(())
+    }
+
+    /// A standard error past its limit is no failure: the run keeps its last `stderr_limit`
+    /// bytes, where a failing program says why, and the program runs to its end.
+    #[test]
+    fn a_run_keeps_the_end_of_a_standard_error_past_its_limit() -> Result<()> {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "head -c 65536 /dev/zero | tr '\\0' x >&2; printf '\\nthe last line\\n' >&2; echo out; exit 3",
+        ]);
+        let output = run_command_limited(command, "sh", &[], Duration::from_secs(10), 1024, 64)?;
+        assert_eq!(output.code, Some(3));
+        assert_eq!(output.stdout, "out\n");
+        assert!(
+            output.stderr.len() <= 64 && output.stderr.ends_with("x\nthe last line\n"),
+            "{:?}",
+            output.stderr
+        );
         Ok(())
     }
 
