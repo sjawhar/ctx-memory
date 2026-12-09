@@ -94,6 +94,49 @@ fn threads_past_the_horizon_are_counted_in_a_warning() -> Result<()> {
     );
     Ok(())
 }
+
+/// A thread idle longer than `thread_poll_days` is never read again, so the index lets it go:
+/// a busy channel adds about 1,200 threads a day, and an index that kept every one would grow
+/// without end and be read and written whole on every run. An idle thread of a channel this
+/// run did not read goes too; a followed one stays.
+#[test]
+fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
+    let root = scratch("thread-prune")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let idle = slack_ts(end - Duration::days(40));
+    let followed = slack_ts(end - Duration::days(10));
+    let mut index = ThreadIndex::new();
+    index.insert(
+        "C0EXAMPLE01".to_owned(),
+        BTreeMap::from([
+            (idle.clone(), slack_ts(end - Duration::days(31))),
+            (followed.clone(), slack_ts(end - Duration::days(2))),
+        ]),
+    );
+    index.insert(
+        "C0EXAMPLE02".to_owned(),
+        BTreeMap::from([(idle, slack_ts(end - Duration::days(35)))]),
+    );
+    write_index(&root, &index)?;
+
+    let request = fetch_request(&root, end, vec!["C0EXAMPLE01".to_owned()], Vec::new());
+    let messages = fetch_messages(&request, &FakeSlackApi::default())?;
+    let kept = read_thread_index(&root.join("state"))?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(
+        warnings(&messages),
+        vec!["1 tracked thread(s) idle over 30 days not polled"]
+    );
+    assert_eq!(
+        kept,
+        ThreadIndex::from([(
+            "C0EXAMPLE01".to_owned(),
+            BTreeMap::from([(followed, slack_ts(end - Duration::days(2)))]),
+        )])
+    );
+    Ok(())
+}
 #[test]
 fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     let api = FakeSlackApi {
@@ -453,11 +496,12 @@ fn a_thread_index_write_keeps_what_another_fetch_added() -> Result<()> {
     let mut concurrent = ThreadIndex::new();
     update_thread_activity(&mut concurrent, "C0EXAMPLE01", &theirs, &theirs)?;
     update_thread_activity(&mut concurrent, "C0EXAMPLE01", &mine, &mine)?;
-    write_thread_index(&root, &concurrent)?;
+    let horizon = end - Duration::days(30);
+    write_thread_index(&root, &concurrent, horizon)?;
 
     let mut held = ThreadIndex::new();
     update_thread_activity(&mut held, "C0EXAMPLE01", &mine, &newer)?;
-    write_thread_index(&root, &held)?;
+    write_thread_index(&root, &held, horizon)?;
     let written = read_thread_index(&root)?;
     std::fs::remove_dir_all(&root)?;
 

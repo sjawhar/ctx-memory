@@ -392,7 +392,8 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
             message: warning,
         })?;
     }
-    write_thread_index(&request.state_dir, &thread_index)?;
+    let horizon = request.window_end - Duration::days(i64::from(config.thread_poll_days));
+    write_thread_index(&request.state_dir, &thread_index, horizon)?;
     for end in ends {
         sink(end)?;
     }
@@ -1014,13 +1015,19 @@ pub(super) fn read_thread_index(state_dir: &Path) -> Result<ThreadIndex> {
     }
 }
 
-/// Writes the index, keeping every thread the file already holds.
+/// Writes the index, keeping every thread the file already holds that is still followed: one
+/// whose last reply is at or after `horizon`. A thread idle longer is never read again, so
+/// keeping it would only grow the file every run reads and writes whole.
 ///
 /// The index lives beside the windows, which every machine fetching this tree shares, while
 /// the fetch lock stays on one machine (`crate::fetch::acquire_lock`), so another fetch can
 /// have added a thread since this one read the file. A thread is only ever added or moved
 /// forward here, so merging what is on disk hides nothing and loses no reply.
-pub(super) fn write_thread_index(state_dir: &Path, index: &ThreadIndex) -> Result<()> {
+pub(super) fn write_thread_index(
+    state_dir: &Path,
+    index: &ThreadIndex,
+    horizon: DateTime<Utc>,
+) -> Result<()> {
     let path = state_dir.join(THREAD_INDEX_FILE);
     let mut merged = read_thread_index(state_dir)?;
     for (channel, threads) in index {
@@ -1028,7 +1035,22 @@ pub(super) fn write_thread_index(state_dir: &Path, index: &ThreadIndex) -> Resul
             update_thread_activity(&mut merged, channel, parent, latest)?;
         }
     }
-    let text = serde_json::to_string(&merged)
+    let mut followed = ThreadIndex::new();
+    for (channel, threads) in merged {
+        let mut kept = BTreeMap::new();
+        for (parent, latest) in threads {
+            if slack_timestamp(&latest)
+                .with_context(|| format!("parsing tracked Slack thread {channel}/{parent}"))?
+                >= horizon
+            {
+                kept.insert(parent, latest);
+            }
+        }
+        if !kept.is_empty() {
+            followed.insert(channel, kept);
+        }
+    }
+    let text = serde_json::to_string(&followed)
         .with_context(|| format!("serializing {}", path.display()))?;
     write_replace(&path, text.as_bytes())
 }
