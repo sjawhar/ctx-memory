@@ -597,6 +597,17 @@ pub(super) fn ctx_fetch_with(
     settings: &str,
     arguments: &[&str],
 ) -> Result<Output> {
+    ctx_fetch_until(api, root, settings, FETCH_WINDOW_END, arguments)
+}
+
+/// [`ctx_fetch_with`], for the window that ends at `window_end`.
+pub(super) fn ctx_fetch_until(
+    api: SocketAddr,
+    root: &Path,
+    settings: &str,
+    window_end: &str,
+    arguments: &[&str],
+) -> Result<Output> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree).with_context(|| format!("creating {}", tree.display()))?;
     std::fs::write(
@@ -613,7 +624,7 @@ pub(super) fn ctx_fetch_with(
         .arg("--json")
         .arg("--memory")
         .arg(&tree)
-        .args(["fetch", "--window-end", FETCH_WINDOW_END])
+        .args(["fetch", "--window-end", window_end])
         .args(arguments)
         .env("CTX_STATE_DIR", root.join("state"))
         .env("CTX_DATA_DIR", root.join("data"))

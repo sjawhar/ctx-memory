@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::api::github::{api_base, GithubClient, PageKind, Repo, RepositoryRead};
+use crate::api::github::{api_base, GithubClient, Repo, RepositoryRead};
 use crate::credentials;
 
 use super::collect::{Governor, Reader};
@@ -248,46 +248,45 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
     let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     let mut reader = Reader::new(api, installation, &mut governor);
     let person = rule.people.person();
-    let mut numbers = BTreeSet::new();
-    let mut url = Some(format!(
-        "{}/repos/{}/{}/pulls?state=open&per_page=100",
+    // GitHub pages the listing by page number, so one that closes on a page already read moves
+    // every later pull request up a place: oldest first and read from the last page down, every
+    // pull request still open is read ([`Reader::backward`]).
+    let first = format!(
+        "{}/repos/{}/{}/pulls?state=open&sort=created&direction=asc&per_page=100",
         api_base(),
         repo.owner,
         repo.name
-    ));
-    while let Some(current) = url {
-        let page = match reader.page(&current, 0, true)? {
-            Ok(page) if page.kind == PageKind::Missing => {
-                let gap = Unread::new(Some(&stream), UnreadReason::UnreadableRepository, None);
-                let warning = gap.warning(
-                    "; GitHub answers its pull requests listing 404 Not Found, so no open request is read",
-                );
-                return Ok(OpenRequests::Unread { gap, warning });
-            }
-            Ok(page) => page,
-            Err(stop) => {
-                let reason = Wait::from(stop)
-                    .unread()
-                    .context("a stopped read names the facts it leaves unread")?;
-                let gap = Unread::new(Some(&stream), reason, None);
-                let warning = gap.warning("; its open pull requests were not all listed");
-                return Ok(OpenRequests::Unread { gap, warning });
-            }
-        };
-        for pull in &page.items {
-            let asks_person = pull
-                .get("requested_reviewers")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|reviewer| reviewer.get("login").and_then(Value::as_str))
-                .any(|login| login.trim().eq_ignore_ascii_case(person));
-            if let (true, Some(number)) = (asks_person, pull.get("number").and_then(Value::as_u64))
-            {
-                numbers.insert(number);
-            }
+    );
+    let pulls = match reader.backward_unless_missing(first)? {
+        None => {
+            let gap = Unread::new(Some(&stream), UnreadReason::UnreadableRepository, None);
+            let warning = gap.warning(
+                "; GitHub answers its pull requests listing 404 Not Found, so no open request is read",
+            );
+            return Ok(OpenRequests::Unread { gap, warning });
         }
-        url = page.next;
+        Some((_, Some(stop))) => {
+            let reason = Wait::from(stop)
+                .unread()
+                .context("a stopped read names the facts it leaves unread")?;
+            let gap = Unread::new(Some(&stream), reason, None);
+            let warning = gap.warning("; its open pull requests were not all listed");
+            return Ok(OpenRequests::Unread { gap, warning });
+        }
+        Some((pulls, None)) => pulls,
+    };
+    let mut numbers = BTreeSet::new();
+    for pull in &pulls {
+        let asks_person = pull
+            .get("requested_reviewers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|reviewer| reviewer.get("login").and_then(Value::as_str))
+            .any(|login| login.trim().eq_ignore_ascii_case(person));
+        if let (true, Some(number)) = (asks_person, pull.get("number").and_then(Value::as_u64)) {
+            numbers.insert(number);
+        }
     }
     Ok(OpenRequests::Found { stream, numbers })
 }

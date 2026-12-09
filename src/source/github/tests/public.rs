@@ -1,7 +1,10 @@
 //! The `public_repositories` key: each repository it names that no installation lists is read
 //! once, with the first installation's token, as an installed one is; one that GitHub does not
-//! show that token is counted unread, and one it does not answer is read by the next fetch.
+//! show that token is counted unread, and one it does not answer is read by the next fetch. And
+//! the seed of a repository's open review requests, which lists its open pull requests oldest
+//! first and from the last page down, so a pull request that closes mid-listing hides none.
 
+use super::super::public::{open_requests_with_api, OpenRequests};
 use super::super::seed_watch;
 use super::fixtures::*;
 use super::requests::{tasks, watch_file, PERSON};
@@ -314,5 +317,95 @@ fn a_public_repository_the_deployment_excludes_by_id_is_withheld() -> Result<()>
             stream_id(&upstream())
         )]
     );
+    Ok(())
+}
+
+/// The first page of the public repository's open pull requests, oldest first.
+fn open_pulls_url() -> String {
+    format!(
+        "{}/repos/{UPSTREAM}/pulls?state=open&sort=created&direction=asc&per_page=100",
+        api_base()
+    )
+}
+
+/// An open pull request whose pending review request names the person.
+fn open_pull(number: u64) -> Value {
+    json!({"id": 70_000 + number, "number": number, "state": "open",
+        "requested_reviewers": [{"login": PERSON, "type": "User"}], "requested_teams": []})
+}
+
+/// What the seed found, or the facts it left unread, of the public repository.
+fn seeded(fake: &FakeGithub) -> Result<OpenRequests> {
+    open_requests_with_api(
+        &listing(&[UPSTREAM], true)?,
+        &[1],
+        &Excluded::default(),
+        UPSTREAM,
+        fake,
+    )
+}
+
+/// GitHub lists open pull requests by page number. When one on a page already read closes
+/// before the next page is read, each later one moves up a place, and the first of the next page
+/// lands on the page already read. The seed asks for the oldest first and reads page 1, then the
+/// last page down to page 2, then page 1 again, so every request still open is read: here #3,
+/// which moved onto page 1 after #1 closed.
+#[test]
+fn seed_open_requests_lists_oldest_first_from_the_last_page_down() -> Result<()> {
+    let first = open_pulls_url();
+    let second = format!("{first}&page=2");
+    let numbered = |items: Vec<Value>| Page {
+        items,
+        next: Some(second.clone()),
+        last: Some(second.clone()),
+        ..Page::default()
+    };
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    fake.queued.borrow_mut().insert(
+        first.clone(),
+        vec![
+            numbered(vec![open_pull(1), open_pull(2)]),
+            numbered(vec![open_pull(2), open_pull(3)]),
+        ],
+    );
+    fake.page(&second, page(vec![open_pull(4)]));
+
+    let OpenRequests::Found { stream, numbers } = seeded(&fake)? else {
+        anyhow::bail!("the seed left the requests unread");
+    };
+    assert_eq!(stream, "github:example-upstream/tasks");
+    assert_eq!(numbers, BTreeSet::from([1, 2, 3, 4]));
+    let listed = fake
+        .get_log
+        .borrow()
+        .iter()
+        .filter(|url| url.contains("/pulls?"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(listed, vec![first.clone(), second, first]);
+    Ok(())
+}
+
+/// A pull requests listing GitHub answers `404` leaves the repository's requests unread as
+/// `unreadable-repository`, and seeds nothing.
+#[test]
+fn seed_open_requests_of_a_listing_that_answers_404_is_unreadable() -> Result<()> {
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    fake.page(
+        &open_pulls_url(),
+        Page {
+            kind: PageKind::Missing,
+            ..Page::default()
+        },
+    );
+
+    let OpenRequests::Unread { gap, warning } = seeded(&fake)? else {
+        anyhow::bail!("the seed found requests in a listing GitHub answered 404");
+    };
+    assert_eq!(
+        Event::FactsUnread(gap).line(),
+        r#"{"event":"facts-unread","stream":"github:example-upstream/tasks","reason":"unreadable-repository","count":null,"retryable":false}"#
+    );
+    assert!(warning.contains("404"), "{warning}");
     Ok(())
 }

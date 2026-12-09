@@ -88,6 +88,9 @@ pub(super) struct FakeGithub {
     pub(super) public_reads: RefCell<Vec<(u64, String)>>,
     /// Each page read, with the installation whose token read it.
     pub(super) reads: RefCell<Vec<(u64, String)>>,
+    /// Answers GitHub gives one URL in turn, as a listing that changes between two reads: each
+    /// read takes the next, and the last one repeats. A URL here is not looked up in `pages`.
+    pub(super) queued: RefCell<BTreeMap<String, Vec<Page>>>,
 }
 
 impl FakeGithub {
@@ -238,6 +241,14 @@ impl GithubApi for FakeGithub {
         }
         if let Some(failure) = self.failures.borrow().get(url) {
             return Err(anyhow!("{failure}"));
+        }
+        if let Some(answers) = self.queued.borrow_mut().get_mut(url) {
+            if answers.len() > 1 {
+                return Ok(answers.remove(0));
+            }
+            if let Some(last) = answers.first() {
+                return Ok(last.clone());
+            }
         }
         if let Some(page) = self.pages.borrow().get(url) {
             return Ok(page.clone());

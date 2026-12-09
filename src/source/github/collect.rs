@@ -790,10 +790,32 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     /// after the run began, so after its window end, and the next run, which lists from the time
     /// it stores, reads it. Each item comes back once, the copy changed last, in id order.
     fn backward(&mut self, first: String) -> Result<(Vec<Value>, Option<Stop>)> {
-        let opening = match self.page(&first, 0, false)? {
-            Ok(page) => page,
-            Err(stop) => return Ok((Vec::new(), Some(stop))),
-        };
+        match self.page(&first, 0, false)? {
+            Ok(opening) => self.backward_after(first, opening),
+            Err(stop) => Ok((Vec::new(), Some(stop))),
+        }
+    }
+
+    /// [`Reader::backward`], for a listing whose first page may answer `404`, which comes back
+    /// as `None`.
+    pub(super) fn backward_unless_missing(
+        &mut self,
+        first: String,
+    ) -> Result<Option<(Vec<Value>, Option<Stop>)>> {
+        match self.page(&first, 0, true)? {
+            Ok(opening) if opening.kind == PageKind::Missing => Ok(None),
+            Ok(opening) => self.backward_after(first, opening).map(Some),
+            Err(stop) => Ok(Some((Vec::new(), Some(stop)))),
+        }
+    }
+
+    /// The rest of a listing read backward ([`Reader::backward`]) once its page 1, `opening`, is
+    /// read.
+    fn backward_after(
+        &mut self,
+        first: String,
+        opening: Page,
+    ) -> Result<(Vec<Value>, Option<Stop>)> {
         let mut items = opening.items;
         if opening.next.is_none() {
             return Ok((items, None));

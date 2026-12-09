@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Value};
 
-use super::fixtures::{ctx_fetch_with, fetched_window, scratch};
+use super::fixtures::{ctx_fetch_until, ctx_fetch_with, fetched_window, scratch};
 use crate::support;
 use crate::support::fake_http::{Recorded, Response};
 
@@ -40,6 +40,8 @@ fn ruled(extra: &str) -> String {
 struct Github {
     /// The answer to each path, its status and body; any other path answers `404`.
     rest: BTreeMap<String, (u16, Value)>,
+    /// Response headers beside the answer to a path, such as a rate limit's.
+    headers: BTreeMap<String, Vec<(String, String)>>,
     /// What the GraphQL API answers of each item (`owner/name#n`) to a fact query.
     items: BTreeMap<String, Value>,
     /// What it answers of each pull request's head (`owner/name#n`).
@@ -116,10 +118,15 @@ impl Github {
         if request.path == "/graphql" {
             return Response::json(200, self.facts(&request.body).to_string());
         }
-        self.rest.get(&request.path).map_or_else(
+        let answer = self.rest.get(&request.path).map_or_else(
             || Response::json(404, json!({"message": "Not Found"}).to_string()),
             |(status, body)| Response::json(*status, body.to_string()),
-        )
+        );
+        self.headers
+            .get(&request.path)
+            .into_iter()
+            .flatten()
+            .fold(answer, |answer, (name, value)| answer.header(name, value))
     }
 
     /// The answer to a fact query: each asked item this GitHub knows, under its alias.
@@ -667,5 +674,83 @@ fn seed_open_requests_refuses_a_repository_the_source_does_not_read() -> Result<
     assert!(!output.status.success(), "{}", printed(&output));
     assert!(printed(&output).contains(PUBLIC), "{}", printed(&output));
     assert_eq!(asked_of(&served, &format!("/repos/{PUBLIC}"))?, Vec::new());
+    Ok(())
+}
+
+/// GitHub refusing `GET /repos/<name>` to protect its rate limit (`403` with no request left)
+/// says nothing about the repository: its items are unread this run (`unread-repository-listing`),
+/// and the state and watch list of its stream wait for the next fetch. A `403` read as a refusal
+/// of the repository would forget both.
+#[test]
+fn a_rate_limited_public_read_keeps_the_repositorys_state_and_watch_list() -> Result<()> {
+    let mut github = Github::new();
+    github.rest(
+        &format!("/repos/{PUBLIC}"),
+        200,
+        public_repository(PUBLIC, 2002),
+    );
+    github.rest(&format!("/repos/{PUBLIC}/issues"), 200, json!([]));
+    let (api, served) = github.serve()?;
+    let root = scratch("public-rate-limited")?;
+    let settings = ruled(&format!("public_repositories = [\"{PUBLIC}\"]\n"));
+    let outcome = (|| {
+        let first = ctx_fetch_with(api, &root, &settings, &[])?;
+        assert!(first.status.success(), "{}", printed(&first));
+        let state = root.join("data/sources/github/state.json");
+        let stream = format!("\"github:{PUBLIC}\"");
+        let before = std::fs::read_to_string(&state)?;
+        assert!(before.contains(&stream), "{before}");
+
+        {
+            let mut github = served
+                .lock()
+                .map_err(|_| anyhow!("the emulated GitHub was poisoned"))?;
+            github.rest(
+                &format!("/repos/{PUBLIC}"),
+                403,
+                json!({"message": "API rate limit exceeded for installation."}),
+            );
+            github.headers.insert(
+                format!("/repos/{PUBLIC}"),
+                vec![
+                    ("x-ratelimit-remaining".to_owned(), "0".to_owned()),
+                    ("x-ratelimit-resource".to_owned(), "core".to_owned()),
+                ],
+            );
+        }
+        let items = root.join("items.txt");
+        std::fs::write(&items, format!("github:{PUBLIC}#5\n"))?;
+        let items = items.display().to_string();
+        let second = ctx_fetch_until(
+            api,
+            &root,
+            &settings,
+            "2026-10-27T00:15:00Z",
+            &["--watch-items", &items],
+        )?;
+        let after = std::fs::read_to_string(&state)?;
+        Ok::<_, anyhow::Error>((second, stream, after, watched(&root)?))
+    })();
+    std::fs::remove_dir_all(&root)?;
+    let (second, stream, after, watched) = outcome?;
+
+    assert!(second.status.success(), "{}", printed(&second));
+    assert!(
+        stderr(&second).contains(&format!(
+            r#"{{"event":"facts-unread","stream":"github:{PUBLIC}","reason":"unread-repository-listing","count":null,"retryable":false}}"#
+        )),
+        "{}",
+        printed(&second)
+    );
+    assert!(
+        !stderr(&second).contains("unreadable-repository"),
+        "{}",
+        printed(&second)
+    );
+    assert!(
+        after.contains(&stream),
+        "the stream's state is kept: {after}"
+    );
+    assert_eq!(watched.get(&format!("github:{PUBLIC}")), Some(&vec![5]));
     Ok(())
 }
