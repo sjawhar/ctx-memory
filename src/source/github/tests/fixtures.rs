@@ -9,7 +9,9 @@ pub(super) use anyhow::{anyhow, Context as _, Result};
 pub(super) use chrono::{DateTime, Utc};
 pub(super) use serde_json::{json, Value};
 
-pub(super) use crate::api::github::{api_base, Listing, Page, PageKind, Repo, Unauthorized};
+pub(super) use crate::api::github::{
+    api_base, Listing, Page, PageKind, Repo, RepositoryRead, Unauthorized,
+};
 pub(super) use crate::pointer::Schemes;
 
 pub(super) use super::super::super::{
@@ -79,6 +81,16 @@ pub(super) struct FakeGithub {
     pub(super) readiness_limited: bool,
     /// Every line the source logged, oldest first.
     pub(super) logged: RefCell<Vec<Event>>,
+    /// What GitHub answers to `GET /repos/<owner>/<name>` for each repository no installation
+    /// lists (`owner/name`): a status and a body. A repository with no entry answers `404`.
+    pub(super) public: BTreeMap<String, (u16, Value)>,
+    /// Each read of a repository by its name, with the installation whose token read it.
+    pub(super) public_reads: RefCell<Vec<(u64, String)>>,
+    /// Each page read, with the installation whose token read it.
+    pub(super) reads: RefCell<Vec<(u64, String)>>,
+    /// Answers GitHub gives one URL in turn, as a listing that changes between two reads: each
+    /// read takes the next, and the last one repeats. A URL here is not looked up in `pages`.
+    pub(super) queued: RefCell<BTreeMap<String, Vec<Page>>>,
 }
 
 impl FakeGithub {
@@ -201,8 +213,9 @@ impl GithubApi for FakeGithub {
         }))
     }
 
-    fn get(&self, _installation: u64, url: &str) -> Result<Page> {
+    fn get(&self, installation: u64, url: &str) -> Result<Page> {
         self.get_log.borrow_mut().push(url.to_owned());
+        self.reads.borrow_mut().push((installation, url.to_owned()));
         if let Some(left) = self
             .no_answer
             .borrow_mut()
@@ -229,6 +242,14 @@ impl GithubApi for FakeGithub {
         if let Some(failure) = self.failures.borrow().get(url) {
             return Err(anyhow!("{failure}"));
         }
+        if let Some(answers) = self.queued.borrow_mut().get_mut(url) {
+            if answers.len() > 1 {
+                return Ok(answers.remove(0));
+            }
+            if let Some(last) = answers.first() {
+                return Ok(last.clone());
+            }
+        }
         if let Some(page) = self.pages.borrow().get(url) {
             return Ok(page.clone());
         }
@@ -241,6 +262,36 @@ impl GithubApi for FakeGithub {
             });
         }
         Err(anyhow!("no fake page for {url}"))
+    }
+
+    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
+        let full_name = format!("{owner}/{name}");
+        self.public_reads
+            .borrow_mut()
+            .push((installation, full_name.clone()));
+        let Some((status, body)) = self.public.get(&full_name) else {
+            return Ok(RepositoryRead::Refused(reqwest::StatusCode::NOT_FOUND));
+        };
+        Ok(match status {
+            200 => {
+                let answered = body
+                    .get("full_name")
+                    .and_then(Value::as_str)
+                    .and_then(|full| full.split_once('/'))
+                    .context("the fake answer names the repository")?;
+                RepositoryRead::Found {
+                    repo: Repo {
+                        id: body.get("id").and_then(Value::as_u64).context("an id")?,
+                        owner: answered.0.to_owned(),
+                        name: answered.1.to_owned(),
+                        default_branch: "main".to_owned(),
+                    },
+                    private: body.get("private").and_then(Value::as_bool) == Some(true),
+                }
+            }
+            403 | 404 => RepositoryRead::Refused(reqwest::StatusCode::from_u16(*status)?),
+            _ => RepositoryRead::Unanswered(format!("GitHub answered {status}")),
+        })
     }
 
     fn graphql(&self, _installation: u64, request: &Value) -> Result<Value> {
@@ -387,6 +438,7 @@ pub(super) fn config(installations: Vec<u64>, budget: u32, floor: u32) -> Github
         person_login: None,
         agent_logins: Vec::new(),
         facts_query_budget: 60,
+        public_repositories: Vec::new(),
     }
 }
 

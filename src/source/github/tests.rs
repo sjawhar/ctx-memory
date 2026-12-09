@@ -4,6 +4,7 @@ mod collect;
 mod cursor_state;
 mod excluded;
 mod fixtures;
+mod public;
 mod pulls;
 mod records;
 mod request_log;

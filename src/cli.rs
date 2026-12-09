@@ -254,6 +254,12 @@ pub struct FetchArgs {
     /// fetch and the next read their review requests and assignments.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["replay", "watch_waiting"])]
     watch_items: Option<PathBuf>,
+    /// Before reading the sources, add each open pull request of the repository OWNER/NAME
+    /// whose pending review requests name the GitHub source's person to its watch list, so this
+    /// fetch reads their review facts, however long ago they last changed. The source must read
+    /// the repository: an installation lists it, or `public_repositories` names it.
+    #[arg(long, value_name = "OWNER/NAME", conflicts_with = "replay")]
+    seed_open_requests: Option<String>,
     /// Deliver again, as new messages in new windows, the messages a cohort file lists, one line
     /// each: the window that first delivered it, a tab, and its pointer, sorted by window, then
     /// pointer. Each run takes the next whole windows of the file, writes one window for each
@@ -1165,6 +1171,7 @@ fn run_fetch_command(run: &mut Run<'_, '_>, arguments: &FetchArgs) -> Result<Out
                 only: arguments.source.clone(),
                 watch_waiting: arguments.watch_waiting,
                 watch_items: arguments.watch_items.clone(),
+                seed_open_requests: arguments.seed_open_requests.clone(),
             },
         ),
     }
