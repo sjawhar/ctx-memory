@@ -78,10 +78,10 @@ impl Source for SlackSource {
                 let credential = load_credential()?;
                 let token = credential.access();
                 if let Some(api) = &self.api {
-                    let client = SlackClient::with_api(token, api);
+                    let client = SlackClient::with_api(token, api).for_live_resolve();
                     resolve_with_api(request, &config, &client, sink)
                 } else {
-                    let client = SlackClient::new(token);
+                    let client = SlackClient::new(token).for_live_resolve();
                     resolve_with_api(request, &config, &client, sink)
                 }
             }

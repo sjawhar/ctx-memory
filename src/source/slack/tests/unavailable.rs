@@ -52,7 +52,7 @@ fn discovered_fetch(request: FetchRequest, api: &FakeSlackApi) -> Result<SourceO
     let run = fetch_with_api(fetch, &config, &streams, api, &mut |message| {
         session.accept(message).map(|_| ())
     });
-    Ok(session.finish(run))
+    Ok(session.finish(run.map(|_| ())))
 }
 
 #[test]

@@ -8,11 +8,12 @@ use serde_json::json;
 use super::{withheld, ContentNet, Hit, NetLists};
 
 thread_local! {
-    /// The drop log lines this test thread wrote, beside standard error.
+    /// The log lines a source wrote on this test thread beside standard error: the content
+    /// net's drops, and the Slack source's calls.
     pub(in crate::source) static LOGGED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The drop log lines this test thread wrote since it last asked.
+/// The log lines a source wrote on this test thread since it last asked.
 pub(in crate::source) fn take_logged() -> Vec<String> {
     LOGGED.with(|logged| std::mem::take(&mut *logged.borrow_mut()))
 }

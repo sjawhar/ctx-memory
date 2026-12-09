@@ -59,8 +59,8 @@ pub struct FetchOutcome {
 /// of every stream that stored its messages.
 ///
 /// The fetch index ([`crate::fetch_index`]) is read from the share before the sources run and
-/// written back once the cursors moved. Its standard error names how the index was found and
-/// whether it was kept, and ends with how long each phase took.
+/// written back once the cursors moved. Its standard error names how the index was found, how
+/// long each source ran and whether the index was kept, and ends with how long each phase took.
 ///
 /// # Errors
 ///
@@ -102,6 +102,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let sourcing = Instant::now();
     for (spec, span) in reads {
         check_lease(lease.as_ref(), &format!("fetching {}", spec.id))?;
+        let running = Instant::now();
         let result = run_source(
             context,
             data,
@@ -111,6 +112,11 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
             &writer.schemes,
             &exclusion,
         )?;
+        eprintln!(
+            "ctx fetch: source {}: {:.1} s",
+            spec.id,
+            running.elapsed().as_secs_f64()
+        );
         collected.warnings.extend(span.warning(&spec.id, &result));
         collect_source_result(
             spec,

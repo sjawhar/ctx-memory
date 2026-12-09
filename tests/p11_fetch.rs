@@ -364,6 +364,65 @@ fn a_second_fetch_keeps_the_index_and_catches_up_nothing() -> Result<()> {
     Ok(())
 }
 
+/// Each source says how long it ran, in a line of its own once it ends and before the fetch's
+/// timing line, so the slow source of a slow run is read from the log rather than estimated.
+#[test]
+fn each_source_says_how_long_it_ran() -> Result<()> {
+    let root = scratch("source-timing")?;
+    let tree = root.join("tree");
+    fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+    fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n\n[[sources]]\nid = \"second\"\nkind = \"echo\"\nscheme = \"second\"\nstreams = [\"C0EXAMPLE02\"]\n",
+    )?;
+    let output = command(&tree, &root.join("state"))?
+        .env("ECHO_SLEEP", "1")
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()
+        .context("running ctx fetch")?;
+    remove_scratch(&root)?;
+    let lines = fetch_lines(&output);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let timed = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(at, line)| {
+            let (source, seconds) = line.strip_prefix("ctx fetch: source ")?.split_once(": ")?;
+            let seconds = seconds.strip_suffix(" s")?;
+            let (_, tenths) = seconds.split_once('.')?;
+            (tenths.len() == 1).then_some(())?;
+            Some((at, source.to_owned(), seconds.parse::<f64>().ok()?))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        timed
+            .iter()
+            .map(|(_, source, _)| source.as_str())
+            .collect::<Vec<_>>(),
+        ["echo", "second"],
+        "{lines:?}"
+    );
+    for (at, source, seconds) in &timed {
+        assert!(
+            *seconds >= 1.0,
+            "{source} slept a second but says {seconds} s"
+        );
+        assert!(
+            lines
+                .iter()
+                .position(|line| line.starts_with("ctx fetch: timing: "))
+                .is_some_and(|timing| *at < timing),
+            "{lines:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A kept index can lack a window: the write-back after it failed, or a run before it kept an
 /// older copy. The next fetch reads that window before its sources run, so a message the window
 /// delivered is not new when a source sends it again.

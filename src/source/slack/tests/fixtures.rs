@@ -3,7 +3,7 @@
 #[path = "../../../../tests/support/fake_http.rs"]
 pub(super) mod http;
 
-pub(super) use std::cell::RefCell;
+pub(super) use std::cell::{Cell, RefCell};
 pub(super) use std::collections::BTreeMap;
 pub(super) use std::io::{BufRead as _, BufReader, Write as _};
 pub(super) use std::net::TcpListener;
@@ -23,8 +23,8 @@ pub(super) use super::super::super::{
 pub(super) use super::super::auth::Authenticator;
 pub(super) use super::super::fetch::{
     discover_streams, fetch_with_api, flag, is_conversation_id, read_thread_index,
-    resolve_with_api, update_thread_activity, write_thread_index, SlackApi, ThreadIndex,
-    THREAD_INDEX_FILE,
+    resolve_with_api, update_thread_activity, write_thread_index, HistoryPage, SlackApi,
+    ThreadIndex, THREAD_INDEX_FILE,
 };
 pub(super) use super::super::records::{
     message_timestamp, record_from_message, served_text, slack_timestamp,
@@ -76,12 +76,25 @@ pub(super) fn fake_http_api(responses: Vec<String>) -> Result<RecordingApi> {
     Ok((format!("http://{address}"), requests, server))
 }
 
-#[derive(Default)]
+/// How many messages a page of the fake's history holds: Slack's largest, 999, unless a test
+/// sets fewer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PageSize(pub(super) usize);
+
+impl Default for PageSize {
+    fn default() -> Self {
+        Self(999)
+    }
+}
+
+#[derive(Clone, Default)]
 pub(super) struct FakeSlackApi {
     pub(super) channels: BTreeMap<String, Value>,
     /// Each channel's messages. `history` answers with those inside its inclusive
-    /// `oldest..=latest` range, as `conversations.history` does with `inclusive=true`.
+    /// `oldest..=latest` range, as `conversations.history` does with `inclusive=true`: newest
+    /// first, `history_page` to a page.
     pub(super) histories: BTreeMap<String, Vec<Value>>,
+    pub(super) history_page: PageSize,
     pub(super) replies_by_thread: BTreeMap<(String, String), Vec<Value>>,
     pub(super) users: BTreeMap<String, Option<Value>>,
     /// Users whose `users.info` call fails, with the Slack error it fails with.
@@ -104,6 +117,8 @@ pub(super) struct FakeSlackApi {
     pub(super) corrupt_index: Option<std::path::PathBuf>,
     /// Every history call the fetch made.
     pub(super) history_calls: RefCell<Vec<HistoryCall>>,
+    /// How many history pages the fetch read, over every call.
+    pub(super) history_pages: Cell<usize>,
 }
 
 /// One `history` call: the channel, and its `oldest` and `latest` bounds.
@@ -115,7 +130,8 @@ impl SlackApi for FakeSlackApi {
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>> {
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()> {
         self.history_calls
             .borrow_mut()
             .push((channel.to_owned(), oldest, latest));
@@ -132,10 +148,28 @@ impl SlackApi for FakeSlackApi {
         for message in self.histories.get(channel).into_iter().flatten() {
             let sent = slack_timestamp(message_timestamp(message)?)?;
             if sent >= oldest && sent <= latest {
-                found.push(message.clone());
+                found.push((sent, message.clone()));
             }
         }
-        Ok(found)
+        found.sort_by(|(left, _), (right, _)| right.cmp(left));
+        let PageSize(size) = self.history_page;
+        if size == 0 {
+            bail!("a page of Slack's history holds at least one message");
+        }
+        if found.is_empty() {
+            // Slack answers a range with no messages with one empty page.
+            self.history_pages.set(self.history_pages.get() + 1);
+            let _ = page(Vec::new())?;
+            return Ok(());
+        }
+        for chunk in found.chunks(size) {
+            self.history_pages.set(self.history_pages.get() + 1);
+            let messages = chunk.iter().map(|(_, message)| message.clone()).collect();
+            if page(messages)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {
@@ -215,8 +249,13 @@ pub(super) fn at(value: &str) -> Result<DateTime<Utc>> {
         .with_context(|| format!("parsing test timestamp {value}"))
 }
 
+/// `timestamp` as Slack writes a message's `ts`: seconds, and the microseconds after them.
 pub(super) fn slack_ts(timestamp: DateTime<Utc>) -> String {
-    format!("{}.000000", timestamp.timestamp())
+    format!(
+        "{}.{:06}",
+        timestamp.timestamp(),
+        timestamp.timestamp_subsec_micros()
+    )
 }
 
 pub(super) fn fetch_request(

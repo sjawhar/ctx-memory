@@ -161,8 +161,13 @@ fn source_run_applies_the_net(resolve: bool) -> Result<()> {
         if !resolve {
             assert_successful_window(&messages, "G0GROUPDM1")?;
         }
+        // A fetch also logs its Slack calls in the same log; a resolve does not.
+        let (calls, dropped): (Vec<_>, Vec<_>) = logged
+            .into_iter()
+            .partition(|line| line.starts_with("ctx fetch: source slack: calls "));
+        assert_eq!(calls.len(), usize::from(!resolve), "{calls:?}");
         assert_eq!(
-            logged,
+            dropped,
             [format!(
                 r#"{{"event":"withheld","reason":"private-term","pointer":"slack:G0GROUPDM1/{sent}"}}"#
             )]

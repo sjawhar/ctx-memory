@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, SubsecRound as _, Utc};
 use serde_json::Value;
 
-use crate::api::slack::{SlackClient, SlackFailure};
+use crate::api::slack::{MethodCalls, SlackClient, SlackFailure};
 use crate::atomic::write_replace;
 use crate::record::Record;
 use crate::source::content_net;
@@ -22,21 +23,30 @@ use super::content::{net_hit, visit_mentions};
 use super::records::{
     apply_scheme, is_timestamp, message_timestamp, record_from_message, slack_timestamp, Mention,
 };
-use super::{PrivateChannels, SlackConfig};
+use super::{PrivateChannels, SlackConfig, DEFAULT_THREAD_POLL_DAYS};
 
 /// How long after it is posted a message nobody has answered is read again, so that its first
-/// reply is found and its thread followed. A first reply later than this is not read, and
-/// neither is the rest of that thread.
+/// reply is found and its thread followed. A later first reply is read only when the history is
+/// read back past the message for a followed thread (`read_back`); otherwise it is not read,
+/// and neither is the rest of that thread.
 const FIRST_REPLY_HOURS: i64 = 48;
 pub(super) const THREAD_INDEX_FILE: &str = "threads.json";
 
+/// One page of a channel's history, newest message first, as a [`SlackApi::history`] read
+/// hands it over; the reader says whether to read the next.
+pub(super) type HistoryPage<'p> = dyn FnMut(Vec<Value>) -> Result<ControlFlow<()>> + 'p;
+
 pub(super) trait SlackApi {
+    /// Reads `channel`'s messages from `latest` back to `oldest`, both inclusive, one page at a
+    /// time, newest first as `conversations.history` pages them, until `page` breaks or the
+    /// messages run out.
     fn history(
         &self,
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>>;
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()>;
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>>;
     fn channel_info(&self, channel: &str) -> Result<Value>;
     fn user_info(&self, user: &str) -> Result<Option<Value>>;
@@ -50,8 +60,9 @@ impl SlackApi for SlackClient<'_> {
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>> {
-        Self::history(self, channel, oldest, latest)
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()> {
+        Self::history(self, channel, oldest, latest, page)
     }
 
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {
@@ -106,7 +117,8 @@ fn is_absent_channel(error: &LookupFailure) -> bool {
     })
 }
 
-/// Resolves the token, discovers the streams, and fetches them.
+/// Resolves the token, discovers the streams, and fetches them, then logs what that cost Slack
+/// ([`log_calls`]), whether the fetch succeeded or not.
 pub(super) fn run_fetch(
     request: &FetchRequest,
     config: &SlackConfig,
@@ -115,18 +127,52 @@ pub(super) fn run_fetch(
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let token = auth.access_token()?;
-    match api {
-        Some(api) => fetch_pipeline(request, config, &SlackClient::with_api(&token, api), sink),
-        None => fetch_pipeline(request, config, &SlackClient::new(&token), sink),
-    }
+    let client = match api {
+        Some(api) => SlackClient::with_api(&token, api),
+        None => SlackClient::new(&token),
+    };
+    let fetched = fetch_pipeline(request, config, &client, sink);
+    log_calls(
+        &request.source.id,
+        &client.calls(),
+        fetched.as_ref().ok().copied(),
+    );
+    fetched.map(|_| ())
 }
 
+/// Logs to standard error, in one line, what a fetch of the source `source` cost Slack: for
+/// each method it called, the requests it sent, retries included, and how many of them Slack
+/// answered with a rate limit; then how many threads it read had a reply newer than the
+/// `latest_reply` the history showed (`behind`), or `unknown` when the fetch failed.
+fn log_calls(source: &str, calls: &BTreeMap<String, MethodCalls>, behind: Option<usize>) {
+    let methods = calls
+        .iter()
+        .map(|(method, counted)| {
+            format!("{method} {}, 429s {}", counted.sent, counted.rate_limited)
+        })
+        .collect::<Vec<_>>();
+    let methods = if methods.is_empty() {
+        "none".to_owned()
+    } else {
+        methods.join("; ")
+    };
+    let behind = behind.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+    let line = format!(
+        "ctx fetch: source {source}: calls {methods}; threads with a reply newer than latest_reply {behind}"
+    );
+    eprintln!("{line}");
+    #[cfg(test)]
+    crate::source::content_net::tests::LOGGED.with(|logged| logged.borrow_mut().push(line));
+}
+
+/// Discovers the streams and fetches them; answers how many threads it read had a reply newer
+/// than the `latest_reply` the history showed.
 fn fetch_pipeline<C: SlackApi + ?Sized>(
     request: &FetchRequest,
     config: &SlackConfig,
     client: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
     let (streams, warnings) = discover_streams(client, config, false)?;
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
@@ -256,16 +302,19 @@ pub(super) fn is_conversation_id(channel: &str, direct_messages: bool) -> bool {
         && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
+/// Fetches `streams` and saves the thread index; answers how many threads it read had a reply
+/// newer than the `latest_reply` the history showed.
 pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     request: &FetchRequest,
     config: &SlackConfig,
     streams: &[String],
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
     let mut thread_index = read_thread_index(&request.state_dir)?;
     let mut names = Names::new(streams);
     let mut skipped_threads = 0_usize;
+    let mut behind_latest_reply = 0_usize;
     // A stream that ends Ok moves its cursor past this window, and the threads found in it are
     // polled again only through the index. So no stream ends until the index is saved: a save
     // that fails fails the run, and `Session::finish` ends every stream as an error, its cursor
@@ -293,12 +342,18 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                 &mut thread_index,
                 &mut names,
             )
-            .map(|(records, skipped)| (records, skipped, span))
+            .map(|read| (read, span))
         });
         match result {
-            Ok((records, skipped, span)) => {
-                skipped_threads += skipped;
-                let end = span.end.to_rfc3339_opts(SecondsFormat::Secs, true);
+            Ok((read, span)) => {
+                let ChannelRead {
+                    records,
+                    idle_threads,
+                    behind,
+                } = read;
+                skipped_threads += idle_threads;
+                behind_latest_reply += behind;
+                let end = channel_cursor(span.end);
                 if span.end < span.window_end {
                     sink(Message::Warning {
                         stream: Some(channel.clone()),
@@ -319,9 +374,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                 ends.push(successful_channel_end(channel, end));
             }
             Err(error) if unavailable_discovered_channel(&error, channel, config) => {
-                let end = request
-                    .window_end
-                    .to_rfc3339_opts(SecondsFormat::Secs, true);
+                let end = channel_cursor(request.window_end);
                 sink(Message::Warning {
                     stream: Some(channel.clone()),
                     message: format!(
@@ -356,11 +409,23 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
             message: warning,
         })?;
     }
-    write_thread_index(&request.state_dir, &thread_index)?;
+    // The index keeps a thread for the longer of `thread_poll_days` and its default, so that a
+    // setting lowered for a while forgets no thread it follows again once raised back.
+    let retention = config.thread_poll_days.max(DEFAULT_THREAD_POLL_DAYS);
+    let kept_since = request.window_end - Duration::days(i64::from(retention));
+    write_thread_index(&request.state_dir, &thread_index, kept_since)?;
     for end in ends {
         sink(end)?;
     }
-    Ok(())
+    Ok(behind_latest_reply)
+}
+
+/// The cursor a channel read through `at` moves to: `at` to the microsecond a Slack timestamp
+/// holds. In whole seconds, it would hand the next run again each message of the last fraction
+/// of a second before `at`.
+fn channel_cursor(at: DateTime<Utc>) -> String {
+    at.trunc_subsecs(6)
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 fn successful_channel_end(channel: &str, cursor: String) -> Message {
@@ -400,6 +465,15 @@ struct Span {
     window_end: DateTime<Utc>,
 }
 
+/// What one channel's fetch brought back.
+struct ChannelRead {
+    records: Vec<Record>,
+    /// Tracked threads idle longer than `thread_poll_days`, which were not read.
+    idle_threads: usize,
+    /// Threads read whose newest reply was newer than the `latest_reply` the history showed.
+    behind: usize,
+}
+
 fn fetch_channel<C: SlackApi + ?Sized>(
     api: &C,
     channel: &str,
@@ -408,7 +482,7 @@ fn fetch_channel<C: SlackApi + ?Sized>(
     scheme: &str,
     thread_index: &mut ThreadIndex,
     names: &mut Names<'_>,
-) -> Result<(Vec<Record>, usize)> {
+) -> Result<ChannelRead> {
     let Span { start, end, .. } = span;
     let label = names.channel_label(api, channel)?;
     let horizon = span.window_end - Duration::days(i64::from(config.thread_poll_days));
@@ -416,62 +490,86 @@ fn fetch_channel<C: SlackApi + ?Sized>(
     // and a message nobody had answered when it was read carries no `latest_reply` to track its
     // thread by. Reading the history back `FIRST_REPLY_HOURS` shows each such message again
     // with the `latest_reply` its first reply gave it; a thread with replies is then followed
-    // through the index for `thread_poll_days` after its last reply. Only messages inside the
-    // cursor's window are emitted.
+    // through the index for `thread_poll_days` after its last reply, and the history is read on
+    // back toward its parent (`read_back`) so that it shows that thread's `latest_reply` too.
+    // Only messages inside the cursor's window are emitted.
     let first_reply_horizon = (span.window_end - Duration::hours(FIRST_REPLY_HOURS)).max(horizon);
-    let history = api
-        .history(channel, start.min(first_reply_horizon), end)
-        .with_context(|| format!("reading Slack history for {channel}"))?;
-    let mut reply_parents = BTreeSet::new();
-    let mut skipped_threads = 0_usize;
+    let read_from = start.min(first_reply_horizon);
+    let (followed, skipped_threads) = followed_threads(thread_index, channel, horizon)?;
+    // Each thread parent the history shows, with its `latest_reply`.
+    let mut shown = BTreeMap::new();
     let mut messages = Vec::new();
     let mut emitted = BTreeSet::new();
-
-    if let Some(tracked) = thread_index.get(channel) {
-        for (parent, latest) in tracked {
-            let latest_at = slack_timestamp(latest)
-                .with_context(|| format!("parsing tracked Slack thread {channel}/{parent}"))?;
-            if latest_at >= horizon {
-                reply_parents.insert(parent.clone());
-            } else {
-                skipped_threads += 1;
+    api.history(channel, read_from, end, &mut |page| {
+        for message in page {
+            let timestamp = message_timestamp(&message)?;
+            note_thread(&message, timestamp, &mut shown);
+            if inside_window(&message, start, end)? && emitted.insert(timestamp.to_owned()) {
+                messages.push(message);
             }
         }
-    }
+        Ok(ControlFlow::Continue(()))
+    })
+    .with_context(|| format!("reading Slack history for {channel}"))?;
+    read_back(api, channel, read_from, horizon, &followed, &mut shown)
+        .with_context(|| format!("reading Slack history for {channel} back to its threads"))?;
 
-    for message in history {
-        let timestamp = message_timestamp(&message)?;
-        if is_thread_parent(&message) {
-            if let Some(latest) = message.get("latest_reply").and_then(Value::as_str) {
-                update_thread_activity(thread_index, channel, timestamp, latest)?;
-                if slack_timestamp(latest)? >= horizon {
-                    reply_parents.insert(timestamp.to_owned());
-                }
-            }
-        }
-        if inside_window(&message, start, end)? && emitted.insert(timestamp.to_owned()) {
-            messages.push(message);
+    // A thread is read only when a reply since the cursor can be in it: the history shows its
+    // `latest_reply` after the cursor, or does not show its parent at all. A reply at or before
+    // the cursor is never emitted (`inside_window`), so a thread whose latest reply is no later
+    // holds nothing this run would store. This trusts `latest_reply` to be current: one that
+    // lagged a new reply would lose that reply, since the cursor moves past it. The cursor
+    // decides, not the index: the index already holds a reply posted after the window end,
+    // which the run that saw it left for this one.
+    let mut reply_parents = BTreeSet::new();
+    for (parent, latest) in &shown {
+        update_thread_activity(thread_index, channel, parent, latest)?;
+        let latest_at = slack_timestamp(latest)?;
+        if latest_at > start && (latest_at >= horizon || followed.contains_key(parent)) {
+            reply_parents.insert(parent.clone());
         }
     }
+    reply_parents.extend(
+        followed
+            .keys()
+            .filter(|parent| !shown.contains_key(*parent))
+            .cloned(),
+    );
 
     let mut replies = Vec::new();
     let mut contexts = Vec::new();
+    let mut behind = 0_usize;
     for parent in reply_parents {
         let found = api
             .thread_messages(channel, &parent)
             .with_context(|| format!("reading Slack replies for {channel}/{parent}"))?;
         let mut parent_message = None;
         let mut emitted_reply = false;
+        let mut newest = None;
         for reply in found {
             let timestamp = message_timestamp(&reply)?;
             if timestamp == parent {
                 parent_message = Some(reply);
                 continue;
             }
+            // A reply posted after the window end can come while the run reads, after the
+            // history was read; only a reply by then says anything about `latest_reply`.
+            let posted = slack_timestamp(timestamp)?;
+            if posted <= span.window_end {
+                newest = newest.max(Some(posted));
+            }
             update_thread_activity(thread_index, channel, &parent, timestamp)?;
             if inside_window(&reply, start, end)? && emitted.insert(timestamp.to_owned()) {
                 emitted_reply = true;
                 replies.push(reply);
+            }
+        }
+        // The history's `latest_reply` decided which threads were read; a newer reply by the
+        // window end here says it lagged, and a thread it kept unread would have lost such a
+        // reply.
+        if let (Some(newest), Some(shown)) = (newest, shown.get(&parent)) {
+            if newest > slack_timestamp(shown)? {
+                behind += 1;
             }
         }
         if emitted_reply && !emitted.contains(&parent) {
@@ -499,7 +597,11 @@ fn fetch_channel<C: SlackApi + ?Sized>(
         apply_scheme(&mut record, scheme);
         records.push(record);
     }
-    Ok((records, skipped_threads))
+    Ok(ChannelRead {
+        records,
+        idle_threads: skipped_threads,
+        behind,
+    })
 }
 
 fn is_thread_parent(message: &Value) -> bool {
@@ -514,6 +616,95 @@ fn is_thread_parent(message: &Value) -> bool {
     let timestamp = message.get("ts").and_then(Value::as_str);
     let thread = message.get("thread_ts").and_then(Value::as_str);
     has_replies && (thread.is_none() || thread == timestamp)
+}
+
+/// Notes the `latest_reply` of `message`, sent at `timestamp`, when it is a thread's parent.
+/// Slack gives a thread's parent message `reply_count`, `reply_users` and `latest_reply`, the
+/// timestamp of its newest reply
+/// (<https://docs.slack.dev/messaging/retrieving-messages#pulling_threads>), and
+/// `conversations.history` returns that parent message.
+fn note_thread(message: &Value, timestamp: &str, shown: &mut BTreeMap<String, String>) {
+    if !is_thread_parent(message) {
+        return;
+    }
+    if let Some(latest) = message.get("latest_reply").and_then(Value::as_str) {
+        shown.insert(timestamp.to_owned(), latest.to_owned());
+    }
+}
+
+/// The threads of `channel` the index still follows, each by its parent's timestamp with the
+/// time the parent was posted, and how many it follows no longer: those whose last reply is
+/// older than `horizon`.
+fn followed_threads(
+    index: &ThreadIndex,
+    channel: &str,
+    horizon: DateTime<Utc>,
+) -> Result<(BTreeMap<String, DateTime<Utc>>, usize)> {
+    let mut followed = BTreeMap::new();
+    let mut idle = 0_usize;
+    for (parent, latest) in index.get(channel).into_iter().flatten() {
+        let tracked = || format!("parsing tracked Slack thread {channel}/{parent}");
+        if slack_timestamp(latest).with_context(tracked)? >= horizon {
+            followed.insert(
+                parent.clone(),
+                slack_timestamp(parent).with_context(tracked)?,
+            );
+        } else {
+            idle += 1;
+        }
+    }
+    Ok((followed, idle))
+}
+
+/// Reads `channel`'s history on back from `read_from`, where the first-reply read began,
+/// toward the oldest parent of a `followed` thread posted since `horizon`, so that `shown`
+/// gets that thread's `latest_reply` and the thread itself need not be read.
+///
+/// One page shows up to 999 parents for one call, where reading their threads costs one call
+/// apiece. A channel busy with other messages can need many pages to reach a few parents, so
+/// the read stops once it has read as many pages as followed threads remain older than the
+/// oldest message it reached: it then costs at most twice the calls that reading those threads
+/// would. A followed thread it does not reach, like one posted before `horizon`, is read.
+fn read_back<C: SlackApi + ?Sized>(
+    api: &C,
+    channel: &str,
+    read_from: DateTime<Utc>,
+    horizon: DateTime<Utc>,
+    followed: &BTreeMap<String, DateTime<Utc>>,
+    shown: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let mut unreached: BTreeMap<&str, DateTime<Utc>> = followed
+        .iter()
+        .filter(|(parent, posted)| {
+            (horizon..read_from).contains(*posted) && !shown.contains_key(parent.as_str())
+        })
+        .map(|(parent, posted)| (parent.as_str(), *posted))
+        .collect();
+    let Some(oldest) = unreached.values().min().copied() else {
+        return Ok(());
+    };
+    // The first-reply read already read `read_from` itself.
+    let latest = read_from - Duration::microseconds(1);
+    let mut pages = 0_usize;
+    api.history(channel, oldest, latest, &mut |page| {
+        let mut reached = latest;
+        for message in &page {
+            let timestamp = message_timestamp(message)?;
+            reached = reached.min(slack_timestamp(timestamp)?);
+            unreached.remove(timestamp);
+            note_thread(message, timestamp, shown);
+        }
+        pages += 1;
+        let beyond = unreached
+            .values()
+            .filter(|posted| **posted < reached)
+            .count();
+        Ok(if pages < beyond {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        })
+    })
 }
 
 pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
@@ -600,10 +791,11 @@ fn resolve_messages<C: SlackApi + ?Sized>(
         .any(|message| message.get("ts").and_then(Value::as_str) == Some(timestamp))
     {
         let timestamp_at = slack_timestamp(timestamp)?;
-        messages.extend(
-            api.history(channel, timestamp_at, timestamp_at)
-                .with_context(|| format!("reading Slack message {channel}/{timestamp}"))?,
-        );
+        api.history(channel, timestamp_at, timestamp_at, &mut |page| {
+            messages.extend(page);
+            Ok(ControlFlow::Continue(()))
+        })
+        .with_context(|| format!("reading Slack message {channel}/{timestamp}"))?;
     }
     if !messages
         .iter()
@@ -880,13 +1072,19 @@ pub(super) fn read_thread_index(state_dir: &Path) -> Result<ThreadIndex> {
     }
 }
 
-/// Writes the index, keeping every thread the file already holds.
+/// Writes the index, keeping every thread the file already holds whose last reply is at or
+/// after `kept_since`, and dropping the rest, so that the file every run reads and writes whole
+/// stops growing with threads idle that long.
 ///
 /// The index lives beside the windows, which every machine fetching this tree shares, while
 /// the fetch lock stays on one machine (`crate::fetch::acquire_lock`), so another fetch can
 /// have added a thread since this one read the file. A thread is only ever added or moved
 /// forward here, so merging what is on disk hides nothing and loses no reply.
-pub(super) fn write_thread_index(state_dir: &Path, index: &ThreadIndex) -> Result<()> {
+pub(super) fn write_thread_index(
+    state_dir: &Path,
+    index: &ThreadIndex,
+    kept_since: DateTime<Utc>,
+) -> Result<()> {
     let path = state_dir.join(THREAD_INDEX_FILE);
     let mut merged = read_thread_index(state_dir)?;
     for (channel, threads) in index {
@@ -894,7 +1092,22 @@ pub(super) fn write_thread_index(state_dir: &Path, index: &ThreadIndex) -> Resul
             update_thread_activity(&mut merged, channel, parent, latest)?;
         }
     }
-    let text = serde_json::to_string(&merged)
+    let mut followed = ThreadIndex::new();
+    for (channel, threads) in merged {
+        let mut kept = BTreeMap::new();
+        for (parent, latest) in threads {
+            if slack_timestamp(&latest)
+                .with_context(|| format!("parsing tracked Slack thread {channel}/{parent}"))?
+                >= kept_since
+            {
+                kept.insert(parent, latest);
+            }
+        }
+        if !kept.is_empty() {
+            followed.insert(channel, kept);
+        }
+    }
+    let text = serde_json::to_string(&followed)
         .with_context(|| format!("serializing {}", path.display()))?;
     write_replace(&path, text.as_bytes())
 }
