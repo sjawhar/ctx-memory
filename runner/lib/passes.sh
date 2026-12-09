@@ -244,28 +244,53 @@ run_pass() {
 			pass_started="$pass_started$pass_job
 "
 		done
-		wait_sessions || return 1
-		check_pass_marker "after round $pass_round"
-		pass_retries=
+		# Each chunk is waited for, in start order, and judged and sealed as soon as it ends:
+		# another run's start-up sweep seals a directory whose start stamp is older than a
+		# session's time limit, which a chunk that ended early in a long round can reach while
+		# the round still waits for its later chunks, and sealing moves its capture. What each
+		# judgment found is kept, and the marker check and the fresh sessions are decided from
+		# it once the round is over.
+		pass_judged='[]'
 		for pass_job in $pass_started; do
 			pass_chunk="${pass_job%r}"
 			chunk_dir="$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_job"
+			wait_session "$chunk_dir"
 			pass_verdict="$(judge_session "$chunk_dir" "$(pass_complete_line "$pass")")"
 			pass_status="$(printf '%s' "$pass_verdict" | jq '.status')"
 			pass_stop="$(printf '%s' "$pass_verdict" | jq -r '.stop_reason')"
+			pass_refused=false
+			! session_refused "$chunk_dir.events.json" || pass_refused=true
+			pass_error=
+			[ "$pass_stop" != error ] || pass_error="$(model_error_fields "$chunk_dir.events.json")"
 			write_session_result "$chunk_dir" "$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_chunk.records.json" \
 				'{"done":[]}' "$pass_status" chunk || return 1
-			if [ "$pass_status" -eq 0 ]; then
+			if ! seal_session "$chunk_dir"; then
+				echo "run-cycle: could not seal $chunk_dir" >&2
+				return 1
+			fi
+			pass_judged="$(printf '%s' "$pass_judged" | jq -c --arg job "$pass_job" --argjson status "$pass_status" \
+				--argjson refused "$pass_refused" --arg error "$pass_error" \
+				'. + [{job: $job, status: $status, refused: $refused, error: $error}]')" || return 1
+		done
+		wait_sessions || return 1
+		check_pass_marker "after round $pass_round"
+		pass_retries=
+		while IFS= read -r pass_entry; do
+			[ -n "$pass_entry" ] || continue
+			pass_job="$(printf '%s' "$pass_entry" | jq -r '.job')"
+			pass_chunk="${pass_job%r}"
+			if [ "$(printf '%s' "$pass_entry" | jq '.status')" -eq 0 ]; then
 				echo "run-cycle: $pass: chunk $pass_chunk complete"
 				pass_completed=$((pass_completed + 1))
 				continue
 			fi
 			retry_reason=
 			if [ "$pass_job" = "$pass_chunk" ] && [ -z "$pass_marker_moved" ] && [ -z "${run_terminated-}" ]; then
-				if session_refused "$chunk_dir.events.json"; then
+				pass_error="$(printf '%s' "$pass_entry" | jq -r '.error')"
+				if [ "$(printf '%s' "$pass_entry" | jq '.refused')" = true ]; then
 					retry_reason="was stopped by a model refusal"
-				elif [ "$pass_stop" = error ]; then
-					retry_reason="ended on a model error ($(model_error_fields "$chunk_dir.events.json"))"
+				elif [ -n "$pass_error" ]; then
+					retry_reason="ended on a model error ($pass_error)"
 				fi
 			fi
 			if [ -n "$retry_reason" ]; then
@@ -276,7 +301,9 @@ run_pass() {
 				echo "run-cycle: $pass: chunk $pass_chunk failed" >&2
 				pass_failed=1
 			fi
-		done
+		done <<EOF
+$(printf '%s' "$pass_judged" | jq -c '.[]')
+EOF
 		if [ -n "$pass_marker_moved" ]; then
 			echo "run-cycle: $pass: no further chunk starts" >&2
 			pass_failed=1

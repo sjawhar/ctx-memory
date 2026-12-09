@@ -33,6 +33,7 @@ const FUNCTIONS: &[&str] = &[
     "shell_rule",
     "maintenance_prompt",
     "write_session_result",
+    "seal_session",
     "chunk_records",
     "write_pass_context",
     "run_pass",
@@ -101,7 +102,29 @@ start_session() {
     running_sessions="${running_sessions-}
 $$ $session_dir"
 }
-wait_sessions() { running_sessions=; }
+# While the runner waits for chunk session <key>, another run's start-up sweep seals the
+# directory of the chunk `sweep-while-waiting-<key>` names, as it seals one whose start stamp is
+# older than a session's time limit: it moves the capture into the directory.
+sweep_while_waiting() {
+    waiting_key="${1##*/}"
+    waiting_key="${waiting_key#"$run_name".}"
+    [ -f "$TEST_ROOT/sweep-while-waiting-$waiting_key" ] || return 0
+    swept="$CTX_DATA_DIR/agent-sessions/$run_name.$(cat "$TEST_ROOT/sweep-while-waiting-$waiting_key")"
+    [ ! -e "$swept.events.json" ] || mv "$swept.events.json" "$swept/events.jsonl"
+}
+wait_session() {
+    sweep_while_waiting "$1"
+    running_sessions="$(printf '%s\n' "${running_sessions-}" | grep -vxF "$$ $1" || :)"
+}
+wait_sessions() {
+    while read -r waiting_pid waiting_dir; do
+        [ -n "$waiting_pid" ] || continue
+        sweep_while_waiting "$waiting_dir"
+    done <<EOF
+${running_sessions-}
+EOF
+    running_sessions=
+}
 "#;
 
 /// The settings of `runner/lib/passes.sh`, its lines that set an upper-case name, so a test runs
@@ -169,6 +192,13 @@ impl PassRig {
     pub(crate) fn session(&self, key: &str, status: i32, events: &str) -> Result<()> {
         std::fs::write(self.root.join(format!("events-{key}")), events)?;
         std::fs::write(self.root.join(format!("status-{key}")), status.to_string())?;
+        Ok(())
+    }
+
+    /// While the runner waits for chunk session `key`, another run's sweep seals chunk
+    /// session `swept`'s directory.
+    pub(crate) fn sweep_while_waiting(&self, key: &str, swept: &str) -> Result<()> {
+        std::fs::write(self.root.join(format!("sweep-while-waiting-{key}")), swept)?;
         Ok(())
     }
 
@@ -1035,5 +1065,42 @@ fn a_chunk_whose_status_file_holds_no_number_fails_with_status_1() -> Result<()>
             verdict.stderr
         );
     }
+    Ok(())
+}
+
+/// Another run's start-up sweep seals a transcript directory whose start stamp is older than a
+/// session's time limit, which a chunk that ended early in a long round can reach while the round
+/// still waits for its later chunks (a revisit round reads each chunk's context before it starts
+/// it). Each chunk is waited for and judged as soon as it ends, in start order, and sealed then,
+/// so a sweep while the round waits for a later chunk finds nothing left to take: a chunk that
+/// finished is judged finished, and a refused one still gets its fresh session.
+#[test]
+fn a_chunk_another_run_seals_while_its_round_waits_is_judged_as_it_ended() -> Result<()> {
+    let rig = PassRig::new("pass-sweep-finished", "waiting-on", &separate_records(2))?;
+    rig.sweep_while_waiting("c2", "c1")?;
+    let verdict = rig.run("waiting-on", Some(1))?;
+    ensure_succeeded(&verdict, "the first chunk finished before the sweep")?;
+    ensure!(
+        verdict.starts == names(&["c1", "c2"])
+            && verdict.lines_saying("waiting-on: chunk 1 complete").len() == 1,
+        "a finished chunk the sweep sealed was not judged finished ({:?}): {}{}",
+        verdict.starts,
+        verdict.stdout,
+        verdict.stderr
+    );
+
+    let rig = PassRig::new("pass-sweep-refused", "waiting-on", &separate_records(2))?;
+    rig.session("c1", 1, &refused())?;
+    rig.sweep_while_waiting("c2", "c1")?;
+    let verdict = rig.run("waiting-on", Some(1))?;
+    ensure_succeeded(&verdict, "the refused first chunk's fresh session finished")?;
+    ensure!(
+        verdict.starts == names(&["c1", "c2", "c1r"])
+            && verdict.lines_saying("model refusal").len() == 1,
+        "a refused chunk the sweep sealed lost its fresh session ({:?}): {}{}",
+        verdict.starts,
+        verdict.stdout,
+        verdict.stderr
+    );
     Ok(())
 }

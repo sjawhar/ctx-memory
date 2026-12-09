@@ -379,6 +379,33 @@ EOF
 	running_summaries=
 }
 
+# Waits for the one running session whose transcript directory is $1, as wait_sessions waits for
+# each, leaves its exit status in $1.status, and takes it off running_sessions, so a later
+# wait_sessions waits only for the others and for the summaries. A pass judges and seals each
+# chunk as soon as it ends with it (passes.sh).
+wait_session() {
+	waiting_others=
+	while read -r running_pid waiting_dir; do
+		[ -n "$running_pid" ] || continue
+		if [ "$waiting_dir" != "$1" ]; then
+			waiting_others="$waiting_others$running_pid $waiting_dir
+"
+			continue
+		fi
+		session_status=0
+		wait "$running_pid" || session_status=$?
+		while kill -0 "$running_pid" 2>/dev/null; do
+			session_status=0
+			wait "$running_pid" || session_status=$?
+		done
+		printf '%s\n' "$session_status" >"$waiting_dir.status"
+		chmod 0644 "$waiting_dir.status"
+	done <<EOF
+${running_sessions-}
+EOF
+	running_sessions="$waiting_others"
+}
+
 # Runs session $1 with time limit $2 and prompt $3 (start_session) and waits for it; answers its
 # exit status.
 run_session() {

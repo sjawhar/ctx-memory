@@ -351,6 +351,27 @@ fn a_failed_context_source_with_a_long_stderr_relays_its_last_line() -> Result<(
     Ok(())
 }
 
+/// A program that writes a long standard error, debug logging say, and then answers is answered:
+/// the server keeps only the end of its standard error and reads it for nothing but a failure's
+/// relay, so its volume is no reason to throw the answer away.
+#[test]
+fn a_context_source_that_floods_stderr_and_answers_has_its_answer_used() -> Result<()> {
+    let (tree, window, _) = tree_with_source(
+        "context-stderr-flood-answer",
+        r#"head -c 65536 /dev/zero | tr '\0' x >&2; printf '%s' '{"items":[{"ref":"OPS-7","title":"Cadence owner","status":"done","links":[]}]}'"#,
+        "",
+    )?;
+    let server = Server::start(&tree, &[])?;
+    let reply = ask(&server, &window, Some(CYCLE));
+    drop(server);
+    remove_fixture(&tree)?;
+    let reply = reply?;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(reply.body.get("unavailable").is_none(), "{}", reply.body);
+    assert_eq!(items(&reply)?.len(), 1, "{}", reply.body);
+    Ok(())
+}
+
 /// A program stopped by a signal, or stopped at its time limit, has its last line on standard
 /// error relayed too, with how it ended: the time limit's line is often the only clue to what
 /// the program was waiting on.
