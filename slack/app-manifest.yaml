@@ -3,14 +3,19 @@
 # "The ctx-memory Slack app"). Create it at https://api.slack.com/apps: Create New App, From a
 # manifest, pick the workspace, then paste this file.
 #
+# This is the manifest of a tree whose Slack sources read no direct messages, the five channel
+# scopes the login asks for while `direct_messages` is unset or false. For a tree that sets
+# `direct_messages = true`, `ctx slack manifest` prints this manifest with the four direct-message
+# scopes added; update the app from that before signing in.
+#
 # Every key is from Slack's manifest reference, https://docs.slack.dev/reference/app-manifest, and
 # src/slack_login/tests.rs holds this file to what the login asks for:
 #   - display_information.name is required, at most 35 characters; description at most 140.
 #   - oauth_config.redirect_urls is where Slack sends the browser back with the code: the address
 #     `ctx slack login` listens on (SLACK_REDIRECT_URI in src/api/slack.rs).
 #   - oauth_config.scopes.user are the user token's scopes, the ones the login requests
-#     (SLACK_SCOPES). There is no bot scope and no features.bot_user: ctx reads as the person who
-#     signs in, from the conversations that person is in, and never posts.
+#     (SLACK_CHANNEL_SCOPES). There is no bot scope and no features.bot_user: ctx reads as the
+#     person who signs in, from the channels that person is in, and never posts.
 #   - settings.token_rotation_enabled is true, so each token expires 12 hours after Slack issues
 #     it, and the fetch job refreshes it with its refresh token and the app's client secret
 #     (https://docs.slack.dev/authentication/using-token-rotation, which also gives this key).
@@ -22,7 +27,7 @@
 #   - No event_subscriptions, interactivity, incoming webhooks or Socket Mode: Slack never calls ctx.
 display_information:
   name: ctx-memory
-  description: Reads the Slack channels, direct messages and group direct messages you are in for the ctx-memory fetch job. It never posts.
+  description: Reads the Slack channels you are in for the ctx-memory fetch job. It never posts.
 oauth_config:
   redirect_urls:
     - http://localhost:3118/callback
@@ -33,10 +38,6 @@ oauth_config:
       - groups:history
       - groups:read
       - users:read
-      - im:history
-      - im:read
-      - mpim:history
-      - mpim:read
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false

@@ -151,5 +151,16 @@ fn parse_config(value: &Value) -> Result<SlackConfig> {
     Ok(config)
 }
 
+/// Whether a Slack source's settings read direct and group direct messages, parsed as a fetch
+/// parses them, so `ctx slack login` asks for the direct-message scopes exactly when the fetch
+/// would read with them.
+///
+/// # Errors
+///
+/// Returns an error when the settings are not a Slack source's, as a fetch would.
+pub fn reads_direct_messages(settings: &Value) -> Result<bool> {
+    Ok(parse_config(settings)?.direct_messages)
+}
+
 #[cfg(test)]
 mod tests;

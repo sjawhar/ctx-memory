@@ -718,3 +718,88 @@ fn starter_schemas_require_an_owner_or_an_owner_note_on_open_records() -> Result
     }
     Ok(())
 }
+
+/// A tree with one Slack source, whose `ctx.toml` ends with `setting`.
+fn slack_tree(setting: &str) -> Result<PathBuf> {
+    let tree = scratch()?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"slack\"\nkind = \"slack\"\nworkspace = \"example\"\n{setting}"),
+    )?;
+    Ok(tree)
+}
+
+/// `ctx slack manifest` prints the manifest the app must have for the tree: the five channel
+/// scopes while its Slack source leaves `direct_messages` unset, and the nine once it sets
+/// `direct_messages = true`. The text it prints is YAML, as Slack's App Manifest page takes it,
+/// and holds the manifest `--json` gives.
+#[test]
+fn slack_manifest_registers_the_scopes_of_the_trees_sign_in() -> Result<()> {
+    let five = [
+        "channels:history",
+        "channels:read",
+        "groups:history",
+        "groups:read",
+        "users:read",
+    ];
+    let nine = [
+        &five[..],
+        &["im:history", "im:read", "mpim:history", "mpim:read"],
+    ]
+    .concat();
+    for (setting, scopes) in [("", five.to_vec()), ("direct_messages = true\n", nine)] {
+        let tree = slack_tree(setting)?;
+        let json = ctx(&tree, &["--json", "slack", "manifest"]);
+        let text = binary()
+            .arg("--memory")
+            .arg(&tree)
+            .args(["slack", "manifest"])
+            .output();
+        remove_scratch(&tree)?;
+        let (json, text) = (json?, text?);
+        assert_eq!(
+            json.pointer("/command"),
+            Some(&Value::from("slack manifest"))
+        );
+        assert_eq!(
+            json.pointer("/data/oauth_config/scopes/user"),
+            Some(&serde_json::json!(scopes)),
+            "the tree's setting: {setting:?}"
+        );
+        assert!(
+            text.status.success(),
+            "{}",
+            String::from_utf8_lossy(&text.stderr)
+        );
+        let printed: Value = serde_saphyr::from_str(&String::from_utf8(text.stdout)?)
+            .context("parsing the printed manifest as YAML")?;
+        assert_eq!(Some(&printed), json.pointer("/data"));
+    }
+    Ok(())
+}
+
+/// `ctx slack login` asks for the scopes of the tree's Slack sources, so it finds the tree
+/// first, as every command does. With no tree to find it fails, saying how to name one,
+/// before it reads the app's client secret or opens the callback port.
+#[test]
+fn slack_login_finds_the_tree_before_it_signs_in() -> Result<()> {
+    let root = scratch()?;
+    let output = binary()
+        .args(["slack", "login"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env_remove("CTX_MEMORY")
+        .env_remove("CTX_SECRET_SLACK_APP")
+        .env_remove("CTX_CREDENTIAL_SLACK_APP")
+        .env_remove("CTX_CREDENTIAL_SLACK_APP_FILE")
+        .stdin(std::process::Stdio::null())
+        .output();
+    remove_scratch(&root)?;
+    let output = output?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("could not locate a tree"), "{stderr}");
+    assert!(!stderr.contains("client id and secret"), "{stderr}");
+    Ok(())
+}

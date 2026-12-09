@@ -22,20 +22,20 @@ pub const SLACK_AUTHORIZE_URL: &str = "https://slack.com/oauth/v2/authorize";
 pub const SLACK_ACCESS_URL: &str = "https://slack.com/api/oauth.v2.access";
 /// The redirect URI the ctx-memory app registers (`slack/app-manifest.yaml`).
 pub const SLACK_REDIRECT_URI: &str = "http://localhost:3118/callback";
-/// The user scopes `ctx` needs: public and private channel listing and history, direct and
-/// group direct message listing and history, and user names. They are the manifest's
-/// `oauth_config.scopes.user`, in the same order.
-pub const SLACK_SCOPES: [&str; 9] = [
+/// The user scopes every `ctx slack login` asks for: public and private channel listing and
+/// history, and user names. A tree whose Slack sources read no direct messages needs no other.
+/// They are the first of the manifest's `oauth_config.scopes.user`, in the same order.
+pub const SLACK_CHANNEL_SCOPES: [&str; 5] = [
     "channels:history",
     "channels:read",
     "groups:history",
     "groups:read",
     "users:read",
-    "im:history",
-    "im:read",
-    "mpim:history",
-    "mpim:read",
 ];
+/// The user scopes the login adds for a tree whose Slack source sets `direct_messages = true`:
+/// direct and group direct message history and listing, after the channel scopes.
+pub const SLACK_DIRECT_MESSAGE_SCOPES: [&str; 4] =
+    ["im:history", "im:read", "mpim:history", "mpim:read"];
 /// Longest permitted `ctx fetch` run: the deployment's fetch job timeout, which must not be
 /// longer than this, so a token renewed at fetch start cannot expire during the fetch.
 const FETCH_JOB_MAX_RUNTIME_SECONDS: i64 = 3_600;

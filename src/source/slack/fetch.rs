@@ -167,7 +167,7 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
     let listing = match api.list_conversations(conversation_types(config), !include_archived) {
         Ok(listing) => listing,
         Err(error) if is_missing_scope(&error) => bail!(
-            "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app (slack/app-manifest.yaml) and run ctx slack login: {error:#}"
+            "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app to the manifest ctx slack manifest prints and run ctx slack login: {error:#}"
         ),
         Err(error) => return Err(error).context("listing Slack conversations"),
     };
