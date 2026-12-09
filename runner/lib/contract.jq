@@ -9,14 +9,15 @@
 
 # Whether the input is the name of a session of execution $execution, in any task attempt of it:
 # the execution's name, then `.a<N>` for a later attempt N from 1 to 99 (run-cycle.sh's run_name),
-# then nothing (a cycle's or a maintenance pass's session), `-retry` (its fresh session),
-# `.r<R>w<K>` (thread worker K of round R) or `.r<R>x` and `.r<R>xr` (a round's cross-thread step
-# and its fresh session). $execution must be an execution's name, letters, digits, `_` and `-`
-# starting with a letter or digit, or nothing is.
+# then nothing (a cycle's session, or the runner's own requests), `-retry` (its fresh session),
+# `.r<R>w<K>` (thread worker K of round R), `.r<R>x` and `.r<R>xr` (a round's cross-thread step
+# and its fresh session), or `.c<K>` and `.c<K>r` (chunk K of a maintenance pass and its fresh
+# session). $execution must be an execution's name, letters, digits, `_` and `-` starting with a
+# letter or digit, or nothing is.
 def session_name($execution):
 	type == "string"
 	and ($execution | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
-	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|xr?))?$");
+	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|xr?)|[.]c[1-9][0-9]*r?)?$");
 
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");

@@ -494,3 +494,34 @@ judge_session() {
 	jq -nc --argjson status "$judged_status" --arg stop "$judged_stop" --arg reason "$judged_reason" \
 		'{status: $status, stop: $stop, stop_reason: $reason}'
 }
+
+# The class and HTTP status of the model error that ended the session whose capture is $1, in
+# fields of a fixed shape (error_class_def) and never the error's prose: its last model message.
+model_error_fields() {
+	{ last_model_message "$1" || echo null; } | jq -r "$(error_class_def)"'
+		"errorClass \(error_class)"
+		+ (if (.errorStatus | type) == "number" then ", errorStatus \(.errorStatus | floor)" else "" end)' ||
+		echo "errorClass other"
+}
+
+# Writes $1.result.json, the result of session $1 that thread-report.sh reads: the thread keys of
+# assignment file $2 (none for a pass's chunk), its start and end times, status $4
+# (judge_session's), the done entries of result $3, its cost and its model turns, with $5 its
+# kind, worker when it is left out. A pass's chunk, kind chunk, names the record paths of its
+# records file $2 in records.
+write_session_result() {
+	result_end="$(cat "$1.ended")"
+	result_start="$(stat -c %Y "$1/.started")"
+	{ printf '%s\n' "$3"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "${5-worker}" \
+		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$4" \
+		--slurpfile assignment "$2" '
+		(input|fromjson) as $result
+		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
+		| {session:$session,kind:$kind,threads:[$assignment[0].threads[]?.thread_key],
+			started:$started,ended:$ended,status:$status,done:$result.done,
+			cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
+				then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}
+		+ (if $kind=="chunk" then {records:[$assignment[0].records[].path]} else {} end)' >"$1.result.json"
+	chown 0:0 "$1.result.json"
+	chmod 0644 "$1.result.json"
+}

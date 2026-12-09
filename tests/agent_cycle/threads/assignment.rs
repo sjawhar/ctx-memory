@@ -397,7 +397,7 @@ pending='{{"data":{{"windows":[]}}}}'
 worker_prompt /assignment /context "$nonce"; printf '%s\n' "$prompt" > "$TEST_ROOT/worker-prompt"
 cross_prompt /round "$nonce"; printf '%s\n' "$prompt" > "$TEST_ROOT/cross-prompt"
 cycle_prompt; printf '%s\n' "$prompt" > "$TEST_ROOT/cycle-prompt"
-maintenance_prompt revisit "$nonce" > "$TEST_ROOT/maintenance-prompt"
+prompt=; maintenance_prompt revisit "$nonce" /records /context; printf '%s\n' "$prompt" > "$TEST_ROOT/maintenance-prompt"
 "#
     ))?;
     ensure!(

@@ -806,16 +806,16 @@ fn sealing_moves_the_event_capture_into_the_transcript() -> Result<()> {
     Ok(())
 }
 
-/// An ingest cycle or maintenance pass the model stopped, by a refusal or by a turn that ended in
-/// an error, gets one fresh session. `run-cycle.sh` runs as its container's PID 1 and cannot hand
-/// its own process to omp, so the retry's structure is read from the script, the way the
-/// transcript sealing is: a run that reaches omp needs a locked share this pretend-root harness
-/// cannot build. What the retry decides is run in `outcome.rs`. The invariants the retry rests on:
-/// omp is started from a function, so the same launch serves both attempts; the retry fires only
-/// on a non-zero exit, never for a session that moved the marker, and only when the session's own
-/// transcript shows a model refusal, or a last turn that stopped with an error while a window the
-/// session was handed still waits, or a pass's; it starts over in its own directory; and it is one
-/// retry, not a loop, so a second refusal or error is the outcome.
+/// An ingest cycle the model stopped, by a refusal or by a turn that ended in an error, gets one
+/// fresh session. `run-cycle.sh` runs as its container's PID 1 and cannot hand its own process to
+/// omp, so the retry's structure is read from the script, the way the transcript sealing is: a
+/// run that reaches omp needs a locked share this pretend-root harness cannot build. What the
+/// retry decides is run in `outcome.rs`, and a maintenance pass's chunks in `passes.rs`. The
+/// invariants the retry rests on: omp is started from a function, so the same launch serves both
+/// attempts; the retry fires only on a non-zero exit, never for a session that moved the marker,
+/// and only when the session's own transcript shows a model refusal, or a last turn that stopped
+/// with an error while a window the session was handed still waits; it starts over in its own
+/// directory; and it is one retry, not a loop, so a second refusal or error is the outcome.
 #[test]
 fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
     let script = runner_code()?;
@@ -871,7 +871,6 @@ fn the_cycle_retries_once_after_a_model_refusal_or_error() -> Result<()> {
             && decision.iter().any(|line| {
                 line.contains("[ \"$stop\" = error ]")
                     && line.contains("[ -n \"$windows_waiting\" ]")
-                    && line.contains("[ -n \"$pass\" ]")
             }),
         "the retry is not decided by a refusal, or by a model error with a window left, under that \
          guard"
@@ -947,13 +946,14 @@ fn the_refusal_pattern_matches_a_real_refusal_and_not_an_escaped_copy() -> Resul
 
 /// No session moves the marker or records a page: a maintenance pass handles no window, and a
 /// cycle's runner moves the marker itself once the session has ended. `run-cycle.sh` enforces
-/// that rather than trusting the session's instructions or the policy alone. Read from the
-/// script, like the retry: the enforcement runs after the session, which this pretend-root
-/// harness cannot reach (it writes the model key to `/run/ctx-agent`, root's); `outcome.rs` and
-/// `ledger.rs` run it. The invariants: the marker is read right before each session and again
-/// after it, the two are compared, and a change fails the job; the runner reads it once more,
-/// through one function (`read_marker_window`), before its first session and after it moves the
-/// marker, to check the windows after the marker and those it passed.
+/// that rather than trusting the session's instructions or the policy alone. The invariants,
+/// read from the script: the marker is read right before a cycle's session and again after it,
+/// the two are compared, and a change fails the job; a pass reads it before its first round and
+/// again after each round (`check_pass_marker`); and the runner reads it once more, through one
+/// function (`read_marker_window`), before its first session and after it moves the marker, to
+/// check the windows after the marker and those it passed. Then a pass is run (`passes.rs`'s
+/// rig), whose first chunk's stand-in records a page stamped with that chunk's own session: the
+/// pass fails, in one line, and no chunk starts after that round.
 #[test]
 fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
     let script = runner_code()?
@@ -967,18 +967,20 @@ fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
     let count = |needle: &str| code.iter().filter(|line| line.contains(needle)).count();
 
     ensure!(
-        count("=\"$(ctx marker show --json)\"") == 3,
-        "run-cycle.sh must read the marker into a variable before a session, after it, and in \
-         read_marker_window, and nowhere else"
+        count("=\"$(ctx marker show --json)\"") == 4,
+        "run-cycle.sh must read the marker into a variable before a session, after a cycle's \
+         session, after a pass's round and in read_marker_window, and nowhere else"
     );
     ensure!(
         script_function("read_marker_before")?
             .contains("marker_before=\"$(ctx marker show --json)\"")
             && script_function("check_session_marker")?
                 .contains("marker_after=\"$(ctx marker show --json)\"")
+            && script_function("check_pass_marker")?
+                .contains("marker_after=\"$(ctx marker show --json)\"")
             && script_function("read_marker_window")?
                 .contains("marker_read=\"$(ctx marker show --json)\""),
-        "run-cycle.sh does not capture the marker on each side of a session and in \
+        "run-cycle.sh does not capture the marker on each side of a session or round and in \
          read_marker_window"
     );
     let check = script_function("check_session_marker")?;
@@ -994,12 +996,41 @@ fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
             .any(|line| line.contains("status=1")),
         "a session that moved the marker does not fail the job"
     );
+    let run_pass = script_function("run_pass")?;
+    let rounds: Vec<&str> = run_pass.lines().map(str::trim).collect();
+    let waited = rounds
+        .iter()
+        .position(|line| line.starts_with("wait_sessions"))
+        .context("run_pass waits for no round")?;
     ensure!(
-        count("read_marker_before") == 3
-            && count("check_session_marker \"after the") == 2
+        count("read_marker_before") == 4
+            && run_pass.matches("read_marker_before").count() == 1
+            && rounds.get(waited + 1) == Some(&"check_pass_marker \"after round $pass_round\"")
             && script_function("pass_listed_windows")?.contains("check_session_marker \"$1\"")
             && count("pass_listed_windows \"after the") == 2,
-        "the marker is not read before and checked after each of the two sessions"
+        "the marker is not read before and checked after each of a cycle's two sessions and \
+         each of a pass's rounds"
+    );
+
+    let rig = crate::passes::PassRig::new(
+        "pass-own-page",
+        "waiting-on",
+        &crate::passes::separate_records(3),
+    )?;
+    rig.marker_after(
+        "c1",
+        &crate::passes::recorded_page("agent@example.com (pass-test.c1)"),
+    )?;
+    let verdict = rig.run("waiting-on", Some(1))?;
+    ensure!(
+        !verdict.status.success()
+            && verdict.lines_saying("moved the marker").len() == 1
+            && verdict.starts == ["pass-test.c1", "pass-test.c2"],
+        "a pass whose chunk recorded a page went on or did not say so once ({}, {:?}): {}{}",
+        verdict.status,
+        verdict.starts,
+        verdict.stdout,
+        verdict.stderr
     );
     Ok(())
 }

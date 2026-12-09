@@ -16,7 +16,10 @@
 //! `https://` address or one pointer of a configured source. A program that is missing,
 //! fails, outlives its time or prints anything but that JSON makes the answer `unavailable`,
 //! never an error: context is optional, and the cycle goes on without it. Each run is one line
-//! on standard error.
+//! on standard error. A program that exits non-zero, is stopped by a signal or outlives its time
+//! adds one line before it, naming the program and how it ended, with the last line that is not
+//! blank of what it wrote on its standard error, so the operator sees why; nothing it wrote there
+//! reaches the answer.
 
 pub mod scope;
 
@@ -30,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::ContextSourceConfig;
 use crate::pointer::{is_web_address, Schemes};
 use crate::proc;
-use crate::redact::one_line;
+use crate::redact::{flattened, one_line};
 
 /// What one context read is about, named as its caller gave it: `Scope` owns the name and
 /// `Scope<&str>` borrows it.
@@ -296,7 +299,12 @@ pub fn read(prepared: Prepared) -> WindowContext {
     } else {
         match call(&config, &window, &subjects, &schemes, budget, seconds) {
             Ok((items, dropped, unavailable)) => (items, dropped, unavailable.clone(), unavailable),
-            Err(failure) => (Vec::new(), 0, Some(failure.reason), Some(failure.detail)),
+            Err(failure) => {
+                if let Some(line) = &failure.stderr {
+                    eprintln!("{}", relay_line(&window, &config, &failure.reason, line));
+                }
+                (Vec::new(), 0, Some(failure.reason), Some(failure.detail))
+            }
         }
     };
     let answer = WindowContext {
@@ -311,6 +319,27 @@ pub fn read(prepared: Prepared) -> WindowContext {
         log_line(&answer, started.elapsed(), detail.as_deref())
     );
     answer
+}
+
+/// The line that relays the last line a failed program wrote on its standard error: the scope,
+/// the program and how it ended, then that line. It is outside text, so the whole line is one
+/// line with no credential and cut to a log line's length, as every line quoting outside text is
+/// ([`one_line`]); the credentials go before the cut, so no cut leaves part of one.
+fn relay_line(window: &str, config: &ContextSourceConfig, reason: &str, line: &str) -> String {
+    let program = config.command.first().map_or("", String::as_str);
+    one_line(&format!(
+        "context source: window {window}: {program}: {reason}; its last line on standard error: {line}"
+    ))
+}
+
+/// The last line of `stderr` with anything to show once flattened (no control character or
+/// white space alone), or `None` when every line is blank.
+fn last_stderr_line(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .rev()
+        .find(|line| !flattened(line).is_empty())
+        .map(str::to_owned)
 }
 
 /// The one line a run writes to standard error: counts and times, never an item's text.
@@ -331,10 +360,12 @@ fn log_line(answer: &WindowContext, elapsed: Duration, detail: Option<&str>) -> 
     one_line(&line)
 }
 
-/// Why a run gave no context: what the answer says, and what the log line says.
+/// Why a run gave no context: what the answer says, what the log line says, and, for a program
+/// that failed, the last line that is not blank of what it wrote on its standard error.
 struct Failure {
     reason: String,
     detail: String,
+    stderr: Option<String>,
 }
 
 impl Failure {
@@ -342,6 +373,15 @@ impl Failure {
         Self {
             reason: reason.to_owned(),
             detail: detail.into(),
+            stderr: None,
+        }
+    }
+
+    /// This failure, with the last line that is not blank of the program's standard error.
+    fn with_stderr(self, stderr: &str) -> Self {
+        Self {
+            stderr: last_stderr_line(stderr),
+            ..self
         }
     }
 }
@@ -377,7 +417,7 @@ fn call(
     )
     .map_err(|error| {
         let detail = format!("{error:#}");
-        if error.downcast_ref::<proc::TimedOut>().is_some() {
+        if let Some(stopped) = error.downcast_ref::<proc::TimedOut>() {
             Failure::new(
                 &format!(
                     "the context source did not answer within {}s",
@@ -385,6 +425,7 @@ fn call(
                 ),
                 detail,
             )
+            .with_stderr(stopped.stderr())
         } else {
             Failure::new(
                 &format!(
@@ -400,7 +441,7 @@ fn call(
             |code| format!("exited with status {code}"),
         );
         let reason = format!("the context source {status}");
-        return Err(Failure::new(&reason, reason.clone()));
+        return Err(Failure::new(&reason, reason.clone()).with_stderr(&output.stderr));
     }
     let answer: Answer = serde_json::from_str::<serde_json::Value>(&output.stdout)
         .ok()

@@ -214,8 +214,9 @@ fn poll_until_ready(
 
 /// Reads `pipe` to its end, or fails once the deadline passes or it has held more than `limit`
 /// bytes. A failure drops the pipe, so a writer that goes on writing gets `EPIPE` rather than
-/// filling this process's memory.
-fn read_pipe_until<R>(mut pipe: R, deadline: Instant, limit: usize) -> std::io::Result<Vec<u8>>
+/// filling this process's memory. What it read comes back beside how the read ended, also when
+/// it failed, so a run stopped at its deadline still shows what the program wrote before then.
+fn read_pipe_until<R>(mut pipe: R, deadline: Instant, limit: usize) -> PipeRead
 where
     R: Read + AsRawFd,
 {
@@ -223,25 +224,32 @@ where
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 8_192];
     loop {
-        poll_until_ready(descriptor, libc::POLLIN | libc::POLLHUP, deadline)?;
+        if let Err(error) = poll_until_ready(descriptor, libc::POLLIN | libc::POLLHUP, deadline) {
+            return (buffer, Err(error));
+        }
         if Instant::now() >= deadline {
-            return Err(deadline_error());
+            return (buffer, Err(deadline_error()));
         }
-        let bytes_read = pipe.read(&mut chunk)?;
-        if bytes_read == 0 {
-            return Ok(buffer);
-        }
-        let bytes = chunk.get(..bytes_read).ok_or_else(|| {
-            std::io::Error::other("pipe returned more bytes than the read buffer can hold")
-        })?;
+        let bytes_read = match pipe.read(&mut chunk) {
+            Ok(0) => return (buffer, Ok(())),
+            Ok(count) => count,
+            Err(error) => return (buffer, Err(error)),
+        };
+        let Some(bytes) = chunk.get(..bytes_read) else {
+            let error =
+                std::io::Error::other("pipe returned more bytes than the read buffer can hold");
+            return (buffer, Err(error));
+        };
         if buffer.len().saturating_add(bytes.len()) > limit {
-            return Err(std::io::Error::other(format!(
-                "output exceeds {limit} bytes"
-            )));
+            let error = std::io::Error::other(format!("output exceeds {limit} bytes"));
+            return (buffer, Err(error));
         }
         buffer.extend_from_slice(bytes);
     }
 }
+
+/// What a pipe reader read, and how its read ended.
+type PipeRead = (Vec<u8>, std::io::Result<()>);
 
 /// Writes `input` to `pipe` by the deadline. The pipe is made nonblocking first: a write of more
 /// than the pipe holds to a child that never reads would otherwise block past the deadline,
@@ -292,21 +300,17 @@ where
     Ok(())
 }
 
-fn join_reader(
-    program: &str,
-    stream: &str,
-    reader: JoinHandle<std::io::Result<Vec<u8>>>,
-) -> Result<Vec<u8>> {
-    let output = reader
+fn join_reader(program: &str, stream: &str, reader: JoinHandle<PipeRead>) -> Result<Vec<u8>> {
+    let (bytes, read) = reader
         .join()
         .map_err(|_| anyhow!("{program}: {stream} reader failed"))?;
-    checked_reader_output(program, stream, output)
+    checked_reader_output(program, stream, read.map(|()| bytes))
 }
 
 fn join_readers(
     program: &str,
-    stdout_reader: JoinHandle<std::io::Result<Vec<u8>>>,
-    stderr_reader: JoinHandle<std::io::Result<Vec<u8>>>,
+    stdout_reader: JoinHandle<PipeRead>,
+    stderr_reader: JoinHandle<PipeRead>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let stdout = join_reader(program, "stdout", stdout_reader)?;
     let stderr = join_reader(program, "stderr", stderr_reader)?;
@@ -339,6 +343,16 @@ fn kill_process_group(child: &std::process::Child, program: &str, timeout: Durat
 pub struct TimedOut {
     program: String,
     timeout: Duration,
+    stderr: String,
+}
+
+impl TimedOut {
+    /// What the program wrote on its standard error before it was stopped, within the run's
+    /// limit for standard error.
+    #[must_use]
+    pub fn stderr(&self) -> &str {
+        &self.stderr
+    }
 }
 
 impl std::fmt::Display for TimedOut {
@@ -354,10 +368,11 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
-fn timeout_error(program: &str, timeout: Duration) -> anyhow::Error {
+fn timeout_error(program: &str, timeout: Duration, stderr: String) -> anyhow::Error {
     anyhow::Error::new(TimedOut {
         program: program.to_owned(),
         timeout,
+        stderr,
     })
 }
 
@@ -498,11 +513,14 @@ pub fn run_command_limited(
             .wait()
             .map_err(|error| anyhow!("{program}: waiting after timeout: {error}"))?;
     }
-    if stdout_reader.is_finished() && stderr_reader.is_finished() {
-        join_readers(program, stdout_reader, stderr_reader)
-            .map_err(|_| timeout_error(program, timeout))?;
-    }
-    Err(timeout_error(program, timeout))
+    // The deadline has passed, so the standard error reader stops at its next poll, and what it
+    // read is what the program wrote before it was stopped. The standard output reader is left
+    // to stop on its own: a stopped run's answer is never read.
+    let stderr = stderr_reader.join().map_or_else(
+        |_| String::new(),
+        |(bytes, _)| String::from_utf8_lossy(&bytes).into_owned(),
+    );
+    Err(timeout_error(program, timeout, stderr))
 }
 
 #[cfg(test)]
@@ -557,6 +575,24 @@ mod tests {
             Some("sleep: timed out after 1s".to_owned())
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A run stopped at its deadline keeps what the program wrote on its standard error before
+    /// then, which is often the only sign of what it was waiting on.
+    #[test]
+    fn a_run_stopped_at_its_deadline_keeps_what_it_wrote_on_stderr() -> Result<()> {
+        let error = run(
+            "sh",
+            &["-c", "echo 'waiting on the tracker' >&2; exec sleep 30"],
+            Duration::from_secs(1),
+        )
+        .err()
+        .ok_or_else(|| anyhow!("a run past its deadline succeeded"))?;
+        let stopped = error
+            .downcast_ref::<TimedOut>()
+            .ok_or_else(|| anyhow!("not a timeout: {error:#}"))?;
+        assert_eq!(stopped.stderr(), "waiting on the tracker\n");
+        Ok(())
     }
 
     #[test]

@@ -247,6 +247,157 @@ fn a_context_source_that_fails_or_floods_answers_unavailable() -> Result<()> {
     Ok(())
 }
 
+/// The fixed words of the line the server's log gets when a context source fails and wrote on
+/// its standard error: the line after them is the last line the program wrote there.
+const RELAYED: &str = "its last line on standard error: ";
+
+/// The words every relay line holds, however little follows them: a log line ends with no
+/// space, so a relay of nothing would end in `error:`, which [`RELAYED`] would not match.
+const RELAY_WORDS: &str = "its last line on standard error";
+
+/// Runs a context source that ends as `stub` says behind a server whose standard error is kept,
+/// asks it for the window's context, and answers the reply, the server's standard error and the
+/// program's path.
+fn failed_read(label: &str, stub: &str, extra: &str) -> Result<(support::Reply, String, String)> {
+    let (tree, window, _) = tree_with_source(label, stub, extra)?;
+    let root = tree.parent().context("the fixture has a root")?;
+    let log = root.join("server-stderr");
+    let program = root.join("context-stub").display().to_string();
+    let server = Server::start_with_stderr(&tree, &[], std::fs::File::create(&log)?)?;
+    let reply = ask(&server, &window, Some(CYCLE));
+    drop(server);
+    let text = std::fs::read_to_string(&log);
+    remove_fixture(&tree)?;
+    Ok((reply?, text?, program))
+}
+
+/// The server's log lines that relay what a context source wrote on its standard error.
+fn relayed(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.contains(RELAY_WORDS))
+        .collect()
+}
+
+/// A context source that fails says why on its standard error, and that is where an operator
+/// looks: the server writes the last line that is not blank to its own log, which Cloud Logging
+/// keeps, in one line naming the program and how it ended. The reason the agent reads stays the
+/// one the answer always gave, with nothing the program wrote in it.
+#[test]
+fn a_failed_context_source_relays_its_last_stderr_line_to_the_log() -> Result<()> {
+    let (reply, log, program) = failed_read(
+        "context-stderr",
+        "echo 'reading the tracker' >&2; echo 'tracker: 401 the token was refused' >&2; printf '\\n   \\n' >&2; exit 3",
+        "",
+    )?;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        reply.text("unavailable")?,
+        "the context source exited with status 3",
+        "{}",
+        reply.body
+    );
+    assert!(!reply.body.to_string().contains("401"), "{}", reply.body);
+    let lines = relayed(&log);
+    assert_eq!(lines.len(), 1, "{log}");
+    let line = lines.first().copied().unwrap_or_default();
+    assert!(
+        line.contains(&program)
+            && line.contains("exited with status 3")
+            && line.ends_with(&format!("{RELAYED}tracker: 401 the token was refused")),
+        "{line}"
+    );
+    assert!(!log.contains("reading the tracker"), "{log}");
+    Ok(())
+}
+
+/// A context source that fails and wrote nothing on its standard error adds no line to the log:
+/// an empty relay would say the program spoke when it did not.
+#[test]
+fn a_failed_context_source_that_wrote_no_stderr_relays_nothing() -> Result<()> {
+    let (reply, log, _) = failed_read("context-no-stderr", "printf '\\n  \\n' >&2; exit 3", "")?;
+    assert!(
+        reply.text("unavailable")?.contains("exited with status 3"),
+        "{}",
+        reply.body
+    );
+    assert_eq!(relayed(&log), Vec::<&str>::new(), "{log}");
+    Ok(())
+}
+
+/// A program stopped by a signal, or stopped at its time limit, has its last line on standard
+/// error relayed too, with how it ended: the time limit's line is often the only clue to what
+/// the program was waiting on.
+#[test]
+fn a_context_source_stopped_by_a_signal_or_its_time_limit_relays_its_last_stderr_line() -> Result<()>
+{
+    for (label, stub, extra, how, said) in [
+        (
+            "context-stderr-signal",
+            "echo 'tracker: out of memory' >&2; kill -KILL $$",
+            "",
+            "was stopped by a signal",
+            "tracker: out of memory",
+        ),
+        (
+            "context-stderr-timeout",
+            "echo 'tracker: still waiting on the search' >&2; exec sleep 60",
+            "timeout_secs = 1\n",
+            "did not answer within 1s",
+            "tracker: still waiting on the search",
+        ),
+    ] {
+        let (reply, log, program) = failed_read(label, stub, extra)?;
+        assert!(
+            reply.text("unavailable")?.contains(how),
+            "{label}: {}",
+            reply.body
+        );
+        assert!(
+            !reply.body.to_string().contains(said),
+            "{label}: {}",
+            reply.body
+        );
+        let lines = relayed(&log);
+        assert_eq!(lines.len(), 1, "{label}: {log}");
+        let line = lines.first().copied().unwrap_or_default();
+        assert!(
+            line.contains(&program) && line.contains(how) && line.ends_with(said),
+            "{label}: {line}"
+        );
+    }
+    Ok(())
+}
+
+/// What a program writes on its standard error is outside text: the relayed line is one line,
+/// with no control character, cut to a bounded length, and with no credential in it.
+#[test]
+fn a_relayed_stderr_line_is_one_bounded_line_with_no_credential() -> Result<()> {
+    let token = format!("ghp_{}", "A".repeat(36));
+    let (_, log, _) = failed_read(
+        "context-stderr-bounded",
+        &format!(
+            "printf 'tracker: \\033[2Jtoken {token} refused %s\\n' \"$(head -c 5000 /dev/zero | tr '\\0' x)\" >&2; exit 4"
+        ),
+        "",
+    )?;
+    let lines = relayed(&log);
+    assert_eq!(lines.len(), 1, "{log}");
+    let line = lines.first().copied().unwrap_or_default();
+    assert!(
+        line.contains("exited with status 4")
+            && line.contains("tracker: [2Jtoken [redacted] refused xxx"),
+        "{line}"
+    );
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+    assert!(!log.contains(&token), "{log}");
+    assert!(
+        line.chars().count() <= 400,
+        "{} characters: {line}",
+        line.chars().count()
+    );
+    Ok(())
+}
+
 /// However much the program answers within its output cap, the items stay under the answer's
 /// byte cap and the answer counts what it left out.
 #[test]

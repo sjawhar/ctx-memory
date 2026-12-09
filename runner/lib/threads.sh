@@ -266,25 +266,6 @@ pointer must be acknowledged before its ledger line. A source-backed note with n
 not fully handled must not appear in done."
 }
 
-# Writes $1.result.json, the result of session $1 that thread-report.sh reads: the thread keys of
-# assignment file $2, its start and end times, status $4 (judge_session's), the done entries of
-# result $3, its cost and its model turns, with $5 its kind, worker when it is left out.
-write_session_result() {
-	result_end="$(cat "$1.ended")"
-	result_start="$(stat -c %Y "$1/.started")"
-	{ printf '%s\n' "$3"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "${5-worker}" \
-		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$4" \
-		--slurpfile assignment "$2" '
-		(input|fromjson) as $result
-		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
-		| {session:$session,kind:$kind,threads:[$assignment[0].threads[].thread_key],
-			started:$started,ended:$ended,status:$status,done:$result.done,
-			cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
-				then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
-	chown 0:0 "$1.result.json"
-	chmod 0644 "$1.result.json"
-}
-
 run_thread_round() {
 	round="$1"
 	read_marker_before
