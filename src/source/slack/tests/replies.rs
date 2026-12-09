@@ -728,7 +728,8 @@ fn window_ends(draw: &mut Draw) -> Result<Vec<DateTime<Utc>>> {
             900, 900, 900, 3_600, 10_800, 86_400, 259_200, 518_400, 777_600,
         ]);
         let last = *ends.last().context("a window end")?;
-        ends.push(last + Duration::seconds(gap));
+        let fraction = Duration::milliseconds(draw.pick(&[0_i64, 0, 250, 999]));
+        ends.push(last + Duration::seconds(gap) + fraction);
     }
     Ok(ends)
 }
@@ -753,7 +754,10 @@ fn threads_around(draw: &mut Draw, ends: &[DateTime<Utc>]) -> Result<Vec<Generat
             replies.push(if !later.is_empty() && draw.below(4) == 0 {
                 draw.pick(&later)
             } else {
-                parent + Duration::seconds(1) + draw.seconds((last - parent).num_seconds() + 600)
+                parent
+                    + Duration::seconds(1)
+                    + draw.seconds((last - parent).num_seconds() + 600)
+                    + Duration::milliseconds(draw.pick(&[0_i64, 0, 500]))
             });
         }
         replies.sort();
@@ -813,10 +817,14 @@ fn consecutive_windows_store_each_message_once_and_lose_none() -> Result<()> {
         }
         write_index(&root, &index)?;
         let mut cursor = first.to_rfc3339_opts(SecondsFormat::Secs, true);
+        // Where the 0.4.5 selection has stored through: each window's exact end, whatever
+        // cursor the fetch wrote, so a cursor that falls short shows as a message stored twice.
+        let mut through = first;
         let (mut stored_once, mut stored_once_before) = (BTreeSet::new(), BTreeSet::new());
         for &window_end in ends.iter().skip(1) {
             let start = slack_cursor(&cursor)?;
             let end = (start + Duration::days(7)).min(window_end);
+            let end_before = (through + Duration::days(7)).min(window_end);
             let read_at = window_end + Duration::seconds(draw.pick(&[0_i64, 0, 30, 120]));
             let page = PageSize(usize::try_from(1 + draw.below(6))?);
             let api = slack_as_of(&threads, read_at, page);
@@ -832,7 +840,10 @@ fn consecutive_windows_store_each_message_once_and_lose_none() -> Result<()> {
                 now.len(),
                 "seed {seed}: stored twice: {now:?}"
             );
-            let before = v0_4_5::stored(&control, CHANNEL, start, end, window_end, 30, &mut index)?;
+            let before = v0_4_5::stored(
+                &control, CHANNEL, through, end_before, window_end, 30, &mut index,
+            )?;
+            through = end_before;
             for (pointer, context) in &before {
                 assert_eq!(
                     now_once.get(pointer),
@@ -858,7 +869,12 @@ fn consecutive_windows_store_each_message_once_and_lose_none() -> Result<()> {
                 .len()
                 .saturating_sub(api.reply_calls.borrow().len());
             cursor = moved_cursor(&messages)?;
-            assert_eq!(slack_cursor(&cursor)?, end, "seed {seed}: {cursor}");
+            // The cursor never passes the window end, and stays within its second.
+            let moved = slack_cursor(&cursor)?;
+            assert!(
+                moved <= end && end - moved < Duration::seconds(1),
+                "seed {seed}: the cursor {cursor} is not at {end}"
+            );
         }
         std::fs::remove_dir_all(&root)?;
     }

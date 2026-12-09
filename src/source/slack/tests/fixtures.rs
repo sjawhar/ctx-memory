@@ -249,8 +249,13 @@ pub(super) fn at(value: &str) -> Result<DateTime<Utc>> {
         .with_context(|| format!("parsing test timestamp {value}"))
 }
 
+/// `timestamp` as Slack writes a message's `ts`: seconds, and the microseconds after them.
 pub(super) fn slack_ts(timestamp: DateTime<Utc>) -> String {
-    format!("{}.000000", timestamp.timestamp())
+    format!(
+        "{}.{:06}",
+        timestamp.timestamp(),
+        timestamp.timestamp_subsec_micros()
+    )
 }
 
 pub(super) fn fetch_request(
