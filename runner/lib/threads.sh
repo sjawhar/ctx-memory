@@ -208,6 +208,12 @@ report_blocked_threads() {
 	reported_blocked="$(printf '%s\n' "$new_blocked" "${reported_blocked:-[]}" | jq -cs '.[1]+(.[0]|map(.key))|unique')"
 }
 
+# Writes context file $2 for the worker whose assignment file is $1: {"threads":[{thread_key,
+# subjects, items, unavailable?}]}, from one `ctx --json context --thread <key>` for each thread
+# within the round's budget, a thread past it or whose read fails being `unavailable`. The file
+# is at most 98,304 bytes: past that each thread's items are left out, then its subjects, then
+# each thread is only its key and `unavailable`; and when even that is past the bound the file is
+# {"threads":[],"unavailable"}, which context.md reads as no context.
 write_thread_context() {
 	thread_context='{"threads":[]}'
 	for context_key in $(jq -r '.threads[].thread_key' "$1"); do
@@ -234,6 +240,12 @@ write_thread_context() {
 	fi
 	if [ "${#thread_context}" -ge 98304 ]; then
 		thread_context="$(printf '%s' "$thread_context" | jq -c '.threads|=map(.subjects=[]|.unavailable="context exceeded the file limit")')"
+	fi
+	if [ "${#thread_context}" -ge 98304 ]; then
+		thread_context="$(printf '%s' "$thread_context" | jq -c '.threads|=map({thread_key,unavailable:"its context is larger than the worker allows"})')"
+	fi
+	if [ "${#thread_context}" -ge 98304 ]; then
+		thread_context='{"threads":[],"unavailable":"the context is larger than the worker allows"}'
 	fi
 	rm -f "$2"
 	(umask 022 && printf '%s\n' "$thread_context" >"$2")

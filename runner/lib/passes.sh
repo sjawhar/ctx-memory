@@ -60,8 +60,10 @@ chunk_records() {
 # given at most 20 seconds and all of them PASS_CONTEXT_SECONDS together; a record read past that
 # budget, or whose read fails, is `unavailable`, since context is optional and the chunk goes on
 # without it. The file is root's, mode 0644, and at most PASS_CONTEXT_BYTES bytes: past that each
-# record's items are left out, then its subjects. A file the session's user could rewrite starts
-# no session, and a termination signal stops the reads and answers non-zero.
+# record's items are left out, then its subjects, then each record is only its path and
+# `unavailable`; and when even that is past the bound the file is {"records":[],"unavailable"},
+# which revisit.md reads as no context for any record. A file the session's user could rewrite
+# starts no session, and a termination signal stops the reads and answers non-zero.
 write_pass_context() {
 	pass_context_left="$PASS_CONTEXT_SECONDS"
 	pass_context='{"records":[]}'
@@ -98,6 +100,12 @@ EOF
 	fi
 	if [ "${#pass_context}" -ge "$PASS_CONTEXT_BYTES" ]; then
 		pass_context="$(printf '%s' "$pass_context" | jq -c '.records |= map(.subjects = [] | .unavailable = "context exceeded the file limit")')"
+	fi
+	if [ "${#pass_context}" -ge "$PASS_CONTEXT_BYTES" ]; then
+		pass_context="$(printf '%s' "$pass_context" | jq -c '.records |= map({path, unavailable: "its context is larger than the pass allows"})')"
+	fi
+	if [ "${#pass_context}" -ge "$PASS_CONTEXT_BYTES" ]; then
+		pass_context='{"records":[],"unavailable":"the context is larger than the pass allows"}'
 	fi
 	rm -f "$2" || return 1
 	(umask 022 && printf '%s\n' "$pass_context" >"$2") || return 1

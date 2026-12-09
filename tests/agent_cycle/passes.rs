@@ -638,6 +638,111 @@ fn only_a_pass_that_uses_context_reads_each_records_context() -> Result<()> {
     Ok(())
 }
 
+/// The most bytes `runner/lib/passes.sh` lets a chunk's context file hold (`PASS_CONTEXT_BYTES`).
+const PASS_CONTEXT_BYTES: usize = 196_608;
+
+/// `count` record paths of 240 bytes each, `questions/0000-qq…q.md`, `questions/0001-qq…q.md`, …
+fn long_record_paths(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|n| format!("questions/{n:04}-{}.md", "q".repeat(240 - 18)))
+        .collect()
+}
+
+/// The text of `{"records": entries}` as jq's compact output spells it, for each path `entry`
+/// gives: the size a context file of those entries has.
+fn context_text(paths: &[String], entry: impl Fn(&str) -> Value) -> String {
+    json!({"records": paths.iter().map(|path| entry(path)).collect::<Vec<_>>()}).to_string()
+}
+
+/// Runs the revisit pass over `paths`, all citing one thread, so they are one chunk however many
+/// they are, and answers the text of that chunk's context file.
+fn context_file_of_one_thread(label: &str, paths: &[String]) -> Result<String> {
+    let items: Vec<Value> = paths
+        .iter()
+        .map(|path| open_record(path, &["echo:C0EXAMPLE01/T"]))
+        .collect();
+    let rig = PassRig::new(label, "revisit", &items)?;
+    let verdict = rig.run("revisit", None)?;
+    ensure_succeeded(
+        &verdict,
+        "the revisit pass's one chunk ended with its report",
+    )?;
+    ensure!(
+        verdict.starts == names(&["c1"]),
+        "the records of one thread ran as more than one chunk: {:?}",
+        verdict.starts
+    );
+    Ok(rig.text(&format!("data/agent-sessions/{EXECUTION}.c1.context.json")))
+}
+
+/// A chunk's context file stays within its bound even when dropping every item and subject is
+/// not enough: 620 records of one thread, whose paths are long, still pass the bound then. Each
+/// entry is then only its path and why it has no context, and the file fits.
+#[test]
+fn a_context_file_past_its_bound_with_no_items_or_subjects_keeps_each_path_unavailable(
+) -> Result<()> {
+    let paths = long_record_paths(620);
+    let stripped = context_text(
+        &paths,
+        |path| json!({"path": path, "subjects": [], "items": [], "unavailable": "context exceeded the file limit"}),
+    );
+    let short = context_text(
+        &paths,
+        |path| json!({"path": path, "unavailable": "its context is larger than the pass allows"}),
+    );
+    ensure!(
+        stripped.len() >= PASS_CONTEXT_BYTES && short.len() < PASS_CONTEXT_BYTES,
+        "the records do not pass the bound with no items and no subjects ({} bytes) and fit with \
+         only their paths ({} bytes), so this test checks nothing",
+        stripped.len(),
+        short.len()
+    );
+
+    let text = context_file_of_one_thread("pass-context-paths-only", &paths)?;
+    ensure!(
+        text.len() <= PASS_CONTEXT_BYTES,
+        "the context file holds {} bytes, past its bound of {PASS_CONTEXT_BYTES}",
+        text.len()
+    );
+    let context: Value = serde_json::from_str(&text)?;
+    let expected: Value = serde_json::from_str(&short)?;
+    ensure!(
+        context == expected,
+        "the context file is not each path with its context unavailable; its first entry: {}",
+        at(&context, "/records/0")
+    );
+    Ok(())
+}
+
+/// When even each record's path and reason pass the bound, 700 records of one thread here, the
+/// whole context file says the context is unavailable, in a few bytes: revisit.md reads a
+/// record with no entry as one with no context, as context.md reads a file that is unavailable.
+#[test]
+fn a_context_file_whose_paths_alone_pass_its_bound_says_the_whole_context_is_unavailable(
+) -> Result<()> {
+    let paths = long_record_paths(700);
+    let short = context_text(
+        &paths,
+        |path| json!({"path": path, "unavailable": "its context is larger than the pass allows"}),
+    );
+    ensure!(
+        short.len() >= PASS_CONTEXT_BYTES,
+        "the records' paths and reasons fit the bound ({} bytes), so this test checks nothing",
+        short.len()
+    );
+
+    let text = context_file_of_one_thread("pass-context-unavailable", &paths)?;
+    let context: Value = serde_json::from_str(&text)?;
+    ensure!(
+        context
+            == json!({"records": [], "unavailable": "the context is larger than the pass allows"}),
+        "the context file of {} bytes is not the whole context unavailable; it starts {}",
+        text.len(),
+        text.chars().take(300).collect::<String>()
+    );
+    Ok(())
+}
+
 /// A chunk session that moved the marker fails the pass, and no chunk starts after its round:
 /// a pass that moved the marker skipped messages no cycle comes back to.
 #[test]
