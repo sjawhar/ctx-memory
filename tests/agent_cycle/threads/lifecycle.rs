@@ -415,9 +415,9 @@ fn session_names_taken(execution: &str, names: &[&str]) -> Result<Vec<bool>> {
 }
 
 /// The runner's one pattern of session names takes every name an execution gives its sessions, in
-/// its first task attempt and in a later one, a maintenance pass's chunk sessions and their fresh
-/// sessions among them, and no name of another execution, of an attempt numbered 0 or with a
-/// leading zero, or of another shape.
+/// its first task attempt and in a later one, a maintenance pass's chunk sessions, their fresh
+/// sessions and the two halves of a chunk run again among them, and no name of another
+/// execution, of an attempt numbered 0 or with a leading zero, or of another shape.
 #[test]
 fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Result<()> {
     let taken = [
@@ -436,6 +436,9 @@ fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Resul
         "trial-test.c68r",
         "trial-test.a2.c3",
         "trial-test.a2.c3r",
+        "trial-test.c1a",
+        "trial-test.c12b",
+        "trial-test.a2.c3a",
     ];
     let refused = [
         "trial-test2",
@@ -454,6 +457,10 @@ fn one_session_name_pattern_takes_both_attempt_forms_and_nothing_else() -> Resul
         "trial-test.c1rr",
         "trial-test.c1-retry",
         "trial-test.r1w1.c1",
+        "trial-test.c1ab",
+        "trial-test.c1ar",
+        "trial-test.c1ra",
+        "trial-test.c1c",
         "",
     ];
     assert_eq!(

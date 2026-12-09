@@ -861,7 +861,7 @@ fn thread_report_reads_large_runner_results_with_each_childs_end_time_and_comple
                 h.root.join(format!("{session}.events.json")),
                 format!("{events}\n"),
             )?;
-            let out=h.run(&format!("ctx_session={session}; write_session_result \"$TEST_ROOT/{session}\" \"$TEST_ROOT/assignment\" \"$(cat \"$TEST_ROOT/result\")\" 0"))?;
+            let out=h.run(&format!("ctx_session={session}; write_session_result \"$TEST_ROOT/{session}\" worker 0 \"$(thread_session_fields \"$TEST_ROOT/assignment\" \"$(cat \"$TEST_ROOT/result\")\")\""))?;
             ensure!(
                 out.status.success(),
                 "{}",

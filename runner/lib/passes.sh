@@ -1,20 +1,21 @@
 # shellcheck shell=sh disable=SC2154
 # The ingest runner's maintenance passes, which run-cycle.sh sources from the directory lib beside
 # it after its checks: `run-cycle.sh maintain <pass>` runs the pass over the open records in
-# chunks, each holding the records of whole threads (chunk_records), up to CTX_INGEST_WORKERS chunk
-# sessions at once. Each chunk's session reads its records file and, for a pass that reads context,
-# its context file, both root's beside the transcript directories. It starts and judges sessions
-# with sessions.sh, reads the marker with ledger.sh and states the shell rule with run-cycle.sh's
-# shell_rule. The settings and state it reads beyond its own (runner_lib, execution, run_name,
-# pass, nonce, SESSION_MINUTES, CTX_INGEST_WORKERS, CTX_DATA_DIR, AGENT_USER) are the
-# entrypoint's, set before it calls these functions, which a check of this file alone cannot see;
-# so it leaves SC2154 out. Its sessions are named after the run: run_name.c<K> for chunk K, and
-# run_name.c<K>r for that chunk's fresh session.
+# chunks of records that share threads (chunk_records), up to CTX_INGEST_WORKERS chunk sessions at
+# once. Each chunk's session reads its records file and, for a pass that reads context, its
+# context file, both root's beside the transcript directories. It starts and judges sessions with
+# sessions.sh, reads the marker with ledger.sh, holds a context file under its bound with
+# context.sh and states the shell rule with run-cycle.sh's shell_rule. The settings and state it
+# reads beyond its own (runner_lib, execution, run_name, pass, nonce, SESSION_MINUTES,
+# CTX_INGEST_WORKERS, CTX_DATA_DIR, AGENT_USER) are the entrypoint's, set before it calls these
+# functions, which a check of this file alone cannot see; so it leaves SC2154 out. Its sessions
+# are named after the run: run_name.c<K> for chunk K, run_name.c<K>r for that chunk's fresh
+# session, and run_name.c<K>a and run_name.c<K>b for the two halves its records run again as.
 
-# A pass's limits: the records one chunk holds at most, unless the records of one thread are more;
-# the passes that read each record's context, separated by spaces; the seconds the context reads
-# of one chunk take together at most, and the bytes of its context file at most; and the chunks
-# one pass runs at most.
+# A pass's limits: the records one chunk holds at most, unless records that share threads are
+# more, up to twice as many; the passes that read each record's context, separated by spaces; the
+# seconds the context reads of one chunk take together at most, and the bytes of its context file
+# at most; and the chunks one pass runs at most.
 PASS_RECORDS_PER_SESSION=25
 PASS_CONTEXT="revisit"
 PASS_CONTEXT_SECONDS=300
@@ -22,32 +23,61 @@ PASS_CONTEXT_BYTES=196608
 MAX_CHUNKS=999
 
 # The chunks of the open records that `ctx open --json --threads` answered in $1, at most $2 records
-# a chunk, as one JSON array of chunks, each an array of {path, sha256}. A record goes with the
-# smallest thread key it cites, or alone under `record:<path>` when it cites none; the groups are
-# taken in key order, each with its records in path order, and consecutive groups fill a chunk up
-# to $2 records, while a group larger than that is a chunk of its own, so no thread's records are
-# split. An answer that does not list each open record's path and hash fails with one line, and
-# more than MAX_CHUNKS chunks is refused.
+# a chunk, on UTC day number $3, as one JSON array of chunks, each an array of {path, sha256}.
+# Records that cite a common thread are one group, transitively; a record that cites none is a
+# group of its own, keyed `record:<path>`. Each group lists its records in key-then-path order (a
+# record's key is the smallest it cites), the groups are taken in the order of their smallest key,
+# and consecutive groups fill a chunk up to $2 records; a group of more than $2 but at most twice
+# $2 is a chunk of its own. A group of more than twice $2 is turned to start at its record
+# number $3 mod its size and split into chunks of $2, and the pass says so on standard error,
+# `run-cycle: <pass>: <n> records that share threads were split into <k> chunks`: records fewer
+# than $2 places apart in key-then-path order share a chunk on some days, and records farther
+# apart in a split group are never compared (duplicates of one item usually sit close together,
+# since they cite the same threads). Each chunk then lists its records starting at its record
+# number $3 mod its length, so a session that runs out of time stops at different records on
+# different days. An answer that does not list each open record's path and hash fails with one
+# line, and more than MAX_CHUNKS chunks is refused.
 chunk_records() {
-	if ! chunked="$(printf '%s' "$1" | jq -ce --argjson per "$2" '
+	if ! chunked="$(printf '%s' "$1" | jq -ce --argjson per "$2" --argjson day "$3" '
+		def turned: if length == 0 then . else ($day % length) as $at | .[$at:] + .[:$at] end;
+		def flush: if (.current | length) > 0 then .chunks += [.current] | .current = [] else . end;
 		.data.items
 		| if type == "array" and all(.[]; type == "object"
 				and (.path | type) == "string" and (.sha256 | type) == "string")
 			then . else error("not the open records") end
-		| map({path, sha256, key: (((.threads // []) | map(strings) | min) // ("record:" + .path))})
-		| group_by(.key)
-		| map(sort_by(.path) | map({path, sha256}))
-		| reduce .[] as $group ({chunks: [], current: []};
-			if ($group | length) > $per then
-				.chunks += ((if (.current | length) > 0 then [.current] else [] end) + [$group])
-				| .current = []
-			elif (.current | length) + ($group | length) > $per then
-				.chunks += [.current] | .current = $group
+		| map({path, sha256, keys: (((.threads // []) | map(strings) | unique) as $threads
+			| if ($threads | length) > 0 then $threads else ["record:" + .path] end)})
+		| reduce .[] as $record ({owner: {}, groups: []};
+			([$record.keys[] as $key | .owner[$key] // empty] | unique) as $found
+			| (if ($found | length) == 0 then (.groups | length) else $found[0] end) as $into
+			| reduce $found[1:][] as $other (.;
+				reduce .groups[$other][].keys[] as $key (.; .owner[$key] = $into)
+				| .groups[$into] += .groups[$other]
+				| .groups[$other] = null)
+			| .groups[$into] = ((.groups[$into] // []) + [$record])
+			| reduce $record.keys[] as $key (.; .owner[$key] = $into))
+		| [.groups[] | select(. != null) | map(. + {key: (.keys | min)}) | sort_by(.key, .path)]
+		| sort_by(.[0].key)
+		| map(map({path, sha256}))
+		| reduce .[] as $group ({chunks: [], current: [], splits: []};
+			($group | length) as $size
+			| if $size > 2 * $per then
+				flush
+				| ($group | turned) as $turned
+				| ([range(0; $size; $per) as $start | $turned[$start:$start + $per]]) as $parts
+				| .chunks += $parts
+				| .splits += [{records: $size, chunks: ($parts | length)}]
+			elif $size > $per then flush | .chunks += [$group]
+			elif (.current | length) + $size > $per then .chunks += [.current] | .current = $group
 			else .current += $group end)
-		| .chunks + (if (.current | length) > 0 then [.current] else [] end)' 2>/dev/null)"; then
+		| flush
+		| {chunks: (.chunks | map(turned)), splits}' 2>/dev/null)"; then
 		echo "run-cycle: ctx open did not answer each open record's path and sha256" >&2
 		return 1
 	fi
+	printf '%s' "$chunked" | jq -r --arg pass "$pass" \
+		'.splits[] | "run-cycle: \($pass): \(.records) records that share threads were split into \(.chunks) chunks"' >&2
+	chunked="$(printf '%s' "$chunked" | jq -c '.chunks')"
 	chunk_total="$(printf '%s' "$chunked" | jq length)"
 	if [ "$chunk_total" -gt "$MAX_CHUNKS" ]; then
 		refuse "the open records make $chunk_total chunks of at most $2 record(s), more than the $MAX_CHUNKS one pass runs"
@@ -55,15 +85,23 @@ chunk_records() {
 	printf '%s\n' "$chunked"
 }
 
-# Writes context file $2 for the chunk whose records file is $1: {"records":[{path, subjects,
+# Writes records file $1, JSON $2, root's and mode 0644; a file the session's user could rewrite
+# starts no session.
+write_pass_records() {
+	rm -f "$1" || return 1
+	printf '%s\n' "$2" >"$1" || return 1
+	chown 0:0 "$1" && chmod 0644 "$1" || return 1
+	if as_agent_user /usr/bin/test -w "$1"; then refuse "$AGENT_USER can rewrite $1"; fi
+}
+
+# Writes context file $2 for chunk $3 whose records file is $1: {"records":[{path, subjects,
 # items, unavailable?}]}, from one `ctx --json context --record <path>` for each record, each
 # given at most 20 seconds and all of them PASS_CONTEXT_SECONDS together; a record read past that
 # budget, or whose read fails, is `unavailable`, since context is optional and the chunk goes on
-# without it. The file is root's, mode 0644, and at most PASS_CONTEXT_BYTES bytes: past that each
-# record's items are left out, then its subjects, then each record is only its path and
-# `unavailable`; and when even that is past the bound the file is {"records":[],"unavailable"},
-# which revisit.md reads as no context for any record. A file the session's user could rewrite
-# starts no session, and a termination signal stops the reads and answers non-zero.
+# without it. The file is root's, mode 0644, and held under PASS_CONTEXT_BYTES by bound_context
+# (context.sh), whose lines name the chunk; revisit.md reads an `unavailable` entry, no entry, or
+# a file that is `unavailable` as no context. A file the session's user could rewrite starts no
+# session, and a termination signal stops the reads and answers non-zero.
 write_pass_context() {
 	pass_context_left="$PASS_CONTEXT_SECONDS"
 	pass_context='{"records":[]}'
@@ -95,18 +133,8 @@ write_pass_context() {
 	done <<EOF
 $(jq -r '.records[].path' "$1")
 EOF
-	if [ "${#pass_context}" -ge "$PASS_CONTEXT_BYTES" ]; then
-		pass_context="$(printf '%s' "$pass_context" | jq -c '.records |= map(.items = [] | .unavailable = "context items exceeded the file limit")')"
-	fi
-	if [ "${#pass_context}" -ge "$PASS_CONTEXT_BYTES" ]; then
-		pass_context="$(printf '%s' "$pass_context" | jq -c '.records |= map(.subjects = [] | .unavailable = "context exceeded the file limit")')"
-	fi
-	if [ "${#pass_context}" -ge "$PASS_CONTEXT_BYTES" ]; then
-		pass_context="$(printf '%s' "$pass_context" | jq -c '.records |= map({path, unavailable: "its context is larger than the pass allows"})')"
-	fi
-	if [ "${#pass_context}" -ge "$PASS_CONTEXT_BYTES" ]; then
-		pass_context='{"records":[],"unavailable":"the context is larger than the pass allows"}'
-	fi
+	pass_context="$(bound_context "$pass_context" records path "$PASS_CONTEXT_BYTES" pass \
+		"$pass: chunk $3")" || return 1
 	rm -f "$2" || return 1
 	(umask 022 && printf '%s\n' "$pass_context" >"$2") || return 1
 	chown 0:0 "$2" && chmod 0644 "$2" || return 1
@@ -209,19 +237,25 @@ pass's report; end it with this line, alone and as written: $(pass_complete_line
 
 # Runs maintenance pass $pass over every open record, and answers 0 only when every chunk
 # completed. It reads the marker, then `ctx open --json --threads` (a read that fails answers its
-# own status and starts no session), and splits the records into chunks (chunk_records), logging
-# `run-cycle: <pass>: <n> open record(s) in <k> chunk(s)`. Then it runs rounds of up to
-# CTX_INGEST_WORKERS chunk sessions, each with the time limit of a cycle's session: a chunk's first
-# session gets its records file, `<run>.c<K>.records.json`, `{"pass","records":[{path, sha256}]}`,
-# and for a pass PASS_CONTEXT names its context file, `<run>.c<K>.context.json`
-# (write_pass_context), both root's and closed to the session. After each round it reads the
-# marker (check_pass_marker), and a move of the pass's own, or one it cannot attribute, starts no
-# further chunk. Each session is judged with the pass's completion line; it leaves
-# `<session>.result.json` of kind chunk with its records; and each chunk's end is one line,
-# `run-cycle: <pass>: chunk <K> complete` or `… failed`. A chunk whose first session the model
-# refused, or a model error ended, gets one fresh session, `<run>.c<K>r`, in a later round, with
-# the same files, as a refused cycle does: a pass moves no marker and writes a record only to
-# change it, so running a chunk again is safe. A termination signal starts no further chunk.
+# own status and starts no session), and splits the records into chunks (chunk_records) on the
+# clock's UTC day, logging `run-cycle: <pass>: <n> open record(s) in <k> chunk(s)`. Then it runs
+# rounds of up to CTX_INGEST_WORKERS chunk sessions, each with the time limit of a cycle's
+# session: a chunk's first session gets its records file, `<run>.c<K>.records.json`,
+# `{"pass","records":[{path, sha256}]}`, and for a pass PASS_CONTEXT names its context file,
+# `<run>.c<K>.context.json` (write_pass_context), both root's and closed to the session. Each
+# session is judged with the pass's completion line, and leaves `<session>.result.json` of kind
+# chunk with its records; a chunk's end is one line, `run-cycle: <pass>: chunk <K> complete` or
+# `… failed`, right after the line judge_session wrote of it, if any. After each round it reads
+# the marker (check_pass_marker), and a move of the pass's own, or one it cannot attribute, starts
+# no further chunk. A chunk whose first session the model refused, or a model error ended, gets
+# one fresh session, `<run>.c<K>r`, in a later round, with the same files, as a refused cycle
+# does: a pass moves no marker and writes a record only to change it, so running a chunk again is
+# safe. A chunk of two records or more whose first session its time limit stopped runs again once
+# in a later round as two halves of its listed order, `<run>.c<K>a` and `<run>.c<K>b`, each with
+# a records file of its own and the chunk's context file, and the pass says `run-cycle: <pass>:
+# chunk <K> ran out of time; its <n> records run again as two chunks`; the chunk is complete when
+# both are, and a half is not run again, after its time limit, a refusal or a model error. A
+# termination signal starts no further chunk, and the pass says so in one line.
 run_pass() {
 	read_marker_before
 	pass_open_status=0
@@ -231,7 +265,8 @@ run_pass() {
 		echo "run-cycle: ctx open failed before the $pass pass (exit $pass_open_status)" >&2
 		return "$pass_open_status"
 	fi
-	pass_chunks="$(chunk_records "$pass_open" "$PASS_RECORDS_PER_SESSION")" || return 1
+	pass_day=$(($(date -u +%s) / 86400))
+	pass_chunks="$(chunk_records "$pass_open" "$PASS_RECORDS_PER_SESSION" "$pass_day")" || return 1
 	pass_chunk_count="$(printf '%s' "$pass_chunks" | jq length)" || return 1
 	pass_record_count="$(printf '%s' "$pass_chunks" | jq '[.[][]] | length')" || return 1
 	echo "run-cycle: $pass: $pass_record_count open record(s) in $pass_chunk_count chunk(s)"
@@ -243,12 +278,8 @@ run_pass() {
 	pass_completed=0
 	pass_failed=0
 	pass_round=0
-	while [ -n "$pass_queue" ]; do
-		if [ -n "${run_terminated-}" ]; then
-			echo "run-cycle: $pass: the run received a termination signal; starting no further chunk" >&2
-			pass_failed=1
-			break
-		fi
+	pass_first_halves_done=
+	while [ -n "$pass_queue" ] && [ -z "${run_terminated-}" ]; do
 		pass_round=$((pass_round + 1))
 		pass_round_jobs="$(printf '%s' "$pass_queue" | head -n "$CTX_INGEST_WORKERS")"
 		pass_queue="$(printf '%s' "$pass_queue" | tail -n "+$((CTX_INGEST_WORKERS + 1))")"
@@ -256,97 +287,129 @@ run_pass() {
 "
 		pass_started=
 		for pass_job in $pass_round_jobs; do
-			pass_chunk="${pass_job%r}"
+			pass_chunk="${pass_job%[rab]}"
 			chunk_base="$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_chunk"
 			chunk_context=
 			[ -z "$pass_reads_context" ] || chunk_context="$chunk_base.context.json"
+			job_records="$chunk_base.records.json"
+			case "$pass_job" in
+			*[ab]) job_records="$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_job.records.json" ;;
+			esac
 			if [ "$pass_job" = "$pass_chunk" ]; then
-				rm -f "$chunk_base.records.json" || return 1
-				printf '%s' "$pass_chunks" | jq -c --arg pass "$pass" --argjson index "$((pass_chunk - 1))" \
-					'{pass: $pass, records: .[$index]}' >"$chunk_base.records.json" || return 1
-				chown 0:0 "$chunk_base.records.json" && chmod 0644 "$chunk_base.records.json" || return 1
-				if as_agent_user /usr/bin/test -w "$chunk_base.records.json"; then
-					refuse "$AGENT_USER can rewrite $chunk_base.records.json"
-				fi
-				if [ -n "$chunk_context" ] && ! write_pass_context "$chunk_base.records.json" "$chunk_context"; then
+				write_pass_records "$job_records" "$(printf '%s' "$pass_chunks" | jq -c --arg pass "$pass" \
+					--argjson index "$((pass_chunk - 1))" '{pass: $pass, records: .[$index]}')" || return 1
+				if [ -n "$chunk_context" ] && ! write_pass_context "$job_records" "$chunk_context" "$pass_chunk"; then
 					[ -z "${run_terminated-}" ] || break
 					echo "run-cycle: could not write $chunk_context; chunk $pass_chunk does not start" >&2
 					return 1
 				fi
+			elif [ "$job_records" != "$chunk_base.records.json" ]; then
+				write_pass_records "$job_records" "$(jq -c --arg half "${pass_job#"$pass_chunk"}" '
+					(((.records | length) + 1) / 2 | floor) as $first
+					| .records |= (if $half == "a" then .[:$first] else .[$first:] end)' \
+					"$chunk_base.records.json")" || return 1
 			fi
 			[ -z "${run_terminated-}" ] || break
-			maintenance_prompt "$pass" "$nonce" "$chunk_base.records.json" "$chunk_context"
+			maintenance_prompt "$pass" "$nonce" "$job_records" "$chunk_context"
 			start_session "$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_job" "$SESSION_MINUTES" "$prompt" || return 1
 			pass_started="$pass_started$pass_job
 "
 		done
-		# Each chunk is waited for, in start order, and judged and sealed as soon as it ends:
-		# another run's start-up sweep seals a directory whose start stamp is older than a
-		# session's time limit, which a chunk that ended early in a long round can reach while
-		# the round still waits for its later chunks, and sealing moves its capture. What each
-		# judgment found is kept, and the marker check and the fresh sessions are decided from
-		# it once the round is over.
-		pass_judged='[]'
+		# Each chunk is waited for in start order, and judged and sealed once it has ended and
+		# every chunk started before it has been judged: another run's start-up sweep seals a
+		# directory whose start stamp is older than a session's time limit, which a chunk that
+		# ended early in a long round can reach while the round still waits for its later
+		# chunks, and sealing moves its capture. A chunk whose end is certain says so then; one
+		# that may run again is decided once the round is over and the marker checked.
+		pass_undecided=
 		for pass_job in $pass_started; do
-			pass_chunk="${pass_job%r}"
+			pass_chunk="${pass_job%[rab]}"
 			chunk_dir="$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_job"
+			job_records="$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_chunk.records.json"
+			case "$pass_job" in
+			*[ab]) job_records="$chunk_dir.records.json" ;;
+			esac
 			wait_session "$chunk_dir"
 			pass_verdict="$(judge_session "$chunk_dir" "$(pass_complete_line "$pass")")"
 			pass_status="$(printf '%s' "$pass_verdict" | jq '.status')"
-			pass_stop="$(printf '%s' "$pass_verdict" | jq -r '.stop_reason')"
-			pass_refused=false
-			! session_refused "$chunk_dir.events.json" || pass_refused=true
-			pass_error=
-			[ "$pass_stop" != error ] || pass_error="$(model_error_fields "$chunk_dir.events.json")"
-			write_session_result "$chunk_dir" "$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_chunk.records.json" \
-				'{"done":[]}' "$pass_status" chunk || return 1
+			pass_again=
+			if [ "$pass_status" -ne 0 ] && [ "$pass_job" = "$pass_chunk" ]; then
+				if session_refused "$chunk_dir.events.json"; then
+					pass_again="fresh was stopped by a model refusal"
+				elif [ "$(printf '%s' "$pass_verdict" | jq -r '.stop_reason')" = error ]; then
+					pass_again="fresh ended on a model error ($(model_error_fields "$chunk_dir.events.json"))"
+				elif [ "$(printf '%s' "$pass_verdict" | jq -r '.stop')" = time-limit ] &&
+					[ "$(jq '.records | length' "$job_records")" -ge 2 ]; then
+					pass_again="halves"
+				fi
+			fi
+			write_session_result "$chunk_dir" chunk "$pass_status" \
+				"$(jq -c '{threads: [], done: [], records: [.records[].path]}' "$job_records")" || return 1
 			if ! seal_session "$chunk_dir"; then
 				echo "run-cycle: could not seal $chunk_dir" >&2
 				return 1
 			fi
-			pass_judged="$(printf '%s' "$pass_judged" | jq -c --arg job "$pass_job" --argjson status "$pass_status" \
-				--argjson refused "$pass_refused" --arg error "$pass_error" \
-				'. + [{job: $job, status: $status, refused: $refused, error: $error}]')" || return 1
+			if [ -n "$pass_again" ]; then
+				pass_undecided="$pass_undecided$pass_chunk $pass_again
+"
+			elif [ "$pass_status" -eq 0 ]; then
+				case "$pass_job" in
+				*a) pass_first_halves_done="$pass_first_halves_done $pass_chunk " ;;
+				*b)
+					case "$pass_first_halves_done" in
+					*" $pass_chunk "*)
+						echo "run-cycle: $pass: chunk $pass_chunk complete"
+						pass_completed=$((pass_completed + 1))
+						;;
+					esac
+					;;
+				*)
+					echo "run-cycle: $pass: chunk $pass_chunk complete"
+					pass_completed=$((pass_completed + 1))
+					;;
+				esac
+			else
+				case "$pass_job" in
+				*a) echo "run-cycle: $pass: chunk $pass_chunk failed in its first half" >&2 ;;
+				*b) echo "run-cycle: $pass: chunk $pass_chunk failed in its second half" >&2 ;;
+				*) echo "run-cycle: $pass: chunk $pass_chunk failed" >&2 ;;
+				esac
+				pass_failed=1
+			fi
 		done
 		wait_sessions || return 1
 		check_pass_marker "after round $pass_round"
-		pass_retries=
-		while IFS= read -r pass_entry; do
-			[ -n "$pass_entry" ] || continue
-			pass_job="$(printf '%s' "$pass_entry" | jq -r '.job')"
-			pass_chunk="${pass_job%r}"
-			if [ "$(printf '%s' "$pass_entry" | jq '.status')" -eq 0 ]; then
-				echo "run-cycle: $pass: chunk $pass_chunk complete"
-				pass_completed=$((pass_completed + 1))
-				continue
-			fi
-			retry_reason=
-			if [ "$pass_job" = "$pass_chunk" ] && [ -z "$pass_marker_moved" ] && [ -z "${run_terminated-}" ]; then
-				pass_error="$(printf '%s' "$pass_entry" | jq -r '.error')"
-				if [ "$(printf '%s' "$pass_entry" | jq '.refused')" = true ]; then
-					retry_reason="was stopped by a model refusal"
-				elif [ -n "$pass_error" ]; then
-					retry_reason="ended on a model error ($pass_error)"
-				fi
-			fi
-			if [ -n "$retry_reason" ]; then
-				echo "run-cycle: $pass: chunk $pass_chunk $retry_reason; starting one fresh session"
-				pass_retries="$pass_retries${pass_chunk}r
-"
-			else
+		pass_again_jobs=
+		while read -r pass_chunk pass_again pass_reason; do
+			[ -n "$pass_chunk" ] || continue
+			if [ -n "$pass_marker_moved" ] || [ -n "${run_terminated-}" ]; then
 				echo "run-cycle: $pass: chunk $pass_chunk failed" >&2
 				pass_failed=1
+			elif [ "$pass_again" = fresh ]; then
+				echo "run-cycle: $pass: chunk $pass_chunk $pass_reason; starting one fresh session"
+				pass_again_jobs="$pass_again_jobs${pass_chunk}r
+"
+			else
+				echo "run-cycle: $pass: chunk $pass_chunk ran out of time; its $(jq '.records | length' \
+					"$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_chunk.records.json") records run again as two chunks"
+				pass_again_jobs="$pass_again_jobs${pass_chunk}a
+${pass_chunk}b
+"
 			fi
 		done <<EOF
-$(printf '%s' "$pass_judged" | jq -c '.[]')
+$pass_undecided
 EOF
 		if [ -n "$pass_marker_moved" ]; then
 			echo "run-cycle: $pass: no further chunk starts" >&2
 			pass_failed=1
 			break
 		fi
-		pass_queue="$pass_retries$pass_queue"
+		pass_queue="$pass_again_jobs$pass_queue"
 	done
+	if [ -n "${run_terminated-}" ]; then
+		echo "run-cycle: $pass: the run received a termination signal; starting no further chunk" >&2
+		pass_failed=1
+	fi
 	if [ "$pass_failed" -eq 0 ] && [ "$pass_completed" -eq "$pass_chunk_count" ]; then
 		echo "run-cycle: $pass: $pass_completed of $pass_chunk_count chunk(s) complete"
 		return 0

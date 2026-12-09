@@ -35,7 +35,7 @@
 # `run-cycle.sh maintain <pass>` runs one maintenance pass instead of a cycle: a job over every
 # open record, such as the daily revisit, or re-checking a field on every open record after the
 # ingest skill gained a rule for it. Its instructions are the ingest skill's
-# maintenance/<pass>.md, and it runs over the open records in chunks of whole threads' records,
+# maintenance/<pass>.md, and it runs over the open records in chunks of records that share threads,
 # several chunk sessions at once (passes.sh), each under the same user, tools, policy, checks and
 # wrapper nonce as a cycle's session. It handles no window and moves no marker, so it runs whether
 # or not a window is pending. Only a pass MAINTENANCE_PASSES names runs, so no argument can name a
@@ -146,9 +146,9 @@ esac
 # be, since a name holds no '.'. So no attempt meets an earlier one's transcript, capture, status,
 # end or termination marker, or result at its own sessions' names. Its sessions are run_name
 # (a cycle's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker),
-# run_name.r<R>x[r] (a cross-thread step) and run_name.c<K>[r] (a maintenance pass's chunk), the
-# names contract.jq's session_name takes; the longest, "<name>.a99-retry", fits the 128
-# characters a session id may hold.
+# run_name.r<R>x[r] (a cross-thread step) and run_name.c<K>[r|a|b] (a maintenance pass's chunk,
+# its fresh session and its two halves), the names contract.jq's session_name takes; the longest,
+# "<name>.a99-retry", fits the 128 characters a session id may hold.
 task_attempt="${CLOUD_RUN_TASK_ATTEMPT:-0}"
 case "$task_attempt" in
 [0-9] | [1-9][0-9]) ;;
@@ -342,14 +342,15 @@ done
 
 # The runner's library: the files RUNNER_LIBRARY names, the shell functions this script sources
 # below (sessions.sh, the session lifecycle; ledger.sh, the disposition ledger and the marker;
-# threads.sh, thread mode; passes.sh, maintenance passes) and the jq programs they include, in the
-# directory lib beside the path this script was started by (runner/lib in a checkout,
-# /usr/local/bin/lib in the image). They run as root, write the disposition ledger and move the
-# marker, so they are closed to the session as the policy and the record tools are: the directory
-# is named with no symbolic link, followed or not, and neither a file it holds, the directory nor a
-# directory above them may be ctx-agent's or writable by group or others, so no one but root could
-# have put a file or a link there.
-RUNNER_LIBRARY="contract.jq ledger.sh passes.sh sessions.sh threads.sh"
+# context.sh, the bound on a pass's or a worker's context file; threads.sh, thread mode;
+# passes.sh, maintenance passes) and the jq programs they include, in the directory lib beside the
+# path this script was started by (runner/lib in a checkout, /usr/local/bin/lib in the image).
+# They run as root, write the disposition ledger and move the marker, so they are closed to the
+# session as the policy and the record tools are: the directory is named with no symbolic link,
+# followed or not, and neither a file it holds, the directory nor a directory above them may be
+# ctx-agent's or writable by group or others, so no one but root could have put a file or a link
+# there.
+RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh threads.sh"
 case "$0" in
 */*) runner_lib="${0%/*}" ;;
 *) runner_lib=. ;;
@@ -370,6 +371,8 @@ done
 . "$runner_lib/sessions.sh"
 # shellcheck source=lib/ledger.sh
 . "$runner_lib/ledger.sh"
+# shellcheck source=lib/context.sh
+. "$runner_lib/context.sh"
 # shellcheck source=lib/threads.sh
 . "$runner_lib/threads.sh"
 # shellcheck source=lib/passes.sh

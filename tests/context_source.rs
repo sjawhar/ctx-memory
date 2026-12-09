@@ -351,6 +351,56 @@ fn a_failed_context_source_with_a_long_stderr_relays_its_last_line() -> Result<(
     Ok(())
 }
 
+/// The server keeps the last 16 KiB of a longer stderr, and the cut can fall inside a line, a
+/// credential among it: the redaction knows a token by its start, so the end of one that the cut
+/// split is no longer known. The part of a line the cut fell in is never relayed: a whole line
+/// after it still is, and when none is, nothing is.
+#[test]
+fn a_relay_never_holds_the_part_of_a_line_the_stderr_cut_fell_in() -> Result<()> {
+    // From just after the token's `g` to the end is 16,384 bytes: `hp_`, the token's 36
+    // characters, ` refused `, 16,335 `y` and the newline.
+    let split = "head -c 5000 /dev/zero | tr '\\0' x >&2; \
+        printf '\\ntracker: token ghp_%s refused ' \"$(head -c 36 /dev/zero | tr '\\0' A)\" >&2; \
+        head -c 16335 /dev/zero | tr '\\0' y >&2; printf '\\n' >&2";
+    let (_, log, _) = failed_read("context-stderr-split", &format!("{split}; exit 3"), "")?;
+    assert_eq!(relayed(&log), Vec::<&str>::new(), "{log}");
+    assert!(!log.contains("AAAAAAAAAAAAAAAA"), "{log}");
+
+    let (_, log, _) = failed_read(
+        "context-stderr-split-then-line",
+        &format!("{split}; echo 'tracker: the search was refused' >&2; exit 3"),
+        "",
+    )?;
+    let lines = relayed(&log);
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(
+        lines.first().is_some_and(
+            |line| line.ends_with(&format!("{RELAYED}tracker: the search was refused"))
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("AAAAAAAAAAAAAAAA"), "{log}");
+    Ok(())
+}
+
+/// A stderr longer than what the server keeps, with no newline in its kept end, holds no whole
+/// line there, so nothing is relayed.
+#[test]
+fn a_long_stderr_with_no_whole_line_in_its_kept_end_relays_nothing() -> Result<()> {
+    let (reply, log, _) = failed_read(
+        "context-stderr-no-line",
+        "head -c 20000 /dev/zero | tr '\\0' z >&2; exit 3",
+        "",
+    )?;
+    assert!(
+        reply.text("unavailable")?.contains("exited with status 3"),
+        "{}",
+        reply.body
+    );
+    assert_eq!(relayed(&log), Vec::<&str>::new(), "{log}");
+    Ok(())
+}
+
 /// A program that writes a long standard error, debug logging say, and then answers is answered:
 /// the server keeps only the end of its standard error and reads it for nothing but a failure's
 /// relay, so its volume is no reason to throw the answer away.

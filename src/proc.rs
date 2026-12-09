@@ -217,52 +217,67 @@ fn poll_until_ready(
 enum Past {
     /// Fail, and drop the pipe: a standard output past its limit is no answer to read.
     Fail,
-    /// Keep reading, and keep only the last `limit` bytes: the end of a standard error is where
-    /// a failing program says why.
+    /// Keep reading, and keep only the whole lines of the last `limit` bytes: the end of a
+    /// standard error is where a failing program says why.
     KeepEnd,
 }
 
 /// Reads `pipe` to its end, or fails once the deadline passes or, for [`Past::Fail`], once it
 /// has held more than `limit` bytes; [`Past::KeepEnd`] keeps reading and holds only the last
-/// `limit` bytes. A failure drops the pipe, so a writer that goes on writing gets `EPIPE` rather
-/// than filling this process's memory. What it read comes back beside how the read ended, also
-/// when it failed, so a run stopped at its deadline still shows what the program wrote before
-/// then.
+/// `limit` bytes, and drops what it keeps of the line the cut fell in, since part of a line can be
+/// the end of a credential that no redaction knows by its end alone. A failure drops the pipe, so
+/// a writer that goes on writing gets `EPIPE` rather than filling this process's memory. What it
+/// read comes back beside how the read ended, also when it failed, so a run stopped at its
+/// deadline still shows what the program wrote before then.
 fn read_pipe_until<R>(mut pipe: R, deadline: Instant, limit: usize, past: Past) -> PipeRead
 where
     R: Read + AsRawFd,
 {
     let descriptor = pipe.as_raw_fd();
     let mut buffer = Vec::new();
+    let mut cut_in_a_line = false;
     let mut chunk = [0_u8; 8_192];
-    loop {
+    let read = loop {
         if let Err(error) = poll_until_ready(descriptor, libc::POLLIN | libc::POLLHUP, deadline) {
-            return (buffer, Err(error));
+            break Err(error);
         }
         if Instant::now() >= deadline {
-            return (buffer, Err(deadline_error()));
+            break Err(deadline_error());
         }
         let bytes_read = match pipe.read(&mut chunk) {
-            Ok(0) => return (buffer, Ok(())),
+            Ok(0) => break Ok(()),
             Ok(count) => count,
-            Err(error) => return (buffer, Err(error)),
+            Err(error) => break Err(error),
         };
         let Some(bytes) = chunk.get(..bytes_read) else {
-            let error =
-                std::io::Error::other("pipe returned more bytes than the read buffer can hold");
-            return (buffer, Err(error));
+            break Err(std::io::Error::other(
+                "pipe returned more bytes than the read buffer can hold",
+            ));
         };
         let past_limit = buffer.len().saturating_add(bytes.len()) > limit;
         if past_limit && matches!(past, Past::Fail) {
-            let error = std::io::Error::other(format!("output exceeds {limit} bytes"));
-            return (buffer, Err(error));
+            break Err(std::io::Error::other(format!(
+                "output exceeds {limit} bytes"
+            )));
         }
         buffer.extend_from_slice(bytes);
         if past_limit {
             let excess = buffer.len().saturating_sub(limit);
+            cut_in_a_line = excess
+                .checked_sub(1)
+                .and_then(|last| buffer.get(last))
+                .is_some_and(|&byte| byte != b'\n');
             buffer.drain(..excess);
         }
+    };
+    if cut_in_a_line {
+        let first_line_end = buffer
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(buffer.len(), |newline| newline.saturating_add(1));
+        buffer.drain(..first_line_end);
     }
+    (buffer, read)
 }
 
 /// What a pipe reader read, and how its read ended.
@@ -434,11 +449,12 @@ pub fn run_command(
 }
 
 /// Run a prepared command as [`run_command`] does, reading at most `stdout_limit` bytes of its
-/// standard output and keeping the last `stderr_limit` bytes of its standard error. A standard
-/// output past its limit is an error naming the limit: the pipe is closed, so the program stops
-/// on its next write or runs into the deadline. A standard error past its limit is read to its
-/// end, and only its last `stderr_limit` bytes are kept, because the end is where a failing
-/// program says why.
+/// standard output and keeping the whole lines of the last `stderr_limit` bytes of its standard
+/// error. A standard output past its limit is an error naming the limit: the pipe is closed, so
+/// the program stops on its next write or runs into the deadline. A standard error past its limit
+/// is read to its end, and only the whole lines of its last `stderr_limit` bytes are kept,
+/// because the end is where a failing program says why, and the part of a line the cut fell in
+/// may be the end of a credential no redaction knows.
 ///
 /// # Errors
 ///
@@ -617,9 +633,10 @@ mod tests {
     }
 
     /// A standard error past its limit is no failure: the run keeps its last `stderr_limit`
-    /// bytes, where a failing program says why, and the program runs to its end.
+    /// bytes, where a failing program says why, less the part of the line the cut fell in, and
+    /// the program runs to its end. A kept end that holds no whole line is nothing.
     #[test]
-    fn a_run_keeps_the_end_of_a_standard_error_past_its_limit() -> Result<()> {
+    fn a_run_keeps_the_whole_lines_at_the_end_of_a_standard_error_past_its_limit() -> Result<()> {
         let mut command = Command::new("sh");
         command.args([
             "-c",
@@ -628,10 +645,23 @@ mod tests {
         let output = run_command_limited(command, "sh", &[], Duration::from_secs(10), 1024, 64)?;
         assert_eq!(output.code, Some(3));
         assert_eq!(output.stdout, "out\n");
-        assert!(
-            output.stderr.len() <= 64 && output.stderr.ends_with("x\nthe last line\n"),
-            "{:?}",
-            output.stderr
+        assert_eq!(output.stderr, "the last line\n");
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 65536 /dev/zero | tr '\\0' x >&2; exit 3"]);
+        let output = run_command_limited(command, "sh", &[], Duration::from_secs(10), 1024, 64)?;
+        assert_eq!(output.stderr, "");
+
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "head -c 65536 /dev/zero | tr '\\0' x >&2; printf '\\n' >&2; head -c 63 /dev/zero | tr '\\0' y >&2; printf '\\n' >&2; exit 3",
+        ]);
+        let output = run_command_limited(command, "sh", &[], Duration::from_secs(10), 1024, 64)?;
+        assert_eq!(
+            output.stderr,
+            format!("{}\n", "y".repeat(63)),
+            "a cut that falls at a line's start keeps that whole line"
         );
         Ok(())
     }

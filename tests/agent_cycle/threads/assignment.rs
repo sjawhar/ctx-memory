@@ -342,27 +342,28 @@ write_thread_context "$TEST_ROOT/assignment" "$TEST_ROOT/context-output"
 /// The most bytes `write_thread_context` lets a worker's context file hold.
 const THREAD_CONTEXT_BYTES: usize = 98_304;
 
-/// Fifty thread keys, the most threads a worker is given (`CTX_THREADS_PER_SESSION`), each a
-/// pointer of `bytes` bytes.
-fn long_thread_keys(bytes: usize) -> Vec<String> {
-    (0..50)
+/// A worker's context file stays within its bound through the stages `bound_context` takes
+/// (passes/context.rs tests each): fifty threads, the most a worker is given
+/// (`CTX_THREADS_PER_SESSION`), keyed by pointers of 2,000 bytes, pass it even as keys alone, so
+/// the whole file says the context is unavailable, as context.md reads a file that is, and the
+/// job log names each stage the worker's file took.
+#[test]
+fn a_thread_context_file_whose_keys_alone_pass_its_bound_says_the_whole_context_is_unavailable(
+) -> Result<()> {
+    let keys: Vec<String> = (0..50)
         .map(|n| {
             let head = format!("echo:C0EXAMPLE01/{n:02}-");
-            format!("{head}{}", "x".repeat(bytes - head.len()))
+            format!("{head}{}", "x".repeat(2000 - head.len()))
         })
-        .collect()
-}
+        .collect();
+    let short = json!({"threads": keys.iter().map(|key| json!({"thread_key": key, "unavailable": "its context is larger than the worker allows"})).collect::<Vec<_>>()}).to_string();
+    ensure!(
+        short.len() >= THREAD_CONTEXT_BYTES,
+        "the threads' keys and reasons fit the bound ({} bytes), so this test checks nothing",
+        short.len()
+    );
 
-/// The text of `{"threads": entries}` as jq's compact output spells it, for each key `entry`
-/// gives: the size a context file of those entries has.
-fn thread_context_text(keys: &[String], entry: impl Fn(&str) -> Value) -> String {
-    json!({"threads": keys.iter().map(|key| entry(key)).collect::<Vec<_>>()}).to_string()
-}
-
-/// The text of the context file `write_thread_context` writes for one worker given `keys`, whose
-/// context source answers one subject and one item for each.
-fn thread_context_file(label: &str, keys: &[String]) -> Result<String> {
-    let h = Harness::new(label)?;
+    let h = Harness::new("thread-context-unavailable")?;
     h.put(
         "assignment",
         &json!({"threads": keys.iter().map(|key| thread(key, 1, &["w1"])).collect::<Vec<_>>()}),
@@ -377,71 +378,9 @@ ctx() { cat "$TEST_ROOT/context-answer"; }
 write_thread_context "$TEST_ROOT/assignment" "$TEST_ROOT/context-output"
 "#,
     )?;
-    ensure!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(std::fs::read_to_string(h.root.join("context-output"))?)
-}
-
-/// A worker's context file stays within its bound even when dropping every item and subject is
-/// not enough: fifty threads keyed by pointers of 1,880 bytes still pass it then. Each entry is
-/// then only its key and why it has no context, and the file fits.
-#[test]
-fn a_thread_context_file_past_its_bound_with_no_items_or_subjects_keeps_each_key_unavailable(
-) -> Result<()> {
-    let keys = long_thread_keys(1880);
-    let stripped = thread_context_text(
-        &keys,
-        |key| json!({"thread_key": key, "subjects": [], "items": [], "unavailable": "context exceeded the file limit"}),
-    );
-    let short = thread_context_text(
-        &keys,
-        |key| json!({"thread_key": key, "unavailable": "its context is larger than the worker allows"}),
-    );
-    ensure!(
-        stripped.len() >= THREAD_CONTEXT_BYTES && short.len() < THREAD_CONTEXT_BYTES,
-        "the threads do not pass the bound with no items and no subjects ({} bytes) and fit with \
-         only their keys ({} bytes), so this test checks nothing",
-        stripped.len(),
-        short.len()
-    );
-
-    let text = thread_context_file("thread-context-keys-only", &keys)?;
-    ensure!(
-        text.len() <= THREAD_CONTEXT_BYTES,
-        "the context file holds {} bytes, past its bound of {THREAD_CONTEXT_BYTES}",
-        text.len()
-    );
-    let context: Value = serde_json::from_str(&text)?;
-    let expected: Value = serde_json::from_str(&short)?;
-    ensure!(
-        context == expected,
-        "the context file is not each key with its context unavailable; its first entry: {}",
-        context.pointer("/threads/0").unwrap_or(&Value::Null)
-    );
-    Ok(())
-}
-
-/// When even each thread's key and reason pass the bound, fifty keys of 2,000 bytes here, the
-/// whole context file says the context is unavailable, in a few bytes, as context.md reads a
-/// file that is unavailable.
-#[test]
-fn a_thread_context_file_whose_keys_alone_pass_its_bound_says_the_whole_context_is_unavailable(
-) -> Result<()> {
-    let keys = long_thread_keys(2000);
-    let short = thread_context_text(
-        &keys,
-        |key| json!({"thread_key": key, "unavailable": "its context is larger than the worker allows"}),
-    );
-    ensure!(
-        short.len() >= THREAD_CONTEXT_BYTES,
-        "the threads' keys and reasons fit the bound ({} bytes), so this test checks nothing",
-        short.len()
-    );
-
-    let text = thread_context_file("thread-context-unavailable", &keys)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{stderr}");
+    let text = std::fs::read_to_string(h.root.join("context-output"))?;
     let context: Value = serde_json::from_str(&text)?;
     ensure!(
         context
@@ -449,6 +388,20 @@ fn a_thread_context_file_whose_keys_alone_pass_its_bound_says_the_whole_context_
         "the context file of {} bytes is not the whole context unavailable; it starts {}",
         text.len(),
         text.chars().take(300).collect::<String>()
+    );
+    let stages: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("context over its bound"))
+        .collect();
+    ensure!(
+        stages
+            == [
+                "run-cycle: worker assignment context over its bound: items left out of 50 of 50 entries",
+                "run-cycle: worker assignment context over its bound: subjects left out",
+                "run-cycle: worker assignment context over its bound: each entry only its thread_key",
+                "run-cycle: worker assignment context over its bound: the whole context unavailable",
+            ],
+        "the worker's file did not name each stage it took: {stderr}"
     );
     Ok(())
 }
@@ -476,7 +429,9 @@ fn session_cost_is_exact_only_when_every_assistant_turn_reports_usage() -> Resul
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(h.root.join("session.events.json"), format!("{events}\n"))?;
-        let out=h.run("write_session_result \"$TEST_ROOT/session\" \"$TEST_ROOT/assignment\" '{\"done\":[],\"notes\":[]}' 0")?;
+        let out = h.run(
+            "write_session_result \"$TEST_ROOT/session\" worker 0 '{\"threads\":[],\"done\":[]}'",
+        )?;
         ensure!(
             out.status.success(),
             "{}",

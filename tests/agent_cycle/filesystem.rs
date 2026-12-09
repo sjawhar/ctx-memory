@@ -1012,14 +1012,14 @@ fn the_maintenance_pass_fails_if_it_moved_the_marker() -> Result<()> {
          each of a pass's rounds"
     );
 
-    let rig = crate::passes::PassRig::new(
+    let rig = crate::pass_fixtures::PassRig::new(
         "pass-own-page",
         "waiting-on",
-        &crate::passes::separate_records(3),
+        &crate::pass_fixtures::separate_records(3),
     )?;
     rig.marker_after(
         "c1",
-        &crate::passes::recorded_page("agent@example.com (pass-test.c1)"),
+        &crate::pass_fixtures::recorded_page("agent@example.com (pass-test.c1)"),
     )?;
     let verdict = rig.run("waiting-on", Some(1))?;
     ensure!(
@@ -2819,8 +2819,7 @@ start_session "$SESSION_TEST_ROOT/d1" 25 p1
 start_session "$SESSION_TEST_ROOT/d2" 25 p2
 wait_sessions
 for d in d1 d2; do
-    printf '%s\n' '{{"threads":[]}}' > "$SESSION_TEST_ROOT/$d.threads.json"
-    write_session_result "$SESSION_TEST_ROOT/$d" "$SESSION_TEST_ROOT/$d.threads.json" '{{"done":[],"notes":[]}}' "$(cat "$SESSION_TEST_ROOT/$d.status")"
+    write_session_result "$SESSION_TEST_ROOT/$d" worker "$(cat "$SESSION_TEST_ROOT/$d.status")" '{{"threads":[],"done":[]}}'
 done
 test -f "$SESSION_TEST_ROOT/d1.events.json"
 test -f "$SESSION_TEST_ROOT/d2.events.json"

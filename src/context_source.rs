@@ -84,8 +84,8 @@ pub const ITEM_BYTES: usize = 1536;
 pub const TITLE_CHARS: usize = 200;
 /// The most bytes of standard output read from the program; more makes the answer unavailable.
 pub const OUTPUT_BYTES: usize = 256 * 1024;
-/// The most bytes of the program's standard error kept: its last ones, where a failing program
-/// says why.
+/// The most bytes of the program's standard error kept: the whole lines among its last ones, where
+/// a failing program says why.
 const STDERR_BYTES: usize = 16 * 1024;
 /// The most characters of an item's `ref`, `status` or `updated_at`, and of a subject.
 const FIELD_CHARS: usize = 200;

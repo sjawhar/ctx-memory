@@ -17,7 +17,7 @@ use crate::fixtures::{
 };
 use crate::job_log::{field_at, is_refusal, lines_of, summarized, tool_line};
 use crate::outcome::{disposed, runner_verdict, Attempt, TIME_LIMIT};
-use crate::passes::{open_record, PassRig};
+use crate::pass_fixtures::{open_record, PassRig};
 use crate::policy::{maintenance_prompt, pass_complete_line};
 
 /// The arguments the runner starts omp with, read from its code so this test cannot drift from it,
