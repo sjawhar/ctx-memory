@@ -29,7 +29,7 @@ fn reported(result: &Value) -> String {
 
 /// The runner's post-session code over one session that ended as `events`, with `around` set up.
 fn after_one_session(events: &str, around: &Around<'_>) -> Result<Verdict> {
-    verdict(None, &[Attempt { status: 0, events }], around)
+    verdict(&[Attempt { status: 0, events }], around)
 }
 
 /// The lines of `window`'s ledger file, each parsed.
@@ -484,7 +484,6 @@ fn an_empty_window_is_passed_and_a_model_error_after_it_gets_no_retry() -> Resul
     let pending = pending_answer(&[(W1, 0)]);
     let errored = ended_on_a_model_error(Some(500));
     let verdict = verdict(
-        None,
         &[Attempt {
             status: 1,
             events: &errored,

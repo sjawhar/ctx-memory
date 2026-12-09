@@ -17,6 +17,7 @@ use crate::fixtures::{
 };
 use crate::job_log::{field_at, is_refusal, lines_of, summarized, tool_line};
 use crate::outcome::{disposed, runner_verdict, Attempt, TIME_LIMIT};
+use crate::pass_fixtures::{open_record, PassRig};
 use crate::policy::{maintenance_prompt, pass_complete_line};
 
 /// The arguments the runner starts omp with, read from its code so this test cannot drift from it,
@@ -1291,42 +1292,59 @@ fn a_live_session_starts_no_mcp_server_its_directory_names() -> Result<()> {
     Ok(())
 }
 
-/// A maintenance pass runs in the cycle's own session, under the prompt `run-cycle.sh maintain
-/// waiting-on` gives it: the session reads the pass's instructions where the prompt sends it,
-/// and every command those instructions name runs under the cycle's policy. The scripted model
-/// reads the instructions, lists the open records, shows one and resolves a pointer with its
-/// thread; none of them is stopped at the approval gate. It ends with its report and the
-/// completion line, and the runner reads omp's own events of that as a finished pass. No model
-/// is called.
+/// A maintenance pass's chunk runs in a session like a cycle's, under the prompt `run-cycle.sh
+/// maintain waiting-on` gives a chunk: the session reads the pass's instructions where the prompt
+/// sends it and its chunk's records file, and every command those instructions name runs under
+/// the cycle's policy. The scripted model reads the instructions and the records file, shows the
+/// record and resolves a pointer with its thread; none of them is stopped at the approval gate.
+/// It ends with its report and the completion line, and the runner reads omp's own events of that
+/// as a finished chunk and the pass as done. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_maintenance_session_reads_its_pass_and_runs_its_commands() -> Result<()> {
     let omp = pinned_omp()?;
-    let prompt = maintenance_prompt("waiting-on", "0123456789abcdef0123456789abcdef")?;
-    let report = format!(
-        "Checked 1 open record; changed none.\n\n{}",
-        pass_complete_line("waiting-on")?
-    );
-    let model = FakeModel::start(vec![
-        json!({"tool": "read", "input": {"path": "skill://ctx-memory-ingest/maintenance/waiting-on.md"}}),
-        json!({"tool": "bash", "input": {"command": "ctx open --json"}}),
-        json!({"tool": "bash", "input": {"command": "ctx record show decisions/record-provenance.md"}}),
-        json!({"tool": "bash", "input": {"command": "ctx resolve --thread slack:C0EXAMPLE01/1700000000.000001"}}),
-        json!({"text": report}),
-    ])?;
     let root = scratch("live-maintain")?;
-    let end = run_omp(&omp, &root, &model, &prompt, &[], &[]);
+    let records = root.join("live-maintain.c1.records.json");
+    let record = open_record("decisions/record-provenance.md", &[]);
+    let mut results = Vec::new();
+    let outcome = (|| -> Result<SessionEnd> {
+        std::fs::write(
+            &records,
+            json!({"pass": "waiting-on", "records": [{"path": "decisions/record-provenance.md", "sha256": record.get("sha256")}]})
+                .to_string(),
+        )?;
+        let records_path = records.display().to_string();
+        let prompt = maintenance_prompt(
+            "waiting-on",
+            "0123456789abcdef0123456789abcdef",
+            &records_path,
+            None,
+        )?;
+        let report = format!(
+            "Checked 1 open record; changed none.\n\n{}",
+            pass_complete_line("waiting-on")?
+        );
+        let model = FakeModel::start(vec![
+            json!({"tool": "read", "input": {"path": "skill://ctx-memory-ingest/maintenance/waiting-on.md"}}),
+            json!({"tool": "read", "input": {"path": records_path}}),
+            json!({"tool": "bash", "input": {"command": "ctx record show decisions/record-provenance.md"}}),
+            json!({"tool": "bash", "input": {"command": "ctx resolve --thread slack:C0EXAMPLE01/1700000000.000001"}}),
+            json!({"text": report}),
+        ])?;
+        let end = run_omp(&omp, &root, &model, &prompt, &[], &[])?;
+        ensure!(
+            end.status.success(),
+            "omp exited with {}: {}",
+            end.status,
+            end.stderr
+        );
+        model.check_gateway_route()?;
+        results = model.tool_results()?;
+        Ok(end)
+    })();
     remove_scratch(&root)?;
-    let end = end?;
-    ensure!(
-        end.status.success(),
-        "omp exited with {}: {}",
-        end.status,
-        end.stderr
-    );
-    model.check_gateway_route()?;
+    let end = outcome?;
 
-    let results = model.tool_results()?;
     let result = |step: usize| -> Result<(bool, String)> {
         results
             .iter()
@@ -1343,8 +1361,8 @@ fn a_live_maintenance_session_reads_its_pass_and_runs_its_commands() -> Result<(
     );
     let (error, text) = result(1)?;
     ensure!(
-        !error && text.contains("waiting_on") && text.contains("record-provenance.md"),
-        "`ctx open --json` did not list the open records with waiting_on: {text}"
+        !error && text.contains("record-provenance.md") && text.contains("sha256"),
+        "the session could not read its chunk's records file: {text}"
     );
     let (error, text) = result(2)?;
     ensure!(
@@ -1356,25 +1374,23 @@ fn a_live_maintenance_session_reads_its_pass_and_runs_its_commands() -> Result<(
         !text.contains("requires approval"),
         "`ctx resolve --thread` was stopped at the approval gate: {text}"
     );
-    let verdict = runner_verdict(
-        Some("waiting-on"),
-        &[Attempt {
-            status: 0,
-            events: &end.stdout,
-        }],
-    )?;
+    let rig = PassRig::new("live-maintain-verdict", "waiting-on", &[record])?;
+    rig.session("c1", 0, &end.stdout)?;
+    let verdict = rig.run("waiting-on", None)?;
     ensure!(
-        verdict.status.success(),
-        "the runner failed a pass that ended with its completion report ({}): {}",
+        verdict.status.success() && verdict.starts == ["pass-test.c1"],
+        "the runner failed a chunk that ended with its completion report ({}): {}{}",
         verdict.status,
+        verdict.stdout,
         verdict.stderr
     );
     the_shell_and_read_calls_are_one_job_log_line_each(&end.stdout)
 }
 
 /// The job log run-cycle.sh makes of the live maintenance session's events: one line for each
-/// call, naming the read's path, each ctx subcommand run at the shell and the record path it
-/// names, and nothing the commands printed.
+/// call, naming the read's path (the records file, outside the data directory the summary is
+/// told of, is withheld), each ctx subcommand run at the shell and the record path it names, and
+/// nothing the commands printed.
 fn the_shell_and_read_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
     let log = summarized(events)?;
     let named: Vec<Value> = lines_of(&log, "tool_call")?
@@ -1395,7 +1411,7 @@ fn the_shell_and_read_calls_are_one_job_log_line_each(events: &str) -> Result<()
             null,
             "skill://ctx-memory-ingest/maintenance/waiting-on.md"
         ]),
-        json!(["bash", "open", null, null]),
+        json!(["read", null, null, "(withheld)"]),
         json!([
             "bash",
             "record show",
@@ -1410,7 +1426,7 @@ fn the_shell_and_read_calls_are_one_job_log_line_each(events: &str) -> Result<()
     );
     let text = serde_json::to_string(&log)?;
     ensure!(
-        !text.contains("type: decision") && !text.contains("waiting_on"),
+        !text.contains("type: decision") && !text.contains("sha256"),
         "the job log holds what the commands printed: {text}"
     );
     Ok(())
@@ -1470,13 +1486,10 @@ fn a_live_session_its_time_limit_stops_after_a_tool_call_fails_the_job() -> Resu
         end.status,
         end.stderr
     );
-    let verdict = runner_verdict(
-        None,
-        &[Attempt {
-            status: 0,
-            events: &end.stdout,
-        }],
-    )?;
+    let verdict = runner_verdict(&[Attempt {
+        status: 0,
+        events: &end.stdout,
+    }])?;
     ensure!(
         !verdict.status.success() && verdict.lines_saying(TIME_LIMIT).len() == 1,
         "the runner did not fail, with one line naming the time limit, a session its time limit \
@@ -1505,13 +1518,10 @@ fn a_live_session_its_time_limit_stops_while_the_model_answers_says_so() -> Resu
         end.status,
         end.stderr
     );
-    let verdict = runner_verdict(
-        None,
-        &[Attempt {
-            status: 1,
-            events: &end.stdout,
-        }],
-    )?;
+    let verdict = runner_verdict(&[Attempt {
+        status: 1,
+        events: &end.stdout,
+    }])?;
     ensure!(
         verdict.status.code() == Some(1) && verdict.lines_saying(TIME_LIMIT).len() == 1,
         "the runner did not fail with omp's status and one line naming the time limit ({}): \
@@ -1545,13 +1555,10 @@ fn a_live_session_whose_model_answers_with_nothing_fails_the_job() -> Result<()>
             end.status,
             end.stderr
         );
-        let verdict = runner_verdict(
-            None,
-            &[Attempt {
-                status: 0,
-                events: &end.stdout,
-            }],
-        )?;
+        let verdict = runner_verdict(&[Attempt {
+            status: 0,
+            events: &end.stdout,
+        }])?;
         ensure!(
             !verdict.status.success() && verdict.lines_saying("did not finish").len() == 1,
             "the runner did not fail, with one line saying the session did not finish, a session \
@@ -1622,19 +1629,16 @@ fn a_live_session_a_gateway_error_ends_gets_one_fresh_session() -> Result<()> {
             "content": [{"type": "text", "text": disposed("Handled 1 window.")}]
         }})
     );
-    let verdict = runner_verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &end.stdout,
-            },
-            Attempt {
-                status: 0,
-                events: &finished,
-            },
-        ],
-    )?;
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &end.stdout,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ])?;
     ensure!(
         verdict.status.success()
             && verdict.sessions == 2

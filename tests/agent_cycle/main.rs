@@ -9,6 +9,8 @@ mod lease;
 mod ledger;
 mod live_session;
 mod outcome;
+mod pass_fixtures;
+mod passes;
 mod policy;
 mod repeats;
 mod thread_fixtures;

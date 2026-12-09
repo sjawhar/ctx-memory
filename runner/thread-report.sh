@@ -37,6 +37,9 @@ else
     fi
     results="$(jq -sc . "$contents")" || fail 'could not read session results'
 fi
+# A maintenance pass's chunk sessions leave results beside the thread workers' (kind chunk, with
+# records rather than threads); a report of threads leaves them out.
+results="$(printf '%s' "$results" | jq -c 'map(select(.kind != "chunk"))')" || fail 'could not read session results'
 [ "$results" != '[]' ] || fail "no session results in $dir for '$execution'"
 results="$(printf '%s' "$results" | jq -c 'if all(.[]; (.threads|type)=="array" and (.started|type)=="number" and (.ended|type)=="number" and .ended>=.started and (.turns|type)=="number" and ((.cost|type)=="number" or .cost==null)) then . else error("invalid session results") end')" || fail 'could not read session results'
 missing="$(printf '%s' "$results" | jq -r '.[]|select(.cost==null)|if (.threads|length)>0 then .threads[] else "<no threads in session \(.session)>" end')"

@@ -352,17 +352,23 @@ $!"
 $session_pid $start_dir"
 }
 
+# Waits for session process $1, whose transcript directory is $2, again after each signal that
+# interrupts the wait while it still runs, and leaves its exit status in $2.status.
+wait_session_process() {
+	session_status=0
+	wait "$1" || session_status=$?
+	while kill -0 "$1" 2>/dev/null; do
+		session_status=0
+		wait "$1" || session_status=$?
+	done
+	printf '%s\n' "$session_status" >"$2.status"
+	chmod 0644 "$2.status"
+}
+
 wait_sessions() {
 	while read -r running_pid waiting_dir; do
 		[ -n "$running_pid" ] || continue
-		session_status=0
-		wait "$running_pid" || session_status=$?
-		while kill -0 "$running_pid" 2>/dev/null; do
-			session_status=0
-			wait "$running_pid" || session_status=$?
-		done
-		printf '%s\n' "$session_status" >"$waiting_dir.status"
-		chmod 0644 "$waiting_dir.status"
+		wait_session_process "$running_pid" "$waiting_dir"
 	done <<EOF
 ${running_sessions-}
 EOF
@@ -377,6 +383,25 @@ ${running_summaries-}
 EOF
 	running_sessions=
 	running_summaries=
+}
+
+# Waits for the one running session whose transcript directory is $1, as wait_sessions waits for
+# each, leaves its exit status in $1.status, and takes it off running_sessions, so a later
+# wait_sessions waits only for the others and for the summaries.
+wait_session() {
+	waiting_others=
+	while read -r running_pid waiting_dir; do
+		[ -n "$running_pid" ] || continue
+		if [ "$waiting_dir" != "$1" ]; then
+			waiting_others="$waiting_others$running_pid $waiting_dir
+"
+			continue
+		fi
+		wait_session_process "$running_pid" "$waiting_dir"
+	done <<EOF
+${running_sessions-}
+EOF
+	running_sessions="$waiting_others"
 }
 
 # Runs session $1 with time limit $2 and prompt $3 (start_session) and waits for it; answers its
@@ -493,4 +518,33 @@ judge_session() {
 	fi
 	jq -nc --argjson status "$judged_status" --arg stop "$judged_stop" --arg reason "$judged_reason" \
 		'{status: $status, stop: $stop, stop_reason: $reason}'
+}
+
+# The class and HTTP status of the model error that ended the session whose capture is $1, in
+# fields of a fixed shape (error_class_def) and never the error's prose: its last model message.
+model_error_fields() {
+	{ last_model_message "$1" || echo null; } | jq -r "$(error_class_def)"'
+		"errorClass \(error_class)"
+		+ (if (.errorStatus | type) == "number" then ", errorStatus \(.errorStatus | floor)" else "" end)' ||
+		echo "errorClass other"
+}
+
+# Writes $1.result.json, the result of session $1 that thread-report.sh reads: its name, kind $2
+# (worker, cross or chunk), its start and end times, status $3 (judge_session's), its cost and its
+# model turns, and the fields of JSON object $4, which the mode that ran it builds from its own
+# assignment and result: `threads` and `done` for each kind (threads.sh's thread_session_fields),
+# and `records` for a pass's chunk (passes.sh).
+write_session_result() {
+	result_end="$(cat "$1.ended")"
+	result_start="$(stat -c %Y "$1/.started")"
+	{ printf '%s\n' "$4"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "$2" \
+		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$3" '
+		(input|fromjson) as $fields
+		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
+		| {session:$session,kind:$kind} + $fields
+		+ {started:$started,ended:$ended,status:$status,
+			cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
+				then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
+	chown 0:0 "$1.result.json"
+	chmod 0644 "$1.result.json"
 }

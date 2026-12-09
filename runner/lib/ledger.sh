@@ -12,10 +12,10 @@
 # marker itself, only past what the disposition ledger covers (pass_listed_windows), and a
 # maintenance pass handles no window at all. The policy admits neither command at the session's
 # shell, and this is the check behind that rule: `ctx marker show` prints the marker with the page
-# recorded of the window after it, and is read right before each session (read_marker_before) and
-# again once it has ended (check_session_marker). A session that changed either fails the job,
-# and marker_moved keeps it from a fresh session. The wait for the server reads the marker before
-# this, and reads nothing else.
+# recorded of the window after it, and is read right before each session or round
+# (read_marker_before) and again once it has ended (check_session_marker for a cycle's session or
+# a thread round). A session that changed either fails the job, and marker_moved keeps it from a
+# fresh session. The wait for the server reads the marker before this, and reads nothing else.
 marker_before=
 read_marker_before() {
 	if marker_before="$(ctx marker show --json)"; then
@@ -32,11 +32,11 @@ read_marker_before() {
 	fi
 }
 
-# Reads the marker and its page again once a session has ended ($1 says when, as
-# read_marker_window takes it), and fails the job if either is not where read_marker_before found
-# it: a pass that moved either skipped messages no cycle comes back to, and a cycle's session
-# that moved the marker passed messages no ledger line covers. A read that fails stops the job
-# with its own status, and an answer that is not JSON with status 1.
+# Reads the marker and its page again once a cycle's session or a thread round has ended ($1 says
+# when, as read_marker_window takes it), and fails the job if either is not where
+# read_marker_before found it: a session that moved the marker passed messages no ledger line
+# covers. A read that fails stops the job with its own status, and an answer that is not JSON
+# with status 1.
 marker_moved=
 check_session_marker() {
 	if marker_after="$(ctx marker show --json)"; then
@@ -44,11 +44,7 @@ check_session_marker() {
 	else
 		marker_status=$?
 		printf '%s\n' "$marker_after" >&2
-		if [ -n "$pass" ]; then
-			echo "run-cycle: ctx marker show failed after the $pass pass (exit $marker_status)" >&2
-		else
-			echo "run-cycle: ctx marker show failed $1 (exit $marker_status)" >&2
-		fi
+		echo "run-cycle: ctx marker show failed $1 (exit $marker_status)" >&2
 		exit "$marker_status"
 	fi
 	if ! marker_now="$(printf '%s' "$marker_after" | jq -cS '.data | objects')" || [ -z "$marker_now" ]; then
@@ -56,11 +52,7 @@ check_session_marker() {
 		exit 1
 	fi
 	if [ "$marker_now" != "$(printf '%s' "$marker_before" | jq -cS '.data | objects')" ]; then
-		if [ -n "$pass" ]; then
-			echo "run-cycle: the $pass maintenance pass moved the marker or recorded a page, which it must not do" >&2
-		else
-			echo "run-cycle: the session moved the marker, which only the runner moves" >&2
-		fi
+		echo "run-cycle: the session moved the marker, which only the runner moves" >&2
 		[ "$status" -ne 0 ] || status=1
 		marker_moved=1
 	fi

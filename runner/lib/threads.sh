@@ -78,6 +78,13 @@ thread_result() {
 		printf '%s\n' '{"done":[],"notes":[]}'
 }
 
+# The fields a worker's or the cross-thread step's result adds (write_session_result): the thread
+# keys of assignment file $1, and the done entries of result $2, a thread_result answer.
+thread_session_fields() {
+	printf '%s\n' "$2" | jq -c --slurpfile assignment "$1" \
+		'{threads:[$assignment[0].threads[]?.thread_key],done:.done}'
+}
+
 # Worker result $1 without each done thread one of whose record dispositions names a record the
 # server does not hold (missing_records): that thread is not done.
 drop_missing_thread_records() {
@@ -208,6 +215,11 @@ report_blocked_threads() {
 	reported_blocked="$(printf '%s\n' "$new_blocked" "${reported_blocked:-[]}" | jq -cs '.[1]+(.[0]|map(.key))|unique')"
 }
 
+# Writes context file $2 for the worker whose assignment file is $1: {"threads":[{thread_key,
+# subjects, items, unavailable?}]}, from one `ctx --json context --thread <key>` for each thread
+# within the round's budget, a thread past it or whose read fails being `unavailable`. The file
+# is held under 98,304 bytes by bound_context (context.sh), whose lines name the worker by its
+# session, the assignment file's name less `.threads.json`.
 write_thread_context() {
 	thread_context='{"threads":[]}'
 	for context_key in $(jq -r '.threads[].thread_key' "$1"); do
@@ -229,12 +241,9 @@ write_thread_context() {
 		[ -n "$context_entry" ] || context_entry="$(jq -nc --arg key "$context_key" '{thread_key:$key,subjects:[],items:[],unavailable:"context unavailable"}')"
 		thread_context="$(printf '%s\n' "$thread_context" "$context_entry" | jq -cs '.[1] as $entry | .[0] | .threads+=[$entry]')"
 	done
-	if [ "${#thread_context}" -ge 98304 ]; then
-		thread_context="$(printf '%s' "$thread_context" | jq -c '.threads|=map(.items=[]|.unavailable="context items exceeded the file limit")')"
-	fi
-	if [ "${#thread_context}" -ge 98304 ]; then
-		thread_context="$(printf '%s' "$thread_context" | jq -c '.threads|=map(.subjects=[]|.unavailable="context exceeded the file limit")')"
-	fi
+	context_worker="${1##*/}"
+	thread_context="$(bound_context "$thread_context" threads thread_key 98304 worker \
+		"worker ${context_worker%.threads.json}")" || return 1
 	rm -f "$2"
 	(umask 022 && printf '%s\n' "$thread_context" >"$2")
 	chown 0:0 "$2"
@@ -264,25 +273,6 @@ message; still emit every other-record note. Otherwise handed_on names the first
 order. Every note must be acknowledged before its origin windows pass; all notes for a handed-on \
 pointer must be acknowledged before its ledger line. A source-backed note with no assigned new pointer omits for. Threads \
 not fully handled must not appear in done."
-}
-
-# Writes $1.result.json, the result of session $1 that thread-report.sh reads: the thread keys of
-# assignment file $2, its start and end times, status $4 (judge_session's), the done entries of
-# result $3, its cost and its model turns, with $5 its kind, worker when it is left out.
-write_session_result() {
-	result_end="$(cat "$1.ended")"
-	result_start="$(stat -c %Y "$1/.started")"
-	{ printf '%s\n' "$3"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "${5-worker}" \
-		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$4" \
-		--slurpfile assignment "$2" '
-		(input|fromjson) as $result
-		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
-		| {session:$session,kind:$kind,threads:[$assignment[0].threads[].thread_key],
-			started:$started,ended:$ended,status:$status,done:$result.done,
-			cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
-				then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
-	chown 0:0 "$1.result.json"
-	chmod 0644 "$1.result.json"
 }
 
 run_thread_round() {
@@ -348,7 +338,8 @@ run_thread_round() {
 		write_dispositions threads "${worker_dir##*/}" "$(thread_dispositions "$pending" "$worker_result")" || return 1
 		update_thread_state "${worker_dir##*/}" "$worker_dir.threads.json" "$worker_result" "$last_stop" || return 1
 		merge_thread_notes "$worker_dir.threads.json" "$worker_result" || return 1
-		write_session_result "$worker_dir" "$worker_dir.threads.json" "$worker_result" "$worker_status" || return 1
+		write_session_result "$worker_dir" worker "$worker_status" \
+			"$(thread_session_fields "$worker_dir.threads.json" "$worker_result")" || return 1
 		save_thread_state || return 1
 		worker_changes="$(record_changes "$worker_dir.events.json")"
 		round_changes="$(printf '%s\n' "$round_changes" "$worker_changes" | jq -cs --arg session "${worker_dir##*/}" '.[0]+{($session):.[1]}')"
@@ -548,7 +539,8 @@ run_cross_thread() {
 		cross_verdict="$(judge_session "$cross_dir" "$(cross_complete_line)")"
 		cross_status="$(printf '%s' "$cross_verdict" | jq '.status')"
 		last_stop="$(printf '%s' "$cross_verdict" | jq -r '.stop')"
-		write_session_result "$cross_dir" "$cross_dir.threads.json" '{"done":[],"notes":[]}' "$cross_status" cross
+		write_session_result "$cross_dir" cross "$cross_status" \
+			"$(thread_session_fields "$cross_dir.threads.json" '{"done":[],"notes":[]}')"
 		check_session_marker "after the cross-thread step"
 		[ -z "$marker_moved" ] || return 1
 		if [ "$cross_status" -eq 0 ]; then

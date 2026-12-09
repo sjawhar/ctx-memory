@@ -339,6 +339,147 @@ write_thread_context "$TEST_ROOT/assignment" "$TEST_ROOT/context-output"
     Ok(())
 }
 
+/// The most bytes `write_thread_context` lets a worker's context file hold.
+const THREAD_CONTEXT_BYTES: usize = 98_304;
+
+/// The context file `write_thread_context` writes for a worker given the threads `answers` keys,
+/// whose context source answers each thread's entry of `answers`; and the lines on its standard
+/// error that name a stage of the bound.
+fn worker_context(
+    label: &str,
+    answers: &serde_json::Map<String, Value>,
+) -> Result<(String, Vec<String>)> {
+    let h = Harness::new(label)?;
+    h.put(
+        "assignment",
+        &json!({"threads": answers.keys().map(|key| thread(key, 1, &["w1"])).collect::<Vec<_>>()}),
+    )?;
+    h.put("context-answers", &Value::Object(answers.clone()))?;
+    let out = h.run(
+        r#"
+ctx() { jq -c --arg key "$4" '{data: .[$key]}' "$TEST_ROOT/context-answers"; }
+write_thread_context "$TEST_ROOT/assignment" "$TEST_ROOT/context-output"
+"#,
+    )?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    ensure!(out.status.success(), "{stderr}");
+    Ok((
+        std::fs::read_to_string(h.root.join("context-output"))?,
+        stderr
+            .lines()
+            .filter(|line| line.contains("context over its bound"))
+            .map(str::to_owned)
+            .collect(),
+    ))
+}
+
+/// A worker's context file is held under its bound of 98,304 bytes through the stages
+/// `bound_context` takes (passes/context.rs tests each), and the job log names each stage the
+/// worker's file took. A context a byte under the bound is written as it is; one of exactly the
+/// bound loses the items of its largest entry first. Fifty threads, the most a worker is given
+/// (`CTX_THREADS_PER_SESSION`), keyed by pointers of 2,000 bytes, pass it even as keys alone, so
+/// the whole file says the context is unavailable, as context.md reads a file that is.
+#[test]
+fn a_thread_context_file_whose_keys_alone_pass_its_bound_says_the_whole_context_is_unavailable(
+) -> Result<()> {
+    let small = json!({"ref": "EX-2", "title": "Example item", "status": "done", "links": []});
+    let large = |title: &str| json!({"ref": "EX-1", "title": title, "status": "open", "links": []});
+    let answers_of = |title: &str| -> serde_json::Map<String, Value> {
+        [
+            (
+                "A".to_owned(),
+                json!({"subjects": ["EX-1"], "items": [large(title)]}),
+            ),
+            (
+                "B".to_owned(),
+                json!({"subjects": ["EX-2"], "items": [small]}),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let file_of = |title: &str| {
+        json!({"threads": [
+            {"thread_key": "A", "subjects": ["EX-1"], "items": [large(title)]},
+            {"thread_key": "B", "subjects": ["EX-2"], "items": [small]},
+        ]})
+    };
+    let bare = file_of("").to_string().len();
+    for bytes in [THREAD_CONTEXT_BYTES - 1, THREAD_CONTEXT_BYTES] {
+        let title = "x".repeat(bytes - bare);
+        let written = file_of(&title);
+        ensure!(
+            written.to_string().len() == bytes,
+            "the context is {} bytes, not {bytes}, so this test checks nothing",
+            written.to_string().len()
+        );
+        let (text, stages) = worker_context("thread-context-bound", &answers_of(&title))?;
+        let context: Value = serde_json::from_str(&text)?;
+        if bytes < THREAD_CONTEXT_BYTES {
+            ensure!(
+                context == written && stages.is_empty(),
+                "a context of {bytes} bytes, within the bound, was changed or said to be over it: \
+                 {stages:?}"
+            );
+            continue;
+        }
+        ensure!(
+            context
+                == json!({"threads": [
+                    {"thread_key": "A", "subjects": ["EX-1"], "items": [], "unavailable": "context items exceeded the file limit"},
+                    {"thread_key": "B", "subjects": ["EX-2"], "items": [small]},
+                ]})
+                && stages
+                    == ["run-cycle: worker assignment context over its bound: items left out of 1 of 2 entries"],
+            "a context of exactly the bound did not lose only its largest entry's items, said in \
+             one line: {stages:?} {}",
+            context.pointer("/threads/1").unwrap_or(&Value::Null)
+        );
+    }
+
+    let keys: Vec<String> = (0..50)
+        .map(|n| {
+            let head = format!("echo:C0EXAMPLE01/{n:02}-");
+            format!("{head}{}", "x".repeat(2000 - head.len()))
+        })
+        .collect();
+    let short = json!({"threads": keys.iter().map(|key| json!({"thread_key": key, "unavailable": "its context is larger than the worker allows"})).collect::<Vec<_>>()}).to_string();
+    ensure!(
+        short.len() >= THREAD_CONTEXT_BYTES,
+        "the threads' keys and reasons fit the bound ({} bytes), so this test checks nothing",
+        short.len()
+    );
+    let answers: serde_json::Map<String, Value> = keys
+        .iter()
+        .map(|key| {
+            (
+                key.clone(),
+                json!({"subjects":["EX-1"],"items":[{"ref":"EX-1","title":"Example item","status":"done","links":[]}]}),
+            )
+        })
+        .collect();
+    let (text, stages) = worker_context("thread-context-unavailable", &answers)?;
+    let context: Value = serde_json::from_str(&text)?;
+    ensure!(
+        context
+            == json!({"threads": [], "unavailable": "the context is larger than the worker allows"}),
+        "the context file of {} bytes is not the whole context unavailable; it starts {}",
+        text.len(),
+        text.chars().take(300).collect::<String>()
+    );
+    ensure!(
+        stages
+            == [
+                "run-cycle: worker assignment context over its bound: items left out of 50 of 50 entries",
+                "run-cycle: worker assignment context over its bound: subjects left out",
+                "run-cycle: worker assignment context over its bound: each entry only its thread_key",
+                "run-cycle: worker assignment context over its bound: the whole context unavailable",
+            ],
+        "the worker's file did not name each stage it took: {stages:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn session_cost_is_exact_only_when_every_assistant_turn_reports_usage() -> Result<()> {
     for (costs, expected) in [
@@ -362,7 +503,9 @@ fn session_cost_is_exact_only_when_every_assistant_turn_reports_usage() -> Resul
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(h.root.join("session.events.json"), format!("{events}\n"))?;
-        let out=h.run("write_session_result \"$TEST_ROOT/session\" \"$TEST_ROOT/assignment\" '{\"done\":[],\"notes\":[]}' 0")?;
+        let out = h.run(
+            "write_session_result \"$TEST_ROOT/session\" worker 0 '{\"threads\":[],\"done\":[]}'",
+        )?;
         ensure!(
             out.status.success(),
             "{}",
@@ -397,7 +540,7 @@ pending='{{"data":{{"windows":[]}}}}'
 worker_prompt /assignment /context "$nonce"; printf '%s\n' "$prompt" > "$TEST_ROOT/worker-prompt"
 cross_prompt /round "$nonce"; printf '%s\n' "$prompt" > "$TEST_ROOT/cross-prompt"
 cycle_prompt; printf '%s\n' "$prompt" > "$TEST_ROOT/cycle-prompt"
-maintenance_prompt revisit "$nonce" > "$TEST_ROOT/maintenance-prompt"
+prompt=; maintenance_prompt revisit "$nonce" /records /context; printf '%s\n' "$prompt" > "$TEST_ROOT/maintenance-prompt"
 "#
     ))?;
     ensure!(

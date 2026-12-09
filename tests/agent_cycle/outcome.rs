@@ -17,7 +17,6 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::fixtures::{remove_scratch, runner, runner_lib, scratch, script_function};
-use crate::policy::pass_complete_line;
 
 /// One session the runner starts: omp's exit status and what omp wrote to its stdout.
 pub(crate) struct Attempt<'a> {
@@ -58,28 +57,11 @@ impl Verdict {
 /// What the line a session stopped by its time limit says.
 pub(crate) const TIME_LIMIT: &str = "time limit";
 
-/// Runs what `run-cycle.sh` runs after its sessions, for an ingest cycle (`pass` is `None`) or a
-/// maintenance pass, where the sessions it starts end as `attempts` say, in order, and the marker
-/// never moves.
-pub(crate) fn runner_verdict(pass: Option<&str>, attempts: &[Attempt<'_>]) -> Result<Verdict> {
-    verdict(pass, attempts, &Around::default())
-}
-
-/// [`runner_verdict`], where the marker has moved once session `moved_by` (1 for the first) has
-/// run, as a pass that ran `ctx marker advance` leaves it.
-fn runner_verdict_moving_marker(
-    pass: Option<&str>,
-    attempts: &[Attempt<'_>],
-    moved_by: usize,
-) -> Result<Verdict> {
-    verdict(
-        pass,
-        attempts,
-        &Around {
-            marker_moves: &[(moved_by, FIRST_PENDING)],
-            ..Around::default()
-        },
-    )
+/// Runs what `run-cycle.sh` runs after an ingest cycle's sessions, where the sessions it starts
+/// end as `attempts` say, in order, and the marker never moves. A maintenance pass runs its own
+/// chunks (`passes.rs`).
+pub(crate) fn runner_verdict(attempts: &[Attempt<'_>]) -> Result<Verdict> {
+    verdict(attempts, &Around::default())
 }
 
 /// The window the marker holds before the runner's sessions start.
@@ -136,12 +118,8 @@ pub(crate) struct Around<'a> {
 /// have passed, which these tests run with its library's functions and stand-ins for the sessions.
 const MODE_SELECTION: &str = "if [ \"${CTX_INGEST_MODE:-windows}\" = threads ]";
 
-/// Runs the post-session code with what `around` sets up.
-pub(crate) fn verdict(
-    pass: Option<&str>,
-    attempts: &[Attempt<'_>],
-    around: &Around<'_>,
-) -> Result<Verdict> {
+/// Runs the post-session code of an ingest cycle with what `around` sets up.
+pub(crate) fn verdict(attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<Verdict> {
     let script = runner("run-cycle.sh")?;
     let lines: Vec<&str> = script.lines().collect();
     let selection = lines
@@ -155,7 +133,7 @@ pub(crate) fn verdict(
         .context("run-cycle.sh sets no SESSION_MINUTES")?;
 
     let dir = scratch("verdict")?;
-    let outcome = run_after_launch(&dir, pass, minutes, &after_launch, attempts, around);
+    let outcome = run_after_launch(&dir, minutes, &after_launch, attempts, around);
     remove_scratch(&dir)?;
     outcome
 }
@@ -303,7 +281,6 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 
 fn run_after_launch(
     dir: &Path,
-    pass: Option<&str>,
     minutes: &str,
     after_launch: &str,
     attempts: &[Attempt<'_>],
@@ -325,7 +302,6 @@ fn run_after_launch(
 . '{runner_lib}/threads.sh'
 {refuse}
 {validate_pending}
-{complete}
 {write_context}
 {prepare_context}
 {shell_rule}
@@ -340,7 +316,7 @@ cycle_checked_through={MARKER_BEFORE}
 passed_unreadable=
 SESSION_MINUTES={minutes}
 AGENT_USER=ctx-agent
-pass='{pass}'
+pass=
 windows=1
 CTX_DATA_DIR="$VERDICT_DIR/data"
 runner_lib='{runner_lib}'
@@ -365,7 +341,6 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
 "#,
         refuse = script_function("refuse")?,
         validate_pending = script_function("validate_pending")?,
-        complete = script_function("pass_complete_line")?,
         write_context = script_function("write_context")?,
         prepare_context = script_function("prepare_context")?,
         shell_rule = script_function("shell_rule")?,
@@ -378,7 +353,6 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),
         session_stand_in = SESSION_STAND_IN,
-        pass = pass.unwrap_or_default(),
         runner_lib = runner_lib().display(),
     );
     let output = Command::new("sh")
@@ -601,7 +575,7 @@ fn refusal() -> Value {
 }
 
 /// A session that finished: it ran a tool and gave its final answer.
-fn finished(text: &str) -> String {
+pub(crate) fn finished(text: &str) -> String {
     events(&[
         prompt(),
         tool_call("toolu_0"),
@@ -632,7 +606,7 @@ fn nothing_listed() -> String {
 
 /// A session the time limit stopped while its tool ran: omp aborts the tool, pairs the call with
 /// that result and ends the session, and its model never gives a final answer.
-fn stopped_after_a_tool_call() -> String {
+pub(crate) fn stopped_after_a_tool_call() -> String {
     events(&[
         prompt(),
         tool_call("toolu_0"),
@@ -709,15 +683,6 @@ pub(crate) fn wrote_to(calls: &[(&str, &[&str], bool)], last: Value) -> String {
     events(&messages)
 }
 
-/// A maintenance pass's final report, ending with the line `ending` (none when `None`).
-fn report(ending: Option<&str>) -> String {
-    let body = "Checked 3 open records; changed 1.\n\n- decisions/a.md: [] -> [Ada], settled by slack:C0/1.1\n";
-    match ending {
-        Some(line) => format!("{body}\n{line}\n"),
-        None => body.to_owned(),
-    }
-}
-
 fn ensure_succeeded(verdict: &Verdict, what: &str) -> Result<()> {
     ensure!(
         verdict.status.success(),
@@ -767,13 +732,10 @@ fn a_cycle_its_time_limit_stopped_after_a_tool_call_fails() -> Result<()> {
         tool_result("toolu_0", "Deadline exceeded", true),
     ]);
     for events in [stopped_after_a_tool_call(), stop_reason_stop] {
-        let verdict = runner_verdict(
-            None,
-            &[Attempt {
-                status: 0,
-                events: &events,
-            }],
-        )?;
+        let verdict = runner_verdict(&[Attempt {
+            status: 0,
+            events: &events,
+        }])?;
         ensure_failed_saying(
             &verdict,
             TIME_LIMIT,
@@ -793,13 +755,10 @@ fn a_cycle_its_time_limit_stopped_after_a_tool_call_fails() -> Result<()> {
 #[test]
 fn a_cycle_its_time_limit_stopped_while_the_model_answered_says_so() -> Result<()> {
     let events = stopped_while_the_model_answers();
-    let verdict = runner_verdict(
-        None,
-        &[Attempt {
-            status: 1,
-            events: &events,
-        }],
-    )?;
+    let verdict = runner_verdict(&[Attempt {
+        status: 1,
+        events: &events,
+    }])?;
     ensure_failed_saying(
         &verdict,
         TIME_LIMIT,
@@ -855,14 +814,13 @@ fn a_cycle_that_finished_exits_0() -> Result<()> {
     ] {
         let verdict = match pending {
             Some(pending) => verdict(
-                None,
                 &[Attempt { status: 0, events }],
                 &Around {
                     pending: &[pending],
                     ..Around::default()
                 },
             )?,
-            None => runner_verdict(None, &[Attempt { status: 0, events }])?,
+            None => runner_verdict(&[Attempt { status: 0, events }])?,
         };
         ensure_succeeded(&verdict, what)?;
     }
@@ -880,13 +838,10 @@ fn a_window_quoting_a_finished_session_does_not_hide_the_time_limit() -> Result<
         tool_call("toolu_1"),
         tool_result("toolu_1", "Command aborted", true),
     ]);
-    let verdict = runner_verdict(
-        None,
-        &[Attempt {
-            status: 0,
-            events: &events,
-        }],
-    )?;
+    let verdict = runner_verdict(&[Attempt {
+        status: 0,
+        events: &events,
+    }])?;
     ensure_failed_saying(
         &verdict,
         TIME_LIMIT,
@@ -947,7 +902,7 @@ fn a_cycle_with_no_final_answer_fails() -> Result<()> {
             "the model's last message is reasoning with a blank signature",
         ),
     ] {
-        let verdict = runner_verdict(None, &[Attempt { status: 0, events }])?;
+        let verdict = runner_verdict(&[Attempt { status: 0, events }])?;
         ensure_failed_saying(
             &verdict,
             "did not finish",
@@ -959,7 +914,6 @@ fn a_cycle_with_no_final_answer_fails() -> Result<()> {
     let zero_width = text("\u{200b}");
     let empty = nothing_listed();
     let verdict = verdict(
-        None,
         &[Attempt {
             status: 0,
             events: &zero_width,
@@ -975,181 +929,6 @@ fn a_cycle_with_no_final_answer_fails() -> Result<()> {
     )
 }
 
-/// A maintenance pass is done when its last message is its report and the report ends with the
-/// pass's completion line, the line its prompt tells it to end with; a report with no such line,
-/// or with more after it, is a pass that did not get to its end. Markdown emphasis around the
-/// line is still the line.
-#[test]
-fn a_maintenance_pass_must_end_with_its_completion_report() -> Result<()> {
-    let complete = pass_complete_line("waiting-on")?;
-    let done = finished(&report(Some(&complete)));
-    let emphasized = finished(&report(Some(&format!("**{complete}**"))));
-    let verdict = runner_verdict(
-        Some("waiting-on"),
-        &[Attempt {
-            status: 0,
-            events: &done,
-        }],
-    )?;
-    ensure_succeeded(&verdict, "the pass ended with its completion report")?;
-    let verdict = runner_verdict(
-        Some("waiting-on"),
-        &[Attempt {
-            status: 0,
-            events: &emphasized,
-        }],
-    )?;
-    ensure_succeeded(&verdict, "the pass ended with its completion line in bold")?;
-
-    let no_line = finished(&report(None));
-    let more_after = finished(&format!(
-        "{}\nNext I will run ctx sweep.",
-        report(Some(&complete))
-    ));
-    for (events, what) in [
-        (&no_line, "the pass's report has no completion line"),
-        (
-            &more_after,
-            "the pass's report goes on past its completion line",
-        ),
-    ] {
-        let verdict = runner_verdict(Some("waiting-on"), &[Attempt { status: 0, events }])?;
-        ensure_failed_saying(&verdict, "completion report", what)?;
-    }
-    Ok(())
-}
-
-/// The time limit fails a maintenance pass as it fails a cycle, with the same one line, and a pass
-/// it stopped gets no retry, because it was not refused.
-#[test]
-fn a_maintenance_pass_its_time_limit_stopped_fails() -> Result<()> {
-    let after_tool = stopped_after_a_tool_call();
-    let verdict = runner_verdict(
-        Some("waiting-on"),
-        &[Attempt {
-            status: 0,
-            events: &after_tool,
-        }],
-    )?;
-    ensure_failed_saying(
-        &verdict,
-        TIME_LIMIT,
-        "omp exited 0 after its time limit stopped the pass after a tool call",
-    )?;
-    ensure!(
-        verdict.sessions == 1,
-        "the runner retried a pass that was stopped by its time limit, not refused: {}",
-        verdict.stderr
-    );
-    Ok(())
-}
-
-/// A refused maintenance pass gets one fresh session, as a refused cycle does: a pass moves no
-/// marker, so running it again is safe. The fresh session is judged like the first, and the
-/// marker is read after it too: a pass that ends with its report succeeds; a second refusal, a
-/// report-less end or a moved marker fails the job. A pass whose first session moved the marker
-/// gets no fresh session.
-#[test]
-fn a_refused_maintenance_pass_gets_one_fresh_session_judged_like_the_first() -> Result<()> {
-    let pass = Some("waiting-on");
-    let refused = refused();
-    let done = finished(&report(Some(&pass_complete_line("waiting-on")?)));
-    let no_report = finished(&report(None));
-    let first_refused_then = |events: &str| -> Result<Verdict> {
-        runner_verdict(
-            pass,
-            &[
-                Attempt {
-                    status: 1,
-                    events: &refused,
-                },
-                Attempt { status: 0, events },
-            ],
-        )
-    };
-
-    let verdict = first_refused_then(&done)?;
-    ensure!(
-        verdict.sessions == 2,
-        "a refused pass did not get its fresh session ({} sessions): {}",
-        verdict.sessions,
-        verdict.stderr
-    );
-    ensure_succeeded(
-        &verdict,
-        "the refused pass's fresh session ended with its report",
-    )?;
-
-    let verdict = runner_verdict(
-        pass,
-        &[
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-        ],
-    )?;
-    ensure!(
-        verdict.sessions == 2 && verdict.status.code() == Some(1),
-        "a pass refused twice did not fail with status 1 after two sessions ({} sessions, {}): {}",
-        verdict.sessions,
-        verdict.status,
-        verdict.stderr
-    );
-
-    let verdict = first_refused_then(&no_report)?;
-    ensure!(
-        verdict.sessions == 2,
-        "a refused pass did not get its fresh session ({} sessions): {}",
-        verdict.sessions,
-        verdict.stderr
-    );
-    ensure_failed_saying(
-        &verdict,
-        "completion report",
-        "the refused pass's fresh session ended without its report",
-    )?;
-
-    let attempts = [
-        Attempt {
-            status: 1,
-            events: &refused,
-        },
-        Attempt {
-            status: 0,
-            events: &done,
-        },
-    ];
-    let verdict = runner_verdict_moving_marker(pass, &attempts, 2)?;
-    ensure!(
-        verdict.sessions == 2,
-        "a refused pass did not get its fresh session ({} sessions): {}",
-        verdict.sessions,
-        verdict.stderr
-    );
-    ensure_failed_saying(
-        &verdict,
-        "moved the marker",
-        "the refused pass's fresh session moved the marker",
-    )?;
-
-    let verdict = runner_verdict_moving_marker(pass, &attempts, 1)?;
-    ensure!(
-        verdict.sessions == 1,
-        "the runner gave a fresh session to a refused pass that had moved the marker: {}",
-        verdict.stderr
-    );
-    ensure_failed_saying(
-        &verdict,
-        "moved the marker",
-        "the refused pass's first session moved the marker",
-    )
-}
-
 /// A refused cycle still gets its one fresh session, and only a refused one: the retry that
 /// finishes makes the cycle a success; a retry stopped by the time limit fails it with the time
 /// limit line; a second refusal is the cycle's outcome; and a first session the time limit
@@ -1160,19 +939,16 @@ fn a_refused_cycle_gets_one_fresh_session_judged_like_the_first() -> Result<()> 
     let finished = finished_cycle("Handled 2 windows.");
     let after_tool = stopped_after_a_tool_call();
 
-    let verdict = runner_verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-            Attempt {
-                status: 0,
-                events: &finished,
-            },
-        ],
-    )?;
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ])?;
     ensure!(
         verdict.sessions == 2,
         "a refused cycle did not get its fresh session ({} sessions): {}",
@@ -1181,19 +957,16 @@ fn a_refused_cycle_gets_one_fresh_session_judged_like_the_first() -> Result<()> 
     );
     ensure_succeeded(&verdict, "the refused cycle's fresh session finished")?;
 
-    let verdict = runner_verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-            Attempt {
-                status: 0,
-                events: &after_tool,
-            },
-        ],
-    )?;
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &after_tool,
+        },
+    ])?;
     ensure!(
         verdict.sessions == 2,
         "a refused cycle did not get its fresh session ({} sessions): {}",
@@ -1206,19 +979,16 @@ fn a_refused_cycle_gets_one_fresh_session_judged_like_the_first() -> Result<()> 
         "the refused cycle's fresh session was stopped by its time limit after a tool call",
     )?;
 
-    let verdict = runner_verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-        ],
-    )?;
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+    ])?;
     ensure!(
         verdict.sessions == 2 && verdict.status.code() == Some(1),
         "a cycle refused twice did not fail with status 1 after two sessions ({} sessions, {}): {}",
@@ -1227,13 +997,10 @@ fn a_refused_cycle_gets_one_fresh_session_judged_like_the_first() -> Result<()> 
         verdict.stderr
     );
 
-    let verdict = runner_verdict(
-        None,
-        &[Attempt {
-            status: 0,
-            events: &after_tool,
-        }],
-    )?;
+    let verdict = runner_verdict(&[Attempt {
+        status: 0,
+        events: &after_tool,
+    }])?;
     ensure!(
         verdict.sessions == 1,
         "the runner retried a session that was stopped by its time limit, not refused: {}",
@@ -1253,7 +1020,6 @@ fn a_termination_after_a_refused_session_starts_no_fresh_session() -> Result<()>
     let finished = finished_cycle("Handled 2 windows.");
     for term_at in ["session", "pending"] {
         let outcome = verdict(
-            None,
             &[
                 Attempt {
                     status: 1,
@@ -1299,35 +1065,35 @@ fn a_termination_after_a_refused_session_starts_no_fresh_session() -> Result<()>
 
 /// A session whose status file holds no number, as a write of it that failed partway leaves it,
 /// counts as a failure, status 1, whatever its last message says: a cycle passes no window for it,
-/// a maintenance pass fails, and the runner neither reads the text as a status nor stops on it.
+/// and the runner neither reads the text as a status nor stops on it. A maintenance pass's chunk
+/// is judged the same way (`passes.rs`).
 #[test]
 fn a_session_whose_status_file_holds_no_number_fails_with_status_1() -> Result<()> {
     let cycle = finished_cycle("Handled 1 window.");
-    let pass = finished(&report(Some(&pass_complete_line("waiting-on")?)));
-    for (mode, events) in [(None, &cycle), (Some("waiting-on"), &pass)] {
-        for written in ["", "garbage\n"] {
-            let outcome = verdict(
-                mode,
-                &[Attempt { status: 0, events }],
-                &Around {
-                    status_written: Some(written),
-                    ..Around::default()
-                },
-            )?;
-            ensure!(
-                outcome.status.code() == Some(1)
-                    && outcome.sessions == 1
-                    && outcome.moves.is_empty()
-                    && !outcome.stderr.contains("Illegal number")
-                    && !outcome.stderr.contains("integer expression"),
-                "{mode:?}, status file {written:?}: exit {}, {} session(s), moves {:?}: {}{}",
-                outcome.status,
-                outcome.sessions,
-                outcome.moves,
-                outcome.stdout,
-                outcome.stderr
-            );
-        }
+    for written in ["", "garbage\n"] {
+        let outcome = verdict(
+            &[Attempt {
+                status: 0,
+                events: &cycle,
+            }],
+            &Around {
+                status_written: Some(written),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            outcome.status.code() == Some(1)
+                && outcome.sessions == 1
+                && outcome.moves.is_empty()
+                && !outcome.stderr.contains("Illegal number")
+                && !outcome.stderr.contains("integer expression"),
+            "status file {written:?}: exit {}, {} session(s), moves {:?}: {}{}",
+            outcome.status,
+            outcome.sessions,
+            outcome.moves,
+            outcome.stdout,
+            outcome.stderr
+        );
     }
     Ok(())
 }
@@ -1339,7 +1105,6 @@ fn a_session_whose_status_file_holds_no_number_fails_with_status_1() -> Result<(
 fn a_terminated_session_fails_the_cycle_with_its_status() -> Result<()> {
     let cycle = finished_cycle("Handled 1 window.");
     let outcome = verdict(
-        None,
         &[Attempt {
             status: 143,
             events: &cycle,
@@ -1392,8 +1157,8 @@ pub(crate) fn ended_on_a_model_error(status: Option<u16>) -> String {
 }
 
 /// What the runner's line about a session a model error ended says, and what every retry line says.
-const MODEL_ERROR: &str = "ended on a model error";
-const FRESH_SESSION: &str = "starting one fresh session";
+pub(crate) const MODEL_ERROR: &str = "ended on a model error";
+pub(crate) const FRESH_SESSION: &str = "starting one fresh session";
 
 /// The one `run-cycle:` line saying the session ended on a model error, checked to start the fresh
 /// session and to hold none of the error's prose.
@@ -1430,19 +1195,16 @@ fn a_cycle_that_ended_on_a_model_error_gets_one_fresh_session() -> Result<()> {
     let unclassified = ended_on_a_model_error(None);
     let overloaded = ended_on_a_model_error(Some(529));
     let first_errored_then = |first: &str, second: &str| -> Result<Verdict> {
-        runner_verdict(
-            None,
-            &[
-                Attempt {
-                    status: 1,
-                    events: first,
-                },
-                Attempt {
-                    status: 0,
-                    events: second,
-                },
-            ],
-        )
+        runner_verdict(&[
+            Attempt {
+                status: 1,
+                events: first,
+            },
+            Attempt {
+                status: 0,
+                events: second,
+            },
+        ])
     };
 
     let verdict = first_errored_then(&unclassified, &finished)?;
@@ -1482,19 +1244,16 @@ fn a_cycle_that_ended_on_a_model_error_gets_one_fresh_session() -> Result<()> {
 
     // omp can exit 0 on a session whose last turn is an error; the runner reads that session as
     // unfinished, and the model's error stopped it, so it gets its fresh session too.
-    let verdict = runner_verdict(
-        None,
-        &[
-            Attempt {
-                status: 0,
-                events: &unclassified,
-            },
-            Attempt {
-                status: 0,
-                events: &finished,
-            },
-        ],
-    )?;
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 0,
+            events: &unclassified,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ])?;
     ensure!(
         verdict.sessions == 2,
         "a session omp reported as a success but a model error ended got no fresh session: {}",
@@ -1505,19 +1264,16 @@ fn a_cycle_that_ended_on_a_model_error_gets_one_fresh_session() -> Result<()> {
         "the fresh session of a cycle omp reported as a success but a model error ended finished",
     )?;
 
-    let verdict = runner_verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &unclassified,
-            },
-            Attempt {
-                status: 1,
-                events: &overloaded,
-            },
-        ],
-    )?;
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &unclassified,
+        },
+        Attempt {
+            status: 1,
+            events: &overloaded,
+        },
+    ])?;
     ensure!(
         verdict.sessions == 2
             && verdict.status.code() == Some(1)
@@ -1537,19 +1293,16 @@ fn a_cycle_that_ended_on_a_model_error_gets_one_fresh_session() -> Result<()> {
 fn a_refusal_still_takes_the_refusal_path() -> Result<()> {
     let refused = refused();
     let finished = finished_cycle("Handled 2 windows.");
-    let verdict = runner_verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &refused,
-            },
-            Attempt {
-                status: 0,
-                events: &finished,
-            },
-        ],
-    )?;
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ])?;
     ensure_succeeded(&verdict, "the refused cycle's fresh session finished")?;
     ensure!(
         verdict.sessions == 2
@@ -1557,43 +1310,6 @@ fn a_refusal_still_takes_the_refusal_path() -> Result<()> {
             && verdict.lines_saying(MODEL_ERROR).is_empty(),
         "a refusal did not take the refusal's path: {}",
         verdict.stderr
-    );
-    Ok(())
-}
-
-/// A maintenance pass a model error ended gets one fresh session, as a refused pass does: it moves
-/// no marker, so running it again is safe, and the fresh session is judged like the first.
-#[test]
-fn a_maintenance_pass_that_ended_on_a_model_error_gets_one_fresh_session() -> Result<()> {
-    let errored = ended_on_a_model_error(Some(503));
-    let done = finished(&report(Some(&pass_complete_line("waiting-on")?)));
-    let verdict = runner_verdict(
-        Some("waiting-on"),
-        &[
-            Attempt {
-                status: 1,
-                events: &errored,
-            },
-            Attempt {
-                status: 0,
-                events: &done,
-            },
-        ],
-    )?;
-    ensure!(
-        verdict.sessions == 2,
-        "a pass a model error ended did not get its fresh session ({} sessions): {}",
-        verdict.sessions,
-        verdict.stderr
-    );
-    ensure_succeeded(
-        &verdict,
-        "the fresh session of a pass a model error ended finished with its report",
-    )?;
-    let line = model_error_line(&verdict)?;
-    ensure!(
-        line.contains("(errorClass server_error, errorStatus 503)"),
-        "the line does not name the class and status of a 503: {line}"
     );
     Ok(())
 }
@@ -1607,7 +1323,6 @@ fn a_retry_keeps_the_capture_an_earlier_attempt_left_beside_its_directory() -> R
     let finished = finished_cycle("Handled 2 windows.");
     let old = "{\"type\":\"agent_end\",\"note\":\"the earlier attempt's events\"}\n";
     let verdict = verdict(
-        None,
         &[
             Attempt {
                 status: 1,
@@ -1647,7 +1362,6 @@ fn a_refused_cycle_whose_retry_cannot_read_pending_starts_no_fresh_session() -> 
     let refused = refused();
     let finished = finished("Handled 1 window.");
     let verdict = verdict(
-        None,
         &[
             Attempt {
                 status: 1,
@@ -1711,7 +1425,7 @@ fn a_cycle_that_cannot_read_the_marker_afterwards_fails_with_that_status() -> Re
             "the marker read after a cycle that wrote a record failed",
         ),
     ] {
-        let failed = verdict(None, &[Attempt { status: 0, events }], &around)?;
+        let failed = verdict(&[Attempt { status: 0, events }], &around)?;
         ensure_failed_saying(
             &failed,
             "ctx marker show failed after the session (exit 3)",
@@ -1733,7 +1447,6 @@ fn a_cycle_that_cannot_read_the_marker_afterwards_fails_with_that_status() -> Re
 fn a_cycle_whose_marker_answer_cannot_be_read_fails_saying_so() -> Result<()> {
     let nothing = finished("Handled 1 window.");
     let verdict = verdict(
-        None,
         &[Attempt {
             status: 0,
             events: &nothing,

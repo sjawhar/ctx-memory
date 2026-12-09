@@ -1,6 +1,8 @@
 //! `GET /v1/windows/{id}/context`: the server runs the tree's context source for one window and
 //! answers what it said, cleaned, or that it is unavailable — never an error status.
 
+#[path = "context_source/stderr.rs"]
+mod stderr;
 mod support;
 
 use std::path::PathBuf;
