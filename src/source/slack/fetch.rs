@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, SubsecRound as _, Utc};
 use serde_json::Value;
 
 use crate::api::slack::{MethodCalls, SlackClient, SlackFailure};
@@ -353,7 +353,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                 } = read;
                 skipped_threads += idle_threads;
                 behind_latest_reply += behind;
-                let end = span.end.to_rfc3339_opts(SecondsFormat::Secs, true);
+                let end = channel_cursor(span.end);
                 if span.end < span.window_end {
                     sink(Message::Warning {
                         stream: Some(channel.clone()),
@@ -374,9 +374,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                 ends.push(successful_channel_end(channel, end));
             }
             Err(error) if unavailable_discovered_channel(&error, channel, config) => {
-                let end = request
-                    .window_end
-                    .to_rfc3339_opts(SecondsFormat::Secs, true);
+                let end = channel_cursor(request.window_end);
                 sink(Message::Warning {
                     stream: Some(channel.clone()),
                     message: format!(
@@ -420,6 +418,14 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
         sink(end)?;
     }
     Ok(behind_latest_reply)
+}
+
+/// The cursor a channel read through `at` moves to: `at` to the microsecond a Slack timestamp
+/// holds. In whole seconds, it would hand the next run again each message of the last fraction
+/// of a second before `at`.
+fn channel_cursor(at: DateTime<Utc>) -> String {
+    at.trunc_subsecs(6)
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 fn successful_channel_end(channel: &str, cursor: String) -> Message {

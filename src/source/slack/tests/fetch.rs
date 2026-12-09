@@ -885,6 +885,42 @@ fn stream_cursor(messages: &[Message], channel: &str) -> Option<String> {
     })
 }
 
+/// A window end carries a fraction of a second. The cursor keeps it, to the microsecond that
+/// Slack's timestamps hold, so the next run does not read again a message the window stored:
+/// one posted in the last fraction of a second before the window end.
+#[test]
+fn a_message_just_before_a_fractional_window_end_is_read_once() -> Result<()> {
+    let root = scratch("cursor-fraction")?;
+    let first_end = at("2026-10-25T18:00:00.700Z")?;
+    let posted = slack_ts(at("2026-10-25T18:00:00Z")?).replace(".000000", ".500000");
+    let channel = "C0EXAMPLE01".to_owned();
+    let mut api = FakeSlackApi::default();
+    api.histories.insert(
+        channel.clone(),
+        vec![json!({"ts": posted, "text": "late", "user": "U0EXAMPLE9"})],
+    );
+    let mut request = fetch_request(&root, first_end, vec![channel.clone()], Vec::new());
+    request
+        .cursors
+        .insert(channel.clone(), "2026-10-25T17:45:00Z".to_owned());
+    let first = fetch_messages(&request, &api)?;
+    let cursor = stream_cursor(&first, &channel).context("the first run moved the cursor")?;
+    let mut next = fetch_request(
+        &root,
+        first_end + Duration::minutes(15),
+        vec![channel.clone()],
+        Vec::new(),
+    );
+    next.cursors.insert(channel.clone(), cursor.clone());
+    let second = fetch_messages(&next, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(pointers(&first), [format!("slack:{channel}/{posted}")]);
+    assert_eq!(pointers(&second), Vec::<String>::new());
+    assert_eq!(cursor, "2026-10-25T18:00:00.700Z");
+    Ok(())
+}
+
 /// What a fetch of a channel with a message answered a day after it was posted, one answered
 /// three days after, and, when `followed`, a thread the index follows whose parent is 20 days
 /// old, read and stored: its history calls, the pointers it stored, and the threads it read.
