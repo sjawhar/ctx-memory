@@ -95,22 +95,25 @@ fn threads_past_the_horizon_are_counted_in_a_warning() -> Result<()> {
     Ok(())
 }
 
-/// A thread idle longer than `thread_poll_days` is never read again, so the index lets it go:
-/// a busy channel adds about 1,200 threads a day, and an index that kept every one would grow
-/// without end and be read and written whole on every run. An idle thread of a channel this
-/// run did not read goes too; a followed one stays.
+/// A thread idle longer than `thread_poll_days`, at its default of 30 days, is not read, so the
+/// index lets it go: a busy channel adds about 1,200 threads a day, and an index that kept every
+/// one would grow without end and be read and written whole on every run. An idle thread of a
+/// channel this run did not read goes too. A followed thread stays, one whose parent is older
+/// than 30 days included: idle is counted from the last reply, not the parent.
 #[test]
 fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
     let root = scratch("thread-prune")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let idle = slack_ts(end - Duration::days(40));
     let followed = slack_ts(end - Duration::days(10));
+    let long_lived = slack_ts(end - Duration::days(40) - Duration::hours(1));
     let mut index = ThreadIndex::new();
     index.insert(
         "C0EXAMPLE01".to_owned(),
         BTreeMap::from([
             (idle.clone(), slack_ts(end - Duration::days(31))),
             (followed.clone(), slack_ts(end - Duration::days(2))),
+            (long_lived.clone(), slack_ts(end - Duration::days(2))),
         ]),
     );
     index.insert(
@@ -132,7 +135,10 @@ fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
         kept,
         ThreadIndex::from([(
             "C0EXAMPLE01".to_owned(),
-            BTreeMap::from([(followed, slack_ts(end - Duration::days(2)))]),
+            BTreeMap::from([
+                (followed, slack_ts(end - Duration::days(2))),
+                (long_lived, slack_ts(end - Duration::days(2))),
+            ]),
         )])
     );
     Ok(())

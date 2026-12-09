@@ -7,24 +7,27 @@ use super::fixtures::*;
 
 const CHANNEL: &str = "C0EXAMPLE01";
 
-/// Adds to `api` a thread of [`CHANNEL`] whose parent was posted at `parent` and answered at
-/// each of `replies`, oldest first: the history shows the parent with its `reply_count` and
-/// `latest_reply`, and `conversations.replies` the parent and every reply. Returns the
+/// Adds to `api` a message of [`CHANNEL`] posted at `parent` and answered at each of `replies`,
+/// oldest first: the history shows the parent, with its `reply_count` and `latest_reply` once
+/// it has a reply, and `conversations.replies` the parent and every reply. Returns the
 /// parent's timestamp.
 fn add_thread(api: &mut FakeSlackApi, parent: DateTime<Utc>, replies: &[DateTime<Utc>]) -> String {
     let parent = slack_ts(parent);
-    let latest = replies.last().map(|reply| slack_ts(*reply));
-    api.histories
-        .entry(CHANNEL.to_owned())
-        .or_default()
-        .push(json!({
+    let shown = match replies.last() {
+        Some(latest) => json!({
             "ts": parent,
             "thread_ts": parent,
             "reply_count": replies.len(),
-            "latest_reply": latest,
+            "latest_reply": slack_ts(*latest),
             "text": "alert",
             "user": "U0EXAMPLE9",
-        }));
+        }),
+        None => json!({"ts": parent, "text": "alert", "user": "U0EXAMPLE9"}),
+    };
+    api.histories
+        .entry(CHANNEL.to_owned())
+        .or_default()
+        .push(shown);
     let mut thread = vec![json!({
         "ts": parent, "thread_ts": parent, "text": "alert", "user": "U0EXAMPLE9",
     })];
@@ -306,7 +309,7 @@ impl Draw {
         Duration::seconds(i64::try_from(self.below(bound.unsigned_abs())).unwrap_or_default())
     }
 
-    fn pick(&mut self, choices: &[i64]) -> i64 {
+    fn pick<T: Copy + Default>(&mut self, choices: &[T]) -> T {
         let count = u64::try_from(choices.len()).unwrap_or(1);
         usize::try_from(self.below(count))
             .ok()
@@ -517,7 +520,13 @@ fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
             .iter()
             .map(|(_, parent)| parent.clone())
             .collect();
-        let now: BTreeMap<String, bool> = stored(&messages).into_iter().collect();
+        let stored_now = stored(&messages);
+        let now: BTreeMap<String, bool> = stored_now.iter().cloned().collect();
+        assert_eq!(
+            now.len(),
+            stored_now.len(),
+            "seed {seed}: a record was stored twice: {stored_now:?}"
+        );
         let read_now: BTreeSet<String> = api
             .reply_calls
             .borrow()
@@ -580,18 +589,7 @@ fn slack_as_of(threads: &[Generated], seen: DateTime<Utc>, page: PageSize) -> Fa
             .copied()
             .filter(|reply| *reply <= seen)
             .collect();
-        if visible.is_empty() {
-            let parent = slack_ts(thread.parent);
-            let message = json!({"ts": parent, "text": "alert", "user": "U0EXAMPLE9"});
-            api.histories
-                .entry(CHANNEL.to_owned())
-                .or_default()
-                .push(message.clone());
-            api.replies_by_thread
-                .insert((CHANNEL.to_owned(), parent), vec![message]);
-        } else {
-            add_thread(&mut api, thread.parent, &visible);
-        }
+        add_thread(&mut api, thread.parent, &visible);
     }
     api
 }
@@ -641,7 +639,11 @@ fn chain(seed: u64, page: PageSize, poll_days: &dyn Fn(i64) -> u32) -> Result<Ch
         let api = slack_as_of(&threads, end + Duration::minutes(3), page);
         let control = api.clone();
         let mut request = fetch_request(&root, end, vec![CHANNEL.to_owned()], Vec::new());
-        request.config["thread_poll_days"] = json!(poll_days(run));
+        request
+            .config
+            .as_object_mut()
+            .context("the configuration is an object")?
+            .insert("thread_poll_days".to_owned(), json!(poll_days(run)));
         request.cursors.insert(
             CHANNEL.to_owned(),
             cursor.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -715,4 +717,159 @@ fn a_chain_of_fetches_loses_nothing_when_thread_poll_days_drops_for_a_while() ->
         assert_eq!((lost, doubled), (Vec::new(), Vec::new()), "seed {seed}");
     }
     Ok(())
+}
+
+/// Window ends one after another, from 15 minutes to 9 days apart, so that some windows are cut
+/// at the 7-day slice.
+fn window_ends(draw: &mut Draw) -> Result<Vec<DateTime<Utc>>> {
+    let mut ends = vec![at("2026-10-01T00:00:00Z")?];
+    for _ in 0..(8 + draw.below(16)) {
+        let gap = draw.pick(&[
+            900, 900, 900, 3_600, 10_800, 86_400, 259_200, 518_400, 777_600,
+        ]);
+        let last = *ends.last().context("a window end")?;
+        ends.push(last + Duration::seconds(gap));
+    }
+    Ok(ends)
+}
+
+/// Up to 30 threads posted from 40 days before the first window end to the last, some of them,
+/// and some of their replies, exactly at a window end.
+fn threads_around(draw: &mut Draw, ends: &[DateTime<Utc>]) -> Result<Vec<Generated>> {
+    let first = *ends.first().context("a window end")?;
+    let last = *ends.last().context("a window end")?;
+    let from = first - Duration::days(40);
+    let mut threads = Vec::new();
+    let mut used = BTreeSet::new();
+    for _ in 0..=draw.below(30) {
+        let parent = if draw.below(6) == 0 {
+            draw.pick(ends)
+        } else {
+            from + draw.seconds((last - from).num_seconds())
+        };
+        let mut replies = Vec::new();
+        for _ in 0..draw.below(5) {
+            let later: Vec<_> = ends.iter().copied().filter(|end| *end > parent).collect();
+            replies.push(if !later.is_empty() && draw.below(4) == 0 {
+                draw.pick(&later)
+            } else {
+                parent + Duration::seconds(1) + draw.seconds((last - parent).num_seconds() + 600)
+            });
+        }
+        replies.sort();
+        if !used.insert(parent) || replies.iter().any(|reply| !used.insert(*reply)) {
+            continue;
+        }
+        threads.push(Generated { parent, replies });
+    }
+    Ok(threads)
+}
+
+/// The cursor a fetch moved `CHANNEL`'s stream to, which must have ended Ok.
+fn moved_cursor(messages: &[Message]) -> Result<String> {
+    messages
+        .iter()
+        .find_map(|message| match message {
+            Message::StreamEnd {
+                stream,
+                status: StreamStatus::Ok,
+                cursor: Some(cursor),
+                ..
+            } if stream == CHANNEL => Some(cursor.clone()),
+            _ => None,
+        })
+        .with_context(|| format!("{CHANNEL} did not end Ok: {messages:?}"))
+}
+
+/// Windows fetched one after another, each against a Slack that shows only what was posted by
+/// its read, up to two minutes after the window end, with replies exactly at window ends and
+/// windows cut at the 7-day slice. In each window the fetch stores every record the 0.4.5
+/// selection stores, and no record twice; across the windows it stores each message once.
+#[test]
+fn consecutive_windows_store_each_message_once_and_lose_none() -> Result<()> {
+    let (mut at_window_end, mut calls_saved) = (0_usize, 0_usize);
+    for seed in 1_u64..=150 {
+        let mut draw = Draw(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let ends = window_ends(&mut draw)?;
+        let threads = threads_around(&mut draw, &ends)?;
+        let first = *ends.first().context("a window end")?;
+        at_window_end += threads
+            .iter()
+            .flat_map(|thread| &thread.replies)
+            .filter(|reply| ends.contains(reply))
+            .count();
+        let root = scratch("consecutive-windows")?;
+        let mut index = ThreadIndex::new();
+        for thread in &threads {
+            let known = thread.replies.iter().rev().find(|reply| **reply <= first);
+            if let (Some(known), 0..=2) = (known, draw.below(4)) {
+                update_thread_activity(
+                    &mut index,
+                    CHANNEL,
+                    &slack_ts(thread.parent),
+                    &slack_ts(*known),
+                )?;
+            }
+        }
+        write_index(&root, &index)?;
+        let mut cursor = first.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let (mut stored_once, mut stored_once_before) = (BTreeSet::new(), BTreeSet::new());
+        for &window_end in ends.iter().skip(1) {
+            let start = slack_cursor(&cursor)?;
+            let end = (start + Duration::days(7)).min(window_end);
+            let read_at = window_end + Duration::seconds(draw.pick(&[0_i64, 0, 30, 120]));
+            let page = PageSize(usize::try_from(1 + draw.below(6))?);
+            let api = slack_as_of(&threads, read_at, page);
+            let control = api.clone();
+            let mut request =
+                fetch_request(&root, window_end, vec![CHANNEL.to_owned()], Vec::new());
+            request.cursors.insert(CHANNEL.to_owned(), cursor.clone());
+            let messages = fetch_messages(&request, &api)?;
+            let now = stored(&messages);
+            let now_once: BTreeMap<String, bool> = now.iter().cloned().collect();
+            assert_eq!(
+                now_once.len(),
+                now.len(),
+                "seed {seed}: stored twice: {now:?}"
+            );
+            let before = v0_4_5::stored(&control, CHANNEL, start, end, window_end, 30, &mut index)?;
+            for (pointer, context) in &before {
+                assert_eq!(
+                    now_once.get(pointer),
+                    Some(context),
+                    "seed {seed}, window {start}..{end}: {pointer} was lost"
+                );
+                if !context {
+                    assert!(
+                        stored_once_before.insert(pointer.clone()),
+                        "seed {seed}: the 0.4.5 selection stored {pointer} twice"
+                    );
+                }
+            }
+            for (pointer, _) in now.iter().filter(|(_, context)| !context) {
+                assert!(
+                    stored_once.insert(pointer.clone()),
+                    "seed {seed}: {pointer} was stored in two windows"
+                );
+            }
+            calls_saved += control
+                .reply_calls
+                .borrow()
+                .len()
+                .saturating_sub(api.reply_calls.borrow().len());
+            cursor = moved_cursor(&messages)?;
+            assert_eq!(slack_cursor(&cursor)?, end, "seed {seed}: {cursor}");
+        }
+        std::fs::remove_dir_all(&root)?;
+    }
+    assert!(at_window_end > 0, "no reply fell exactly at a window end");
+    assert!(calls_saved > 0, "no window read fewer threads than 0.4.5");
+    Ok(())
+}
+
+/// A stream cursor as the fetch writes it, an RFC 3339 time.
+fn slack_cursor(cursor: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(cursor)
+        .with_context(|| format!("parsing cursor {cursor}"))?
+        .with_timezone(&Utc))
 }
