@@ -23,7 +23,7 @@ use super::content::{net_hit, visit_mentions};
 use super::records::{
     apply_scheme, is_timestamp, message_timestamp, record_from_message, slack_timestamp, Mention,
 };
-use super::{PrivateChannels, SlackConfig};
+use super::{PrivateChannels, SlackConfig, DEFAULT_THREAD_POLL_DAYS};
 
 /// How long after it is posted a message nobody has answered is read again, so that its first
 /// reply is found and its thread followed. A later first reply is read only when the history is
@@ -392,8 +392,11 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
             message: warning,
         })?;
     }
-    let horizon = request.window_end - Duration::days(i64::from(config.thread_poll_days));
-    write_thread_index(&request.state_dir, &thread_index, horizon)?;
+    // The index keeps a thread for the longer of `thread_poll_days` and its default, so that a
+    // setting lowered for a while forgets no thread it follows again once raised back.
+    let retention = config.thread_poll_days.max(DEFAULT_THREAD_POLL_DAYS);
+    let kept_since = request.window_end - Duration::days(i64::from(retention));
+    write_thread_index(&request.state_dir, &thread_index, kept_since)?;
     for end in ends {
         sink(end)?;
     }
@@ -1015,9 +1018,9 @@ pub(super) fn read_thread_index(state_dir: &Path) -> Result<ThreadIndex> {
     }
 }
 
-/// Writes the index, keeping every thread the file already holds that is still followed: one
-/// whose last reply is at or after `horizon`. A thread idle longer is never read again, so
-/// keeping it would only grow the file every run reads and writes whole.
+/// Writes the index, keeping every thread the file already holds whose last reply is at or
+/// after `kept_since`, and dropping the rest, so that the file every run reads and writes whole
+/// stops growing with threads idle that long.
 ///
 /// The index lives beside the windows, which every machine fetching this tree shares, while
 /// the fetch lock stays on one machine (`crate::fetch::acquire_lock`), so another fetch can
@@ -1026,7 +1029,7 @@ pub(super) fn read_thread_index(state_dir: &Path) -> Result<ThreadIndex> {
 pub(super) fn write_thread_index(
     state_dir: &Path,
     index: &ThreadIndex,
-    horizon: DateTime<Utc>,
+    kept_since: DateTime<Utc>,
 ) -> Result<()> {
     let path = state_dir.join(THREAD_INDEX_FILE);
     let mut merged = read_thread_index(state_dir)?;
@@ -1041,7 +1044,7 @@ pub(super) fn write_thread_index(
         for (parent, latest) in threads {
             if slack_timestamp(&latest)
                 .with_context(|| format!("parsing tracked Slack thread {channel}/{parent}"))?
-                >= horizon
+                >= kept_since
             {
                 kept.insert(parent, latest);
             }

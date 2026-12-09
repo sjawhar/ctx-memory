@@ -565,3 +565,154 @@ fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
     );
     Ok(())
 }
+
+/// Slack as a read at `seen` shows the generated `threads`: each thread posted by then, with
+/// only the replies posted by then, and `latest_reply` the newest of those.
+fn slack_as_of(threads: &[Generated], seen: DateTime<Utc>, page: PageSize) -> FakeSlackApi {
+    let mut api = FakeSlackApi {
+        history_page: page,
+        ..FakeSlackApi::default()
+    };
+    for thread in threads.iter().filter(|thread| thread.parent <= seen) {
+        let visible: Vec<_> = thread
+            .replies
+            .iter()
+            .copied()
+            .filter(|reply| *reply <= seen)
+            .collect();
+        if visible.is_empty() {
+            let parent = slack_ts(thread.parent);
+            let message = json!({"ts": parent, "text": "alert", "user": "U0EXAMPLE9"});
+            api.histories
+                .entry(CHANNEL.to_owned())
+                .or_default()
+                .push(message.clone());
+            api.replies_by_thread
+                .insert((CHANNEL.to_owned(), parent), vec![message]);
+        } else {
+            add_thread(&mut api, thread.parent, &visible);
+        }
+    }
+    api
+}
+
+/// What a chain of fetches did against the 0.4.5 selection: the replies 0.4.5 stored that the
+/// chain never stored, and the replies the chain stored more than once.
+struct Chained {
+    lost: Vec<String>,
+    doubled: Vec<String>,
+}
+
+/// Runs 120 fetches of one channel of 60 generated threads, six hours apart, each read three
+/// minutes after its window end, through this fetch, which carries its index on disk from run
+/// to run, and through the 0.4.5 selection ([`v0_4_5`]), whose index is never pruned. Run `i`
+/// reads with `thread_poll_days` `poll_days(i)`.
+fn chain(seed: u64, page: PageSize, poll_days: &dyn Fn(i64) -> u32) -> Result<Chained> {
+    const RUNS: i64 = 120;
+    let every = Duration::hours(6);
+    let first_end = at("2026-10-01T00:00:00Z")?;
+    let last_end = first_end + Duration::hours(6 * (RUNS - 1));
+    let mut draw = Draw(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut threads = Vec::new();
+    let mut used = BTreeSet::new();
+    for _ in 0..60 {
+        let span = (last_end - first_end).num_seconds() + 40 * 86_400;
+        let parent = first_end - Duration::days(35) + draw.seconds(span);
+        let mut replies = Vec::new();
+        for _ in 0..draw.below(5) {
+            let reach = draw.pick(&[3_600, 86_400, 5 * 86_400, 20 * 86_400, 40 * 86_400]);
+            replies.push(parent + Duration::seconds(1) + draw.seconds(reach));
+        }
+        replies.sort();
+        if !used.insert(slack_ts(parent))
+            || replies.iter().any(|reply| !used.insert(slack_ts(*reply)))
+        {
+            continue;
+        }
+        threads.push(Generated { parent, replies });
+    }
+    let root = scratch("fetch-chain")?;
+    let mut control_index = ThreadIndex::new();
+    let mut cursor = first_end - Duration::hours(24);
+    let mut stored_now: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stored_before = BTreeSet::new();
+    for run in 0..RUNS {
+        let end = first_end + every * i32::try_from(run)?;
+        let api = slack_as_of(&threads, end + Duration::minutes(3), page);
+        let control = api.clone();
+        let mut request = fetch_request(&root, end, vec![CHANNEL.to_owned()], Vec::new());
+        request.config["thread_poll_days"] = json!(poll_days(run));
+        request.cursors.insert(
+            CHANNEL.to_owned(),
+            cursor.to_rfc3339_opts(SecondsFormat::Secs, true),
+        );
+        for (pointer, context) in stored(&fetch_messages(&request, &api)?) {
+            if !context {
+                *stored_now.entry(pointer).or_default() += 1;
+            }
+        }
+        let before = v0_4_5::stored(
+            &control,
+            CHANNEL,
+            cursor,
+            end,
+            end,
+            poll_days(run),
+            &mut control_index,
+        )?;
+        stored_before.extend(
+            before
+                .into_iter()
+                .filter(|(_, context)| !context)
+                .map(|(pointer, _)| pointer),
+        );
+        cursor = end;
+    }
+    std::fs::remove_dir_all(&root)?;
+    Ok(Chained {
+        lost: stored_before
+            .into_iter()
+            .filter(|pointer| !stored_now.contains_key(pointer))
+            .collect(),
+        doubled: stored_now
+            .into_iter()
+            .filter(|(_, times)| *times > 1)
+            .map(|(pointer, _)| pointer)
+            .collect(),
+    })
+}
+
+/// The seeds each chain test runs: enough channels for the losses the lowered setting caused
+/// (65 replies in 25 of 40 seeds in review) to show, few enough for CI.
+const CHAIN_SEEDS: std::ops::RangeInclusive<u64> = 1..=12;
+
+/// Many fetches in a row, the index carried on disk between them, store every reply the 0.4.5
+/// fetch stored and none twice, with Slack's largest page and with pages of two messages, which
+/// make the read-back stop early.
+#[test]
+fn a_chain_of_fetches_stores_every_reply_the_0_4_5_fetch_stored() -> Result<()> {
+    for page in [PageSize(999), PageSize(2)] {
+        for seed in CHAIN_SEEDS {
+            let Chained { lost, doubled } = chain(seed, page, &|_| 30)?;
+            assert_eq!(
+                (lost, doubled),
+                (Vec::new(), Vec::new()),
+                "seed {seed}, {page:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An operator can lower `thread_poll_days` for a while, as a slow fetch invites, and raise it
+/// again. The threads idle past the lower setting are not read meanwhile, but the index must
+/// keep them, so that once the setting is back they are read as 0.4.5 read them.
+#[test]
+fn a_chain_of_fetches_loses_nothing_when_thread_poll_days_drops_for_a_while() -> Result<()> {
+    let lowered = |run: i64| if (20..24).contains(&run) { 2 } else { 30 };
+    for seed in CHAIN_SEEDS {
+        let Chained { lost, doubled } = chain(seed, PageSize(999), &lowered)?;
+        assert_eq!((lost, doubled), (Vec::new(), Vec::new()), "seed {seed}");
+    }
+    Ok(())
+}
