@@ -95,9 +95,20 @@ pub struct MethodCalls {
     pub rate_limited: u32,
 }
 
+/// How a client waits out a rate limit.
+#[derive(Clone, Copy)]
+enum Pace {
+    /// The fetch's: the `Retry-After` Slack names, up to a minute.
+    Fetch,
+    /// A live resolve's: a fixed five seconds, as its reader gives up after 120
+    /// (`crate::remote`).
+    LiveResolve,
+}
+
 pub struct SlackClient<'a> {
     token: &'a str,
     api: &'a str,
+    pace: Pace,
     /// What each method cost so far, retries included.
     calls: RefCell<BTreeMap<String, MethodCalls>>,
 }
@@ -147,8 +158,18 @@ impl<'a> SlackClient<'a> {
         Self {
             token,
             api,
+            pace: Pace::Fetch,
             calls: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// This client, waiting out a rate limit as a live resolve does: a fixed five seconds before
+    /// each of its two retries, whatever `Retry-After` Slack names, so that a reader that gives
+    /// up after 120 seconds gets its answer first.
+    #[must_use]
+    pub const fn for_live_resolve(mut self) -> Self {
+        self.pace = Pace::LiveResolve;
+        self
     }
 
     /// What each method this client called cost so far: the requests it sent, retries
@@ -170,10 +191,10 @@ impl<'a> SlackClient<'a> {
     }
 
     /// The response body whether or not Slack said `ok`. A rate-limited answer, a `429`
-    /// whatever its body holds or `ratelimited` in the body, is waited out for the
-    /// `Retry-After` it names, else five seconds, and the call sent again, at most twice; a
-    /// call still rate-limited after that, or asked to wait longer than a minute, fails with
-    /// Slack's `ratelimited`.
+    /// whatever its body holds or `ratelimited` in the body, is waited out and the call sent
+    /// again, at most twice: for the `Retry-After` it names, else five seconds, in a fetch, and
+    /// for five seconds in a live resolve. A call still rate-limited after that, or asked to
+    /// wait longer than a minute, fails with Slack's `ratelimited`.
     fn call_raw(&self, method: &str, params: &[(&str, String)]) -> Result<Value> {
         let url = format!("{}/{method}", self.api);
         let mut retries = 0;
@@ -193,7 +214,10 @@ impl<'a> SlackClient<'a> {
             if retries == RATE_LIMIT_RETRIES {
                 return Err(limited.into());
             }
-            let wait = retry_after(&headers).unwrap_or(DEFAULT_RETRY_AFTER);
+            let wait = match self.pace {
+                Pace::Fetch => retry_after(&headers).unwrap_or(DEFAULT_RETRY_AFTER),
+                Pace::LiveResolve => DEFAULT_RETRY_AFTER,
+            };
             if wait > LONGEST_RETRY_AFTER {
                 return Err(anyhow::Error::new(limited).context(format!(
                     "Slack asked to wait {} s before the next call, longer than the {} s a call waits",

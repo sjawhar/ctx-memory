@@ -260,3 +260,103 @@ fn a_fetch_counts_the_threads_whose_newest_reply_is_newer_than_latest_reply() ->
     );
     Ok(())
 }
+
+/// Slack can say `ratelimited` in the body of an HTTP 200 answer. That is a rate limit too: the
+/// call is waited out, five seconds when the answer names no wait, sent again, and counted.
+#[test]
+fn a_ratelimited_body_under_200_is_waited_out_and_counted() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json("/conversations.history", 200, RATE_LIMITED)?;
+    server.then_json(
+        "/conversations.history",
+        200,
+        r#"{"ok":true,"messages":[]}"#,
+    )?;
+
+    let started = Instant::now();
+    let logged = logged_by_fetch(&server)?;
+    let took = started.elapsed();
+
+    assert_eq!(server.hits("/conversations.history")?, 2);
+    assert!(
+        took >= Wait::from_secs(5) && took < Wait::from_secs(5) + MARGIN,
+        "the fetch took {took:?}, not the 5 s wait"
+    );
+    assert_eq!(
+        logged,
+        ["ctx fetch: source slack: calls conversations.history 2, 429s 1; conversations.info 1, 429s 0; conversations.list 1, 429s 0; threads with a reply newer than latest_reply 0"]
+    );
+    Ok(())
+}
+
+/// A live resolve answers a reader that gives up after 120 seconds, so it does not wait out a
+/// long `Retry-After` as the fetch does: it waits the old five seconds, twice at most.
+#[test]
+fn a_live_resolve_waits_five_seconds_whatever_retry_after_says() -> Result<()> {
+    let _environment = ENVIRONMENT_LOCK
+        .lock()
+        .map_err(|error| anyhow!("locking test environment: {error}"))?;
+    let timestamp = "1792951800.000100";
+    let server = FakeHttp::start()?;
+    server.json(
+        "/conversations.list",
+        200,
+        r#"{"ok":true,"channels":[{"id":"C0EXAMPLE01","is_private":false,"is_member":true}]}"#,
+    )?;
+    server.json_with_headers(
+        "/conversations.replies",
+        429,
+        &[("Retry-After", "60")],
+        RATE_LIMITED,
+    )?;
+    server.then_json(
+        "/conversations.replies",
+        200,
+        &json!({"ok": true, "messages": [{"ts": timestamp, "text": "plan"}]}).to_string(),
+    )?;
+    server.json("/conversations.info", 200, CHANNEL_INFO)?;
+    let request = Request::Resolve(ResolveRequest {
+        protocol: PROTOCOL_VERSION,
+        source: SourceRef {
+            id: "slack".to_owned(),
+            kind: "slack".to_owned(),
+            scheme: "slack".to_owned(),
+        },
+        config: json!({"workspace": "acme"}),
+        pointers: vec![format!("slack:C0EXAMPLE01/{timestamp}")],
+        state_dir: std::env::temp_dir(),
+    });
+    let previous = std::env::var_os("CTX_CREDENTIAL_SLACK");
+    let previous_secret = std::env::var_os("CTX_SECRET_SLACK");
+    std::env::remove_var("CTX_SECRET_SLACK");
+    std::env::set_var(
+        "CTX_CREDENTIAL_SLACK",
+        r#"{"kind":"app","access":"test-only","refresh":"test-only","expires":"2099-01-01T00:00:00Z","client_id":"123.456","token_url":"https://unused.example/token","team_id":"T0EXAMPLE1","user_id":"U0EXAMPLE9"}"#,
+    );
+    let started = Instant::now();
+    let mut messages = Vec::new();
+    let resolved = SlackSource::with_api(server.url("")).run(&request, &mut |message| {
+        messages.push(message);
+        Ok(())
+    });
+    let took = started.elapsed();
+    match previous {
+        Some(value) => std::env::set_var("CTX_CREDENTIAL_SLACK", value),
+        None => std::env::remove_var("CTX_CREDENTIAL_SLACK"),
+    }
+    if let Some(value) = previous_secret {
+        std::env::set_var("CTX_SECRET_SLACK", value);
+    }
+    resolved?;
+
+    assert_eq!(
+        pointers(&messages),
+        [format!("slack:C0EXAMPLE01/{timestamp}")]
+    );
+    assert_eq!(server.hits("/conversations.replies")?, 2);
+    assert!(
+        took >= Wait::from_secs(5) && took < Wait::from_secs(5) + MARGIN,
+        "the resolve took {took:?}, not the 5 s wait"
+    );
+    Ok(())
+}
