@@ -2419,15 +2419,16 @@ fn under_the_eligibility_rule_the_runner_needs_dispositions_for_the_kept_rows_al
     Ok(())
 }
 
-/// The session's user, `ctx-agent`, made for [`an_unreadable_window_fails_the_cycle_as_root`] and
-/// removed once the test is done with it. The test makes a system user, so it runs only on a
-/// machine made for it, and never beside a `ctx-agent` it did not make: it removes only its own.
-struct AgentUser {
+/// The session's user, `ctx-agent`, made for the tests that run as root
+/// ([`an_unreadable_window_fails_the_cycle_as_root`] among them) and removed once the test is
+/// done with it. The test makes a system user, so it runs only on a machine made for it, and
+/// never beside a `ctx-agent` it did not make: it removes only its own.
+pub(crate) struct AgentUser {
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl AgentUser {
-    fn make() -> Result<Self> {
+    pub(crate) fn make() -> Result<Self> {
         static USER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = USER_LOCK
             .lock()

@@ -208,18 +208,37 @@ Each input file has one pointer or record path per line. The optional records fi
 cited threads to the replay. The optional C3 file selects the records for the windows-mode
 negative control. That control runs first: the S1 release must have `bin/ctx`, `runner/` and
 `skills/` under `--windows-root` (default `/opt/ctx-memory-s1`) and its root-owned omp
-configuration under `/home/ctx-agent-s1`. It gets real window directories with files linked
-to the source data, no marker, and only windows containing eligible messages newer than each
-control record's newest cited message. Unknown source times or an empty selected population
-are errors, not a passing control. The S1 runner runs until no window waits or twelve cycles
-have run. Its result is printed before the thread replays start.
+configuration under `/home/ctx-agent-s1`. A control record's citations are the pointers ctx
+reads anywhere in its text (`ctx record show --json`'s `data.cites`). Every one of them, and
+every message of each thread the record cites, is read from the share through server A before
+the control starts; any it cannot read stops the trial there, each one named. The control gets
+real window directories with files linked to the source data, no marker, and only windows
+containing eligible messages newer than each control record's newest cited message. Unknown
+source times or an empty selected population are errors, not a passing control. The S1 runner
+runs until no window waits or twelve cycles have run. Its result is printed before the thread
+replays start.
 
 Run A replays one thread per session with four workers. Run B restarts the trial server on
 the base commit and replays eight per session with four workers. Run C replays B's tree with
-B's settings, so `second_run_commits` measures repeat writes. The current server listens on
+B's settings, so `second_run_commits` measures repeat writes. Each run starts with an empty
+thread state. A replay call is sure to start only its first round (the 50-minute budget above),
+so each run replays its threads in calls of one round each, four threads for A and 32 for B and
+C, every call a task attempt of the run's execution (`trial-A`, `trial-A.a1`, …), and every
+thread gets its cost; run A holds at most 400 threads, which the trial checks before the windows
+control and before any model run. The current server listens on
 loopback port 8181; the S1 control uses 8182. Without a lease bucket the servers use their local
 caller. With a bucket they use the named principal and matching audience; every runner gets
 that trial bucket. An inherited lease bucket is never reused.
+
+Every runner's data directory is inside the trial's scratch directory under `TMPDIR`, which the
+trial makes root's and 0755, and it sets umask 022 for the rest: the session's user reads what
+the runner checks there and writes nothing. Each server builds its own index of the whole share,
+server B after server A's is removed, so run B starts from the share alone and not from what A
+fetched live; the records' base threads that `records.tsv` compares come from server A, before
+any run. The disk under `TMPDIR` holds one index of the share at a time (5.04 GB on
+2026-12-05), with the windows control's index of its windows and the tree copies. A server binds
+its port only once its index is built (`ctx serve --index-wait 3600`), and the trial waits for it
+while the server runs: a cold build of the 5.04 GB index took the fetch job 8.9 minutes.
 
 The output directory contains:
 
@@ -234,23 +253,38 @@ The output directory contains:
   is not reported as zero cost.
 - `commits.tsv`: Git commit counts for A, B and C.
 - `records.tsv`: base, windows-control, B and C statuses; change flags for B/C; and whether
-  a new B citation belongs to the record's base threads or a B note naming that record.
-  Status and citations come from parsed frontmatter in revision-specific inspection copies.
-- `summary.json`: base commit, each run's exit/count/cost/time readings, W's cycle/window
-  counts and `second_run_commits`.
+  a new B citation belongs to the record's base threads or a B note naming that record: `?`
+  when `ctx thread` refused one of them and nothing else says yes, with the refusal on
+  standard error.
+  Status comes from parsed frontmatter, and citations from `data.cites`, in revision-specific
+  inspection copies.
+- `summary.json`: base commit, each run's exit/count/time readings and its cost three ways
+  (`cost`, `worker_cost` and `cross_cost`: a cross-thread session runs once a round whatever its
+  threads), `cross_cost_per_thread` (run B's `cross_cost` over its threads: B runs with the
+  ingest's settings, so this is what the ingest's cross-thread step adds to each thread), W's
+  cycle/window counts and `second_run_commits`.
 - `projection.json`: per-day eligible-message and thread counts, backlog thread appearances
-  in pages of at most 500 messages, A's cost per thread and projected daily cost, B's throughput,
+  in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
+  daily cost (`cost_per_day`: that cost plus `cross_cost_per_thread`, for each thread of an
+  average day), B's throughput,
   daily inflow and estimated drain hours. Drain is null when throughput does not exceed inflow;
   missing readings remain null. Each window counts on the UTC date of the time its id names
   (`20261127T020000Z-0000` counts on 2026-11-27); a window directory whose name is not a window
   id stops the trial before any server or run starts. `--project-from` defaults to `2026-11-27`,
-  inclusive, and `--project-to` to `2026-12-04`, exclusive.
+  inclusive, and `--project-to` to `2026-12-04`, exclusive. Only those windows, and the windows
+  after the marker, have their deltas read.
 - `tree-A.bundle`, `tree-B.bundle`, `sessions/`: copied trees and session evidence.
 
-The job log prints `summary.json`, `projection.json`, `records.tsv`, `report-A.tsv` and
-`report-B.tsv`, in that order, each between `thread-trial: begin <file>` and
-`thread-trial: end <file>`. Scratch directories and owned servers are removed on exit.
-A failed windows control, failed replay or incomplete cost evidence makes the trial exit nonzero.
+The job log prints each file between `thread-trial: begin <file>` and `thread-trial: end
+<file>` as soon as it is complete: after each run, a `thread-trial: run <run> {…}` line with its
+readings and its `report-<run>.tsv`; after the runs, `summary.json` and `records.tsv`; and
+`projection.json` last. Each runner call runs in the background while the trial waits for it, so
+a stop signal (the job's task timeout, say) reaches the trial at once: it tells the runner to
+stop, prints a `summary.json` of the runs so far and every file not printed yet, and exits 1.
+`records.tsv` is written in the scratch and moved to the output directory only once every row is
+there, so a stop before then prints no records block.
+Scratch directories and owned servers are removed on exit. A failed windows control, failed
+replay or incomplete cost evidence makes the trial exit nonzero.
 
 ### A blocked thread
 

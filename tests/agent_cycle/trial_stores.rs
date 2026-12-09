@@ -1,0 +1,328 @@
+//! The disk the thread trial fills. Each `ctx` server over the whole share, and each local `ctx`
+//! that reads threads over it, keeps its own index of the share's records, the store, in its
+//! state directory: 5.04 GB on 2026-12-05, beside the trial job's 10 GiB disk. So the trial holds
+//! one such store at a time. This runs the trial with the real `ctx` for every server and every
+//! command, over a tree and a share of three windows, and a stand-in for the runner and its
+//! sessions.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use anyhow::{ensure, Context as _, Result};
+use serde_json::json;
+
+use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
+
+fn git(dir: &Path, args: &[&str]) -> Result<()> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// A port no listener holds now: the trial's own ports, 8181 and 8182, are moved to two of these,
+/// so a test run never meets another program's server on them.
+fn free_port() -> Result<std::net::TcpListener> {
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?)
+}
+
+/// The `ctx` the trial and the runner stand-in call: the real binary, which first notes the
+/// state and data directories it is given in `ctx-env`, and, after every command but `serve`,
+/// the store files under the scratch the trial makes in `store-samples`, one line a command.
+/// `serve` notes the tree its server clones in `server-<the trial's port>` and becomes the
+/// server, so the trial stops it by the process it started.
+const CTX: &str = r#"#!/bin/sh
+set -eu
+printf '%s\t%s\n' "${CTX_STATE_DIR-}" "${CTX_DATA_DIR-}" >> '@ROOT@/ctx-env'
+moved() { printf '%s' "$1" | sed -e 's/127\.0\.0\.1:8181/127.0.0.1:@MAIN@/g' -e 's/127\.0\.0\.1:8182/127.0.0.1:@WINDOWS@/g'; }
+if [ -n "${CTX_SERVER-}" ]; then CTX_SERVER="$(moved "$CTX_SERVER")"; fi
+if [ -n "${CTX_SERVER_AUDIENCE-}" ]; then CTX_SERVER_AUDIENCE="$(moved "$CTX_SERVER_AUDIENCE")"; fi
+if [ "${1-}" = serve ]; then
+    case "$*" in *8182*) slot=8182 ;; *) slot=8181 ;; esac
+    printf '%s\n' "$CTX_MEMORY_REMOTE" > "@ROOT@/server-$slot"
+fi
+for arg do shift; set -- "$@" "$(moved "$arg")"; done
+if [ "${1-}" = serve ]; then exec '@CTX@' "$@"; fi
+status=0
+'@CTX@' "$@" || status=$?
+{ find '@ROOT@/tmp' -name store.sqlite3 -print 2>/dev/null | sort | tr '\n' ' '; echo; } >> '@ROOT@/store-samples'
+exit "$status"
+"#;
+
+/// The runner the trial starts, standing in for run-cycle.sh and its sessions. Run W commits a
+/// record to the windows control's tree and moves its marker past the one window it was given;
+/// each replay commits both records and writes a session result for every thread it replays.
+const RUNNER: &str = r#"#!/bin/sh
+set -eu
+if [ "$CTX_EXECUTION" = trial-W ]; then
+    clone='@ROOT@/work-W'
+    rm -rf "$clone"
+    git clone -q "$(cat '@ROOT@/server-8182')" "$clone"
+    git -C "$clone" config user.email example-person@example.org
+    git -C "$clone" config user.name 'Example Person'
+    printf '%s\n' --- 'type: question' 'status: deferred' 'source: echo:C0EXAMPLE01/old' --- '# Record' > "$clone/decisions/example.md"
+    git -C "$clone" commit -qam W
+    git -C "$clone" push -q origin main
+    ctx marker advance 20261127T020000Z-0000 > /dev/null
+    exit 0
+fi
+clone="@ROOT@/work-$CTX_EXECUTION"
+git clone -q "$(cat '@ROOT@/server-8181')" "$clone"
+git -C "$clone" config user.email example-person@example.org
+git -C "$clone" config user.name 'Example Person'
+for name in example other; do
+    case "$name" in other) source=echo:C0EXAMPLE02/reply ;; *) source=echo:C0EXAMPLE01/reply ;; esac
+    printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# Record' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
+done
+git -C "$clone" commit -qam "$CTX_EXECUTION"
+git -C "$clone" push -q origin main
+mkdir -p "$CTX_DATA_DIR/agent-sessions"
+threads="$(jq -Rsc 'split("\n") | map(select(length > 0))' "$2")"
+jq -nc --argjson threads "$threads" --arg session "$CTX_EXECUTION.r1w1" \
+    '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:1,started:100,ended:200,turns:2}' \
+    > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1.result.json"
+"#;
+
+/// The graph tree at `base`: two records that cite the first message of echo thread
+/// `C0EXAMPLE01` in their frontmatter, and one that cites it only in its body, as a meeting
+/// record cites its calendar event; committed on `main`.
+fn write_tree(base: &Path) -> Result<()> {
+    std::fs::create_dir_all(base.join("decisions"))?;
+    std::fs::write(
+        base.join("ctx.toml"),
+        "version = 1\nid = \"trial\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\n\
+         scheme = \"echo\"\nstreams = [\"C0EXAMPLE01\", \"C0EXAMPLE02\"]\n",
+    )?;
+    std::fs::write(base.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+    for name in ["example", "other"] {
+        std::fs::write(
+            base.join(format!("decisions/{name}.md")),
+            "---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/old\n---\n# Record\n",
+        )?;
+    }
+    std::fs::write(
+        base.join("decisions/body.md"),
+        "---\ntype: question\nstatus: open\n---\n# Record\n\nAsked in echo:C0EXAMPLE01/old and not \
+         yet settled\n",
+    )?;
+    git(base, &["init", "-q", "-b", "main"])?;
+    git(
+        base,
+        &["config", "user.email", "example-person@example.org"],
+    )?;
+    git(base, &["config", "user.name", "Example Person"])?;
+    git(base, &["add", "."])?;
+    git(base, &["commit", "-qm", "base"])
+}
+
+/// The share at `data` for the tree at `base`, as the fetch writes it: three windows (the cited
+/// message, a reply in its thread, a message of another thread), each with its delta, which
+/// `ctx delta --write` computes in state directory `state`; the source declarations and the
+/// marker, past the first window.
+fn write_share(data: &Path, base: &Path, state: &Path) -> Result<()> {
+    for (hour, pointer, stream, ts) in [
+        (
+            "01",
+            "echo:C0EXAMPLE01/old",
+            "C0EXAMPLE01",
+            "2026-11-27T00:00:00.1Z",
+        ),
+        (
+            "02",
+            "echo:C0EXAMPLE01/reply",
+            "C0EXAMPLE01",
+            "2026-11-27T00:00:00.2Z",
+        ),
+        (
+            "03",
+            "echo:C0EXAMPLE02/reply",
+            "C0EXAMPLE02",
+            "2026-11-27T00:00:00.3Z",
+        ),
+    ] {
+        let id = format!("20261127T{hour}0000Z-0000");
+        let at = format!("2026-11-27T{hour}:00:00Z");
+        let window = data.join("windows").join(&id);
+        std::fs::create_dir_all(&window)?;
+        std::fs::write(
+            window.join("manifest.json"),
+            json!({"version":1,"window":id,"generated_at":at,"window_end":at,"sources":{},
+                "warnings":[],"exit_status":"ok"})
+            .to_string(),
+        )?;
+        std::fs::write(window.join("rendered.md"), "# Trial sources\n")?;
+        std::fs::write(
+            window.join("records.jsonl"),
+            format!(
+                "{}\n",
+                json!({"source":"echo","record":{"pointer":pointer,"stream":stream,
+                    "thread":format!("echo:{stream}"),"ts":ts,"text":"Source message"}})
+            ),
+        )?;
+        let delta = Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(base)
+            .args(["delta", "--window", &id, "--write"])
+            .env("CTX_DATA_DIR", data)
+            .env("CTX_STATE_DIR", state)
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_LEASE_BUCKET")
+            .output()?;
+        ensure!(
+            delta.status.success(),
+            "{}",
+            String::from_utf8_lossy(&delta.stderr)
+        );
+    }
+    std::fs::write(data.join("sources.json"), r#"{"version":1,"sources":{}}"#)?;
+    std::fs::write(
+        data.join("marker.json"),
+        json!({"version":1,"window":"20261127T010000Z-0000",
+            "advanced_at":"2026-11-27T01:30:00Z","by":"example-person"})
+        .to_string(),
+    )?;
+    Ok(())
+}
+
+/// The tree and the share of [`write_tree`] and [`write_share`], the trial's inputs, and the
+/// stand-ins.
+struct Trial {
+    root: PathBuf,
+}
+
+impl Trial {
+    fn new() -> Result<Self> {
+        let root = scratch("thread-trial-stores")?;
+        let trial = Self { root };
+        let root = &trial.root;
+        for dir in ["bin", "tmp", "image-state", "s1/bin", "s1/runner"] {
+            std::fs::create_dir_all(root.join(dir))?;
+        }
+        write_tree(&root.join("base"))?;
+        // The deltas are computed outside the trial's scratch, so no store is counted for them.
+        write_share(
+            &root.join("data"),
+            &root.join("base"),
+            &root.join("fixture-state"),
+        )?;
+        std::fs::write(
+            root.join("threads.txt"),
+            "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\n",
+        )?;
+        std::fs::write(
+            root.join("records.txt"),
+            "decisions/example.md\ndecisions/other.md\ndecisions/body.md\n",
+        )?;
+        let (main, windows) = (free_port()?, free_port()?);
+        let ctx = CTX
+            .replace("@ROOT@", &root.display().to_string())
+            .replace("@CTX@", env!("CARGO_BIN_EXE_ctx"))
+            .replace("@MAIN@", &main.local_addr()?.port().to_string())
+            .replace("@WINDOWS@", &windows.local_addr()?.port().to_string());
+        drop((main, windows));
+        let runner = RUNNER.replace("@ROOT@", &root.display().to_string());
+        write_executable(&root.join("bin/ctx"), &ctx)?;
+        write_executable(&root.join("s1/bin/ctx"), &ctx)?;
+        write_executable(&root.join("bin/run-cycle.sh"), &runner)?;
+        write_executable(&root.join("s1/runner/run-cycle.sh"), &runner)?;
+        Ok(trial)
+    }
+
+    fn run(&self) -> Result<Output> {
+        let root = &self.root;
+        Command::new("sh")
+            .arg(repo().join("runner/thread-trial.sh"))
+            .arg("--tree-remote")
+            .arg(root.join("base"))
+            .arg("--data")
+            .arg(root.join("data"))
+            .arg("--threads")
+            .arg(root.join("threads.txt"))
+            .arg("--records")
+            .arg(root.join("records.txt"))
+            .arg("--c3-records")
+            .arg(root.join("records.txt"))
+            .arg("--windows-root")
+            .arg(root.join("s1"))
+            .arg("--out")
+            .arg(root.join("out"))
+            .env(
+                "PATH",
+                format!("{}:{}", root.join("bin").display(), std::env::var("PATH")?),
+            )
+            .env("TMPDIR", root.join("tmp"))
+            // The image's own state directory, as its CTX_STATE_DIR names one.
+            .env("CTX_STATE_DIR", root.join("image-state"))
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_MEMORY")
+            .env_remove("CTX_SERVER_AUDIENCE")
+            .env_remove("CTX_IMPERSONATE_SA")
+            .env_remove("CTX_LEASE_BUCKET")
+            .env_remove("CTX_DATA_DIR")
+            .output()
+            .context("running thread-trial.sh")
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        let _ = remove_scratch(&self.root);
+    }
+}
+
+/// At no moment does the trial hold two stores of the whole share: the servers before and after
+/// the reset to the base commit index the share once between them, and the record threads the
+/// last step compares come from a server, not from a third index. The count is read after every
+/// `ctx` command the trial and its runner run. A store is of the whole share when the `ctx` that
+/// made its state directory was given the share as its data directory; the store's directory is
+/// `<state directory>/<tree id>`.
+#[test]
+fn thread_trial_keeps_one_store_of_the_whole_share_at_a_time() -> Result<()> {
+    let trial = Trial::new()?;
+    let out = trial.run()?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(out.status.success(), "the trial failed: {said}");
+    let share = trial.root.join("data").canonicalize()?;
+    let env = std::fs::read_to_string(trial.root.join("ctx-env"))?;
+    let whole: HashSet<PathBuf> = env
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(state, data)| !state.is_empty() && Path::new(data) == share)
+        .map(|(state, _)| PathBuf::from(state))
+        .collect();
+    let samples = std::fs::read_to_string(trial.root.join("store-samples"))?;
+    let counts: Vec<usize> = samples
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .filter(|store| {
+                    Path::new(store)
+                        .parent()
+                        .and_then(Path::parent)
+                        .is_some_and(|state| whole.contains(state))
+                })
+                .count()
+        })
+        .collect();
+    // The control: a count that never saw one store of the share could not have seen two.
+    ensure!(
+        counts.iter().any(|&count| count > 0),
+        "no command saw a store of the whole share, so this count could not fail \
+         (state directories over the share: {whole:?}): {samples}"
+    );
+    let peak = counts.iter().copied().max().unwrap_or_default();
+    ensure!(
+        peak == 1,
+        "the trial held {peak} stores of the whole share at once (state directories over the \
+         share: {whole:?}):\n{samples}"
+    );
+    Ok(())
+}

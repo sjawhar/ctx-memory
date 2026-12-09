@@ -652,6 +652,10 @@ struct RecordShowPayload<'a> {
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     frontmatter: Option<serde_json::Value>,
+    /// Every pointer the record cites, anywhere in its text, as every reader of citations in ctx
+    /// finds them ([`crate::delta::cited_pointers`]); with `--json` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cites: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -1514,6 +1518,15 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
         sha256: crate::protocol::sha256_hex(document.raw.as_bytes()),
         text: &document.raw,
         frontmatter: run.json.then(|| document.frontmatter_json()).transpose()?,
+        cites: run
+            .json
+            .then(|| -> Result<Vec<String>> {
+                let schemes = crate::source::configured_schemes(&run.context.config.sources)?;
+                Ok(crate::delta::cited_pointers(document, &schemes)
+                    .into_iter()
+                    .collect())
+            })
+            .transpose()?,
     };
     // The record is the tree's text, printed whole without its control characters.
     run.emit("record show", &payload, |payload, out| {
