@@ -1,12 +1,16 @@
 //! Slack Web API client using sequential authenticated JSON requests.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow;
 
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Utc};
+use reqwest::header::HeaderMap;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -41,6 +45,17 @@ pub const SLACK_DIRECT_MESSAGE_SCOPES: [&str; 4] =
 const FETCH_JOB_MAX_RUNTIME_SECONDS: i64 = 3_600;
 /// Slack's token lifetime, used when a refresh response omits `expires_in`.
 const DEFAULT_EXPIRES_IN_SECONDS: i64 = 43_200;
+/// How many times a call Slack answers with a rate limit is sent again.
+const RATE_LIMIT_RETRIES: u32 = 2;
+/// The wait before a rate-limited call is sent again when the answer names none.
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// The longest `Retry-After` a call waits out. Slack counts its limits per minute, so a longer
+/// wait is no pace a fetch can keep: the call fails, and the channel keeps its cursor for the
+/// next run.
+const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Slack's largest `conversations.history` page for an internal app
+/// (docs.slack.dev/reference/methods/conversations.history, "Maximum of 999").
+const HISTORY_PAGE: &str = "999";
 
 #[derive(Clone, Debug)]
 pub(crate) struct SlackFailure {
@@ -72,9 +87,19 @@ impl std::fmt::Display for SlackFailure {
 
 impl std::error::Error for SlackFailure {}
 
+/// How many requests a client sent one Slack method, and how many of them Slack answered with
+/// a rate limit (`429`, or `ratelimited` in the body).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MethodCalls {
+    pub sent: u32,
+    pub rate_limited: u32,
+}
+
 pub struct SlackClient<'a> {
     token: &'a str,
     api: &'a str,
+    /// What each method cost so far, retries included.
+    calls: RefCell<BTreeMap<String, MethodCalls>>,
 }
 
 fn slack_error(body: &Value) -> Option<&str> {
@@ -83,6 +108,16 @@ fn slack_error(body: &Value) -> Option<&str> {
 
 fn is_ok(body: &Value) -> bool {
     body.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
+/// The wait a rate-limited answer asks for: its `Retry-After` in whole seconds, as Slack sends
+/// it (docs.slack.dev/apis/web-api/rate-limits).
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
 }
 
 /// Why Slack will not take the stored token, for the two answers that mean the sign-in itself
@@ -103,34 +138,72 @@ fn lost_sign_in(error: &str) -> Option<&'static str> {
 impl<'a> SlackClient<'a> {
     #[must_use]
     pub const fn new(token: &'a str) -> Self {
-        Self {
-            token,
-            api: SLACK_API,
-        }
+        Self::with_api(token, SLACK_API)
     }
 
     /// Build a client that uses `api` as the Slack API base URL.
     #[must_use]
     pub const fn with_api(token: &'a str, api: &'a str) -> Self {
-        Self { token, api }
+        Self {
+            token,
+            api,
+            calls: RefCell::new(BTreeMap::new()),
+        }
     }
 
-    /// The response body whether or not Slack said `ok`, retrying up to twice on
-    /// `ratelimited` five seconds apart.
+    /// What each method this client called cost so far: the requests it sent, retries
+    /// included, and how many of them Slack answered with a rate limit.
+    #[must_use]
+    pub fn calls(&self) -> BTreeMap<String, MethodCalls> {
+        self.calls.borrow().clone()
+    }
+
+    fn count(&self, method: &str, add: impl FnOnce(&mut MethodCalls)) {
+        let mut calls = self.calls.borrow_mut();
+        if let Some(counted) = calls.get_mut(method) {
+            add(counted);
+        } else {
+            let mut counted = MethodCalls::default();
+            add(&mut counted);
+            calls.insert(method.to_owned(), counted);
+        }
+    }
+
+    /// The response body whether or not Slack said `ok`. A rate-limited answer, a `429`
+    /// whatever its body holds or `ratelimited` in the body, is waited out for the
+    /// `Retry-After` it names, else five seconds, and the call sent again, at most twice; a
+    /// call still rate-limited after that, or asked to wait longer than a minute, fails with
+    /// Slack's `ratelimited`.
     fn call_raw(&self, method: &str, params: &[(&str, String)]) -> Result<Value> {
         let url = format!("{}/{method}", self.api);
-        let (_, _, mut body) = client::get_json(&url, self.token, params)
-            .with_context(|| format!("slack {method}"))?;
-        for _ in 0..2 {
-            if slack_error(&body) != Some("ratelimited") {
-                break;
-            }
-            thread::sleep(Duration::from_secs(5));
-            let (_, _, retried) = client::get_json(&url, self.token, params)
+        let mut retries = 0;
+        loop {
+            self.count(method, |counted| counted.sent += 1);
+            let (status, headers, body) = client::get_json_answer(&url, self.token, params)
                 .with_context(|| format!("slack {method}"))?;
-            body = retried;
+            let limited = status == StatusCode::TOO_MANY_REQUESTS
+                || body
+                    .as_ref()
+                    .is_ok_and(|body| slack_error(body) == Some("ratelimited"));
+            if !limited {
+                return body.with_context(|| format!("slack {method}"));
+            }
+            self.count(method, |counted| counted.rate_limited += 1);
+            let limited = SlackFailure::new(method, "ratelimited");
+            if retries == RATE_LIMIT_RETRIES {
+                return Err(limited.into());
+            }
+            let wait = retry_after(&headers).unwrap_or(DEFAULT_RETRY_AFTER);
+            if wait > LONGEST_RETRY_AFTER {
+                return Err(anyhow::Error::new(limited).context(format!(
+                    "Slack asked to wait {} s before the next call, longer than the {} s a call waits",
+                    wait.as_secs(),
+                    LONGEST_RETRY_AFTER.as_secs()
+                )));
+            }
+            thread::sleep(wait);
+            retries += 1;
         }
-        Ok(body)
     }
 
     /// Call a Slack Web API method; `ok: false` is an error naming Slack's error code. A
@@ -149,18 +222,21 @@ impl<'a> SlackClient<'a> {
         Err(SlackFailure::new(method, error).into())
     }
 
-    /// Fetch messages in a channel's inclusive timestamp range.
+    /// Reads a channel's messages in an inclusive timestamp range one page of 999 at a time,
+    /// newest first as Slack pages them, handing each page to `page` until it breaks or the
+    /// range runs out.
     ///
     /// # Errors
     ///
-    /// Returns an error when a request fails, Slack reports an error, or a cursor repeats.
+    /// Returns an error when a request fails, Slack reports an error, a cursor repeats, or
+    /// `page` fails.
     pub fn history(
         &self,
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>> {
-        let mut messages = Vec::new();
+        page: &mut dyn FnMut(Vec<Value>) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
         loop {
@@ -169,20 +245,22 @@ impl<'a> SlackClient<'a> {
                 ("oldest", slack_timestamp_param(oldest)),
                 ("latest", slack_timestamp_param(latest)),
                 ("inclusive", "true".to_owned()),
-                ("limit", "200".to_owned()),
+                ("limit", HISTORY_PAGE.to_owned()),
             ];
             if let Some(value) = &cursor {
                 params.push(("cursor", value.clone()));
             }
-            let body = self.call("conversations.history", &params)?;
-            if let Some(Value::Array(found)) = body.get("messages") {
-                messages.extend(found.iter().cloned());
-            }
+            let mut body = self.call("conversations.history", &params)?;
             cursor = checked_next_cursor(&body, &mut seen_cursors, "conversations.history")?;
-            let Some(_) = &cursor else { break };
+            let found = match body.get_mut("messages").map(Value::take) {
+                Some(Value::Array(found)) => found,
+                _ => Vec::new(),
+            };
+            if page(found)?.is_break() || cursor.is_none() {
+                return Ok(());
+            }
             thread::sleep(Duration::from_millis(300));
         }
-        Ok(messages)
     }
 
     /// Fetch every message in a thread, including its parent message.
@@ -861,7 +939,9 @@ mod tests {
         let timestamp: DateTime<Utc> = DateTime::from_timestamp(0, 0)
             .ok_or_else(|| anyhow::anyhow!("Unix epoch is unavailable"))?;
 
-        let history = client.history("C0EXAMPLE01", timestamp, timestamp);
+        let history = client.history("C0EXAMPLE01", timestamp, timestamp, &mut |_| {
+            Ok(ControlFlow::Continue(()))
+        });
         let server_result = server
             .join()
             .map_err(|_| anyhow::anyhow!("fake API server failed"))?;
@@ -881,7 +961,9 @@ mod tests {
         let timestamp = DateTime::from_timestamp(1_792_951_800, 123_456_000)
             .ok_or_else(|| anyhow::anyhow!("constructing test timestamp"))?;
 
-        let messages = client.history("C0EXAMPLE01", timestamp, timestamp);
+        let messages = client.history("C0EXAMPLE01", timestamp, timestamp, &mut |_| {
+            Ok(ControlFlow::Continue(()))
+        });
         server
             .join()
             .map_err(|_| anyhow::anyhow!("fake API server failed"))??;

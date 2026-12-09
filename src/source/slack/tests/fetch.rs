@@ -835,10 +835,12 @@ fn stream_cursor(messages: &[Message], channel: &str) -> Option<String> {
     })
 }
 
-#[test]
-fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_longer() -> Result<()> {
-    // A message nobody had answered is read again for 48 hours after it is posted; a thread
-    // with replies is followed for `thread_poll_days` after its last reply.
+/// What a fetch of a channel with a message answered a day after it was posted, one answered
+/// three days after, and, when `followed`, a thread the index follows whose parent is 20 days
+/// old, read and stored: its history calls, the pointers it stored, and the threads it read.
+type ReadBack = (Vec<HistoryCall>, Vec<String>, Vec<(String, String)>);
+
+fn read_back_with(followed: bool) -> Result<ReadBack> {
     let root = scratch("first-reply-48h")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let channel = "C0EXAMPLE01".to_owned();
@@ -854,6 +856,7 @@ fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_long
     api.histories.insert(
         channel.clone(),
         vec![
+            json!({"ts": tracked, "reply_count": 2, "latest_reply": replies[2].1, "text": "tracked"}),
             json!({"ts": older, "reply_count": 1, "latest_reply": replies[1].1, "text": "older"}),
             json!({"ts": recent, "reply_count": 1, "latest_reply": replies[0].1, "text": "recent"}),
         ],
@@ -868,41 +871,87 @@ fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_long
         );
     }
     let mut index = ThreadIndex::new();
-    index.insert(
-        channel.clone(),
-        BTreeMap::from([(tracked.clone(), slack_ts(end - Duration::days(1)))]),
-    );
+    if followed {
+        index.insert(
+            channel.clone(),
+            BTreeMap::from([(tracked.clone(), slack_ts(end - Duration::days(1)))]),
+        );
+    }
     write_index(&root, &index)?;
     let mut request = fetch_request(&root, end, vec![channel.clone()], Vec::new());
     request.cursors.insert(
-        channel.clone(),
+        channel,
         (end - Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
     );
     let messages = fetch_messages(&request, &api)?;
     std::fs::remove_dir_all(&root)?;
+    let stored = records(&messages)
+        .iter()
+        .map(|record| record.pointer.clone())
+        .collect();
+    let read = api.reply_calls.borrow().clone();
+    Ok((api.history_calls.take(), stored, read))
+}
+
+#[test]
+fn history_is_read_back_48_hours_for_first_replies() -> Result<()> {
+    // A message nobody had answered is read again for 48 hours after it is posted.
+    let end = at("2026-10-25T18:00:00Z")?;
+    let (history, stored, read) = read_back_with(false)?;
 
     assert_eq!(
-        *api.history_calls.borrow(),
-        vec![(channel.clone(), end - Duration::hours(48), end)]
+        history,
+        vec![("C0EXAMPLE01".to_owned(), end - Duration::hours(48), end)]
     );
-    let fetched: Vec<&str> = records(&messages)
-        .iter()
-        .map(|record| record.pointer.as_str())
-        .collect();
-    assert!(fetched
-        .iter()
-        .any(|pointer| pointer.ends_with(&replies[0].1)));
-    assert!(fetched
-        .iter()
-        .any(|pointer| pointer.ends_with(&replies[2].1)));
-    // The cost: a first reply more than 48 hours after its message is not read.
-    assert!(!fetched
-        .iter()
-        .any(|pointer| pointer.ends_with(&replies[1].1)));
-    assert!(!api
-        .reply_calls
-        .borrow()
-        .contains(&(channel.clone(), older.clone())));
+    assert_eq!(
+        stored,
+        vec![
+            format!("slack:C0EXAMPLE01/{}", slack_ts(end - Duration::days(1))),
+            format!(
+                "slack:C0EXAMPLE01/{}",
+                slack_ts(end - Duration::minutes(20))
+            ),
+        ]
+    );
+    // The cost: a first reply more than 48 hours after its message is not read, in a channel
+    // whose history is read no further back.
+    assert_eq!(
+        read,
+        vec![("C0EXAMPLE01".to_owned(), slack_ts(end - Duration::days(1)))]
+    );
+    Ok(())
+}
+
+#[test]
+fn history_is_read_back_to_a_followed_threads_parent() -> Result<()> {
+    // A thread with replies is followed for `thread_poll_days` after its last reply, and the
+    // history is read back to its parent to see whether it has a new one. That read also
+    // shows the `latest_reply` of every message on the way, so a first reply more than 48
+    // hours after its message is read there too.
+    let end = at("2026-10-25T18:00:00Z")?;
+    let (history, stored, read) = read_back_with(true)?;
+
+    assert_eq!(
+        history,
+        vec![
+            ("C0EXAMPLE01".to_owned(), end - Duration::hours(48), end),
+            (
+                "C0EXAMPLE01".to_owned(),
+                end - Duration::days(20),
+                end - Duration::hours(48) - Duration::microseconds(1)
+            ),
+        ]
+    );
+    let reply = |minutes| {
+        format!(
+            "slack:C0EXAMPLE01/{}",
+            slack_ts(end - Duration::minutes(minutes))
+        )
+    };
+    for minutes in [10, 20, 30] {
+        assert!(stored.contains(&reply(minutes)), "{stored:?}");
+    }
+    assert_eq!(read.len(), 3, "{read:?}");
     Ok(())
 }
 
@@ -1098,8 +1147,9 @@ impl SlackApi for EveryType {
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>> {
-        self.0.history(channel, oldest, latest)
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()> {
+        self.0.history(channel, oldest, latest, page)
     }
 
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {

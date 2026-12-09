@@ -1,0 +1,567 @@
+//! Which threads a fetch reads the replies of: only a thread the history shows a reply in since
+//! the channel's cursor, or one the history cannot show, and no reply is lost.
+
+use std::collections::BTreeSet;
+
+use super::fixtures::*;
+
+const CHANNEL: &str = "C0EXAMPLE01";
+
+/// Adds to `api` a thread of [`CHANNEL`] whose parent was posted at `parent` and answered at
+/// each of `replies`, oldest first: the history shows the parent with its `reply_count` and
+/// `latest_reply`, and `conversations.replies` the parent and every reply. Returns the
+/// parent's timestamp.
+fn add_thread(api: &mut FakeSlackApi, parent: DateTime<Utc>, replies: &[DateTime<Utc>]) -> String {
+    let parent = slack_ts(parent);
+    let latest = replies.last().map(|reply| slack_ts(*reply));
+    api.histories
+        .entry(CHANNEL.to_owned())
+        .or_default()
+        .push(json!({
+            "ts": parent,
+            "thread_ts": parent,
+            "reply_count": replies.len(),
+            "latest_reply": latest,
+            "text": "alert",
+            "user": "U0EXAMPLE9",
+        }));
+    let mut thread = vec![json!({
+        "ts": parent, "thread_ts": parent, "text": "alert", "user": "U0EXAMPLE9",
+    })];
+    for reply in replies {
+        thread.push(json!({
+            "ts": slack_ts(*reply), "thread_ts": parent, "text": "resolved", "user": "U0EXAMPLE9",
+        }));
+    }
+    api.replies_by_thread
+        .insert((CHANNEL.to_owned(), parent.clone()), thread);
+    parent
+}
+
+/// A fetch of [`CHANNEL`] for the window ending at `end`, whose cursor is `cursor`, with the
+/// thread index `index` as the run before it left it.
+fn fetch_after(
+    root: &Path,
+    end: DateTime<Utc>,
+    cursor: DateTime<Utc>,
+    index: &ThreadIndex,
+    api: &FakeSlackApi,
+) -> Result<Vec<Message>> {
+    write_index(root, index)?;
+    let mut request = fetch_request(root, end, vec![CHANNEL.to_owned()], Vec::new());
+    request.cursors.insert(
+        CHANNEL.to_owned(),
+        cursor.to_rfc3339_opts(SecondsFormat::Secs, true),
+    );
+    fetch_messages(&request, api)
+}
+
+fn stored(messages: &[Message]) -> Vec<(String, bool)> {
+    records(messages)
+        .iter()
+        .map(|record| (record.pointer.clone(), record.context))
+        .collect()
+}
+
+fn pointer(timestamp: &str) -> String {
+    format!("slack:{CHANNEL}/{timestamp}")
+}
+
+/// One busy channel: many alert threads, each answered once before the cursor, and one new
+/// reply since. The history shows every parent's `latest_reply`, so only the thread with the
+/// new reply is read. The 0.4.5 fetch read every tracked thread on every run.
+#[test]
+fn one_new_reply_among_many_tracked_threads_costs_one_replies_call() -> Result<()> {
+    let root = scratch("one-new-reply")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let cursor = end - Duration::minutes(15);
+    let mut api = FakeSlackApi::default();
+    let mut index = ThreadIndex::new();
+    let mut answered = None;
+    for minute in 0_i64..40 {
+        let posted = end - Duration::hours(2) - Duration::minutes(minute);
+        let first = posted + Duration::seconds(30);
+        let mut replies = vec![first];
+        if minute == 7 {
+            replies.push(end - Duration::minutes(5));
+        }
+        let parent = add_thread(&mut api, posted, &replies);
+        update_thread_activity(&mut index, CHANNEL, &parent, &slack_ts(first))?;
+        if minute == 7 {
+            answered = Some(parent);
+        }
+    }
+    let answered = answered.context("the test answered one thread again")?;
+
+    let messages = fetch_after(&root, end, cursor, &index, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(
+        *api.reply_calls.borrow(),
+        vec![(CHANNEL.to_owned(), answered.clone())]
+    );
+    assert_eq!(
+        stored(&messages),
+        vec![
+            (pointer(&answered), true),
+            (pointer(&slack_ts(end - Duration::minutes(5))), false),
+        ]
+    );
+    assert_successful_window(&messages, CHANNEL)
+}
+
+/// A thread is followed for 30 days after its last reply, so its parent can be far older than
+/// the 48 hours the history is read back for first replies. A new reply to such a thread is
+/// still stored, and still costs one replies call, not one for every tracked thread.
+#[test]
+fn a_new_reply_to_a_thread_older_than_the_first_reply_window_is_stored_with_one_call() -> Result<()>
+{
+    let root = scratch("old-root-new-reply")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let cursor = end - Duration::minutes(15);
+    let mut api = FakeSlackApi::default();
+    let mut index = ThreadIndex::new();
+    let mut answered = None;
+    for day in 3_i64..23 {
+        let posted = end - Duration::days(day);
+        let first = posted + Duration::hours(1);
+        let mut replies = vec![first];
+        if day == 20 {
+            replies.push(end - Duration::minutes(5));
+        }
+        let parent = add_thread(&mut api, posted, &replies);
+        update_thread_activity(&mut index, CHANNEL, &parent, &slack_ts(first))?;
+        if day == 20 {
+            answered = Some(parent);
+        }
+    }
+    let answered = answered.context("the test answered one thread again")?;
+
+    let messages = fetch_after(&root, end, cursor, &index, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(
+        stored(&messages),
+        vec![
+            (pointer(&answered), true),
+            (pointer(&slack_ts(end - Duration::minutes(5))), false),
+        ]
+    );
+    assert_eq!(
+        *api.reply_calls.borrow(),
+        vec![(CHANNEL.to_owned(), answered)]
+    );
+    Ok(())
+}
+
+/// A reply posted after the window end but before the fetch read the history is left for the
+/// next window, while the index already holds it as the thread's latest activity. The next run
+/// compares the history's `latest_reply` with the channel's cursor, not with the index, so it
+/// still reads the thread and stores the reply.
+#[test]
+fn a_reply_left_for_the_next_window_is_stored_there() -> Result<()> {
+    let root = scratch("reply-next-window")?;
+    let first_end = at("2026-10-25T18:00:00Z")?;
+    let second_end = first_end + Duration::minutes(15);
+    let posted = first_end - Duration::minutes(10);
+    let late = first_end + Duration::minutes(1);
+    let mut api = FakeSlackApi::default();
+    let parent = add_thread(&mut api, posted, &[late]);
+
+    let first = fetch_after(
+        &root,
+        first_end,
+        first_end - Duration::minutes(15),
+        &ThreadIndex::new(),
+        &api,
+    )?;
+    let index = read_thread_index(&root.join("state"))?;
+    let second = fetch_after(&root, second_end, first_end, &index, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(stored(&first), vec![(pointer(&parent), false)]);
+    assert_eq!(
+        index.get(CHANNEL).and_then(|threads| threads.get(&parent)),
+        Some(&slack_ts(late)),
+        "the first run indexed the reply it left for the next window"
+    );
+    assert_eq!(
+        stored(&second),
+        vec![(pointer(&parent), true), (pointer(&slack_ts(late)), false)]
+    );
+    Ok(())
+}
+
+/// A thread whose parent is older than `thread_poll_days`, but whose last reply is not, is
+/// still followed: the history read does not reach its parent, so the thread is read itself.
+#[test]
+fn a_reply_to_a_thread_whose_parent_is_older_than_the_poll_horizon_is_stored() -> Result<()> {
+    let root = scratch("parent-past-horizon")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let cursor = end - Duration::minutes(15);
+    let posted = end - Duration::days(40);
+    let earlier = end - Duration::days(10);
+    let new = end - Duration::minutes(5);
+    let mut api = FakeSlackApi::default();
+    let parent = add_thread(&mut api, posted, &[earlier, new]);
+    let mut index = ThreadIndex::new();
+    update_thread_activity(&mut index, CHANNEL, &parent, &slack_ts(earlier))?;
+
+    let messages = fetch_after(&root, end, cursor, &index, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(
+        stored(&messages),
+        vec![(pointer(&parent), true), (pointer(&slack_ts(new)), false)]
+    );
+    assert_eq!(
+        *api.reply_calls.borrow(),
+        vec![(CHANNEL.to_owned(), parent)]
+    );
+    Ok(())
+}
+
+/// A channel with many followed threads is read back page by page to their parents: a page
+/// shows many parents for one call, and no thread without a new reply is read.
+#[test]
+fn many_followed_threads_are_read_back_a_page_at_a_time() -> Result<()> {
+    let root = scratch("read-back-pages")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let mut api = FakeSlackApi {
+        history_page: PageSize(10),
+        ..FakeSlackApi::default()
+    };
+    let mut index = ThreadIndex::new();
+    for quarter in 0_i64..50 {
+        let posted = end - Duration::days(3) - Duration::hours(6 * quarter);
+        let reply = posted + Duration::minutes(10);
+        let parent = add_thread(&mut api, posted, &[reply]);
+        update_thread_activity(&mut index, CHANNEL, &parent, &slack_ts(reply))?;
+    }
+
+    let messages = fetch_after(&root, end, end - Duration::minutes(15), &index, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(stored(&messages), Vec::<(String, bool)>::new());
+    assert_eq!(*api.reply_calls.borrow(), Vec::<(String, String)>::new());
+    // One empty page for the last 48 hours, then five pages of ten parents.
+    assert_eq!(api.history_pages.get(), 6);
+    Ok(())
+}
+
+/// A channel busy with other messages can hold a followed thread's parent many pages back. The
+/// read back stops once it has read as many pages as threads remain beyond it, and reads
+/// those threads instead, so it never costs much more than reading them would.
+#[test]
+fn a_busy_channel_is_read_back_only_while_that_costs_less_than_reading_its_threads() -> Result<()> {
+    let root = scratch("read-back-busy")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let mut api = FakeSlackApi {
+        history_page: PageSize(10),
+        ..FakeSlackApi::default()
+    };
+    let chatter = (0_i64..200).map(|hour| {
+        json!({
+            "ts": slack_ts(end - Duration::hours(49 + hour)),
+            "text": "status",
+            "user": "U0EXAMPLE9",
+        })
+    });
+    api.histories
+        .entry(CHANNEL.to_owned())
+        .or_default()
+        .extend(chatter);
+    let reply = end - Duration::days(5);
+    let parent = add_thread(&mut api, end - Duration::days(20), &[reply]);
+    let mut index = ThreadIndex::new();
+    update_thread_activity(&mut index, CHANNEL, &parent, &slack_ts(reply))?;
+
+    let messages = fetch_after(&root, end, end - Duration::minutes(15), &index, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(stored(&messages), Vec::<(String, bool)>::new());
+    // One empty page for the last 48 hours and one page back, against the 21 pages that
+    // reach the parent: then the one thread is read.
+    assert_eq!(api.history_pages.get(), 2);
+    assert_eq!(
+        *api.reply_calls.borrow(),
+        vec![(CHANNEL.to_owned(), parent)]
+    );
+    Ok(())
+}
+
+/// A small seeded generator, so each case of the property below is the same on every run.
+struct Draw(u64);
+
+impl Draw {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+
+    /// Below `bound` seconds.
+    fn seconds(&mut self, bound: i64) -> Duration {
+        Duration::seconds(i64::try_from(self.below(bound.unsigned_abs())).unwrap_or_default())
+    }
+
+    fn pick(&mut self, choices: &[i64]) -> i64 {
+        let count = u64::try_from(choices.len()).unwrap_or(1);
+        usize::try_from(self.below(count))
+            .ok()
+            .and_then(|at| choices.get(at))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+/// One generated thread: its parent's time and its replies' times, oldest first.
+struct Generated {
+    parent: DateTime<Utc>,
+    replies: Vec<DateTime<Utc>>,
+}
+
+/// Writes into `api` a channel of up to 25 threads posted from a minute to 45 days before
+/// `end`, each answered up to three times, before and after `start` and after `end`, and
+/// returns them with the index a run that read up to `start` could have left: most threads
+/// with their latest reply by then, a minute late included.
+fn generate(
+    draw: &mut Draw,
+    api: &mut FakeSlackApi,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<(Vec<Generated>, ThreadIndex)> {
+    let mut index = ThreadIndex::new();
+    let mut threads = Vec::new();
+    let mut used = BTreeSet::new();
+    for _ in 0..=draw.below(25) {
+        let reach = draw.pick(&[2 * 86_400, 30 * 86_400, 45 * 86_400]);
+        let parent = end - Duration::minutes(1) - draw.seconds(reach);
+        let mut replies = Vec::new();
+        for _ in 0..draw.below(4) {
+            let span = (end - parent).num_seconds() + 600;
+            replies.push(parent + Duration::seconds(1) + draw.seconds(span));
+        }
+        replies.sort();
+        if !used.insert(slack_ts(parent))
+            || replies.iter().any(|reply| !used.insert(slack_ts(*reply)))
+        {
+            continue;
+        }
+        let parent_ts = add_thread(api, parent, &replies);
+        let known = replies
+            .iter()
+            .rev()
+            .find(|reply| **reply <= start + Duration::minutes(1));
+        if let (Some(known), 0..=2) = (known, draw.below(4)) {
+            update_thread_activity(&mut index, CHANNEL, &parent_ts, &slack_ts(*known))?;
+        }
+        threads.push(Generated { parent, replies });
+    }
+    Ok((threads, index))
+}
+
+/// The 0.4.5 fetch's choice of what to store from one channel, run against the same stub as the
+/// control. Copied word for word from `src/source/slack/fetch.rs` at tag v0.4.5: the constant
+/// `FIRST_REPLY_HOURS` (line 30), the body of `fetch_channel` from its horizon to the end of its
+/// replies loop (lines 414-482), `is_thread_parent` (lines 505-517) and `inside_window` (lines
+/// 845-848). Three things differ:
+/// - the span's times and the configured `thread_poll_days` are arguments;
+/// - the history, which 0.4.5 read with one call, is gathered from the stub's pages;
+/// - the channel label and the record building around those lines are left out, since they
+///   build records from the messages chosen and choose none.
+mod v0_4_5 {
+    use std::collections::BTreeSet;
+    use std::ops::ControlFlow;
+
+    use super::super::fixtures::*;
+    use super::pointer;
+
+    const FIRST_REPLY_HOURS: i64 = 48;
+
+    /// Each record 0.4.5 stored, by pointer, and whether it was context.
+    pub(super) fn stored(
+        api: &FakeSlackApi,
+        channel: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        thread_poll_days: u32,
+        thread_index: &mut ThreadIndex,
+    ) -> Result<BTreeMap<String, bool>> {
+        let horizon = window_end - Duration::days(i64::from(thread_poll_days));
+        let first_reply_horizon = (window_end - Duration::hours(FIRST_REPLY_HOURS)).max(horizon);
+        let mut history = Vec::new();
+        api.history(channel, start.min(first_reply_horizon), end, &mut |page| {
+            history.extend(page);
+            Ok(ControlFlow::Continue(()))
+        })
+        .with_context(|| format!("reading Slack history for {channel}"))?;
+        let mut reply_parents = BTreeSet::new();
+        let mut skipped_threads = 0_usize;
+        let mut messages = Vec::new();
+        let mut emitted = BTreeSet::new();
+
+        if let Some(tracked) = thread_index.get(channel) {
+            for (parent, latest) in tracked {
+                let latest_at = slack_timestamp(latest)
+                    .with_context(|| format!("parsing tracked Slack thread {channel}/{parent}"))?;
+                if latest_at >= horizon {
+                    reply_parents.insert(parent.clone());
+                } else {
+                    skipped_threads += 1;
+                }
+            }
+        }
+
+        for message in history {
+            let timestamp = message_timestamp(&message)?;
+            if is_thread_parent(&message) {
+                if let Some(latest) = message.get("latest_reply").and_then(Value::as_str) {
+                    update_thread_activity(thread_index, channel, timestamp, latest)?;
+                    if slack_timestamp(latest)? >= horizon {
+                        reply_parents.insert(timestamp.to_owned());
+                    }
+                }
+            }
+            if inside_window(&message, start, end)? && emitted.insert(timestamp.to_owned()) {
+                messages.push(message);
+            }
+        }
+
+        let mut replies = Vec::new();
+        let mut contexts = Vec::new();
+        for parent in reply_parents {
+            let found = api
+                .thread_messages(channel, &parent)
+                .with_context(|| format!("reading Slack replies for {channel}/{parent}"))?;
+            let mut parent_message = None;
+            let mut emitted_reply = false;
+            for reply in found {
+                let timestamp = message_timestamp(&reply)?;
+                if timestamp == parent {
+                    parent_message = Some(reply);
+                    continue;
+                }
+                update_thread_activity(thread_index, channel, &parent, timestamp)?;
+                if inside_window(&reply, start, end)? && emitted.insert(timestamp.to_owned()) {
+                    emitted_reply = true;
+                    replies.push(reply);
+                }
+            }
+            if emitted_reply && !emitted.contains(&parent) {
+                contexts.push(parent_message.ok_or_else(|| {
+                    anyhow!("Slack thread {channel}/{parent} did not return its parent message")
+                })?);
+            }
+        }
+
+        let _ = skipped_threads;
+        let mut stored = BTreeMap::new();
+        for message in &contexts {
+            stored.insert(pointer(message_timestamp(message)?), true);
+        }
+        for message in messages.iter().chain(&replies) {
+            stored.insert(pointer(message_timestamp(message)?), false);
+        }
+        Ok(stored)
+    }
+
+    fn is_thread_parent(message: &Value) -> bool {
+        let has_replies = message
+            .get("reply_count")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count > 0)
+            || message
+                .get("latest_reply")
+                .and_then(Value::as_str)
+                .is_some();
+        let timestamp = message.get("ts").and_then(Value::as_str);
+        let thread = message.get("thread_ts").and_then(Value::as_str);
+        has_replies && (thread.is_none() || thread == timestamp)
+    }
+
+    fn inside_window(message: &Value, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<bool> {
+        let timestamp = slack_timestamp(message_timestamp(message)?)?;
+        Ok(timestamp > start && timestamp <= end)
+    }
+}
+
+/// For generated channels of threads posted from minutes to 45 days ago, answered before and
+/// after the cursor and after the window end, the fetch stores every record the 0.4.5 fetch
+/// ([`v0_4_5`], its own code run against a copy of the same stub) stored, and reads no thread
+/// that fetch did not read, except a thread whose parent the history is now read back past and
+/// whose first reply came more than 48 hours late; the records it stores beyond the 0.4.5
+/// fetch's are only that thread's.
+#[test]
+fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
+    let mut fewer = 0_usize;
+    for seed in 1_u64..=300 {
+        let mut draw = Draw(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let start = end - Duration::seconds(draw.pick(&[900, 10_800, 259_200]));
+        let mut api = FakeSlackApi {
+            history_page: PageSize(usize::try_from(1 + draw.below(6))?),
+            ..FakeSlackApi::default()
+        };
+        let (threads, index) = generate(&mut draw, &mut api, start, end)?;
+        let control = api.clone();
+        let root = scratch("every-thread-read")?;
+        let messages = fetch_after(&root, end, start, &index, &api)?;
+        std::fs::remove_dir_all(&root)?;
+        let before = v0_4_5::stored(&control, CHANNEL, start, end, end, 30, &mut index.clone())?;
+        let read_before: BTreeSet<String> = control
+            .reply_calls
+            .borrow()
+            .iter()
+            .map(|(_, parent)| parent.clone())
+            .collect();
+        let now: BTreeMap<String, bool> = stored(&messages).into_iter().collect();
+        let read_now: BTreeSet<String> = api
+            .reply_calls
+            .borrow()
+            .iter()
+            .map(|(_, parent)| parent.clone())
+            .collect();
+
+        for (record, context) in &before {
+            assert_eq!(
+                now.get(record),
+                Some(context),
+                "seed {seed}: {record} was lost"
+            );
+        }
+        let read_back = end - Duration::days(30)..start.min(end - Duration::hours(48));
+        for parent in read_now.difference(&read_before) {
+            assert!(
+                read_back.contains(&slack_timestamp(parent)?),
+                "seed {seed}: {parent} was read though the 0.4.5 fetch did not read it"
+            );
+        }
+        let read_only_now = |record: &String| {
+            threads.iter().any(|thread| {
+                let parent = slack_ts(thread.parent);
+                !read_before.contains(&parent)
+                    && read_now.contains(&parent)
+                    && (record == &pointer(&parent)
+                        || thread
+                            .replies
+                            .iter()
+                            .any(|reply| record == &pointer(&slack_ts(*reply))))
+            })
+        };
+        for record in now.keys().filter(|record| !before.contains_key(*record)) {
+            assert!(
+                read_only_now(record),
+                "seed {seed}: {record} is stored but belongs to no thread read only now"
+            );
+        }
+        fewer += read_before.len().saturating_sub(read_now.len());
+    }
+    assert!(
+        fewer > 0,
+        "no generated channel read fewer threads than before"
+    );
+    Ok(())
+}

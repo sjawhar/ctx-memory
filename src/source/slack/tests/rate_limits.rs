@@ -1,0 +1,220 @@
+//! How the Slack client pages a history read, waits out a rate limit, and says what a fetch
+//! cost, against a fake Slack that answers over HTTP as Slack does.
+
+use std::ops::ControlFlow;
+use std::time::{Duration as Wait, Instant};
+
+use super::super::auth::SlackAuth;
+use super::fixtures::*;
+use crate::api::slack::SlackClient;
+use crate::source::content_net::tests::take_logged;
+use http::FakeHttp;
+
+const RATE_LIMITED: &str = r#"{"ok":false,"error":"ratelimited"}"#;
+const CHANNEL_INFO: &str = r#"{"ok":true,"channel":{"name":"general"}}"#;
+
+/// Asks `conversations.info` through a client of `server`, and how long the call took.
+fn timed_info(server: &FakeHttp) -> (Result<Value>, Wait) {
+    let api = server.url("");
+    let client = SlackClient::with_api("test-token", &api);
+    let started = Instant::now();
+    let answer = client.call(
+        "conversations.info",
+        &[("channel", "C0EXAMPLE01".to_owned())],
+    );
+    (answer, started.elapsed())
+}
+
+/// How much longer than its wait a call may take on a loaded machine: the few requests to a
+/// local server take well under it. The lower bound is what tells the wait Slack names from the
+/// fixed five seconds the client used to wait.
+const MARGIN: Wait = Wait::from_secs(30);
+
+/// Slack answers a call over its method's rate limit with `429` and the seconds to wait in
+/// `Retry-After` (docs.slack.dev/apis/web-api/rate-limits). The client waits that long, not a
+/// fixed five seconds, and sends the call again.
+#[test]
+fn a_rate_limited_call_waits_the_retry_after_slack_names() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers(
+        "/conversations.info",
+        429,
+        &[("Retry-After", "7")],
+        RATE_LIMITED,
+    )?;
+    server.then_json("/conversations.info", 200, CHANNEL_INFO)?;
+
+    let (answer, took) = timed_info(&server);
+
+    let channel = answer?;
+    assert_eq!(channel.pointer("/channel/name"), Some(&json!("general")));
+    assert_eq!(server.hits("/conversations.info")?, 2);
+    assert!(
+        took >= Wait::from_secs(7) && took < Wait::from_secs(7) + MARGIN,
+        "the call took {took:?}, not the 7 s Slack asked for"
+    );
+    Ok(())
+}
+
+/// Slack's `429` can carry a body that is not JSON. The status is the answer: the call is
+/// waited out and sent again all the same.
+#[test]
+fn a_rate_limit_whose_body_is_not_json_is_waited_out() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers(
+        "/conversations.info",
+        429,
+        &[("Retry-After", "1")],
+        "<html><body>Too Many Requests</body></html>",
+    )?;
+    server.then_json("/conversations.info", 200, CHANNEL_INFO)?;
+
+    let (answer, took) = timed_info(&server);
+
+    let channel = answer?;
+    assert_eq!(channel.pointer("/channel/name"), Some(&json!("general")));
+    assert_eq!(server.hits("/conversations.info")?, 2);
+    assert!(
+        took >= Wait::from_secs(1) && took < Wait::from_secs(1) + MARGIN,
+        "the call took {took:?}, not the 1 s Slack asked for"
+    );
+    Ok(())
+}
+
+/// A call Slack keeps refusing is sent at most three times, as before, each after the wait
+/// Slack names, and then fails with Slack's `ratelimited`.
+#[test]
+fn a_call_still_rate_limited_after_two_retries_fails() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers(
+        "/conversations.info",
+        429,
+        &[("Retry-After", "1")],
+        RATE_LIMITED,
+    )?;
+
+    let (answer, took) = timed_info(&server);
+
+    let error = answer
+        .err()
+        .context("a call refused three times must fail")?;
+    assert!(format!("{error:#}").contains("ratelimited"), "{error:#}");
+    assert_eq!(server.hits("/conversations.info")?, 3);
+    assert!(
+        took >= Wait::from_secs(2) && took < Wait::from_secs(2) + MARGIN,
+        "the call took {took:?}, not two waits of 1 s"
+    );
+    Ok(())
+}
+
+/// A wait longer than a minute is not a pace a run can keep: the call fails at once, so the
+/// channel keeps its cursor and the next run reads it, rather than the run spending its time.
+#[test]
+fn a_retry_after_longer_than_a_minute_fails_the_call_at_once() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers(
+        "/conversations.info",
+        429,
+        &[("Retry-After", "120")],
+        RATE_LIMITED,
+    )?;
+
+    let (answer, took) = timed_info(&server);
+
+    let error = answer
+        .err()
+        .context("a wait over the bound must fail the call")?;
+    let shown = format!("{error:#}");
+    assert!(
+        shown.contains("ratelimited") && shown.contains("120"),
+        "{shown}"
+    );
+    assert_eq!(server.hits("/conversations.info")?, 1);
+    assert!(took < MARGIN, "the call waited {took:?}");
+    Ok(())
+}
+
+/// A history read asks for Slack's largest page, 999 messages, so a busy channel costs as few
+/// calls as Slack allows.
+#[test]
+fn a_history_read_asks_for_slacks_largest_page() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json(
+        "/conversations.history",
+        200,
+        r#"{"ok":true,"messages":[]}"#,
+    )?;
+    let api = server.url("");
+    let client = SlackClient::with_api("test-token", &api);
+    let end = at("2026-10-25T18:00:00Z")?;
+
+    client.history("C0EXAMPLE01", end - Duration::hours(48), end, &mut |_| {
+        Ok(ControlFlow::Continue(()))
+    })?;
+
+    let asked = server.requests()?;
+    let [history] = asked.as_slice() else {
+        bail!("expected one history request: {asked:?}");
+    };
+    assert!(history.target.contains("limit=999"), "{}", history.target);
+    Ok(())
+}
+
+/// A token that never needs renewing.
+struct Token;
+
+impl SlackAuth for Token {
+    fn access_token(&self) -> Result<String> {
+        Ok("test-token".to_owned())
+    }
+}
+
+/// A fetch says in one line what it cost Slack: for each method, the calls it sent, retries
+/// included, and how many Slack answered with a rate limit. It is the line that tells which
+/// method a slow run spent its time on.
+#[test]
+fn a_fetch_logs_its_calls_and_rate_limits_per_method() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json(
+        "/conversations.list",
+        200,
+        r#"{"ok":true,"channels":[{"id":"C0EXAMPLE01","is_private":false,"is_member":true}]}"#,
+    )?;
+    server.json("/conversations.info", 200, CHANNEL_INFO)?;
+    server.json_with_headers(
+        "/conversations.history",
+        429,
+        &[("Retry-After", "1")],
+        RATE_LIMITED,
+    )?;
+    server.then_json(
+        "/conversations.history",
+        200,
+        r#"{"ok":true,"messages":[]}"#,
+    )?;
+    let root = scratch("calls-line")?;
+    let request = fetch_request(
+        &root,
+        at("2026-10-25T18:00:00Z")?,
+        vec!["C0EXAMPLE01".to_owned()],
+        Vec::new(),
+    );
+    let config = parse_config(&request.config)?;
+    take_logged();
+
+    let fetched = run_fetch(
+        &request,
+        &config,
+        Some(&server.url("")),
+        &Token,
+        &mut |_| Ok(()),
+    );
+    std::fs::remove_dir_all(&root)?;
+    fetched?;
+
+    assert_eq!(
+        take_logged(),
+        ["ctx fetch: source slack: calls conversations.history 2, 429s 1; conversations.info 1, 429s 0; conversations.list 1, 429s 0"]
+    );
+    Ok(())
+}
