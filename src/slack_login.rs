@@ -28,7 +28,7 @@ use crate::api::slack::{
     AppCredential, AppKind, SlackApp, SLACK_ACCESS_URL, SLACK_AUTHORIZE_URL, SLACK_CHANNEL_SCOPES,
     SLACK_DIRECT_MESSAGE_SCOPES, SLACK_REDIRECT_URI,
 };
-use crate::config::{locate_tree, TreeConfig, UserConfig};
+use crate::config::{locate_tree, TreeConfig, UserConfig, TREE_CONFIG_FILE};
 use crate::credentials::{self, Secret};
 use crate::output::{self, Outcome, Sink};
 
@@ -44,15 +44,24 @@ const CALLBACK_ADDRESS: &str = "127.0.0.1:3118";
 
 /// The configuration of the tree a `ctx slack` command runs for, found as every command finds
 /// its tree: `--memory` (`CTX_MEMORY`), the nearest directory above the current one that holds
-/// `ctx.toml`, or `memory` in the user configuration. Only `ctx.toml` is read.
+/// `ctx.toml`, or `memory` in the user configuration. Only `ctx.toml` is read, and it must be
+/// there: a named path without it, mistyped or empty, would read as a tree with no Slack source,
+/// and the sign-in would choose its scopes for a tree that is not the one meant.
 ///
 /// # Errors
 ///
-/// Returns an error when no tree can be found, or its `ctx.toml` cannot be read.
+/// Returns an error when no tree can be found, the path found holds no `ctx.toml`, or its
+/// `ctx.toml` cannot be read.
 pub fn tree_config(memory: Option<&Path>) -> Result<TreeConfig> {
     let user = UserConfig::load()?;
     let cwd = std::env::current_dir().context("reading the current directory")?;
     let root = locate_tree(memory, &cwd, &user)?;
+    if !root.join(TREE_CONFIG_FILE).is_file() {
+        bail!(
+            "{} holds no {TREE_CONFIG_FILE}, so its Slack sources are unknown; provide --memory (or CTX_MEMORY), run from an ancestor containing {TREE_CONFIG_FILE}, or set memory in user config",
+            root.display()
+        );
+    }
     TreeConfig::load(&root)
 }
 
@@ -144,8 +153,8 @@ pub fn manifest(sink: &mut Sink<'_>, json: bool, config: &TreeConfig) -> Result<
 }
 
 /// Whether a Slack source of the tree reads direct messages (`direct_messages = true`), each
-/// source's settings read as a fetch reads them. Every Slack source reads with the one `slack`
-/// credential, so one such source is enough.
+/// source's settings parsed by the fetch's own parser. Every Slack source reads with the one
+/// `slack` credential, so one such source is enough, but each source is parsed.
 fn tree_reads_direct_messages(config: &TreeConfig) -> Result<bool> {
     config
         .sources

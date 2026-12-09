@@ -803,3 +803,77 @@ fn slack_login_finds_the_tree_before_it_signs_in() -> Result<()> {
     assert!(!stderr.contains("client id and secret"), "{stderr}");
     Ok(())
 }
+
+/// The client secret of a stand-in Slack app, which no Slack workspace knows.
+const STAND_IN_SECRET: &str = "stand-in-client-secret";
+
+/// A `--memory` path that holds no `ctx.toml`, one that does not exist or an empty directory,
+/// names no tree whose Slack sources the scopes could follow, so `ctx slack login` and `ctx slack
+/// manifest` refuse it, saying how to name a tree. The sign-in stops before it reads the app's
+/// client secret: with a stand-in one set, it prints no authorize URL.
+#[test]
+fn slack_commands_refuse_a_path_that_holds_no_tree() -> Result<()> {
+    let root = scratch()?;
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty)?;
+    let missing = root.join("missing");
+    let mut runs = Vec::new();
+    for tree in [&missing, &empty] {
+        for command in ["login", "manifest"] {
+            let child = binary()
+                .arg("--memory")
+                .arg(tree)
+                .args(["slack", command])
+                .current_dir(&root)
+                .env("HOME", &root)
+                .env("XDG_CONFIG_HOME", &root)
+                // No `xdg-open` on this PATH: a sign-in that reaches its URL opens no browser.
+                .env("PATH", &root)
+                .env(
+                    "CTX_CREDENTIAL_SLACK_APP",
+                    serde_json::json!({
+                        "client_id": "1234567890.0987654321",
+                        "client_secret": STAND_IN_SECRET,
+                    })
+                    .to_string(),
+                )
+                .env_remove("CTX_SECRET_SLACK_APP")
+                .env_remove("CTX_CREDENTIAL_SLACK_APP_FILE")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+            runs.push((tree.display().to_string(), command, child.and_then(stopped)));
+        }
+    }
+    remove_scratch(&root)?;
+    for (tree, command, output) in runs {
+        let output = output?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        let run = format!("ctx --memory {tree} slack {command}");
+        assert_eq!(output.status.code(), Some(2), "{run}: {stderr}");
+        assert!(
+            stderr.contains("holds no ctx.toml") && stderr.contains("--memory"),
+            "{run}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("oauth/v2/authorize") && stdout.is_empty(),
+            "{run} printed a URL or a manifest: {stdout}{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// The output of `child` once it exits, or once it is stopped after 20 seconds, as a sign-in
+/// that prints its URL and waits for the callback would be.
+fn stopped(mut child: std::process::Child) -> std::io::Result<std::process::Output> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+    }
+    child.wait_with_output()
+}

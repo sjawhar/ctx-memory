@@ -173,15 +173,16 @@ fn a_tree_without_direct_messages_signs_in_with_the_five_channel_scopes() -> Res
     Ok(())
 }
 
-/// A Slack source that sets `direct_messages = true`, alone or beside one that leaves it unset,
-/// signs in with the nine scopes: the five, then `im:history`, `im:read`, `mpim:history` and
-/// `mpim:read`, since every Slack source of a tree reads with the one `slack` credential.
+/// A Slack source that sets `direct_messages = true` signs in with the nine scopes, alone, or
+/// beside one that leaves it unset whichever of the two comes first: the five, then
+/// `im:history`, `im:read`, `mpim:history` and `mpim:read`, since every Slack source of a tree
+/// reads with the one `slack` credential.
 #[test]
 fn a_tree_with_direct_messages_signs_in_with_the_nine_scopes() -> Result<()> {
-    let beside_unset = format!(
-        "{ON}\n    [[sources]]\n    id = \"slack-other\"\n    kind = \"slack\"\n    scheme = \"slack-other\"\n    workspace = \"other\"\n"
-    );
-    for ctx_toml in [ON, &beside_unset] {
+    let other = "\n    [[sources]]\n    id = \"slack-other\"\n    kind = \"slack\"\n    scheme = \"slack-other\"\n    workspace = \"other\"\n";
+    let on_then_unset = format!("{ON}{other}");
+    let unset_then_on = format!("{UNSET}{other}    direct_messages = true\n");
+    for ctx_toml in [ON, &on_then_unset, &unset_then_on] {
         assert_eq!(
             authorize_pairs(ctx_toml)?,
             asking_for(NINE_SCOPES),
@@ -191,18 +192,32 @@ fn a_tree_with_direct_messages_signs_in_with_the_nine_scopes() -> Result<()> {
     Ok(())
 }
 
-/// The login reads a Slack source's settings as a fetch does, so a setting the fetch would
-/// refuse fails the sign-in, naming the source, rather than choosing its scopes.
+/// The login parses each Slack source's settings as the fetch's parser does, so a setting that
+/// parser refuses fails the sign-in, naming the source, rather than choosing its scopes; a
+/// source that already asks for the nine does not excuse a later one.
 #[test]
-fn a_slack_setting_the_fetch_refuses_fails_the_sign_in() -> Result<()> {
-    let config = tree(&format!("{UNSET}    direct_messages = \"yes\"\n"))?;
-    let error = tree_reads_direct_messages(&config)
-        .err()
-        .map_or_default(|error| format!("{error:#}"));
-    assert!(
-        error.contains("source slack") && error.contains("parsing Slack source configuration"),
-        "unexpected error: {error}"
-    );
+fn a_slack_setting_the_fetch_parser_refuses_fails_the_sign_in() -> Result<()> {
+    let refused = |id: &str| {
+        format!("\n    [[sources]]\n    id = \"{id}\"\n    kind = \"slack\"\n    scheme = \"{id}\"\n    workspace = \"other\"\n    direct_messages = \"yes\"\n")
+    };
+    for (ctx_toml, source) in [
+        (
+            format!("{UNSET}    direct_messages = \"yes\"\n"),
+            "source slack:",
+        ),
+        (
+            format!("{ON}{}", refused("slack-other")),
+            "source slack-other:",
+        ),
+    ] {
+        let error = tree_reads_direct_messages(&tree(&ctx_toml)?)
+            .err()
+            .map_or_default(|error| format!("{error:#}"));
+        assert!(
+            error.contains(source) && error.contains("parsing Slack source configuration"),
+            "unexpected error for the tree:\n{ctx_toml}\n{error}"
+        );
+    }
     Ok(())
 }
 
