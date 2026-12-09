@@ -14,9 +14,8 @@
 # shell, and this is the check behind that rule: `ctx marker show` prints the marker with the page
 # recorded of the window after it, and is read right before each session or round
 # (read_marker_before) and again once it has ended (check_session_marker for a cycle's session or
-# a thread round, passes.sh's check_pass_marker for a pass's round). A session that changed either
-# fails the job, and marker_moved keeps it from a fresh session. The wait for the server reads the
-# marker before this, and reads nothing else.
+# a thread round). A session that changed either fails the job, and marker_moved keeps it from a
+# fresh session. The wait for the server reads the marker before this, and reads nothing else.
 marker_before=
 read_marker_before() {
 	if marker_before="$(ctx marker show --json)"; then

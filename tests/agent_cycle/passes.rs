@@ -1,9 +1,9 @@
-//! Maintenance passes: `run_pass` runs a pass over the open records in chunks, each of the records
-//! of one thread (`chunk_records`), up to `CTX_INGEST_WORKERS` chunk sessions at once, gives a chunk
-//! the model refused or a model error ended one fresh session, reads the marker after each round,
-//! and exits 0 only when every chunk completed. The runner's own functions run under `sh`, with
-//! stand-ins for `ctx` and for the sessions: each chunk session leaves the events and exit status a
-//! test gives it, in the shape the pinned omp writes them (`outcome.rs` builds them).
+//! Maintenance passes: `run_pass` runs a pass over the open records in chunks (`chunk_records`),
+//! up to `CTX_INGEST_WORKERS` chunk sessions at once, gives a chunk the model refused or a model
+//! error ended one fresh session, reads the marker after each round, and exits 0 only when every
+//! chunk completed. The runner's own functions run under `sh`, with stand-ins for `ctx` and for
+//! the sessions: each chunk session leaves the events and exit status a test gives it, in the
+//! shape the pinned omp writes them (`outcome.rs` builds them).
 
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
@@ -12,6 +12,7 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::fixtures::{maintenance_passes, remove_scratch, runner_lib, scratch, script_function};
+use crate::job_log::field_at as at;
 use crate::outcome::{
     ended_on_a_model_error, finished, refused, stopped_after_a_tool_call, FRESH_SESSION,
     MODEL_ERROR, TIME_LIMIT,
@@ -47,11 +48,12 @@ const MARKER_BEFORE: &str = r#"{"version":1,"command":"marker show","data":{"mar
 
 /// What the script holds when a pass starts, past its checks: stand-ins for what reaches past
 /// this machine. `ctx open --json --threads` answers the `open` file (it fails with status 4 when
-/// `open-fails` is there), `ctx marker show` the `marker` file, and `ctx context --record <path>`
-/// one item for the record, noting each call in `context-calls`. A chunk session `<run>.<key>`
-/// leaves the events of `events-<key>` (`events-done` when there is none) and the status of
-/// `status-<key>` (0 when there is none), notes its start and prompt, and leaves the marker as
-/// `marker-after-<key>` says when that file is there, as a session that moved it would.
+/// `open-fails` is there), `ctx marker show` the `marker` file, and `ctx --json context --record
+/// <path>` one item for the record, noting each call in `context-calls`; without `--json` it
+/// answers text, as the CLI does. A chunk session `<run>.<key>` leaves the events of
+/// `events-<key>` (`events-done` when there is none) and the status of `status-<key>` (0 when
+/// there is none), notes its start and prompt, and leaves the marker as `marker-after-<key>` says
+/// when that file is there, as a session that moved it would.
 const PRELUDE: &str = r#"
 CTX_DATA_DIR="$TEST_ROOT/data"
 runner_lib="$RUNNER_LIB"
@@ -61,7 +63,7 @@ pass="$TEST_PASS"
 nonce=0123456789abcdef0123456789abcdef
 AGENT_USER=ctx-agent
 SESSION_MINUTES=50
-CTX_INGEST_WORKERS="${TEST_WORKERS:-2}"
+CTX_INGEST_WORKERS=2
 CTX_SESSION="$run_name"
 running_sessions=
 running_summaries=
@@ -71,8 +73,8 @@ as_agent_user() { return 1; }
 chown() { :; }
 timeout() { [ "$1" != --foreground ] || shift; shift; "$@"; }
 ctx() {
-    printf '%s\n' "$*" >> "$TEST_ROOT/calls"
-    [ "${1-}" != --json ] || shift
+    ctx_json=
+    [ "${1-}" != --json ] || { ctx_json=1; shift; }
     case "$*" in
     'open --json --threads')
         if [ -f "$TEST_ROOT/open-fails" ]; then echo '{"error":"the server could not be reached"}'; return 4; fi
@@ -80,6 +82,7 @@ ctx() {
     'marker show --json') cat "$TEST_ROOT/marker" ;;
     'context --record '*)
         printf '%s\n' "$*" >> "$TEST_ROOT/context-calls"
+        [ -n "$ctx_json" ] || { echo "record:$3: 1 item (EX-1)"; return 0; }
         jq -nc --arg path "$3" '{version:1,command:"context",data:{window:("record:"+$path),subjects:["EX-1"],items:[{ref:"EX-1",title:"Example item",status:"done",links:[]}]}}' ;;
     *) echo '{"data":{}}' ;;
     esac
@@ -287,11 +290,6 @@ impl Drop for PassRig {
 fn record_hash(path: &str) -> String {
     let hash: u64 = path.bytes().map(u64::from).sum();
     format!("{hash:064x}")
-}
-
-/// The value at JSON `pointer` in `value`, null when there is none.
-fn at<'a>(value: &'a Value, pointer: &str) -> &'a Value {
-    value.pointer(pointer).unwrap_or(&Value::Null)
 }
 
 /// An open record as `ctx open --json --threads` lists it, citing `threads`.

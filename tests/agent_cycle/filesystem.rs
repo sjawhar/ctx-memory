@@ -2788,6 +2788,7 @@ case "$CTX_SESSION" in d2) exit 3 ;; esac
     )?;
     let definitions = [
         "start_session",
+        "wait_session_process",
         "wait_sessions",
         "summarize_events",
         "error_class_def",

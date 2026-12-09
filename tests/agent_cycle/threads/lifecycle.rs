@@ -61,6 +61,7 @@ touch "$dir.exited"
     )?;
     let definitions = [
         "start_session",
+        "wait_session_process",
         "wait_sessions",
         "terminate_sessions",
         "seal_session",
@@ -157,6 +158,7 @@ fn live_run(h: &Harness, omp: &str, run_name: &str) -> Result<Command> {
     write_executable(&bin.join("omp"), omp)?;
     let definitions = [
         "start_session",
+        "wait_session_process",
         "wait_sessions",
         "terminate_sessions",
         "seal_session",

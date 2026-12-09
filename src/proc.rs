@@ -252,17 +252,16 @@ where
                 std::io::Error::other("pipe returned more bytes than the read buffer can hold");
             return (buffer, Err(error));
         };
-        if buffer.len().saturating_add(bytes.len()) > limit {
-            if let Past::Fail = past {
-                let error = std::io::Error::other(format!("output exceeds {limit} bytes"));
-                return (buffer, Err(error));
-            }
-            buffer.extend_from_slice(bytes);
-            let excess = buffer.len().saturating_sub(limit);
-            buffer.drain(..excess);
-            continue;
+        let past_limit = buffer.len().saturating_add(bytes.len()) > limit;
+        if past_limit && matches!(past, Past::Fail) {
+            let error = std::io::Error::other(format!("output exceeds {limit} bytes"));
+            return (buffer, Err(error));
         }
         buffer.extend_from_slice(bytes);
+        if past_limit {
+            let excess = buffer.len().saturating_sub(limit);
+            buffer.drain(..excess);
+        }
     }
 }
 

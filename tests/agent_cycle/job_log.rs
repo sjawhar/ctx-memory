@@ -1000,6 +1000,7 @@ fn run_session_with_stand_ins(root: &Path) -> Result<Streamed> {
     )?;
     let dependencies = [
         "start_session",
+        "wait_session_process",
         "wait_sessions",
         "seal_session",
         "terminate_sessions",

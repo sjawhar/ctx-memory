@@ -352,17 +352,23 @@ $!"
 $session_pid $start_dir"
 }
 
+# Waits for session process $1, whose transcript directory is $2, again after each signal that
+# interrupts the wait while it still runs, and leaves its exit status in $2.status.
+wait_session_process() {
+	session_status=0
+	wait "$1" || session_status=$?
+	while kill -0 "$1" 2>/dev/null; do
+		session_status=0
+		wait "$1" || session_status=$?
+	done
+	printf '%s\n' "$session_status" >"$2.status"
+	chmod 0644 "$2.status"
+}
+
 wait_sessions() {
 	while read -r running_pid waiting_dir; do
 		[ -n "$running_pid" ] || continue
-		session_status=0
-		wait "$running_pid" || session_status=$?
-		while kill -0 "$running_pid" 2>/dev/null; do
-			session_status=0
-			wait "$running_pid" || session_status=$?
-		done
-		printf '%s\n' "$session_status" >"$waiting_dir.status"
-		chmod 0644 "$waiting_dir.status"
+		wait_session_process "$running_pid" "$waiting_dir"
 	done <<EOF
 ${running_sessions-}
 EOF
@@ -381,8 +387,7 @@ EOF
 
 # Waits for the one running session whose transcript directory is $1, as wait_sessions waits for
 # each, leaves its exit status in $1.status, and takes it off running_sessions, so a later
-# wait_sessions waits only for the others and for the summaries. A pass judges and seals each
-# chunk as soon as it ends with it (passes.sh).
+# wait_sessions waits only for the others and for the summaries.
 wait_session() {
 	waiting_others=
 	while read -r running_pid waiting_dir; do
@@ -392,14 +397,7 @@ wait_session() {
 "
 			continue
 		fi
-		session_status=0
-		wait "$running_pid" || session_status=$?
-		while kill -0 "$running_pid" 2>/dev/null; do
-			session_status=0
-			wait "$running_pid" || session_status=$?
-		done
-		printf '%s\n' "$session_status" >"$waiting_dir.status"
-		chmod 0644 "$waiting_dir.status"
+		wait_session_process "$running_pid" "$waiting_dir"
 	done <<EOF
 ${running_sessions-}
 EOF

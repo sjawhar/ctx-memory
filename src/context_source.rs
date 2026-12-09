@@ -16,10 +16,10 @@
 //! `https://` address or one pointer of a configured source. A program that is missing,
 //! fails, outlives its time or prints anything but that JSON makes the answer `unavailable`,
 //! never an error: context is optional, and the cycle goes on without it. Each run is one line
-//! on standard error. A program that exits non-zero, is stopped by a signal or outlives its time
-//! adds one line before it, naming the program and how it ended, with the last line that is not
-//! blank of what it wrote on its standard error, so the operator sees why; nothing it wrote there
-//! reaches the answer.
+//! on standard error. A program that exits non-zero, is stopped by a signal or outlives its time,
+//! and wrote a line that is not blank on its standard error, adds one line before it, naming the
+//! program and how it ended, with the last such line, so the operator sees why; nothing it wrote
+//! there reaches the answer.
 
 pub mod scope;
 
