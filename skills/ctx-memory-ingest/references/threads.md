@@ -23,12 +23,12 @@
    A step belongs to the decision, commitment or question it serves. If it serves no open
    item and no such record exists, give `not-a-record`, not a generic pull-request record.
 7. Resolve each new quote with `ctx resolve <pointer>` to verify it before writing. Write
-   the thread's records in one `ctx_record_put` batch. Read its parent/index with
-   `ctx record show <path> --json`, then link each new record from it in the same batch;
-   updating that parent/index is an allowed exception to the
-   thread-citation boundary. Include each last-read `expect_sha256`; a new path uses
-   `"absent"`. On `stale_record`, read again, reconcile newer text and retry at most three
-   times. If still stale, leave the thread out of `done`.
+   the thread's records in one `ctx_record_put` batch. Put the parent/index page that links
+   each new record in that same batch, never in a later call: read the page with
+   `ctx record show <path> --json` and add the link. Updating that parent/index is an
+   allowed exception to the thread-citation boundary. Include each last-read
+   `expect_sha256`; a new path uses `"absent"`. On `stale_record`, read again, reconcile
+   newer text and retry at most three times. If still stale, leave the thread out of `done`.
 8. You may write a record that cites this thread even when it also cites others; the write
    guard settles races. A record "of another thread" means one that does not cite this
    thread. Do not write it. For every change a resolved source makes to that record, add

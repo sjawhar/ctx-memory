@@ -43,9 +43,18 @@
    `ctx record show <path> --json`, make your change to the text it holds now, and write
    again with its new `sha256`. A record whose write you could not land does not hold what
    you meant to write: name it in no disposition of the `window-result` line, so those
-   messages' window waits for the next cycle. Write a record before the page that links to
-   it, or in the same call; new records that link each other go in one call, which the server
-   commits all or none of.
+   messages' window waits for the next cycle. Write each new record in the same
+   `ctx_record_put` call as the parent or index page you change to link it, never in a call
+   before that page: the call's `records` list holds both, the new record with `absent` and
+   the page's whole text with the `data.sha256` you read, or `absent` when the page is new
+   too. New records that link each other go in that call too. The server commits a call all
+   or none, so a cycle that stops between calls leaves no orphan.
+
+       {"records": [
+         {"path": "decisions/new-item.md", "content": "<the whole new record>", "expect_sha256": "absent"},
+         {"path": "projects/parent.md", "content": "<the whole page, now linking [[decisions/new-item]]>", "expect_sha256": "<its data.sha256>"}
+       ]}
+
 10. Once every record is written, run `ctx sweep` for the whole tree, fix each structural
     finding you can with another write, and report the rest to whoever runs the cycle.
 11. End your last message with the `window-result` line in

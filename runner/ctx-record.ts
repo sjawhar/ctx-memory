@@ -50,8 +50,10 @@ export default function (pi: ExtensionAPI) {
 		name: "ctx_record_put",
 		label: "Record put",
 		description:
-			"Write records to the graph through the ctx server, each whole: one record, or several new " +
-			"records that link each other, which the server checks together and commits in one commit. " +
+			"Write records to the graph through the ctx server, each whole: one record, or several records " +
+			"the server checks together and commits in one commit or not at all. A new record goes in the " +
+			"same call as the parent or index page that links it, and new records that link each other go " +
+			"in one call. " +
 			"Each names the sha256 `ctx record show <path> --json` gave for the text it read, or `absent` " +
 			"for a new path. A refused write fails with its findings and changes nothing, for every record " +
 			"it holds; one that fails with stale_record changed since it was read: read it again and write " +
@@ -72,7 +74,9 @@ export default function (pi: ExtensionAPI) {
 					}),
 				)
 				.min(1)
-				.describe("The records to write in one commit: usually one"),
+				.describe(
+					"The records to write in one commit: one, or each new record with the parent or index page that links it",
+				),
 		}),
 		approval: "write",
 		loadMode: "essential",
