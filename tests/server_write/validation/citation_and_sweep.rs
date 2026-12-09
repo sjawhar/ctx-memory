@@ -32,13 +32,13 @@ fn put_with_sweep_finding_is_422_and_leaves_tree_clean() -> Result<()> {
     let finding = findings.first().context("the refusal names a finding")?;
     assert_eq!(finding.get("kind").and_then(Value::as_str), Some("gap"));
     // The caller is a session that cannot read this code, so the finding says what to do
-    // about it: the two writes that land a record and the record it links.
+    // about it: write the record it links in the same call, which the server commits whole.
     let detail = finding
         .get("detail")
         .and_then(Value::as_str)
         .context("the finding carries its detail")?;
     assert!(
-        detail.contains("write that record first or in the same call"),
+        detail.contains("write that record in the same call, or link a record that exists"),
         "the gap finding says only what is wrong: {detail}"
     );
     assert_eq!(status, "", "the rejected write left the tree dirty");

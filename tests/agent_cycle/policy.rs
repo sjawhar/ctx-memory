@@ -576,6 +576,48 @@ fn each_prompt_states_how_a_write_names_its_hash_and_answers_a_stale_one() -> Re
     Ok(())
 }
 
+/// A new record goes in the same `ctx_record_put` call as the parent or index page that links
+/// it, never in a call before that page: the server commits one call all or none, so a session
+/// that stops between two calls leaves no orphan for `ctx sweep` to report. The ingest skill
+/// says so, and so does each prompt the runner builds, a cycle's, a maintenance pass's, a
+/// thread worker's and the cross-thread step's, since the prompt reaches the session above
+/// everything it reads.
+#[test]
+fn each_prompt_says_a_new_record_goes_in_the_call_that_writes_its_linking_page() -> Result<()> {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let cycle = run_prompt_function(
+        "CTX_DATA_DIR=/data; nonce=\"$1\"; context_prompt=; cycle_prompt; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    let pass = maintenance_prompt("waiting-on", nonce)?;
+    let worker = run_prompt_function(
+        "worker_prompt /data/a.threads.json /data/a.context.json \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    let cross = run_prompt_function(
+        "cross_prompt /data/a.round.json \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    for (prompt, what) in [
+        (&cycle, "cycle"),
+        (&pass, "maintenance pass"),
+        (&worker, "worker"),
+        (&cross, "cross-thread"),
+    ] {
+        for wanted in [
+            "Write each new record in the same ctx_record_put call as the parent or index page you change to link it",
+            "never in a call before that page",
+            "commits one call all or none",
+        ] {
+            ensure!(
+                prompt.contains(wanted),
+                "the {what} prompt does not say {wanted:?}: {prompt}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Runs `call` after the `run-cycle.sh` functions it needs to build a cycle's or a maintenance
 /// pass's prompt, with `args` as its positional parameters, and answers what it prints.
 fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {

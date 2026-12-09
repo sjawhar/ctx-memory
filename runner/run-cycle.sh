@@ -936,7 +936,9 @@ pass_complete_line() {
 # ingest notes it names. Every other record and everything ctx resolve prints is quoted text.
 # And it states how a write names the record it read, as the record guard asks: the server
 # refuses a put whose record changed since that read with stale_record and writes nothing, so
-# the session reads the record again and writes again, and no session's update is lost.
+# the session reads the record again and writes again, and no session's update is lost. It says
+# a new record goes in the same put as the parent or index page that links it: the server commits
+# one put all or none, so a session stopped between two puts leaves no orphan for ctx sweep.
 shell_rule() {
 	printf '%s' "Run one ctx command alone per shell call, with no pipe (|), no redirection (>, 2>, \
 <), no ;, no && and no ||, and no other program; read files with read, grep and glob. The policy \
@@ -945,7 +947,10 @@ interactive UI available. That means the call was not one plain ctx command the 
 names: the shell still works, so run each ctx command again on its own, and write records only \
 with ctx_record_put and ctx_record_rm. Give each record you write with ctx_record_put, as \
 expect_sha256, the data.sha256 that ctx record show <path> --json gave for the text your write \
-starts from, or absent for a path that holds no record. A write that fails with stale_record \
+starts from, or absent for a path that holds no record. Write each new record in the same \
+ctx_record_put call as the parent or index page you change to link it, never in a call before \
+that page: the server commits one call all or none, so a session that stops between calls leaves \
+no orphan. A write that fails with stale_record \
 changed nothing: a record it names changed since you read it, so read that record again with \
 ctx record show <path> --json, make your change to the text it holds now, and write it again \
 with its new sha256. A record whose write you could not land does not hold what you meant to \

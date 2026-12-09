@@ -42,8 +42,8 @@ pub(super) fn inside_the_tree(root: &Path, path: &str) -> Result<PathBuf> {
 
 /// Every reason the files a write changes would fail `ctx sweep` or `ctx cite verify`.
 ///
-/// Reachability is left out: a record and the page that links it are often two writes, so
-/// neither could ever be the first. `ctx sweep` still reports orphans over the whole tree.
+/// Reachability is not checked per write: `ctx sweep` reports orphans over the whole tree
+/// instead.
 ///
 /// Every check below matches findings by the written paths, so a path the tree does not load
 /// as a record would pass all of them by finding nothing — and be committed and pushed with
@@ -209,8 +209,8 @@ fn structural_findings(sweep: &sweep::Findings, path: &str) -> Vec<Finding> {
         findings.push(about(
             "gap",
             format!(
-                "the link {} has no file: write that record first or in the same call, or link \
-                 a record that exists",
+                "the link {} has no file: write that record in the same call, or link a record \
+                 that exists",
                 gap.target
             ),
         ));
