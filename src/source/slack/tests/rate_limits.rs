@@ -223,16 +223,13 @@ fn a_fetch_logs_its_calls_and_rate_limits_per_method() -> Result<()> {
     Ok(())
 }
 
-/// A thread is read only when the history's `latest_reply` says it has a reply since the
-/// cursor, so a `latest_reply` that lagged a reply would lose it. Each thread that is read
-/// checks it: the line counts the threads whose newest reply was newer than the `latest_reply`
-/// the history showed, which should stay 0.
-#[test]
-fn a_fetch_counts_the_threads_whose_newest_reply_is_newer_than_latest_reply() -> Result<()> {
+/// What the calls line of a fetch ending at 18:00 says when the one thread it reads has a
+/// `latest_reply` five minutes before the end, and Slack's replies hold one more, at `newer`.
+fn calls_line_with_a_reply_at(newer: DateTime<Utc>) -> Result<Vec<String>> {
     let end = at("2026-10-25T18:00:00Z")?;
     let parent = slack_ts(end - Duration::minutes(10));
     let shown = slack_ts(end - Duration::minutes(5));
-    let newer = slack_ts(end - Duration::minutes(2));
+    let newer = slack_ts(newer);
     let server = FakeHttp::start()?;
     server.json(
         "/conversations.history",
@@ -253,10 +250,32 @@ fn a_fetch_counts_the_threads_whose_newest_reply_is_newer_than_latest_reply() ->
         ]})
         .to_string(),
     )?;
+    logged_by_fetch(&server)
+}
 
+/// A thread is read only when the history's `latest_reply` says it has a reply since the
+/// cursor, so a `latest_reply` that lagged a reply would lose it. Each thread that is read
+/// checks it: the line counts the threads whose newest reply up to the window end was newer
+/// than the `latest_reply` the history showed, which should stay 0.
+#[test]
+fn a_fetch_counts_the_threads_whose_newest_reply_is_newer_than_latest_reply() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
     assert_eq!(
-        logged_by_fetch(&server)?,
+        calls_line_with_a_reply_at(end - Duration::minutes(2))?,
         ["ctx fetch: source slack: calls conversations.history 1, 429s 0; conversations.info 1, 429s 0; conversations.list 1, 429s 0; conversations.replies 1, 429s 0; threads with a reply newer than latest_reply 1"]
+    );
+    Ok(())
+}
+
+/// A reply posted after the window end, while the run reads, was not there when the history
+/// was read, and this window does not store it: it says nothing about `latest_reply`, and is
+/// not counted.
+#[test]
+fn a_reply_after_the_window_end_is_not_counted_against_latest_reply() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
+    assert_eq!(
+        calls_line_with_a_reply_at(end + Duration::minutes(1))?,
+        ["ctx fetch: source slack: calls conversations.history 1, 429s 0; conversations.info 1, 429s 0; conversations.list 1, 429s 0; conversations.replies 1, 429s 0; threads with a reply newer than latest_reply 0"]
     );
     Ok(())
 }

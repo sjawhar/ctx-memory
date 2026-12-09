@@ -552,15 +552,21 @@ fn fetch_channel<C: SlackApi + ?Sized>(
                 parent_message = Some(reply);
                 continue;
             }
-            newest = newest.max(Some(slack_timestamp(timestamp)?));
+            // A reply posted after the window end can come while the run reads, after the
+            // history was read; only a reply by then says anything about `latest_reply`.
+            let posted = slack_timestamp(timestamp)?;
+            if posted <= span.window_end {
+                newest = newest.max(Some(posted));
+            }
             update_thread_activity(thread_index, channel, &parent, timestamp)?;
             if inside_window(&reply, start, end)? && emitted.insert(timestamp.to_owned()) {
                 emitted_reply = true;
                 replies.push(reply);
             }
         }
-        // The history's `latest_reply` decided which threads were read; a newer reply here
-        // says it lagged, and a thread it kept unread would have lost such a reply.
+        // The history's `latest_reply` decided which threads were read; a newer reply by the
+        // window end here says it lagged, and a thread it kept unread would have lost such a
+        // reply.
         if let (Some(newest), Some(shown)) = (newest, shown.get(&parent)) {
             if newest > slack_timestamp(shown)? {
                 behind += 1;
