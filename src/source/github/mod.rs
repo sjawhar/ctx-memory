@@ -7,6 +7,10 @@
 //! repository is one stream (`github:<owner>/<repo>`) and its cursor is an `updated_at`
 //! high-water mark.
 //!
+//! A public repository that no installation lists is read when `public_repositories` names it,
+//! with the first installation's token, as GitHub lets any token read public data ([`public`]):
+//! no other token, permission or installation is needed, and no organization is searched.
+//!
 //! The run guards the App's rate limit, which other clients of the App share, three ways. A
 //! GraphQL pre-pass asks, for 50 repositories a query, when each last changed, so a repository
 //! with nothing new since its stream's stored time costs no REST request. A per-run request
@@ -22,6 +26,7 @@ mod collect;
 mod cursor_state;
 mod events;
 mod facts;
+mod public;
 mod pulls;
 mod records;
 mod states;
@@ -34,7 +39,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::github::{GithubClient, Listing, Page, Repo};
+use crate::api::github::{GithubClient, Listing, Page, Repo, RepositoryRead};
 use crate::credentials;
 use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
@@ -44,6 +49,7 @@ use collect::{collect_repo, Collected, Governor, Reader, Stop};
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
+pub use public::{open_requests, OpenRequests};
 pub use pulls::Wait;
 use records::stream_id;
 use watch::Watch;
@@ -92,23 +98,8 @@ impl Source for GithubSource {
             Request::Fetch(request) => {
                 let config = parse_config(&request.config)?;
                 let installations = installations(&config)?;
-                let excluded = excluded_repositories(
-                    &config,
-                    super::environment(EXCLUDE_REPOSITORY_IDS_ENV)?.as_deref(),
-                )?;
-                if !excluded.is_empty() {
-                    super::content_net::require(
-                        "exclude_repository_ids or CTX_GITHUB_EXCLUDE_REPOSITORY_IDS",
-                    )?;
-                }
-                let list_ids = declared_list_ids(
-                    super::environment(super::gmail::EXCLUDE_LIST_IDS_ENV)?.as_deref(),
-                );
+                let excluded = excluded(&config)?;
                 let client = GithubClient::load(&credentials::Config::new())?;
-                let excluded = Excluded {
-                    ids: excluded,
-                    list_ids,
-                };
                 fetch_with_api(
                     request,
                     &config,
@@ -137,6 +128,9 @@ trait GithubApi {
     fn get(&self, installation: u64, url: &str) -> Result<Page>;
     /// Posts one GraphQL request with `installation`'s token and returns GitHub's answer.
     fn graphql(&self, installation: u64, request: &Value) -> Result<Value>;
+    /// Reads the repository `owner/name` with `installation`'s token, as a repository
+    /// `public_repositories` names is read.
+    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead>;
     /// Reads the token secret again, after GitHub refused one of its tokens; with an app key,
     /// does nothing.
     fn read_tokens_again(&self) -> Result<()>;
@@ -156,6 +150,10 @@ impl GithubApi for GithubClient {
 
     fn graphql(&self, installation: u64, request: &Value) -> Result<Value> {
         Self::graphql(self, installation, request)
+    }
+
+    fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
+        Self::repository(self, installation, owner, name)
     }
 
     fn read_tokens_again(&self) -> Result<()> {
@@ -193,6 +191,10 @@ struct GithubConfig {
     /// GraphQL fact queries one run may send under the eligibility rule.
     #[serde(default = "default_facts_queries")]
     facts_query_budget: u32,
+    /// Public repositories no installation lists, each read with the first installation's
+    /// token as an installed one is read.
+    #[serde(default)]
+    public_repositories: Vec<public::Named>,
 }
 
 /// What the source does under the eligibility rule: whose review requests and assignments it
@@ -243,6 +245,7 @@ fn parse_config(value: &Value) -> Result<GithubConfig> {
             person_login: None,
             agent_logins: Vec::new(),
             facts_query_budget: DEFAULT_FACTS_QUERIES,
+            public_repositories: Vec::new(),
         });
     }
     serde_json::from_value(value.clone()).context("parsing GitHub source configuration")
@@ -301,6 +304,21 @@ fn excluded_repositories(
     Ok(ids)
 }
 
+/// What a run that reads GitHub excludes: the repositories by id, which need the content net
+/// turned on ([`super::content_net::require`]), and the List-IDs of the Gmail source.
+fn excluded(config: &GithubConfig) -> Result<Excluded> {
+    let ids = excluded_repositories(
+        config,
+        super::environment(EXCLUDE_REPOSITORY_IDS_ENV)?.as_deref(),
+    )?;
+    if !ids.is_empty() {
+        super::content_net::require("exclude_repository_ids or CTX_GITHUB_EXCLUDE_REPOSITORY_IDS")?;
+    }
+    let list_ids =
+        declared_list_ids(super::environment(super::gmail::EXCLUDE_LIST_IDS_ENV)?.as_deref());
+    Ok(Excluded { ids, list_ids })
+}
+
 fn emit_fetch_hello(
     request: &FetchRequest,
     streams: &[String],
@@ -328,15 +346,19 @@ fn emit_resolve_hello(
     })
 }
 
-/// What every installation's listing names, as one run reads it.
+/// What every installation's listing names, and the reads of the repositories
+/// `public_repositories` names, as one run reads them.
 struct Listed {
-    /// The repositories to read, each with its installation, in listing order.
+    /// The repositories to read, each with the installation whose token reads it, in listing
+    /// order, the public repositories last.
     repos: Vec<(u64, Repo)>,
     /// The streams of the repositories the deployment excludes by id, as GitHub names them now.
     withheld: BTreeSet<String>,
-    /// Whether GitHub refused to list an installation, to protect a rate limit.
+    /// Whether GitHub refused to list an installation, to protect a rate limit, or gave no
+    /// answer on a repository `public_repositories` names.
     any_throttled: bool,
-    /// What the run says of the listings: each refused one, and each that gave entries no id.
+    /// What the run says of the listings and the public reads: each refused one, each one
+    /// GitHub did not answer, and each listing that gave entries no id.
     warnings: Vec<String>,
     /// The facts those listings leave unread, each one a warning too.
     unread: Vec<Unread>,
@@ -361,11 +383,12 @@ fn declared_list_ids(environment: Option<&str>) -> BTreeSet<String> {
         .collect()
 }
 
-/// Lists each installation's repositories and drops those the deployment excludes by id, each
-/// drop logged by the repository's stream ([`super::content_net::withheld`]). Every pointer,
-/// request and stream of a repository starts from its listing, so one excluded by id is dropped
-/// here, under whatever name GitHub gives it now. Its notification mail, though, the Gmail
-/// source drops by the List-ID of a name, `<repo>.<owner>.github.com`: a warning names an
+/// Lists each installation's repositories, then reads each repository of `public` that no
+/// installation lists ([`public::resolve`]), and drops those the deployment excludes by id,
+/// each drop logged by the repository's stream ([`super::content_net::withheld`]). Every
+/// pointer, request and stream of a repository starts from its listing, so one excluded by id
+/// is dropped here, under whatever name GitHub gives it now. Its notification mail, though, the
+/// Gmail source drops by the List-ID of a name, `<repo>.<owner>.github.com`: a warning names an
 /// excluded repository whose current List-ID `CTX_GMAIL_EXCLUDE_LIST_IDS` does not, so a rename
 /// or a transfer is seen. An entry with no id is not read, since no exclusion by id could be
 /// checked against it; the warning counts such entries and names none, as a name may be one
@@ -373,6 +396,7 @@ fn declared_list_ids(environment: Option<&str>) -> BTreeSet<String> {
 fn list_repositories<C: GithubApi + ?Sized>(
     installations: &[u64],
     excluded: &Excluded,
+    public: &[public::Named],
     api: &C,
 ) -> Result<Listed> {
     let mut listed = Listed {
@@ -406,21 +430,11 @@ fn list_repositories<C: GithubApi + ?Sized>(
             unidentified.push((installation, listing.without_id));
         }
         for repo in listing.repos {
-            if !excluded.ids.contains(&repo.id) {
+            if excluded.ids.contains(&repo.id) {
+                withhold(&mut listed, excluded, &repo);
+            } else {
                 listed.repos.push((installation, repo));
-                continue;
             }
-            let stream = stream_id(&repo);
-            super::content_net::withheld(&super::content_net::Hit::RepositoryId, &stream);
-            let mut list_id = format!("{}.{}.github.com", repo.name, repo.owner);
-            list_id.make_ascii_lowercase();
-            if !excluded.list_ids.contains(&list_id) {
-                listed.warnings.push(format!(
-                    "repository {}, which the deployment excludes by id, is {}/{} now; the Gmail source drops its notification mail by the List-ID {list_id}, which CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its mail is stored until the deployment names it",
-                    repo.id, repo.owner, repo.name
-                ));
-            }
-            listed.withheld.insert(stream);
         }
     }
     for (installation, count) in unidentified {
@@ -433,7 +447,43 @@ fn list_repositories<C: GithubApi + ?Sized>(
         )));
         listed.unread.push(gap);
     }
+    if let Some(&first) = installations.first() {
+        for named in public {
+            match public::resolve(first, named, &listed, api)? {
+                public::Public::Listed(..) | public::Public::Withheld => {}
+                public::Public::Read(repo) if excluded.ids.contains(&repo.id) => {
+                    withhold(&mut listed, excluded, &repo);
+                }
+                public::Public::Read(repo) => listed.repos.push((first, repo)),
+                public::Public::Unreadable(gap, warning) => {
+                    listed.warnings.push(warning);
+                    listed.unread.push(gap);
+                }
+                public::Public::Unanswered(gap, warning) => {
+                    listed.any_throttled = true;
+                    listed.warnings.push(warning);
+                    listed.unread.push(gap);
+                }
+            }
+        }
+    }
     Ok(listed)
+}
+
+/// Drops `repo`, which the deployment excludes by id, logged by its stream, and warns when
+/// `CTX_GMAIL_EXCLUDE_LIST_IDS` does not name the List-ID of its current name.
+fn withhold(listed: &mut Listed, excluded: &Excluded, repo: &Repo) {
+    let stream = stream_id(repo);
+    super::content_net::withheld(&super::content_net::Hit::RepositoryId, &stream);
+    let mut list_id = format!("{}.{}.github.com", repo.name, repo.owner);
+    list_id.make_ascii_lowercase();
+    if !excluded.list_ids.contains(&list_id) {
+        listed.warnings.push(format!(
+            "repository {}, which the deployment excludes by id, is {}/{} now; the Gmail source drops its notification mail by the List-ID {list_id}, which CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its mail is stored until the deployment names it",
+            repo.id, repo.owner, repo.name
+        ));
+    }
+    listed.withheld.insert(stream);
 }
 
 /// Where a fetch's output goes: the protocol's messages (`sink`), and beside them, one JSON
@@ -512,7 +562,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         any_throttled,
         warnings: listing_warnings,
         unread: listing_unread,
-    } = list_repositories(installations, excluded, api)?;
+    } = list_repositories(installations, excluded, &config.public_repositories, api)?;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
     emit_fetch_hello(request, &streams, out.sink)?;
     warn(out.sink, listing_warnings)?;

@@ -581,16 +581,27 @@ pub(super) const FETCH_WINDOW_END: &str = "2026-10-27T00:00:00Z";
 
 /// Runs `ctx --json fetch` once against the GitHub at `api`, with `person_login` set or not.
 pub(super) fn ctx_fetch(api: SocketAddr, root: &Path, ruled: bool) -> Result<Output> {
-    let tree = root.join("tree");
-    std::fs::create_dir_all(&tree).with_context(|| format!("creating {}", tree.display()))?;
     let rule = if ruled {
         "person_login = \"example-person\"\nagent_logins = [\"*-agent\"]\n"
     } else {
         ""
     };
+    ctx_fetch_with(api, root, rule, &[])
+}
+
+/// Runs `ctx --json fetch` and `arguments` once against the GitHub at `api`, with `settings`,
+/// lines of TOML, in the GitHub source's table.
+pub(super) fn ctx_fetch_with(
+    api: SocketAddr,
+    root: &Path,
+    settings: &str,
+    arguments: &[&str],
+) -> Result<Output> {
+    let tree = root.join("tree");
+    std::fs::create_dir_all(&tree).with_context(|| format!("creating {}", tree.display()))?;
     std::fs::write(
         tree.join("ctx.toml"),
-        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n{rule}"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n{settings}"),
     )?;
     let credential = json!({
         "app_id": "1234567",
@@ -603,6 +614,7 @@ pub(super) fn ctx_fetch(api: SocketAddr, root: &Path, ruled: bool) -> Result<Out
         .arg("--memory")
         .arg(&tree)
         .args(["fetch", "--window-end", FETCH_WINDOW_END])
+        .args(arguments)
         .env("CTX_STATE_DIR", root.join("state"))
         .env("CTX_DATA_DIR", root.join("data"))
         .env("XDG_CONFIG_HOME", root.join("config"))

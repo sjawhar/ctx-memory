@@ -179,7 +179,7 @@ fn the_real_cli_complete_fact_fill_passes_the_driver() -> Result<()> {
 }
 
 /// When a fill's items changed: an hour ago.
-fn fill_time() -> String {
+pub(super) fn fill_time() -> String {
     (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
 }
 
@@ -207,7 +207,7 @@ fn fill_issues(api: &support::fake_http::FakeHttp, facts: FillFacts) -> Result<(
 
 /// What GitHub's GraphQL API answers a fill: the facts of items 1 to 10, then their heads
 /// when the fill reads them, or a refusal when the fill is to leave facts unanswered.
-fn fill_facts(api: &support::fake_http::FakeHttp, facts: FillFacts) -> Result<()> {
+pub(super) fn fill_facts(api: &support::fake_http::FakeHttp, facts: FillFacts) -> Result<()> {
     let at = fill_time();
     let code_owner = matches!(
         facts,

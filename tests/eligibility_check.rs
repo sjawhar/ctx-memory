@@ -10,6 +10,9 @@ mod driver;
 #[path = "eligibility_check/mail.rs"]
 mod mail;
 
+#[path = "eligibility_check/public_repositories.rs"]
+mod public_repositories;
+
 #[path = "eligibility_check/readiness.rs"]
 mod readiness;
 

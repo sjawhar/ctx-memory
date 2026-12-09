@@ -42,6 +42,9 @@ pub struct FetchOptions {
     pub watch_waiting: bool,
     /// Seed the GitHub watch list with the items this file names before the sources run.
     pub watch_items: Option<PathBuf>,
+    /// Seed the GitHub watch list with the open pull requests of this repository, `owner/name`,
+    /// whose pending review requests name the person, before the sources run.
+    pub seed_open_requests: Option<String>,
 }
 
 /// The published window, source results, and cursor movement from a fetch execution.

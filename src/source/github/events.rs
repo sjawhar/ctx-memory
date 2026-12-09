@@ -40,11 +40,15 @@ pub enum UnreadReason {
     /// A base branch's ruleset holds a rule the source does not read, so no request on it can
     /// be judged ready.
     UnreadGate,
-    /// GitHub refused an installation's repository listing.
+    /// GitHub refused an installation's repository listing, or gave no answer to the read of a
+    /// repository `public_repositories` names.
     UnreadRepositoryListing,
     UnreadRequiredStatuses,
     /// The watch list cannot be read.
     UnreadWatchList,
+    /// A repository `public_repositories` names is one GitHub does not show the token: it
+    /// answers that it is private, or refuses it with `403` or `404`.
+    UnreadableRepository,
 }
 
 impl UnreadReason {
@@ -66,6 +70,7 @@ impl UnreadReason {
             Self::UnreadRepositoryListing => "unread-repository-listing",
             Self::MissingRepositoryId => "missing-repository-id",
             Self::UnreadWatchList => "unread-watch-list",
+            Self::UnreadableRepository => "unreadable-repository",
         }
     }
 

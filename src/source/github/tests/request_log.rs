@@ -325,6 +325,7 @@ fn each_unread_reason_is_named_as_json_names_it_and_only_a_spent_budget_is_retri
         UnreadReason::UnreadRepositoryListing,
         UnreadReason::UnreadRequiredStatuses,
         UnreadReason::UnreadWatchList,
+        UnreadReason::UnreadableRepository,
     ] {
         assert_eq!(serde_json::to_value(reason)?, json!(reason.name()));
         assert_eq!(

@@ -1,5 +1,6 @@
 //! Seeding the GitHub source's watch list before a fetch reads it: from the windows after the
-//! marker (`--watch-waiting`), or from a file of items (`--watch-items`).
+//! marker (`--watch-waiting`), from a file of items (`--watch-items`), or from the open review
+//! requests of one repository (`--seed-open-requests`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -10,18 +11,20 @@ use anyhow::{bail, Context as _, Result};
 use crate::config::{DataDir, SourceConfig};
 use crate::context::Context;
 use crate::eligibility::PersonRule;
-use crate::source::github::{github_item, seed_watch, Event, Unread};
+use crate::source::github::{github_item, open_requests, seed_watch, Event, OpenRequests, Unread};
 use crate::windows;
 
 use super::FetchOptions;
 
 /// Seeds the watch lists as `options` asks, before the sources run: from the windows after the
-/// marker (`--watch-waiting`), then from a file of items (`--watch-items`), saying on standard
-/// error how many items each seed added.
+/// marker (`--watch-waiting`), then from a file of items (`--watch-items`), then from one
+/// repository's open review requests (`--seed-open-requests`), saying on standard error how
+/// many items each seed added.
 ///
 /// # Errors
 ///
-/// Returns an error when either seed asked for fails, as [`from_waiting`] and [`from_file`] say.
+/// Returns an error when a seed asked for fails, as [`from_waiting`], [`from_file`] and
+/// [`from_open_requests`] say.
 pub(super) fn requested(context: &Context, data: &DataDir, options: &FetchOptions) -> Result<()> {
     if options.watch_waiting {
         let (items, windows) = from_waiting(context, data)?;
@@ -34,7 +37,45 @@ pub(super) fn requested(context: &Context, data: &DataDir, options: &FetchOption
             file.display()
         );
     }
+    if let Some(repository) = &options.seed_open_requests {
+        let items = from_open_requests(context, data, repository)?;
+        eprintln!("ctx fetch: watch: seeded {items} open review request(s) of {repository}");
+    }
     Ok(())
+}
+
+/// Adds the open pull requests of `repository`, `owner/name`, whose pending review requests
+/// name the person, to the watch list of every GitHub source that names a `person_login`, read
+/// as that source reads the repository ([`open_requests`]), so the fetch's fact reads decide
+/// each, however long ago it last changed; returns how many items were new to a list. A
+/// repository whose requests GitHub does not show warns, adds nothing, and logs its facts
+/// unread (`{"event":"facts-unread", …}`), and the fetch goes on.
+///
+/// # Errors
+///
+/// Returns an error when no GitHub source names a `person_login`, a source does not read the
+/// repository, GitHub fails a read, or a watch list cannot be read or written.
+fn from_open_requests(context: &Context, data: &DataDir, repository: &str) -> Result<usize> {
+    let ruled = ruled_sources(context, "--seed-open-requests")?;
+    let mut added = 0;
+    for spec in ruled {
+        let found = open_requests(&crate::source::config_json(spec)?, repository)
+            .with_context(|| format!("source {}", spec.id))?;
+        match found {
+            OpenRequests::Found { stream, numbers } => {
+                added += seed_watch(
+                    &data.source_state(&spec.id),
+                    &BTreeMap::from([(stream, numbers)]),
+                )
+                .inspect_err(log_unread)?;
+            }
+            OpenRequests::Unread { gap, warning } => {
+                eprintln!("ctx fetch: watch: warning: source {}: {warning}", spec.id);
+                eprintln!("{}", Event::FactsUnread(gap).line());
+            }
+        }
+    }
+    Ok(added)
 }
 
 /// Adds each issue and pull request the windows after the marker name to the watch list of

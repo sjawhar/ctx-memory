@@ -572,6 +572,19 @@ pub struct Listing {
     pub without_id: usize,
 }
 
+/// What GitHub answered to a read of one repository by its owner and name
+/// (`GET /repos/{owner}/{name}`) with an installation's token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RepositoryRead {
+    /// GitHub answered with the repository, as it names it now, and whether it is private.
+    Found { repo: Repo, private: bool },
+    /// GitHub refused the read with `403` or `404`: the token cannot see the repository.
+    Refused(StatusCode),
+    /// GitHub gave no verdict on the repository, as this says: it refused the read to protect a
+    /// rate limit, or failed it. A later read may get one.
+    Unanswered(String),
+}
+
 /// What one request to a GitHub listing came back as.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PageKind {
@@ -890,6 +903,68 @@ impl GithubClient {
             url = link(&headers, "next");
         }
         Ok(Some(listing))
+    }
+
+    /// Reads the repository `owner/name` with the installation's token, which reads a public
+    /// repository the installation does not cover as any client reads public data.
+    ///
+    /// `403` and `404` are a refusal ([`RepositoryRead::Refused`]). A refusal to protect a rate
+    /// limit, in the mint or in the read, and any other status are no verdict
+    /// ([`RepositoryRead::Unanswered`]). A read that gets no answer is sent again, as the
+    /// listing is ([`retry_after`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the token cannot be minted or read, the read gets no answer in its
+    /// tries, or GitHub answers the repository without its id, name or `private`.
+    pub fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
+        let throttled_read = || {
+            RepositoryRead::Unanswered(
+                "GitHub refused the read to protect its rate limit".to_owned(),
+            )
+        };
+        let mut token = match self.token(installation) {
+            Ok(token) => token,
+            Err(error) if error.downcast_ref::<Throttled>().is_some() => {
+                return Ok(throttled_read())
+            }
+            Err(error) => return Err(error),
+        };
+        let url = format!("{}/repos/{owner}/{name}", base());
+        let mut attempt = 1;
+        let (status, headers, body) = loop {
+            let read = self.send_with_token(installation, &mut token, |token| {
+                client::get_json_with_headers(&url, token, &[], &api_headers())
+            });
+            match read {
+                Ok(reply) => break reply,
+                Err(error) if cut_short_throttle(&error).is_some() => return Ok(throttled_read()),
+                Err(error) => retry_after(error, attempt)?,
+            }
+            attempt += 1;
+        };
+        if throttled(status, &headers) {
+            return Ok(throttled_read());
+        }
+        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+            return Ok(RepositoryRead::Refused(status));
+        }
+        if !status.is_success() {
+            return Ok(RepositoryRead::Unanswered(format!(
+                "GitHub answered {status} {}",
+                excerpt(&body)
+            )));
+        }
+        let repo = parse_repo(&body).with_context(|| {
+            format!("GitHub answered GET {url} without the repository's id and name")
+        })?;
+        let private = body
+            .get("private")
+            .and_then(Value::as_bool)
+            .with_context(|| {
+                format!("GitHub answered GET {url} without saying whether it is private")
+            })?;
+        Ok(RepositoryRead::Found { repo, private })
     }
 
     /// `GET url` with the installation's token.

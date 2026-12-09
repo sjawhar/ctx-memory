@@ -1,0 +1,318 @@
+//! The `public_repositories` key: each repository it names that no installation lists is read
+//! once, with the first installation's token, as an installed one is; one that GitHub does not
+//! show that token is counted unread, and one it does not answer is read by the next fetch.
+
+use super::super::seed_watch;
+use super::fixtures::*;
+use super::requests::{tasks, watch_file, PERSON};
+
+const UPSTREAM: &str = "example-upstream/tasks";
+const HIDDEN: &str = "example-upstream/hidden";
+
+/// The installed repository, with an id.
+fn installed() -> Repo {
+    Repo {
+        id: 1001,
+        ..tasks()
+    }
+}
+
+/// The public repository, as GitHub names it.
+fn upstream() -> Repo {
+    Repo {
+        id: 2002,
+        ..repo("example-upstream", "tasks")
+    }
+}
+
+/// GitHub's answer to `GET /repos/<full_name>` of a public repository with `id`.
+fn public(full_name: &str, id: u64) -> (u16, Value) {
+    (
+        200,
+        json!({"id": id, "full_name": full_name, "private": false, "default_branch": "main"}),
+    )
+}
+
+/// A GitHub whose installation 1 lists [`installed`], and which answers each of `public` by
+/// name.
+fn fake_with(public: &[(&str, (u16, Value))]) -> FakeGithub {
+    FakeGithub {
+        repos: BTreeMap::from([(1, vec![installed()])]),
+        public: public
+            .iter()
+            .map(|(name, answer)| ((*name).to_owned(), answer.clone()))
+            .collect(),
+        ..FakeGithub::default()
+    }
+}
+
+/// The configuration of installation 1 and `public`, under the rule when `ruled`.
+fn listing(public: &[&str], ruled: bool) -> Result<GithubConfig> {
+    let config = if ruled {
+        json!({"installations": [1], "public_repositories": public,
+            "person_login": PERSON, "agent_logins": ["*-agent"]})
+    } else {
+        json!({"installations": [1], "public_repositories": public})
+    };
+    parse_config(&config)
+}
+
+/// A request whose cursors name both repositories.
+fn both() -> Result<FetchRequest> {
+    request(BTreeMap::from([
+        (stream_id(&installed()), CURSOR.to_owned()),
+        (stream_id(&upstream()), CURSOR.to_owned()),
+    ]))
+}
+
+/// The run's warnings that name `name`.
+fn naming<'a>(outcome: &'a SourceOutcome, name: &str) -> Vec<&'a str> {
+    outcome
+        .warnings
+        .iter()
+        .map(|warning| warning.message.as_str())
+        .filter(|message| message.contains(name))
+        .collect()
+}
+
+fn logged_lines(fake: &FakeGithub) -> Vec<String> {
+    fake.logged.borrow().iter().map(Event::line).collect()
+}
+
+#[test]
+fn public_repositories_name_each_repository_as_owner_and_name() -> Result<()> {
+    parse_config(&json!({"public_repositories": [UPSTREAM]}))?;
+    for refused in [
+        "tasks",
+        "example-upstream/",
+        "/tasks",
+        "example-upstream/tasks/extra",
+        "example upstream/tasks",
+    ] {
+        let error = parse_config(&json!({"public_repositories": [refused]}))
+            .err()
+            .with_context(|| format!("{refused:?} was taken for a repository"))?;
+        assert!(format!("{error:#}").contains(refused), "{error:#}");
+    }
+    Ok(())
+}
+
+/// A repository an installation lists is read once whatever the key calls it: by its name, in
+/// another case, or by an old name GitHub still answers with its id.
+#[test]
+fn a_repository_both_listed_and_installed_is_read_once() -> Result<()> {
+    let subject = installed();
+    let fake = fake_with(&[("example-org/old-tasks", public("example-org/tasks", 1001))]);
+    quiet(&fake, &subject);
+    let issues = issues_url(&api_base(), &subject, SINCE);
+    fake.page(&issues, page(vec![issue(1, "2026-10-26T12:00:00Z")]));
+    fake.page(
+        &issue_comments_url(&api_base(), &subject, 1),
+        page(Vec::new()),
+    );
+    let config = listing(
+        &[
+            "example-org/tasks",
+            "Example-Org/TASKS",
+            "example-org/old-tasks",
+        ],
+        false,
+    )?;
+    let outcome = run(
+        &fake,
+        &request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?,
+        &config,
+    )?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(
+        outcome.streams.keys().collect::<Vec<_>>(),
+        vec!["github:example-org/tasks"]
+    );
+    assert_eq!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|url| **url == issues)
+            .count(),
+        1
+    );
+    assert_eq!(
+        *fake.public_reads.borrow(),
+        vec![(1, "example-org/old-tasks".to_owned())],
+        "a name an installation lists needs no read"
+    );
+    assert_eq!(outcome.records.len(), pointers(&outcome).len());
+    Ok(())
+}
+
+#[test]
+fn a_public_repository_is_read_with_the_first_installations_token() -> Result<()> {
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, Vec::new()), (2, vec![installed()])]),
+        public: BTreeMap::from([(UPSTREAM.to_owned(), public(UPSTREAM, 2002))]),
+        ..FakeGithub::default()
+    };
+    quiet(&fake, &installed());
+    quiet(&fake, &upstream());
+    let config =
+        parse_config(&json!({"installations": [1, 2], "public_repositories": [UPSTREAM]}))?;
+    let outcome = run(&fake, &both()?, &config)?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert_eq!(*fake.public_reads.borrow(), vec![(1, UPSTREAM.to_owned())]);
+    assert!(cursor_of(&outcome, &stream_id(&upstream()))?.is_some());
+    let upstream_reads = fake
+        .reads
+        .borrow()
+        .iter()
+        .filter(|(_, url)| url.contains(&format!("/repos/{UPSTREAM}/")))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_ne!(upstream_reads, Vec::new());
+    assert!(
+        upstream_reads
+            .iter()
+            .all(|(installation, _)| *installation == 1),
+        "{upstream_reads:?}"
+    );
+    Ok(())
+}
+
+/// A listed repository that GitHub answers is private, or refuses with `404` or `403`, is not
+/// read: one warning names it, and its items are logged unread, beside a healthy repository.
+#[test]
+fn an_unreadable_public_repository_warns_once_and_counts_as_unread() -> Result<()> {
+    for (label, answer) in [
+        (
+            "private",
+            (
+                200,
+                json!({"id": 3003, "full_name": HIDDEN, "private": true, "default_branch": "main"}),
+            ),
+        ),
+        ("missing", (404, json!({"message": "Not Found"}))),
+        (
+            "refused",
+            (
+                403,
+                json!({"message": "Resource not accessible by integration"}),
+            ),
+        ),
+    ] {
+        let fake = fake_with(&[(HIDDEN, answer)]);
+        quiet(&fake, &installed());
+        let outcome = run(
+            &fake,
+            &request(BTreeMap::from([(
+                stream_id(&installed()),
+                CURSOR.to_owned(),
+            )]))?,
+            &listing(&[HIDDEN], true)?,
+        )?;
+
+        let warnings = naming(&outcome, HIDDEN);
+        assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+        assert!(
+            warnings.iter().all(|warning| warning
+                .starts_with(&format!("github:{HIDDEN}: GitHub facts unread: item count unknown; reason=unreadable-repository"))),
+            "{label}: {warnings:?}"
+        );
+        let unread = format!(
+            r#"{{"event":"facts-unread","stream":"github:{HIDDEN}","reason":"unreadable-repository","count":null,"retryable":false}}"#
+        );
+        assert_eq!(
+            logged_lines(&fake)
+                .iter()
+                .filter(|line| **line == unread)
+                .count(),
+            1,
+            "{label}: {:?}",
+            logged_lines(&fake)
+        );
+        assert!(cursor_of(&outcome, &stream_id(&installed()))?.is_some());
+        assert!(!outcome.streams.contains_key(&format!("github:{HIDDEN}")));
+        assert!(
+            fake.get_log
+                .borrow()
+                .iter()
+                .all(|url| !url.contains(HIDDEN)),
+            "{label}: {:?}",
+            fake.get_log.borrow()
+        );
+    }
+    Ok(())
+}
+
+/// A read GitHub refuses to protect a rate limit, or fails, says nothing about the repository:
+/// its items are unread this run, and its watch list waits for the next fetch.
+#[test]
+fn a_public_repository_github_does_not_answer_is_read_by_the_next_fetch() -> Result<()> {
+    for (label, answer) in [
+        ("throttled", (429, json!({"message": "slow down"}))),
+        ("failing", (502, json!({"message": "Bad Gateway"}))),
+    ] {
+        let fake = fake_with(&[(UPSTREAM, answer)]);
+        quiet(&fake, &installed());
+        let first = both()?;
+        seed_watch(
+            &first.state_dir,
+            &BTreeMap::from([(stream_id(&upstream()), BTreeSet::from([5]))]),
+        )?;
+        let outcome = run(&fake, &first, &listing(&[UPSTREAM], true)?)?;
+
+        let warnings = naming(&outcome, UPSTREAM);
+        assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.contains("reason=unread-repository-listing")),
+            "{label}: {warnings:?}"
+        );
+        assert!(
+            logged_lines(&fake).contains(&format!(
+                r#"{{"event":"facts-unread","stream":"github:{UPSTREAM}","reason":"unread-repository-listing","count":null,"retryable":false}}"#
+            )),
+            "{label}: {:?}",
+            logged_lines(&fake)
+        );
+        assert_eq!(
+            watch_file(&first)?.pointer("/items/github:example-upstream~1tasks"),
+            Some(&json!([5])),
+            "{label}"
+        );
+        assert!(cursor_of(&outcome, &stream_id(&installed()))?.is_some());
+    }
+    Ok(())
+}
+
+/// The content net applies to a public repository as to an installed one: one whose id the
+/// deployment excludes is withheld, and nothing of it is read.
+#[test]
+fn a_public_repository_the_deployment_excludes_by_id_is_withheld() -> Result<()> {
+    let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
+    quiet(&fake, &installed());
+    let config = parse_config(&json!({
+        "installations": [1],
+        "public_repositories": [UPSTREAM],
+        "exclude_repository_ids": [2002],
+    }))?;
+    crate::source::content_net::tests::take_logged();
+    let outcome = run(&fake, &both()?, &config)?;
+
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    assert!(!outcome.streams.contains_key(&stream_id(&upstream())));
+    assert!(fake
+        .get_log
+        .borrow()
+        .iter()
+        .all(|url| !url.contains(UPSTREAM)));
+    assert_eq!(
+        crate::source::content_net::tests::take_logged(),
+        [format!(
+            r#"{{"event":"withheld","reason":"private-repository-id","pointer":"{}"}}"#,
+            stream_id(&upstream())
+        )]
+    );
+    Ok(())
+}
