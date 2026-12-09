@@ -370,6 +370,7 @@ fn a_missing_scope_answer_names_the_scopes_and_the_login() -> Result<()> {
     for named in [
         "im:read and mpim:read",
         "groups:read",
+        "ctx slack manifest",
         "ctx slack login",
         "missing_scope",
     ] {
@@ -377,7 +378,7 @@ fn a_missing_scope_answer_names_the_scopes_and_the_login() -> Result<()> {
     }
     assert_eq!(
         error,
-        "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app (slack/app-manifest.yaml) and run ctx slack login: slack conversations.list: \"missing_scope\""
+        "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app to the manifest ctx slack manifest prints and run ctx slack login: slack conversations.list: \"missing_scope\""
     );
     Ok(())
 }

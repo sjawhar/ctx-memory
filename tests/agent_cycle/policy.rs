@@ -217,6 +217,7 @@ fn the_shell_admits_only_the_ctx_subcommands_the_cycle_needs() -> Result<()> {
         "ctx source run slack",
         "ctx serve",
         "ctx slack login",
+        "ctx slack manifest",
     ] {
         let words: Vec<&str> = probe.split_whitespace().skip(1).collect();
         let (cli, _) = parse_filled(&words)?;

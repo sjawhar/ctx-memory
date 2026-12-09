@@ -213,7 +213,7 @@ pub enum Command {
         #[command(subcommand)]
         command: RecordCommand,
     },
-    /// Sign in to Slack and save the credential for the fetch job.
+    /// Sign in to Slack for the fetch job, or print the manifest of the app it signs in with.
     Slack {
         #[command(subcommand)]
         command: SlackCommand,
@@ -308,8 +308,13 @@ pub struct EligibleArgs {
 
 #[derive(Subcommand)]
 pub enum SlackCommand {
-    /// Sign in through the browser and save the Slack credential.
+    /// Sign in through the browser and save the Slack credential. It asks for the user scopes
+    /// the tree's Slack sources read with: the five channel scopes, and the four direct-message
+    /// scopes only when a Slack source sets `direct_messages = true`.
     Login,
+    /// Print the manifest the ctx-memory Slack app must have for this tree: the user scopes
+    /// `ctx slack login` asks for here. Paste it on the app's App Manifest page.
+    Manifest,
 }
 
 #[derive(Subcommand)]
@@ -472,6 +477,9 @@ impl Command {
             Self::Slack {
                 command: SlackCommand::Login,
             } => "slack login".to_owned(),
+            Self::Slack {
+                command: SlackCommand::Manifest,
+            } => "slack manifest".to_owned(),
             Self::Lease {
                 command: LeaseCommand::Run { .. },
             } => "lease run".to_owned(),
@@ -778,12 +786,14 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return run_external(arguments, &environment).map(|never| match never {});
     }
 
-    // `slack login` signs in and saves the credential; it loads no tree and reaches no server.
-    if let Command::Slack {
-        command: SlackCommand::Login,
-    } = &cli.command
-    {
-        return slack_login::run(sink, cli.json);
+    // `slack login` and `slack manifest` read the tree's `ctx.toml` for the scopes its Slack
+    // sources read with, and no record; they reach no server.
+    if let Command::Slack { command } = &cli.command {
+        let config = slack_login::tree_config(cli.memory.as_deref())?;
+        return match command {
+            SlackCommand::Login => slack_login::run(sink, cli.json, &config),
+            SlackCommand::Manifest => slack_login::manifest(sink, cli.json, &config),
+        };
     }
 
     // `lease run` takes a lease and runs a program; it loads no tree and reaches no server.
@@ -959,7 +969,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
              server in the user config"
         )),
         Command::Slack { .. } => Err(anyhow!(
-            "slack login is dispatched before the tree commands"
+            "slack commands are dispatched before the tree commands"
         )),
         Command::Lease { .. } => Err(anyhow!("lease run is dispatched before the tree commands")),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),

@@ -95,27 +95,129 @@ fn url_pairs(body: &str) -> Vec<(String, String)> {
         .map_or_default(|url| url.query_pairs().into_owned().collect())
 }
 
-#[test]
-fn authorize_url_asks_for_the_apps_user_scopes_and_no_bot_scope() -> Result<()> {
-    let url = authorize_url(CLIENT_ID, "STATE")?;
+/// The five scopes of a sign-in for a tree that reads no direct messages, as `user_scope`
+/// carries them: public and private channel listing and history, and user names.
+const FIVE_SCOPES: &str = "channels:history,channels:read,groups:history,groups:read,users:read";
+/// The nine scopes of a sign-in for a tree that reads direct messages: the five, then direct
+/// and group direct message history and listing.
+const NINE_SCOPES: &str = "channels:history,channels:read,groups:history,groups:read,users:read,im:history,im:read,mpim:history,mpim:read";
+
+/// A tree whose one Slack source leaves `direct_messages` unset.
+const UNSET: &str = r#"
+    version = 1
+    id = "example"
+
+    [[sources]]
+    id = "slack"
+    kind = "slack"
+    workspace = "example"
+"#;
+
+/// A tree whose one Slack source sets `direct_messages = true`.
+const ON: &str = r#"
+    version = 1
+    id = "example"
+
+    [[sources]]
+    id = "slack"
+    kind = "slack"
+    workspace = "example"
+    direct_messages = true
+"#;
+
+/// A tree's configuration, as its `ctx.toml` would hold `text`.
+fn tree(text: &str) -> Result<TreeConfig> {
+    toml::from_str(text).context("parsing the test tree's ctx.toml")
+}
+
+/// The query of the authorize URL `ctx slack login` sends the browser to for the tree
+/// `ctx_toml` configures, once the URL is checked to be Slack's OAuth v2 page.
+fn authorize_pairs(ctx_toml: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let direct_messages = tree_reads_direct_messages(&tree(ctx_toml)?)?;
+    let url = authorize_url(CLIENT_ID, "STATE", direct_messages)?;
     let parsed = reqwest::Url::parse(&url).context("parsing the authorize URL")?;
     assert_eq!(parsed.scheme(), "https");
     assert_eq!(parsed.host_str(), Some("slack.com"));
     assert_eq!(parsed.path(), "/oauth/v2/authorize");
-    let pairs: std::collections::BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
-    assert_eq!(
-        pairs,
-        std::collections::BTreeMap::from([
-            ("client_id".to_owned(), CLIENT_ID.to_owned()),
-            (
-                "user_scope".to_owned(),
-                "channels:history,channels:read,groups:history,groups:read,users:read,im:history,im:read,mpim:history,mpim:read".to_owned()
-            ),
-            ("redirect_uri".to_owned(), SLACK_REDIRECT_URI.to_owned()),
-            ("state".to_owned(), "STATE".to_owned()),
-        ]),
-        "no `scope` (a bot scope), and nothing of the Claude Code app's flow"
+    Ok(parsed.query_pairs().into_owned().collect())
+}
+
+/// The whole query of an authorize URL that asks for `user_scope`: the client id, the
+/// registered redirect and the state, and no `scope`, which would ask for a bot scope.
+fn asking_for(user_scope: &str) -> std::collections::BTreeMap<String, String> {
+    std::collections::BTreeMap::from([
+        ("client_id".to_owned(), CLIENT_ID.to_owned()),
+        ("user_scope".to_owned(), user_scope.to_owned()),
+        ("redirect_uri".to_owned(), SLACK_REDIRECT_URI.to_owned()),
+        ("state".to_owned(), "STATE".to_owned()),
+    ])
+}
+
+/// A tree that reads no direct messages signs in with the five channel scopes and no other:
+/// a tree with no Slack source, a Slack source that leaves `direct_messages` unset or sets it
+/// false, and a source of another kind whose own `direct_messages` is no Slack setting.
+#[test]
+fn a_tree_without_direct_messages_signs_in_with_the_five_channel_scopes() -> Result<()> {
+    let no_slack = "version = 1\n";
+    let off = format!("{UNSET}    direct_messages = false\n");
+    let other_kind = format!(
+        "{UNSET}\n    [[sources]]\n    id = \"chat\"\n    kind = \"chat\"\n    scheme = \"chat\"\n    direct_messages = true\n"
     );
+    for ctx_toml in [no_slack, UNSET, &off, &other_kind] {
+        assert_eq!(
+            authorize_pairs(ctx_toml)?,
+            asking_for(FIVE_SCOPES),
+            "the tree:\n{ctx_toml}"
+        );
+    }
+    Ok(())
+}
+
+/// A Slack source that sets `direct_messages = true` signs in with the nine scopes, alone, or
+/// beside one that leaves it unset whichever of the two comes first: the five, then
+/// `im:history`, `im:read`, `mpim:history` and `mpim:read`, since every Slack source of a tree
+/// reads with the one `slack` credential.
+#[test]
+fn a_tree_with_direct_messages_signs_in_with_the_nine_scopes() -> Result<()> {
+    let other = "\n    [[sources]]\n    id = \"slack-other\"\n    kind = \"slack\"\n    scheme = \"slack-other\"\n    workspace = \"other\"\n";
+    let on_then_unset = format!("{ON}{other}");
+    let unset_then_on = format!("{UNSET}{other}    direct_messages = true\n");
+    for ctx_toml in [ON, &on_then_unset, &unset_then_on] {
+        assert_eq!(
+            authorize_pairs(ctx_toml)?,
+            asking_for(NINE_SCOPES),
+            "the tree:\n{ctx_toml}"
+        );
+    }
+    Ok(())
+}
+
+/// The login parses each Slack source's settings as the fetch's parser does, so a setting that
+/// parser refuses fails the sign-in, naming the source, rather than choosing its scopes; a
+/// source that already asks for the nine does not excuse a later one.
+#[test]
+fn a_slack_setting_the_fetch_parser_refuses_fails_the_sign_in() -> Result<()> {
+    let refused = |id: &str| {
+        format!("\n    [[sources]]\n    id = \"{id}\"\n    kind = \"slack\"\n    scheme = \"{id}\"\n    workspace = \"other\"\n    direct_messages = \"yes\"\n")
+    };
+    for (ctx_toml, source) in [
+        (
+            format!("{UNSET}    direct_messages = \"yes\"\n"),
+            "source slack:",
+        ),
+        (
+            format!("{ON}{}", refused("slack-other")),
+            "source slack-other:",
+        ),
+    ] {
+        let error = tree_reads_direct_messages(&tree(&ctx_toml)?)
+            .err()
+            .map_or_default(|error| format!("{error:#}"));
+        assert!(
+            error.contains(source) && error.contains("parsing Slack source configuration"),
+            "unexpected error for the tree:\n{ctx_toml}\n{error}"
+        );
+    }
     Ok(())
 }
 
@@ -152,41 +254,69 @@ fn parse_callback_reports_a_slack_error() {
     assert!(error.contains("access_denied"), "unexpected error: {error}");
 }
 
-/// The manifest the app is created from registers exactly what the login asks for, and has
-/// token rotation on. Slack's manifest reference limits the name to 35 characters and the
-/// description to 140 (<https://docs.slack.dev/reference/app-manifest>, "Display").
+/// The manifest the app is updated from (`ctx slack manifest`) registers exactly the scopes the
+/// login asks for, in the same order, for a tree without direct messages and for one with
+/// them, and has token rotation on. Slack's manifest reference limits the name to 35 characters
+/// and the description to 140 (<https://docs.slack.dev/reference/app-manifest>, "Display").
 #[test]
 fn the_manifest_registers_what_the_login_asks_for() -> Result<()> {
-    let manifest: Value = serde_saphyr::from_str(include_str!("../../slack/app-manifest.yaml"))
+    for (ctx_toml, scopes, description) in [
+        (
+            UNSET,
+            FIVE_SCOPES,
+            "Reads the Slack channels you are in for the ctx-memory fetch job. It never posts.",
+        ),
+        (
+            ON,
+            NINE_SCOPES,
+            "Reads the Slack channels, direct messages and group direct messages you are in for the ctx-memory fetch job. It never posts.",
+        ),
+    ] {
+        let requested = authorize_pairs(ctx_toml)?
+            .remove("user_scope")
+            .context("the authorize URL asks for user scopes")?;
+        assert_eq!(requested, scopes, "the tree:\n{ctx_toml}");
+        assert!(
+            description.chars().count() <= 140,
+            "the description is {} characters",
+            description.chars().count()
+        );
+        let manifest = app_manifest(tree_reads_direct_messages(&tree(ctx_toml)?)?)?;
+        assert_eq!(
+            manifest,
+            json!({
+                "display_information": {
+                    "name": "ctx-memory",
+                    "description": description,
+                },
+                "oauth_config": {
+                    "redirect_urls": [SLACK_REDIRECT_URI],
+                    "scopes": { "user": requested.split(',').collect::<Vec<_>>() },
+                },
+                "settings": {
+                    "org_deploy_enabled": false,
+                    "socket_mode_enabled": false,
+                    "token_rotation_enabled": true,
+                },
+            }),
+            "no bot user, no bot scope, no events, no interactivity, rotation on, and the scopes the login asks for, for the tree:\n{ctx_toml}"
+        );
+    }
+    Ok(())
+}
+
+/// `slack/app-manifest.yaml`, which a new app is created from and which links point at, is the
+/// manifest of a tree that reads no direct messages: the five channel scopes the login asks for
+/// while `direct_messages` is unset, so pasting it leaves an app at those five.
+#[test]
+fn the_checked_in_manifest_is_that_of_a_tree_without_direct_messages() -> Result<()> {
+    let file: Value = serde_saphyr::from_str(include_str!("../../slack/app-manifest.yaml"))
         .context("parsing slack/app-manifest.yaml")?;
-    let description = manifest
-        .pointer("/display_information/description")
-        .and_then(Value::as_str)
-        .context("the manifest has a description")?;
-    assert!(
-        !description.is_empty() && description.chars().count() <= 140,
-        "the description is {} characters",
-        description.chars().count()
-    );
     assert_eq!(
-        manifest,
-        json!({
-            "display_information": {
-                "name": "ctx-memory",
-                "description": description,
-            },
-            "oauth_config": {
-                "redirect_urls": [SLACK_REDIRECT_URI],
-                "scopes": { "user": SLACK_SCOPES },
-            },
-            "settings": {
-                "org_deploy_enabled": false,
-                "socket_mode_enabled": false,
-                "token_rotation_enabled": true,
-            },
-        }),
-        "no bot user, no bot scope, no events, no interactivity, and rotation on"
+        file.pointer("/oauth_config/scopes/user"),
+        Some(&json!(FIVE_SCOPES.split(',').collect::<Vec<_>>()))
     );
+    assert_eq!(file, app_manifest(false)?);
     Ok(())
 }
 
