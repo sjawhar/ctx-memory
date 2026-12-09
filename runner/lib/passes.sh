@@ -148,12 +148,12 @@ EOF
 # sessions wrote. So a change is judged by its stamp, the server's `by`, `<caller> (<session>)`,
 # the newest stamp of the marker when the marker changed, and of the page when the page changed
 # (a marker moved by an advance takes its page with it): a change stamped with a session of this
-# pass's execution (contract.jq's session_name: the runner's own name, a chunk or its fresh
-# session) is the pass's own, and fails it; a change with no stamp, or one that names no session,
-# cannot be told from the pass's own, and fails it as well; a change stamped with any other
-# session is another run's, logged on one line, and the marker as it is now is what the next
-# round is checked against. A read that fails stops the job with its own status, and an answer
-# that is not JSON with status 1.
+# pass's execution (contract.jq's session_name: the runner's own name, a chunk, its fresh session
+# or one of its two halves, `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`) is the pass's own, and fails
+# it; a change with no stamp, or one that names no session, cannot be told from the pass's own,
+# and fails it as well; a change stamped with any other session is another run's, logged on one
+# line, and the marker as it is now is what the next round is checked against. A read that fails
+# stops the job with its own status, and an answer that is not JSON with status 1.
 pass_marker_moved=
 check_pass_marker() {
 	pass_marker_moved=

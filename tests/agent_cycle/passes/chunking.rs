@@ -108,7 +108,9 @@ fn chunk_records_fills_chunks_with_whole_groups_in_key_order() -> Result<()> {
 /// Two records that cite one thread are one group, also when one of them cites a smaller thread
 /// as well: A cites `echo:A` and `echo:Z`, B only `echo:Z`, and 25 records of threads between
 /// those keys would part them in chunks of 25 if each record went with its smallest key alone.
-/// They share a chunk, so the revisit pass can compare them.
+/// They share a chunk, so the revisit pass can compare them. A record that cites the threads of
+/// two groups already formed joins them: with `a` on `k:a` and `c` on `k:z` listed first, `b` on
+/// both makes the three one group, the first chunk.
 #[test]
 fn chunk_records_groups_records_that_share_any_thread() -> Result<()> {
     let fillers: Vec<Value> = (0..25)
@@ -145,6 +147,24 @@ fn chunk_records_groups_records_that_share_any_thread() -> Result<()> {
     ensure!(
         chunks.iter().map(Vec::len).sum::<usize>() == 27,
         "the chunks do not hold each record once: {chunks:?}"
+    );
+
+    let mut bridged = vec![
+        open_record("questions/a.md", &["k:a"]),
+        open_record("questions/c.md", &["k:z"]),
+        open_record("questions/b.md", &["k:a", "k:z"]),
+    ];
+    bridged
+        .extend((0..6).map(|n| open_record(&format!("questions/f{n}.md"), &[&format!("k:m{n}")])));
+    let chunks = chunk_paths(&chunks_of(&bridged, 3, 0)?)?;
+    ensure!(
+        chunks.first()
+            == Some(&vec![
+                "questions/a.md".to_owned(),
+                "questions/b.md".to_owned(),
+                "questions/c.md".to_owned(),
+            ]),
+        "b, which cites the threads of a and of c, did not join them in one chunk: {chunks:?}"
     );
     Ok(())
 }

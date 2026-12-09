@@ -264,7 +264,8 @@ fn a_half_chunk_that_does_not_finish_fails_the_pass() -> Result<()> {
         ensure!(
             verdict.status.code() == Some(1)
                 && verdict.starts == names(&["c1", "c1a", "c1b"])
-                && verdict.lines_saying("waiting-on: chunk 1 failed").len() == 1,
+                && verdict.lines_saying("waiting-on: chunk 1 failed").len() == 1
+                && verdict.lines_saying("chunk 1 complete").is_empty(),
             "{what}, yet the pass exited {} after {:?}: {}{}",
             verdict.status,
             verdict.starts,

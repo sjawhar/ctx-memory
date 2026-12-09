@@ -73,36 +73,67 @@ fn only_a_pass_that_uses_context_reads_each_records_context() -> Result<()> {
     Ok(())
 }
 
-/// A chunk's context past its bound loses the items of its largest entries first, one entry at a
-/// time, until it fits: the other entries keep theirs and stay usable, and the job log says which
-/// stage it took in one line naming the chunk.
+/// The most bytes a chunk's context file holds (`PASS_CONTEXT_BYTES` in `runner/lib/passes.sh`).
+const PASS_CONTEXT_BYTES: usize = 196_608;
+
+/// A chunk's context is held under its bound of 196,608 bytes. One that comes to a byte less is
+/// written as it is, and no line says anything of it. One of exactly the bound loses the items of
+/// its largest entries first, one entry at a time, until it fits: the other entries keep theirs
+/// and stay usable, and the job log says which stage it took in one line naming the chunk.
 #[test]
 fn a_chunks_context_past_its_bound_keeps_the_entries_that_fit_and_says_so() -> Result<()> {
-    let rig = PassRig::new("pass-context-bound", "revisit", &separate_records(2))?;
     let small = json!({"ref": "EX-2", "title": "Example item", "status": "done", "links": []});
-    rig.context_answers(&json!({
-        "questions/q1.md": {"subjects": ["EX-1"], "items": [{"ref": "EX-1", "title": "x".repeat(200_000), "status": "open", "links": []}]},
-        "questions/q2.md": {"subjects": ["EX-2"], "items": [small]},
-    }))?;
-    let verdict = rig.run("revisit", Some(2))?;
-    ensure_succeeded(&verdict, "the revisit chunk ended with its report")?;
-    let context = rig.session_file(&format!("{EXECUTION}.c1.context.json"))?;
-    ensure!(
-        context
-            == json!({"records": [
-                {"path": "questions/q1.md", "subjects": ["EX-1"], "items": [], "unavailable": "context items exceeded the file limit"},
-                {"path": "questions/q2.md", "subjects": ["EX-2"], "items": [small]},
-            ]}),
-        "the bound did not leave out only the largest entry's items: {}",
-        at(&context, "/records/1")
-    );
-    ensure!(
-        verdict.lines_saying("context over its bound")
-            == ["run-cycle: revisit: chunk 1 context over its bound: items left out of 1 of 2 entries"],
-        "the bound is not said in one line naming the chunk: {}{}",
-        verdict.stdout,
-        verdict.stderr
-    );
+    let large = |title: &str| json!({"ref": "EX-1", "title": title, "status": "open", "links": []});
+    let context_of = |title: &str| {
+        json!({"records": [
+            {"path": "questions/q1.md", "subjects": ["EX-1"], "items": [large(title)]},
+            {"path": "questions/q2.md", "subjects": ["EX-2"], "items": [small]},
+        ]})
+    };
+    let bare = context_of("").to_string().len();
+    for bytes in [PASS_CONTEXT_BYTES - 1, PASS_CONTEXT_BYTES] {
+        let title = "x".repeat(bytes - bare);
+        let written = context_of(&title);
+        ensure!(
+            written.to_string().len() == bytes,
+            "the context is {} bytes, not {bytes}, so this test checks nothing",
+            written.to_string().len()
+        );
+        let rig = PassRig::new("pass-context-bound", "revisit", &separate_records(2))?;
+        rig.context_answers(&json!({
+            "questions/q1.md": {"subjects": ["EX-1"], "items": [large(&title)]},
+            "questions/q2.md": {"subjects": ["EX-2"], "items": [small]},
+        }))?;
+        let verdict = rig.run("revisit", Some(2))?;
+        ensure_succeeded(&verdict, "the revisit chunk ended with its report")?;
+        let context = rig.session_file(&format!("{EXECUTION}.c1.context.json"))?;
+        let said = verdict.lines_saying("context over its bound");
+        if bytes < PASS_CONTEXT_BYTES {
+            ensure!(
+                context == written && said.is_empty(),
+                "a context of {bytes} bytes, within the bound, was changed or said to be over it: \
+                 {said:?} {}",
+                at(&context, "/records/0/unavailable")
+            );
+            continue;
+        }
+        ensure!(
+            context
+                == json!({"records": [
+                    {"path": "questions/q1.md", "subjects": ["EX-1"], "items": [], "unavailable": "context items exceeded the file limit"},
+                    {"path": "questions/q2.md", "subjects": ["EX-2"], "items": [small]},
+                ]}),
+            "the bound did not leave out only the largest entry's items of a context of {bytes} \
+             bytes: {}",
+            at(&context, "/records/1")
+        );
+        ensure!(
+            said == ["run-cycle: revisit: chunk 1 context over its bound: items left out of 1 of 2 entries"],
+            "the bound is not said in one line naming the chunk: {}{}",
+            verdict.stdout,
+            verdict.stderr
+        );
+    }
     Ok(())
 }
 
