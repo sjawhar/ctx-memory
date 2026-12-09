@@ -169,18 +169,41 @@ impl SlackAuth for Token {
     }
 }
 
-/// A fetch says in one line what it cost Slack: for each method, the calls it sent, retries
-/// included, and how many Slack answered with a rate limit. It is the line that tells which
-/// method a slow run spent its time on.
-#[test]
-fn a_fetch_logs_its_calls_and_rate_limits_per_method() -> Result<()> {
-    let server = FakeHttp::start()?;
+/// What a fetch of the one channel `server` lists logged, for a window ending at 18:00.
+fn logged_by_fetch(server: &FakeHttp) -> Result<Vec<String>> {
     server.json(
         "/conversations.list",
         200,
         r#"{"ok":true,"channels":[{"id":"C0EXAMPLE01","is_private":false,"is_member":true}]}"#,
     )?;
     server.json("/conversations.info", 200, CHANNEL_INFO)?;
+    let root = scratch("calls-line")?;
+    let request = fetch_request(
+        &root,
+        at("2026-10-25T18:00:00Z")?,
+        vec!["C0EXAMPLE01".to_owned()],
+        Vec::new(),
+    );
+    let config = parse_config(&request.config)?;
+    take_logged();
+    let fetched = run_fetch(
+        &request,
+        &config,
+        Some(&server.url("")),
+        &Token,
+        &mut |_| Ok(()),
+    );
+    std::fs::remove_dir_all(&root)?;
+    fetched?;
+    Ok(take_logged())
+}
+
+/// A fetch says in one line what it cost Slack: for each method, the calls it sent, retries
+/// included, and how many Slack answered with a rate limit. It is the line that tells which
+/// method a slow run spent its time on.
+#[test]
+fn a_fetch_logs_its_calls_and_rate_limits_per_method() -> Result<()> {
+    let server = FakeHttp::start()?;
     server.json_with_headers(
         "/conversations.history",
         429,
@@ -192,29 +215,48 @@ fn a_fetch_logs_its_calls_and_rate_limits_per_method() -> Result<()> {
         200,
         r#"{"ok":true,"messages":[]}"#,
     )?;
-    let root = scratch("calls-line")?;
-    let request = fetch_request(
-        &root,
-        at("2026-10-25T18:00:00Z")?,
-        vec!["C0EXAMPLE01".to_owned()],
-        Vec::new(),
-    );
-    let config = parse_config(&request.config)?;
-    take_logged();
-
-    let fetched = run_fetch(
-        &request,
-        &config,
-        Some(&server.url("")),
-        &Token,
-        &mut |_| Ok(()),
-    );
-    std::fs::remove_dir_all(&root)?;
-    fetched?;
 
     assert_eq!(
-        take_logged(),
-        ["ctx fetch: source slack: calls conversations.history 2, 429s 1; conversations.info 1, 429s 0; conversations.list 1, 429s 0"]
+        logged_by_fetch(&server)?,
+        ["ctx fetch: source slack: calls conversations.history 2, 429s 1; conversations.info 1, 429s 0; conversations.list 1, 429s 0; threads with a reply newer than latest_reply 0"]
+    );
+    Ok(())
+}
+
+/// A thread is read only when the history's `latest_reply` says it has a reply since the
+/// cursor, so a `latest_reply` that lagged a reply would lose it. Each thread that is read
+/// checks it: the line counts the threads whose newest reply was newer than the `latest_reply`
+/// the history showed, which should stay 0.
+#[test]
+fn a_fetch_counts_the_threads_whose_newest_reply_is_newer_than_latest_reply() -> Result<()> {
+    let end = at("2026-10-25T18:00:00Z")?;
+    let parent = slack_ts(end - Duration::minutes(10));
+    let shown = slack_ts(end - Duration::minutes(5));
+    let newer = slack_ts(end - Duration::minutes(2));
+    let server = FakeHttp::start()?;
+    server.json(
+        "/conversations.history",
+        200,
+        &json!({"ok": true, "messages": [{
+            "ts": parent, "thread_ts": parent, "reply_count": 1, "latest_reply": shown,
+            "text": "alert",
+        }]})
+        .to_string(),
+    )?;
+    server.json(
+        "/conversations.replies",
+        200,
+        &json!({"ok": true, "messages": [
+            {"ts": parent, "thread_ts": parent, "text": "alert"},
+            {"ts": shown, "thread_ts": parent, "text": "seen"},
+            {"ts": newer, "thread_ts": parent, "text": "not in latest_reply"},
+        ]})
+        .to_string(),
+    )?;
+
+    assert_eq!(
+        logged_by_fetch(&server)?,
+        ["ctx fetch: source slack: calls conversations.history 1, 429s 0; conversations.info 1, 429s 0; conversations.list 1, 429s 0; conversations.replies 1, 429s 0; threads with a reply newer than latest_reply 1"]
     );
     Ok(())
 }
