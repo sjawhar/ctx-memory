@@ -238,6 +238,12 @@ loopback port 8181; the S1 control uses 8182. Without a lease bucket the servers
 caller. With a bucket they use the named principal and matching audience; every runner gets
 that trial bucket. An inherited lease bucket is never reused.
 
+At trial start the servers for A, B and C use a trial-owned data root: its marker and page
+are copies of the share's `marker.json` and `marker-page.json`, when present, and its windows
+link to the read-only share. Production can move its marker while the trial runs without making
+the trial's session guard fail. W already uses its own data root and marker, starting with no
+marker, so its runner can advance that marker independently.
+
 Every runner's data directory is inside the trial's scratch directory under `TMPDIR`, which the
 trial makes root's and 0755, and it sets umask 022 for the rest: the session's user reads what
 the runner checks there and writes nothing. Each server builds its own index of the whole share,

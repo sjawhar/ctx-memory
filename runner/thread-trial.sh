@@ -107,6 +107,16 @@ stopped() {
 }
 trap 'cleanup' EXIT
 trap 'stopped' HUP INT TERM
+# The servers must not read the live share's marker or page: production can advance either while
+# a trial worker runs, which the runner's marker guard would otherwise attribute to that session.
+# Keep private copies for the whole trial; the windows themselves remain on the read-only share.
+share="$data"
+data="$scratch/trial-data"
+mkdir -p "$data"
+ln -s "$share/windows" "$data/windows"
+for file in marker.json marker-page.json sources.json; do
+    [ ! -f "$share/$file" ] || cp "$share/$file" "$data/$file"
+done
 unset CTX_SERVER CTX_SERVER_AUDIENCE CTX_MEMORY CTX_MEMORY_REMOTE CTX_LEASE_BUCKET
 [ -z "$bucket" ] || export CTX_LEASE_BUCKET="$bucket"
 
