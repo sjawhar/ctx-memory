@@ -44,6 +44,7 @@ if [ -n "${CTX_SERVER_AUDIENCE-}" ]; then CTX_SERVER_AUDIENCE="$(moved "$CTX_SER
 if [ "${1-}" = serve ]; then
     case "$*" in *8182*) slot=8182 ;; *) slot=8181 ;; esac
     printf '%s\n' "$CTX_MEMORY_REMOTE" > "@ROOT@/server-$slot"
+    printf '%s\n' "$CTX_DATA_DIR" > "@ROOT@/server-data-$slot"
 fi
 for arg do shift; set -- "$@" "$(moved "$arg")"; done
 if [ "${1-}" = serve ]; then exec '@CTX@' "$@"; fi
@@ -70,6 +71,30 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
     git -C "$clone" push -q origin main
     ctx marker advance 20261127T020000Z-0000 > /dev/null
     exit 0
+fi
+if [ -f '@ROOT@/window-probe' ]; then
+    if [ "$CTX_EXECUTION" = trial-A ]; then
+        ctx thread --json echo:C0EXAMPLE01/old | jq -r '.data.threads[0].stored_messages' > '@ROOT@/count-before'
+        cp -R '@ROOT@/staged-window' '@ROOT@/data/windows/20261127T040000Z-0000'
+    fi
+    ctx thread --json echo:C0EXAMPLE01/old | jq -r '.data.threads[0].stored_messages' > "@ROOT@/count-$CTX_EXECUTION"
+fi
+if [ -f '@ROOT@/marker-probe' ]; then
+    ctx marker show --json | jq -cS '.data' > "@ROOT@/observed-$CTX_EXECUTION"
+fi
+if [ "$CTX_EXECUTION" = trial-A ] && [ -f '@ROOT@/marker-probe' ]; then
+    # Exercise the exact runner guard around an in-flight stand-in session.
+    . '@LEDGER@'
+    status=0 pass=
+    read_marker_before
+    case "$(cat '@ROOT@/marker-probe')" in
+      share-marker) cp '@ROOT@/changed-marker' '@ROOT@/data/marker.json' ;;
+      share-page) cp '@ROOT@/changed-page' '@ROOT@/data/marker-page.json' ;;
+      session-marker) cp '@ROOT@/changed-marker' "$(cat '@ROOT@/server-data-8181')/marker.json" ;;
+    esac
+    check_session_marker 'after the session'
+    printf '%s\n' "$status" > '@ROOT@/guard-status'
+    [ "$status" -eq 0 ] || exit "$status"
 fi
 clone="@ROOT@/work-$CTX_EXECUTION"
 git clone -q "$(cat '@ROOT@/server-8181')" "$clone"
@@ -226,7 +251,12 @@ impl Trial {
             .replace("@MAIN@", &main.local_addr()?.port().to_string())
             .replace("@WINDOWS@", &windows.local_addr()?.port().to_string());
         drop((main, windows));
-        let runner = RUNNER.replace("@ROOT@", &root.display().to_string());
+        let runner = RUNNER
+            .replace("@ROOT@", &root.display().to_string())
+            .replace(
+                "@LEDGER@",
+                &repo().join("runner/lib/ledger.sh").display().to_string(),
+            );
         write_executable(&root.join("bin/ctx"), &ctx)?;
         write_executable(&root.join("s1/bin/ctx"), &ctx)?;
         write_executable(&root.join("bin/run-cycle.sh"), &runner)?;
@@ -342,6 +372,191 @@ impl Drop for Trial {
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
 
+/// A window published after startup contains another message in an existing thread. All three
+/// servers must see the two original messages, not the new one; the first count is the control
+/// proving that the window present at startup is visible.
+#[test]
+fn trial_freezes_the_window_set_for_all_replays() -> Result<()> {
+    let trial = Trial::new()?;
+    stage_later_window(&trial)?;
+    std::fs::write(trial.root.join("window-probe"), "")?;
+    let out = trial.run()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = std::fs::read_to_string(trial.root.join("count-before"))?;
+    ensure!(
+        before.trim() == "2",
+        "the original windows were not visible: {before}"
+    );
+    for run in ["A", "B", "C"] {
+        let count = std::fs::read_to_string(trial.root.join(format!("count-trial-{run}")))?;
+        ensure!(
+            count == before,
+            "run {run} saw the later window: before {before:?}, after {count:?}"
+        );
+    }
+    let projection: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(trial.root.join("out/projection.json"))?)?;
+    ensure!(
+        projection.pointer("/per_day/2026-11-27/new_messages") == Some(&json!(3)),
+        "the projection counted the later window: {projection}"
+    );
+    Ok(())
+}
+
+/// A production marker advance in a run must not change the backlog projection, and the
+/// projection identifies the time at which the snapshot was taken.
+#[test]
+fn trial_projects_the_backlog_from_its_start_snapshot() -> Result<()> {
+    let trial = Trial::new()?;
+    std::fs::write(trial.root.join("marker-probe"), "share-marker")?;
+    std::fs::write(
+        trial.root.join("changed-marker"),
+        json!({
+            "version":1,"window":"20261127T030000Z-0000",
+            "advanced_at":"2026-11-27T03:30:00Z","by":"example-person"
+        })
+        .to_string(),
+    )?;
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let out = trial.run()?;
+    let after = chrono::Utc::now();
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let projection: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(trial.root.join("out/projection.json"))?)?;
+    ensure!(
+        projection.get("backlog_pairs") == Some(&json!(2)),
+        "the backlog changed with the share marker: {projection}"
+    );
+    let timestamp = projection
+        .get("snapshot_at")
+        .and_then(serde_json::Value::as_str)
+        .context("no snapshot_at in projection")?;
+    let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)?;
+    ensure!(
+        timestamp >= before && timestamp <= after,
+        "snapshot_at is not from this trial: {timestamp}"
+    );
+    Ok(())
+}
+
+fn stage_later_window(trial: &Trial) -> Result<()> {
+    let root = trial.root.join("staged-data");
+    let window = root.join("windows/20261127T040000Z-0000");
+    std::fs::create_dir_all(&window)?;
+    std::fs::write(
+        window.join("manifest.json"),
+        json!({
+            "version":1,"window":"20261127T040000Z-0000","generated_at":"2026-11-27T04:00:00Z",
+            "window_end":"2026-11-27T04:00:00Z","sources":{},"warnings":[],"exit_status":"ok"
+        })
+        .to_string(),
+    )?;
+    std::fs::write(window.join("rendered.md"), "# Later source\n")?;
+    std::fs::write(
+        window.join("records.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "source":"echo","record":{"pointer":"echo:C0EXAMPLE01/new","stream":"C0EXAMPLE01",
+                    "thread":"echo:C0EXAMPLE01","ts":"2026-11-27T03:00:00Z","text":"A later message"}
+            })
+        ),
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .arg("--memory")
+        .arg(trial.root.join("base"))
+        .args(["delta", "--window", "20261127T040000Z-0000", "--write"])
+        .env("CTX_DATA_DIR", &root)
+        .env("CTX_STATE_DIR", trial.root.join("staged-state"))
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_LEASE_BUCKET")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::rename(window, trial.root.join("staged-window"))?;
+    Ok(())
+}
+/// The real marker guard surrounds a session in run A. A production marker/page change must not
+/// affect its answer, while a session changing the server's own marker must still fail.
+#[test]
+fn trial_freezes_share_marker_and_page_but_guard_catches_session_changes() -> Result<()> {
+    for mode in ["session-marker", "share-page", "share-marker"] {
+        let trial = Trial::new()?;
+        std::fs::write(trial.root.join("marker-probe"), mode)?;
+        std::fs::write(
+            trial.root.join("data/marker-page.json"),
+            json!({
+                "version":1,"window":"20261127T020000Z-0000","worked":1,
+                "last":{"ts":"2026-11-27T00:00:00.1Z","pointer":"echo:C0EXAMPLE01/old"},
+                "recorded_at":"2026-11-27T01:30:00Z","by":"example-person"
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            trial.root.join("changed-marker"),
+            json!({
+                "version":1,"window":"20261127T020000Z-0000",
+                "advanced_at":"2026-11-27T02:30:00Z","by":"example-person"
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            trial.root.join("changed-page"),
+            json!({
+                "version":1,"window":"20261127T020000Z-0000","worked":1,
+                "last":{"ts":"2026-11-27T00:00:00.2Z","pointer":"echo:C0EXAMPLE01/reply"},
+                "recorded_at":"2026-11-27T02:30:00Z","by":"example-person"
+            })
+            .to_string(),
+        )?;
+        let out = trial.run()?;
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let status = std::fs::read_to_string(trial.root.join("guard-status"))?;
+        if mode == "session-marker" {
+            ensure!(
+                status.trim() == "1"
+                    && said.contains("the session moved the marker, which only the runner moves"),
+                "the session's own marker change escaped the guard: {said}"
+            );
+        } else {
+            ensure!(
+                status.trim() == "0",
+                "a share {mode} change failed the call: {said}"
+            );
+            let a = std::fs::read(trial.root.join("observed-trial-A"))?;
+            let initial: serde_json::Value = serde_json::from_slice(&a)?;
+            ensure!(
+                initial.pointer("/marker/window") == Some(&json!("20261127T010000Z-0000"))
+                    && initial.pointer("/page/last/pointer")
+                        == Some(&json!("echo:C0EXAMPLE01/old")),
+                "the trial did not capture the original marker and page: {initial}"
+            );
+            for run in ["B", "C"] {
+                ensure!(
+                    std::fs::read(trial.root.join(format!("observed-trial-{run}")))? == a,
+                    "run {run} did not read the marker and page frozen for run A: {said}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A thread with no message the eligibility rule keeps is replayed by no run: the ingest never
 /// sees it, so it would cost a worker session in each run and count in run A's cost per thread
 /// and run B's throughput for nothing. The trial names it once, `thread-trial: thread <key> has
@@ -391,7 +606,8 @@ fn thread_trial_keeps_one_store_of_the_whole_share_at_a_time() -> Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     ensure!(out.status.success(), "the trial failed: {said}");
-    let share = trial.root.join("data").canonicalize()?;
+    // Server A and B index the same full-share view, not W's smaller windows control.
+    let share = PathBuf::from(std::fs::read_to_string(trial.root.join("server-data-8181"))?.trim());
     let env = std::fs::read_to_string(trial.root.join("ctx-env"))?;
     let whole: HashSet<PathBuf> = env
         .lines()

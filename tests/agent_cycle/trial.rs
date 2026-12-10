@@ -244,7 +244,6 @@ mod driver {
             .arg("--out")
             .arg(self.root.join("out"))
             .env("TEST_ROOT", &self.root)
-            .env("TEST_SHARE", self.root.join("data").canonicalize()?)
             .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
             .env("TEST_COMMIT_C", if commit_c { "1" } else { "0" })
             .env(
@@ -307,7 +306,7 @@ serve)
  wait=90 previous=
  for arg in "$@"; do [ "$previous" != --index-wait ] || wait="$arg"; previous="$arg"; done
  build=0
- if [ "$CTX_DATA_DIR" = "$TEST_SHARE" ] && [ ! -e "$CTX_STATE_DIR/built" ]; then build="${TEST_BUILD_SECONDS:-0}"; fi
+ if [ "${CTX_DATA_DIR##*/}" = trial-data ] && [ ! -e "$CTX_STATE_DIR/built" ]; then build="${TEST_BUILD_SECONDS:-0}"; fi
  if [ "$wait" -lt "$build" ]; then sleep "$wait"; : > "$TEST_ROOT/index-building-$slot"; else sleep "$build"; fi
  echo "$CTX_MEMORY_REMOTE" > "$TEST_ROOT/server-$slot"
  echo "$$" > "$TEST_ROOT/server-$slot.pid"

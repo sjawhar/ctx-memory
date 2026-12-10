@@ -238,6 +238,14 @@ loopback port 8181; the S1 control uses 8182. Without a lease bucket the servers
 caller. With a bucket they use the named principal and matching audience; every runner gets
 that trial bucket. An inherited lease bucket is never reused.
 
+At trial start the servers for A, B and C use a trial-owned data root: its marker and page
+are copies of the share's `marker.json` and `marker-page.json`, when present; its window
+directories contain links to the files of the windows present at startup. New windows on the
+share do not reach the trial. Production can move its marker without making the trial's session
+guard fail. W uses its own data root and marker, starting with no marker, so its runner can
+advance that marker independently. The trial job leaves `CTX_EMBED_MODEL` unset, so its
+servers search by text.
+
 Every runner's data directory is inside the trial's scratch directory under `TMPDIR`, which the
 trial makes root's and 0755, and it sets umask 022 for the rest: the session's user reads what
 the runner checks there and writes nothing. Each server builds its own index of the whole share,
@@ -271,7 +279,8 @@ The output directory contains:
   threads), `cross_cost_per_thread` (run B's `cross_cost` over its threads: B runs with the
   ingest's settings, so this is what the ingest's cross-thread step adds to each thread), W's
   cycle/window counts and `second_run_commits`.
-- `projection.json`: per-day eligible-message and thread counts, backlog thread appearances
+- `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
+  per-day eligible-message and thread counts, backlog thread appearances at that snapshot
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
   daily cost (`cost_per_day`: that cost plus `cross_cost_per_thread`, for each thread of an
   average day), B's throughput,
