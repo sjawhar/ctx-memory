@@ -170,23 +170,38 @@ start_server ctx "$scratch/tree.git" A 8181 "$data" "$share_state"
 pid_main="$new_pid"
 export CTX_SERVER=http://127.0.0.1:8181
 [ -z "$bucket" ] || export CTX_SERVER_AUDIENCE=http://127.0.0.1:8181
-: >"$scratch/keys"
+# Each thread of the `ctx thread --json` answer on stdin or in $1, as `keep <key>` when the
+# eligibility rule keeps a stored message of it and `drop <key>` when it keeps none: the ingest
+# never sees a thread of no eligible message (a commit's, say), so no run replays one, and none
+# counts in a run's cost or throughput.
+classify_threads() {
+    jq -r '.data.threads[]
+        | if (.stored_messages|type) != "number" then error("no stored_messages for \(.thread_key)")
+          elif .stored_messages > 0 then "keep\t\(.thread_key)" else "drop\t\(.thread_key)" end' "$@"
+}
+: >"$scratch/thread-answers"
 while IFS= read -r pointer || [ -n "$pointer" ]; do
     [ -n "$pointer" ] || continue
-    ctx thread --json "$pointer" | jq -er '.data.threads[].thread_key' >>"$scratch/keys"
+    ctx thread --json "$pointer" | classify_threads >>"$scratch/thread-answers"
 done <"$threads"
 # Each record's threads as the tree has them at the base commit, which the last step compares run
 # B's citations with: read now, from server A, so the trial builds no other index of the share.
+# The answers are kept whole, threads of no eligible message too; a record whose threads all drop
+# adds none to the replay.
 : >"$scratch/record-threads.jsonl"
 if [ -n "$records" ]; then
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
         ctx thread --json --record "$record" >"$scratch/record-threads.json"
-        jq -er '.data.threads[].thread_key' "$scratch/record-threads.json" >>"$scratch/keys"
+        classify_threads "$scratch/record-threads.json" >>"$scratch/thread-answers"
         jq -c --arg record "$record" '{record:$record,answer:.}' "$scratch/record-threads.json" >>"$scratch/record-threads.jsonl"
     done <"$records"
 fi
-sort -u "$scratch/keys" >"$scratch/threads"
+awk -F '\t' '$1 == "keep" { print $2 }' "$scratch/thread-answers" | sort -u >"$scratch/threads"
+awk -F '\t' '$1 == "drop" { print $2 }' "$scratch/thread-answers" | sort -u | comm -23 - "$scratch/threads" |
+    while IFS= read -r key; do
+        printf 'thread-trial: thread %s has no eligible messages; not replayed\n' "$key"
+    done
 [ -s "$scratch/threads" ] || fail 'no trial threads were enumerated'
 # A replay call takes as many threads as its workers take in one round, and each call is a task
 # attempt of its run, numbered 0 to 99 (run-cycle.sh), so run A, one thread a session to each of

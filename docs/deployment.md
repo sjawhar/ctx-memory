@@ -206,7 +206,10 @@ thread-trial.sh --tree-remote <url> --data <data-dir> --threads <pointers.txt> \
 ```
 
 Each input file has one pointer or record path per line. The optional records file adds its
-cited threads to the replay. The optional C3 file selects the records for the windows-mode
+cited threads to the replay. A thread with no stored message the eligibility rule keeps (`ctx
+thread --json`'s `stored_messages` is 0), such as a commit's, is replayed by no run, since the
+ingest never sees it: the trial prints `thread-trial: thread <key> has no eligible messages; not
+replayed` once for each. The optional C3 file selects the records for the windows-mode
 negative control. That control runs first: the S1 release must have `bin/ctx`, `runner/` and
 `skills/` under `--windows-root` (default `/opt/ctx-memory-s1`) and its root-owned omp
 configuration under `/home/ctx-agent-s1`. A control record's citations are the pointers ctx
