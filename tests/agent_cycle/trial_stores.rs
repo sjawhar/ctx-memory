@@ -55,7 +55,8 @@ exit "$status"
 
 /// The runner the trial starts, standing in for run-cycle.sh and its sessions. Run W commits a
 /// record to the windows control's tree and moves its marker past the one window it was given;
-/// each replay commits both records and writes a session result for every thread it replays.
+/// each replay notes in `replayed` the threads it was given, one `<execution> <key>` a line,
+/// commits both records and writes a session result for every thread it replays.
 const RUNNER: &str = r#"#!/bin/sh
 set -eu
 if [ "$CTX_EXECUTION" = trial-W ]; then
@@ -81,6 +82,7 @@ done
 git -C "$clone" commit -qam "$CTX_EXECUTION"
 git -C "$clone" push -q origin main
 mkdir -p "$CTX_DATA_DIR/agent-sessions"
+while IFS= read -r key; do printf '%s %s\n' "$CTX_EXECUTION" "$key" >> '@ROOT@/replayed'; done < "$2"
 threads="$(jq -Rsc 'split("\n") | map(select(length > 0))' "$2")"
 jq -nc --argjson threads "$threads" --arg session "$CTX_EXECUTION.r1w1" \
     '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:1,started:100,ended:200,turns:2}' \
@@ -266,12 +268,111 @@ impl Trial {
             .output()
             .context("running thread-trial.sh")
     }
+
+    /// Adds to the tree a GitHub source with the eligibility rule on, as the graph's is, and a
+    /// record citing [`COMMIT`]; to the share, a window before the marker holding that commit,
+    /// which the rule drops, as it drops every commit; and the commit to the trial's threads and
+    /// the record to its records.
+    fn cite_a_commit(&self) -> Result<()> {
+        let (base, data) = (self.root.join("base"), self.root.join("data"));
+        std::fs::write(
+            base.join("ctx.toml"),
+            "version = 1\nid = \"trial\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\n\
+             scheme = \"echo\"\nstreams = [\"C0EXAMPLE01\", \"C0EXAMPLE02\"]\n[[sources]]\n\
+             id = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n\
+             agent_logins = [\"*-agent\"]\n",
+        )?;
+        std::fs::write(
+            base.join("decisions/commit.md"),
+            format!("---\ntype: question\nstatus: open\nsource: {COMMIT}\n---\n# Record\n"),
+        )?;
+        git(&base, &["add", "."])?;
+        git(&base, &["commit", "-qm", "cite a commit"])?;
+        let id = "20261126T000000Z-0000";
+        let window = data.join("windows").join(id);
+        std::fs::create_dir_all(&window)?;
+        std::fs::write(
+            window.join("manifest.json"),
+            json!({"version":1,"window":id,"generated_at":"2026-11-26T00:00:00Z",
+                "window_end":"2026-11-26T00:00:00Z","sources":{},"warnings":[],"exit_status":"ok"})
+            .to_string(),
+        )?;
+        std::fs::write(window.join("rendered.md"), "# Trial sources\n")?;
+        std::fs::write(
+            window.join("records.jsonl"),
+            format!(
+                "{}\n",
+                json!({"source":"github","record":{"pointer":COMMIT,"stream":"example-org/tasks",
+                    "ts":"2026-11-25T00:00:00Z","label":"commit","author":"example-agent",
+                    "text":"docs: the model targets one configuration"}})
+            ),
+        )?;
+        let delta = Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(&base)
+            .args(["delta", "--window", id, "--write"])
+            .env("CTX_DATA_DIR", &data)
+            .env("CTX_STATE_DIR", self.root.join("fixture-state-commit"))
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_LEASE_BUCKET")
+            .output()?;
+        ensure!(
+            delta.status.success(),
+            "{}",
+            String::from_utf8_lossy(&delta.stderr)
+        );
+        std::fs::write(
+            self.root.join("threads.txt"),
+            format!("echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\n{COMMIT}\n"),
+        )?;
+        std::fs::write(
+            self.root.join("records.txt"),
+            "decisions/example.md\ndecisions/other.md\ndecisions/body.md\ndecisions/commit.md\n",
+        )?;
+        Ok(())
+    }
 }
 
 impl Drop for Trial {
     fn drop(&mut self) {
         let _ = remove_scratch(&self.root);
     }
+}
+
+/// A commit of example-org/tasks, which the eligibility rule drops.
+const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
+
+/// A thread with no message the eligibility rule keeps is replayed by no run: the ingest never
+/// sees it, so it would cost a worker session in each run and count in run A's cost per thread
+/// and run B's throughput for nothing. The trial names it once, `thread-trial: thread <key> has
+/// no eligible messages; not replayed`, and still replays every other thread, of the record that
+/// cites it too.
+#[test]
+fn thread_trial_replays_no_thread_without_an_eligible_message() -> Result<()> {
+    let trial = Trial::new()?;
+    trial.cite_a_commit()?;
+    let out = trial.run()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "the trial failed: {stdout}{stderr}");
+    let replayed = std::fs::read_to_string(trial.root.join("replayed"))?;
+    // The control: the replays ran, and gave the threads that have eligible messages.
+    for run in ["trial-A", "trial-B", "trial-C"] {
+        ensure!(
+            replayed.contains(&format!("{run} echo:C0EXAMPLE01\n")),
+            "{run} did not replay echo:C0EXAMPLE01: {replayed}"
+        );
+    }
+    ensure!(
+        !replayed.contains(COMMIT),
+        "a thread with no eligible message reached a worker session:\n{replayed}"
+    );
+    let line = format!("thread-trial: thread {COMMIT} has no eligible messages; not replayed\n");
+    ensure!(
+        stdout.matches(&line).count() == 1,
+        "not one line {line:?}: {stdout}"
+    );
+    Ok(())
 }
 
 /// At no moment does the trial hold two stores of the whole share: the servers before and after

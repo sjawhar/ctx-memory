@@ -326,7 +326,13 @@ thread)
  server="${CTX_SERVER-}"
  if [ -n "$server" ] && [ -e "$TEST_ROOT/index-building-${server##*:}" ]; then echo 'ctx: the server did not answer within 120s' >&2; exit 1; fi
  case "$*" in
- *--record*) keys='["echo:C0EXAMPLE01"]' ;;
+ *--record*)
+  # A test names more thread keys of a record in record-keys, one "<record> <key>" a line.
+  eval "last=\${$#}"
+  keys='["echo:C0EXAMPLE01"]'
+  if [ -f "$TEST_ROOT/record-keys" ]; then
+   keys=$(jq -Rnc --arg record "$last" '["echo:C0EXAMPLE01"] + [inputs|split(" ")|select(.[0]==$record)|.[1]]' < "$TEST_ROOT/record-keys")
+  fi ;;
  *refused*) echo '{"version":1,"command":"thread","error":{"message":"invalid or unregistered pointer"}}'; exit 1 ;;
  *echo:C0EXAMPLE09/x*) if [ -f "$TEST_ROOT/hold-records" ]; then : > "$TEST_ROOT/records-started"; sleep 5; fi; keys='["echo:C0EXAMPLE09"]' ;;
  *) eval "last=\${$#}"; keys="$(jq -nc --arg key "${last%%/*}" '[$key]')" ;;
@@ -337,12 +343,13 @@ record)
  text=$(git -C "$memory" show "HEAD:$path")
  status=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("status: ")))|first|sub("status: ";"")')
  pointer=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("source: ")))|first|sub("source: ";"")')
- cites=$(printf '%s\n' "$text" | grep -o 'echo:[A-Za-z0-9._/-]*' | jq -Rsc 'split("\n")|map(select(length>0))|unique')
+ cites=$(printf '%s\n' "$text" | grep -oE '(echo|github):[A-Za-z0-9._/@#-]*' | jq -Rsc 'split("\n")|map(select(length>0))|unique')
  jq -nc --arg status "$status" --arg pointer "$pointer" --argjson cites "$cites" '{data:{frontmatter:{status:$status,source:$pointer},cites:$cites}}' ;;
 resolve)
  shift
  exec env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
   CTX_DATA_DIR="$TEST_ROOT/resolve-data" CTX_STATE_DIR="$TEST_ROOT/resolve-state" \
+  CTX_GITHUB_API=http://127.0.0.1:9 \
   "$TEST_CTX_BIN" --memory "$TEST_ROOT/resolve-tree" resolve "$@" ;;
 pending)
  if [ -f "$TEST_ROOT/w-finished" ] || grep -qs '^trial-W ' "$TEST_ROOT/agent-log/started"; then echo '{"data":{"windows":[]}}'
@@ -601,6 +608,102 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
             stderr.contains("decisions/other.md cites echo:C0EXAMPLE01/missing"),
             "{stderr}"
         );
+        ensure!(
+            !rig.root.join("runs").exists() && !rig.root.join("server-8182").exists(),
+            "run W started: {stderr}"
+        );
+        Ok(())
+    }
+
+    /// A commit of example-org/tasks, stored in the resolve data under a GitHub source whose
+    /// eligibility rule is on, as the graph's is: the rule drops every commit, so the commit's
+    /// thread has no eligible message, while `ctx resolve` of the commit itself returns its
+    /// stored text.
+    const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
+
+    /// Turns the rig's resolve tree's eligibility rule on, as the graph's GitHub source has it,
+    /// and stores [`COMMIT`] in its data when `stored`.
+    fn rule_github(rig: &Rig, stored: bool) -> Result<()> {
+        std::fs::write(
+            rig.root.join("resolve-tree/ctx.toml"),
+            "version = 1\nid = \"trial-resolve\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\n\
+             scheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n[[sources]]\nid = \"github\"\n\
+             kind = \"github\"\nperson_login = \"example-person\"\nagent_logins = [\"*-agent\"]\n",
+        )?;
+        if stored {
+            let window = rig.root.join("resolve-data/windows/20261127T010000Z-0000");
+            std::fs::create_dir_all(&window)?;
+            std::fs::write(
+                window.join("manifest.json"),
+                r#"{"version":1,"window":"20261127T010000Z-0000","generated_at":"2026-11-27T01:00:00Z","window_end":"2026-11-27T01:00:00Z","sources":{},"warnings":[],"exit_status":"ok"}"#,
+            )?;
+            std::fs::write(window.join("rendered.md"), "# Trial sources\n")?;
+            std::fs::write(
+                window.join("records.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({"source":"github","record":{"pointer":COMMIT,"stream":"example-org/tasks",
+                        "ts":"2026-11-26T00:00:00Z","label":"commit","author":"example-agent",
+                        "text":"docs: the model targets one configuration"}})
+                ),
+            )?;
+        }
+        // decisions/other.md cites the commit too, and its thread is one of the record's.
+        std::fs::write(
+            rig.root.join("base/decisions/other.md"),
+            format!(
+                "---\ntype: question\nstatus: open\nsource: echo:C0EXAMPLE01/old\n---\n# Record\n\n\
+                 Settled in {COMMIT}\n"
+            ),
+        )?;
+        git(&rig.root.join("base"), &["commit", "-qam", "cite a commit"])?;
+        std::fs::write(
+            rig.root.join("record-keys"),
+            format!("decisions/other.md {COMMIT}\n"),
+        )?;
+        Ok(())
+    }
+
+    /// A control thread whose stored messages the eligibility rule drops, as it drops every
+    /// commit, is no unread source: the commit itself resolves with its stored text, the trial
+    /// prints `thread-trial: control thread <key> of <record> has no eligible messages`, and the
+    /// windows control goes on with the record's other threads. Trial-1 stopped here, before
+    /// run W, naming such a thread as a source it could not read.
+    #[test]
+    fn thread_trial_goes_on_past_a_control_thread_with_no_eligible_messages() -> Result<()> {
+        let rig = Rig::new()?;
+        rule_github(&rig, true)?;
+        let out = rig.run(false, false)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(out.status.success(), "{stderr}");
+        let line = format!(
+            "thread-trial: control thread {COMMIT} of decisions/other.md has no eligible messages\n"
+        );
+        ensure!(stdout.contains(&line), "no line {line:?}: {stdout}{stderr}");
+        ensure!(
+            stdout.matches("has no eligible messages").count() == 1,
+            "{stdout}"
+        );
+        Ok(())
+    }
+
+    /// Under the same rule, a commit the share does not hold still stops the trial before run W,
+    /// named as a source the control cannot read; its thread, which then holds no message, is not
+    /// named as one with no eligible messages.
+    #[test]
+    fn thread_trial_stops_on_a_cited_commit_the_share_does_not_hold() -> Result<()> {
+        let rig = Rig::new()?;
+        rule_github(&rig, false)?;
+        let out = rig.run(false, false)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(!out.status.success(), "{stderr}");
+        ensure!(
+            stderr.contains(&format!("decisions/other.md cites {COMMIT}\n")),
+            "{stderr}"
+        );
+        ensure!(!stdout.contains("has no eligible messages"), "{stdout}");
         ensure!(
             !rig.root.join("runs").exists() && !rig.root.join("server-8182").exists(),
             "run W started: {stderr}"

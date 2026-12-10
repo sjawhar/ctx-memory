@@ -170,23 +170,38 @@ start_server ctx "$scratch/tree.git" A 8181 "$data" "$share_state"
 pid_main="$new_pid"
 export CTX_SERVER=http://127.0.0.1:8181
 [ -z "$bucket" ] || export CTX_SERVER_AUDIENCE=http://127.0.0.1:8181
-: >"$scratch/keys"
+# Each thread of the `ctx thread --json` answer on stdin or in $1, as `keep <key>` when the
+# eligibility rule keeps a stored message of it and `drop <key>` when it keeps none: the ingest
+# never sees a thread of no eligible message (a commit's, say), so no run replays one, and none
+# counts in a run's cost or throughput.
+classify_threads() {
+    jq -r '.data.threads[]
+        | if (.stored_messages|type) != "number" then error("no stored_messages for \(.thread_key)")
+          elif .stored_messages > 0 then "keep\t\(.thread_key)" else "drop\t\(.thread_key)" end' "$@"
+}
+: >"$scratch/thread-answers"
 while IFS= read -r pointer || [ -n "$pointer" ]; do
     [ -n "$pointer" ] || continue
-    ctx thread --json "$pointer" | jq -er '.data.threads[].thread_key' >>"$scratch/keys"
+    ctx thread --json "$pointer" | classify_threads >>"$scratch/thread-answers"
 done <"$threads"
 # Each record's threads as the tree has them at the base commit, which the last step compares run
 # B's citations with: read now, from server A, so the trial builds no other index of the share.
+# The answers are kept whole, threads of no eligible message too; a record whose threads all drop
+# adds none to the replay.
 : >"$scratch/record-threads.jsonl"
 if [ -n "$records" ]; then
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
         ctx thread --json --record "$record" >"$scratch/record-threads.json"
-        jq -er '.data.threads[].thread_key' "$scratch/record-threads.json" >>"$scratch/keys"
+        classify_threads "$scratch/record-threads.json" >>"$scratch/thread-answers"
         jq -c --arg record "$record" '{record:$record,answer:.}' "$scratch/record-threads.json" >>"$scratch/record-threads.jsonl"
     done <"$records"
 fi
-sort -u "$scratch/keys" >"$scratch/threads"
+awk -F '\t' '$1 == "keep" { print $2 }' "$scratch/thread-answers" | sort -u >"$scratch/threads"
+awk -F '\t' '$1 == "drop" { print $2 }' "$scratch/thread-answers" | sort -u | comm -23 - "$scratch/threads" |
+    while IFS= read -r key; do
+        printf 'thread-trial: thread %s has no eligible messages; not replayed\n' "$key"
+    done
 [ -s "$scratch/threads" ] || fail 'no trial threads were enumerated'
 # A replay call takes as many threads as its workers take in one round, and each call is a task
 # attempt of its run, numbered 0 to 99 (run-cycle.sh), so run A, one thread a session to each of
@@ -208,19 +223,23 @@ w_head="$base"
 if [ -n "$c3" ]; then
     [ -x "$windows_root/bin/ctx" ] && [ -x "$windows_root/runner/run-cycle.sh" ] || fail 'the S1 release is missing under --windows-root'
     : >"$scratch/settling-pointers"
-    # Every source a control record cites, and every message of each thread it cites, is read
-    # from the share through server A before run W spends anything; each one it cannot read is
-    # named, and the trial stops there.
+    # Every source a control record cites is read from the share through server A before run W
+    # spends anything, and each one the share does not hold is named, and the trial stops there.
+    # Each thread the record cites is read too, as the eligibility rule keeps it: a thread whose
+    # stored messages the rule drops all (a commit's, say) has none to settle the record with,
+    # which the trial names and goes on from.
     : >"$scratch/unread"
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
         record_at "$scratch/tree.git" "$base" "$record" | jq -r '.cites[]' >"$scratch/cited"
         [ -s "$scratch/cited" ] || fail "no cited source in $record for the windows control"
         : >"$scratch/cited-messages"
+        pointers_read=1
         while IFS= read -r pointer; do
             if ! answer="$(ctx resolve --json "$pointer")" ||
                 ! printf '%s' "$answer" | resolved_messages >>"$scratch/cited-messages"; then
                 printf '%s cites %s\n' "$record" "$pointer" >>"$scratch/unread"
+                pointers_read=
             fi
         done <"$scratch/cited"
         if ! latest="$(jq -ser 'map(.ts)|max//empty' "$scratch/cited-messages")"; then
@@ -229,8 +248,19 @@ if [ -n "$c3" ]; then
         fi
         ctx thread --json --record "$record" | jq -er '.data.threads[].thread_key' >"$scratch/cited-keys"
         while IFS= read -r key; do
-            if ! resolved="$(ctx resolve --json --thread "$key")" ||
-                ! messages="$(printf '%s' "$resolved" | resolved_messages)"; then
+            # Judged by what it prints: a resolve that asked a source live and failed exits 1
+            # with the same JSON.
+            resolved="$(ctx resolve --json --thread "$key")" || :
+            # No message, with every pointer the record cites read above: the share holds the
+            # thread, and the rule keeps none of it. Resolve asks the source live only then, so a
+            # source's error there says nothing of the share: GitHub's source resolves nothing
+            # live ("source does not support Resolve"), so a commit's thread answers with that.
+            if [ -n "$pointers_read" ] &&
+                printf '%s' "$resolved" | jq -e '.data.results|type=="array" and length>0 and all(.[];.pointer!=null and .records==[])' >/dev/null 2>&1; then
+                printf 'thread-trial: control thread %s of %s has no eligible messages\n' "$key" "$record"
+                continue
+            fi
+            if ! messages="$(printf '%s' "$resolved" | resolved_messages)"; then
                 printf '%s cites thread %s\n' "$record" "$key" >>"$scratch/unread"
                 continue
             fi
