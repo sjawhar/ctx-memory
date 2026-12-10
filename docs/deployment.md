@@ -210,11 +210,15 @@ cited threads to the replay. The optional C3 file selects the records for the wi
 negative control. That control runs first: the S1 release must have `bin/ctx`, `runner/` and
 `skills/` under `--windows-root` (default `/opt/ctx-memory-s1`) and its root-owned omp
 configuration under `/home/ctx-agent-s1`. A control record's citations are the pointers ctx
-reads anywhere in its text (`ctx record show --json`'s `data.cites`). Every one of them, and
-every message of each thread the record cites, is read from the share through server A before
-the control starts; any it cannot read stops the trial there, each one named. The control gets
-real window directories with files linked to the source data, no marker, and only windows
-containing eligible messages newer than each control record's newest cited message. Unknown
+reads anywhere in its text (`ctx record show --json`'s `data.cites`). Each one is read from the
+share through server A before the control starts (`ctx resolve <pointer>` must return its stored
+text), and every one the share does not hold stops the trial there, each named. Each thread the
+record cites is read as the eligibility rule keeps it (`ctx resolve --thread`): a thread whose
+stored messages the rule drops all, as it drops every commit, has no message to settle the
+record with, and the trial prints `thread-trial: control thread <key> of <record> has no
+eligible messages` and goes on. The control gets real window directories with files linked to
+the source data, no marker, and only windows containing eligible messages newer than each control
+record's newest cited message. Unknown
 source times or an empty selected population are errors, not a passing control. The S1 runner
 runs until no window waits or twelve cycles have run. Its result is printed before the thread
 replays start.

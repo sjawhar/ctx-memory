@@ -208,19 +208,23 @@ w_head="$base"
 if [ -n "$c3" ]; then
     [ -x "$windows_root/bin/ctx" ] && [ -x "$windows_root/runner/run-cycle.sh" ] || fail 'the S1 release is missing under --windows-root'
     : >"$scratch/settling-pointers"
-    # Every source a control record cites, and every message of each thread it cites, is read
-    # from the share through server A before run W spends anything; each one it cannot read is
-    # named, and the trial stops there.
+    # Every source a control record cites is read from the share through server A before run W
+    # spends anything, and each one the share does not hold is named, and the trial stops there.
+    # Each thread the record cites is read too, as the eligibility rule keeps it: a thread whose
+    # stored messages the rule drops all (a commit's, say) has none to settle the record with,
+    # which the trial names and goes on from.
     : >"$scratch/unread"
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
         record_at "$scratch/tree.git" "$base" "$record" | jq -r '.cites[]' >"$scratch/cited"
         [ -s "$scratch/cited" ] || fail "no cited source in $record for the windows control"
         : >"$scratch/cited-messages"
+        pointers_read=1
         while IFS= read -r pointer; do
             if ! answer="$(ctx resolve --json "$pointer")" ||
                 ! printf '%s' "$answer" | resolved_messages >>"$scratch/cited-messages"; then
                 printf '%s cites %s\n' "$record" "$pointer" >>"$scratch/unread"
+                pointers_read=
             fi
         done <"$scratch/cited"
         if ! latest="$(jq -ser 'map(.ts)|max//empty' "$scratch/cited-messages")"; then
@@ -229,8 +233,19 @@ if [ -n "$c3" ]; then
         fi
         ctx thread --json --record "$record" | jq -er '.data.threads[].thread_key' >"$scratch/cited-keys"
         while IFS= read -r key; do
-            if ! resolved="$(ctx resolve --json --thread "$key")" ||
-                ! messages="$(printf '%s' "$resolved" | resolved_messages)"; then
+            # Judged by what it prints: a resolve that asked a source live and failed exits 1
+            # with the same JSON.
+            resolved="$(ctx resolve --json --thread "$key")" || :
+            # No message, with every pointer the record cites read above: the share holds the
+            # thread, and the rule keeps none of it. Resolve asks the source live only then, so a
+            # source's error there says nothing of the share: GitHub's source resolves nothing
+            # live ("source does not support Resolve"), so a commit's thread answers with that.
+            if [ -n "$pointers_read" ] &&
+                printf '%s' "$resolved" | jq -e '.data.results|type=="array" and length>0 and all(.[];.pointer!=null and .records==[])' >/dev/null 2>&1; then
+                printf 'thread-trial: control thread %s of %s has no eligible messages\n' "$key" "$record"
+                continue
+            fi
+            if ! messages="$(printf '%s' "$resolved" | resolved_messages)"; then
                 printf '%s cites thread %s\n' "$record" "$key" >>"$scratch/unread"
                 continue
             fi
