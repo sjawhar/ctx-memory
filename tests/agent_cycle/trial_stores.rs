@@ -72,6 +72,13 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
     ctx marker advance 20261127T020000Z-0000 > /dev/null
     exit 0
 fi
+if [ -f '@ROOT@/window-probe' ]; then
+    if [ "$CTX_EXECUTION" = trial-A ]; then
+        ctx thread --json echo:C0EXAMPLE01/old | jq -r '.data.threads[0].stored_messages' > '@ROOT@/count-before'
+        cp -R '@ROOT@/staged-window' '@ROOT@/data/windows/20261127T040000Z-0000'
+    fi
+    ctx thread --json echo:C0EXAMPLE01/old | jq -r '.data.threads[0].stored_messages' > "@ROOT@/count-$CTX_EXECUTION"
+fi
 if [ -f '@ROOT@/marker-probe' ]; then
     ctx marker show --json | jq -cS '.data' > "@ROOT@/observed-$CTX_EXECUTION"
 fi
@@ -365,6 +372,121 @@ impl Drop for Trial {
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
 
+/// A window published after startup contains another message in an existing thread. All three
+/// servers must see the two original messages, not the new one; the first count is the control
+/// proving that the window present at startup is visible.
+#[test]
+fn trial_freezes_the_window_set_for_all_replays() -> Result<()> {
+    let trial = Trial::new()?;
+    stage_later_window(&trial)?;
+    std::fs::write(trial.root.join("window-probe"), "")?;
+    let out = trial.run()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before = std::fs::read_to_string(trial.root.join("count-before"))?;
+    ensure!(
+        before.trim() == "2",
+        "the original windows were not visible: {before}"
+    );
+    for run in ["A", "B", "C"] {
+        let count = std::fs::read_to_string(trial.root.join(format!("count-trial-{run}")))?;
+        ensure!(
+            count == before,
+            "run {run} saw the later window: before {before:?}, after {count:?}"
+        );
+    }
+    let projection: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(trial.root.join("out/projection.json"))?)?;
+    ensure!(
+        projection.pointer("/per_day/2026-11-27/new_messages") == Some(&json!(3)),
+        "the projection counted the later window: {projection}"
+    );
+    Ok(())
+}
+
+/// A production marker advance in a run must not change the backlog projection, and the
+/// projection identifies the time at which the snapshot was taken.
+#[test]
+fn trial_projects_the_backlog_from_its_start_snapshot() -> Result<()> {
+    let trial = Trial::new()?;
+    std::fs::write(trial.root.join("marker-probe"), "share-marker")?;
+    std::fs::write(
+        trial.root.join("changed-marker"),
+        json!({
+            "version":1,"window":"20261127T030000Z-0000",
+            "advanced_at":"2026-11-27T03:30:00Z","by":"example-person"
+        })
+        .to_string(),
+    )?;
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let out = trial.run()?;
+    let after = chrono::Utc::now();
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let projection: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(trial.root.join("out/projection.json"))?)?;
+    ensure!(
+        projection.get("backlog_pairs") == Some(&json!(2)),
+        "the backlog changed with the share marker: {projection}"
+    );
+    let timestamp = projection
+        .get("snapshot_at")
+        .and_then(serde_json::Value::as_str)
+        .context("no snapshot_at in projection")?;
+    let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)?;
+    ensure!(
+        timestamp >= before && timestamp <= after,
+        "snapshot_at is not from this trial: {timestamp}"
+    );
+    Ok(())
+}
+
+fn stage_later_window(trial: &Trial) -> Result<()> {
+    let root = trial.root.join("staged-data");
+    let window = root.join("windows/20261127T040000Z-0000");
+    std::fs::create_dir_all(&window)?;
+    std::fs::write(
+        window.join("manifest.json"),
+        json!({
+            "version":1,"window":"20261127T040000Z-0000","generated_at":"2026-11-27T04:00:00Z",
+            "window_end":"2026-11-27T04:00:00Z","sources":{},"warnings":[],"exit_status":"ok"
+        })
+        .to_string(),
+    )?;
+    std::fs::write(window.join("rendered.md"), "# Later source\n")?;
+    std::fs::write(
+        window.join("records.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "source":"echo","record":{"pointer":"echo:C0EXAMPLE01/new","stream":"C0EXAMPLE01",
+                    "thread":"echo:C0EXAMPLE01","ts":"2026-11-27T03:00:00Z","text":"A later message"}
+            })
+        ),
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .arg("--memory")
+        .arg(trial.root.join("base"))
+        .args(["delta", "--window", "20261127T040000Z-0000", "--write"])
+        .env("CTX_DATA_DIR", &root)
+        .env("CTX_STATE_DIR", trial.root.join("staged-state"))
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_LEASE_BUCKET")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::rename(window, trial.root.join("staged-window"))?;
+    Ok(())
+}
 /// The real marker guard surrounds a session in run A. A production marker/page change must not
 /// affect its answer, while a session changing the server's own marker must still fail.
 #[test]

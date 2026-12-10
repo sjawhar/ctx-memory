@@ -38,15 +38,7 @@ window_date() {
         | if $time=="\($t.y)-\($t.m)-\($t.d)T\($t.H):\($t.M):\($t.S)Z" then $time[:10]
           else error("malformed window id \($id)") end'
 }
-# Every window the trial reads is dated before a server or a run starts, so a malformed id
-# costs no model run.
-for dir in "$data"/windows/*; do
-    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/records.jsonl" ] || continue
-    window_date "${dir##*/}" >/dev/null || fail "cannot date window ${dir##*/}"
-done
 
-mkdir -p "$out"
-out="$(realpath "$out")"
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 runner="$(command -v run-cycle.sh || printf '%s/run-cycle.sh' "$script_dir")"
 # Every runner takes its data directory from inside the scratch and checks, as ctx-agent, that it
@@ -107,16 +99,27 @@ stopped() {
 }
 trap 'cleanup' EXIT
 trap 'stopped' HUP INT TERM
-# The servers must not read the live share's marker or page: production can advance either while
-# a trial worker runs, which the runner's marker guard would otherwise attribute to that session.
-# Keep private copies for the whole trial; the windows themselves remain on the read-only share.
+# Freeze the marker, page, and window set together at trial startup. Window files remain on the
+# read-only share, but later window directories do not reach any trial server or the projection.
+snapshot_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 share="$data"
 data="$scratch/trial-data"
-mkdir -p "$data"
-ln -s "$share/windows" "$data/windows"
+mkdir -p "$data/windows"
 for file in marker.json marker-page.json sources.json; do
     [ ! -f "$share/$file" ] || cp "$share/$file" "$data/$file"
 done
+for dir in "$share"/windows/*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/records.jsonl" ] || continue
+    window_date "${dir##*/}" >/dev/null || fail "cannot date window ${dir##*/}"
+    linked="$data/windows/${dir##*/}"
+    mkdir "$linked"
+    for file in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [ -f "$file" ] || continue
+        ln -s "$file" "$linked/${file##*/}"
+    done
+done
+mkdir -p "$out"
+out="$(realpath "$out")"
 unset CTX_SERVER CTX_SERVER_AUDIENCE CTX_MEMORY CTX_MEMORY_REMOTE CTX_LEASE_BUCKET
 [ -z "$bucket" ] || export CTX_LEASE_BUCKET="$bucket"
 
@@ -483,7 +486,7 @@ for dir in "$data"/windows/*; do
                 pairs:[.new_messages[]|{pointer,thread_key:$keys[.pointer]}]}
           else error("message missing from thread view") end' >>"$scratch/windows.jsonl"
 done
-jq -sn --slurpfile summary "$out/summary.json" --slurpfile windows "$scratch/windows.jsonl" --arg marker "$marker" --arg from "$project_from" --arg to "$project_to" '
+jq -sn --slurpfile summary "$out/summary.json" --slurpfile windows "$scratch/windows.jsonl" --arg marker "$marker" --arg from "$project_from" --arg to "$project_to" --arg snapshot_at "$snapshot_at" '
     (reduce ($windows[]|select(.date>=$from and .date<$to)) as $w ({};.[$w.date].new_messages=(.[$w.date].new_messages//0)+$w.new_messages|.[$w.date].threads=(.[$w.date].threads//0)+$w.threads)) as $daily
     | ([$daily[].threads]|if length>0 then add/length else null end) as $mean
     | [$windows[]|select(.window>$marker)|.pairs[].thread_key] as $backlog
@@ -492,7 +495,7 @@ jq -sn --slurpfile summary "$out/summary.json" --slurpfile windows "$scratch/win
     | (if $r.B.wall_seconds>0 then $r.B.done/($r.B.wall_seconds/3600) else null end) as $throughput
     | (if $mean==null then null else $mean/24 end) as $inflow
     | $summary[0].cross_cost_per_thread as $cross
-    | {per_day:$daily,backlog_pairs:$pairs,cost_per_thread:$cost,
+    | {snapshot_at:$snapshot_at,per_day:$daily,backlog_pairs:$pairs,cost_per_thread:$cost,
         cost_per_day:(if $cost==null or $cross==null or $mean==null then null else ($cost+$cross)*$mean end),
         throughput_threads_per_hour:$throughput,inflow_threads_per_hour:$inflow,drain_hours:(if $throughput==null or $inflow==null or $throughput<=$inflow then null else $pairs/($throughput-$inflow) end)}' >"$out/projection.json"
 print_block projection.json
