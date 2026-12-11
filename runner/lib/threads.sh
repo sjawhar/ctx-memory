@@ -538,6 +538,129 @@ record_changes() {
 		| group_by(.path) | map({path:.[0].path,changed:any(.[];.changed)})' "$1"
 }
 
+# The timestamp of the newest stored version of one resolved pointer. Resolve supplies a fixed
+# precision UTC timestamp; comparing those strings preserves subsecond ordering.
+cite_source_time() {
+	ctx --json resolve "$1" 2>/dev/null | jq -er --arg pointer "$1" '
+		[.data.results[]? | select(.error==null) | .records[]?
+			| select(.pointer==$pointer) | .ts | strings
+			| select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{9}Z$"))]
+		| if length==1 then .[0] else empty end'
+}
+
+# Capture eligibility before cross-thread work changes the record or its citations.
+cite_gate_candidates() {
+	(
+	printf '%s' "$round_notes" | jq -c '.[] | select(.change=="update" or .change=="settle")' |
+	while IFS= read -r note; do
+		path="$(printf '%s' "$note" | jq -r '.record')"
+		pointer="$(printf '%s' "$note" | jq -r '.pointer')"
+		shown="$(ctx --json record show "$path" 2>/dev/null)" || continue
+		printf '%s' "$shown" | jq -e --arg pointer "$pointer" '
+			(.data.frontmatter.status|IN("open","deferred","proposed"))
+			and (.data.cites|arrays|index($pointer)==null)' >/dev/null || continue
+		note_time="$(cite_source_time "$pointer")" || continue
+		unreadable=0
+		later=true
+		while IFS= read -r cited; do
+			[ -n "$cited" ] || continue
+			if cited_time="$(cite_source_time "$cited")"; then
+				jq -en --arg note "$note_time" --arg cited "$cited_time" '$note > $cited' >/dev/null || later=false
+			else
+				unreadable=$((unreadable+1))
+			fi
+		done <<EOF
+$(printf '%s' "$shown" | jq -r '.data.cites[]')
+EOF
+		if [ "$unreadable" -gt 0 ]; then
+			echo "run-cycle: round $round: cite gate: $path: $unreadable cited source(s) unreadable" >&2
+		fi
+		[ "$later" = false ] || printf '%s\n' "$note"
+	done | jq -sc '.'
+	)
+}
+
+# The covered notes whose acknowledgement did not establish a changed put and the citation.
+cite_gate_failures() {
+	(
+	changes="$(record_changes "$1.events.json")"
+	printf '%s' "$2" | jq -c '.[]' |
+	while IFS= read -r note; do
+		path="$(printf '%s' "$note" | jq -r '.record')"
+		pointer="$(printf '%s' "$note" | jq -r '.pointer')"
+		ack="$(printf '%s\n' "$acknowledged_notes" "$note" | jq -cs -L "$runner_lib" '
+			include "contract"; .[1] as $note | [.[0][]|select(note_identity==($note|note_identity))] | first // {}')"
+		reason="$(printf '%s' "$ack" | jq -r '.reason//""')"
+		case "$reason" in already-recorded|conflict) continue ;; esac
+		if [ "$(printf '%s' "$ack" | jq -r '.disposition//""')" = record ] &&
+			printf '%s' "$changes" | jq -e --arg path "$path" 'any(.[]; .path==$path and .changed)' >/dev/null &&
+			shown="$(ctx --json record show "$path" 2>/dev/null)" &&
+			printf '%s' "$shown" | jq -e --arg pointer "$pointer" '.data.cites|arrays|index($pointer)!=null' >/dev/null; then
+			continue
+		fi
+		printf '%s\n' "$note"
+	done | jq -sc '.'
+	)
+}
+
+# Reconsider failed covered notes in one independent session, then make an unsupported decline
+# final when it still did not add the citation. This session remains the only writer.
+run_cite_gate() {
+	gate_failed="$(cite_gate_failures "$cross_dir" "$gate_candidates")" || return 1
+	[ "$gate_failed" != '[]' ] || return 0
+	gate_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}g"
+	gate_file="$gate_dir.round.json"
+	printf '%s\n' "$gate_failed" "$round_outcomes" "$round_written" "$round_changes" | jq -cs \
+		'{notes:.[0],threads:.[1],written:.[2],cycle_log:null,changes:.[3]}' >"$gate_file" &&
+		chown 0:0 "$gate_file" && chmod 0644 "$gate_file" || return 1
+	if as_agent_user /usr/bin/test -w "$gate_file"; then refuse "$AGENT_USER can rewrite $gate_file"; fi
+	cp "$cross_dir.threads.json" "$gate_dir.threads.json" &&
+		chown 0:0 "$gate_dir.threads.json" && chmod 0644 "$gate_dir.threads.json" || return 1
+	cross_prompt "$gate_file" "$nonce"
+	prompt="$prompt A worker found that this source bears on this record. Add its quote, the exact words that bear on the item. State nothing the quote does not. Change the status only under the Closed rules."
+	[ -z "${run_terminated-}" ] || return 1
+	if [ -n "${run_started-}" ]; then
+		gate_left=$(((RUN_MINUTES*60-($(date +%s)-run_started))/60))
+		[ "$gate_left" -ge "$cross_minutes" ] || cross_minutes="$gate_left"
+	fi
+	[ "$cross_minutes" -gt 0 ] || return 1
+	start_session "$gate_dir" "$cross_minutes" "$prompt" || return 1
+	wait_sessions || return 1
+	gate_verdict="$(judge_session "$gate_dir" "$(cross_complete_line)")"
+	gate_status="$(printf '%s' "$gate_verdict" | jq '.status')"
+	last_stop="$(printf '%s' "$gate_verdict" | jq -r '.stop')"
+	write_session_result "$gate_dir" cross "$gate_status" \
+		"$(thread_session_fields "$gate_dir.threads.json" '{"done":[],"notes":[]}')" || return 1
+	check_session_marker "after the cite gate"
+	[ -z "$marker_moved" ] && [ -z "${run_terminated-}" ] || return 1
+	gate_changes="$(record_changes "$gate_dir.events.json")"
+	gate_result='{}'
+	[ "$gate_status" -ne 0 ] || gate_result="$(cross_result "$gate_dir")"
+	while IFS= read -r gate_note; do
+		[ -n "$gate_note" ] || continue
+		gate_path="$(printf '%s' "$gate_note" | jq -r '.record')"
+		gate_pointer="$(printf '%s' "$gate_note" | jq -r '.pointer')"
+		gate_cited=false
+		if printf '%s' "$gate_changes" | jq -e --arg path "$gate_path" 'any(.[]; .path==$path and .changed)' >/dev/null &&
+			gate_shown="$(ctx --json record show "$gate_path" 2>/dev/null)" &&
+			printf '%s' "$gate_shown" | jq -e --arg pointer "$gate_pointer" '.data.cites|arrays|index($pointer)!=null' >/dev/null; then
+			gate_cited=true
+			echo "run-cycle: round $round: cite gate cited $gate_pointer on $gate_path" >&2
+		fi
+		if [ "$gate_cited" = true ] && printf '%s\n' "$gate_result" "$gate_note" | jq -es -L "$runner_lib" '
+			include "contract"; .[1] as $note | any(.[0].applied[]?; note_identity==($note|note_identity))' >/dev/null; then
+			gate_ack="$(printf '%s' "$gate_note" | jq -c '{thread,record,pointer,disposition:"record"}+(if has("for") then {for} else {} end)')"
+		else
+			echo "run-cycle: round $round: cite gate refused $gate_path $gate_pointer" >&2
+			gate_ack="$(printf '%s' "$gate_note" | jq -c '{thread,record,pointer,reason:"unsupported",disposition:"none"}+(if has("for") then {for} else {} end)')"
+		fi
+		acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$gate_ack" | jq -cs -L "$runner_lib" '
+			include "contract"; .[1] as $ack | [.[0][]|select(note_identity!=($ack|note_identity))]+[$ack]')" || return 1
+	done <<EOF
+$(printf '%s' "$gate_failed" | jq -c '.[]')
+EOF
+}
+
 # What `ctx sweep --json` answer $1 found, as `<kind> <count>` pairs separated by commas, for the
 # job log: each field of its data that holds findings (a list's length, a flag that is set, a value
 # that is not null; `files`, the count of files read, is no finding) under its own name. Never a
@@ -565,6 +688,7 @@ run_cross_thread() {
 		if round_sweep="$(ctx sweep --json)"; then return 0; fi
 		echo "run-cycle: round sweep found problems ($(sweep_findings "$round_sweep")); starting the cross-thread step" >&2
 	fi
+	gate_candidates="$(cite_gate_candidates)" || return 1
 	round_file="$cross_dir.round.json"
 	printf '%s\n' "$round_notes" "$round_outcomes" "$round_written" "$cycle_log" "$round_changes" | jq -cs \
 		'{notes:.[0],threads:.[1],written:.[2],cycle_log:.[3],changes:.[4]}' >"$round_file" &&
@@ -604,6 +728,7 @@ run_cross_thread() {
 			ack_missing="$(missing_records "$(printf '%s' "$acknowledged_notes" | jq -c 'map(.record)')")" || return 1
 			acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$ack_missing" | jq -cs '
 				.[1] as $missing | .[0] | map(select(.record | IN($missing[]) | not))')" || return 1
+			run_cite_gate || return 1
 			return 0
 		fi
 		if [ "$cross_attempt" -ne 0 ] || [ "$last_stop" != model ]; then return 1; fi
