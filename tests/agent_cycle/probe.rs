@@ -959,20 +959,17 @@ fn the_claims_control_fails_when_a_known_bad_update_reads_as_stated() -> Result<
     Ok(())
 }
 
-#[test]
-fn replay_probe_runs_the_claims_control_when_asked() -> Result<()> {
-    let rig = Rig::new()?;
+/// Runs `scripts/replay-probe` with `args` and a stand-in docker that logs its calls.
+fn run_probe_args(rig: &Rig, args: &[&str]) -> Result<Output> {
     let bin = rig.root.join("bin");
     std::fs::create_dir_all(&bin)?;
     write_executable(
         &bin.join("docker"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n",
     )?;
-    let out = Command::new("sh")
+    Ok(Command::new("sh")
         .arg(repo().join("scripts/replay-probe"))
-        .arg("--claims-control")
-        .arg("--skills")
-        .arg(repo().join("skills"))
+        .args(args)
         .arg("--out")
         .arg(rig.root.join("out"))
         .env(
@@ -983,7 +980,13 @@ fn replay_probe_runs_the_claims_control_when_asked() -> Result<()> {
         .env("TEST_ROOT", &rig.root)
         .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
         .env("ANTHROPIC_API_KEY", "not-a-key")
-        .output()?;
+        .output()?)
+}
+
+#[test]
+fn replay_probe_runs_the_claims_control_without_skills() -> Result<()> {
+    let rig = Rig::new()?;
+    let out = run_probe_args(&rig, &["--claims-control"])?;
     ok(&out)?;
     let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
     let run = calls
@@ -991,5 +994,15 @@ fn replay_probe_runs_the_claims_control_when_asked() -> Result<()> {
         .find(|line| line.starts_with("run "))
         .context("docker run")?;
     assert!(run.ends_with(" /probe/claims-control.sh /out"), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn replay_probe_still_requires_skills_for_a_trial() -> Result<()> {
+    let rig = Rig::new()?;
+    let out = run_probe_args(&rig, &[])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
+    assert!(!rig.root.join("docker-calls").exists());
     Ok(())
 }

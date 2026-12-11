@@ -2,7 +2,8 @@
 set -eu
 
 usage() {
-    echo 'usage: replay-probe [--claims-control] --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>]' >&2
+    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>]' >&2
+    echo '       replay-probe --claims-control --out <dir> [--skills <dir>] [--base-image <ref>]' >&2
     exit 2
 }
 skills='' out='' runner='' claims_control=''
@@ -25,10 +26,12 @@ while [ "$#" -gt 0 ]; do
     esac
     shift 2
 done
+repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+# The claims control reads no skill, but the image is built with one; the repository's serves.
+[ -z "$claims_control" ] || [ -n "$skills" ] || skills="$repo/skills"
 [ -n "$skills" ] && [ -d "$skills" ] && [ -n "$out" ] && [ -n "$base" ] || usage
 [ -n "${CTX_MODEL_BASE_URL:-}" ] || { echo 'replay-probe: CTX_MODEL_BASE_URL is required' >&2; exit 2; }
 [ -n "${ANTHROPIC_API_KEY:-}" ] || { echo 'replay-probe: ANTHROPIC_API_KEY is required' >&2; exit 2; }
-repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 skills="$(realpath "$skills")"
 if [ -n "$runner" ]; then
     [ -d "$runner" ] || usage

@@ -388,10 +388,11 @@ expected answers. The `claims-ok` rows catch a reader that flags the skill's own
 absence and supersession lines; the two `claims-unsupported` rows catch a reader that misses an
 added claim. The command needs the model environment the probe needs, and costs eight short
 sessions. It prints one verdict line for each row and ends with `claims-control: PASS` or
-`claims-control: FAIL`.
+`claims-control: FAIL`. It needs no `--skills`: the controls read no skill, and the image is
+built with the repository's.
 
 ```sh
-scripts/replay-probe --claims-control --skills skills --out "$(mktemp -d)"
+scripts/replay-probe --claims-control --out "$(mktemp -d)"
 ```
 
 ### A blocked thread
