@@ -141,7 +141,11 @@ fn a_verdict_on_a_listed_record_sends_no_review_note() -> Result<()> {
         .context("thread object")?
         .insert("records".to_owned(), json!(["decisions/x.md"]));
     h.put("pending", &answer(&[("w1", None)], &[t]))?;
-    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    h.put(
+        "thread-answer",
+        &json!({"data":{"threads":[{"input":NEW,"thread_key":KEY}]}}),
+    )?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[NEW]))?;
     assert!(String::from_utf8_lossy(&out.stderr)
         .contains("round 1: 0 unchanged verdict(s) sent for cross-review"));
     assert!(!h
@@ -1167,5 +1171,101 @@ fn a_review_note_survives_a_new_delivery() -> Result<()> {
     let state: Value = serde_json::from_slice(&out.stdout)?;
     assert!(!String::from_utf8_lossy(&out.stderr).contains("dropped the note"));
     assert_eq!(state.pointer("/notes/0/change"), Some(&json!("review")));
+    Ok(())
+}
+
+#[test]
+fn a_session_holding_the_records_own_thread_and_the_evidence_thread_sends_the_note() -> Result<()> {
+    let h = fixture("review-two-thread-session")?;
+    let other = "echo:C0EXAMPLE09";
+    let mut own = thread(KEY, 1, &["w1"]);
+    own.as_object_mut()
+        .context("thread object")?
+        .insert("records".to_owned(), json!(["decisions/x.md"]));
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[own, thread(other, 1, &["w1"])]),
+    )?;
+    h.put(
+        "thread-answer",
+        &json!({"data":{"threads":[{"input":PROOF,"thread_key":other}]}}),
+    )?;
+    let review = json!({"thread":other,"record":"decisions/x.md","verdict":"unchanged","reason":"unsettled","evidence":[PROOF]});
+    let result = json!({"done":[{"thread":KEY,"dispositions":[{"reason":"nothing-new","pointers":[NEW]}]},{"thread":other,"dispositions":[{"reason":"nothing-new","pointers":["echo:C0EXAMPLE09/0"]}]}],"notes":[]});
+    let decline = json!({"thread":other,"record":"decisions/x.md","pointer":PROOF,"reason":"already-recorded"});
+    h.put("answers", &json!([{"text":format!("record-review {review}\nthread-result {result}")},cross(vec![],vec![decline],&[])]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("round 1: 1 unchanged verdict(s) sent for cross-review"));
+    let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+    assert_eq!(
+        round.get("notes"),
+        Some(
+            &json!([{"thread":other,"record":"decisions/x.md","pointer":PROOF,"change":"review"}])
+        )
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn an_own_thread_reply_as_evidence_sends_no_note() -> Result<()> {
+    let h = fixture("review-evidence-own-thread")?;
+    let other = "echo:C0EXAMPLE09";
+    let reply = "echo:C0EXAMPLE01/reply";
+    let mut own = thread(KEY, 1, &["w1"]);
+    own.as_object_mut()
+        .context("thread object")?
+        .insert("records".to_owned(), json!(["decisions/x.md"]));
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[own, thread(other, 1, &["w1"])]),
+    )?;
+    h.put(
+        "thread-answer",
+        &json!({"data":{"threads":[{"input":reply,"thread_key":KEY}]}}),
+    )?;
+    let review = json!({"thread":other,"record":"decisions/x.md","verdict":"unchanged","reason":"unsettled","evidence":[reply]});
+    let result = json!({"done":[{"thread":KEY,"dispositions":[{"reason":"nothing-new","pointers":[NEW]}]},{"thread":other,"dispositions":[{"reason":"nothing-new","pointers":["echo:C0EXAMPLE09/0"]}]}],"notes":[]});
+    h.put(
+        "answers",
+        &json!([{"text":format!("record-review {review}\nthread-result {result}")}]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("round 1: 0 unchanged verdict(s) sent for cross-review"));
+    assert!(!h
+        .root
+        .join("data/agent-sessions/trial-test.r1x.round.json")
+        .exists());
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_failed_evidence_thread_lookup_sends_and_logs_the_note() -> Result<()> {
+    let h = fixture("review-thread-lookup-fails")?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "could not determine the thread of echo:C0EXAMPLE09/proof; sending review note"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        sent_to_cross(&h, "trial-test.r1x")?,
+        vec!["decisions/x.md".to_owned()]
+    );
     Ok(())
 }

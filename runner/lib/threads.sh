@@ -78,7 +78,7 @@ thread_result() {
 		printf '%s\n' '{"done":[],"notes":[]}'
 }
 
-# Convert unlisted unsettled reviews in the final worker message into cross-thread notes.
+# Convert unsettled reviews outside the evidence pointer's listed thread into cross-thread notes.
 # Citations are read after all workers finish, before the cross-thread session starts.
 review_notes() {
 	(
@@ -92,12 +92,20 @@ review_notes() {
 			| select(.record|record_path) | select((.evidence|type)=="array") | select(.evidence[0]|pointer)
 			| . as $review
 			| select(any($assignment[0].threads[]; .thread_key==$review.thread))
-			| select(any($assignment[0].threads[]; any(.records[]?; .==$review.record))|not)
 			| {thread,record,pointer:.evidence[0],change:"review"} ]
 		| unique_by(note_identity)')"
 	printf '%s\n' "$candidates" | jq -c '.[]' | while IFS= read -r candidate; do
 		path="$(printf '%s' "$candidate" | jq -r '.record')"
 		pointer="$(printf '%s' "$candidate" | jq -r '.pointer')"
+		if evidence_answer="$(ctx thread --json "$pointer" 2>/dev/null)" &&
+			evidence_key="$(printf '%s' "$evidence_answer" | jq -er '.data.threads[0].thread_key | strings | select(length>0)' 2>/dev/null)"; then
+			if jq -e --arg key "$evidence_key" --arg path "$path" \
+				'any(.threads[]; .thread_key==$key and any(.records[]?; .==$path))' "$2" >/dev/null; then
+				continue
+			fi
+		else
+			echo "run-cycle: could not determine the thread of $pointer; sending review note" >&2
+		fi
 		if shown="$(ctx record show "$path" --json)"; then
 			if printf '%s' "$shown" | jq -e --arg pointer "$pointer" '.data.cites | arrays | index($pointer) != null' >/dev/null; then
 				continue
