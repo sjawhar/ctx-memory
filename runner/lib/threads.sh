@@ -623,19 +623,21 @@ run_cite_gate() {
 		gate_left=$(((RUN_MINUTES*60-($(date +%s)-run_started))/60))
 		[ "$gate_left" -ge "$cross_minutes" ] || cross_minutes="$gate_left"
 	fi
-	[ "$cross_minutes" -gt 0 ] || return 1
-	start_session "$gate_dir" "$cross_minutes" "$prompt" || return 1
-	wait_sessions || return 1
-	gate_verdict="$(judge_session "$gate_dir" "$(cross_complete_line)")"
-	gate_status="$(printf '%s' "$gate_verdict" | jq '.status')"
-	last_stop="$(printf '%s' "$gate_verdict" | jq -r '.stop')"
-	write_session_result "$gate_dir" cross "$gate_status" \
-		"$(thread_session_fields "$gate_dir.threads.json" '{"done":[],"notes":[]}')" || return 1
-	check_session_marker "after the cite gate"
-	[ -z "$marker_moved" ] && [ -z "${run_terminated-}" ] || return 1
-	gate_changes="$(record_changes "$gate_dir.events.json")"
+	gate_changes='[]'
 	gate_result='{}'
-	[ "$gate_status" -ne 0 ] || gate_result="$(cross_result "$gate_dir")"
+	if [ "$cross_minutes" -gt 0 ]; then
+		start_session "$gate_dir" "$cross_minutes" "$prompt" || return 1
+		wait_sessions || return 1
+		gate_verdict="$(judge_session "$gate_dir" "$(cross_complete_line)")"
+		gate_status="$(printf '%s' "$gate_verdict" | jq '.status')"
+		last_stop="$(printf '%s' "$gate_verdict" | jq -r '.stop')"
+		write_session_result "$gate_dir" cross "$gate_status" \
+			"$(thread_session_fields "$gate_dir.threads.json" '{"done":[],"notes":[]}')" || return 1
+		check_session_marker "after the cite gate"
+		[ -z "$marker_moved" ] && [ -z "${run_terminated-}" ] || return 1
+		gate_changes="$(record_changes "$gate_dir.events.json")"
+		[ "$gate_status" -ne 0 ] || gate_result="$(cross_result "$gate_dir")"
+	fi
 	while IFS= read -r gate_note; do
 		[ -n "$gate_note" ] || continue
 		gate_path="$(printf '%s' "$gate_note" | jq -r '.record')"

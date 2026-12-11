@@ -1651,6 +1651,53 @@ fn a_second_refusal_keeps_the_decline_logs_it_and_moves_the_marker() -> Result<(
 }
 
 #[test]
+fn a_cite_gate_with_no_time_refuses_each_note_and_passes_the_window() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    std::fs::write(
+        h.root.join("after-session"),
+        "#!/bin/sh\ncase \"$1\" in *r1x) echo 3060 > \"$TEST_ROOT/clock\" ;; esac\n",
+    )?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true), note("decisions/y.md", true)]
+            ),
+            cross(
+                vec![],
+                vec![
+                    ack("decisions/x.md", Some("unsupported")),
+                    ack("decisions/y.md", Some("unsupported"))
+                ],
+                &[]
+            )
+        ]),
+    )?;
+    let out = h.run("echo 1500 > \"$TEST_ROOT/clock\"; run_started=0; run_thread_round 1")?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for path in ["decisions/x.md", "decisions/y.md"] {
+        assert!(
+            stderr.contains(&format!("cite gate refused {path} {PROOF}")),
+            "{stderr}"
+        );
+    }
+    assert!(h.calls().contains("marker advance w1"));
+    assert_eq!(
+        ledger(&h, "w1")?.pointer("/0/reason"),
+        Some(&json!("handoff-declined:unsupported"))
+    );
+    assert_eq!(saved_notes(&h)?, [] as [Value; 0]);
+    Ok(())
+}
+
+#[test]
 fn a_second_run_after_the_citation_starts_no_gate_session() -> Result<()> {
     let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
     gate_run(&h, refused(), gate_applies())?;
