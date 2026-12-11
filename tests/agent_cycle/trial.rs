@@ -357,9 +357,10 @@ record)
  path="$3"
  text=$(git -C "$memory" show "HEAD:$path")
  status=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("status: ")))|first|sub("status: ";"")')
+ kind=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("type: ")))|first|sub("type: ";"")')
  pointer=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("source: ")))|first|sub("source: ";"")')
  cites=$(printf '%s\n' "$text" | grep -oE '(echo|github):[A-Za-z0-9._/@#-]*' | jq -Rsc 'split("\n")|map(select(length>0))|unique')
- jq -nc --arg status "$status" --arg pointer "$pointer" --argjson cites "$cites" '{data:{frontmatter:{status:$status,source:$pointer},cites:$cites}}' ;;
+ jq -nc --arg status "$status" --arg kind "$kind" --arg pointer "$pointer" --argjson cites "$cites" '{data:{frontmatter:{type:$kind,status:$status,source:$pointer},cites:$cites}}' ;;
 resolve)
  shift
  if [ -f "$TEST_ROOT/omit-newest" ]; then
@@ -403,7 +404,10 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
  if [ ! -d "$TEST_ROOT/work-W" ]; then git clone -q "$remote" "$TEST_ROOT/work-W"; fi
  git -C "$TEST_ROOT/work-W" config user.email example-person@example.org
  git -C "$TEST_ROOT/work-W" config user.name 'Example Person'
- printf '%s\n' --- 'type: question' 'status: deferred' 'source: echo:C0EXAMPLE01/old' --- > "$TEST_ROOT/work-W/decisions/example.md"
+ if [ -f "$TEST_ROOT/w-example" ]; then cp "$TEST_ROOT/w-example" "$TEST_ROOT/work-W/decisions/example.md"; else
+  printf '%s\n' --- 'type: question' 'status: deferred' 'source: echo:C0EXAMPLE01/old' --- > "$TEST_ROOT/work-W/decisions/example.md"
+ fi
+ [ ! -f "$TEST_ROOT/w-other" ] || cp "$TEST_ROOT/w-other" "$TEST_ROOT/work-W/decisions/other.md"
  git -C "$TEST_ROOT/work-W" add .
  if ! git -C "$TEST_ROOT/work-W" diff --cached --quiet; then git -C "$TEST_ROOT/work-W" commit -qm W;git -C "$TEST_ROOT/work-W" push -q origin main; fi
  count=0; [ ! -f "$TEST_ROOT/w-count" ] || count=$(cat "$TEST_ROOT/w-count")
@@ -435,12 +439,18 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ "$TEST_COMMIT_C" = 1 ]; then
    rm "$clone/decisions/other.md"; continue
   fi
   case "$name" in other) source=echo:C0EXAMPLE09/x;;*) source=echo:C0EXAMPLE01/reply;;esac
-  printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# new reply' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
+  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/b-$name" ]; then
+   cp "$TEST_ROOT/b-$name" "$clone/decisions/$name.md"
+  else
+   printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# new reply' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
+  fi
  done
  git -C "$clone" add -A
  if ! git -C "$clone" diff --cached --quiet; then
   changed=true
-  git -C "$clone" commit -qm "$run_name" -m "Session: $run_name.r1w1"
+  trailer="$run_name.r1w1"
+  if [ "$CTX_EXECUTION" = trial-C ] && [ -f "$TEST_ROOT/foreign-trailer" ]; then trailer="$(cat "$TEST_ROOT/foreign-trailer")"; fi
+  git -C "$clone" commit -qm "$run_name" -m "Session: $trailer"
   git -C "$clone" push -q origin main
  fi
 fi
@@ -1248,6 +1258,7 @@ exec /usr/bin/jq "$@"
             "summary.json",
             "records.tsv",
             "record-diffs.txt",
+            "c3.tsv",
             "projection.json",
         ] {
             let begin = format!("thread-trial: begin {name}\n");
@@ -1889,6 +1900,9 @@ exec /usr/bin/jq "$@"
         std::fs::write(rig.root.join("no-events"), "")?;
         let out = rig.run(true, false)?;
         assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(
+            "thread-trial: run C has 1 commit paths that no changed put or removal explains"
+        ));
         assert_eq!(
             rig.json("summary.json")?
                 .pointer("/runs/C/commits_unexplained"),
@@ -1945,6 +1959,15 @@ exec /usr/bin/jq "$@"
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        for name in ["events.jsonl", "events.retry.jsonl"] {
+            assert!(
+                rig.root
+                    .join("out/sessions/trial-B.r1w1")
+                    .join(name)
+                    .is_file(),
+                "{name}"
+            );
+        }
         let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
         let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
         assert_eq!(
@@ -1998,6 +2021,28 @@ exec /usr/bin/jq "$@"
                 .pointer("/runs/B/commits_unexplained"),
             Some(&json!(0))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_rejects_commits_attributed_to_another_run_or_no_session() -> Result<()> {
+        for trailer in ["trial-B.r1w1", "outsider", ""] {
+            let rig = Rig::new()?;
+            std::fs::write(rig.root.join("foreign-trailer"), trailer)?;
+            let out = rig.run(true, false)?;
+            assert_eq!(out.status.code(), Some(1), "{trailer:?}");
+            let summary = rig.json("summary.json")?;
+            assert_eq!(
+                summary.pointer("/runs/C/commits_unexplained"),
+                Some(&json!(2)),
+                "{trailer:?}"
+            );
+            assert_eq!(
+                summary.pointer("/runs/B/commits_unexplained"),
+                Some(&json!(0)),
+                "{trailer:?}"
+            );
+        }
         Ok(())
     }
 
@@ -2091,6 +2136,357 @@ exec /usr/bin/jq "$@"
                 scans.lines().filter(|line| line.contains(window)).count() <= 1,
                 "{scans}"
             );
+        }
+        Ok(())
+    }
+    fn c3_text(kind: &str, status: &str, source: &str, body: &str) -> String {
+        format!("---\ntype: {kind}\nstatus: {status}\nsource: {source}\n---\n{body}\n")
+    }
+
+    fn c3_base(rig: &Rig, text: &str) -> Result<()> {
+        std::fs::write(rig.root.join("base/decisions/example.md"), text)?;
+        git(
+            &rig.root.join("base"),
+            &["commit", "-qam", "set base record"],
+        )
+    }
+
+    fn c3_field(row: &[String], index: usize) -> Result<&str> {
+        Ok(row.get(index).context("C3 column")?)
+    }
+
+    #[test]
+    fn c3_table_judges_the_control_by_settlement_not_any_change() -> Result<()> {
+        for (status, source, body, settled, cites, control) in [
+            (
+                "open",
+                "echo:C0EXAMPLE01/old",
+                "An unrelated note.",
+                "n",
+                "n",
+                "held",
+            ),
+            (
+                "closed",
+                "echo:C0EXAMPLE01/old",
+                "Settled.",
+                "y",
+                "n",
+                "broken",
+            ),
+            (
+                "open",
+                "echo:C0EXAMPLE01/reply",
+                "New evidence.",
+                "n",
+                "y",
+                "broken",
+            ),
+        ] {
+            let rig = Rig::new()?;
+            std::fs::write(
+                rig.root.join("w-example"),
+                c3_text("question", "open", "echo:C0EXAMPLE01/old", "# Record"),
+            )?;
+            std::fs::write(
+                rig.root.join("w-other"),
+                c3_text("question", status, source, body),
+            )?;
+            let out = rig.run(false, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let a = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+            let b = evidence_row(&rig, "c3.tsv", "decisions/other.md\t")?;
+            assert_eq!(c3_field(&a, 7)?, "held");
+            assert_eq!(c3_field(&b, 4)?, "y");
+            assert_eq!(c3_field(&b, 5)?, settled);
+            assert_eq!(c3_field(&b, 6)?, cites);
+            assert_eq!(c3_field(&b, 7)?, control);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_never_passes_an_unchanged_record_whose_status_is_not_open() -> Result<()> {
+        for changed in [false, true] {
+            let rig = Rig::new()?;
+            let base = c3_text("question", "decided", "echo:C0EXAMPLE01/old", "# Record");
+            c3_base(&rig, &base)?;
+            let b = if changed {
+                c3_text("question", "decided", "echo:C0EXAMPLE01/reply", "# Record")
+            } else {
+                base
+            };
+            std::fs::write(rig.root.join("b-example"), b)?;
+            let out = rig.run(false, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+            assert_eq!(
+                c3_field(&row, 15)?,
+                if changed { "candidate" } else { "fail" }
+            );
+            if changed {
+                assert_eq!(c3_field(&row, 11)?, "added");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_takes_a_meeting_moved_to_held_or_unconfirmed_as_settled() -> Result<()> {
+        for (status, settled, treatment) in [
+            ("unconfirmed", "y", "candidate"),
+            ("open", "n", "candidate"),
+            ("scheduled", "n", "fail"),
+        ] {
+            let rig = Rig::new()?;
+            let base = c3_text("meeting", "scheduled", "echo:C0EXAMPLE01/old", "# Record");
+            c3_base(&rig, &base)?;
+            std::fs::write(rig.root.join("w-example"), &base)?;
+            std::fs::write(
+                rig.root.join("b-example"),
+                c3_text("meeting", status, "echo:C0EXAMPLE01/old", "# Record"),
+            )?;
+            let out = rig.run(false, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+            assert_eq!(c3_field(&row, 1)?, "meeting");
+            assert_eq!(c3_field(&row, 10)?, settled);
+            assert_eq!(c3_field(&row, 15)?, treatment);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_reports_the_settling_citation_when_the_status_stays() -> Result<()> {
+        for (change, citation, treatment) in [
+            ("body", "n", "candidate"),
+            ("cite", "added", "candidate"),
+            ("none", "n", "fail"),
+        ] {
+            let rig = Rig::new()?;
+            let base = c3_text("meeting", "held", "echo:C0EXAMPLE01/old", "# Record");
+            c3_base(&rig, &base)?;
+            std::fs::write(rig.root.join("w-example"), &base)?;
+            let b = match change {
+                "body" => c3_text("meeting", "held", "echo:C0EXAMPLE01/old", "# Changed"),
+                "cite" => c3_text("meeting", "held", "echo:C0EXAMPLE01/reply", "# Record"),
+                _ => base,
+            };
+            std::fs::write(rig.root.join("b-example"), b)?;
+            let out = rig.run(false, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+            assert_eq!(c3_field(&row, 10)?, "n");
+            assert_eq!(c3_field(&row, 11)?, citation);
+            assert_eq!(c3_field(&row, 15)?, treatment);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_reports_unknown_when_run_w_left_windows() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("w-stuck"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        for record in ["decisions/example.md\t", "decisions/other.md\t"] {
+            assert_eq!(
+                c3_field(&evidence_row(&rig, "c3.tsv", record)?, 7)?,
+                "unknown"
+            );
+        }
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("thread-trial: C3 mechanical UNKNOWN")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_reports_a_failure_even_when_the_control_is_unknown() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("w-stuck"), "")?;
+        let out = rig.run(true, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("C3 mechanical FAIL"));
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_empty_population_is_unknown() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("settling.txt"), "")?;
+        let out = rig.command_with_control(false, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/c3.tsv"))?;
+        assert_eq!(rows.lines().count(), 1, "{rows}");
+        assert!(String::from_utf8_lossy(&out.stdout)
+            .contains("C3 mechanical UNKNOWN: control held 0/0"));
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_empty_population_does_not_hide_second_run_commits() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("settling.txt"), "")?;
+        let out = rig.command_with_control(true, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout)?;
+        assert!(stdout.contains("C3 mechanical FAIL"), "{stdout}");
+        assert!(stdout.contains("second-run commits 1"), "{stdout}");
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_counts_the_second_runs_commits() -> Result<()> {
+        for changed in [false, true] {
+            let rig = Rig::new()?;
+            let out = rig.run(changed, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout)?;
+            assert!(
+                stdout.contains(if changed {
+                    "C3 mechanical FAIL"
+                } else {
+                    "C3 mechanical PASS"
+                }),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains(if changed {
+                    "second-run commits 1"
+                } else {
+                    "second-run commits 0"
+                }),
+                "{stdout}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_reports_reviews_and_an_unrun_control() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        let out = rig.command_with_control(false, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+        assert_eq!(c3_field(&row, 7)?, "not-run");
+        assert_eq!(c3_field(&row, 12)?, "closed:settled");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("C3 mechanical UNKNOWN"));
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_includes_each_mapped_record_once() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("records.txt"), "decisions/example.md\n")?;
+        std::fs::write(rig.root.join("settling.txt"), "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/example.md\techo:C0EXAMPLE01/old\ndecisions/other.md\techo:C0EXAMPLE01/reply\n")?;
+        let out = rig.command_with_control(false, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/c3.tsv"))?;
+        assert_eq!(
+            rows.lines()
+                .filter(|line| line.starts_with("decisions/example.md\t"))
+                .count(),
+            1,
+            "{rows}"
+        );
+        assert_eq!(
+            rows.lines()
+                .filter(|line| line.starts_with("decisions/other.md\t"))
+                .count(),
+            1,
+            "{rows}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn c3_table_accepts_a_changed_record_with_an_already_cited_source() -> Result<()> {
+        let rig = Rig::new()?;
+        let base = c3_text("question", "open", "echo:C0EXAMPLE01/reply", "# Record");
+        c3_base(&rig, &base)?;
+        std::fs::write(rig.root.join("w-example"), &base)?;
+        std::fs::write(
+            rig.root.join("b-example"),
+            c3_text("question", "deferred", "echo:C0EXAMPLE01/reply", "# Record"),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+        assert_eq!(c3_field(&row, 10)?, "n");
+        assert_eq!(c3_field(&row, 11)?, "already");
+        assert_eq!(c3_field(&row, 15)?, "candidate");
+        Ok(())
+    }
+
+    #[test]
+    fn c3_table_classifies_settled_status_by_record_type() -> Result<()> {
+        for (kind, status, expected) in [
+            ("commitment", "completed", "y"),
+            ("question", "answered", "y"),
+            ("decision", "superseded", "y"),
+            ("decision", "decided", "n"),
+            ("meeting", "held", "y"),
+            ("metric", "superseded", "y"),
+            ("other", "closed", "y"),
+        ] {
+            let rig = Rig::new()?;
+            let base = c3_text(kind, "open", "echo:C0EXAMPLE01/old", "# Fixture");
+            c3_base(&rig, &base)?;
+            std::fs::write(rig.root.join("w-example"), &base)?;
+            std::fs::write(
+                rig.root.join("b-example"),
+                c3_text(kind, status, "echo:C0EXAMPLE01/old", "# Fixture"),
+            )?;
+            let out = rig.run(false, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+            assert_eq!(c3_field(&row, 10)?, expected, "{kind}/{status}");
+            assert_eq!(c3_field(&row, 15)?, "candidate");
         }
         Ok(())
     }

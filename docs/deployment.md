@@ -279,6 +279,11 @@ The output directory contains:
   The W status and change flag are `-` when W did not run.
 - `record-diffs.txt`: W against the base, B against the base, and C against B, for each
   requested record and every other path C changed.
+- `c3.tsv`: one row per settling-map record, with type-aware status and citation evidence for
+  W and B, B's reviews, and C's change flag. Any B change is a treatment candidate; a reader
+  checks whether it is correct. The `C3 mechanical` line summarizes the control, candidates,
+  C's commits and unreachable records. It is evidence, not a verdict on correctness, and it
+  does not change the trial's exit status.
 - `changes.tsv`: each successful record put's per-path `changed` flag, and each successful
   removal. `commit-log.tsv` lists each changed path with its commit and `Session:` trailer.
   `reviews.tsv` lists valid `record-review` lines from each sealed worker-session attempt.
@@ -305,7 +310,8 @@ The output directory contains:
 The job log prints each file between `thread-trial: begin <file>` and `thread-trial: end
 <file>` as soon as it is complete: after each run, a `thread-trial: run <run> {…}` line with its
 readings and its `report-<run>.tsv`; after the runs, `changes.tsv`, `commit-log.tsv`,
-`reviews.tsv`, `summary.json`, `records.tsv` and `record-diffs.txt`; and `projection.json` last.
+`reviews.tsv`, `summary.json`, `records.tsv`, `record-diffs.txt` and `c3.tsv`; and
+`projection.json` last.
 Each runner call runs in the background while the trial waits for it, so
 a stop signal (the job's task timeout, say) reaches the trial at once: it tells the runner to
 stop, prints a `summary.json` of the runs so far and every file not printed yet, and exits 1.

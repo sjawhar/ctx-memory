@@ -118,7 +118,7 @@ stopped() {
     [ -z "$runner_pid" ] || kill -TERM "$runner_pid" 2>/dev/null || :
     echo 'thread-trial: stopped by a signal; printing the results it has' >&2
     if [ -n "${runs-}" ]; then write_summary || :; fi
-    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv changes.tsv commit-log.tsv reviews.tsv summary.json records.tsv record-diffs.txt projection.json; do
+    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv changes.tsv commit-log.tsv reviews.tsv summary.json records.tsv record-diffs.txt c3.tsv projection.json; do
         print_block "$file"
     done
     exit 1
@@ -609,7 +609,10 @@ for run in A B C; do
     unexplained="$(awk -F '\t' -v run="$run" 'NR==FNR {if (FNR>1 && $6=="true") explained[$1 FS $2 FS $5]=1; next} FNR>1 && $1==run && !(($1 FS $3 FS $4) in explained) {n++} END {print n+0}' "$scratch/changes.tsv" "$scratch/commit-log.tsv")"
     runs="$(printf '%s' "$runs" | jq -c --arg run "$run" --argjson puts "$changed_puts" --argjson unexplained "$unexplained" --argjson malformed "$malformed" \
         '.[$run] += {changed_puts:$puts,commits_unexplained:$unexplained,malformed_reviews:$malformed}')"
-    [ "$unexplained" -eq 0 ] || trial_status=1
+    if [ "$unexplained" -ne 0 ]; then
+        printf 'thread-trial: run %s has %s commit paths that no changed put or removal explains\n' "$run" "$unexplained" >&2
+        trial_status=1
+    fi
 done
 second_run_writes="$(jq -Rn '[inputs|split("\t")|select(.[0]=="C")|{commit:.[1],session:.[2],path:.[3]}]
     | reduce .[] as $row ([]; if length>0 and .[-1].commit==$row.commit and .[-1].session==$row.session
@@ -672,6 +675,73 @@ while IFS= read -r record || [ -n "$record" ]; do
 done <"$scratch/diff-paths"
 mv "$scratch/record-diffs.txt" "$out/record-diffs.txt"
 print_block record-diffs.txt
+# This table is mechanical evidence for a reader, not a judgment of whether an update is correct.
+printf 'record\ttype\tstatus_base\tstatus_W\tchanged_W\tsettled_status_W\tcites_settling_W\tcontrol\tstatus_B\tchanged_B\tsettled_status_B\tcites_settling_B\treview_B\tstatus_C\tchanged_C\ttreatment\n' >"$scratch/c3.tsv"
+if [ -n "$settling" ]; then
+    cut -f1 "$scratch/map" | sort -u >"$scratch/c3-table-records"
+else
+    : >"$scratch/map"
+    : >"$scratch/c3-table-records"
+fi
+windows_left="$(printf '%s' "$w_summary" | jq -r '.windows_left // 0')"
+while IFS= read -r record || [ -n "$record" ]; do
+    [ -n "$record" ] || continue
+    original="$(record_at "$scratch/tree.git" "$base" "$record")"
+    after_b="$(record_at "$scratch/tree.git" "$head_b" "$record")"
+    after_c="$(record_at "$scratch/tree.git" "$head_c" "$record")"
+    after_w="$original" w_run=n changed_w=-
+    if [ -n "$c3" ]; then
+        after_w="$(record_at "$scratch/w-tree.git" "$w_head" "$record")"
+        w_run=y changed_w=n
+        git --git-dir="$scratch/w-tree.git" diff --quiet "$base" "$w_head" -- "$record" || changed_w=y
+    fi
+    changed_b=n changed_c=n
+    git --git-dir="$scratch/tree.git" diff --quiet "$base" "$head_b" -- "$record" || changed_b=y
+    git --git-dir="$scratch/tree.git" diff --quiet "$head_b" "$head_c" -- "$record" || changed_c=y
+    pointers="$(jq -Rnc --arg record "$record" '[inputs|split("\t")|select(.[0]==$record)|.[1]]' "$scratch/map")"
+    review="$(awk -F '\t' -v record="$record" '$1=="B" && $4==record {if (n++) printf ";"; printf "%s:%s",$5,$6} END {if (!n) printf "-"}' "$out/reviews.tsv")"
+    jq -nr --arg path "$record" --argjson base "$original" --argjson w "$after_w" \
+        --argjson b "$after_b" --argjson c "$after_c" --argjson pointers "$pointers" \
+        --arg w_run "$w_run" --argjson windows_left "$windows_left" --arg cw "$changed_w" \
+        --arg cb "$changed_b" --arg cc "$changed_c" --arg review "$review" '
+        def settled($type;$status):
+            if $type=="commitment" then $status|IN("completed","closed","superseded")
+            elif $type=="question" then $status|IN("answered","closed","superseded")
+            elif $type=="decision" then $status|IN("superseded","closed")
+            elif $type=="meeting" then $status|IN("held","cancelled","unconfirmed")
+            elif $type=="metric" then $status=="superseded"
+            else $status|IN("superseded","closed") end;
+        def overlap($left;$right): any($left[]; . as $pointer | ($right|index($pointer))!=null);
+        def yn: if . then "y" else "n" end;
+        ($base.frontmatter.type // "") as $type
+        | ($base.frontmatter.status // "") as $base_status
+        | ($w.frontmatter.status // "") as $w_status
+        | ($b.frontmatter.status // "") as $b_status
+        | (if $w_run=="y" then (($w_status!=$base_status and settled($type;$w_status))|yn) else "-" end) as $w_settled
+        | (if $w_run=="y" then (overlap(($w.cites-$base.cites);$pointers)|yn) else "-" end) as $w_cites
+        | (($b_status!=$base_status and settled($type;$b_status))|yn) as $b_settled
+        | (if overlap(($b.cites-$base.cites);$pointers) then "added"
+           elif overlap($base.cites;$pointers) then "already" else "n" end) as $b_cites
+        | (if $w_run!="y" then "not-run"
+           elif $windows_left>0 then "unknown"
+           elif $w_settled=="y" or $w_cites=="y" then "broken" else "held" end) as $control
+        | [$path,$type,$base_status,(if $w_run=="y" then $w_status else "-" end),$cw,$w_settled,$w_cites,$control,
+           $b_status,$cb,$b_settled,$b_cites,$review,($c.frontmatter.status // ""),$cc,
+           (if $cb=="y" then "candidate" else "fail" end)] | @tsv' >>"$scratch/c3.tsv"
+done <"$scratch/c3-table-records"
+mv "$scratch/c3.tsv" "$out/c3.tsv"
+print_block c3.tsv
+awk -F '\t' 'NR>1 {n++; if ($8=="held") held++; if ($8=="broken") broken++; if ($8=="unknown" || $8=="not-run") unknown++; if ($16=="candidate") candidates++} END {print n+0,held+0,candidates+0,broken+0,unknown+0}' "$out/c3.tsv" >"$scratch/c3-counts"
+read -r c3_total c3_held c3_candidates c3_broken c3_unknown <"$scratch/c3-counts"
+c3_unreachable=0
+if [ -f "$out/settling.tsv" ]; then
+    c3_unreachable="$(jq -Rn '[inputs|split("\t")] | .[1:] | group_by(.[0]) | [ .[] | select(all(.[]; .[8]!="thread" and .[8]!="cited")) ] | length' "$out/settling.tsv")"
+fi
+if [ "$c3_candidates" -ne "$c3_total" ] || [ "$c3_broken" -ne 0 ] || [ "$c_commits" -ne 0 ] || [ "$c3_unreachable" -ne 0 ]; then c3_verdict=FAIL
+elif [ "$c3_total" -eq 0 ] || [ "$c3_unknown" -ne 0 ]; then c3_verdict=UNKNOWN
+else c3_verdict=PASS; fi
+printf 'thread-trial: C3 mechanical %s: control held %s/%s, treatment candidates %s/%s, second-run commits %s, records with no reachable settling message %s\n' \
+    "$c3_verdict" "$c3_held" "$c3_total" "$c3_candidates" "$c3_total" "$c_commits" "$c3_unreachable"
 cp -R "$scratch/runner-data/agent-sessions" "$out/sessions"
 
 # The windows the projection counts: each dated from --project-from up to --project-to, for the
