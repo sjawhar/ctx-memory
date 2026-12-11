@@ -94,9 +94,10 @@ print_block() {
 # what the ingest's cross-thread step would add to each thread; null until B has ended.
 write_summary() {
     jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "${c_commits:-null}" \
+        --argjson writes "${second_run_writes:-[]}" \
         '{base:$base,runs:($runs+{W:$w}),
         cross_cost_per_thread:(if ($runs.B.threads//0)>0 and $runs.B.cross_cost!=null then $runs.B.cross_cost/$runs.B.threads else null end),
-        second_run_commits:$commits}' >"$out/summary.json"
+        second_run_commits:$commits,second_run_writes:$writes}' >"$out/summary.json"
 }
 # Every runner call runs in the background while the trial waits for it, so a stop signal (the
 # job's task timeout, say, which Cloud Run follows with SIGKILL ten seconds later) runs the trap
@@ -117,7 +118,7 @@ stopped() {
     [ -z "$runner_pid" ] || kill -TERM "$runner_pid" 2>/dev/null || :
     echo 'thread-trial: stopped by a signal; printing the results it has' >&2
     if [ -n "${runs-}" ]; then write_summary || :; fi
-    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv summary.json records.tsv projection.json; do
+    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv changes.tsv commit-log.tsv reviews.tsv summary.json records.tsv record-diffs.txt projection.json; do
         print_block "$file"
     done
     exit 1
@@ -230,10 +231,8 @@ if [ -n "$settling" ]; then
         fi
     done <"$scratch/map"
 fi
-# Each record's threads as the tree has them at the base commit, which the last step compares run
-# B's citations with: read now, from server A, so the trial builds no other index of the share.
-# The answers are kept whole, threads of no eligible message too; a record whose threads all drop
-# adds none to the replay.
+# Read each record's base threads from server A for the replay and the cited-source route.
+# Keep threads with no eligible messages in the answers, but do not replay them.
 : >"$scratch/record-threads.jsonl"
 if [ -n "$records" ]; then
     while IFS= read -r record || [ -n "$record" ]; do
@@ -257,18 +256,25 @@ workers=4
     fail "$(wc -l <"$scratch/threads") trial threads are more than the $((100 * workers)) run A can replay"
 if [ -n "$settling" ]; then
     printf 'record\tpointer\tstored\twindow\tthread_key\teligible\tassigned\tread_route\treach\n' >"$out/settling.tsv"
-    : >"$scratch/map-windows"
-    while IFS="$tab" read -r record pointer; do
-        stored=n window=- key=- eligible=n assigned=n route=- reach=
+    cut -f2 "$scratch/map" | sort -u >"$scratch/map-pointers"
+    jq -Rsc 'split("\n")|map(select(length>0)|{key:.,value:true})|from_entries' "$scratch/map-pointers" >"$scratch/map-pointer-index.json"
+    : >"$scratch/map-index.jsonl"
+    if [ -s "$scratch/map-pointers" ]; then
         for dir in "$data"/windows/*; do
             [ -f "$dir/records.jsonl" ] || continue
-            grep -qF -- "$pointer" "$dir/records.jsonl" || continue
-            if jq -ne --arg pointer "$pointer" 'any(inputs; .record.pointer == $pointer)' "$dir/records.jsonl" >/dev/null; then
-                stored=y
-                window="${dir##*/}"
-                printf '%s\n' "$pointer" >>"$scratch/map-windows"
-            fi
+            jq -rc --slurpfile pointers "$scratch/map-pointer-index.json" --arg window "${dir##*/}" '
+                .record.pointer as $pointer
+                | select(($pointer|type)=="string" and ($pointers[0][$pointer] // false))
+                | {pointer:$pointer,window:$window}' "$dir/records.jsonl" >>"$scratch/map-index.jsonl" ||
+                fail "could not decode $dir/records.jsonl"
         done
+    fi
+    jq -s 'reduce .[] as $entry ({}; .[$entry.pointer]=$entry.window)' "$scratch/map-index.jsonl" >"$scratch/map-index.json"
+    jq -r 'keys[]' "$scratch/map-index.json" >"$scratch/map-windows"
+    while IFS="$tab" read -r record pointer; do
+        stored=n key=- eligible=n assigned=n route=- reach=
+        window="$(jq -r --arg pointer "$pointer" '.[$pointer] // "-"' "$scratch/map-index.json")"
+        [ "$window" = - ] || stored=y
         if ctx thread --json "$pointer" >"$scratch/map-answer" 2>/dev/null; then
             key="$(jq -r '.data.threads[0].thread_key // "-"' "$scratch/map-answer")"
         fi
@@ -462,6 +468,7 @@ for run in A B C; do
         pid_main="$new_pid"
     fi
     before="$(git --git-dir="$scratch/tree.git" rev-parse main)"
+    printf '%s\n' "$before" >"$scratch/before-$run"
     # Each run starts with an empty thread state, so no note another run's cross-thread step left
     # unapplied is applied in this one.
     rm -f "$scratch/runner-data/agent-sessions/thread-state.json"
@@ -523,57 +530,148 @@ for run in A B C; do
 done
 head_b="$(cat "$scratch/head-B")" head_c="$(cat "$scratch/head-C")"
 c_commits="$(git --git-dir="$scratch/tree.git" rev-list --count "$head_b..$head_c")"
+printf 'run\tsession\tkind\tput\tpath\tchanged\n' >"$scratch/changes.tsv"
+printf 'run\tcommit\tsession\tpath\n' >"$scratch/commit-log.tsv"
+printf 'run\tsession\tthread\trecord\tverdict\treason\tevidence\n' >"$scratch/reviews.tsv"
+: >"$scratch/changes.jsonl"
+: >"$scratch/reviews.jsonl"
+for run in A B C; do
+    before="$(cat "$scratch/before-$run")" head="$(cat "$scratch/head-$run")"
+    git --git-dir="$scratch/tree.git" log --reverse \
+        --format='COMMIT%x09%H%x09%(trailers:key=Session,valueonly,separator=%x2C)' --name-only "$before..$head" |
+        awk -F '\t' -v run="$run" 'BEGIN {OFS="\t"} $1=="COMMIT" {commit=$2; session=$3; next} NF && $0!="" {print run,commit,session,$0}' >>"$scratch/commit-log.tsv"
+    for session_dir in "$scratch"/runner-data/agent-sessions/*; do
+        [ -d "$session_dir" ] || continue
+        session="${session_dir##*/}"
+        jq -ne -L "$script_dir/lib" --arg execution "trial-$run" --arg session "$session" \
+            'include "contract"; $session | session_name($execution)' >/dev/null || continue
+        result="$scratch/runner-data/agent-sessions/$session.result.json"
+        kind=-
+        [ ! -f "$result" ] || kind="$(jq -r '.kind // "-"' "$result")"
+        set --
+        [ ! -f "$session_dir/events.jsonl" ] || set -- "$@" "$session_dir/events.jsonl"
+        for events in "$session_dir"/events*.jsonl; do
+            [ "$events" = "$session_dir/events.jsonl" ] || [ ! -f "$events" ] || printf '%s\n' "$events"
+        done | sort -V >"$scratch/attempt-files"
+        while IFS= read -r events; do set -- "$@" "$events"; done <"$scratch/attempt-files"
+        [ "$#" -gt 0 ] || continue
+        jq -Rnc --arg run "$run" --arg session "$session" --arg kind "$kind" '
+            reduce (inputs | fromjson? | objects) as $event
+              ({starts:{},puts:0,removals:0,rows:[]};
+                if $event.type=="tool_execution_start" and $event.toolName=="ctx_record_rm" then
+                    .starts[($event.toolCallId|tostring)]=$event.args.path
+                elif $event.type=="tool_execution_end" and $event.toolName=="ctx_record_put" and $event.isError==false then
+                    .puts+=1 | .puts as $ordinal
+                    | .rows += [$event.result.details.changes[]?
+                        | select((.path|type)=="string" and (.changed|type)=="boolean")
+                        | {run:$run,session:$session,kind:$kind,put:($ordinal|tostring),path,changed}]
+                elif $event.type=="tool_execution_end" and $event.toolName=="ctx_record_rm" and $event.isError==false then
+                    .removals+=1 | .removals as $ordinal
+                    | (.starts[($event.toolCallId|tostring)] // $event.args.path // null) as $path
+                    | if ($path|type)=="string" then
+                        .rows += [{run:$run,session:$session,kind:$kind,put:("rm:"+($ordinal|tostring)),path:$path,changed:true}]
+                      else . end
+                else . end)
+            | .rows[]' "$@" >>"$scratch/changes.jsonl"
+        if [ "$kind" != worker ]; then
+            [ "$kind" = - ] || continue
+            case "$session" in *.r*w*) ;; *) continue ;; esac
+        fi
+        for events do
+            jq -Rnc -L "$script_dir/lib" --arg run "$run" --arg session "$session" '
+                include "contract";
+                def pointer: type=="string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
+                def valid_review:
+                    type=="object" and (.thread|type=="string") and (.record|record_path)
+                    and (.evidence|type=="array" and all(.[];pointer))
+                    and (if .verdict=="closed" or .verdict=="updated" then
+                            (.reason|IN("settled","superseded","held","unconfirmed","new-evidence"))
+                            and (.evidence|length>0)
+                         elif .verdict=="unchanged" then (.reason|IN("current","unsettled","conflict"))
+                         elif .verdict=="noted" then .reason=="other-thread"
+                         else false end);
+                reduce (inputs|fromjson?|select(.type?=="message_end" and .message.role?=="assistant")|.message) as $message (null; $message)
+                | [.content[]?|select(.type?=="text")|.text] | join("\n") | split("\n")[]
+                | select(startswith("record-review "))
+                | (ltrimstr("record-review ") | try fromjson catch null) as $review
+                | if ($review|valid_review) then
+                    {run:$run,session:$session,valid:true,thread:$review.thread,record:$review.record,
+                     verdict:$review.verdict,reason:$review.reason,evidence:($review.evidence|join(","))}
+                  else {run:$run,session:$session,valid:false} end' "$events" >>"$scratch/reviews.jsonl"
+        done
+    done
+done
+jq -r '[.run,.session,.kind,.put,.path,(.changed|tostring)]|@tsv' "$scratch/changes.jsonl" >>"$scratch/changes.tsv"
+jq -r 'select(.valid)|[.run,.session,.thread,.record,.verdict,.reason,.evidence]|@tsv' "$scratch/reviews.jsonl" >>"$scratch/reviews.tsv"
+for run in A B C; do
+    changed_puts="$(jq -s --arg run "$run" '[.[]|select(.run==$run and .changed==true and (.put|startswith("rm:")|not))]|length' "$scratch/changes.jsonl")"
+    malformed="$(jq -s --arg run "$run" '[.[]|select(.run==$run and .valid==false)]|length' "$scratch/reviews.jsonl")"
+    unexplained="$(awk -F '\t' -v run="$run" 'NR==FNR {if (FNR>1 && $6=="true") explained[$1 FS $2 FS $5]=1; next} FNR>1 && $1==run && !(($1 FS $3 FS $4) in explained) {n++} END {print n+0}' "$scratch/changes.tsv" "$scratch/commit-log.tsv")"
+    runs="$(printf '%s' "$runs" | jq -c --arg run "$run" --argjson puts "$changed_puts" --argjson unexplained "$unexplained" --argjson malformed "$malformed" \
+        '.[$run] += {changed_puts:$puts,commits_unexplained:$unexplained,malformed_reviews:$malformed}')"
+    [ "$unexplained" -eq 0 ] || trial_status=1
+done
+second_run_writes="$(jq -Rn '[inputs|split("\t")|select(.[0]=="C")|{commit:.[1],session:.[2],path:.[3]}]
+    | reduce .[] as $row ([]; if length>0 and .[-1].commit==$row.commit and .[-1].session==$row.session
+        then .[-1].paths += [$row.path] else .+[{commit:$row.commit,session:$row.session,paths:[$row.path]}] end)' "$scratch/commit-log.tsv")"
+mv "$scratch/changes.tsv" "$out/changes.tsv"
+mv "$scratch/commit-log.tsv" "$out/commit-log.tsv"
+mv "$scratch/reviews.tsv" "$out/reviews.tsv"
+print_block changes.tsv
+print_block commit-log.tsv
+print_block reviews.tsv
 write_summary
 print_block summary.json
-# The rows are written in the scratch, and the file reaches the output directory only once every
-# row is there, so a stop before then prints no records block rather than a partial one.
-printf 'path\tstatus_base\tstatus_after_W\tstatus_after_B\tstatus_after_C\tchanged_B\tchanged_C\tcites_own_thread\n' >"$scratch/records.tsv"
+# Complete the record table before publishing it.
+printf 'path\tstatus_base\tstatus_after_W\tstatus_after_B\tstatus_after_C\tchanged_W\tchanged_B\tchanged_C\n' >"$scratch/records.tsv"
+: >"$scratch/diff-paths"
 if [ -n "$records" ]; then
-    # Run B's cross-thread round files, one path a line: each <session>.round.json whose session
-    # is one of execution trial-B's (contract.jq's session_name), in any task attempt of it.
-    set -- "$scratch"/runner-data/agent-sessions/*.round.json
-    b_rounds=
-    if [ -f "$1" ]; then
-        b_rounds="$(jq -rn -L "$script_dir/lib" --arg execution trial-B 'include "contract";
-            $ARGS.positional[] | select(sub(".*/"; "") | rtrimstr(".round.json") | session_name($execution))' --args "$@")"
-    fi
     while IFS= read -r record || [ -n "$record" ]; do
         [ -n "$record" ] || continue
+        printf '%s\n' "$record" >>"$scratch/diff-paths"
         original="$(record_at "$scratch/tree.git" "$base" "$record")"
-        jq -sc --arg record "$record" 'map(select(.record==$record))|first|.answer' "$scratch/record-threads.jsonl" >"$scratch/own-keys.json"
         after_b="$(record_at "$scratch/tree.git" "$head_b" "$record")"
         after_c="$(record_at "$scratch/tree.git" "$head_c" "$record")"
-        after_w="$original"
-        [ -z "$c3" ] || after_w="$(record_at "$scratch/w-tree.git" "$w_head" "$record")"
-        old_pointers="$(printf '%s' "$original" | jq -c '.cites')"
-        added="$(printf '%s' "$after_b" | jq -c --argjson old "$old_pointers" '.cites-$old')"
-        own=n unread=
-        printf '%s' "$added" | jq -r '.[]' >"$scratch/added-pointers"
-        while IFS= read -r pointer; do
-            # A citation `ctx thread` refuses (an unregistered pointer, say) leaves the reading
-            # unknown rather than stopping the trial after its runs, before its results.
-            if ! keys="$(ctx thread --json "$pointer")"; then
-                printf 'thread-trial: %s cites %s, which ctx thread refused, so whether it cites its own thread is unknown: %s\n' \
-                    "$record" "$pointer" "$keys" >&2
-                unread=1
-                continue
-            fi
-            if printf '%s' "$keys" | jq -e --slurpfile own "$scratch/own-keys.json" 'any(.data.threads[];.thread_key|IN($own[0].data.threads[].thread_key))' >/dev/null; then own=y; fi
-            printf '%s\n' "$b_rounds" | while IFS= read -r round_file; do
-                [ -n "$round_file" ] || continue
-                if jq -e --arg record "$record" --arg pointer "$pointer" 'any(.notes[];.record==$record and .pointer==$pointer)' "$round_file" >/dev/null; then echo y; fi
-            done | grep -q y && own=y
-        done <"$scratch/added-pointers"
-        [ "$own" = y ] || [ -z "$unread" ] || own='?'
+        w_status=- changed_w=-
+        if [ -n "$c3" ]; then
+            after_w="$(record_at "$scratch/w-tree.git" "$w_head" "$record")"
+            w_status="$(printf '%s' "$after_w" | jq -r '.frontmatter.status//""')"
+            changed_w=n
+            git --git-dir="$scratch/w-tree.git" diff --quiet "$base" "$w_head" -- "$record" || changed_w=y
+        fi
         changed_b=n changed_c=n
         git --git-dir="$scratch/tree.git" diff --quiet "$base" "$head_b" -- "$record" || changed_b=y
         git --git-dir="$scratch/tree.git" diff --quiet "$head_b" "$head_c" -- "$record" || changed_c=y
-        jq -nr --arg path "$record" --argjson base "$original" --argjson w "$after_w" --argjson b "$after_b" --argjson c "$after_c" \
-            --arg cb "$changed_b" --arg cc "$changed_c" --arg own "$own" '[$path,($base.frontmatter.status//""),($w.frontmatter.status//""),($b.frontmatter.status//""),($c.frontmatter.status//""),$cb,$cc,$own]|@tsv' >>"$scratch/records.tsv"
+        jq -nr --arg path "$record" --argjson base "$original" --arg w "$w_status" --argjson b "$after_b" --argjson c "$after_c" \
+            --arg cw "$changed_w" --arg cb "$changed_b" --arg cc "$changed_c" \
+            '[$path,($base.frontmatter.status//""),$w,($b.frontmatter.status//""),($c.frontmatter.status//""),$cw,$cb,$cc]|@tsv' >>"$scratch/records.tsv"
     done <"$records"
 fi
 mv "$scratch/records.tsv" "$out/records.tsv"
 print_block records.tsv
+git --git-dir="$scratch/tree.git" diff --name-only "$head_b" "$head_c" >"$scratch/c-diff-paths"
+while IFS= read -r record || [ -n "$record" ]; do
+    [ -n "$record" ] || continue
+    grep -Fxq -- "$record" "$scratch/diff-paths" || printf '%s\n' "$record" >>"$scratch/diff-paths"
+done <"$scratch/c-diff-paths"
+: >"$scratch/record-diffs.txt"
+while IFS= read -r record || [ -n "$record" ]; do
+    [ -n "$record" ] || continue
+    {
+        printf '=== %s\n--- W base..W\n' "$record"
+        if [ -z "$c3" ]; then echo '(not run)'
+        elif git --git-dir="$scratch/w-tree.git" diff --quiet "$base" "$w_head" -- "$record"; then echo '(no change)'
+        else git --git-dir="$scratch/w-tree.git" diff --no-color --no-ext-diff -U3 "$base" "$w_head" -- "$record"; fi
+        echo '--- B base..B'
+        if git --git-dir="$scratch/tree.git" diff --quiet "$base" "$head_b" -- "$record"; then echo '(no change)'
+        else git --git-dir="$scratch/tree.git" diff --no-color --no-ext-diff -U3 "$base" "$head_b" -- "$record"; fi
+        echo '--- C B..C'
+        if git --git-dir="$scratch/tree.git" diff --quiet "$head_b" "$head_c" -- "$record"; then echo '(no change)'
+        else git --git-dir="$scratch/tree.git" diff --no-color --no-ext-diff -U3 "$head_b" "$head_c" -- "$record"; fi
+    } >>"$scratch/record-diffs.txt"
+done <"$scratch/diff-paths"
+mv "$scratch/record-diffs.txt" "$out/record-diffs.txt"
+print_block record-diffs.txt
 cp -R "$scratch/runner-data/agent-sessions" "$out/sessions"
 
 # The windows the projection counts: each dated from --project-from up to --project-to, for the
