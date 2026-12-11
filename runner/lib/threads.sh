@@ -538,14 +538,13 @@ record_changes() {
 		| group_by(.path) | map({path:.[0].path,changed:any(.[];.changed)})' "$1"
 }
 
-# The timestamp of the newest stored version of one resolved pointer. Resolve supplies a fixed
-# precision UTC timestamp; comparing those strings preserves subsecond ordering.
+# Resolve returns the newest stored version of a message, or each message of a cited thread.
+# Its fixed-precision UTC timestamps sort in source-time order.
 cite_source_time() {
-	ctx --json resolve "$1" 2>/dev/null | jq -er --arg pointer "$1" '
-		[.data.results[]? | select(.error==null) | .records[]?
-			| select(.pointer==$pointer) | .ts | strings
+	ctx --json resolve "$1" 2>/dev/null | jq -er '
+		[.data.results[]? | select(.error==null) | .records[]? | .ts | strings
 			| select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{9}Z$"))]
-		| if length==1 then .[0] else empty end'
+		| if length>0 then max else empty end'
 }
 
 # Capture eligibility before cross-thread work changes the record or its citations.

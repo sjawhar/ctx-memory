@@ -1605,3 +1605,28 @@ fn the_cite_gate_logs_each_citation_it_writes() -> Result<()> {
         .contains("cite gate cited echo:C0EXAMPLE09/proof on decisions/x.md"));
     Ok(())
 }
+
+#[test]
+fn a_readable_thread_citation_compares_its_latest_message() -> Result<()> {
+    let mut times = gate_times();
+    times.as_object_mut().context("source times")?.insert(
+        "gmail:thread/cccccccccccccccc".into(),
+        json!({"data":{"results":[{"pointer":"gmail:thread/cccccccccccccccc","error":null,
+        "text":"Example conversation","records":[
+            {"pointer":"gmail:aaaaaaaaaaaaaaaa","ts":"2026-11-19T00:00:00.000000000Z"},
+            {"pointer":"gmail:bbbbbbbbbbbbbbbb","ts":"2026-11-21T00:00:00.000000000Z"}
+        ]}]}}),
+    );
+    let h = gate_fixture("open", &["gmail:thread/cccccccccccccccc"], &times)?;
+    let out = gate_run(&h, refused(), gate_applies())?;
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cited source(s) unreadable"));
+    *times
+        .pointer_mut("/gmail:thread~1cccccccccccccccc/data/results/0/records/1/ts")
+        .context("latest message timestamp")? = json!("2026-11-19T12:00:00.000000000Z");
+    let control = gate_fixture("open", &["gmail:thread/cccccccccccccccc"], &times)?;
+    let out = gate_run(&control, refused(), gate_applies())?;
+    assert!(control.calls().contains("start trial-test.r1g"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cited source(s) unreadable"));
+    Ok(())
+}
