@@ -532,3 +532,45 @@ fn probe_command_rejects_a_newline_named_output_entry() -> Result<()> {
     assert!(String::from_utf8_lossy(&out.stderr).contains("replay-probe: --out must be empty"));
     Ok(())
 }
+
+#[test]
+fn probe_command_accepts_empty_output_without_gnu_find() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::create_dir(rig.root.join("out"))?;
+    let bin = rig.root.join("fake-bin");
+    std::fs::create_dir(&bin)?;
+    write_executable(
+        &bin.join("find"),
+        "#!/bin/sh\necho 'find: unsupported -printf' >&2\nexit 1\n",
+    )?;
+    let out = run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?;
+    ok(&out)?;
+    Ok(())
+}
+
+#[test]
+fn probe_command_accepts_a_minimal_ls_without_q() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::create_dir(rig.root.join("out"))?;
+    let bin = rig.root.join("fake-bin");
+    std::fs::create_dir(&bin)?;
+    write_executable(
+        &bin.join("ls"),
+        "#!/bin/sh\nif [ \"$1\" != -A ]; then echo 'ls: unsupported option' >&2; exit 1; fi\nexec /usr/bin/ls \"$@\"\n",
+    )?;
+    let out = run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?;
+    ok(&out)?;
+    Ok(())
+}
+
+#[test]
+fn probe_command_rejects_a_symlink_to_nonempty_output() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::create_dir(rig.root.join("previous"))?;
+    std::fs::write(rig.root.join("previous/report"), "old")?;
+    std::os::unix::fs::symlink("previous", rig.root.join("out"))?;
+    let out = run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("replay-probe: --out must be empty"));
+    Ok(())
+}
