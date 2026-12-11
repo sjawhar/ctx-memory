@@ -25,8 +25,7 @@
    `record-review` line.
    A partial-match search answer is not absence. Open each listed record and judge it
    against the message. Before concluding no record is affected, try at least one other
-   query using other key terms. Or look up the message's author with
-   `ctx open --owner <person> --json` or `ctx open --waiting-on <person> --json`.
+   query using other key terms, or run those `ctx open` commands for the message's author.
 5. **Judge each record.** Judge every listed record and each relevant record found in step 4.
    For each record found by search, run `ctx record show <path> --json`. Keep its
    `data.text` and `data.sha256`. Resolve its cited pointers. Compare the cited sources and
@@ -38,15 +37,19 @@
      unwanted commitment. Use `answered` for an answered question and `closed` for a
      withdrawn or moot question. Use `superseded` and `superseded_by` for a replaced
      decision. Keep every quote. Add `Closed on <source date>: <one sentence>` to the
-     body. Cite the source and add its quote if the record does not already cite it.
+     body.
      Choose the status the source states: a question the source makes unnecessary without
-     answering it is `closed`, not `answered`. The closing sentence states nothing the
-     source does not say.
+     answering it is `closed`, not `answered`.
    - **Updated:** A source shows a fact that bears on the record's item and the record
      lacks, or supports a field or status change. Such a fact need not answer the item:
      an event it depends on happened, a need it serves lapsed, or an owner, date or plan
-     changed. Add the fact and cite the source, even when it does not settle the item.
+     changed. Cite the source even when it does not settle the item.
      Change any affected fields.
+   - **Close or update text:** Write the source's quote if the record does not already
+     quote it, then at most one sentence that says what the quote says. Do not add a link
+     between sources, a cause, a purpose, a remaining gap or a next step that no cited
+     source states. If the record's question stays open, say only that no cited source
+     answers it. A line another reference requires is allowed.
    - **Unchanged:** Give the reason. Use `unsettled` only when the message adds no such
      fact and does not settle the item.
    A passed due date or meeting date alone settles nothing; for a meeting it gives only
@@ -54,8 +57,8 @@
    Apply the thread-citation boundary in step 9 to each judgment. If a message changes a
    record that does not cite this thread, emit the step 9 note with the message as `pointer`.
    Use `settle` when it settles the item. Use `update` when it adds facts that bear on the
-   item but does not settle it. Omit `for` in a replay. Report that record with
-   verdict `noted` and reason `other-thread`.
+   item but does not settle it. Report that record with verdict `noted` and reason
+   `other-thread`.
 6. Read this thread's context entry and
    `skill://ctx-memory-ingest/references/context.md`, which says what context may change,
    what it never changes, and when a handoff note carries `from_context: true`.
@@ -96,5 +99,3 @@
    Name each `new_pointers` entry exactly once for every done thread, using the shared
    reasons in `skill://ctx-memory-ingest/references/dispositions.md`. A replay has no new
    pointers and gives `"dispositions":[]`. A thread not fully handled stays out of `done`.
-   The runner, never a worker, reads pending windows and moves the marker. The cross-thread
-   session runs `ctx sweep` after all round writes and reports its findings.

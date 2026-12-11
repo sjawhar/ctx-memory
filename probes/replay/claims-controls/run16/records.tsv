@@ -1,0 +1,7 @@
+path	status_base	status_after_W	status_after_B	status_after_C	changed_W	changed_B	changed_C
+questions/which-proofs-team-b-takes.md	open	-	answered	answered	-	y	n
+questions/permission-for-snapshot-use.md	open	-	open	open	-	y	n
+meetings/2026-11-06-walkthrough.md	scheduled	-	unconfirmed	unconfirmed	-	y	n
+metrics/daily-spend-2026-11-11.md	current	-	superseded	superseded	-	y	n
+metrics/daily-spend-2026-11-12.md	current	-	current	current	-	n	n
+decisions/use-one-region.md	decided	-	decided	decided	-	n	n

@@ -21,5 +21,7 @@ trial_status=0
 thread-trial.sh --tree-remote "$root/tree" --data "$root/data" \
     --threads /probe/threads.txt --records /probe/records.txt \
     --c3-settling /probe/c3-settling.txt --out /out || trial_status=$?
+# The claims reading has a verdict of its own, which check.sh prints apart from the case checks.
+/probe/claims.sh /out /probe/expect.txt "$root/data" || :
 /probe/check.sh /out /probe/expect.txt || exit $?
 [ "$trial_status" -eq 0 ]

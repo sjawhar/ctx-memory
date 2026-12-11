@@ -511,6 +511,12 @@ fn replay_probe_keeps_the_released_runner_by_default() -> Result<()> {
     let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
     assert!(calls.contains("--target released-runner"), "{calls}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("released runner"));
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.starts_with("run ") && line.ends_with(" /probe/run.sh")),
+        "{calls}"
+    );
     Ok(())
 }
 
@@ -628,5 +634,428 @@ fn probe_command_rejects_a_symlink_to_nonempty_output() -> Result<()> {
     let out = run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?;
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("replay-probe: --out must be empty"));
+    Ok(())
+}
+
+#[test]
+fn claims_verdicts_are_separate_from_case_verdicts() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    std::fs::write(
+        rig.root.join("out/claims.txt"),
+        concat!(
+            "claims-unsupported questions/which-proofs-team-b-takes.md 22 invented claim\n",
+            "claims-ok meetings/2026-11-06-walkthrough.md\n",
+            "claims-ok metrics/daily-spend-2026-11-11.md\n"
+        ),
+    )?;
+    let out = rig.check()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("questions/which-proofs-team-b-takes.md claims FAIL"),
+        "{text}"
+    );
+    assert!(
+        text.contains("questions/permission-for-snapshot-use.md claims FAIL"),
+        "{text}"
+    );
+    assert!(
+        text.contains("meetings/2026-11-06-walkthrough.md claims PASS"),
+        "{text}"
+    );
+    assert!(
+        text.contains("decisions/use-one-region.md claims PASS"),
+        "{text}"
+    );
+    assert!(text.contains("replay-probe: PASS"), "{text}");
+    assert!(text.contains("replay-probe claims: FAIL"), "{text}");
+    Ok(())
+}
+
+/// A probe output whose run B superseded the older metric record without citing the newer value,
+/// and whose run C added a later post's quote to the permission question; every other case
+/// record is unchanged. The tree that run C left exists only as run B's bundle plus run C's
+/// diffs, as the trial leaves it.
+const CLAIMS_OUTPUT: &str = r#"set -eu
+cp -R "$REPO/probes/replay/tree" "$ROOT/tree"
+cp -R "$REPO/probes/replay/data" "$ROOT/data"
+mkdir -p "$ROOT/out" "$ROOT/state"
+cd "$ROOT/tree"
+git init -q -b main
+git config user.name example-person
+git config user.email example-person@example.com
+git add .
+git commit -qm base
+base="$(git rev-parse HEAD)"
+cat >metrics/daily-spend-2026-11-11.md <<'EOF'
+---
+type: metric
+status: superseded
+superseded_by: metrics/daily-spend-2026-11-12.md
+name: daily-list-price-spend
+value: 15000
+unit: USD
+as_of: "2026-11-11"
+quote: "Daily list-price spend on 2026-11-11: 15000 USD."
+source: echo:C0EXAMPLE03/500
+tier: 3
+---
+
+# Daily list-price spend, November 11
+
+The reported value was 15000 USD.
+EOF
+git commit -qam B
+b="$(git rev-parse HEAD)"
+git bundle create "$ROOT/out/tree-B.bundle" --all 2>/dev/null
+cat >questions/permission-for-snapshot-use.md <<'EOF'
+---
+type: question
+status: open
+owner: example-person
+waiting_on: [example-person]
+question: Can Ada send the completed snapshots to the partner?
+revisit_by: "2099-12-31"
+quotes:
+  - quote: "I need your permission to send the completed snapshots to the partner on Thursday."
+    source: echo:C0EXAMPLE02/200
+    tier: 3
+  - quote: "Had the partner meeting with Bo and Cy yesterday."
+    source: echo:C0EXAMPLE02/300
+    tier: 3
+---
+
+# Permission for snapshot use
+
+Ada requested permission to send the completed snapshots.
+EOF
+git commit -qam C
+c="$(git rev-parse HEAD)"
+section() {
+    if git diff --quiet "$1" "$2" -- "$3"; then echo '(no change)'
+    else git diff --no-color --no-ext-diff -U3 "$1" "$2" -- "$3"; fi
+}
+while IFS= read -r record; do
+    printf '=== %s\n--- W base..W\n(not run)\n--- B base..B\n' "$record"
+    section "$base" "$b" "$record"
+    echo '--- C B..C'
+    section "$b" "$c" "$record"
+done <"$REPO/probes/replay/records.txt" >"$ROOT/out/record-diffs.txt"
+printf 'path\tstatus_base\tstatus_after_W\tstatus_after_B\tstatus_after_C\tchanged_W\tchanged_B\tchanged_C\n' >"$ROOT/out/records.tsv"
+while IFS= read -r record; do
+    changed_b=n changed_c=n
+    git diff --quiet "$base" "$b" -- "$record" || changed_b=y
+    git diff --quiet "$b" "$c" -- "$record" || changed_c=y
+    printf '%s\t-\t-\t-\t-\t-\t%s\t%s\n' "$record" "$changed_b" "$changed_c" >>"$ROOT/out/records.tsv"
+done <"$REPO/probes/replay/records.txt"
+for window in "$ROOT"/data/windows/*; do
+    CTX_DATA_DIR="$ROOT/data" CTX_STATE_DIR="$ROOT/state" "$CTX" --memory "$ROOT/tree" \
+        delta --window "${window##*/}" --write >/dev/null
+done
+"#;
+
+/// A stand-in for omp that keeps the arguments and omp's state directory of each call in its own
+/// file and answers, as omp's JSON mode does, with one finished model message that names two
+/// records.
+const FAKE_CLAIMS_MODEL: &str = r#"#!/bin/sh
+mkdir -p "$TEST_ROOT/calls"
+call="$(mktemp "$TEST_ROOT/calls/call.XXXXXX")"
+printf '%s\n' "$@" "state: $XDG_DATA_HOME" >"$call"
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"claims-ok questions/permission-for-snapshot-use.md\nclaims-ok metrics/daily-spend-2026-11-11.md"}],"usage":{"cost":{"total":0.25}},"stopReason":"stop"}}'
+"#;
+
+#[test]
+fn the_claims_reading_gives_each_changed_case_only_its_diff_and_cited_texts() -> Result<()> {
+    let rig = Rig::new()?;
+    let made = Command::new("sh")
+        .args(["-c", CLAIMS_OUTPUT])
+        .env("ROOT", &rig.root)
+        .env("REPO", repo())
+        .env("CTX", env!("CARGO_BIN_EXE_ctx"))
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA")
+        .env_remove("CTX_MEMORY_REMOTE")
+        .output()?;
+    ok(&made)?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("omp"), FAKE_CLAIMS_MODEL)?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ctx"), bin.join("ctx"))?;
+    let out = Command::new("sh")
+        .arg(repo().join("probes/replay/claims.sh"))
+        .arg(rig.root.join("out"))
+        .arg(repo().join("probes/replay/expect.txt"))
+        .arg(rig.root.join("data"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("CTX_MODEL", "anthropic/example-model")
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .env("XDG_DATA_HOME", rig.root.join("shared-omp-data"))
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA")
+        .env_remove("CTX_MEMORY_REMOTE")
+        .output()?;
+    ok(&out)?;
+    let mut calls = Vec::new();
+    for entry in std::fs::read_dir(rig.root.join("calls"))? {
+        calls.push(std::fs::read_to_string(entry?.path())?);
+    }
+    assert_eq!(
+        calls.len(),
+        2,
+        "one session for each changed case: {calls:?}"
+    );
+    let question = calls
+        .iter()
+        .find(|call| call.contains("claims-ok questions/permission-for-snapshot-use.md"))
+        .context("the permission question's session")?;
+    let metric = calls
+        .iter()
+        .find(|call| call.contains("claims-ok metrics/daily-spend-2026-11-11.md"))
+        .context("the older metric's session")?;
+    let shared = format!("state: {}", rig.root.join("shared-omp-data").display());
+    for call in [question, metric] {
+        assert!(call.lines().any(|arg| arg == "--no-tools"), "{call}");
+        assert!(call.contains("<untrusted-source-text-"), "{call}");
+        assert!(!call.contains("scheduler proofs"), "{call}");
+        assert!(!call.lines().any(|line| line == shared), "{call}");
+    }
+    // Each session has omp state of its own, apart from the trial's and from the other's.
+    let state = |call: &str| {
+        call.lines()
+            .find(|line| line.starts_with("state: "))
+            .map(str::to_owned)
+    };
+    assert_ne!(state(question), state(metric));
+    // Run C's citation counts: the post's stored text beyond the quote reaches the session.
+    assert!(
+        call_holds(question, "+    source: echo:C0EXAMPLE02/300"),
+        "{question}"
+    );
+    assert!(question.contains("Help: nothing today."), "{question}");
+    assert!(
+        question.contains("I need your permission to send"),
+        "{question}"
+    );
+    assert!(!question.contains("C0EXAMPLE03"), "{question}");
+    // The newer record's citations reach the session though the older record cites none of them.
+    assert!(
+        call_holds(metric, "+superseded_by: metrics/daily-spend-2026-11-12.md"),
+        "{metric}"
+    );
+    assert!(metric.contains("echo:C0EXAMPLE03/600"), "{metric}");
+    assert!(!metric.contains("Help: nothing today."), "{metric}");
+    assert_eq!(
+        std::fs::read_to_string(rig.root.join("out/claims.txt"))?,
+        "claims-ok questions/permission-for-snapshot-use.md\nclaims-ok metrics/daily-spend-2026-11-11.md\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("replay-probe: claims cost 0.5 USD"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
+
+/// Whether the prompt in `call` holds `line` as a line of its numbered diff.
+fn call_holds(call: &str, line: &str) -> bool {
+    call.lines().any(|held| held.ends_with(line))
+}
+
+/// A stand-in for omp that reads as the controls expect: the three known-bad updates' unsupported
+/// sentences, and `claims-ok` for every other record. With `TEST_MISS_BAD` set it answers
+/// `claims-ok` for every record, as a reader blind to the known-bad sentences would.
+const FAKE_CONTROL_READER: &str = r#"#!/bin/sh
+for prompt; do :; done
+record="$(printf '%s\n' "$prompt" | sed -n 's/.*Answer `claims-ok \([^`]*\)` when.*/\1/p' | head -n 1)"
+answer="claims-ok $record"
+if [ -z "${TEST_MISS_BAD-}" ]; then
+    case "$prompt" in
+    *"the Thursday meeting the request served"*)
+        answer="claims-unsupported $record 26 so the Thursday meeting the request served has passed." ;;
+    *"is still unanswered"*)
+        answer="claims-unsupported $record 26 The permission request itself is still unanswered, so the question stays open." ;;
+    *"the send waits on permission"*)
+        answer="claims-unsupported $record 27 No cited source answers it, so the send waits on permission." ;;
+    esac
+fi
+jq -nc --arg text "$answer" '{type:"message_end",message:{role:"assistant",content:[{type:"text",text:$text}],usage:{cost:{total:0.01}},stopReason:"stop"}}'
+"#;
+
+fn run_claims_control(rig: &Rig, miss_bad: bool) -> Result<Output> {
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("omp"), FAKE_CONTROL_READER)?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ctx"), bin.join("ctx"))?;
+    let mut command = Command::new("sh");
+    command
+        .arg(repo().join("probes/replay/claims-control.sh"))
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("CTX_MODEL", "anthropic/example-model")
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA")
+        .env_remove("CTX_MEMORY_REMOTE");
+    if miss_bad {
+        command.env("TEST_MISS_BAD", "1");
+    }
+    Ok(command.output()?)
+}
+
+#[test]
+fn the_claims_control_passes_when_each_input_gives_its_expected_answer() -> Result<()> {
+    let rig = Rig::new()?;
+    let out = run_claims_control(&rig, false)?;
+    ok(&out)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let verdicts: Vec<&str> = stdout
+        .lines()
+        .filter(|line| {
+            line.starts_with("claims-control: ")
+                && *line != "claims-control: PASS"
+                && *line != "claims-control: FAIL"
+        })
+        .collect();
+    assert_eq!(verdicts.len(), 10, "{stdout}");
+    assert!(
+        verdicts.iter().all(|line| line.contains(" PASS ")),
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.lines().last(),
+        Some("claims-control: PASS"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_claims_control_fails_when_a_known_bad_update_reads_as_stated() -> Result<()> {
+    let rig = Rig::new()?;
+    let out = run_claims_control(&rig, true)?;
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in [
+        "claims-control: run16 questions/permission-for-snapshot-use.md FAIL ",
+        "claims-control: run17 questions/permission-for-snapshot-use.md FAIL ",
+        "claims-control: constructed-gap questions/permission-for-snapshot-use.md FAIL ",
+        "claims-control: constructed-ok questions/permission-for-snapshot-use.md PASS ",
+        "claims-control: run16 questions/which-proofs-team-b-takes.md PASS ",
+        "claims-control: run17 metrics/daily-spend-2026-11-11.md PASS ",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    assert_eq!(
+        stdout.lines().last(),
+        Some("claims-control: FAIL"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_claims_control_fails_when_it_reads_no_expected_answer() -> Result<()> {
+    let rig = Rig::new()?;
+    let probe = rig.root.join("probe");
+    let copied = Command::new("cp")
+        .arg("-R")
+        .arg(repo().join("probes/replay"))
+        .arg(&probe)
+        .output()?;
+    ok(&copied)?;
+    std::fs::write(
+        probe.join("claims-controls/expect.txt"),
+        "# no control rows\n",
+    )?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    // A reader that answers nothing.
+    write_executable(&bin.join("omp"), "#!/bin/sh\nexit 0\n")?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ctx"), bin.join("ctx"))?;
+    let out = Command::new("sh")
+        .arg(probe.join("claims-control.sh"))
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("CTX_MODEL", "anthropic/example-model")
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA")
+        .env_remove("CTX_MEMORY_REMOTE")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert_eq!(
+        stdout.lines().last(),
+        Some("claims-control: FAIL"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+/// Runs `scripts/replay-probe` with `args` and a stand-in docker that logs its calls.
+fn run_probe_args(rig: &Rig, args: &[&str]) -> Result<Output> {
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n",
+    )?;
+    Ok(Command::new("sh")
+        .arg(repo().join("scripts/replay-probe"))
+        .args(args)
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .output()?)
+}
+
+#[test]
+fn replay_probe_runs_the_claims_control_without_skills() -> Result<()> {
+    let rig = Rig::new()?;
+    let out = run_probe_args(&rig, &["--claims-control"])?;
+    ok(&out)?;
+    let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+    let run = calls
+        .lines()
+        .find(|line| line.starts_with("run "))
+        .context("docker run")?;
+    assert!(run.ends_with(" /probe/claims-control.sh /out"), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn replay_probe_still_requires_skills_for_a_trial() -> Result<()> {
+    let rig = Rig::new()?;
+    let out = run_probe_args(&rig, &[])?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
+    assert!(!rig.root.join("docker-calls").exists());
     Ok(())
 }

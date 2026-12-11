@@ -13,8 +13,13 @@ for file in "$expect" "$out/records.tsv" "$out/c3.tsv" "$out/summary.json"; do
     fi
 done
 
+# The claims reading's lines (claims.sh); a changed case with no line of its own fails its claims
+# verdict, as does any claims-unsupported line.
+claims=''
+[ ! -f "$out/claims.txt" ] || claims="$(cat "$out/claims.txt")"
+
 if ! report="$(jq -n -c --rawfile expect "$expect" --rawfile records "$out/records.tsv" \
-    --rawfile c3 "$out/c3.tsv" --slurpfile summary "$out/summary.json" '
+    --rawfile c3 "$out/c3.tsv" --slurpfile summary "$out/summary.json" --arg claims "$claims" '
     def lines($text): $text|split("\n")|map(select(length>0 and (startswith("#")|not))|split("\t"));
     def column($head;$row;$name): ($head|index($name)) as $i | if $i==null then null else $row[$i] end;
     (lines($expect)) as $cases
@@ -35,7 +40,12 @@ if ! report="$(jq -n -c --rawfile expect "$expect" --rawfile records "$out/recor
              and column($c3_header;$c[0];"changed_C")=="n"
              and (if $case[2]=="-" then true else column($c3_header;$c[0];"cites_settling_B")|IN("added","already") end)
            else false end) as $pass
-        | {path:$path,pass:$pass,why:(if $pass then "expected outcome" else "status or evidence mismatch" end)}] as $results
+        | ([$claims|split("\n")[]|select(startswith("claims-unsupported "+$path+" "))]|length>0) as $unsupported
+        | ([$claims|split("\n")[]|select(.=="claims-ok "+$path)]|length>0) as $claims_ok
+        | (($r|length)==1 and ($unsupported|not) and
+           (if column($records_header;$r[0];"changed_B")=="n" and column($records_header;$r[0];"changed_C")=="n"
+            then true else $claims_ok end)) as $claims_pass
+        | {path:$path,pass:$pass,claims:$claims_pass,why:(if $pass then "expected outcome" else "status or evidence mismatch" end)}] as $results
     | ($summary[0] // {}) as $summary
     | ($cases|length>0) as $has_cases
     | ($summary.second_run_commits==0 and all(["A","B","C"][]; . as $run | $summary.runs[$run].commits_unexplained==0)) as $clean
@@ -47,4 +57,6 @@ fi
 printf '%s\n' "$report" | jq -r '
     .results[] | "replay-probe: \(.path) \(if .pass then "PASS" else "FAIL" end) \(.why)"'
 printf '%s\n' "$report" | jq -r 'if .ok then "replay-probe: PASS" else "replay-probe: FAIL" end'
+printf '%s\n' "$report" | jq -r '.results[] | "replay-probe: \(.path) claims \(if .claims then "PASS" else "FAIL" end)"'
+printf '%s\n' "$report" | jq -r 'if all(.results[]; .claims) and (.results|length)>0 then "replay-probe claims: PASS" else "replay-probe claims: FAIL" end'
 printf '%s\n' "$report" | jq -e '.ok' >/dev/null

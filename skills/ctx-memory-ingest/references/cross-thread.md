@@ -19,9 +19,14 @@
    the pointer shows another fact that bears on the record's item and the record lacks,
    apply that fact as an update instead of declining the note. Such a fact need not answer
    the item: an event it depends on happened, a need it serves lapsed, or an owner, date
-   or plan changed. Add the source and state only that fact. Change fields and status when
-   the source supports those changes. A successfully written note goes in `applied` with
-   its original identity, even when the applied change differs from the stated change.
+   or plan changed. Change fields and status when the source supports those changes.
+   For every update or close you write for a note, add the source's quote if the record
+   does not already quote it, then at most one sentence that says what the quote says. Do
+   not add a link between sources, a cause, a purpose, a remaining gap or a next step that
+   no cited source states. If the record's question stays open, say only that no cited
+   source answers it. A line another reference requires is allowed. A successfully written
+   note goes in `applied` with its original identity, even when the applied change differs
+   from the stated change.
    For an `update`, a fact that bears on the item suffices even when it does not settle it.
    For a `review` note, apply a supported fact the record lacks that bears on its item.
    Close the record only under the Closed rules below. Otherwise write nothing: decline
