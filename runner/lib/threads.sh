@@ -103,6 +103,11 @@ review_notes() {
 				continue
 			fi
 		else
+			if printf '%s' "$shown" | jq -e --arg path "$path" \
+				'.version==1 and .command=="record show" and .error.message==($path+" names no record of this tree")' >/dev/null 2>&1; then
+				echo "run-cycle: round $round: $path names no record; no review note" >&2
+				continue
+			fi
 			echo "run-cycle: could not read citations for $path; sending review note" >&2
 		fi
 		printf '%s\n' "$candidate"

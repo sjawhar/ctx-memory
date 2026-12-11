@@ -135,7 +135,14 @@ ctx() {
     'marker page '*) jq -n --arg w "$3" --arg p "$4" '{data:{marker:{window:$w,page:{ends_at:$p}}}}' > "$TEST_ROOT/marker" ;;
     'record show '*missing*) return 1 ;;
     'record show '*)
-        if [ -f "$TEST_ROOT/missing-records" ] && jq -e --arg path "$3" 'index($path)!=null' "$TEST_ROOT/missing-records" >/dev/null; then return 1; fi
+        if [ -f "$TEST_ROOT/missing-records" ] && jq -e --arg path "$3" 'index($path)!=null' "$TEST_ROOT/missing-records" >/dev/null; then
+            jq -nc --arg path "$3" '{version:1,command:"record show",error:{message:($path+" names no record of this tree")}}'
+            return 2
+        fi
+        if [ -f "$TEST_ROOT/transient-records" ] && jq -e --arg path "$3" 'index($path)!=null' "$TEST_ROOT/transient-records" >/dev/null; then
+            printf '%s\n' '{"error":{"message":"server unavailable"}}'
+            return 1
+        fi
         if [ -f "$TEST_ROOT/record-cites" ]; then cat "$TEST_ROOT/record-cites"; else printf '%s\n' '{"data":{"cites":[]}}'; fi ;;
     *context*) printf '%s\n' '{"data":{"subjects":[],"items":[]}}' ;;
     sweep*)

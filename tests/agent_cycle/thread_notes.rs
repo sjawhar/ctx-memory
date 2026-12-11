@@ -1086,3 +1086,86 @@ fn window_result_keeps_only_window_ids_of_the_shape() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_transient_record_show_failure_sends_and_logs_the_review() -> Result<()> {
+    let h = fixture("review-transient")?;
+    std::fs::write(h.root.join("after-session"), "#!/bin/sh\ncase \"$1\" in *r1w1) printf '%s\\n' '[\"decisions/x.md\"]' > \"$TEST_ROOT/transient-records\" ;; *r1x) rm -f \"$TEST_ROOT/transient-records\" ;; esac\n")?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not read citations for decisions/x.md; sending review note"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("round 1: 1 unchanged verdict(s) sent for cross-review"),
+        "{stderr}"
+    );
+    assert_eq!(
+        sent_to_cross(&h, "trial-test.r1x")?,
+        vec!["decisions/x.md".to_owned()]
+    );
+    assert_eq!(saved_notes(&h)?, Vec::<Value>::new());
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_missing_record_sends_no_review_and_lets_the_window_pass() -> Result<()> {
+    let h = fixture("review-record-not-found")?;
+    h.put("missing-records", &json!(["decisions/x.md"]))?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("run-cycle: round 1: decisions/x.md names no record; no review note"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("round 1: 0 unchanged verdict(s) sent for cross-review"),
+        "{stderr}"
+    );
+    assert!(!h
+        .root
+        .join("data/agent-sessions/trial-test.r1x.round.json")
+        .exists());
+    assert_eq!(saved_notes(&h)?, Vec::<Value>::new());
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_review_note_survives_a_new_delivery() -> Result<()> {
+    let h = fixture("review-new-delivery")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[delivered(&["w1"], "v1")?]),
+    )?;
+    h.put(
+        "answers",
+        &Value::Array(vec![
+            review_worker("unchanged", "unsettled", &[PROOF]),
+            cross(vec![], vec![], &[]),
+        ]),
+    )?;
+    let first = h.run("run_thread_round 1")?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(saved_notes(&h)?.len(), 1);
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[delivered(&["w1"], "v2")?]),
+    )?;
+    let out = h.run("load_thread_state; read_thread_pending; drop_stale_notes \"$pending\"; printf '%s' \"$thread_state\"")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("dropped the note"));
+    assert_eq!(state.pointer("/notes/0/change"), Some(&json!("review")));
+    Ok(())
+}

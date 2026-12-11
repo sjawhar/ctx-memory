@@ -20,3 +20,5 @@ FROM released-runner AS with-runner
 RUN rm -rf /usr/local/bin/lib
 COPY --from=runner --chown=0:0 --chmod=0755 /run-cycle.sh /thread-report.sh /usr/local/bin/
 COPY --from=runner --chown=0:0 /lib/ /usr/local/bin/lib/
+RUN find /usr/local/bin/lib -type d -exec chmod 0755 {} + \
+    && find /usr/local/bin/lib -type f -exec chmod 0644 {} +
