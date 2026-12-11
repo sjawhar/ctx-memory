@@ -150,7 +150,27 @@ fn a_successful_lookup_for_a_thread_outside_the_session_sends_the_note() -> Resu
 #[test]
 fn the_thread_stand_in_resolves_a_parent_and_its_reply() -> Result<()> {
     let h = fixture("review-default-thread-lookup")?;
-    for (pointer, expected) in [(KEY, KEY), (NEW, KEY), (PROOF, "echo:C0EXAMPLE09")] {
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None)],
+            &[thread(KEY, 1, &["w1"]), thread("A", 1, &["w1"])],
+        ),
+    )?;
+    for (pointer, expected) in [
+        (KEY, KEY),
+        (NEW, KEY),
+        (PROOF, "echo:C0EXAMPLE09"),
+        ("A/0", "A"),
+        (
+            "github:example-org/example-repo#7",
+            "github:example-org/example-repo#7",
+        ),
+        (
+            "github:example-org/example-repo#7/comment/42",
+            "github:example-org/example-repo#7",
+        ),
+    ] {
         let out = h.run(&format!("ctx thread --json '{pointer}'"))?;
         assert!(
             out.status.success(),

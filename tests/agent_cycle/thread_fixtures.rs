@@ -136,7 +136,14 @@ ctx() {
         [ ! -f "$TEST_ROOT/thread-lookup-fails" ] || return 1
         if [ -f "$TEST_ROOT/thread-answer" ]; then cat "$TEST_ROOT/thread-answer"; else
             pointer="$2"; [ "$pointer" != --json ] || pointer="$3"
-            case "$pointer" in echo:*/*) key="${pointer%/*}" ;; *) key="$pointer" ;; esac
+            key=$(jq -r --arg p "$pointer" '[.data.threads[]? | select(.thread_key==$p or any(.new_pointers[]?; .==$p)) | .thread_key] | first // empty' "$TEST_ROOT/pending")
+            if [ -z "$key" ]; then
+                case "$pointer" in
+                echo:*/*) key="${pointer%/*}" ;;
+                github:*#*/*) key="${pointer%/*}"; key="${key%/*}" ;;
+                *) key="$pointer" ;;
+                esac
+            fi
             jq -nc --arg input "$pointer" --arg key "$key" '{data:{threads:[{input:$input,thread_key:$key}]}}'
         fi ;;
     'rules '*) if [ -f "$TEST_ROOT/rules" ]; then cat "$TEST_ROOT/rules"; else echo '{"data":{"cycle_log":null}}'; fi ;;
