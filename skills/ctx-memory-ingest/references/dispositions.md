@@ -21,11 +21,13 @@ A thread assignment lists new messages in `new_pointers`; a window lists them in
 ## Thread handoff
 
 If a record citing this thread holds any part of a new message, use that `record`
-disposition and still emit all other-record notes. Otherwise use `handed_on`, naming
-the first target in source order, with a matching `for` note. Do not pick one arbitrary
-target from several. All notes for the pointer must be acknowledged before its ledger
-line is written. Every note, including one without `for` or beside an ordinary record
-disposition, holds its origin windows until acknowledged. The runner saves unresolved
+disposition and still emit all other-record notes. Otherwise use `handed_on`. Order the
+target records by where their items first appear in the message, then by record path when
+items appear together or are not named there. Emit their notes in that order. Name the
+first note's record in `handed_on`, with a matching `for` pointer. Acknowledge all notes
+for the pointer before writing its ledger line. Every note, including one without `for`
+or beside an ordinary record disposition, holds its origin windows until acknowledged.
+The runner saves unresolved
 notes and partial acknowledgments across rounds and runs; failures can block.
 
 Writing nothing is often right, but say so in the disposition: a reason is the only text it
