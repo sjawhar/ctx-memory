@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{DateTime, Utc};
@@ -16,15 +16,6 @@ use serde_json::{json, Value};
 
 use crate::support;
 use crate::support::fake_http::{Recorded, Response};
-
-/// Environment variables are process-wide, so these tests take turns.
-static ENVIRONMENT: Mutex<()> = Mutex::new(());
-
-pub(super) fn guard() -> MutexGuard<'static, ()> {
-    ENVIRONMENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 pub(super) fn scratch(label: &str) -> Result<std::path::PathBuf> {
     let dir = std::env::temp_dir().join(format!("ctx-github-it-{label}-{}", std::process::id()));

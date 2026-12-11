@@ -18,6 +18,9 @@ use crate::support::{
 
 #[test]
 fn a_write_is_refused_while_another_copy_holds_the_server_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-server-refused")?;
     fetch_window(&tree)?;
@@ -57,6 +60,9 @@ fn a_write_is_refused_while_another_copy_holds_the_server_lease() -> Result<()> 
 
 #[test]
 fn the_server_takes_the_lease_once_and_keeps_it() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-server-holds")?;
     fetch_window(&tree)?;
@@ -146,6 +152,9 @@ fn hold_the_pull(tree: &Path) -> Result<(PathBuf, PathBuf)> {
 /// pulled publishes nothing and leaves its clone as it found it.
 #[test]
 fn a_write_that_loses_its_lease_before_the_push_publishes_nothing() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-server-lost")?;
     fetch_window(&tree)?;
@@ -209,6 +218,9 @@ fn a_write_that_loses_its_lease_before_the_push_publishes_nothing() -> Result<()
 /// the lease over and started writing.
 #[test]
 fn a_marker_advance_checks_the_lease_after_it_waits_for_the_tree() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-marker-wait")?;
     let window = fetch_window(&tree)?;
@@ -274,6 +286,9 @@ fn a_marker_advance_checks_the_lease_after_it_waits_for_the_tree() -> Result<()>
 
 #[test]
 fn a_stopped_server_frees_its_lease_at_once() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-server-stop")?;
     fetch_window(&tree)?;
@@ -312,6 +327,9 @@ fn a_stopped_server_frees_its_lease_at_once() -> Result<()> {
 /// after the first in a form anyone matches.
 #[test]
 fn a_refused_renewal_says_so_in_one_line() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-renewal-one-line")?;
     fetch_window(&tree)?;
@@ -509,6 +527,9 @@ impl Drop for Logged {
 /// write and a marker advance alike.
 #[test]
 fn a_new_copy_defers_a_write_while_the_copy_it_replaces_holds_the_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-handover-deferred")?;
     let window = fetch_window(&tree)?;
@@ -567,6 +588,9 @@ fn a_new_copy_defers_a_write_while_the_copy_it_replaces_holds_the_lease() -> Res
 /// and a `write failed:` line for the alert.
 #[test]
 fn a_copy_past_its_handover_fails_a_write_another_copy_holds_the_lease_for() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-handover-over")?;
     fetch_window(&tree)?;
@@ -610,6 +634,9 @@ fn a_copy_past_its_handover_fails_a_write_another_copy_holds_the_lease_for() -> 
 /// `Retry-After` and a `write failed:` line, and nothing is deferred.
 #[test]
 fn a_copy_that_held_the_lease_never_defers_a_write() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = fixture_clone("lease-handover-taken")?;
     fetch_window(&tree)?;

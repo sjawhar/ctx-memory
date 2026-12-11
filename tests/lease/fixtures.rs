@@ -1,6 +1,6 @@
 //! The fake Cloud Storage, its bucket and the frozen clock that more than one lease check uses.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -13,9 +13,6 @@ use crate::support::fake_http::FakeHttp;
 /// The bucket every test leases from.
 pub(super) const BUCKET: &str = "ctx-leases";
 
-/// `GCE_METADATA_HOST` and `CTX_STORAGE_URL` are process-wide, so these tests take turns.
-static ENVIRONMENT: Mutex<()> = Mutex::new(());
-
 /// A fake metadata server and a fake Cloud Storage, with this process pointed at both.
 ///
 /// `CTX_LEASE_BUCKET` is deliberately not set in this process: a test hands it to the child
@@ -23,12 +20,10 @@ static ENVIRONMENT: Mutex<()> = Mutex::new(());
 pub(super) struct Cloud {
     metadata: FakeHttp,
     pub(super) storage: Arc<FakeGcs>,
-    _guard: MutexGuard<'static, ()>,
 }
 
 impl Cloud {
     pub(super) fn start() -> Result<Self> {
-        let guard = ENVIRONMENT.lock().unwrap_or_else(PoisonError::into_inner);
         let metadata = FakeHttp::start()?;
         metadata.json(
             "/computeMetadata/v1/instance/service-accounts/default/token",
@@ -38,11 +33,7 @@ impl Cloud {
         let storage = Arc::new(FakeGcs::start()?);
         std::env::set_var("GCE_METADATA_HOST", metadata.address().to_string());
         std::env::set_var("CTX_STORAGE_URL", storage.url());
-        Ok(Self {
-            metadata,
-            storage,
-            _guard: guard,
-        })
+        Ok(Self { metadata, storage })
     }
 
     /// The environment a container running `ctx` would carry, lease bucket included.

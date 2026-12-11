@@ -108,6 +108,9 @@ fn remove(dir: &PathBuf) -> Result<()> {
 
 #[test]
 fn lease_run_runs_the_program_and_releases_the_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-exit")?;
 
@@ -138,6 +141,9 @@ fn lease_run_runs_the_program_and_releases_the_lease() -> Result<()> {
 
 #[test]
 fn lease_run_starts_nothing_while_another_copy_holds_the_role() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-held")?;
     let holder = Lease::acquire(BUCKET, "ingest", "other@host")?;
@@ -173,6 +179,9 @@ fn lease_run_starts_nothing_while_another_copy_holds_the_role() -> Result<()> {
 
 #[test]
 fn lease_run_held_status_defaults_to_3() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-held-default")?;
     let holder = Lease::acquire(BUCKET, "ingest", "other@host")?;
@@ -194,6 +203,9 @@ fn lease_run_held_status_defaults_to_3() -> Result<()> {
 
 #[test]
 fn lease_run_forwards_sigterm_to_the_program() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-sigterm")?;
     let child = lease_run(
@@ -257,6 +269,9 @@ fn lease_run_does_not_leave_termination_signals_blocked_in_the_program() -> Resu
 
 #[test]
 fn lease_run_stops_descendants_before_releasing_a_signalled_programs_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-descendant")?;
     let child = lease_run(
@@ -368,6 +383,9 @@ fn an_unleased_program_still_waits_between_polls_after_the_renewal_interval() ->
 /// taken it over, the program is stopped, and the run fails.
 #[test]
 fn lease_run_stops_the_program_when_the_lease_is_lost() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-lost")?;
     let child = lease_run(
@@ -430,6 +448,9 @@ const WRITES_AFTER_TERM: &str = "trap 'kill -TERM \"$session\" 2>/dev/null || :'
 /// marker. The control: the same program, sent SIGTERM while its lease is held, writes both.
 #[test]
 fn a_taken_over_lease_kills_the_program_before_its_term_trap_writes() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let control_dir = scratch("lease-run-term-writes")?;
     let control = lease_run(
@@ -515,6 +536,10 @@ fn slow_ownership_reads_do_not_postpone_the_local_stop_deadline() -> Result<()> 
 
     use crate::support::fake_http::{self, Response};
 
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-slow-ownership")?;
     let reads = Arc::new(AtomicUsize::new(0));
@@ -596,6 +621,10 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
     use std::sync::{mpsc, Arc};
 
     use ctx_memory::lease::{run_with, Clock};
+
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
 
     let _cloud = Cloud::start()?;
     let dir = scratch("lease-run-force-kill")?;
@@ -681,6 +710,9 @@ fn lease_loss_force_kills_a_term_ignoring_program_and_its_descendant() -> Result
 
 #[test]
 fn lease_run_without_a_bucket_runs_the_program_unleased() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-unleased")?;
     let environment: Vec<(String, String)> = cloud
@@ -710,6 +742,9 @@ fn lease_run_without_a_bucket_runs_the_program_unleased() -> Result<()> {
 
 #[test]
 fn lease_run_refuses_a_role_that_is_not_one_name() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let dir = scratch("lease-run-role")?;
     let mut outputs = Vec::new();

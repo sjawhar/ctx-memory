@@ -234,7 +234,6 @@ mod tests {
     use std::cell::OnceCell;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{LazyLock, Mutex};
 
     use anyhow::{anyhow, Context as _, Result};
 
@@ -244,8 +243,6 @@ mod tests {
     use super::Context;
 
     static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
-
-    static ENVIRONMENT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     fn scratch() -> Result<PathBuf> {
         let suffix = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
@@ -302,9 +299,9 @@ mod tests {
 
     #[test]
     fn plugin_environment_appends_the_tree_identifier_to_the_state_base() -> Result<()> {
-        let _environment = ENVIRONMENT_LOCK
-            .lock()
-            .map_err(|error| anyhow!("locking the test environment: {error}"))?;
+        if !crate::test_environment::isolate()? {
+            return Ok(());
+        }
         let root = scratch()?;
         std::fs::write(root.join("ctx.toml"), "version = 1\nid = \"example\"\n")?;
         let state_base = root.join("state-base");
@@ -328,6 +325,27 @@ mod tests {
         std::fs::remove_dir_all(&root)?;
 
         assert_eq!(state?, state_base.join("example"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_child_is_reported_even_if_a_descendant_keeps_its_output_open() -> Result<()> {
+        if std::env::var_os("CTX_TEST_OUTPUT_DESCENDANT").is_some() {
+            let _child = std::process::Command::new("sleep").arg("5").spawn()?;
+            return Err(anyhow!("deliberate failure with a live descendant"));
+        }
+        let thread = std::thread::current();
+        let name = thread.name().context("test thread has no name")?;
+        let started = std::time::Instant::now();
+        let error =
+            crate::test_environment::run_child(name, &[("CTX_TEST_OUTPUT_DESCENDANT", "1")])
+                .err()
+                .context("a failing child was accepted")?;
+        assert!(format!("{error:#}").contains("deliberate failure with a live descendant"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "reporting the child waited for its descendant"
+        );
         Ok(())
     }
 

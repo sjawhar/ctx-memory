@@ -613,9 +613,9 @@ fn configured_scheme_is_used_for_fetched_records() -> Result<()> {
     reason = "one credential setup drives both the fetch and the live resolve of one parent"
 )]
 fn fractional_parent_is_retained_for_fetch_and_live_resolution() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("fractional-parent")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let parent = format!("{}.123456", (end - Duration::days(2)).timestamp());
@@ -1626,9 +1626,9 @@ fn a_user_slack_gives_no_name_is_shown_by_the_mention_label() -> Result<()> {
 /// Slack is called exactly once for each.
 #[test]
 fn a_live_resolve_names_mentions_through_slacks_client() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let timestamp = "1792951800.000100";
     let message = json!({
         "ok": true,

@@ -1206,7 +1206,10 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_app_credential_names_its_variable() {
+    fn a_missing_app_credential_names_its_variable() -> Result<()> {
+        if !crate::test_environment::isolate()? {
+            return Ok(());
+        }
         for name in [
             "CTX_SECRET_SLACK_APP",
             "CTX_CREDENTIAL_SLACK_APP",
@@ -1221,6 +1224,7 @@ mod tests {
             error.contains("CTX_SECRET_SLACK_APP") && error.contains("ctx-memory Slack app"),
             "unexpected error: {error}"
         );
+        Ok(())
     }
 
     /// The app's refresh over HTTP: the refresh token goes to the stored token endpoint with the
