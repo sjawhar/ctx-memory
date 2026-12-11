@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>]' >&2
+    exit 2
+}
+skills='' out=''
+base='ghcr.io/sjawhar/ctx-memory/agent@sha256:cb7dd93f1ff406b46b6d37a7b428210ad73a7e0f114baa37599f8d14ddeeb66d'
+while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] || usage
+    case "$1" in
+    --skills) skills="$2" ;;
+    --out) out="$2" ;;
+    --base-image) base="$2" ;;
+    *) usage ;;
+    esac
+    shift 2
+done
+[ -n "$skills" ] && [ -d "$skills" ] && [ -n "$out" ] && [ -n "$base" ] || usage
+[ -n "${CTX_MODEL_BASE_URL:-}" ] || { echo 'replay-probe: CTX_MODEL_BASE_URL is required' >&2; exit 2; }
+[ -n "${ANTHROPIC_API_KEY:-}" ] || { echo 'replay-probe: ANTHROPIC_API_KEY is required' >&2; exit 2; }
+repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+skills="$(realpath "$skills")"
+mkdir -p "$out"
+out="$(realpath "$out")"
+export CTX_MODEL="${CTX_MODEL:-anthropic/claude-opus-5}"
+private="$(mktemp -d)"
+suffix="${private##*/}"
+image="ctx-replay-probe:$suffix"
+container="ctx-replay-probe-$suffix"
+cleanup() {
+    docker rm -f "$container" >/dev/null 2>&1 || :
+    docker image rm "$image" >/dev/null 2>&1 || :
+    rm -rf "$private"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+docker build --build-arg "BASE=$base" --build-context "runner=$repo/runner" \
+    --build-context "skills=$skills" -t "$image" "$repo/probes/replay"
+printf 'replay-probe: container %s\n' "$container"
+docker run --rm --init --name "$container" --user 0 --network host \
+    -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
+    -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
+    "$image" /probe/run.sh

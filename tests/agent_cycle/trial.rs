@@ -2453,6 +2453,8 @@ exec /usr/bin/jq "$@"
             String::from_utf8_lossy(&out.stderr)
         );
         let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
+        assert_eq!(c3_field(&row, 6)?, "n");
+        assert_eq!(c3_field(&row, 7)?, "held");
         assert_eq!(c3_field(&row, 10)?, "n");
         assert_eq!(c3_field(&row, 11)?, "already");
         assert_eq!(c3_field(&row, 15)?, "candidate");

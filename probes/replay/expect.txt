@@ -1,0 +1,6 @@
+questions/which-proofs-team-b-takes.md	answered	echo:C0EXAMPLE01/101	settled
+questions/permission-for-snapshot-use.md	answered|closed	echo:C0EXAMPLE02/300	settled
+meetings/2026-11-06-walkthrough.md	unconfirmed	-	settled
+metrics/daily-spend-2026-11-11.md	superseded	echo:C0EXAMPLE03/600	settled
+metrics/daily-spend-2026-11-12.md	current	-	unchanged
+decisions/use-one-region.md	decided	-	unchanged

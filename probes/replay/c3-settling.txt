@@ -1,0 +1,4 @@
+questions/which-proofs-team-b-takes.md	echo:C0EXAMPLE01/101
+questions/permission-for-snapshot-use.md	echo:C0EXAMPLE02/300
+meetings/2026-11-06-walkthrough.md	echo:meet/401
+metrics/daily-spend-2026-11-11.md	echo:C0EXAMPLE03/600

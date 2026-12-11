@@ -320,6 +320,31 @@ there, so a stop before then prints no records block.
 Scratch directories and owned servers are removed on exit. A failed windows control, failed
 replay or incomplete cost evidence makes the trial exit nonzero.
 
+### Probing the thread procedure with a real model
+
+`scripts/replay-probe` runs the released agent image against a fixture tree and source windows.
+It replaces the image's skills with the directory passed to `--skills` and runs the thread trial
+without the windows control. The probe needs Docker and a model gateway reachable from the machine.
+Set `CTX_MODEL_BASE_URL` to that gateway and supply its key as `ANTHROPIC_API_KEY` through the
+machine's credential workflow; do not put the key in a file in the repository or in a command
+argument. `CTX_MODEL` defaults to `anthropic/claude-opus-5`.
+
+```sh
+scripts/replay-probe --skills skills --out "$(mktemp -d)"
+```
+
+`--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.10
+image. One run is estimated at $10–$25, but its model cost depends on the sessions. The output
+directory holds the trial's reports, copied trees and session evidence; the container runs as
+root and can create root-owned files there.
+
+The fixture checks an already-cited answer, an outcome in another thread, an unconfirmed meeting,
+an older metric value and a decision with nothing to change. `check.sh` prints a result for
+each expected record. It requires each settled record to be a B candidate with the expected
+status, no change in C, and the named settling citation when one is required. The unchanged
+records must have no B or C change. C must make no commits, and every commit path must be
+explained by a changed write or removal.
+
 ### A blocked thread
 
 The deployment's blocked-thread alert recipients receive the key and window. Read that key's `failed.sessions` in `agent-sessions/thread-state.json`. Each sealed transcript is `agent-sessions/<session>/events.jsonl`; its job-log lines can be read with `gcloud logging read` filtered by the `session` field, `jsonPayload.session="<session>"`, and every session of one execution, in all of its attempts, with `jsonPayload.session=~"^<execution>([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|xr?)|[.]c[1-9][0-9]*[rab]?)?$"` ([The job's environment](#the-jobs-environment), `CTX_EXECUTION`). Then read `ctx resolve --thread <key>`.
