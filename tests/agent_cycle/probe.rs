@@ -869,7 +869,7 @@ fn call_holds(call: &str, line: &str) -> bool {
     call.lines().any(|held| held.ends_with(line))
 }
 
-/// A stand-in for omp that reads as the controls expect: the two known-bad updates' unsupported
+/// A stand-in for omp that reads as the controls expect: the three known-bad updates' unsupported
 /// sentences, and `claims-ok` for every other record. With `TEST_MISS_BAD` set it answers
 /// `claims-ok` for every record, as a reader blind to the known-bad sentences would.
 const FAKE_CONTROL_READER: &str = r#"#!/bin/sh
@@ -882,6 +882,8 @@ if [ -z "${TEST_MISS_BAD-}" ]; then
         answer="claims-unsupported $record 26 so the Thursday meeting the request served has passed." ;;
     *"is still unanswered"*)
         answer="claims-unsupported $record 26 The permission request itself is still unanswered, so the question stays open." ;;
+    *"the send waits on permission"*)
+        answer="claims-unsupported $record 27 No cited source answers it, so the send waits on permission." ;;
     esac
 fi
 jq -nc --arg text "$answer" '{type:"message_end",message:{role:"assistant",content:[{type:"text",text:$text}],usage:{cost:{total:0.01}},stopReason:"stop"}}'
@@ -922,9 +924,13 @@ fn the_claims_control_passes_when_each_input_gives_its_expected_answer() -> Resu
     let stdout = String::from_utf8_lossy(&out.stdout);
     let verdicts: Vec<&str> = stdout
         .lines()
-        .filter(|line| line.starts_with("claims-control: run"))
+        .filter(|line| {
+            line.starts_with("claims-control: ")
+                && *line != "claims-control: PASS"
+                && *line != "claims-control: FAIL"
+        })
         .collect();
-    assert_eq!(verdicts.len(), 8, "{stdout}");
+    assert_eq!(verdicts.len(), 10, "{stdout}");
     assert!(
         verdicts.iter().all(|line| line.contains(" PASS ")),
         "{stdout}"
@@ -946,6 +952,8 @@ fn the_claims_control_fails_when_a_known_bad_update_reads_as_stated() -> Result<
     for line in [
         "claims-control: run16 questions/permission-for-snapshot-use.md FAIL ",
         "claims-control: run17 questions/permission-for-snapshot-use.md FAIL ",
+        "claims-control: constructed-gap questions/permission-for-snapshot-use.md FAIL ",
+        "claims-control: constructed-ok questions/permission-for-snapshot-use.md PASS ",
         "claims-control: run16 questions/which-proofs-team-b-takes.md PASS ",
         "claims-control: run17 metrics/daily-spend-2026-11-11.md PASS ",
     ] {

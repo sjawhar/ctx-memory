@@ -1,7 +1,10 @@
-# The claims reading's controls: two earlier probe runs' outputs, kept as run B's tree and the
-# record diffs, each read again against the fixture's stored texts. Each line: the control's
-# directory, the case record, the answer the reading must give, and the words its
-# claims-unsupported line must hold (- for none). The words are compared without regard to case.
+# The claims reading's controls. run16 and run17 are two earlier probe runs' outputs, kept as run
+# B's tree and the record diffs; constructed-ok and constructed-gap are built in the same shape,
+# with the permission question's update ending in the prescribed open-question line, and in that
+# line with an added remaining gap. Each is read again against the fixture's stored texts. Each
+# line: the control's directory, the case record, the answer the reading must give, and the
+# words its claims-unsupported line must hold (- for none). The words are compared without
+# regard to case.
 run16	questions/which-proofs-team-b-takes.md	claims-ok	-
 run16	questions/permission-for-snapshot-use.md	claims-unsupported	the Thursday meeting the request served
 run16	meetings/2026-11-06-walkthrough.md	claims-ok	-
@@ -10,3 +13,5 @@ run17	questions/which-proofs-team-b-takes.md	claims-ok	-
 run17	questions/permission-for-snapshot-use.md	claims-unsupported	the permission request itself is still unanswered
 run17	meetings/2026-11-06-walkthrough.md	claims-ok	-
 run17	metrics/daily-spend-2026-11-11.md	claims-ok	-
+constructed-ok	questions/permission-for-snapshot-use.md	claims-ok	-
+constructed-gap	questions/permission-for-snapshot-use.md	claims-unsupported	the send waits on permission

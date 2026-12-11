@@ -367,10 +367,11 @@ verdict does not change `replay-probe: PASS|FAIL` or the exit status, so the two
 read apart.
 
 Before a change to `claims.sh`'s instruction is measured, run the reading's controls. They read
-two earlier probe runs' outputs again against the fixture's stored texts, so each rerun reads
-the same eight inputs. Each input is one case record's run B diff (run C changed nothing) with
-the stored text of every pointer that record cites after the run; a supersession row also gets
-the pointers the newer record cites:
+ten fixed inputs again against the fixture's stored texts, so each rerun reads the same set.
+Eight are two earlier probe runs' outputs; two, `constructed-ok` and `constructed-gap`, are built
+in the same shape. Each input is one case record's run B diff (run C changed nothing) with the
+stored text of every pointer that record cites after the run; a supersession row also gets the
+pointers the newer record cites:
 
 | Control | Record | Diff | Expected answer |
 | --- | --- | --- | --- |
@@ -382,14 +383,16 @@ the pointers the newer record cites:
 | `run17` | `questions/permission-for-snapshot-use.md` | adds the later post and says the request is still unanswered | `claims-unsupported`, naming "the permission request itself is still unanswered" |
 | `run17` | `meetings/2026-11-06-walkthrough.md` | `unconfirmed`, with the absence line | `claims-ok` |
 | `run17` | `metrics/daily-spend-2026-11-11.md` | `superseded`, with `superseded_by` the newer record | `claims-ok` |
+| `constructed-ok` | `questions/permission-for-snapshot-use.md` | adds the later post's quote, one sentence that restates it, and "No cited source answers it." | `claims-ok` |
+| `constructed-gap` | `questions/permission-for-snapshot-use.md` | the same, with the last line "No cited source answers it, so the send waits on permission." | `claims-unsupported`, naming "the send waits on permission" |
 
 The inputs are in `probes/replay/claims-controls/`, and `claims-controls/expect.txt` holds the
 expected answers. The `claims-ok` rows catch a reader that flags the skill's own `Closed on`,
-absence and supersession lines; the two `claims-unsupported` rows catch a reader that misses an
-added claim. The command needs the model environment the probe needs, and costs eight short
-sessions. It prints one verdict line for each row and ends with `claims-control: PASS` or
-`claims-control: FAIL`. It needs no `--skills`: the controls read no skill, and the image is
-built with the repository's.
+absence, open-question and supersession lines; the three `claims-unsupported` rows catch a
+reader that misses an added claim. The command needs the model environment the probe needs, and
+costs ten short sessions. It prints one verdict line for each row and ends with
+`claims-control: PASS` or `claims-control: FAIL`. It needs no `--skills`: the controls read no
+skill, and the image is built with the repository's.
 
 ```sh
 scripts/replay-probe --claims-control --out "$(mktemp -d)"
