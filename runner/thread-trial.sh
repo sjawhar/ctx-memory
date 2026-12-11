@@ -7,7 +7,7 @@ export LC_ALL=C
 umask 022
 
 fail() { echo "thread-trial: $*" >&2; exit 1; }
-remote='' data='' threads='' records='' c3='' out='' bucket='' principal=''
+remote='' data='' threads='' records='' c3='' settling='' out='' bucket='' principal=''
 windows_root=/opt/ctx-memory-s1
 project_from=2026-11-27 project_to=2026-12-04
 while [ "$#" -gt 0 ]; do
@@ -15,6 +15,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
     --tree-remote) remote="$2" ;; --data) data="$2" ;; --threads) threads="$2" ;;
     --records) records="$2" ;; --c3-records) c3="$2" ;; --out) out="$2" ;;
+    --c3-settling) settling="$2" ;;
     --windows-root) windows_root="$2" ;; --lease-bucket) bucket="$2" ;; --principal) principal="$2" ;;
     --project-from) project_from="$2" ;; --project-to) project_to="$2" ;;
     *) fail "unknown argument $1" ;;
@@ -24,6 +25,8 @@ done
 [ -n "$remote" ] && [ -n "$data" ] && [ -n "$threads" ] && [ -n "$out" ] ||
     fail 'required: --tree-remote <url> --data <dir> --threads <file> --out <dir>'
 [ -z "$bucket" ] || [ -n "$principal" ] || fail '--lease-bucket needs --principal'
+[ -z "$c3" ] || [ -n "$settling" ] || fail '--c3-records needs --c3-settling'
+[ -z "$settling" ] || [ -f "$settling" ] || fail 'cannot read c3-settling file'
 [ -d "$data/windows" ] && [ -f "$threads" ] || fail 'cannot read the data windows or threads file'
 data="$(realpath "$data")"
 
@@ -53,6 +56,28 @@ stop_server() {
     wait "$1" 2>/dev/null || :
 }
 cleanup() { stop_server "$pid_main"; stop_server "$pid_w"; rm -rf "$scratch"; }
+trap 'cleanup' EXIT
+if [ -n "$settling" ]; then
+    line_no=0
+    : >"$scratch/map"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line_no=$((line_no+1))
+        [ -n "$line" ] || continue
+        if ! printf '%s\n' "$line" | jq -Rer -L "$script_dir/lib" 'include "contract";
+            split("\t") | length == 2 and (.[0] | record_path)
+            and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"))' >/dev/null; then
+            fail "c3-settling line $line_no is not \"<record path><TAB><pointer>\""
+        fi
+        printf '%s\n' "$line" >>"$scratch/map"
+    done <"$settling"
+    if [ -n "$c3" ]; then
+        [ -f "$c3" ] || fail 'cannot read c3-records file'
+        cut -f1 "$scratch/map" | sort -u >"$scratch/map-records"
+        grep -v '^$' "$c3" | sort -u >"$scratch/c3-records" || :
+        difference="$(comm -3 "$scratch/c3-records" "$scratch/map-records")"
+        [ -z "$difference" ] || fail "c3-records and c3-settling differ: $difference"
+    fi
+fi
 # The job log is where the trial's results are read, so each result file is printed between its
 # begin and end lines as soon as it is complete, once.
 printed=' '
@@ -92,7 +117,7 @@ stopped() {
     [ -z "$runner_pid" ] || kill -TERM "$runner_pid" 2>/dev/null || :
     echo 'thread-trial: stopped by a signal; printing the results it has' >&2
     if [ -n "${runs-}" ]; then write_summary || :; fi
-    for file in report-A.tsv report-B.tsv report-C.tsv summary.json records.tsv projection.json; do
+    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv summary.json records.tsv projection.json; do
         print_block "$file"
     done
     exit 1
@@ -197,6 +222,14 @@ while IFS= read -r pointer || [ -n "$pointer" ]; do
     [ -n "$pointer" ] || continue
     ctx thread --json "$pointer" | classify_threads >>"$scratch/thread-answers"
 done <"$threads"
+if [ -n "$settling" ]; then
+    tab="$(printf '\t')"
+    while IFS="$tab" read -r record pointer; do
+        if ctx thread --json "$pointer" >"$scratch/map-answer"; then
+            classify_threads "$scratch/map-answer" >>"$scratch/thread-answers"
+        fi
+    done <"$scratch/map"
+fi
 # Each record's threads as the tree has them at the base commit, which the last step compares run
 # B's citations with: read now, from server A, so the trial builds no other index of the share.
 # The answers are kept whole, threads of no eligible message too; a record whose threads all drop
@@ -215,7 +248,6 @@ awk -F '\t' '$1 == "drop" { print $2 }' "$scratch/thread-answers" | sort -u | co
     while IFS= read -r key; do
         printf 'thread-trial: thread %s has no eligible messages; not replayed\n' "$key"
     done
-[ -s "$scratch/threads" ] || fail 'no trial threads were enumerated'
 # A replay call takes as many threads as its workers take in one round, and each call is a task
 # attempt of its run, numbered 0 to 99 (run-cycle.sh), so run A, one thread a session to each of
 # four workers, holds at most 400 threads. Checked before the windows control and before any model
@@ -223,6 +255,64 @@ awk -F '\t' '$1 == "drop" { print $2 }' "$scratch/thread-answers" | sort -u | co
 workers=4
 [ "$(wc -l <"$scratch/threads")" -le $((100 * workers)) ] ||
     fail "$(wc -l <"$scratch/threads") trial threads are more than the $((100 * workers)) run A can replay"
+if [ -n "$settling" ]; then
+    printf 'record\tpointer\tstored\twindow\tthread_key\teligible\tassigned\tread_route\treach\n' >"$out/settling.tsv"
+    : >"$scratch/map-windows"
+    while IFS="$tab" read -r record pointer; do
+        stored=n window=- key=- eligible=n assigned=n route=- reach=
+        for dir in "$data"/windows/*; do
+            [ -f "$dir/records.jsonl" ] || continue
+            grep -qF -- "$pointer" "$dir/records.jsonl" || continue
+            if jq -ne --arg pointer "$pointer" 'any(inputs; .record.pointer == $pointer)' "$dir/records.jsonl" >/dev/null; then
+                stored=y
+                window="${dir##*/}"
+                printf '%s\n' "$pointer" >>"$scratch/map-windows"
+            fi
+        done
+        if ctx thread --json "$pointer" >"$scratch/map-answer" 2>/dev/null; then
+            key="$(jq -r '.data.threads[0].thread_key // "-"' "$scratch/map-answer")"
+        fi
+        if [ "$key" != - ]; then
+            if ctx resolve --json --thread "$key" >"$scratch/resolved" 2>/dev/null &&
+                jq -e --arg pointer "$pointer" 'any(.data.results[]?.records[]?; .pointer == $pointer)' "$scratch/resolved" >/dev/null; then
+                eligible=y
+            fi
+            if grep -Fxq -- "$key" "$scratch/threads"; then
+                assigned=y
+                if ctx resolve --json --thread "$key" --newest 200 >"$scratch/resolved" 2>/dev/null &&
+                    jq -e --arg pointer "$pointer" 'any(.data.results[]?.records[]?; .pointer == $pointer)' "$scratch/resolved" >/dev/null; then
+                    route=newest-200
+                fi
+            fi
+        fi
+        if [ "$route" = - ] &&
+            record_at "$scratch/tree.git" "$base" "$record" | jq -e --arg pointer "$pointer" '.cites | index($pointer) != null' >/dev/null &&
+            jq -r --arg record "$record" 'select(.record == $record) | .answer.data.threads[].thread_key' "$scratch/record-threads.jsonl" |
+                grep -Fxq -f "$scratch/threads"; then
+            route=cited
+        fi
+        case "$route" in
+        newest-200) reach=thread ;;
+        cited) reach=cited ;;
+        *)
+            if [ "$stored" = n ]; then reason=not-stored
+            elif [ "$key" = - ]; then reason=thread-refused
+            elif [ "$eligible" = n ]; then reason=ineligible
+            elif [ "$assigned" = n ]; then reason=unassigned
+            else reason=outside-read-limit; fi
+            reach="none:$reason" ;;
+        esac
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$record" "$pointer" "$stored" "$window" "$key" "$eligible" "$assigned" "$route" "$reach" >>"$out/settling.tsv"
+    done <"$scratch/map"
+    print_block settling.tsv
+    if ! jq -Rn '[inputs | split("\t")] | .[1:] | group_by(.[0]) | all(.[]; any(.[]; .[8] == "thread" or .[8] == "cited"))' <"$out/settling.tsv" | grep -qx true; then
+        jq -Rsr 'split("\n") | map(select(length>0)|split("\t")) | .[1:] | group_by(.[0])[] |
+            select(all(.[]; .[8] != "thread" and .[8] != "cited")) |
+            "thread-trial: C3 record \(.[0][0]) has no settling message a worker reads (\(map(.[1] + " " + (.[8] | ltrimstr("none:"))) | join(", "))); stopping before any run spends"' "$out/settling.tsv" >&2
+        exit 1
+    fi
+fi
+[ -s "$scratch/threads" ] || fail 'no trial threads were enumerated'
 
 resolved_messages() {
     jq -ce '.data.results
@@ -285,8 +375,9 @@ if [ -n "$c3" ]; then
         cat "$scratch/unread" >&2
         fail 'stopping before run W spends anything'
     fi
+    [ -z "$settling" ] || cat "$scratch/map-windows" >>"$scratch/settling-pointers"
     sort -u "$scratch/settling-pointers" >"$scratch/settling-unique"
-    [ -s "$scratch/settling-unique" ] || fail 'no newer source messages for the windows control'
+    [ -s "$scratch/settling-unique" ] || fail 'no source messages for the windows control'
     mkdir -p "$scratch/w-data/windows"
     cp "$data/sources.json" "$scratch/w-data/sources.json"
     w_windows=0
@@ -311,18 +402,36 @@ if [ -n "$c3" ]; then
     git clone -q --bare "$scratch/source" "$scratch/w-tree.git"
     start_server "$windows_root/bin/ctx" "$scratch/w-tree.git" W 8182 "$scratch/w-data" "$scratch/state-W"
     pid_w="$new_pid"
-    cycles=0 w_exit=0
-    while [ "$cycles" -lt 12 ]; do
+    cycles=0 w_exit=0 stagnant=0
+    while :; do
         w_pending="$(CTX_SERVER=http://127.0.0.1:8182 CTX_SERVER_AUDIENCE="${bucket:+http://127.0.0.1:8182}" "$windows_root/bin/ctx" pending --json)"
-        [ "$(printf '%s' "$w_pending" | jq -er '.data.windows|length')" -gt 0 ] || break
+        windows_left="$(printf '%s' "$w_pending" | jq -er '.data.windows|length')"
+        [ "$windows_left" -gt 0 ] || break
+        for file in marker.json marker-page.json; do
+            if [ -f "$scratch/w-data/$file" ]; then cp "$scratch/w-data/$file" "$scratch/$file.before"; else rm -f "$scratch/$file.before"; fi
+        done
         cycles=$((cycles+1))
         run_in_background env HOME=/home/ctx-agent-s1 CTX_RUNNER_ROOT="$windows_root/runner" PATH="$windows_root/bin:$PATH" \
             CTX_INGEST_MODE=windows CTX_DATA_DIR="$scratch/w-data" CTX_SERVER=http://127.0.0.1:8182 \
             CTX_SERVER_AUDIENCE="${bucket:+http://127.0.0.1:8182}" CTX_EXECUTION=trial-W \
             "$windows_root/runner/run-cycle.sh" || w_exit=$?
+        changed=0
+        for file in marker.json marker-page.json; do
+            if [ -f "$scratch/$file.before" ] && [ -f "$scratch/w-data/$file" ]; then
+                cmp -s "$scratch/$file.before" "$scratch/w-data/$file" || changed=1
+            elif [ -f "$scratch/$file.before" ] || [ -f "$scratch/w-data/$file" ]; then changed=1; fi
+        done
+        if [ "$changed" -eq 0 ]; then stagnant=$((stagnant+1)); else stagnant=0; fi
+        if [ "$stagnant" -ge 2 ]; then
+            w_pending="$(CTX_SERVER=http://127.0.0.1:8182 CTX_SERVER_AUDIENCE="${bucket:+http://127.0.0.1:8182}" "$windows_root/bin/ctx" pending --json)"
+            windows_left="$(printf '%s' "$w_pending" | jq -er '.data.windows|length')"
+            if [ "$windows_left" -gt 0 ]; then
+                echo "thread-trial: W stopped with $windows_left windows waiting: cycles $((cycles-1)) and $cycles moved neither the marker nor the page" >&2
+                w_exit=1
+            fi
+            break
+        fi
     done
-    w_pending="$(CTX_SERVER=http://127.0.0.1:8182 CTX_SERVER_AUDIENCE="${bucket:+http://127.0.0.1:8182}" "$windows_root/bin/ctx" pending --json)"
-    [ "$(printf '%s' "$w_pending" | jq -er '.data.windows|length')" -eq 0 ] || w_exit=1
     w_head="$(git --git-dir="$scratch/w-tree.git" rev-parse main)"
     set -- "$scratch"/w-data/agent-sessions/*/events*.jsonl
     w_cost=null
@@ -331,7 +440,7 @@ if [ -n "$c3" ]; then
             | if ($turns|length)>0 and all($turns[];(.message.usage.cost.total|type)=="number")
               then [$turns[].message.usage.cost.total]|add else null end' "$@")"
     fi
-    w_summary="$(jq -nc --argjson exit "$w_exit" --argjson cycles "$cycles" --argjson windows "$w_windows" --argjson cost "$w_cost" '{exit:$exit,cycles:$cycles,windows:$windows,cost:$cost}')"
+    w_summary="$(jq -nc --argjson exit "$w_exit" --argjson cycles "$cycles" --argjson windows "$w_windows" --argjson windows_left "$windows_left" --argjson cost "$w_cost" '{exit:$exit,cycles:$cycles,windows:$windows,windows_left:$windows_left,cost:$cost}')"
     printf 'thread-trial: W %s\n' "$w_summary"
     stop_server "$pid_w"; pid_w=
 fi

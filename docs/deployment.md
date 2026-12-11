@@ -200,17 +200,19 @@ model configuration used by `run-cycle.sh`:
 
 ```sh
 thread-trial.sh --tree-remote <url> --data <data-dir> --threads <pointers.txt> \
-  --records <record-paths.txt> --c3-records <record-paths.txt> \
+  --records <record-paths.txt> --c3-records <record-paths.txt> --c3-settling <map.tsv> \
   --windows-root /opt/ctx-memory-s1 --out <output-dir> \
   --lease-bucket <trial-lease-bucket> --principal <trial-account-email>
 ```
 
-Each input file has one pointer or record path per line. The optional records file adds its
-cited threads to the replay. A thread with no stored message the eligibility rule keeps (`ctx
-thread --json`'s `stored_messages` is 0), such as a commit's, is replayed by no run, since the
-ingest never sees it: the trial prints `thread-trial: thread <key> has no eligible messages; not
-replayed` once for each. The optional C3 file selects the records for the windows-mode
-negative control. That control runs first: the S1 release must have `bin/ctx`, `runner/` and
+Each input file has one pointer or record path per line, except the settling map, whose lines
+each contain a record path, a tab and a settling pointer. A record may have multiple pointers.
+The map's record paths must match the C3 file when both are given. The optional records file
+and settling map add their threads to the replay. A thread with no stored message the eligibility
+rule keeps (`ctx thread --json`'s `stored_messages` is 0), such as a commit's, is replayed by no
+run: the trial prints `thread-trial: thread <key> has no eligible messages; not replayed`.
+The optional C3 file selects the records for the windows-mode negative control. It runs first;
+the S1 release must have `bin/ctx`, `runner/` and
 `skills/` under `--windows-root` (default `/opt/ctx-memory-s1`) and its root-owned omp
 configuration under `/home/ctx-agent-s1`. A control record's citations are the pointers ctx
 reads anywhere in its text (`ctx record show --json`'s `data.cites`). Each one is read from the
@@ -220,11 +222,11 @@ record cites is read as the eligibility rule keeps it (`ctx resolve --thread`): 
 stored messages the rule drops all, as it drops every commit, has no message to settle the
 record with, and the trial prints `thread-trial: control thread <key> of <record> has no
 eligible messages` and goes on. The control gets real window directories with files linked to
-the source data, no marker, and only windows containing eligible messages newer than each control
-record's newest cited message. Unknown
-source times or an empty selected population are errors, not a passing control. The S1 runner
-runs until no window waits or twelve cycles have run. Its result is printed before the thread
-replays start.
+the source data, no marker, and windows containing eligible messages newer than each control
+record's newest cited message or a mapped settling pointer. Unknown source times or an empty
+selected population are errors. The S1 runner runs until no window waits. If two consecutive
+cycles move neither the marker nor its page, W stops with windows waiting and the trial exits
+nonzero. Its result, including `windows_left`, is printed before the thread replays start.
 
 Run A replays one thread per session with four workers. Run B restarts the trial server on
 the base commit and replays eight per session with four workers. Run C replays B's tree with
@@ -258,6 +260,11 @@ while the server runs: a cold build of the 5.04 GB index took the fetch job 8.9 
 
 The output directory contains:
 
+- `settling.tsv`: each map pointer's frozen window, thread, eligibility, assignment, read route
+  and reach. `thread` means the assigned thread's newest 200 messages include the pointer;
+  `cited` means an assigned record cites it. The trial prints this before running a model and
+  stops if a mapped record has no reachable pointer. A map without `--c3-records` runs no
+  windows control.
 - `report-A.tsv`, `report-B.tsv`, `report-C.tsv`: per-thread session outcomes, model cost,
   wall seconds and assistant turns, followed by totals. Session cost, wall time and turns are
   divided evenly among its threads; a one-thread session is exact. The `written` outcome means
