@@ -21,6 +21,9 @@ fn stored_state(dir: &std::path::Path) -> Result<serde_json::Value> {
 
 #[test]
 fn a_first_fetch_reads_the_backfill_window_and_names_the_newest_event() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.text(
@@ -72,6 +75,9 @@ fn a_first_fetch_reads_the_backfill_window_and_names_the_newest_event() -> Resul
 
 #[test]
 fn a_homeserver_without_timestamp_to_event_is_read_back_from_the_end() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.without_timestamp_to_event()?;
@@ -105,6 +111,9 @@ fn a_homeserver_without_timestamp_to_event_is_read_back_from_the_end() -> Result
 #[test]
 fn a_room_read_forward_from_its_cursor_finds_an_event_delivered_late_with_an_old_date() -> Result<()>
 {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let stored = server.text(FAMILY, ALICE, ms(-120)?, "Stored last run")?;
@@ -139,6 +148,9 @@ fn a_room_read_forward_from_its_cursor_finds_an_event_delivered_late_with_an_old
 
 #[test]
 fn a_room_further_behind_than_the_budget_moves_its_cursor_every_run() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let stored = server.text(FAMILY, ALICE, ms(-600)?, "Stored last run")?;
@@ -202,6 +214,9 @@ fn a_room_further_behind_than_the_budget_moves_its_cursor_every_run() -> Result<
 
 #[test]
 fn one_run_reads_at_most_fifty_pages_of_a_room_and_the_rest_of_the_rooms_too() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;
@@ -242,6 +257,9 @@ fn one_run_reads_at_most_fifty_pages_of_a_room_and_the_rest_of_the_rooms_too() -
 
 #[test]
 fn an_incremental_sync_skips_every_room_without_a_new_message() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;
@@ -296,6 +314,9 @@ fn an_incremental_sync_skips_every_room_without_a_new_message() -> Result<()> {
 
 #[test]
 fn a_full_sync_skips_rooms_with_nothing_new_and_acknowledges_nothing() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;
@@ -374,6 +395,9 @@ fn a_full_sync_skips_rooms_with_nothing_new_and_acknowledges_nothing() -> Result
 
 #[test]
 fn with_sync_off_every_room_is_read_and_no_sync_is_sent() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;
@@ -401,6 +425,9 @@ fn with_sync_off_every_room_is_read_and_no_sync_is_sent() -> Result<()> {
 
 #[test]
 fn an_edit_changes_the_message_it_names_and_a_redaction_removes_it() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let meet = server.text(FAMILY, ALICE, ms(-300)?, "Meet at 6")?;
@@ -476,6 +503,9 @@ fn an_edit_changes_the_message_it_names_and_a_redaction_removes_it() -> Result<(
 
 #[test]
 fn media_reads_as_a_placeholder_and_a_thread_reply_names_its_root() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let photo = server.send(
@@ -542,6 +572,9 @@ fn media_reads_as_a_placeholder_and_a_thread_reply_names_its_root() -> Result<()
 
 #[test]
 fn a_rate_limited_request_waits_as_asked_and_a_limit_that_holds_stops_the_run() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let news = server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;
@@ -585,6 +618,9 @@ fn a_rate_limited_request_waits_as_asked_and_a_limit_that_holds_stops_the_run() 
 
 #[test]
 fn a_room_that_fails_keeps_its_cursor_while_the_others_move() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;
@@ -623,6 +659,9 @@ fn a_room_that_fails_keeps_its_cursor_while_the_others_move() -> Result<()> {
 
 #[test]
 fn excluded_rooms_are_never_read_by_id_alias_name_or_pointer_pattern() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;
@@ -676,6 +715,9 @@ fn excluded_rooms_are_never_read_by_id_alias_name_or_pointer_pattern() -> Result
 
 #[test]
 fn an_allowlist_reads_only_the_rooms_it_names() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;
@@ -702,6 +744,9 @@ fn an_allowlist_reads_only_the_rooms_it_names() -> Result<()> {
 
 #[test]
 fn an_event_after_the_window_end_waits_and_holds_what_follows_it() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let early = server.text(FAMILY, ALICE, ms(-60)?, "Before the window end")?;
@@ -760,6 +805,9 @@ fn an_event_after_the_window_end_waits_and_holds_what_follows_it() -> Result<()>
 
 #[test]
 fn a_cursor_whose_event_is_gone_reads_on_from_its_time() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.text(FAMILY, ALICE, ms(-300)?, "Before the cursor's time")?;
@@ -785,6 +833,9 @@ fn a_cursor_whose_event_is_gone_reads_on_from_its_time() -> Result<()> {
 
 #[test]
 fn an_unreadable_state_file_costs_a_full_look_and_no_record() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server: FakeMatrix = homeserver()?;
     let news = server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;
@@ -810,6 +861,9 @@ fn an_unreadable_state_file_costs_a_full_look_and_no_record() -> Result<()> {
 
 #[test]
 fn a_named_room_excluded_by_its_alias_is_never_read() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BANK, Some("Alerts"))?;
@@ -866,6 +920,9 @@ fn a_named_room_excluded_by_its_alias_is_never_read() -> Result<()> {
 
 #[test]
 fn a_room_excluded_for_a_while_is_read_again_when_it_comes_back() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;

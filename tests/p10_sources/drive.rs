@@ -12,6 +12,9 @@ use crate::support::fake_google::{clear_google_environment, environment_lock, Fa
 
 #[test]
 fn drive_first_fetch_takes_a_start_page_token_and_exports_text() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("drive-first-fetch")?;
     let server = FakeGoogle::start(vec![
@@ -148,6 +151,9 @@ const FILE_REFUSALS: [(&str, &str, &str, &str, &str); 4] = [
 
 #[test]
 fn a_drive_file_whose_export_is_refused_is_stored_as_metadata() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("drive-refused-export")?;
     // Each refusal is about the file itself. The deleted document's export has no route, so
@@ -235,6 +241,9 @@ fn a_drive_file_whose_export_is_refused_is_stored_as_metadata() -> Result<()> {
 
 #[test]
 fn a_drive_export_refused_for_the_caller_ends_the_stream_and_holds_its_cursor() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     // Each refusal says nothing about the file: the project's daily limit is spent, the token
     // lacks the Drive scope, or a proxy answered with its own page. Storing the file as its name
@@ -312,6 +321,9 @@ fn a_drive_export_refused_for_the_caller_ends_the_stream_and_holds_its_cursor() 
 
 #[test]
 fn a_drive_changes_token_drive_refuses_is_listed_again_from_the_stored_time() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("drive-refused-token")?;
     let refused = refused_page_token();
@@ -424,6 +436,9 @@ fn carried(outcome: &SourceOutcome) -> Vec<(String, bool)> {
 #[test]
 fn a_drive_file_changed_after_the_window_during_a_relisting_reaches_the_next_window() -> Result<()>
 {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("drive-relisting-after-window")?;
     let spec = source_spec("drive", "meet = false\n")?;
@@ -532,6 +547,9 @@ fn a_drive_file_changed_after_the_window_during_a_relisting_reaches_the_next_win
 /// stores it at its end, which the host accepts, and the cursor moves on.
 #[test]
 fn a_drive_file_dated_in_the_future_is_stored_and_the_cursor_moves() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("drive-future-dated")?;
     let server = FakeGoogle::start(vec![
@@ -593,6 +611,9 @@ fn a_drive_file_dated_in_the_future_is_stored_and_the_cursor_moves() -> Result<(
 
 #[test]
 fn a_drive_changes_feed_is_followed_page_by_page_to_its_new_start_token() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("drive-changes-pages")?;
     let pdf = |id: &str| {
@@ -797,6 +818,9 @@ fn shared_drive_http_server() -> Result<FakeGoogle> {
 
 #[test]
 fn a_configured_shared_drive_is_listed_then_followed_with_its_own_http_cursor() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("shared-drive-http")?;
     let server = shared_drive_http_server()?;

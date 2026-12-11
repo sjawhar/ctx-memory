@@ -43,3 +43,7 @@ pub mod sweep;
 pub mod thread;
 pub mod tree;
 pub mod windows;
+
+#[cfg(test)]
+#[path = "../tests/support/test_environment.rs"]
+mod test_environment;

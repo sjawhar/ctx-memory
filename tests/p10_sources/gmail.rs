@@ -14,6 +14,9 @@ use crate::support::fake_google::{clear_google_environment, environment_lock, Fa
 
 #[test]
 fn a_gmail_history_entry_whose_message_is_gone_is_skipped() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("gmail-gone")?;
     let server = FakeGoogle::start(vec![
@@ -127,6 +130,9 @@ fn notification(id: &str, internal_date: &str) -> Value {
 /// Control: the same history without the variable stores it.
 #[test]
 fn mail_from_a_list_the_environment_excludes_is_not_fetched() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     for excluded in [true, false] {
         let root = scratch(&format!("gmail-list-{excluded}"))?;
@@ -351,6 +357,9 @@ fn a_fetch_given_an_exclusion_without_content_net_stops_before_it_reads() -> Res
 
 #[test]
 fn a_gmail_history_id_that_expires_mid_catch_up_lists_again_from_the_start() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     // 2026-10-06T12:00:00Z, in the first of three slices from 2026-10-05T18:00:00Z.
     let early = ("00000000000000c1", "1791288000000");
@@ -456,6 +465,9 @@ fn a_gmail_history_id_that_expires_mid_catch_up_lists_again_from_the_start() -> 
 
 #[test]
 fn a_gmail_404_that_is_not_gmails_not_found_ends_the_stream_and_holds_its_cursor() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     // Only Gmail's `notFound` says a message is gone. An empty 404 or one with no reason came
     // from something else, and skipping the message would move the cursor past mail still there.
@@ -515,6 +527,9 @@ fn a_gmail_404_that_is_not_gmails_not_found_ends_the_stream_and_holds_its_cursor
 
 #[test]
 fn a_gmail_message_dated_in_the_future_is_stored_and_the_cursor_moves() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("gmail-future-dated")?;
     let server = FakeGoogle::start(vec![

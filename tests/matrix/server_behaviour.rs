@@ -18,6 +18,9 @@ const MALLORY: &str = "@mallory:example.org";
 
 #[test]
 fn a_page_the_homeserver_empties_of_ignored_users_does_not_end_the_room() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.ignore(MALLORY)?;
@@ -44,6 +47,9 @@ fn a_page_the_homeserver_empties_of_ignored_users_does_not_end_the_room() -> Res
 
 #[test]
 fn a_read_back_from_the_end_pages_past_a_page_of_ignored_users() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.without_timestamp_to_event()?;
@@ -66,6 +72,9 @@ fn a_read_back_from_the_end_pages_past_a_page_of_ignored_users() -> Result<()> {
 
 #[test]
 fn a_first_read_finds_messages_placed_before_a_late_delivery_with_an_older_date() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.text(FAMILY, ALICE, ms(-60 * 30)?, "Before the window")?;
@@ -93,6 +102,9 @@ fn a_first_read_finds_messages_placed_before_a_late_delivery_with_an_older_date(
 
 #[test]
 fn a_read_back_from_the_end_pages_on_past_one_late_event_with_an_old_date() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.without_timestamp_to_event()?;
@@ -127,6 +139,9 @@ fn a_read_back_from_the_end_pages_on_past_one_late_event_with_an_old_date() -> R
 
 #[test]
 fn a_room_whose_newest_event_is_dated_before_the_window_is_still_read() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let message = server.text(FAMILY, BOB, ms(-120)?, "Read me")?;
@@ -160,6 +175,9 @@ fn codes_room() -> Result<FakeMatrix> {
 
 #[test]
 fn a_room_renamed_out_of_an_exclusion_is_read_again_in_every_sync_mode() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     for mode in ["full", "incremental", "off"] {
         let server = codes_room()?;
@@ -194,6 +212,9 @@ fn a_room_renamed_out_of_an_exclusion_is_read_again_in_every_sync_mode() -> Resu
 
 #[test]
 fn a_room_renamed_into_an_allowlist_is_read_and_one_renamed_out_is_not() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Old name"))?;
@@ -225,6 +246,9 @@ fn a_room_renamed_into_an_allowlist_is_read_and_one_renamed_out_is_not() -> Resu
 
 #[test]
 fn a_sync_that_gets_no_answer_leaves_every_room_to_be_read() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let news = server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;
@@ -252,6 +276,9 @@ fn a_sync_that_gets_no_answer_leaves_every_room_to_be_read() -> Result<()> {
 #[test]
 fn a_lookup_the_homeserver_refuses_for_the_token_fails_the_room_and_keeps_its_cursor() -> Result<()>
 {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     // Read back from the room's end: every page comes before the first lookup, so only the
@@ -289,6 +316,9 @@ fn a_lookup_the_homeserver_refuses_for_the_token_fails_the_room_and_keeps_its_cu
 #[test]
 fn an_event_found_by_date_that_the_homeserver_serves_no_context_for_is_read_from_the_end(
 ) -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = guard();
     let server = homeserver()?;
     let news = server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;

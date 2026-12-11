@@ -14,6 +14,9 @@ use crate::support::fake_http::FakeHttp;
 
 #[test]
 fn calendar_fetch_calls_the_configured_calendar_id() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("calendar-id")?;
     let server = FakeGoogle::start(vec![(
@@ -80,6 +83,9 @@ fn calendar_fetch_calls_the_configured_calendar_id() -> Result<()> {
 /// and records nothing past it even from a reply that holds more.
 #[test]
 fn a_calendar_fetch_records_a_yearly_series_only_up_to_its_horizon() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("calendar-horizon")?;
     let instances = (2026..=2056)
@@ -404,6 +410,9 @@ fn a_google_fetch_saves_the_cursor_each_api_gave_it() -> Result<()> {
 
 #[test]
 fn an_authorized_user_credential_is_refreshed_before_the_api_call() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("google-refresh")?;
     let server = FakeGoogle::start(vec![
@@ -451,6 +460,9 @@ fn an_authorized_user_credential_is_refreshed_before_the_api_call() -> Result<()
 /// metadata server hands the running job: no credential value is in the environment at all.
 #[test]
 fn the_google_credential_comes_from_secret_manager() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let root = scratch("google-secret-manager")?;
     let metadata = FakeHttp::start()?;

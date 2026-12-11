@@ -32,6 +32,9 @@ fn fetch_request(config: Value, state_dir: std::path::PathBuf) -> Result<Request
 
 #[test]
 fn mints_read_only_tokens_per_installation() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
@@ -134,6 +137,9 @@ fn mints_read_only_tokens_per_installation() -> Result<()> {
 
 #[test]
 fn empty_repository_commits_409_is_not_a_stream_error() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
@@ -209,6 +215,9 @@ fn empty_repository_commits_409_is_not_a_stream_error() -> Result<()> {
 /// Control: the entry beside it, which has an id, is read.
 #[test]
 fn a_repository_listed_without_an_id_is_not_read_and_a_warning_says_so() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
@@ -284,6 +293,9 @@ fn a_repository_listed_without_an_id_is_not_read_and_a_warning_says_so() -> Resu
 
 #[test]
 fn an_empty_repository_is_a_quiet_stream_whose_cursor_moves() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
@@ -354,6 +366,9 @@ fn an_empty_repository_is_a_quiet_stream_whose_cursor_moves() -> Result<()> {
 
 #[test]
 fn a_rate_limited_listing_holds_its_cursor_instead_of_erroring() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
@@ -432,6 +447,9 @@ fn a_rate_limited_listing_holds_its_cursor_instead_of_erroring() -> Result<()> {
 
 #[test]
 fn a_throttled_repository_listing_skips_one_installation_only() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
@@ -520,6 +538,9 @@ fn a_throttled_repository_listing_skips_one_installation_only() -> Result<()> {
 
 #[test]
 fn a_plus_in_the_default_branch_reaches_github_percent_encoded() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
@@ -598,6 +619,10 @@ fn rest_pages_preserve_lists_comparisons_and_combined_statuses_but_reject_unknow
     use ctx_memory::api::github::{App, GithubClient};
     use ctx_memory::credentials::Secret;
 
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
@@ -674,6 +699,9 @@ const MINT_CHILD: &str = "CTX_TEST_MINT_REPORT_CHILD";
 /// process, so the mints run in a copy of this test binary started with `--nocapture`.
 #[test]
 fn a_lacking_mint_is_reported_once_across_refreshes() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     if std::env::var_os(MINT_CHILD).is_some() {
         return mint_four_times();
     }

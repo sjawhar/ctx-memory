@@ -5,6 +5,9 @@ use super::fixtures::*;
 
 #[test]
 fn missing_credential_names_the_variable() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = ENVIRONMENT_LOCK
         .lock()
         .map_err(|error| anyhow!("locking test environment: {error}"))?;
@@ -512,6 +515,9 @@ fn fetch_with_stored_credential(
 /// why, for either shape of stored credential, and never carries the token itself.
 #[test]
 fn a_revoked_token_fails_the_fetch_with_the_cause_and_the_fix() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let now = at("2026-10-25T18:00:00Z")?;
     // The source judges expiry against the clock, so both tokens are far from expiry and the
     // fetch makes no refresh call.

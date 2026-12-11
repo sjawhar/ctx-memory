@@ -312,6 +312,9 @@ fn a_ratelimited_body_under_200_is_waited_out_and_counted() -> Result<()> {
 /// long `Retry-After` as the fetch does: it waits the old five seconds, twice at most.
 #[test]
 fn a_live_resolve_waits_five_seconds_whatever_retry_after_says() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = ENVIRONMENT_LOCK
         .lock()
         .map_err(|error| anyhow!("locking test environment: {error}"))?;

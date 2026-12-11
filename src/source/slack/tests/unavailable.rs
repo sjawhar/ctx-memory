@@ -333,6 +333,9 @@ fn persist_backfill_outcome(
 
 #[test]
 fn source_run_skips_missing_discovered_conversations_and_releases_backfill() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = ENVIRONMENT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

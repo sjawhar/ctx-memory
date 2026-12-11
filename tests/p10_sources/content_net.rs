@@ -82,6 +82,9 @@ fn mail(id: &str, subject: &str) -> Value {
 /// Control: without the variable it stores it.
 #[test]
 fn gmail_drops_mail_that_names_a_key_the_environment_excludes() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     for excluded in [true, false] {
         let stored = Run {
@@ -129,6 +132,9 @@ fn gmail_drops_mail_that_names_a_key_the_environment_excludes() -> Result<()> {
 /// without the variables it stores all three.
 #[test]
 fn gmail_drops_mail_that_names_a_term_the_environment_excludes() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let ids = ["dddddddddddddddd", "eeeeeeeeeeeeeeee", "aaaaaaaaaaaaaaaa"];
     for excluded in [true, false] {
@@ -186,6 +192,9 @@ fn gmail_drops_mail_that_names_a_term_the_environment_excludes() -> Result<()> {
 /// into an excluded project. Control: without the variable it stores it.
 #[test]
 fn drive_drops_a_file_that_names_a_key_the_environment_excludes() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let document = |id: &str, name: &str| {
         json!({
@@ -243,6 +252,9 @@ fn drive_drops_a_file_that_names_a_key_the_environment_excludes() -> Result<()> 
 /// names an excluded issue. Control: without the variable it stores it.
 #[test]
 fn calendar_drops_an_event_that_names_a_key_the_environment_excludes() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = environment_lock();
     let event = |id: &str, description: &str| {
         json!({

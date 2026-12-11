@@ -67,6 +67,9 @@ fn windows(tree: &Path) -> Result<Vec<String>> {
 
 #[test]
 fn a_fetch_whose_lease_is_held_elsewhere_writes_nothing() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = source_tree("lease-fetch-refused")?;
     let holder = Lease::acquire(BUCKET, "fetch", "fetch@another-machine")?;
@@ -91,6 +94,9 @@ fn a_fetch_whose_lease_is_held_elsewhere_writes_nothing() -> Result<()> {
 
 #[test]
 fn a_fetch_holds_the_lease_and_releases_it() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = source_tree("lease-fetch-holds")?;
 
@@ -200,6 +206,9 @@ fn no_bucket() -> (String, String) {
 /// marker and gives it back.
 #[test]
 fn a_local_marker_advance_takes_the_server_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = source_tree("lease-marker-local")?;
     let fetched = run_fetch(&tree, &[no_bucket()])?;
@@ -285,6 +294,9 @@ fn stray_lines(output: &Output, forms: &[&str]) -> Vec<String> {
 /// command after its one write.
 #[test]
 fn a_lease_that_cannot_be_given_back_says_so_in_one_line() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = source_tree("lease-release-one-line")?;
     cloud.storage.refuse("DELETE", 503, STORAGE_DOWN)?;
@@ -333,6 +345,9 @@ fn a_lease_that_cannot_be_given_back_says_so_in_one_line() -> Result<()> {
 /// that stopped the fetch: the fetch job runs on Cloud Run too.
 #[test]
 fn a_dropped_lease_that_cannot_be_given_back_says_so_in_one_line() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = source_tree("lease-drop-one-line")?;
     cloud.storage.refuse("DELETE", 503, STORAGE_DOWN)?;
@@ -373,6 +388,9 @@ fn a_dropped_lease_that_cannot_be_given_back_says_so_in_one_line() -> Result<()>
 /// free it takes it, writes, and gives it back.
 #[test]
 fn a_local_delta_write_takes_the_fetch_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = source_tree("lease-delta-local")?;
     let fetched = run_fetch(&tree, &[no_bucket()])?;
@@ -506,6 +524,9 @@ fn vertex_that_takes_the_lease() -> Result<(SocketAddr, JoinHandle<Result<Lease>
 
 #[test]
 fn a_fetch_that_loses_its_lease_during_the_delta_publishes_no_window() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let tree = source_tree("lease-fetch-lost")?;
     let (vertex, answering) = vertex_that_takes_the_lease()?;

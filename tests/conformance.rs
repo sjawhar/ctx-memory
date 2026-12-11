@@ -647,6 +647,9 @@ fn assert_stream(
 
 #[test]
 fn external_fetch_reports_successful_streams_and_cursors() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("external-success")?;
     let request = fetch_request(&root)?;
     let outcome = run_external(&request, None, &[]);
@@ -671,6 +674,9 @@ fn external_fetch_reports_successful_streams_and_cursors() -> Result<()> {
 
 #[test]
 fn external_fetch_keeps_other_streams_when_one_stream_errors() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("external-stream-error")?;
     let request = fetch_request(&root)?;
     let outcome = run_external(&request, None, &[("ECHO_FAIL_STREAM", "C0EXAMPLE01")]);
@@ -688,6 +694,9 @@ fn external_fetch_keeps_other_streams_when_one_stream_errors() -> Result<()> {
 
 #[test]
 fn protocol_violations_fail_every_unfinished_stream() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     for (label, changes) in [
         ("bad-scheme", vec![("ECHO_BAD_SCHEME", "1")]),
         ("missing-end", vec![("ECHO_NO_END", "C0EXAMPLE01")]),
@@ -719,6 +728,9 @@ fn protocol_violations_fail_every_unfinished_stream() -> Result<()> {
 
 #[test]
 fn timed_out_source_marks_every_unfinished_stream_errored() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("external-timeout")?;
     let request = fetch_request(&root)?;
     let outcome = run_external(&request, Some(1), &[("ECHO_SLEEP", "2")]);
@@ -736,6 +748,9 @@ fn timed_out_source_marks_every_unfinished_stream_errored() -> Result<()> {
 
 #[test]
 fn external_resolve_returns_records_for_requested_pointers() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("external-resolve")?;
     let request = resolve_request(&root, "echo:x");
     let outcome = run_external(&request, None, &[]);
@@ -756,6 +771,9 @@ fn external_resolve_returns_records_for_requested_pointers() -> Result<()> {
 
 #[test]
 fn built_in_slack_conforms_against_fake_api() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = ENVIRONMENT_LOCK
         .lock()
         .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;

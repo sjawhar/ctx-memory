@@ -17,6 +17,9 @@ use crate::fixtures::{
 /// API, 2026-10-28; see `issues_url`).
 #[test]
 fn an_issue_changed_while_the_feed_is_read_hides_no_other_issue() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let busy = Busy {
         issues: (1..=150)
@@ -48,6 +51,9 @@ fn an_issue_changed_while_the_feed_is_read_hides_no_other_issue() -> Result<()> 
 /// comments are listed once and each is sent once.
 #[test]
 fn an_issue_changed_while_the_feed_is_read_is_followed_once() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let busy = Busy {
         issues: (1..=150)
@@ -173,6 +179,9 @@ fn a_fetch_warns_of_the_issues_the_feed_listed_again() -> Result<()> {
 /// next page lands on the page already read. Read from the last page down, it is still read.
 #[test]
 fn a_comment_deleted_while_an_issues_comments_are_read_hides_no_other_comment() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let busy = Busy {
         issues: vec![busy_issue(1, "2026-10-26T10:00:00Z")],
@@ -207,6 +216,9 @@ fn a_comment_deleted_while_an_issues_comments_are_read_hides_no_other_comment() 
 #[test]
 fn a_review_comment_edited_while_a_pull_requests_comments_are_read_hides_no_other_comment(
 ) -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let mut pull = busy_issue(2, "2026-10-26T10:00:00Z");
     if let Some(fields) = pull.as_object_mut() {
@@ -297,6 +309,9 @@ fn never_read(stored: &BTreeSet<String>, prefix: &str) -> Vec<u64> {
 /// (round-4 review of d5655fc, N4-1). Listed whole, the listing changes only by deletion.
 #[test]
 fn an_old_comment_edited_while_an_issues_comments_are_read_hides_no_other_comment() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let (comments, change) =
         three_pages_and_an_old_comment_edited(&format!("{BUSY}/issues/1/comments"));
@@ -319,6 +334,9 @@ fn an_old_comment_edited_while_an_issues_comments_are_read_hides_no_other_commen
 #[test]
 fn an_old_review_comment_edited_while_a_pull_requests_comments_are_read_hides_no_other_comment(
 ) -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let mut pull = busy_issue(2, "2026-10-26T23:00:00Z");
     if let Some(fields) = pull.as_object_mut() {
@@ -351,6 +369,9 @@ fn an_old_review_comment_edited_while_a_pull_requests_comments_are_read_hides_no
 /// earlier run, so a run that reads the whole listing does not send it again as an arrival.
 #[test]
 fn a_comment_unchanged_since_the_stored_time_is_not_sent_again() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let busy = Busy {
         issues: vec![busy_issue(1, "2026-10-26T10:00:00Z")],

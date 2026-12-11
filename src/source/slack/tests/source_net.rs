@@ -178,11 +178,17 @@ fn source_run_applies_the_net(resolve: bool) -> Result<()> {
 
 #[test]
 fn source_run_fetch_applies_config_and_environment_exclusions() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     source_run_applies_the_net(false)
 }
 
 #[test]
 fn source_run_resolve_applies_config_and_environment_exclusions() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     source_run_applies_the_net(true)
 }
 

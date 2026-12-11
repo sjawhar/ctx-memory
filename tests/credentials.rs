@@ -28,6 +28,9 @@ fn guard() -> MutexGuard<'static, ()> {
 
 #[test]
 fn secret_manager_answers_with_the_metadata_identity() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let metadata = FakeHttp::start()?;
     let manager = FakeHttp::start()?;
@@ -77,6 +80,9 @@ fn secret_manager_answers_with_the_metadata_identity() -> Result<()> {
 
 #[test]
 fn a_rotated_credential_is_saved_as_a_new_version() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let metadata = FakeHttp::start()?;
     let manager = FakeHttp::start()?;
@@ -127,6 +133,9 @@ fn a_rotated_credential_is_saved_as_a_new_version() -> Result<()> {
 /// `github_app = { file = "~/.config/ctx/github-app.json" }` is written.
 #[test]
 fn a_credentials_file_under_home_is_read() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let home = support::scratch("credentials-home")?;
     let contents = r#"{"app_id":"1"}"#;
@@ -158,6 +167,9 @@ fn a_credentials_file_under_home_is_read() -> Result<()> {
 /// from the file under `HOME`.
 #[test]
 fn the_readme_credentials_entry_in_ctx_toml_reads_a_file_under_home() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let root = support::scratch("credentials-readme-entry")?;
     let tree = root.join("tree");
@@ -191,6 +203,10 @@ fn the_readme_credentials_entry_in_ctx_toml_reads_a_file_under_home() -> Result<
 #[test]
 fn a_credentials_env_entry_that_is_not_utf8_is_refused_without_its_value() -> Result<()> {
     use std::os::unix::ffi::OsStringExt as _;
+
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
 
     let _guard = guard();
     let name = "CTX_FIXTURE_NOT_UNICODE_APP";
@@ -236,6 +252,9 @@ fn a_credentials_env_entry_that_is_not_utf8_is_refused_without_its_value() -> Re
 
 #[test]
 fn the_app_mints_a_token_for_one_repository_only() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(

@@ -613,6 +613,9 @@ fn configured_scheme_is_used_for_fetched_records() -> Result<()> {
     reason = "one credential setup drives both the fetch and the live resolve of one parent"
 )]
 fn fractional_parent_is_retained_for_fetch_and_live_resolution() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = ENVIRONMENT_LOCK
         .lock()
         .map_err(|error| anyhow!("locking test environment: {error}"))?;
@@ -1626,6 +1629,9 @@ fn a_user_slack_gives_no_name_is_shown_by_the_mention_label() -> Result<()> {
 /// Slack is called exactly once for each.
 #[test]
 fn a_live_resolve_names_mentions_through_slacks_client() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let _environment = ENVIRONMENT_LOCK
         .lock()
         .map_err(|error| anyhow!("locking test environment: {error}"))?;
