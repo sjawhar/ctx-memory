@@ -1,0 +1,6 @@
+questions/which-proofs-team-b-takes.md
+questions/permission-for-snapshot-use.md
+meetings/2026-11-06-walkthrough.md
+metrics/daily-spend-2026-11-11.md
+metrics/daily-spend-2026-11-12.md
+decisions/use-one-region.md

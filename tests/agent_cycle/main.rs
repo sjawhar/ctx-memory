@@ -12,6 +12,7 @@ mod outcome;
 mod pass_fixtures;
 mod passes;
 mod policy;
+mod probe;
 mod repeats;
 mod thread_fixtures;
 mod thread_notes;

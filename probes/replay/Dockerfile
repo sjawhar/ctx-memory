@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1.7
+ARG BASE
+FROM ${BASE}
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '%s\n' 'providers:' '  anthropic:' '    baseUrl: "@CTX_MODEL_BASE_URL@"' \
+       '    apiKey: "!cat /run/ctx-agent/model-key"' > /etc/ctx-memory/replay-models.yml \
+    && chmod 0644 /etc/ctx-memory/replay-models.yml
+ENV CTX_MODELS_FILE=/etc/ctx-memory/replay-models.yml
+COPY --from=runner --chown=0:0 --chmod=0755 /thread-trial.sh /thread-report.sh /usr/local/bin/
+RUN rm -rf /opt/ctx-memory/skills
+COPY --from=skills --chown=0:0 / /opt/ctx-memory/skills/
+RUN find /opt/ctx-memory/skills -type d -exec chmod 0755 {} + \
+    && find /opt/ctx-memory/skills -type f -exec chmod 0644 {} +
+ENTRYPOINT []
