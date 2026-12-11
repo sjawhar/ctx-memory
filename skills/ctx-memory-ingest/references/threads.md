@@ -85,8 +85,11 @@
 
        record-review {"thread":"<assigned key>","record":"<path>","verdict":"closed|updated|unchanged|noted","reason":"<word>","evidence":["<pointer>"]}
 
-   Follow `skill://ctx-memory-ingest/references/dispositions.md` for review reasons and
-   evidence. Report gaps and unresolved reads in prose, then end with exactly one last line:
+   `reason`: `settled`, `superseded`, `held`, `unconfirmed` or `new-evidence` for `closed`
+   or `updated`; `current`, `unsettled` or `conflict` for `unchanged`; `other-thread` for
+   `noted`. For an unlisted record found in step 4, put the message judged first in
+   `evidence`. `skill://ctx-memory-ingest/references/dispositions.md` says when each applies.
+   Report gaps and unresolved reads in prose, then end with exactly one last line:
 
        thread-result {"done":[{"thread":"<key>","dispositions":[{"record":"<path>","pointers":["<pointer>"]},{"reason":"nothing-new","pointers":["<pointer>"]},{"handed_on":"<record path>","pointers":["<pointer>"]}]}],"notes":[{"thread":"<key>","record":"<path>","pointer":"<proving source pointer>","for":"<assigned new pointer>","change":"update"}]}
 

@@ -37,8 +37,8 @@ or `new-evidence`, and include at least one evidence pointer. Use `held` and
 `unconfirmed` only for `updated`. For `unchanged`, use `current` when the record
 already reflects all sources read, `unsettled` when none changes or settles it, or
 `conflict` when sources conflict. When both `current` and `unsettled` fit, choose
-`current`. For a record found by search and not listed for its thread, always include
-the message judged in `evidence`, whatever its verdict and reason. For `noted`, use
+`current`. For a record found by search and not listed for its thread, always name the
+message judged first in `evidence`, whatever its verdict and reason. For `noted`, use
 `other-thread` and name the note's proving pointer in `evidence`. Other `unchanged` lines
 may use an empty `evidence` array.
 

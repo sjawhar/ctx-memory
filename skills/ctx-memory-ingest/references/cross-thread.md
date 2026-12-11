@@ -64,8 +64,6 @@
    Replay writes no entry. Do not mint pipeline-bookkeeping records.
 8. Run `ctx sweep` last, after all writes. Fix findings caused by the round's writes using
    guarded writes; sweep again after a fix, and report any other findings.
-   For each judged `review` note, print a `record-review` line as defined in
-   `skill://ctx-memory-ingest/references/threads.md`. Name the note's `pointer` in `evidence`.
 9. Report changed, declined and unapplied notes. Immediately before the completion line,
    print exactly one compact JSON result line:
 
