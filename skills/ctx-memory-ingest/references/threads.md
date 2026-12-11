@@ -23,11 +23,14 @@
      withdrawn or moot question. Use `superseded` and `superseded_by` for a replaced
      decision. Keep every quote. Add `Closed on <source date>: <one sentence>` to the
      body. Cite the source and add its quote if the record does not already cite it.
+     Choose the status the source states: a question the source makes unnecessary without
+     answering it is `closed`, not `answered`. The closing sentence states nothing the
+     source does not say.
    - **Updated:** A source changes part of the item, such as a date, owner, partial
      replacement, meeting outcome or series value. Change the affected fields and cite
      the source.
-   - **Unchanged:** Give the reason. A passed due date or meeting date alone is not
-     evidence that the item was completed or the meeting was held.
+   - **Unchanged:** Give the reason. A passed due date or meeting date alone settles
+     nothing; for a meeting it gives only `unconfirmed`.
    Apply the thread-citation boundary in step 9 to each judgment.
 5. Read this thread's context entry and
    `skill://ctx-memory-ingest/references/context.md`, which says what context may change,
@@ -72,13 +75,8 @@
    new message whose disposition the note completes. Omit it for a source-backed note
    with no assigned new pointer (a replay, or a linked source read through context).
    Every note must name its assigned origin `thread`.
-   If a record citing this thread holds any part of a new message, use that `record`
-   disposition and still emit all other-record notes. Otherwise use `handed_on`, naming
-   the first target in source order, with a matching `for` note. Do not pick one arbitrary
-   target from several. All notes for the pointer must be acknowledged before its ledger
-   line is written. Every note, including one without `for` or beside an ordinary record
-   disposition, holds its origin windows until acknowledged. The runner saves unresolved
-   notes and partial acknowledgments across rounds and runs; failures can block.
+   Follow the thread handoff rules in
+   `skill://ctx-memory-ingest/references/dispositions.md`.
 10. Print one compact line per record judged before the result line:
 
        record-review {"thread":"<assigned key>","record":"<path>","verdict":"closed|updated|unchanged|noted","reason":"<word>","evidence":["<pointer>"]}

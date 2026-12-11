@@ -18,6 +18,16 @@ A thread assignment lists new messages in `new_pointers`; a window lists them in
   cross-thread session acknowledges each note by applying or declining it; the pointer's
   ledger line waits until every note for it is acknowledged.
 
+## Thread handoff
+
+If a record citing this thread holds any part of a new message, use that `record`
+disposition and still emit all other-record notes. Otherwise use `handed_on`, naming
+the first target in source order, with a matching `for` note. Do not pick one arbitrary
+target from several. All notes for the pointer must be acknowledged before its ledger
+line is written. Every note, including one without `for` or beside an ordinary record
+disposition, holds its origin windows until acknowledged. The runner saves unresolved
+notes and partial acknowledgments across rounds and runs; failures can block.
+
 Writing nothing is often right, but say so in the disposition: a reason is the only text it
 takes, never a sentence of your own and never anything a message said. A thread worker uses
 the `thread-result` line of the Thread procedure. Only a windows-mode session ends with
