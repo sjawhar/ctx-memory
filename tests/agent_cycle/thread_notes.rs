@@ -97,6 +97,181 @@ fn ledger(h: &Harness, window: &str) -> Result<Value> {
     json_output(h, &format!("jq -sc . \"$ledger_dir/{window}.jsonl\""))
 }
 
+fn review_worker(verdict: &str, reason: &str, evidence: &[&str]) -> Value {
+    let review = json!({"thread":KEY,"record":"decisions/x.md","verdict":verdict,"reason":reason,"evidence":evidence});
+    let result = json!({"done":[{"thread":KEY,"dispositions":[{"reason":"nothing-new","pointers":[NEW]}]}],"notes":[]});
+    json!({"text":format!("record-review {review}\nthread-result {result}")})
+}
+
+fn run_review(h: &Harness, worker: Value) -> Result<std::process::Output> {
+    let decline =
+        json!({"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"reason":"already-recorded"});
+    h.put(
+        "answers",
+        &Value::Array(vec![worker, cross(vec![], vec![decline], &[])]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out)
+}
+
+#[test]
+fn a_worker_unsettled_verdict_on_an_unlisted_record_becomes_a_review_note() -> Result<()> {
+    let h = fixture("review-unlisted")?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+    assert_eq!(
+        round.get("notes"),
+        Some(&json!([{"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"change":"review"}]))
+    );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("round 1: 1 unchanged verdict(s) sent for cross-review"));
+    Ok(())
+}
+
+#[test]
+fn a_verdict_on_a_listed_record_sends_no_review_note() -> Result<()> {
+    let h = fixture("review-listed")?;
+    let mut t = thread(KEY, 1, &["w1"]);
+    t.as_object_mut()
+        .context("thread object")?
+        .insert("records".to_owned(), json!(["decisions/x.md"]));
+    h.put("pending", &answer(&[("w1", None)], &[t]))?;
+    h.put(
+        "thread-answer",
+        &json!({"data":{"threads":[{"input":NEW,"thread_key":KEY}]}}),
+    )?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[NEW]))?;
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("round 1: 0 unchanged verdict(s) sent for cross-review"));
+    assert!(!h
+        .root
+        .join("data/agent-sessions/trial-test.r1x.round.json")
+        .exists());
+    Ok(())
+}
+
+#[test]
+fn a_noted_or_current_verdict_sends_no_review_note() -> Result<()> {
+    for (verdict, reason) in [("noted", "other-thread"), ("unchanged", "current")] {
+        let h = fixture("review-other-verdict")?;
+        let out = run_review(&h, review_worker(verdict, reason, &[PROOF]))?;
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("round 1: 0 unchanged verdict(s) sent for cross-review"));
+        assert!(!h
+            .root
+            .join("data/agent-sessions/trial-test.r1x.round.json")
+            .exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_line_without_evidence_sends_no_review_note() -> Result<()> {
+    let h = fixture("review-no-evidence")?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[]))?;
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("round 1: 0 unchanged verdict(s) sent for cross-review"));
+    assert!(!h
+        .root
+        .join("data/agent-sessions/trial-test.r1x.round.json")
+        .exists());
+    Ok(())
+}
+
+#[test]
+fn a_malformed_evidence_field_does_not_hide_a_later_valid_review() -> Result<()> {
+    let h = fixture("review-malformed-evidence")?;
+    let mut worker = review_worker("unchanged", "unsettled", &[PROOF]);
+    let malformed = json!({"thread":KEY,"record":"decisions/y.md","verdict":"unchanged","reason":"unsettled","evidence":"bad"});
+    let text = worker
+        .get("text")
+        .and_then(Value::as_str)
+        .context("worker text")?
+        .to_owned();
+    worker.as_object_mut().context("worker object")?.insert(
+        "text".to_owned(),
+        json!(format!("record-review {malformed}\n{text}")),
+    );
+    run_review(&h, worker)?;
+    assert_eq!(
+        h.get("data/agent-sessions/trial-test.r1x.round.json")?
+            .get("notes"),
+        Some(&json!([{"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"change":"review"}]))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_review_note_acknowledged_unchanged_writes_nothing() -> Result<()> {
+    for reason in ["already-recorded", "unsupported"] {
+        let h = fixture("review-declined")?;
+        let decline =
+            json!({"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"reason":reason});
+        h.put(
+            "answers",
+            &json!([
+                review_worker("unchanged", "unsettled", &[PROOF]),
+                cross(vec![], vec![decline], &[])
+            ]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(saved_notes(&h)?, Vec::<Value>::new());
+        let capture = std::fs::read_to_string(
+            h.root
+                .join("data/agent-sessions/trial-test.r1x.events.json"),
+        )?;
+        assert!(capture.contains(reason));
+        assert!(!capture.contains("ctx_record_put"));
+        assert!(h.calls().contains("marker advance w1"));
+        assert_eq!(
+            h.get("data/agent-sessions/trial-test.r1x.round.json")?
+                .pointer("/written/trial-test.r1w1"),
+            Some(&json!([]))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_run_with_current_verdicts_sends_no_review_note() -> Result<()> {
+    let h = fixture("review-second-run")?;
+    run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    let out = run_review(&h, review_worker("unchanged", "current", &[PROOF]))?;
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("round 1: 0 unchanged verdict(s) sent for cross-review"));
+    Ok(())
+}
+
+#[test]
+fn an_unsettled_line_whose_pointer_the_record_already_cites_sends_no_note() -> Result<()> {
+    for added_by_worker in [false, true] {
+        let h = fixture("review-cited")?;
+        if added_by_worker {
+            std::fs::write(h.root.join("after-session"), format!("#!/bin/sh\nprintf '%s\\n' '{{\"data\":{{\"cites\":[\"{PROOF}\"]}}}}' > \"$TEST_ROOT/record-cites\"\n"))?;
+        } else {
+            h.put("record-cites", &json!({"data":{"cites":[PROOF]}}))?;
+        }
+        let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("round 1: 0 unchanged verdict(s) sent for cross-review"));
+        assert!(!h
+            .root
+            .join("data/agent-sessions/trial-test.r1x.round.json")
+            .exists());
+    }
+    Ok(())
+}
+
 #[test]
 fn every_note_holds_its_window_even_when_the_worker_already_recorded_its_own_item() -> Result<()> {
     let h = fixture("notes-own-record-hold")?;
@@ -913,5 +1088,184 @@ fn window_result_keeps_only_window_ids_of_the_shape() -> Result<()> {
             "window {window}: kept {has}, not {kept}: {out}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_transient_record_show_failure_sends_and_logs_the_review() -> Result<()> {
+    let h = fixture("review-transient")?;
+    std::fs::write(h.root.join("after-session"), "#!/bin/sh\ncase \"$1\" in *r1w1) printf '%s\\n' '[\"decisions/x.md\"]' > \"$TEST_ROOT/transient-records\" ;; *r1x) rm -f \"$TEST_ROOT/transient-records\" ;; esac\n")?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not read citations for decisions/x.md; sending review note"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("round 1: 1 unchanged verdict(s) sent for cross-review"),
+        "{stderr}"
+    );
+    assert_eq!(
+        sent_to_cross(&h, "trial-test.r1x")?,
+        vec!["decisions/x.md".to_owned()]
+    );
+    assert_eq!(saved_notes(&h)?, Vec::<Value>::new());
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_missing_record_sends_no_review_and_lets_the_window_pass() -> Result<()> {
+    let h = fixture("review-record-not-found")?;
+    h.put("missing-records", &json!(["decisions/x.md"]))?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("run-cycle: round 1: decisions/x.md names no record; no review note"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("round 1: 0 unchanged verdict(s) sent for cross-review"),
+        "{stderr}"
+    );
+    assert!(!h
+        .root
+        .join("data/agent-sessions/trial-test.r1x.round.json")
+        .exists());
+    assert_eq!(saved_notes(&h)?, Vec::<Value>::new());
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_review_note_survives_a_new_delivery() -> Result<()> {
+    let h = fixture("review-new-delivery")?;
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[delivered(&["w1"], "v1")?]),
+    )?;
+    h.put(
+        "answers",
+        &Value::Array(vec![
+            review_worker("unchanged", "unsettled", &[PROOF]),
+            cross(vec![], vec![], &[]),
+        ]),
+    )?;
+    let first = h.run("run_thread_round 1")?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(saved_notes(&h)?.len(), 1);
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[delivered(&["w1"], "v2")?]),
+    )?;
+    let out = h.run("load_thread_state; read_thread_pending; drop_stale_notes \"$pending\"; printf '%s' \"$thread_state\"")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("dropped the note"));
+    assert_eq!(state.pointer("/notes/0/change"), Some(&json!("review")));
+    Ok(())
+}
+
+#[test]
+fn a_session_holding_the_records_own_thread_and_the_evidence_thread_sends_the_note() -> Result<()> {
+    let h = fixture("review-two-thread-session")?;
+    let other = "echo:C0EXAMPLE09";
+    let mut own = thread(KEY, 1, &["w1"]);
+    own.as_object_mut()
+        .context("thread object")?
+        .insert("records".to_owned(), json!(["decisions/x.md"]));
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[own, thread(other, 1, &["w1"])]),
+    )?;
+    h.put(
+        "thread-answer",
+        &json!({"data":{"threads":[{"input":PROOF,"thread_key":other}]}}),
+    )?;
+    let review = json!({"thread":other,"record":"decisions/x.md","verdict":"unchanged","reason":"unsettled","evidence":[PROOF]});
+    let result = json!({"done":[{"thread":KEY,"dispositions":[{"reason":"nothing-new","pointers":[NEW]}]},{"thread":other,"dispositions":[{"reason":"nothing-new","pointers":["echo:C0EXAMPLE09/0"]}]}],"notes":[]});
+    let decline = json!({"thread":other,"record":"decisions/x.md","pointer":PROOF,"reason":"already-recorded"});
+    h.put("answers", &json!([{"text":format!("record-review {review}\nthread-result {result}")},cross(vec![],vec![decline],&[])]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("round 1: 1 unchanged verdict(s) sent for cross-review"));
+    let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+    assert_eq!(
+        round.get("notes"),
+        Some(
+            &json!([{"thread":other,"record":"decisions/x.md","pointer":PROOF,"change":"review"}])
+        )
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn an_own_thread_reply_as_evidence_sends_no_note() -> Result<()> {
+    let h = fixture("review-evidence-own-thread")?;
+    let other = "echo:C0EXAMPLE09";
+    let reply = "echo:C0EXAMPLE01/reply";
+    let mut own = thread(KEY, 1, &["w1"]);
+    own.as_object_mut()
+        .context("thread object")?
+        .insert("records".to_owned(), json!(["decisions/x.md"]));
+    h.put(
+        "pending",
+        &answer(&[("w1", None)], &[own, thread(other, 1, &["w1"])]),
+    )?;
+    h.put(
+        "thread-answer",
+        &json!({"data":{"threads":[{"input":reply,"thread_key":KEY}]}}),
+    )?;
+    let review = json!({"thread":other,"record":"decisions/x.md","verdict":"unchanged","reason":"unsettled","evidence":[reply]});
+    let result = json!({"done":[{"thread":KEY,"dispositions":[{"reason":"nothing-new","pointers":[NEW]}]},{"thread":other,"dispositions":[{"reason":"nothing-new","pointers":["echo:C0EXAMPLE09/0"]}]}],"notes":[]});
+    h.put(
+        "answers",
+        &json!([{"text":format!("record-review {review}\nthread-result {result}")}]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("round 1: 0 unchanged verdict(s) sent for cross-review"));
+    assert!(!h
+        .root
+        .join("data/agent-sessions/trial-test.r1x.round.json")
+        .exists());
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_failed_evidence_thread_lookup_sends_and_logs_the_note() -> Result<()> {
+    let h = fixture("review-thread-lookup-fails")?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "could not determine the thread of echo:C0EXAMPLE09/proof; sending review note"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        sent_to_cross(&h, "trial-test.r1x")?,
+        vec!["decisions/x.md".to_owned()]
+    );
     Ok(())
 }

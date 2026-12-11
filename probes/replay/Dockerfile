@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 ARG BASE
-FROM ${BASE}
+FROM ${BASE} AS released-runner
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
@@ -9,9 +9,16 @@ RUN apt-get update \
        '    apiKey: "!cat /run/ctx-agent/model-key"' > /etc/ctx-memory/replay-models.yml \
     && chmod 0644 /etc/ctx-memory/replay-models.yml
 ENV CTX_MODELS_FILE=/etc/ctx-memory/replay-models.yml
-COPY --from=runner --chown=0:0 --chmod=0755 /thread-trial.sh /thread-report.sh /usr/local/bin/
+COPY --from=trial --chown=0:0 --chmod=0755 /thread-trial.sh /usr/local/bin/
 RUN rm -rf /opt/ctx-memory/skills
 COPY --from=skills --chown=0:0 / /opt/ctx-memory/skills/
 RUN find /opt/ctx-memory/skills -type d -exec chmod 0755 {} + \
     && find /opt/ctx-memory/skills -type f -exec chmod 0644 {} +
 ENTRYPOINT []
+
+FROM released-runner AS with-runner
+RUN rm -rf /usr/local/bin/lib
+COPY --from=runner --chown=0:0 --chmod=0755 /run-cycle.sh /thread-report.sh /usr/local/bin/
+COPY --from=runner --chown=0:0 /lib/ /usr/local/bin/lib/
+RUN find /usr/local/bin/lib -type d -exec chmod 0755 {} + \
+    && find /usr/local/bin/lib -type f -exec chmod 0644 {} +
