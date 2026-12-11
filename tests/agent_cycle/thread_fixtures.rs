@@ -132,7 +132,13 @@ ctx() {
             echo $((q+1)) > "$TEST_ROOT/reads"
             jq -c --argjson n "$q" '.[$n] // {"data":{"windows":[],"threads":[]}}' "$TEST_ROOT/pending-answers"
         else cat "$TEST_ROOT/pending"; fi ;;
-    'thread '*) cat "$TEST_ROOT/thread-answer" ;;
+    'thread '*)
+        [ ! -f "$TEST_ROOT/thread-lookup-fails" ] || return 1
+        if [ -f "$TEST_ROOT/thread-answer" ]; then cat "$TEST_ROOT/thread-answer"; else
+            pointer="$2"; [ "$pointer" != --json ] || pointer="$3"
+            case "$pointer" in echo:*/*) key="${pointer%/*}" ;; *) key="$pointer" ;; esac
+            jq -nc --arg input "$pointer" --arg key "$key" '{data:{threads:[{input:$input,thread_key:$key}]}}'
+        fi ;;
     'rules '*) if [ -f "$TEST_ROOT/rules" ]; then cat "$TEST_ROOT/rules"; else echo '{"data":{"cycle_log":null}}'; fi ;;
     *'marker show'*) cat "$TEST_ROOT/marker" ;;
     'marker advance '*) jq -n --arg w "$3" '{data:{marker:{window:$w}}}' > "$TEST_ROOT/marker" ;;

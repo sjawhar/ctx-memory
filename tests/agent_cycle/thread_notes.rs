@@ -134,6 +134,39 @@ fn a_worker_unsettled_verdict_on_an_unlisted_record_becomes_a_review_note() -> R
 }
 
 #[test]
+fn a_successful_lookup_for_a_thread_outside_the_session_sends_the_note() -> Result<()> {
+    let h = fixture("review-unassigned-evidence-thread")?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("could not determine the thread"));
+    let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+    assert_eq!(
+        round.get("notes"),
+        Some(&json!([{"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"change":"review"}]))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn the_thread_stand_in_resolves_a_parent_and_its_reply() -> Result<()> {
+    let h = fixture("review-default-thread-lookup")?;
+    for (pointer, expected) in [(KEY, KEY), (NEW, KEY), (PROOF, "echo:C0EXAMPLE09")] {
+        let out = h.run(&format!("ctx thread --json '{pointer}'"))?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let response: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(
+            response.pointer("/data/threads/0/thread_key"),
+            Some(&json!(expected))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_verdict_on_a_listed_record_sends_no_review_note() -> Result<()> {
     let h = fixture("review-listed")?;
     let mut t = thread(KEY, 1, &["w1"]);
@@ -1255,6 +1288,7 @@ fn an_own_thread_reply_as_evidence_sends_no_note() -> Result<()> {
 #[test]
 fn a_failed_evidence_thread_lookup_sends_and_logs_the_note() -> Result<()> {
     let h = fixture("review-thread-lookup-fails")?;
+    h.put("thread-lookup-fails", &json!(true))?;
     let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
