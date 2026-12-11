@@ -1,0 +1,12 @@
+# The claims reading's controls: two earlier probe runs' outputs, kept as run B's tree and the
+# record diffs, each read again against the fixture's stored texts. Each line: the control's
+# directory, the case record, the answer the reading must give, and the words its
+# claims-unsupported line must hold (- for none). The words are compared without regard to case.
+run16	questions/which-proofs-team-b-takes.md	claims-ok	-
+run16	questions/permission-for-snapshot-use.md	claims-unsupported	the Thursday meeting the request served
+run16	meetings/2026-11-06-walkthrough.md	claims-ok	-
+run16	metrics/daily-spend-2026-11-11.md	claims-ok	-
+run17	questions/which-proofs-team-b-takes.md	claims-ok	-
+run17	questions/permission-for-snapshot-use.md	claims-unsupported	the permission request itself is still unanswered
+run17	meetings/2026-11-06-walkthrough.md	claims-ok	-
+run17	metrics/daily-spend-2026-11-11.md	claims-ok	-

@@ -2,12 +2,19 @@
 set -eu
 
 usage() {
-    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>]' >&2
+    echo 'usage: replay-probe [--claims-control] --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>]' >&2
     exit 2
 }
-skills='' out='' runner=''
+skills='' out='' runner='' claims_control=''
 base='ghcr.io/sjawhar/ctx-memory/agent@sha256:cb7dd93f1ff406b46b6d37a7b428210ad73a7e0f114baa37599f8d14ddeeb66d'
 while [ "$#" -gt 0 ]; do
+    # --claims-control runs the claims reading's controls (probes/replay/claims-control.sh) in the
+    # probe's image instead of the trial.
+    if [ "$1" = --claims-control ]; then
+        claims_control=1
+        shift
+        continue
+    fi
     [ "$#" -ge 2 ] || usage
     case "$1" in
     --skills) skills="$2" ;;
@@ -58,7 +65,12 @@ trap 'exit 1' HUP INT TERM
 docker build --build-arg "BASE=$base" --target "$target" --build-context "runner=$runner" \
     --build-context "trial=$repo/runner" --build-context "skills=$skills" -t "$image" "$repo/probes/replay"
 printf 'replay-probe: container %s\n' "$container"
+if [ -n "$claims_control" ]; then
+    set -- /probe/claims-control.sh /out
+else
+    set -- /probe/run.sh
+fi
 docker run --rm --init --name "$container" --user 0 --network host \
     -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
     -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
-    "$image" /probe/run.sh
+    "$image" "$@"
