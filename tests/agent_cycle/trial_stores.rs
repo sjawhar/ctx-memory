@@ -104,7 +104,7 @@ for name in example other; do
     case "$name" in other) source=echo:C0EXAMPLE02/reply ;; *) source=echo:C0EXAMPLE01/reply ;; esac
     printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# Record' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
 done
-git -C "$clone" commit -qam "$CTX_EXECUTION"
+git -C "$clone" commit -qam "$CTX_EXECUTION" -m "Session: $CTX_EXECUTION.r1w1"
 git -C "$clone" push -q origin main
 mkdir -p "$CTX_DATA_DIR/agent-sessions"
 while IFS= read -r key; do printf '%s %s\n' "$CTX_EXECUTION" "$key" >> '@ROOT@/replayed'; done < "$2"
@@ -112,6 +112,8 @@ threads="$(jq -Rsc 'split("\n") | map(select(length > 0))' "$2")"
 jq -nc --argjson threads "$threads" --arg session "$CTX_EXECUTION.r1w1" \
     '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:1,started:100,ended:200,turns:2}' \
     > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1.result.json"
+mkdir -p "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1"
+jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:true},{path:"decisions/other.md",changed:true}]}}}' > "$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.r1w1/events.jsonl"
 "#;
 
 /// The graph tree at `base`: two records that cite the first message of echo thread
@@ -265,6 +267,10 @@ impl Trial {
     }
 
     fn run(&self) -> Result<Output> {
+        self.run_with_settling(None)
+    }
+
+    fn run_with_settling(&self, override_map: Option<&str>) -> Result<Output> {
         let root = &self.root;
         let mut map = String::new();
         for line in std::fs::read_to_string(root.join("records.txt"))?.lines() {
@@ -273,7 +279,7 @@ impl Trial {
                 map.push_str("\techo:C0EXAMPLE01/reply\n");
             }
         }
-        std::fs::write(root.join("settling.txt"), map)?;
+        std::fs::write(root.join("settling.txt"), override_map.unwrap_or(&map))?;
         Command::new("sh")
             .arg(repo().join("runner/thread-trial.sh"))
             .arg("--tree-remote")
@@ -651,5 +657,49 @@ fn thread_trial_keeps_one_store_of_the_whole_share_at_a_time() -> Result<()> {
         "the trial held {peak} stores of the whole share at once (state directories over the \
          share: {whole:?}):\n{samples}"
     );
+    Ok(())
+}
+
+#[test]
+fn trial_reports_a_stored_ineligible_commit_through_a_citing_record() -> Result<()> {
+    let trial = Trial::new()?;
+    trial.cite_a_commit()?;
+    std::fs::write(
+        trial.root.join("base/decisions/commit.md"),
+        format!("---\ntype: question\nstatus: open\nsource: {COMMIT}\n---\n# Record\n\nAlso echo:C0EXAMPLE01/old\n"),
+    )?;
+    git(
+        &trial.root.join("base"),
+        &["commit", "-qam", "cite an eligible message too"],
+    )?;
+    let map = format!("decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE01/reply\ndecisions/body.md\techo:C0EXAMPLE01/reply\ndecisions/commit.md\t{COMMIT}\n");
+    let out = trial.run_with_settling(Some(&map))?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows = std::fs::read_to_string(trial.root.join("out/settling.tsv"))?;
+    assert!(
+        rows.lines().any(|line| line
+            == format!(
+            "decisions/commit.md\t{COMMIT}\ty\t20261126T000000Z-0000\t{COMMIT}\tn\tn\tcited\tcited"
+        )),
+        "{rows}"
+    );
+    Ok(())
+}
+
+#[test]
+fn trial_refuses_a_stored_ineligible_commit_not_cited_by_the_record() -> Result<()> {
+    let trial = Trial::new()?;
+    trial.cite_a_commit()?;
+    let map = format!("decisions/example.md\t{COMMIT}\ndecisions/other.md\techo:C0EXAMPLE01/reply\ndecisions/body.md\techo:C0EXAMPLE01/reply\ndecisions/commit.md\techo:C0EXAMPLE01/reply\n");
+    let out = trial.run_with_settling(Some(&map))?;
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains(&format!("decisions/example.md\t{COMMIT}\ty\t20261126T000000Z-0000\t{COMMIT}\tn\tn\t-\tnone:ineligible")), "{stdout}");
+    assert!(stderr.contains(&format!("C3 record decisions/example.md has no settling message a worker reads ({COMMIT} ineligible)")), "{stderr}");
     Ok(())
 }

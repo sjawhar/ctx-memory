@@ -348,12 +348,12 @@ thread)
    keys=$(jq -Rnc --arg record "$last" '["echo:C0EXAMPLE01"] + [inputs|split(" ")|select(.[0]==$record)|.[1]]' < "$TEST_ROOT/record-keys")
   fi ;;
  *refused*) echo '{"version":1,"command":"thread","error":{"message":"invalid or unregistered pointer"}}'; exit 1 ;;
- *echo:C0EXAMPLE09/x*) if [ -f "$TEST_ROOT/hold-records" ]; then : > "$TEST_ROOT/records-started"; sleep 5; fi; keys='["echo:C0EXAMPLE09"]' ;;
  *) eval "last=\${$#}"; keys="$(jq -nc --arg key "${last%%/*}" '[$key]')" ;;
  esac
  count=2; [ ! -f "$TEST_ROOT/no-eligible" ] || count=0
  jq -nc --argjson keys "$keys" --argjson count "$count" '{data:{threads:[$keys[]|{thread_key:.,records:[],stored_messages:$count}]}}' ;;
 record)
+ if [ -f "$TEST_ROOT/hold-records" ] && grep -qs '^trial-C' "$TEST_ROOT/replays"; then : > "$TEST_ROOT/records-started"; sleep 5; fi
  path="$3"
  text=$(git -C "$memory" show "HEAD:$path")
  status=$(printf '%s\n' "$text" | jq -Rsr 'split("\n")|map(select(startswith("status: ")))|first|sub("status: ";"")')
@@ -427,14 +427,22 @@ clone="$TEST_ROOT/work-$run_name"
 git clone -q "$remote" "$clone"
 git -C "$clone" config user.email example-person@example.org
 git -C "$clone" config user.name 'Example Person'
+changed=false
 if [ "$CTX_EXECUTION" != trial-C ] || [ "$TEST_COMMIT_C" = 1 ]; then
  for name in example other; do
+  [ "$name" != other ] || [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ] || continue
+  if [ "$name" = other ] && [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/remove-b" ]; then
+   rm "$clone/decisions/other.md"; continue
+  fi
   case "$name" in other) source=echo:C0EXAMPLE09/x;;*) source=echo:C0EXAMPLE01/reply;;esac
-  if [ "$name" = other ] && [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/refuse-citation" ]; then source=echo:C0EXAMPLE09/refused; fi
   printf '%s\n' --- 'type: question' 'status: answered' "source: $source" --- '# new reply' "$CTX_EXECUTION" > "$clone/decisions/$name.md"
  done
- git -C "$clone" add .
- if ! git -C "$clone" diff --cached --quiet; then git -C "$clone" commit -qm "$run_name"; git -C "$clone" push -q origin main; fi
+ git -C "$clone" add -A
+ if ! git -C "$clone" diff --cached --quiet; then
+  changed=true
+  git -C "$clone" commit -qm "$run_name" -m "Session: $run_name.r1w1"
+  git -C "$clone" push -q origin main
+ fi
 fi
 mkdir -p "$CTX_DATA_DIR/agent-sessions"
 echo '{"version":1,"handled":{},"failed":{},"notes":[]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
@@ -444,7 +452,31 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc
 cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
 jq -nc --argjson cost "$cost" --argjson threads "$threads" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n' '{"notes":[{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE09/x","change":"update"}]}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.round.json";fi
+session="$run_name.r1w1"
+mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
+if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
+ changes='[{"path":"decisions/example.md","changed":false}]'
+ if [ "$changed" = true ]; then
+  changes='[{"path":"decisions/example.md","changed":true},{"path":"decisions/other.md","changed":true}]'
+  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/remove-b" ]; then
+   changes='[{"path":"decisions/example.md","changed":true}]'
+  fi
+ fi
+ jq -nc --argjson changes "$changes" '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:$changes}}}' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/remove-b" ] && [ ! -f "$TEST_ROOT/no-rm-event" ]; then
+  jq -nc '{type:"tool_execution_start",toolName:"ctx_record_rm",toolCallId:"remove-1",args:{path:"decisions/other.md"}},{type:"tool_execution_end",toolName:"ctx_record_rm",toolCallId:"remove-1",isError:false,result:{details:{}}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ fi
+ reviews=''; [ ! -f "$TEST_ROOT/reviews" ] || reviews=$(cat "$TEST_ROOT/reviews")
+ jq -nc --arg text "$reviews" '{type:"message_end",message:{role:"assistant",content:[{type:"text",text:$text}]}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/two-attempts" ]; then
+  cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.retry.jsonl"
+ fi
+ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/distinct-attempts" ]; then
+  cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl"
+  jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:false}]}}}' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ fi
+fi
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f "$CTX_DATA_DIR/agent-sessions/$session.result.json"; fi
 "#;
     /// A stop signal while a run works, such as Cloud Run's at the task timeout, reaches the trial
     /// at once and not after the runner it waits on, and the trial prints what it has: run A's
@@ -563,6 +595,52 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
         assert_eq!(
             rig.json("projection.json")?.get("cost_per_day"),
             Some(&json!(4.5))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_does_not_print_partial_change_evidence_when_interrupted() -> Result<()> {
+        let rig = Rig::new()?;
+        write_executable(
+            &rig.root.join("bin/jq"),
+            r#"#!/bin/sh
+case "$*" in *'puts:0,removals:0'*) : > "$TEST_ROOT/evidence-started"; sleep 3;; esac
+exec /usr/bin/jq "$@"
+"#,
+        )?;
+        let stdout = rig.root.join("trial-stdout");
+        let mut child = rig
+            .command(false, false)?
+            .stdout(Stdio::from(std::fs::File::create(&stdout)?))
+            .stderr(Stdio::null())
+            .spawn()?;
+        let started = Instant::now();
+        while !rig.root.join("evidence-started").exists() {
+            if started.elapsed() > Duration::from_secs(60) {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("the evidence step never started");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()?;
+        let status = child.wait()?;
+        assert!(!status.success());
+        let printed = std::fs::read_to_string(stdout)?;
+        assert!(
+            !printed.contains("thread-trial: begin changes.tsv"),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains("thread-trial: begin commit-log.tsv"),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains("thread-trial: begin reviews.tsv"),
+            "{printed}"
         );
         Ok(())
     }
@@ -831,32 +909,6 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
             ["8181 empty", "8182 empty", "8181 empty"],
             "server A, the windows control's server and server B, in order"
         );
-        Ok(())
-    }
-
-    /// A citation run B added that `ctx thread` refuses is named on standard error, and its
-    /// record's own-thread reading is `?`, unknown; the trial goes on to write the projection,
-    /// copy the sessions and print every result.
-    #[test]
-    fn thread_trial_goes_on_past_a_citation_ctx_thread_refuses() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("refuse-citation"), "")?;
-        let out = rig.run(false, false)?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        ensure!(out.status.success(), "{stderr}");
-        assert!(
-            stderr.contains("decisions/other.md") && stderr.contains("echo:C0EXAMPLE09/refused"),
-            "{stderr}"
-        );
-        let rows = std::fs::read_to_string(rig.root.join("out/records.tsv"))?;
-        assert!(
-            rows.lines()
-                .any(|line| line.starts_with("decisions/other.md\t") && line.ends_with("\t?")),
-            "{rows}"
-        );
-        assert!(rig.root.join("out/projection.json").is_file());
-        assert!(rig.root.join("out/sessions").is_dir());
-        assert!(String::from_utf8(out.stdout)?.contains("thread-trial: end report-B.tsv\n"));
         Ok(())
     }
 
@@ -1190,8 +1242,12 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
             "report-A.tsv",
             "report-B.tsv",
             "report-C.tsv",
+            "changes.tsv",
+            "commit-log.tsv",
+            "reviews.tsv",
             "summary.json",
             "records.tsv",
+            "record-diffs.txt",
             "projection.json",
         ] {
             let begin = format!("thread-trial: begin {name}\n");
@@ -1205,30 +1261,6 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
             );
             cursor = stop + end.len();
         }
-        Ok(())
-    }
-    #[test]
-    fn thread_trial_marks_whether_a_change_cites_its_own_thread() -> Result<()> {
-        let rig = Rig::new()?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let records = std::fs::read_to_string(rig.root.join("out/records.tsv"))?;
-        assert!(
-            records
-                .lines()
-                .any(|l| l.starts_with("decisions/example.md\t") && l.ends_with("\ty")),
-            "{records}"
-        );
-        assert!(
-            records
-                .lines()
-                .any(|l| l.starts_with("decisions/other.md\t") && l.ends_with("\tn")),
-            "{records}"
-        );
         Ok(())
     }
     #[test]
@@ -1668,25 +1700,6 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
     }
 
     #[test]
-    fn thread_trial_recognizes_a_citation_added_by_a_cross_thread_note() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("note"), "")?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let rows = std::fs::read_to_string(rig.root.join("out/records.tsv"))?;
-        assert!(
-            rows.lines()
-                .find(|line| line.starts_with("decisions/other.md\t"))
-                .is_some_and(|line| line.ends_with("\ty")),
-            "{rows}"
-        );
-        Ok(())
-    }
-    #[test]
     fn thread_trial_still_attempts_b_and_c_when_a_has_no_session_result() -> Result<()> {
         let rig = Rig::new()?;
         std::fs::write(rig.root.join("no-results"), "")?;
@@ -1747,6 +1760,337 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
             } else {
                 assert_eq!(cost.as_f64(), Some(2.0));
             }
+        }
+        Ok(())
+    }
+    fn evidence_row(rig: &Rig, file: &str, prefix: &str) -> Result<Vec<String>> {
+        let text = std::fs::read_to_string(rig.root.join("out").join(file))?;
+        Ok(text
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .with_context(|| format!("no {prefix} in {file}: {text}"))?
+            .split('\t')
+            .map(str::to_owned)
+            .collect())
+    }
+
+    #[test]
+    fn thread_trial_marks_whether_run_w_changed_each_record() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let a = evidence_row(&rig, "records.tsv", "decisions/example.md\t")?;
+        let b = evidence_row(&rig, "records.tsv", "decisions/other.md\t")?;
+        assert_eq!(a.get(5).map(String::as_str), Some("y"));
+        assert_eq!(b.get(5).map(String::as_str), Some("n"));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_marks_w_as_not_run_without_the_windows_control() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.command_with_control(false, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let row = evidence_row(&rig, "records.tsv", "decisions/example.md\t")?;
+        assert_eq!(row.get(2).map(String::as_str), Some("-"));
+        assert_eq!(row.get(5).map(String::as_str), Some("-"));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_prints_each_records_w_b_and_c_diff() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = std::fs::read_to_string(rig.root.join("out/record-diffs.txt"))?;
+        assert!(
+            text.contains("=== decisions/example.md\n--- W base..W\n"),
+            "{text}"
+        );
+        assert!(text.contains("+status: deferred"), "{text}");
+        assert!(text.contains("--- C B..C\n(no change)"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_lists_each_put_with_its_changed_flag() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let row = evidence_row(&rig, "changes.tsv", "C\ttrial-C.r1w1\t")?;
+        assert_eq!(
+            row,
+            [
+                "C",
+                "trial-C.r1w1",
+                "worker",
+                "1",
+                "decisions/example.md",
+                "false"
+            ]
+        );
+        let summary = rig.json("summary.json")?;
+        assert_eq!(summary.pointer("/runs/C/changed_puts"), Some(&json!(0)));
+        assert_eq!(
+            summary.pointer("/runs/C/commits_unexplained"),
+            Some(&json!(0))
+        );
+        assert_eq!(summary.get("second_run_commits"), Some(&json!(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_attributes_each_second_run_commit_to_its_session() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(true, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary = rig.json("summary.json")?;
+        let writes = summary
+            .get("second_run_writes")
+            .and_then(Value::as_array)
+            .context("writes")?;
+        assert_eq!(writes.len(), 1);
+        let write = writes.first().context("C commit")?;
+        assert_eq!(write.get("session"), Some(&json!("trial-C.r1w1")));
+        assert_eq!(
+            write.get("paths"),
+            Some(&json!(["decisions/example.md", "decisions/other.md"]))
+        );
+        assert_eq!(
+            write.get("commit").and_then(Value::as_str).map(str::len),
+            Some(40)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_fails_when_a_commit_has_no_changed_put() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("no-events"), "")?;
+        let out = rig.run(true, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            rig.json("summary.json")?
+                .pointer("/runs/C/commits_unexplained"),
+            Some(&json!(1))
+        );
+        Ok(())
+    }
+
+    fn put_reviews(rig: &Rig) -> Result<()> {
+        std::fs::write(rig.root.join("reviews"), concat!(
+            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/example.md\",\"verdict\":\"closed\",\"reason\":\"settled\",\"evidence\":[\"echo:C0EXAMPLE01/reply\"]}\n",
+            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/other.md\",\"verdict\":\"unchanged\",\"reason\":\"current\",\"evidence\":[]}\n",
+            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/other.md\",\"verdict\":\"maybe\",\"reason\":\"current\",\"evidence\":[]}\n"
+        ))?;
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_collects_each_workers_record_review_lines() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
+        assert_eq!(
+            rows.lines().filter(|line| line.starts_with("B\t")).count(),
+            2,
+            "{rows}"
+        );
+        assert!(
+            rows.contains("\tclosed\tsettled\techo:C0EXAMPLE01/reply"),
+            "{rows}"
+        );
+        assert_eq!(
+            rig.json("summary.json")?
+                .pointer("/runs/B/malformed_reviews"),
+            Some(&json!(1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_reads_every_sealed_session_attempt() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(rig.root.join("two-attempts"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
+        assert_eq!(
+            changes
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t")
+                    && line.contains("decisions/example.md"))
+                .count(),
+            2,
+            "{changes}"
+        );
+        assert_eq!(
+            reviews
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
+                .count(),
+            4,
+            "{reviews}"
+        );
+        assert_eq!(
+            rig.json("summary.json")?
+                .pointer("/runs/B/commits_unexplained"),
+            Some(&json!(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_reads_sealed_writes_when_a_session_result_is_missing() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(rig.root.join("no-result-b"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        let rows = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        assert!(
+            rows.contains("B\ttrial-B.r1w1\t-\t1\tdecisions/example.md\ttrue"),
+            "{rows}"
+        );
+        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
+        assert_eq!(
+            reviews
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
+                .count(),
+            2,
+            "{reviews}"
+        );
+        assert_eq!(
+            rig.json("summary.json")?
+                .pointer("/runs/B/commits_unexplained"),
+            Some(&json!(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_explains_a_removal_commit_from_the_sealed_event() -> Result<()> {
+        for missing in [false, true] {
+            let rig = Rig::new()?;
+            std::fs::write(rig.root.join("remove-b"), "")?;
+            if missing {
+                std::fs::write(rig.root.join("no-rm-event"), "")?;
+            }
+            let out = rig.run(false, false)?;
+            assert_eq!(
+                out.status.code(),
+                Some(i32::from(missing)),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                rig.json("summary.json")?
+                    .pointer("/runs/B/commits_unexplained"),
+                Some(&json!(i32::from(missing)))
+            );
+            if !missing {
+                let row = evidence_row(&rig, "changes.tsv", "B\ttrial-B.r1w1\tworker\trm:1\t")?;
+                assert_eq!(row.get(4).map(String::as_str), Some("decisions/other.md"));
+                assert_eq!(row.get(5).map(String::as_str), Some("true"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_numbers_sealed_puts_in_attempt_order() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("distinct-attempts"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        assert!(
+            rows.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/example.md\tfalse"),
+            "{rows}"
+        );
+        assert!(
+            rows.contains("B\ttrial-B.r1w1\tworker\t2\tdecisions/example.md\ttrue"),
+            "{rows}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_scans_each_window_once_for_all_settling_pointers() -> Result<()> {
+        let rig = Rig::new()?;
+        write_executable(
+            &rig.root.join("bin/grep"),
+            r#"#!/bin/sh
+for arg do case "$arg" in */records.jsonl) printf '%s\n' "$arg" >> "$TEST_ROOT/window-scans";; esac; done
+exec /usr/bin/grep "$@"
+"#,
+        )?;
+        write_executable(
+            &rig.root.join("bin/jq"),
+            r#"#!/bin/sh
+for arg do case "$arg" in */records.jsonl) printf '%s\n' "$arg" >> "$TEST_ROOT/window-scans";; esac; done
+exec /usr/bin/jq "$@"
+"#,
+        )?;
+        let out = rig.command_with_control(false, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
+        assert_eq!(rows, concat!(
+            "record\tpointer\tstored\twindow\tthread_key\teligible\tassigned\tread_route\treach\n",
+            "decisions/example.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\tnewest-200\tthread\n",
+            "decisions/other.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\tnewest-200\tthread\n"
+        ));
+        let scans = std::fs::read_to_string(rig.root.join("window-scans")).unwrap_or_default();
+        for window in [
+            "20261127T010000Z-0000",
+            "20261127T020000Z-0000",
+            "20261127T030000Z-0000",
+        ] {
+            assert!(
+                scans.lines().filter(|line| line.contains(window)).count() <= 1,
+                "{scans}"
+            );
         }
         Ok(())
     }

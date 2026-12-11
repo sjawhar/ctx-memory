@@ -252,11 +252,11 @@ Every runner's data directory is inside the trial's scratch directory under `TMP
 trial makes root's and 0755, and it sets umask 022 for the rest: the session's user reads what
 the runner checks there and writes nothing. Each server builds its own index of the whole share,
 server B after server A's is removed, so run B starts from the share alone and not from what A
-fetched live; the records' base threads that `records.tsv` compares come from server A, before
-any run. The disk under `TMPDIR` holds one index of the share at a time (5.04 GB on
-2026-12-05), with the windows control's index of its windows and the tree copies. A server binds
-its port only once its index is built (`ctx serve --index-wait 3600`), and the trial waits for it
-while the server runs: a cold build of the 5.04 GB index took the fetch job 8.9 minutes.
+fetched live; the records' base threads used to select the replay and check the cited read route
+come from server A, before any run. The disk under `TMPDIR` holds one index of the share at a
+time (5.04 GB on 2026-12-05), with the windows control's index of its windows and the tree copies.
+A server binds its port only once its index is built (`ctx serve --index-wait 3600`); the trial
+waits while the server runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
 
 The output directory contains:
 
@@ -275,17 +275,20 @@ The output directory contains:
   Missing cost fails the per-thread report and names each affected thread; an empty population
   is not reported as zero cost.
 - `commits.tsv`: Git commit counts for A, B and C.
-- `records.tsv`: base, windows-control, B and C statuses; change flags for B/C; and whether
-  a new B citation belongs to the record's base threads or a B note naming that record: `?`
-  when `ctx thread` refused one of them and nothing else says yes, with the refusal on
-  standard error.
-  Status comes from parsed frontmatter, and citations from `data.cites`, in revision-specific
-  inspection copies.
+- `records.tsv`: base, windows-control, B and C statuses and change flags for W, B and C.
+  The W status and change flag are `-` when W did not run.
+- `record-diffs.txt`: W against the base, B against the base, and C against B, for each
+  requested record and every other path C changed.
+- `changes.tsv`: each successful record put's per-path `changed` flag, and each successful
+  removal. `commit-log.tsv` lists each changed path with its commit and `Session:` trailer.
+  `reviews.tsv` lists valid `record-review` lines from each sealed worker-session attempt.
+  A commit path without a matching changed put or successful removal makes the trial fail.
 - `summary.json`: base commit, each run's exit/count/time readings and its cost three ways
   (`cost`, `worker_cost` and `cross_cost`: a cross-thread session runs once a round whatever its
   threads), `cross_cost_per_thread` (run B's `cross_cost` over its threads: B runs with the
   ingest's settings, so this is what the ingest's cross-thread step adds to each thread), W's
-  cycle/window counts and `second_run_commits`.
+  cycle/window counts, each run's changed puts, unexplained commits and malformed reviews,
+  `second_run_commits`, and `second_run_writes` with each C commit's session and paths.
 - `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
   per-day eligible-message and thread counts, backlog thread appearances at that snapshot
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
@@ -301,8 +304,9 @@ The output directory contains:
 
 The job log prints each file between `thread-trial: begin <file>` and `thread-trial: end
 <file>` as soon as it is complete: after each run, a `thread-trial: run <run> {…}` line with its
-readings and its `report-<run>.tsv`; after the runs, `summary.json` and `records.tsv`; and
-`projection.json` last. Each runner call runs in the background while the trial waits for it, so
+readings and its `report-<run>.tsv`; after the runs, `changes.tsv`, `commit-log.tsv`,
+`reviews.tsv`, `summary.json`, `records.tsv` and `record-diffs.txt`; and `projection.json` last.
+Each runner call runs in the background while the trial waits for it, so
 a stop signal (the job's task timeout, say) reaches the trial at once: it tells the runner to
 stop, prints a `summary.json` of the runs so far and every file not printed yet, and exits 1.
 `records.tsv` is written in the scratch and moved to the output directory only once every row is
