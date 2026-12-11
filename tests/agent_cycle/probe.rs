@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{ensure, Context as _, Result};
@@ -56,10 +56,14 @@ impl Rig {
     }
 
     fn check(&self) -> Result<Output> {
+        self.check_with_expect(&self.root.join("expect.txt"))
+    }
+
+    fn check_with_expect(&self, expect: &Path) -> Result<Output> {
         Ok(Command::new("sh")
             .arg(repo().join("probes/replay/check.sh"))
             .arg(self.root.join("out"))
-            .arg(self.root.join("expect.txt"))
+            .arg(expect)
             .output()?)
     }
 
@@ -68,7 +72,7 @@ impl Rig {
         std::fs::create_dir_all(&out)?;
         std::fs::write(self.root.join("expect.txt"), concat!(
             "questions/which-proofs-team-b-takes.md\tanswered\techo:C0EXAMPLE01/101\tsettled\n",
-            "questions/permission-for-snapshot-use.md\tanswered|closed\techo:C0EXAMPLE02/300\tsettled\n",
+            "questions/permission-for-snapshot-use.md\topen|closed\techo:C0EXAMPLE02/300\tsettled\n",
             "meetings/2026-11-06-walkthrough.md\tunconfirmed\t-\tsettled\n",
             "metrics/daily-spend-2026-11-11.md\tsuperseded\techo:C0EXAMPLE03/600\tsettled\n",
             "metrics/daily-spend-2026-11-12.md\tcurrent\t-\tunchanged\n",
@@ -97,6 +101,22 @@ impl Rig {
                 "runs": {"A": {"commits_unexplained": 0}, "B": {"commits_unexplained": 0}, "C": {"commits_unexplained": 0}}
             }))?,
         )?;
+        Ok(())
+    }
+
+    fn set_p2(&self, status: &str, changed: &str, citation: &str, treatment: &str) -> Result<()> {
+        let records = self.root.join("out/records.tsv");
+        let text = std::fs::read_to_string(&records)?;
+        let before = "questions/permission-for-snapshot-use.md\topen\t-\tclosed\tclosed\t-\ty\tn\n";
+        ensure!(text.contains(before), "missing P2 records row");
+        let after = format!("questions/permission-for-snapshot-use.md\topen\t-\t{status}\t{status}\t-\t{changed}\tn\n");
+        std::fs::write(records, text.replacen(before, &after, 1))?;
+        let c3 = self.root.join("out/c3.tsv");
+        let text = std::fs::read_to_string(&c3)?;
+        let before = "questions/permission-for-snapshot-use.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tclosed\ty\ty\tadded\t-\tclosed\tn\tcandidate\n";
+        ensure!(text.contains(before), "missing P2 C3 row");
+        let after = format!("questions/permission-for-snapshot-use.md\tquestion\topen\t-\t-\t-\t-\tnot-run\t{status}\t{changed}\tn\t{citation}\t-\t{status}\tn\t{treatment}\n");
+        std::fs::write(c3, text.replacen(before, &after, 1))?;
         Ok(())
     }
 }
@@ -191,6 +211,89 @@ fn probe_check_passes_the_expected_outcomes() -> Result<()> {
     let out = rig.check()?;
     ok(&out)?;
     assert!(String::from_utf8_lossy(&out.stdout).contains("replay-probe: PASS"));
+    Ok(())
+}
+
+#[test]
+fn probe_p2_accepts_an_open_update_with_its_settling_citation() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p2("open", "y", "added", "candidate")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    ok(&out)?;
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/permission-for-snapshot-use.md PASS"));
+    Ok(())
+}
+
+#[test]
+fn probe_p2_accepts_a_closed_question_with_its_settling_citation() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    ok(&out)?;
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/permission-for-snapshot-use.md PASS"));
+    Ok(())
+}
+
+#[test]
+fn probe_p2_rejects_an_answered_status() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p2("answered", "y", "added", "candidate")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/permission-for-snapshot-use.md FAIL"));
+    Ok(())
+}
+
+#[test]
+fn probe_p2_rejects_a_deferred_status() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p2("deferred", "y", "added", "candidate")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/permission-for-snapshot-use.md FAIL"));
+    Ok(())
+}
+
+#[test]
+fn probe_p2_rejects_a_not_found_status() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p2("not_found", "y", "added", "candidate")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/permission-for-snapshot-use.md FAIL"));
+    Ok(())
+}
+
+#[test]
+fn probe_p2_rejects_a_superseded_status() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p2("superseded", "y", "added", "candidate")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/permission-for-snapshot-use.md FAIL"));
+    Ok(())
+}
+
+#[test]
+fn probe_p2_rejects_an_unchanged_open_question() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p2("open", "n", "n", "fail")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/permission-for-snapshot-use.md FAIL"));
     Ok(())
 }
 
