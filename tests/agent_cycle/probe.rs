@@ -959,6 +959,51 @@ fn the_claims_control_fails_when_a_known_bad_update_reads_as_stated() -> Result<
     Ok(())
 }
 
+#[test]
+fn the_claims_control_fails_when_it_reads_no_expected_answer() -> Result<()> {
+    let rig = Rig::new()?;
+    let probe = rig.root.join("probe");
+    let copied = Command::new("cp")
+        .arg("-R")
+        .arg(repo().join("probes/replay"))
+        .arg(&probe)
+        .output()?;
+    ok(&copied)?;
+    std::fs::write(
+        probe.join("claims-controls/expect.txt"),
+        "# no control rows\n",
+    )?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    // A reader that answers nothing.
+    write_executable(&bin.join("omp"), "#!/bin/sh\nexit 0\n")?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ctx"), bin.join("ctx"))?;
+    let out = Command::new("sh")
+        .arg(probe.join("claims-control.sh"))
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("CTX_MODEL", "anthropic/example-model")
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA")
+        .env_remove("CTX_MEMORY_REMOTE")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert_eq!(
+        stdout.lines().last(),
+        Some("claims-control: FAIL"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 /// Runs `scripts/replay-probe` with `args` and a stand-in docker that logs its calls.
 fn run_probe_args(rig: &Rig, args: &[&str]) -> Result<Output> {
     let bin = rig.root.join("bin");

@@ -31,8 +31,10 @@ done
 
 tab="$(printf '\t')"
 status=0
+rows=0
 while IFS="$tab" read -r name record answer words || [ -n "$name" ]; do
     case "$name" in '' | '#'*) continue ;; esac
+    rows=$((rows + 1))
     file="$out/$name/claims.txt"
     ok_line='' bad_lines=''
     if [ -f "$file" ]; then
@@ -54,6 +56,8 @@ while IFS="$tab" read -r name record answer words || [ -n "$name" ]; do
     said="$(printf '%s\n%s\n' "$ok_line" "$bad_lines" | awk 'NF' | paste -sd '|' -)"
     printf 'claims-control: %s %s %s %s\n' "$name" "$record" "$verdict" "${said:-(no answer)}"
 done <"$here/claims-controls/expect.txt"
+# A control that read no expected answer has checked nothing.
+[ "$rows" -gt 0 ] || status=1
 if [ "$status" -eq 0 ]; then
     echo 'claims-control: PASS'
 else
