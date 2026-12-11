@@ -13,11 +13,15 @@
    evidence. For each note, one record at a time, run `ctx record show <path> --json` and
    keep `data.sha256`. `change: settle` closes or answers; `change: update` can add evidence,
    alter a due date or otherwise update an open item. Resolve and verify every new quote.
-4. Apply a note only when its resolved source supports that change. For an `update` note,
-   apply it when the pointer shows a fact the record lacks or supports a field or status
-   change. Facts include an event that happened, a need that lapsed, or a change of owner,
-   date or plan. Add the source and state only that fact, even when it does not settle the
-   item. Change fields and status when the source supports those changes. For a metric, follow
+4. Apply a note's stated change when its resolved source supports it. If it does not, but
+   the pointer shows another fact that bears on the record's item and the record lacks,
+   apply that fact as an update instead of declining the note. Such a fact need not answer
+   the item: an event it depends on happened, a need it serves lapsed, or an owner, date
+   or plan changed. Add the source and state only that fact. Change fields and status when
+   the source supports those changes. A successfully written note goes in `applied` with
+   its original identity, even when the applied change differs from the stated change.
+   For an `update`, a fact that bears on the item suffices even when it does not settle it.
+   For a metric, follow
    `skill://ctx-memory-ingest/references/metric-series.md`.
    When closing a record, follow the Closed rules in step 5 of
    `skill://ctx-memory-ingest/references/threads.md`.
@@ -36,9 +40,9 @@
    fails, report it and do not print the completion line.
 6. A note whose record was successfully written goes in `applied`. A note considered and
    deliberately left unchanged goes in `declined`, with `nothing-new`, `not-a-record`,
-   `already-recorded`, `unsupported` or `conflict` as its reason. For an `update`, use
-   `unsupported` only when the pointer does not show the stated fact. For other notes, use
-   it when the source does not support the proposed change. Explain the judgment in prose.
+   `already-recorded`, `unsupported` or `conflict` as its reason. Use `unsupported` only
+   when the pointer supports neither the stated change nor another fact the record lacks
+   that bears on its item. Explain the judgment in prose.
    A missing target or unreadable source is neither applied nor declined: report it
    unapplied, follow the ctx-memory not-found protocol, and omit it from both arrays.
    Its origin windows stay waiting; repeated attempts use the failed-thread alert path.

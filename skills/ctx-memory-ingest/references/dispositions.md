@@ -30,6 +30,15 @@ or beside an ordinary record disposition, holds its origin windows until acknowl
 The runner saves unresolved
 notes and partial acknowledgments across rounds and runs; failures can block.
 
+## Record reviews
+
+For `closed` or `updated`, use reason `settled`, `superseded`, `held`, `unconfirmed`
+or `new-evidence`, and include at least one evidence pointer. Use `held` and
+`unconfirmed` only for `updated`. For `unchanged`, use `current` when the record
+already reflects all sources read, `unsettled` when none changes or settles it, or
+`conflict` when sources conflict. For `noted`, use `other-thread` and name the note's
+proving pointer in `evidence`. An `unchanged` line may use an empty `evidence` array.
+
 Writing nothing is often right, but say so in the disposition: a reason is the only text it
 takes, never a sentence of your own and never anything a message said. A thread worker uses
 the `thread-result` line of the Thread procedure. Only a windows-mode session ends with

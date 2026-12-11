@@ -42,17 +42,19 @@
      Choose the status the source states: a question the source makes unnecessary without
      answering it is `closed`, not `answered`. The closing sentence states nothing the
      source does not say.
-   - **Updated:** A source shows a fact the record lacks or supports a field or status
-     change. Facts include an event that happened, a need that lapsed, or a change of
-     owner, date or plan. Add the fact and cite the source, even when it does not settle
-     the item. Change any affected fields.
-   - **Unchanged:** Give the reason. Use `unsettled` only when the message adds nothing the
-     record lacks and does not settle it.
+   - **Updated:** A source shows a fact that bears on the record's item and the record
+     lacks, or supports a field or status change. Such a fact need not answer the item:
+     an event it depends on happened, a need it serves lapsed, or an owner, date or plan
+     changed. Add the fact and cite the source, even when it does not settle the item.
+     Change any affected fields.
+   - **Unchanged:** Give the reason. Use `unsettled` only when the message adds no such
+     fact and does not settle the item.
    A passed due date or meeting date alone settles nothing; for a meeting it gives only
    `unconfirmed`. Report a status change to `unconfirmed` as `updated`.
    Apply the thread-citation boundary in step 9 to each judgment. If a message changes a
-   record that does not cite this thread, emit the step 9 note with the message as `pointer`
-   and `settle` or `update` as `change`. Omit `for` in a replay. Report that record with
+   record that does not cite this thread, emit the step 9 note with the message as `pointer`.
+   Use `settle` when it settles the item. Use `update` when it adds facts that bear on the
+   item but does not settle it. Omit `for` in a replay. Report that record with
    verdict `noted` and reason `other-thread`.
 6. Read this thread's context entry and
    `skill://ctx-memory-ingest/references/context.md`, which says what context may change,
@@ -83,12 +85,8 @@
 
        record-review {"thread":"<assigned key>","record":"<path>","verdict":"closed|updated|unchanged|noted","reason":"<word>","evidence":["<pointer>"]}
 
-   For `closed` or `updated`, use reason `settled`, `superseded`, `held`, `unconfirmed`
-   or `new-evidence`, and include at least one evidence pointer. For `unchanged`, use
-   `current` when the record already reflects all sources read, `unsettled` when none
-   changes or settles it, or `conflict` when sources conflict. For `noted`, use
-   `other-thread`. Report gaps and unresolved reads in prose, then end with exactly one
-   last line:
+   Follow `skill://ctx-memory-ingest/references/dispositions.md` for review reasons and
+   evidence. Report gaps and unresolved reads in prose, then end with exactly one last line:
 
        thread-result {"done":[{"thread":"<key>","dispositions":[{"record":"<path>","pointers":["<pointer>"]},{"reason":"nothing-new","pointers":["<pointer>"]},{"handed_on":"<record path>","pointers":["<pointer>"]}]}],"notes":[{"thread":"<key>","record":"<path>","pointer":"<proving source pointer>","for":"<assigned new pointer>","change":"update"}]}
 
