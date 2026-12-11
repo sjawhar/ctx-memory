@@ -449,6 +449,7 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ "$TEST_COMMIT_C" = 1 ]; then
  if ! git -C "$clone" diff --cached --quiet; then
   changed=true
   trailer="$run_name.r1w1"
+  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/gate-session" ]; then trailer="$run_name.r1g"; fi
   if [ "$CTX_EXECUTION" = trial-C ] && [ -f "$TEST_ROOT/foreign-trailer" ]; then trailer="$(cat "$TEST_ROOT/foreign-trailer")"; fi
   git -C "$clone" commit -qm "$run_name" -m "Session: $trailer"
   git -C "$clone" push -q origin main
@@ -458,6 +459,11 @@ mkdir -p "$CTX_DATA_DIR/agent-sessions"
 echo '{"version":1,"handled":{},"failed":{},"notes":[]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
 if [ "$CTX_EXECUTION" = trial-A ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-A.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:3,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-A.r1x.result.json"; fi
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-B.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:2,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.result.json"; fi
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/gate-session" ]; then
+ jq -nc '{session:"trial-B.r1g",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:2,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1g.result.json"
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r1g"
+ jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:true},{path:"decisions/other.md",changed:true}]}}}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1g/events.jsonl"
+fi
 [ ! -f "$TEST_ROOT/no-results" ] || exit 0
 cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
@@ -1875,6 +1881,30 @@ exec /usr/bin/jq "$@"
             Some(&json!(0))
         );
         assert_eq!(summary.get("second_run_commits"), Some(&json!(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_gate_sessions_commit_is_explained_in_changes_tsv() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("gate-session"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        assert!(
+            changes.contains("B\ttrial-B.r1g\tcross\t1\tdecisions/example.md\ttrue"),
+            "{changes}"
+        );
+        let summary = rig.json("summary.json")?;
+        assert_eq!(
+            summary.pointer("/runs/B/commits_unexplained"),
+            Some(&json!(0))
+        );
+        assert_eq!(summary.pointer("/runs/B/cross_cost"), Some(&json!(2)));
         Ok(())
     }
 

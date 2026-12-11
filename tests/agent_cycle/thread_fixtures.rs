@@ -44,6 +44,10 @@ const FUNCTIONS: &[&str] = &[
     "cross_complete_line",
     "cross_prompt",
     "record_writes",
+    "cite_source_time",
+    "cite_gate_candidates",
+    "cite_gate_failures",
+    "run_cite_gate",
     "run_cross_thread",
     "cross_result",
     "finalize_handoffs",
@@ -128,7 +132,23 @@ ctx() {
             echo $((q+1)) > "$TEST_ROOT/reads"
             jq -c --argjson n "$q" '.[$n] // {"data":{"windows":[],"threads":[]}}' "$TEST_ROOT/pending-answers"
         else cat "$TEST_ROOT/pending"; fi ;;
-    'thread '*) cat "$TEST_ROOT/thread-answer" ;;
+    'thread '*)
+        [ ! -f "$TEST_ROOT/thread-lookup-fails" ] || return 1
+        if [ -f "$TEST_ROOT/thread-answer" ]; then cat "$TEST_ROOT/thread-answer"; else
+            pointer="$2"; [ "$pointer" != --json ] || pointer="$3"
+            key=
+            if [ -f "$TEST_ROOT/pending" ]; then
+                key=$(jq -r --arg p "$pointer" '[.data.threads[]? | select(.thread_key==$p or any(.new_pointers[]?; .==$p)) | .thread_key] | first // empty' "$TEST_ROOT/pending")
+            fi
+            if [ -z "$key" ]; then
+                case "$pointer" in
+                echo:*/*) key="${pointer%/*}" ;;
+                github:*#*/*) key="${pointer%/*}"; key="${key%/*}" ;;
+                *) key="$pointer" ;;
+                esac
+            fi
+            jq -nc --arg input "$pointer" --arg key "$key" '{data:{threads:[{input:$input,thread_key:$key}]}}'
+        fi ;;
     'rules '*) if [ -f "$TEST_ROOT/rules" ]; then cat "$TEST_ROOT/rules"; else echo '{"data":{"cycle_log":null}}'; fi ;;
     *'marker show'*) cat "$TEST_ROOT/marker" ;;
     'marker advance '*) jq -n --arg w "$3" '{data:{marker:{window:$w}}}' > "$TEST_ROOT/marker" ;;
@@ -144,6 +164,14 @@ ctx() {
             return 1
         fi
         if [ -f "$TEST_ROOT/record-cites" ]; then cat "$TEST_ROOT/record-cites"; else printf '%s\n' '{"data":{"cites":[]}}'; fi ;;
+    'resolve '*)
+        if [ -f "$TEST_ROOT/resolve-real" ]; then
+            CTX_DATA_DIR="$TEST_ROOT/data-versions" CTX_STATE_DIR="$TEST_ROOT/state-versions" \
+                "$TEST_CTX_BIN" --memory "$TEST_ROOT/tree-versions" --json resolve "$2"
+            return $?
+        fi
+        [ -f "$TEST_ROOT/source-times" ] || return 1
+        jq -e -c --arg p "$2" '.[$p] // error("unreadable")' "$TEST_ROOT/source-times" ;;
     *context*) printf '%s\n' '{"data":{"subjects":[],"items":[]}}' ;;
     sweep*)
         if [ -f "$TEST_ROOT/sweep-fails" ]; then
@@ -162,7 +190,7 @@ start_session() {
     n=$(cat "$TEST_ROOT/starts" 2>/dev/null || echo 0)
     echo $((n + 1)) > "$TEST_ROOT/starts"
     answer=$(jq -c --argjson n "$n" '.[$n] // {}' "$TEST_ROOT/answers")
-    case "$session_dir" in *x | *xr)
+    case "$session_dir" in *x | *xr | *g | *gr)
       answer=$(printf '%s\n' "$answer" "$round_notes" | jq -cs '
         .[0] as $answer | .[1] as $notes | $answer
         | .text //= ("cross-thread-result "+({applied:[$notes[]|select(.record|IN($answer.written[]?))|{thread,record,pointer}+(if has("for") then {for} else {} end)],declined:[]}|tojson)+"\ncross-thread step complete")') ;;
@@ -227,7 +255,8 @@ impl Harness {
             .args(["-eu", "-c"])
             .arg(format!("{functions}\n{THREAD_PRELUDE}\n{body}\n"))
             .env("TEST_ROOT", &self.root)
-            .env("RUNNER_LIB", runner_lib());
+            .env("RUNNER_LIB", runner_lib())
+            .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"));
         Ok(command)
     }
 

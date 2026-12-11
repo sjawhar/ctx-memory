@@ -146,8 +146,9 @@ esac
 # be, since a name holds no '.'. So no attempt meets an earlier one's transcript, capture, status,
 # end or termination marker, or result at its own sessions' names. Its sessions are run_name
 # (a cycle's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker),
-# run_name.r<R>x[r] (a cross-thread step) and run_name.c<K>[r|a|b] (a maintenance pass's chunk,
-# its fresh session and its two halves), the names contract.jq's session_name takes; the longest,
+# run_name.r<R>x[r] (a cross-thread step), run_name.r<R>g (a cite gate) and
+# run_name.c<K>[r|a|b] (a maintenance pass's chunk, its fresh session and its two halves), the
+# names contract.jq's session_name takes; the longest,
 # "<name>.a99-retry", fits the 128 characters a session id may hold.
 task_attempt="${CLOUD_RUN_TASK_ATTEMPT:-0}"
 case "$task_attempt" in

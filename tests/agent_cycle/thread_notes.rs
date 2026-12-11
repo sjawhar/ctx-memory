@@ -134,6 +134,71 @@ fn a_worker_unsettled_verdict_on_an_unlisted_record_becomes_a_review_note() -> R
 }
 
 #[test]
+fn a_successful_lookup_for_a_thread_outside_the_session_sends_the_note() -> Result<()> {
+    let h = fixture("review-unassigned-evidence-thread")?;
+    let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("could not determine the thread"));
+    let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+    assert_eq!(
+        round.get("notes"),
+        Some(&json!([{"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"change":"review"}]))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn the_thread_stand_in_resolves_a_parent_and_its_reply() -> Result<()> {
+    let h = fixture("review-default-thread-lookup")?;
+    h.put(
+        "pending",
+        &answer(
+            &[("w1", None)],
+            &[thread(KEY, 1, &["w1"]), thread("A", 1, &["w1"])],
+        ),
+    )?;
+    for (pointer, expected) in [
+        (KEY, KEY),
+        (NEW, KEY),
+        (PROOF, "echo:C0EXAMPLE09"),
+        ("A/0", "A"),
+        (
+            "github:example-org/example-repo#7",
+            "github:example-org/example-repo#7",
+        ),
+        (
+            "github:example-org/example-repo#7/comment/42",
+            "github:example-org/example-repo#7",
+        ),
+    ] {
+        let out = h.run(&format!("ctx thread --json '{pointer}'"))?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let response: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(
+            response.pointer("/data/threads/0/thread_key"),
+            Some(&json!(expected))
+        );
+    }
+    let bare = Harness::new("review-thread-without-pending")?;
+    let out = bare.run("ctx thread --json echo:C0EXAMPLE09/proof")?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let response: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        response.pointer("/data/threads/0/thread_key"),
+        Some(&json!("echo:C0EXAMPLE09"))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_verdict_on_a_listed_record_sends_no_review_note() -> Result<()> {
     let h = fixture("review-listed")?;
     let mut t = thread(KEY, 1, &["w1"]);
@@ -1255,6 +1320,7 @@ fn an_own_thread_reply_as_evidence_sends_no_note() -> Result<()> {
 #[test]
 fn a_failed_evidence_thread_lookup_sends_and_logs_the_note() -> Result<()> {
     let h = fixture("review-thread-lookup-fails")?;
+    h.put("thread-lookup-fails", &json!(true))?;
     let out = run_review(&h, review_worker("unchanged", "unsettled", &[PROOF]))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1267,5 +1333,440 @@ fn a_failed_evidence_thread_lookup_sends_and_logs_the_note() -> Result<()> {
         sent_to_cross(&h, "trial-test.r1x")?,
         vec!["decisions/x.md".to_owned()]
     );
+    Ok(())
+}
+
+fn gate_fixture(status: &str, cited: &[&str], times: &Value) -> Result<Harness> {
+    let h = fixture("cite-gate")?;
+    h.put(
+        "record-cites",
+        &json!({"data":{"frontmatter":{"status":status},"cites":cited}}),
+    )?;
+    h.put("source-times", times)?;
+    std::fs::write(
+        h.root.join("after-session"),
+        r#"#!/bin/sh
+if printf '%s' "$2" | jq -e '.cite // false' >/dev/null; then
+    jq --arg p 'echo:C0EXAMPLE09/proof' '.data.cites += [$p]' "$TEST_ROOT/record-cites" > "$TEST_ROOT/new-cites"
+    mv "$TEST_ROOT/new-cites" "$TEST_ROOT/record-cites"
+fi
+"#,
+    )?;
+    Ok(h)
+}
+
+fn resolved(pointer: &str, time: &str) -> Value {
+    json!({"data":{"results":[{"input":pointer,"pointer":pointer,"text":"Example source","error":null,
+        "records":[{"pointer":pointer,"ts":time}]}]}})
+}
+
+fn gate_times() -> Value {
+    json!({
+        (PROOF): resolved(PROOF, "2026-11-20T00:00:00.000000000Z"),
+        "echo:C0EXAMPLE09/old": resolved("echo:C0EXAMPLE09/old", "2026-11-19T00:00:00.000000000Z")
+    })
+}
+
+fn gate_answers(first: Value, second: Value) -> Value {
+    Value::Array(vec![
+        worker(
+            json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+            &[note("decisions/x.md", true)],
+        ),
+        first,
+        second,
+    ])
+}
+
+fn gate_run(h: &Harness, first: Value, second: Value) -> Result<std::process::Output> {
+    h.put("answers", &gate_answers(first, second))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out)
+}
+
+fn refused() -> Value {
+    cross(
+        vec![],
+        vec![ack("decisions/x.md", Some("unsupported"))],
+        &[],
+    )
+}
+
+fn gate_applies() -> Value {
+    json!({"written":["decisions/x.md"],"cite":true,
+        "text":format!("cross-thread-result {}\ncross-thread step complete",
+            json!({"applied":[ack("decisions/x.md", None)],"declined":[]}))})
+}
+
+fn assert_gate_control() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    gate_run(&h, refused(), gate_applies())?;
+    assert!(
+        h.calls().contains("start trial-test.r1g"),
+        "positive control did not start the gate"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_cite_gate_reruns_a_declined_positive_note() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true), note("decisions/y.md", true)]
+            ),
+            cross(
+                vec![],
+                vec![
+                    ack("decisions/x.md", Some("unsupported")),
+                    ack("decisions/y.md", Some("already-recorded"))
+                ],
+                &[]
+            ),
+            gate_applies()
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(h.calls().contains("start trial-test.r1g"));
+    assert_eq!(sent_to_cross(&h, "trial-test.r1g")?, vec!["decisions/x.md"]);
+    assert_eq!(
+        ledger(&h, "w1")?.pointer("/0/record"),
+        Some(&json!("decisions/x.md"))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_applied_note_that_changed_nothing_fails_the_cite_check() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let mut first = cross(
+        vec![ack("decisions/x.md", None)],
+        vec![],
+        &["decisions/x.md"],
+    );
+    first.as_object_mut().context("cross answer")?.insert(
+        "write_changes".into(),
+        json!([{"path":"decisions/x.md","changed":false}]),
+    );
+    gate_run(&h, first, gate_applies())?;
+    assert!(h.calls().contains("start trial-test.r1g"));
+    Ok(())
+}
+
+#[test]
+fn a_missing_cross_acknowledgement_remains_unacknowledged() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    gate_run(&h, cross(vec![], vec![], &[]), refused())?;
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(state_count(&h)?, Some(1));
+    Ok(())
+}
+
+#[test]
+fn an_applied_changed_put_without_a_citation_starts_the_gate() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let first = cross(
+        vec![ack("decisions/x.md", None)],
+        vec![],
+        &["decisions/x.md"],
+    );
+    gate_run(&h, first, gate_applies())?;
+    assert!(h.calls().contains("start trial-test.r1g"));
+    assert_eq!(
+        ledger(&h, "w1")?.pointer("/0/record"),
+        Some(&json!("decisions/x.md"))
+    );
+    Ok(())
+}
+
+#[test]
+fn review_notes_and_other_declines_start_no_gate_session() -> Result<()> {
+    for reason in ["already-recorded", "conflict"] {
+        let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        gate_run(
+            &h,
+            cross(vec![], vec![ack("decisions/x.md", Some(reason))], &[]),
+            gate_applies(),
+        )?;
+        assert!(!h.calls().contains("start trial-test.r1g"), "{reason}");
+    }
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    h.put(
+        "thread-answer",
+        &json!({"data":{"threads":[{"thread_key":"echo:C0EXAMPLE09"}]}}),
+    )?;
+    let decline =
+        json!({"thread":KEY,"record":"decisions/x.md","pointer":PROOF,"reason":"unsupported"});
+    h.put(
+        "answers",
+        &json!([
+            review_worker("unchanged", "unsettled", &[PROOF]),
+            cross(vec![], vec![decline], &[])
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+    assert_eq!(round.pointer("/notes/0/change"), Some(&json!("review")));
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    assert_gate_control()?;
+    Ok(())
+}
+
+#[test]
+fn an_older_pointer_is_outside_the_gate() -> Result<()> {
+    let mut times = gate_times();
+    times.as_object_mut().context("source times")?.insert(
+        "echo:C0EXAMPLE09/old".into(),
+        resolved("echo:C0EXAMPLE09/old", "2026-11-21T00:00:00.000000000Z"),
+    );
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &times)?;
+    gate_run(&h, refused(), gate_applies())?;
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    assert_gate_control()?;
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_cited_source_is_logged_and_omitted_from_the_time_comparison() -> Result<()> {
+    let h = gate_fixture(
+        "open",
+        &["echo:C0EXAMPLE09/old", "echo:C0EXAMPLE09/missing"],
+        &gate_times(),
+    )?;
+    let out = gate_run(&h, refused(), gate_applies())?;
+    assert!(h.calls().contains("start trial-test.r1g"));
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("cite gate: decisions/x.md: 1 cited source(s) unreadable"));
+    Ok(())
+}
+
+#[test]
+fn a_multiversion_cited_source_uses_its_newest_stored_version_time() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let tree = h.root.join("tree-versions");
+    std::fs::create_dir_all(&tree)?;
+    std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"example\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE09\"]\n")?;
+    for (id, timestamp, messages) in [
+        (
+            "20261119T010000Z-0000",
+            "2026-11-19T01:00:00Z",
+            vec![("old", "2026-11-19T00:00:00Z", "Old version")],
+        ),
+        (
+            "20261121T010000Z-0000",
+            "2026-11-21T01:00:00Z",
+            vec![
+                ("old", "2026-11-21T00:00:00Z", "New version"),
+                ("proof", "2026-11-20T00:00:00Z", "Later evidence"),
+            ],
+        ),
+    ] {
+        let window = h.root.join("data-versions/windows").join(id);
+        std::fs::create_dir_all(&window)?;
+        std::fs::write(window.join("manifest.json"), json!({"version":1,"window":id,
+            "generated_at":timestamp,"window_end":timestamp,"sources":{},"warnings":[],"exit_status":"ok"}).to_string())?;
+        std::fs::write(window.join("rendered.md"), "# Example\n")?;
+        let records = messages
+            .into_iter()
+            .map(|(id, ts, text)| {
+                json!({"source":"echo","record":{"pointer":format!("echo:C0EXAMPLE09/{id}"),
+                "stream":"C0EXAMPLE09","ts":ts,"text":text}})
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(window.join("records.jsonl"), format!("{records}\n"))?;
+    }
+    std::fs::write(h.root.join("resolve-real"), "")?;
+    let resolved = h.json("ctx --json resolve echo:C0EXAMPLE09/old")?;
+    assert_eq!(
+        resolved.pointer("/data/results/0/records/0/ts"),
+        Some(&json!("2026-11-21T00:00:00.000000000Z"))
+    );
+    let resolved = h.json("ctx --json resolve echo:C0EXAMPLE09/proof")?;
+    assert_eq!(
+        resolved.pointer("/data/results/0/records/0/ts"),
+        Some(&json!("2026-11-20T00:00:00.000000000Z"))
+    );
+    gate_run(&h, refused(), gate_applies())?;
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    assert_gate_control()?;
+    Ok(())
+}
+
+#[test]
+fn an_unresolvable_note_pointer_is_outside_the_gate() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &json!({}))?;
+    gate_run(&h, refused(), gate_applies())?;
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    assert_gate_control()?;
+    Ok(())
+}
+
+#[test]
+fn a_non_open_status_is_outside_the_gate() -> Result<()> {
+    for status in ["open", "deferred", "proposed", "closed"] {
+        let h = gate_fixture(status, &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        gate_run(&h, refused(), gate_applies())?;
+        assert_eq!(
+            h.calls().contains("start trial-test.r1g"),
+            status != "closed",
+            "{status}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_refusal_keeps_the_decline_logs_it_and_moves_the_marker() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let out = gate_run(&h, refused(), refused())?;
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("cite gate refused decisions/x.md echo:C0EXAMPLE09/proof"));
+    assert_eq!(
+        ledger(&h, "w1")?.pointer("/0/reason"),
+        Some(&json!("handoff-declined:unsupported"))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
+fn a_cite_gate_with_no_time_refuses_each_note_and_passes_the_window() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    std::fs::write(
+        h.root.join("after-session"),
+        "#!/bin/sh\ncase \"$1\" in *r1x) echo 3060 > \"$TEST_ROOT/clock\" ;; esac\n",
+    )?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true), note("decisions/y.md", true)]
+            ),
+            cross(
+                vec![],
+                vec![
+                    ack("decisions/x.md", Some("unsupported")),
+                    ack("decisions/y.md", Some("unsupported"))
+                ],
+                &[]
+            )
+        ]),
+    )?;
+    let out = h.run("echo 1500 > \"$TEST_ROOT/clock\"; run_started=0; run_thread_round 1")?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for path in ["decisions/x.md", "decisions/y.md"] {
+        assert!(
+            stderr.contains(&format!("cite gate refused {path} {PROOF}")),
+            "{stderr}"
+        );
+    }
+    assert!(h.calls().contains("marker advance w1"));
+    assert_eq!(
+        ledger(&h, "w1")?.pointer("/0/reason"),
+        Some(&json!("handoff-declined:unsupported"))
+    );
+    assert_eq!(saved_notes(&h)?, [] as [Value; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_second_run_after_the_citation_starts_no_gate_session() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    gate_run(&h, refused(), gate_applies())?;
+    assert!(h.calls().contains("start trial-test.r1g"));
+    h.put(
+        "answers",
+        &json!([
+            {},
+            {},
+            {},
+            worker(
+                json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true)]
+            ),
+            refused()
+        ]),
+    )?;
+    let second = h.run("run_thread_round 2")?;
+    ensure!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        h.json(r#"record_changes "$CTX_DATA_DIR/agent-sessions/trial-test.r2w1.events.json""#)?,
+        json!([])
+    );
+    assert_eq!(sent_to_cross(&h, "trial-test.r2x")?, vec!["decisions/x.md"]);
+    assert_eq!(
+        h.json(r#"record_changes "$CTX_DATA_DIR/agent-sessions/trial-test.r2x.events.json""#)?,
+        json!([])
+    );
+    assert!(!h
+        .root
+        .join("data/agent-sessions/trial-test.r2g.events.json")
+        .exists());
+    Ok(())
+}
+
+#[test]
+fn the_cite_gate_logs_each_citation_it_writes() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let out = gate_run(&h, refused(), gate_applies())?;
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("cite gate cited echo:C0EXAMPLE09/proof on decisions/x.md"));
+    Ok(())
+}
+
+#[test]
+fn a_readable_thread_citation_compares_its_latest_message() -> Result<()> {
+    let mut times = gate_times();
+    times.as_object_mut().context("source times")?.insert(
+        "gmail:thread/cccccccccccccccc".into(),
+        json!({"data":{"results":[{"pointer":"gmail:thread/cccccccccccccccc","error":null,
+        "text":"Example conversation","records":[
+            {"pointer":"gmail:aaaaaaaaaaaaaaaa","ts":"2026-11-19T00:00:00.000000000Z"},
+            {"pointer":"gmail:bbbbbbbbbbbbbbbb","ts":"2026-11-21T00:00:00.000000000Z"}
+        ]}]}}),
+    );
+    let h = gate_fixture("open", &["gmail:thread/cccccccccccccccc"], &times)?;
+    let out = gate_run(&h, refused(), gate_applies())?;
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cited source(s) unreadable"));
+    *times
+        .pointer_mut("/gmail:thread~1cccccccccccccccc/data/results/0/records/1/ts")
+        .context("latest message timestamp")? = json!("2026-11-19T12:00:00.000000000Z");
+    let control = gate_fixture("open", &["gmail:thread/cccccccccccccccc"], &times)?;
+    let out = gate_run(&control, refused(), gate_applies())?;
+    assert!(control.calls().contains("start trial-test.r1g"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cited source(s) unreadable"));
     Ok(())
 }
