@@ -57,7 +57,6 @@ fn busy() -> Busy {
 /// Control: without `person_login`, the same fetch stores the issue and every comment.
 #[test]
 fn a_fetch_stores_only_eligible_github_messages() -> Result<()> {
-    let _environment = super::fixtures::guard();
     let mut found = Vec::new();
     for ruled in [true, false] {
         let (api, served) = busy().serve()?;

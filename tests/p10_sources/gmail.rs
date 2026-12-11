@@ -10,14 +10,13 @@ use crate::fixtures::{
     fetch_from, fetch_request, remove_scratch, run_conformance, scratch, source_spec, timestamp,
 };
 use crate::support;
-use crate::support::fake_google::{clear_google_environment, environment_lock, FakeGoogle};
+use crate::support::fake_google::{clear_google_environment, FakeGoogle};
 
 #[test]
 fn a_gmail_history_entry_whose_message_is_gone_is_skipped() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     let root = scratch("gmail-gone")?;
     let server = FakeGoogle::start(vec![
         (
@@ -133,7 +132,6 @@ fn mail_from_a_list_the_environment_excludes_is_not_fetched() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     for excluded in [true, false] {
         let root = scratch(&format!("gmail-list-{excluded}"))?;
         let server = FakeGoogle::start(vec![
@@ -258,7 +256,6 @@ fn run_ctx(
 /// variable and without `--content-net` it refuses, naming the argument.
 #[test]
 fn a_resolve_answers_no_mail_from_a_list_the_environment_excludes() -> Result<()> {
-    let _environment = environment_lock();
     for (excluded, content_net) in [(true, true), (false, false), (true, false)] {
         let root = scratch(&format!("gmail-resolve-list-{excluded}-{content_net}"))?;
         let server = FakeGoogle::start(vec![(
@@ -327,7 +324,6 @@ fn a_resolve_answers_no_mail_from_a_list_the_environment_excludes() -> Result<()
 /// `,`, as a secret with no address yet holds, is no setting, and the fetch does not stop for it.
 #[test]
 fn a_fetch_given_an_exclusion_without_content_net_stops_before_it_reads() -> Result<()> {
-    let _environment = environment_lock();
     for variable in ctx_memory::source::EXCLUSION_VARIABLES {
         for (value, refused) in [("SYNTH", true), (",", false)] {
             let root = scratch(&format!("fetch-gate-{variable}-{refused}"))?;
@@ -360,7 +356,6 @@ fn a_gmail_history_id_that_expires_mid_catch_up_lists_again_from_the_start() -> 
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     // 2026-10-06T12:00:00Z, in the first of three slices from 2026-10-05T18:00:00Z.
     let early = ("00000000000000c1", "1791288000000");
     // 2026-10-08T12:00:00Z: imported during the catch-up with its old date.
@@ -468,7 +463,6 @@ fn a_gmail_404_that_is_not_gmails_not_found_ends_the_stream_and_holds_its_cursor
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     // Only Gmail's `notFound` says a message is gone. An empty 404 or one with no reason came
     // from something else, and skipping the message would move the cursor past mail still there.
     for (case, body) in [
@@ -530,7 +524,6 @@ fn a_gmail_message_dated_in_the_future_is_stored_and_the_cursor_moves() -> Resul
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     let root = scratch("gmail-future-dated")?;
     let server = FakeGoogle::start(vec![
         (
@@ -599,7 +592,6 @@ fn a_gmail_message_dated_in_the_future_is_stored_and_the_cursor_moves() -> Resul
 
 #[test]
 fn gmail_thread_resolution_works_without_a_slack_token_and_orders_messages() -> Result<()> {
-    let _environment = environment_lock();
     let root = scratch("gmail-resolve")?;
     let server = FakeGoogle::start(vec![(
         "/gmail/v1/users/me/threads/cccccccccccccccc",
@@ -691,7 +683,6 @@ fn github_mail(id: &str, reason: &str, sender: &str) -> Value {
 /// is not stored. Control: without the key the same fetch stores every mail.
 #[test]
 fn a_github_notification_mail_is_stored_only_when_it_needs_the_person() -> Result<()> {
-    let _environment = environment_lock();
     for ruled in [true, false] {
         let root = scratch(&format!("gmail-eligible-{ruled}"))?;
         // The fake answers the first route a request line holds, so each message comes before

@@ -616,9 +616,6 @@ fn fractional_parent_is_retained_for_fetch_and_live_resolution() -> Result<()> {
     if !crate::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
     let root = scratch("fractional-parent")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let parent = format!("{}.123456", (end - Duration::days(2)).timestamp());
@@ -1632,9 +1629,6 @@ fn a_live_resolve_names_mentions_through_slacks_client() -> Result<()> {
     if !crate::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
     let timestamp = "1792951800.000100";
     let message = json!({
         "ok": true,

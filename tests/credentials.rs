@@ -3,8 +3,6 @@
 
 mod support;
 
-use std::sync::{Mutex, MutexGuard};
-
 use anyhow::{Context as _, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -17,21 +15,11 @@ use serde_json::{json, Value};
 
 use support::fake_http::FakeHttp;
 
-/// Environment variables are process-wide, so these tests take turns.
-static ENVIRONMENT: Mutex<()> = Mutex::new(());
-
-fn guard() -> MutexGuard<'static, ()> {
-    ENVIRONMENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 #[test]
 fn secret_manager_answers_with_the_metadata_identity() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let metadata = FakeHttp::start()?;
     let manager = FakeHttp::start()?;
     metadata.json(
@@ -83,7 +71,6 @@ fn a_rotated_credential_is_saved_as_a_new_version() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let metadata = FakeHttp::start()?;
     let manager = FakeHttp::start()?;
     metadata.json(
@@ -136,7 +123,6 @@ fn a_credentials_file_under_home_is_read() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let home = support::scratch("credentials-home")?;
     let contents = r#"{"app_id":"1"}"#;
     std::fs::write(home.join("github-app.json"), contents)?;
@@ -170,7 +156,6 @@ fn the_readme_credentials_entry_in_ctx_toml_reads_a_file_under_home() -> Result<
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let root = support::scratch("credentials-readme-entry")?;
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree)?;
@@ -208,7 +193,6 @@ fn a_credentials_env_entry_that_is_not_utf8_is_refused_without_its_value() -> Re
         return Ok(());
     }
 
-    let _guard = guard();
     let name = "CTX_FIXTURE_NOT_UNICODE_APP";
     let mut config = credentials::Config::new();
     config.insert(
@@ -255,7 +239,6 @@ fn the_app_mints_a_token_for_one_repository_only() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/repos/other-org/memory/installation",

@@ -9,7 +9,7 @@ use ctx_memory::source;
 use serde_json::{json, Value};
 
 use crate::fixtures::{fetch_request, remove_scratch, run_conformance, scratch, source_spec};
-use crate::support::fake_google::{clear_google_environment, environment_lock, FakeGoogle};
+use crate::support::fake_google::{clear_google_environment, FakeGoogle};
 use crate::support::fake_http::FakeHttp;
 
 #[test]
@@ -17,7 +17,6 @@ fn calendar_fetch_calls_the_configured_calendar_id() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     let root = scratch("calendar-id")?;
     let server = FakeGoogle::start(vec![(
         "/calendar/v3/calendars/team%40example.com/events",
@@ -86,7 +85,6 @@ fn a_calendar_fetch_records_a_yearly_series_only_up_to_its_horizon() -> Result<(
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     let root = scratch("calendar-horizon")?;
     let instances = (2026..=2056)
         .map(|year| {
@@ -343,7 +341,6 @@ fn a_stored_event_named_cancelled_resolves_as_cancelled() -> Result<()> {
 
 #[test]
 fn a_google_fetch_saves_the_cursor_each_api_gave_it() -> Result<()> {
-    let _environment = environment_lock();
     let root = scratch("google-cursors")?;
     let tree = root.join("tree");
     let data = root.join("data");
@@ -413,7 +410,6 @@ fn an_authorized_user_credential_is_refreshed_before_the_api_call() -> Result<()
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     let root = scratch("google-refresh")?;
     let server = FakeGoogle::start(vec![
         (
@@ -463,7 +459,6 @@ fn the_google_credential_comes_from_secret_manager() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = environment_lock();
     let root = scratch("google-secret-manager")?;
     let metadata = FakeHttp::start()?;
     let manager = FakeHttp::start()?;

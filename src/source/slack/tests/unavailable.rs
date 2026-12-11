@@ -336,9 +336,6 @@ fn source_run_skips_missing_discovered_conversations_and_releases_backfill() -> 
     if !crate::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _saved = SlackEnvironment::isolated();
     let end = at("2026-10-25T18:00:00Z")?;
     for method in ["info", "history"] {

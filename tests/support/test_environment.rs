@@ -82,11 +82,20 @@ mod tests {
     #[test]
     fn isolation_runs_the_body_in_a_child_without_changing_the_parent_environment() -> Result<()> {
         let previous = std::env::var_os("CTX_TEST_ISOLATION_PROBE");
+        let parent = if std::env::var_os(super::ISOLATED_TEST).is_some() {
+            std::os::unix::process::parent_id()
+        } else {
+            std::process::id()
+        };
+        let ran = std::env::temp_dir().join(format!("ctx-test-isolation-ran-{parent}"));
         if super::isolate()? {
             assert!(std::env::var_os(super::ISOLATED_TEST).is_some());
             std::env::set_var("CTX_TEST_ISOLATION_PROBE", "child");
+            std::fs::write(&ran, b"")?;
         } else {
             assert_eq!(std::env::var_os("CTX_TEST_ISOLATION_PROBE"), previous);
+            std::fs::remove_file(&ran)
+                .context("isolate() returned without running the body in a child")?;
         }
         Ok(())
     }

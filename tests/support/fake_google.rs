@@ -2,21 +2,12 @@
 
 #![allow(dead_code)]
 
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
 use super::fake_http::{self, Recorded, Response};
-
-static ENVIRONMENT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-/// Serializes the tests that set environment variables, even after one of them failed.
-pub fn environment_lock() -> MutexGuard<'static, ()> {
-    ENVIRONMENT_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
 
 #[derive(Default)]
 struct Seen {

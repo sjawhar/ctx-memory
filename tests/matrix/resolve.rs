@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::json;
 
 use crate::fixtures::{
-    guard, homeserver, ms, paths, pointer, records, resolve, texts, ALICE, BOB, FAMILY,
+    homeserver, ms, paths, pointer, records, resolve, texts, ALICE, BOB, FAMILY,
 };
 
 #[test]
@@ -12,7 +12,6 @@ fn a_pointer_resolves_to_its_message_as_last_edited() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     let meet = server.text(FAMILY, ALICE, ms(-300)?, "Meet at 6")?;
     server.send(
@@ -51,7 +50,6 @@ fn a_thread_reply_resolves_with_its_thread() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     let root = server.text(FAMILY, BOB, ms(-50)?, "Who is coming on Saturday?")?;
     let thread = |body: &str| json!({"msgtype": "m.text", "body": body, "m.relates_to": {"rel_type": "m.thread", "event_id": root}});
@@ -91,7 +89,6 @@ fn a_removed_message_resolves_as_removed_and_an_unknown_one_not_at_all() -> Resu
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     let oops = server.text(FAMILY, BOB, ms(-60)?, "wrong chat")?;
     server.send(
@@ -120,7 +117,6 @@ fn a_pointer_into_a_room_the_source_does_not_read_is_refused() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     let news = server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;
     server.alias(FAMILY, "#family:example.org")?;

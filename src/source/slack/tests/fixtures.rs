@@ -9,7 +9,7 @@ pub(super) use std::io::{BufRead as _, BufReader, Write as _};
 pub(super) use std::net::TcpListener;
 pub(super) use std::path::Path;
 pub(super) use std::sync::atomic::{AtomicUsize, Ordering};
-pub(super) use std::sync::{Arc, LazyLock, Mutex};
+pub(super) use std::sync::{Arc, Mutex};
 pub(super) use std::thread::JoinHandle;
 
 pub(super) use anyhow::{anyhow, bail, Context as _, Result};
@@ -41,7 +41,6 @@ pub(super) use crate::record::Record;
 pub(super) type RecordingApi = (String, Arc<Mutex<Vec<String>>>, JoinHandle<Result<()>>);
 
 pub(super) static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
-pub(super) static ENVIRONMENT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub(super) fn fake_http_api(responses: Vec<String>) -> Result<RecordingApi> {
     let listener = TcpListener::bind("127.0.0.1:0")?;

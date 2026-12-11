@@ -9,7 +9,7 @@ use ctx_memory::source::{
 };
 use serde_json::{json, Value};
 
-use crate::fixtures::{guard, scratch, stream_ends};
+use crate::fixtures::{scratch, stream_ends};
 use crate::support::fake_http::FakeHttp;
 
 fn fetch_request(config: Value, state_dir: std::path::PathBuf) -> Result<Request> {
@@ -35,7 +35,6 @@ fn mints_read_only_tokens_per_installation() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -140,7 +139,6 @@ fn empty_repository_commits_409_is_not_a_stream_error() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -218,7 +216,6 @@ fn a_repository_listed_without_an_id_is_not_read_and_a_warning_says_so() -> Resu
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -296,7 +293,6 @@ fn an_empty_repository_is_a_quiet_stream_whose_cursor_moves() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -369,7 +365,6 @@ fn a_rate_limited_listing_holds_its_cursor_instead_of_erroring() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -450,7 +445,6 @@ fn a_throttled_repository_listing_skips_one_installation_only() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -541,7 +535,6 @@ fn a_plus_in_the_default_branch_reaches_github_percent_encoded() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -623,7 +616,6 @@ fn rest_pages_preserve_lists_comparisons_and_combined_statuses_but_reject_unknow
         return Ok(());
     }
 
-    let _guard = guard();
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -749,7 +741,6 @@ fn mint_four_times() -> Result<()> {
 
     use crate::support::fake_http::{self, Response};
 
-    let _guard = guard();
     let refuse = Arc::new(AtomicBool::new(false));
     let refusing = Arc::clone(&refuse);
     let address = fake_http::serve("github mints", move |request, _| {

@@ -315,9 +315,6 @@ fn a_live_resolve_waits_five_seconds_whatever_retry_after_says() -> Result<()> {
     if !crate::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
     let timestamp = "1792951800.000100";
     let server = FakeHttp::start()?;
     server.json(

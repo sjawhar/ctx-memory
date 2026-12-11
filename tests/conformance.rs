@@ -2,7 +2,6 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
@@ -19,7 +18,6 @@ use serde_json::Value;
 use support::fake_http::FakeHttp;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
-static ENVIRONMENT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 const STREAMS: [&str; 2] = ["C0EXAMPLE01", "C0EXAMPLE02"];
 const ECHO_ENV_NAMES: [&str; 9] = [
@@ -80,9 +78,6 @@ fn source_tree(root: &Path) -> Result<PathBuf> {
 
 #[test]
 fn source_run_prints_the_external_jsonl_stream() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("source-run")?;
     let tree = source_tree(&root)?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
@@ -113,9 +108,6 @@ fn source_run_prints_the_external_jsonl_stream() -> Result<()> {
 
 #[test]
 fn source_run_json_emits_one_validated_message_envelope() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("source-run-json")?;
     let tree = source_tree(&root)?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
@@ -167,9 +159,6 @@ fn source_run_json_emits_one_validated_message_envelope() -> Result<()> {
 
 #[test]
 fn source_run_json_exits_one_for_an_errored_stream() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("source-run-json-error")?;
     let tree = source_tree(&root)?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
@@ -204,9 +193,6 @@ fn source_run_json_exits_one_for_an_errored_stream() -> Result<()> {
 
 #[test]
 fn unsafe_source_ids_fail_before_fetch_resolve_or_source_run_create_state() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("unsafe-source-id")?;
     let tree = root.join("tree");
     std::fs::create_dir(&tree)?;
@@ -244,9 +230,6 @@ fn unsafe_source_ids_fail_before_fetch_resolve_or_source_run_create_state() -> R
 
 #[test]
 fn source_run_accepts_the_resolve_operation() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("source-run-resolve")?;
     let tree = source_tree(&root)?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
@@ -275,9 +258,6 @@ fn source_run_accepts_the_resolve_operation() -> Result<()> {
 
 #[test]
 fn source_run_fetch_refuses_slack_to_keep_token_rotation_to_ctx_fetch() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking test environment: {error}"))?;
     let root = scratch("source-run-slack-fetch")?;
     let tree = root.join("tree");
     std::fs::create_dir(&tree)?;
@@ -338,9 +318,6 @@ channels = [\"C0EXAMPLE01\"]
 
 #[test]
 fn resolve_live_fallback_stores_and_returns_external_records() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("resolve-live")?;
     let tree = source_tree(&root)?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
@@ -384,9 +361,6 @@ fn resolve_live_fallback_stores_and_returns_external_records() -> Result<()> {
 
 #[test]
 fn cite_verify_live_checks_verbatim_external_records() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("cite-live")?;
     let tree = source_tree(&root)?;
     std::fs::write(
@@ -429,9 +403,6 @@ fn cite_verify_live_checks_verbatim_external_records() -> Result<()> {
 
 #[test]
 fn source_run_discovers_streams_from_the_selected_tree() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("selected-tree-discovery")?;
     let cwd_memory = root.join("cwd/memory");
     std::fs::create_dir_all(&cwd_memory)?;
@@ -492,9 +463,6 @@ fn source_run_keeps_its_state_on_the_machine() -> Result<()> {
     // through what it wrote last time survives a machine that has never fetched. `ctx source
     // run` is a diagnostic: it stores no record and moves no cursor, so it keeps the machine's
     // own directory and cannot change what the next fetch reads.
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("source-run-state")?;
     let tree = source_tree(&root)?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
@@ -586,9 +554,6 @@ fn run_external(
     timeout_secs: Option<u64>,
     changes: &[(&str, &str)],
 ) -> Result<SourceOutcome> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let previous_path = std::env::var_os("PATH");
     let previous = ECHO_ENV_NAMES
         .iter()
@@ -774,9 +739,6 @@ fn built_in_slack_conforms_against_fake_api() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow::anyhow!("locking the test environment: {error}"))?;
     let root = scratch("slack-conformance")?;
     let window_end = timestamp("2026-10-25T18:00:00Z")?;
     let request = Request::Fetch(FetchRequest {

@@ -234,7 +234,6 @@ mod tests {
     use std::cell::OnceCell;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{LazyLock, Mutex};
 
     use anyhow::{anyhow, Context as _, Result};
 
@@ -244,8 +243,6 @@ mod tests {
     use super::Context;
 
     static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
-
-    static ENVIRONMENT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     fn scratch() -> Result<PathBuf> {
         let suffix = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
@@ -305,9 +302,6 @@ mod tests {
         if !crate::test_environment::isolate()? {
             return Ok(());
         }
-        let _environment = ENVIRONMENT_LOCK
-            .lock()
-            .map_err(|error| anyhow!("locking the test environment: {error}"))?;
         let root = scratch()?;
         std::fs::write(root.join("ctx.toml"), "version = 1\nid = \"example\"\n")?;
         let state_base = root.join("state-base");

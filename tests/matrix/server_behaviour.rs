@@ -9,8 +9,8 @@ use ctx_memory::source::StreamStatus;
 use serde_json::json;
 
 use crate::fixtures::{
-    cursor_at, cursors, ends, every_stream_ok, guard, homeserver, ms, planned, pointer, records,
-    remove, scratch, texts, untouched, warnings, Fetch, ALICE, BOB, BOOKS, CODES, FAMILY,
+    cursor_at, cursors, ends, every_stream_ok, homeserver, ms, planned, pointer, records, remove,
+    scratch, texts, untouched, warnings, Fetch, ALICE, BOB, BOOKS, CODES, FAMILY,
 };
 use crate::support::fake_matrix::FakeMatrix;
 
@@ -21,7 +21,6 @@ fn a_page_the_homeserver_empties_of_ignored_users_does_not_end_the_room() -> Res
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     server.ignore(MALLORY)?;
     let stored = server.text(FAMILY, ALICE, ms(-600)?, "Stored last run")?;
@@ -50,7 +49,6 @@ fn a_read_back_from_the_end_pages_past_a_page_of_ignored_users() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     server.without_timestamp_to_event()?;
     server.ignore(MALLORY)?;
@@ -75,7 +73,6 @@ fn a_first_read_finds_messages_placed_before_a_late_delivery_with_an_older_date(
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     server.text(FAMILY, ALICE, ms(-60 * 30)?, "Before the window")?;
     let recent = server.text(FAMILY, BOB, ms(-60)?, "Sent an hour ago")?;
@@ -105,7 +102,6 @@ fn a_read_back_from_the_end_pages_on_past_one_late_event_with_an_old_date() -> R
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     server.without_timestamp_to_event()?;
     server.text(FAMILY, ALICE, ms(-60 * 20)?, "First in the window")?;
@@ -142,7 +138,6 @@ fn a_room_whose_newest_event_is_dated_before_the_window_is_still_read() -> Resul
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     let message = server.text(FAMILY, BOB, ms(-120)?, "Read me")?;
     // A reaction a bridge delivers late, dated two days back, is the room's newest event.
@@ -178,7 +173,6 @@ fn a_room_renamed_out_of_an_exclusion_is_read_again_in_every_sync_mode() -> Resu
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     for mode in ["full", "incremental", "off"] {
         let server = codes_room()?;
         let dir = scratch(&format!("renamed-{mode}"))?;
@@ -215,7 +209,6 @@ fn a_room_renamed_into_an_allowlist_is_read_and_one_renamed_out_is_not() -> Resu
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     server.room(BOOKS, Some("Old name"))?;
     server.text(BOOKS, BOB, ms(-300)?, "Before the rename")?;
@@ -249,7 +242,6 @@ fn a_sync_that_gets_no_answer_leaves_every_room_to_be_read() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     let news = server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;
     server.hang_up("/sync")?;
@@ -279,7 +271,6 @@ fn a_lookup_the_homeserver_refuses_for_the_token_fails_the_room_and_keeps_its_cu
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     // Read back from the room's end: every page comes before the first lookup, so only the
     // lookup's own answer can tell the token has stopped working.
@@ -319,7 +310,6 @@ fn an_event_found_by_date_that_the_homeserver_serves_no_context_for_is_read_from
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _environment = guard();
     let server = homeserver()?;
     let news = server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;
     server.refuse("/context/", 404, "M_NOT_FOUND")?;

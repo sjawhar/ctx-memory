@@ -84,9 +84,6 @@ fn source_net_response(
 
 fn source_run_applies_the_net(resolve: bool) -> Result<()> {
     crate::source::enable_content_net();
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _saved = SavedEnvironment(
         [
             "CTX_SECRET_SLACK",

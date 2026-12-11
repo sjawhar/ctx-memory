@@ -7,7 +7,7 @@ use ctx_memory::source::Message;
 use serde_json::{json, Value};
 
 use crate::fixtures::{
-    against, busy_comment, busy_issue, ctx_fetch, fetch_busy, fetched_window, guard, id_of, minute,
+    against, busy_comment, busy_issue, ctx_fetch, fetch_busy, fetched_window, id_of, minute,
     run_fetch, scratch, Busy, Change, BUSY, BUSY_STREAM,
 };
 
@@ -20,7 +20,6 @@ fn an_issue_changed_while_the_feed_is_read_hides_no_other_issue() -> Result<()> 
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let busy = Busy {
         issues: (1..=150)
             .map(|number| busy_issue(number, &minute(number)))
@@ -54,7 +53,6 @@ fn an_issue_changed_while_the_feed_is_read_is_followed_once() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let busy = Busy {
         issues: (1..=150)
             .map(|number| busy_issue(number, &minute(number)))
@@ -105,7 +103,6 @@ fn an_issue_changed_while_the_feed_is_read_is_followed_once() -> Result<()> {
 /// issue but the one that changed after the window ended, so both feeds were read.
 #[test]
 fn a_fetch_warns_of_the_issues_the_feed_listed_again() -> Result<()> {
-    let _guard = guard();
     let mut warned = Vec::new();
     for changed in [true, false] {
         let relist = || -> (String, Change) {
@@ -182,7 +179,6 @@ fn a_comment_deleted_while_an_issues_comments_are_read_hides_no_other_comment() 
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let busy = Busy {
         issues: vec![busy_issue(1, "2026-10-26T10:00:00Z")],
         comments: BTreeMap::from([(
@@ -219,7 +215,6 @@ fn a_review_comment_edited_while_a_pull_requests_comments_are_read_hides_no_othe
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let mut pull = busy_issue(2, "2026-10-26T10:00:00Z");
     if let Some(fields) = pull.as_object_mut() {
         fields.insert(
@@ -312,7 +307,6 @@ fn an_old_comment_edited_while_an_issues_comments_are_read_hides_no_other_commen
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let (comments, change) =
         three_pages_and_an_old_comment_edited(&format!("{BUSY}/issues/1/comments"));
     let busy = Busy {
@@ -337,7 +331,6 @@ fn an_old_review_comment_edited_while_a_pull_requests_comments_are_read_hides_no
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let mut pull = busy_issue(2, "2026-10-26T23:00:00Z");
     if let Some(fields) = pull.as_object_mut() {
         fields.insert(
@@ -372,7 +365,6 @@ fn a_comment_unchanged_since_the_stored_time_is_not_sent_again() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
     }
-    let _guard = guard();
     let busy = Busy {
         issues: vec![busy_issue(1, "2026-10-26T10:00:00Z")],
         comments: BTreeMap::from([(
