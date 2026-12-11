@@ -24,11 +24,11 @@ repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 skills="$(realpath "$skills")"
 mkdir -p "$out"
 out="$(realpath "$out")"
-if ! entries="$(find "$out" -mindepth 1 -maxdepth 1 -printf x -quit)"; then
+if ! entries="$(LC_ALL=C ls -A "$out" && printf '.')"; then
     echo 'replay-probe: cannot inspect --out' >&2
     exit 2
 fi
-if [ -n "$entries" ]; then
+if [ "$entries" != "." ]; then
     echo 'replay-probe: --out must be empty' >&2
     exit 2
 fi
