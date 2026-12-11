@@ -136,7 +136,10 @@ ctx() {
         [ ! -f "$TEST_ROOT/thread-lookup-fails" ] || return 1
         if [ -f "$TEST_ROOT/thread-answer" ]; then cat "$TEST_ROOT/thread-answer"; else
             pointer="$2"; [ "$pointer" != --json ] || pointer="$3"
-            key=$(jq -r --arg p "$pointer" '[.data.threads[]? | select(.thread_key==$p or any(.new_pointers[]?; .==$p)) | .thread_key] | first // empty' "$TEST_ROOT/pending")
+            key=
+            if [ -f "$TEST_ROOT/pending" ]; then
+                key=$(jq -r --arg p "$pointer" '[.data.threads[]? | select(.thread_key==$p or any(.new_pointers[]?; .==$p)) | .thread_key] | first // empty' "$TEST_ROOT/pending")
+            fi
             if [ -z "$key" ]; then
                 case "$pointer" in
                 echo:*/*) key="${pointer%/*}" ;;

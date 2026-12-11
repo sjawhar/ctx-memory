@@ -183,6 +183,18 @@ fn the_thread_stand_in_resolves_a_parent_and_its_reply() -> Result<()> {
             Some(&json!(expected))
         );
     }
+    let bare = Harness::new("review-thread-without-pending")?;
+    let out = bare.run("ctx thread --json echo:C0EXAMPLE09/proof")?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let response: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        response.pointer("/data/threads/0/thread_key"),
+        Some(&json!("echo:C0EXAMPLE09"))
+    );
     Ok(())
 }
 
