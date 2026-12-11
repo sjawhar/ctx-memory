@@ -42,13 +42,14 @@
      Choose the status the source states: a question the source makes unnecessary without
      answering it is `closed`, not `answered`. The closing sentence states nothing the
      source does not say.
-   - **Updated:** A source changes part of the item, such as a date, owner, partial
-     replacement, meeting outcome or series value. A source may add a fact the record lacks
-     without settling it, such as an event, a lapsed need, an owner or a date change.
-     Add that fact and cite its source. Change any affected fields.
+   - **Updated:** A source shows a fact the record lacks or supports a field or status
+     change. Facts include an event that happened, a need that lapsed, or a change of
+     owner, date or plan. Add the fact and cite the source, even when it does not settle
+     the item. Change any affected fields.
    - **Unchanged:** Give the reason. Use `unsettled` only when the message adds nothing the
-     record lacks and does not settle it. A passed due date or meeting date alone settles
-     nothing; for a meeting it gives only `unconfirmed`.
+     record lacks and does not settle it.
+   A passed due date or meeting date alone settles nothing; for a meeting it gives only
+   `unconfirmed`. Report a status change to `unconfirmed` as `updated`.
    Apply the thread-citation boundary in step 9 to each judgment. If a message changes a
    record that does not cite this thread, emit the step 9 note with the message as `pointer`
    and `settle` or `update` as `change`. Omit `for` in a replay. Report that record with
