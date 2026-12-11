@@ -13,6 +13,7 @@ use crate::fixtures::{remove_scratch, runner_lib, scratch, script_function};
 const FUNCTIONS: &[&str] = &[
     "assign_threads",
     "thread_result",
+    "review_notes",
     "drop_missing_thread_records",
     "thread_dispositions",
     "ledger_complete",
@@ -135,7 +136,7 @@ ctx() {
     'record show '*missing*) return 1 ;;
     'record show '*)
         if [ -f "$TEST_ROOT/missing-records" ] && jq -e --arg path "$3" 'index($path)!=null' "$TEST_ROOT/missing-records" >/dev/null; then return 1; fi
-        printf '%s\n' '{"data":{}}' ;;
+        if [ -f "$TEST_ROOT/record-cites" ]; then cat "$TEST_ROOT/record-cites"; else printf '%s\n' '{"data":{"cites":[]}}'; fi ;;
     *context*) printf '%s\n' '{"data":{"subjects":[],"items":[]}}' ;;
     sweep*)
         if [ -f "$TEST_ROOT/sweep-fails" ]; then

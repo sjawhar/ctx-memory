@@ -458,6 +458,62 @@ fn probe_command_reports_the_container_it_starts() -> Result<()> {
     Ok(())
 }
 
+fn run_probe_with_runner(rig: &Rig, runner: Option<&Path>) -> Result<Output> {
+    let bin = rig.root.join("runner-test-bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n",
+    )?;
+    let mut command = Command::new("sh");
+    command
+        .arg(repo().join("scripts/replay-probe"))
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key");
+    if let Some(runner) = runner {
+        command.arg("--runner").arg(runner);
+    }
+    Ok(command.output()?)
+}
+
+#[test]
+fn replay_probe_uses_the_given_runner_directory() -> Result<()> {
+    let rig = Rig::new()?;
+    let runner = rig.root.join("runner");
+    std::fs::create_dir_all(&runner)?;
+    let out = run_probe_with_runner(&rig, Some(&runner))?;
+    ok(&out)?;
+    let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+    assert!(
+        calls.contains(&format!("runner={}", runner.display())),
+        "{calls}"
+    );
+    assert!(calls.contains("--target with-runner"), "{calls}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&runner.display().to_string()));
+    Ok(())
+}
+
+#[test]
+fn replay_probe_keeps_the_released_runner_by_default() -> Result<()> {
+    let rig = Rig::new()?;
+    let out = run_probe_with_runner(&rig, None)?;
+    ok(&out)?;
+    let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+    assert!(calls.contains("--target released-runner"), "{calls}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("released runner"));
+    Ok(())
+}
+
 fn run_fake_probe(rig: &Rig, docker_script: &str) -> Result<Output> {
     let bin = rig.root.join("fake-bin");
     std::fs::create_dir_all(&bin)?;

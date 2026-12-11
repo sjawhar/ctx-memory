@@ -78,6 +78,38 @@ thread_result() {
 		printf '%s\n' '{"done":[],"notes":[]}'
 }
 
+# Convert unlisted unsettled reviews in the final worker message into cross-thread notes.
+# Citations are read after all workers finish, before the cross-thread session starts.
+review_notes() {
+	(
+	[ "$3" -eq 0 ] || { printf '%s\n' '[]'; return; }
+	candidates="$(last_model_message "$1.events.json" | jq -c -L "$runner_lib" --slurpfile assignment "$2" '
+		include "contract";
+		def pointer: type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
+		[.content[]? | select(.type=="text") | .text] | join("") | split("\n")
+		| [ .[] | select(startswith("record-review ")) | ltrimstr("record-review ") | fromjson?
+			| objects | select(.verdict=="unchanged" and .reason=="unsettled")
+			| select(.record|record_path) | select((.evidence|type)=="array") | select(.evidence[0]|pointer)
+			| . as $review
+			| select(any($assignment[0].threads[]; .thread_key==$review.thread))
+			| select(any($assignment[0].threads[]; any(.records[]?; .==$review.record))|not)
+			| {thread,record,pointer:.evidence[0],change:"review"} ]
+		| unique_by(note_identity)')"
+	printf '%s\n' "$candidates" | jq -c '.[]' | while IFS= read -r candidate; do
+		path="$(printf '%s' "$candidate" | jq -r '.record')"
+		pointer="$(printf '%s' "$candidate" | jq -r '.pointer')"
+		if shown="$(ctx record show "$path" --json)"; then
+			if printf '%s' "$shown" | jq -e --arg pointer "$pointer" '.data.cites | arrays | index($pointer) != null' >/dev/null; then
+				continue
+			fi
+		else
+			echo "run-cycle: could not read citations for $path; sending review note" >&2
+		fi
+		printf '%s\n' "$candidate"
+	done | jq -sc '.'
+	)
+}
+
 # The fields a worker's or the cross-thread step's result adds (write_session_result): the thread
 # keys of assignment file $1, and the done entries of result $2, a thread_result answer.
 thread_session_fields() {
@@ -328,6 +360,7 @@ run_thread_round() {
 		return 1
 	fi
 	round_completed=0
+	round_review_count=0
 	while IFS= read -r worker_dir; do
 		[ -n "$worker_dir" ] || continue
 		worker_verdict="$(judge_session "$worker_dir" "")"
@@ -335,6 +368,9 @@ run_thread_round() {
 		last_stop="$(printf '%s' "$worker_verdict" | jq -r '.stop')"
 		worker_result="$(thread_result "$worker_dir" "$worker_dir.threads.json" "$worker_status")"
 		worker_result="$(drop_missing_thread_records "$worker_result")"
+		worker_reviews="$(review_notes "$worker_dir" "$worker_dir.threads.json" "$worker_status")" || return 1
+		round_review_count=$((round_review_count+$(printf '%s' "$worker_reviews" | jq 'length')))
+		worker_result="$(printf '%s\n' "$worker_result" "$worker_reviews" | jq -cs '.[1] as $reviews | .[0] | .notes += $reviews')"
 		write_dispositions threads "${worker_dir##*/}" "$(thread_dispositions "$pending" "$worker_result")" || return 1
 		update_thread_state "${worker_dir##*/}" "$worker_dir.threads.json" "$worker_result" "$last_stop" || return 1
 		merge_thread_notes "$worker_dir.threads.json" "$worker_result" || return 1
@@ -350,6 +386,7 @@ run_thread_round() {
 	done <<EOF
 $round_session_dirs
 EOF
+	echo "run-cycle: round $round: $round_review_count unchanged verdict(s) sent for cross-review" >&2
 	round_notes="$(printf '%s\n' "$thread_state" "$pending" "$assignment_failures" | jq -cs '
 		.[1] as $threads | .[2] as $failed | .[0]
 		| [.notes[] | select(.ack==null) | select(.thread|IN($threads.data.threads[].thread_key))

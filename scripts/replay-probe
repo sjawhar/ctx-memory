@@ -2,10 +2,10 @@
 set -eu
 
 usage() {
-    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>]' >&2
+    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>]' >&2
     exit 2
 }
-skills='' out=''
+skills='' out='' runner=''
 base='ghcr.io/sjawhar/ctx-memory/agent@sha256:cb7dd93f1ff406b46b6d37a7b428210ad73a7e0f114baa37599f8d14ddeeb66d'
 while [ "$#" -gt 0 ]; do
     [ "$#" -ge 2 ] || usage
@@ -13,6 +13,7 @@ while [ "$#" -gt 0 ]; do
     --skills) skills="$2" ;;
     --out) out="$2" ;;
     --base-image) base="$2" ;;
+    --runner) runner="$2" ;;
     *) usage ;;
     esac
     shift 2
@@ -22,6 +23,16 @@ done
 [ -n "${ANTHROPIC_API_KEY:-}" ] || { echo 'replay-probe: ANTHROPIC_API_KEY is required' >&2; exit 2; }
 repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 skills="$(realpath "$skills")"
+if [ -n "$runner" ]; then
+    [ -d "$runner" ] || usage
+    runner="$(realpath "$runner")"
+    target=with-runner
+    printf 'replay-probe: runner %s\n' "$runner"
+else
+    runner="$repo/runner"
+    target=released-runner
+    printf 'replay-probe: released runner\n'
+fi
 mkdir -p "$out"
 out="$(realpath "$out")"
 if ! entries="$(LC_ALL=C ls -A "$out" && printf '.')"; then
@@ -44,8 +55,8 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-docker build --build-arg "BASE=$base" --build-context "runner=$repo/runner" \
-    --build-context "skills=$skills" -t "$image" "$repo/probes/replay"
+docker build --build-arg "BASE=$base" --target "$target" --build-context "runner=$runner" \
+    --build-context "trial=$repo/runner" --build-context "skills=$skills" -t "$image" "$repo/probes/replay"
 printf 'replay-probe: container %s\n' "$container"
 docker run --rm --init --name "$container" --user 0 --network host \
     -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
