@@ -696,10 +696,14 @@ fn trial_refuses_a_stored_ineligible_commit_not_cited_by_the_record() -> Result<
     trial.cite_a_commit()?;
     let map = format!("decisions/example.md\t{COMMIT}\ndecisions/other.md\techo:C0EXAMPLE01/reply\ndecisions/body.md\techo:C0EXAMPLE01/reply\ndecisions/commit.md\techo:C0EXAMPLE01/reply\n");
     let out = trial.run_with_settling(Some(&map))?;
-    assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stdout.contains(&format!("decisions/example.md\t{COMMIT}\ty\t20261126T000000Z-0000\t{COMMIT}\tn\tn\t-\tnone:ineligible")), "{stdout}");
-    assert!(stderr.contains(&format!("C3 record decisions/example.md has no settling message a worker reads ({COMMIT} ineligible)")), "{stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains(&format!("decisions/example.md\t{COMMIT}\ty\t20261126T000000Z-0000\t{COMMIT}\tn\tn\t-\tnone:ineligible")), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stderr.contains(&format!("C3 record decisions/example.md has no settling message a worker reads ({COMMIT} ineligible)")), "stdout:\n{stdout}\nstderr:\n{stderr}");
     Ok(())
 }
