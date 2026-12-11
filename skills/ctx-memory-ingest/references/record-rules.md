@@ -24,6 +24,11 @@ Read this before the first write in either ingest procedure or a maintenance pas
   `skill://ctx-memory-ingest/references/threads.md` and states the unread count as a gap.
   A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
 
+### Metric series
+
+Before writing or judging a metric, follow
+`skill://ctx-memory-ingest/references/metric-series.md`.
+
 ### One item, its owner and its existing record
 
 - Keep one record per decision, commitment or question of a thread. A step, review point,

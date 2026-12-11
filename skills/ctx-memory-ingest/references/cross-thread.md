@@ -13,10 +13,33 @@
    evidence. For each note, one record at a time, run `ctx record show <path> --json` and
    keep `data.sha256`. `change: settle` closes or answers; `change: update` can add evidence,
    alter a due date or otherwise update an open item. Resolve and verify every new quote.
-4. Apply a note only when its resolved source supports that change. Retain earlier values
-   and their citations as superseded; do not let an older note override newer cited facts.
+   A `review` note comes from a worker's `unchanged` / `unsettled` judgment on a record
+   found by search. Judge it as an `update` note.
+4. Apply a note's stated change when its resolved source supports it. If it does not, but
+   the pointer shows another fact that bears on the record's item and the record lacks,
+   apply that fact as an update instead of declining the note. Such a fact need not answer
+   the item: an event it depends on happened, a need it serves lapsed, or an owner, date
+   or plan changed. Add the source and state only that fact. Change fields and status when
+   the source supports those changes. A successfully written note goes in `applied` with
+   its original identity, even when the applied change differs from the stated change.
+   For an `update`, a fact that bears on the item suffices even when it does not settle it.
+   For a `review` note, apply a supported fact the record lacks that bears on its item.
+   Close the record only under the Closed rules below. Otherwise write nothing: decline
+   `already-recorded` when the record already says what the source shows, or `unsupported`
+   when the source does not show a fact the record lacks. Use no other decline reason for
+   a `review` note.
+   For a metric, follow
+   `skill://ctx-memory-ingest/references/metric-series.md`.
+   When closing a record, follow the Closed rules in step 5 of
+   `skill://ctx-memory-ingest/references/threads.md`.
+   Retain earlier values and their citations as superseded; do not let an older note override
+   newer cited facts.
    When contradictory sources have equal timestamps, or their order cannot be established,
-   retain the record unchanged, decline `conflict` and explain the ambiguity in prose.
+   retain the record unchanged. Decline `conflict` and explain the ambiguity in prose.
+   For a `review` note, decline `unsupported` instead when the source cannot establish a
+   supported new fact.
+   When the record already says what the note's source shows, change nothing and decline
+   the note as `already-recorded`.
    A note with `from_context: true` keeps the unrelated-context rule: only a settling quote
    at tier 1 or 2 permits that change. A tier-3 source leaves the record unchanged and is
    reported in prose, never promoted to a stronger tier.
@@ -26,8 +49,9 @@
    fails, report it and do not print the completion line.
 6. A note whose record was successfully written goes in `applied`. A note considered and
    deliberately left unchanged goes in `declined`, with `nothing-new`, `not-a-record`,
-   `already-recorded`, `unsupported` or `conflict` as its reason. Use `unsupported` when
-   the source does not support the proposed change. Explain the judgment in prose.
+   `already-recorded`, `unsupported` or `conflict` as its reason. Use `unsupported` only
+   when the pointer supports neither the stated change nor another fact the record lacks
+   that bears on its item. Explain the judgment in prose.
    A missing target or unreadable source is neither applied nor declined: report it
    unapplied, follow the ctx-memory not-found protocol, and omit it from both arrays.
    Its origin windows stay waiting; repeated attempts use the failed-thread alert path.

@@ -4,6 +4,24 @@ The meeting step of `skill://ctx-memory-ingest/references/threads.md` and the wi
 procedure in `skill://ctx-memory-ingest/references/windows.md` send you here for meeting
 notes, a transcript or a calendar event.
 
+## Meeting status
+
+Judge the meeting status on each read. Use only these values:
+
+- `scheduled`: the meeting date is later than the newest source read. When a source
+  moves the meeting, update the date and keep `scheduled`.
+- `held`: a cited source shows the meeting took place, such as notes, a transcript, a
+  recording or a participant's message.
+- `cancelled`: a cited source cancels the meeting.
+- `unconfirmed`: the meeting date is earlier than the newest source read, and no source
+  shows it was held or cancelled. Add `Date passed; no source read shows it was held or cancelled.`
+  to the body.
+
+Replace any other status with the supported value. A passed date alone never proves
+the meeting was held.
+
+## Meeting content
+
 - Keep one meeting record, with notes and transcript as separate sources. Check generated
   notes against the transcript when available. Notes alone are usable: state that the
   transcript is missing and which actions remain unverified; generated notes stay tier 3.
@@ -26,3 +44,10 @@ notes, a transcript or a calendar event.
   are provisional: establish who spoke from the attendee list and transcript content,
   and state attribution uncertainty when they do not settle it. The calendar is the
   authoritative attendee list.
+
+## Linked rows
+
+When a decision or action row links a record you close or update, write the outcome and
+its source pointer in the meeting row. Do the same when the linked record's own text
+shows the outcome. Follow the thread-citation boundary when the meeting is another
+thread's record.
