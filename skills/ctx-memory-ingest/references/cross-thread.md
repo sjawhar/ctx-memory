@@ -17,6 +17,8 @@
    and their citations as superseded; do not let an older note override newer cited facts.
    When contradictory sources have equal timestamps, or their order cannot be established,
    retain the record unchanged, decline `conflict` and explain the ambiguity in prose.
+   When the record already says what the note's source shows, change nothing and decline
+   the note as `already-recorded`.
    A note with `from_context: true` keeps the unrelated-context rule: only a settling quote
    at tier 1 or 2 permits that change. A tier-3 source leaves the record unchanged and is
    reported in prose, never promoted to a stronger tier.

@@ -23,6 +23,13 @@ Read this before the first write in either ingest procedure or a maintenance pas
   follows the newest-200 plus quoted-pointer coverage rule in
   `skill://ctx-memory-ingest/references/threads.md` and states the unread count as a gap.
   A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
+- If a meeting occurred and snapshot work continues, the request to send snapshots to
+  the partner for it is moot. Close that question, without claiming permission was granted.
+
+### Metric series
+
+Before writing or judging a metric, follow
+`skill://ctx-memory-ingest/references/metric-series.md`.
 
 ### One item, its owner and its existing record
 
