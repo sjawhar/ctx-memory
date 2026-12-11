@@ -221,7 +221,10 @@ classify_threads() {
 : >"$scratch/thread-answers"
 while IFS= read -r pointer || [ -n "$pointer" ]; do
     [ -n "$pointer" ] || continue
-    ctx thread --json "$pointer" | classify_threads >>"$scratch/thread-answers"
+    if ! ctx thread --json "$pointer" >"$scratch/thread-answer"; then
+        fail "ctx refused thread $pointer"
+    fi
+    classify_threads "$scratch/thread-answer" >>"$scratch/thread-answers"
 done <"$threads"
 if [ -n "$settling" ]; then
     tab="$(printf '\t')"

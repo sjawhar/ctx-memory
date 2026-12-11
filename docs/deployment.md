@@ -334,8 +334,9 @@ scripts/replay-probe --skills skills --out "$(mktemp -d)"
 ```
 
 `--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.10
-image. One run is estimated at $10–$25, but its model cost depends on the sessions. The output
-directory holds the trial's reports, copied trees and session evidence; the container runs as
+image. One run is estimated at $10–$25, but its model cost depends on the sessions. `--out` must
+name an empty directory; the command refuses a non-empty one rather than reuse old reports.
+The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
 
 The fixture checks an already-cited answer, an outcome in another thread, an unconfirmed meeting,

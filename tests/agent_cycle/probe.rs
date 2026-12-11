@@ -434,7 +434,7 @@ fn probe_command_reports_the_container_it_starts() -> Result<()> {
         .arg("--skills")
         .arg(repo().join("skills"))
         .arg("--out")
-        .arg(&rig.root)
+        .arg(rig.root.join("probe-output"))
         .env("PATH", path)
         .env("TMPDIR", &rig.root)
         .env("TEST_ROOT", &rig.root)
@@ -455,5 +455,80 @@ fn probe_command_reports_the_container_it_starts() -> Result<()> {
             .any(|line| line.starts_with("run ") && line.contains(&format!("--name {name} "))),
         "{calls}"
     );
+    Ok(())
+}
+
+fn run_fake_probe(rig: &Rig, docker_script: &str) -> Result<Output> {
+    let bin = rig.root.join("fake-bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("docker"), docker_script)?;
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+    Ok(Command::new("sh")
+        .arg(repo().join("scripts/replay-probe"))
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .env("PATH", path)
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("TEST_REPO", repo())
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .output()?)
+}
+
+#[test]
+fn probe_command_rejects_stale_passing_reports_before_a_failed_trial() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    ok(&rig.check()?)?;
+    let out = run_fake_probe(
+        &rig,
+        r#"#!/bin/sh
+if [ "$1" = run ]; then
+    sh "$TEST_REPO/probes/replay/check.sh" "$TEST_ROOT/out" "$TEST_ROOT/expect.txt"
+    exit 1
+fi
+exit 0
+"#,
+    )?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("replay-probe: PASS"), "{stdout}");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("replay-probe: --out must be empty"));
+    Ok(())
+}
+
+#[test]
+fn probe_command_rejects_a_hidden_output_entry() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::create_dir(rig.root.join("out"))?;
+    std::fs::write(rig.root.join("out/.previous"), "")?;
+    let out = run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("replay-probe: --out must be empty"));
+    Ok(())
+}
+
+#[test]
+fn probe_command_rejects_a_dangling_output_symlink() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::create_dir(rig.root.join("out"))?;
+    std::os::unix::fs::symlink("missing", rig.root.join("out/dangling"))?;
+    let out = run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("replay-probe: --out must be empty"));
+    Ok(())
+}
+
+#[test]
+fn probe_command_rejects_a_newline_named_output_entry() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::create_dir(rig.root.join("out"))?;
+    std::fs::write(rig.root.join("out/\n"), "")?;
+    let out = run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("replay-probe: --out must be empty"));
     Ok(())
 }

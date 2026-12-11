@@ -1311,6 +1311,18 @@ exec /usr/bin/jq "$@"
     }
 
     #[test]
+    fn thread_trial_names_a_refused_thread_before_any_run() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("threads.txt"), "echo:C0EXAMPLE09/refused\n")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("thread-trial: ctx refused thread echo:C0EXAMPLE09/refused"));
+        assert!(!rig.root.join("runs").exists());
+        Ok(())
+    }
+
+    #[test]
     fn thread_trial_refuses_a_malformed_settling_line() -> Result<()> {
         let rig = Rig::new()?;
         std::fs::write(
