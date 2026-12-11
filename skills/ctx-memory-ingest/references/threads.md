@@ -37,7 +37,7 @@
      unwanted commitment. Use `answered` for an answered question and `closed` for a
      withdrawn or moot question. Use `superseded` and `superseded_by` for a replaced
      decision. Keep every quote. Add `Closed on <source date>: <one sentence>` to the
-     body. Cite the source if the record does not already cite it.
+     body.
      Choose the status the source states: a question the source makes unnecessary without
      answering it is `closed`, not `answered`.
    - **Updated:** A source shows a fact that bears on the record's item and the record
@@ -45,11 +45,11 @@
      an event it depends on happened, a need it serves lapsed, or an owner, date or plan
      changed. Cite the source even when it does not settle the item.
      Change any affected fields.
-   - **Close or update text:** Write the source's quote, then at most one sentence
-     that says what the quote says. Do not add a link between sources, a cause, a purpose, a
-     remaining gap or a next step that no cited source states. If the record's question
-     stays open, say only that no cited source answers it. A line another reference
-     requires is allowed.
+   - **Close or update text:** Write the source's quote if the record does not already
+     quote it, then at most one sentence that says what the quote says. Do not add a link
+     between sources, a cause, a purpose, a remaining gap or a next step that no cited
+     source states. If the record's question stays open, say only that no cited source
+     answers it. A line another reference requires is allowed.
    - **Unchanged:** Give the reason. Use `unsettled` only when the message adds no such
      fact and does not settle the item.
    A passed due date or meeting date alone settles nothing; for a meeting it gives only
