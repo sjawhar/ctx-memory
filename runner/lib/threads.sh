@@ -589,6 +589,7 @@ cite_gate_failures() {
 		pointer="$(printf '%s' "$note" | jq -r '.pointer')"
 		ack="$(printf '%s\n' "$acknowledged_notes" "$note" | jq -cs -L "$runner_lib" '
 			include "contract"; .[1] as $note | [.[0][]|select(note_identity==($note|note_identity))] | first // {}')"
+		[ "$ack" != '{}' ] || continue
 		reason="$(printf '%s' "$ack" | jq -r '.reason//""')"
 		case "$reason" in already-recorded|conflict) continue ;; esac
 		if [ "$(printf '%s' "$ack" | jq -r '.disposition//""')" = record ] &&

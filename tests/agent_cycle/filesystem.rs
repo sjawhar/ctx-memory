@@ -3123,7 +3123,10 @@ put() {
 case "$dir" in
 *x)
     put stale true "$stale" '{}'
-    [ "$TEST_RETRY" != yes ] || put again false '{"data":{"commit":"c0ffee"}}' "$landed"
+    if [ "$TEST_RETRY" = yes ]; then
+        jq -r '.notes[].pointer' "$dir.round.json" >> "${CTX_DATA_DIR%/data}/tree/decisions/renewal.md"
+        put again false '{"data":{"commit":"c0ffee"}}' "$landed"
+    fi
     result=$(jq -c '{applied:[.notes[]|{thread,record,pointer,for}],declined:[]}' "$dir.round.json")
     text=$(printf 'cross-thread-result %s\ncross-thread step complete' "$result") ;;
 *)

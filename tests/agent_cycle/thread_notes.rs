@@ -1401,6 +1401,33 @@ fn an_applied_note_that_changed_nothing_fails_the_cite_check() -> Result<()> {
 }
 
 #[test]
+fn a_missing_cross_acknowledgement_remains_unacknowledged() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    gate_run(&h, cross(vec![], vec![], &[]), refused())?;
+    assert!(!h.calls().contains("start trial-test.r1g"));
+    assert!(!h.calls().contains("marker advance"));
+    assert_eq!(state_count(&h)?, Some(1));
+    Ok(())
+}
+
+#[test]
+fn an_applied_changed_put_without_a_citation_starts_the_gate() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let first = cross(
+        vec![ack("decisions/x.md", None)],
+        vec![],
+        &["decisions/x.md"],
+    );
+    gate_run(&h, first, gate_applies())?;
+    assert!(h.calls().contains("start trial-test.r1g"));
+    assert_eq!(
+        ledger(&h, "w1")?.pointer("/0/record"),
+        Some(&json!("decisions/x.md"))
+    );
+    Ok(())
+}
+
+#[test]
 fn review_notes_and_other_declines_start_no_gate_session() -> Result<()> {
     for reason in ["already-recorded", "conflict"] {
         let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
