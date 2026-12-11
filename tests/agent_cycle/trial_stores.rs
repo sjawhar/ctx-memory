@@ -266,6 +266,14 @@ impl Trial {
 
     fn run(&self) -> Result<Output> {
         let root = &self.root;
+        let mut map = String::new();
+        for line in std::fs::read_to_string(root.join("records.txt"))?.lines() {
+            if !line.is_empty() {
+                map.push_str(line);
+                map.push_str("\techo:C0EXAMPLE01/reply\n");
+            }
+        }
+        std::fs::write(root.join("settling.txt"), map)?;
         Command::new("sh")
             .arg(repo().join("runner/thread-trial.sh"))
             .arg("--tree-remote")
@@ -278,6 +286,8 @@ impl Trial {
             .arg(root.join("records.txt"))
             .arg("--c3-records")
             .arg(root.join("records.txt"))
+            .arg("--c3-settling")
+            .arg(root.join("settling.txt"))
             .arg("--windows-root")
             .arg(root.join("s1"))
             .arg("--out")

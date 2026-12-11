@@ -174,6 +174,10 @@ mod driver {
                 root.join("records.txt"),
                 "decisions/example.md\ndecisions/other.md\n",
             )?;
+            std::fs::write(
+                root.join("settling.txt"),
+                "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE01/reply\n",
+            )?;
             std::fs::write(root.join("data/sources.json"), "{}")?;
             std::fs::write(
                 root.join("data/marker.json"),
@@ -222,6 +226,14 @@ mod driver {
         /// bucket and the principal its servers admit. `TEST_UMASK`, when a test sets it, is the
         /// umask the trial starts with.
         fn command(&self, commit_c: bool, lease: bool) -> Result<Command> {
+            self.command_with_control(commit_c, lease, true)
+        }
+        fn command_with_control(
+            &self,
+            commit_c: bool,
+            lease: bool,
+            control: bool,
+        ) -> Result<Command> {
             let mut cmd = Command::new("sh");
             cmd.args([
                 "-c",
@@ -237,8 +249,8 @@ mod driver {
             .arg(self.root.join("threads.txt"))
             .arg("--records")
             .arg(self.root.join("records.txt"))
-            .arg("--c3-records")
-            .arg(self.root.join("records.txt"))
+            .arg("--c3-settling")
+            .arg(self.root.join("settling.txt"))
             .arg("--windows-root")
             .arg(self.root.join("s1"))
             .arg("--out")
@@ -260,6 +272,9 @@ mod driver {
             .env_remove("CTX_IMPERSONATE_SA")
             .env_remove("TEST_BUILD_SECONDS")
             .env_remove("TEST_UMASK");
+            if control {
+                cmd.arg("--c3-records").arg(self.root.join("records.txt"));
+            }
             if lease {
                 cmd.args([
                     "--lease-bucket",
@@ -336,7 +351,8 @@ thread)
  *echo:C0EXAMPLE09/x*) if [ -f "$TEST_ROOT/hold-records" ]; then : > "$TEST_ROOT/records-started"; sleep 5; fi; keys='["echo:C0EXAMPLE09"]' ;;
  *) eval "last=\${$#}"; keys="$(jq -nc --arg key "${last%%/*}" '[$key]')" ;;
  esac
- jq -nc --argjson keys "$keys" '{data:{threads:[$keys[]|{thread_key:.,records:[],stored_messages:2}]}}' ;;
+ count=2; [ ! -f "$TEST_ROOT/no-eligible" ] || count=0
+ jq -nc --argjson keys "$keys" --argjson count "$count" '{data:{threads:[$keys[]|{thread_key:.,records:[],stored_messages:$count}]}}' ;;
 record)
  path="$3"
  text=$(git -C "$memory" show "HEAD:$path")
@@ -346,13 +362,25 @@ record)
  jq -nc --arg status "$status" --arg pointer "$pointer" --argjson cites "$cites" '{data:{frontmatter:{status:$status,source:$pointer},cites:$cites}}' ;;
 resolve)
  shift
+ if [ -f "$TEST_ROOT/omit-newest" ]; then
+  case "$*" in
+   *--newest*) jq -nc '{data:{results:[{text:"Old",records:[{pointer:"echo:C0EXAMPLE01/old",ts:"2026-11-27T00:00:00Z"}]}]}}'; exit 0 ;;
+  esac
+ fi
+ case "$*" in
+  *C0EXAMPLE02*) jq -nc '{data:{results:[{text:"Other",records:[{pointer:"echo:C0EXAMPLE02/reply",ts:"2026-11-27T03:00:00Z"}]}]}}'; exit 0 ;;
+  *C0EXAMPLE03*) jq -nc '{data:{results:[{text:"Later",records:[{pointer:"echo:C0EXAMPLE03/later",ts:"2026-11-27T04:00:00Z"}]}]}}'; exit 0 ;;
+ esac
  exec env -u CTX_SERVER -u CTX_SERVER_AUDIENCE -u CTX_MEMORY -u CTX_MEMORY_REMOTE \
   CTX_DATA_DIR="$TEST_ROOT/resolve-data" CTX_STATE_DIR="$TEST_ROOT/resolve-state" \
   CTX_GITHUB_API=http://127.0.0.1:9 \
   "$TEST_CTX_BIN" --memory "$TEST_ROOT/resolve-tree" resolve "$@" ;;
 pending)
- if [ -f "$TEST_ROOT/w-finished" ] || grep -qs '^trial-W ' "$TEST_ROOT/agent-log/started"; then echo '{"data":{"windows":[]}}'
- else echo '{"data":{"windows":[{"window":"20261127T020000Z-0000","listed_pointers":["echo:C0EXAMPLE01/reply"]}]}}'; fi ;;
+ if [ -f "$TEST_ROOT/w-cycles" ]; then
+  count=0; [ ! -f "$TEST_ROOT/w-count" ] || count=$(cat "$TEST_ROOT/w-count")
+  [ "$count" -lt "$(cat "$TEST_ROOT/w-cycles")" ] || { echo '{"data":{"windows":[]}}'; exit 0; }
+ elif [ -f "$TEST_ROOT/w-finished" ] || grep -qs '^trial-W ' "$TEST_ROOT/agent-log/started"; then echo '{"data":{"windows":[]}}'; exit 0; fi
+ echo '{"data":{"windows":[{"window":"20261127T020000Z-0000","listed_pointers":["echo:C0EXAMPLE01/reply"]}]}}' ;;
 delta)
  echo "$*" >> "$TEST_ROOT/delta-calls"
  case "$*" in *T03*) if [ -f "$TEST_ROOT/delta-override.json" ];then cat "$TEST_ROOT/delta-override.json";exit 0;fi;;esac
@@ -370,14 +398,18 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
  test ! -L "$CTX_DATA_DIR/windows/20261127T020000Z-0000"
  test -L "$CTX_DATA_DIR/windows/20261127T020000Z-0000/records.jsonl"
  test ! -d "$CTX_DATA_DIR/windows/20261127T010000Z-0000"
- test ! -d "$CTX_DATA_DIR/windows/20261127T030000Z-0000"
+ printf '%s\n' "$CTX_DATA_DIR"/windows/* >> "$TEST_ROOT/w-windows"
  remote=$(cat "$TEST_ROOT/server-8182")
- git clone -q "$remote" "$TEST_ROOT/work-W"
+ if [ ! -d "$TEST_ROOT/work-W" ]; then git clone -q "$remote" "$TEST_ROOT/work-W"; fi
  git -C "$TEST_ROOT/work-W" config user.email example-person@example.org
  git -C "$TEST_ROOT/work-W" config user.name 'Example Person'
  printf '%s\n' --- 'type: question' 'status: deferred' 'source: echo:C0EXAMPLE01/old' --- > "$TEST_ROOT/work-W/decisions/example.md"
- git -C "$TEST_ROOT/work-W" add .;git -C "$TEST_ROOT/work-W" commit -qm W;git -C "$TEST_ROOT/work-W" push -q origin main
- : > "$TEST_ROOT/w-finished"
+ git -C "$TEST_ROOT/work-W" add .
+ if ! git -C "$TEST_ROOT/work-W" diff --cached --quiet; then git -C "$TEST_ROOT/work-W" commit -qm W;git -C "$TEST_ROOT/work-W" push -q origin main; fi
+ count=0; [ ! -f "$TEST_ROOT/w-count" ] || count=$(cat "$TEST_ROOT/w-count")
+ count=$((count+1)); echo "$count" > "$TEST_ROOT/w-count"
+ [ -f "$TEST_ROOT/w-stuck" ] || echo "$count" > "$CTX_DATA_DIR/marker.json"
+ [ -f "$TEST_ROOT/w-cycles" ] || [ -f "$TEST_ROOT/w-stuck" ] || : > "$TEST_ROOT/w-finished"
  if [ -f "$TEST_ROOT/window-events" ]; then
   mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-W"
   cp "$TEST_ROOT/window-events" "$CTX_DATA_DIR/agent-sessions/trial-W/events.jsonl"
@@ -660,6 +692,31 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
             rig.root.join("record-keys"),
             format!("decisions/other.md {COMMIT}\n"),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_reads_an_ineligible_settling_pointer_as_a_cited_source() -> Result<()> {
+        let rig = Rig::new()?;
+        rule_github(&rig, true)?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            format!("decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\t{COMMIT}\n"),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
+        let row = rows
+            .lines()
+            .find(|line| line.starts_with("decisions/other.md\t"))
+            .context("settling row")?;
+        let fields: Vec<_> = row.split('\t').collect();
+        assert_eq!(fields.get(5), Some(&"n"));
+        assert_eq!(fields.get(7..), Some(&["cited", "cited"][..]));
         Ok(())
     }
 
@@ -1174,6 +1231,215 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/note" ];then printf '%s\n'
         );
         Ok(())
     }
+    #[test]
+    fn thread_trial_reports_each_settling_pointers_state_before_any_run() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout)?;
+        assert!(
+            stdout
+                .find("thread-trial: begin settling.tsv")
+                .context("settling block")?
+                < stdout.find("trial-runner: trial-W").context("W start")?
+        );
+        assert!(stdout.contains("decisions/example.md\techo:C0EXAMPLE01/reply\ty\t20261127T020000Z-0000\techo:C0EXAMPLE01\ty\ty\tnewest-200\tthread"));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_with_a_settling_map_alone_runs_no_windows_control() -> Result<()> {
+        let rig = Rig::new()?;
+        let out = rig.command_with_control(false, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let runs = std::fs::read_to_string(rig.root.join("runs"))?;
+        assert!(!runs.contains("trial-W|"), "{runs}");
+        assert!(runs.contains("trial-A|"), "{runs}");
+        assert!(rig.root.join("out/settling.tsv").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_refuses_a_malformed_settling_line() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md echo:x\n",
+        )?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("c3-settling line 1"));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_stops_before_any_run_when_a_c3_record_has_no_reachable_settling_message(
+    ) -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("settling.txt"), "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE07/nowhere\n")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("none:not-stored"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("decisions/other.md"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("echo:C0EXAMPLE07/nowhere not-stored")
+        );
+        assert!(!rig.root.join("runs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_accepts_a_record_with_one_reachable_settling_pointer() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE07/nowhere\ndecisions/other.md\techo:C0EXAMPLE01/reply\n",
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
+        assert!(rows.contains("none:not-stored"));
+        assert!(rows.lines().any(|line| line
+            .starts_with("decisions/other.md\techo:C0EXAMPLE01/reply\t")
+            && line.ends_with("\tthread")));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_prints_settling_rows_even_when_no_thread_is_eligible() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("no-eligible"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("thread-trial: begin settling.tsv"));
+        assert!(!rig.root.join("runs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_names_a_settling_message_beyond_the_read_limit() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("omit-newest"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("none:outside-read-limit"));
+        assert!(!rig.root.join("runs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_gives_run_w_the_windows_holding_settling_pointers() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("settling.txt"), "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE02/reply\n")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let windows = std::fs::read_to_string(rig.root.join("w-windows"))?;
+        assert!(windows.contains("20261127T020000Z-0000"), "{windows}");
+        assert!(windows.contains("20261127T030000Z-0000"), "{windows}");
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_adds_each_settling_pointers_thread_to_the_replay() -> Result<()> {
+        let rig = Rig::new()?;
+        let window = rig.root.join("data/windows/20261127T040000Z-0000");
+        std::fs::create_dir_all(&window)?;
+        std::fs::write(
+            window.join("records.jsonl"),
+            format!(
+                "{}\n",
+                json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE03/later","stream":"C0EXAMPLE03","thread":"echo:C0EXAMPLE03","ts":"2026-11-27T04:00:00Z","text":"Later"}})
+            ),
+        )?;
+        std::fs::write(rig.root.join("settling.txt"), "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\techo:C0EXAMPLE03/later\n")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let replays = std::fs::read_to_string(rig.root.join("replays"))?;
+        for run in ["trial-A", "trial-B", "trial-C"] {
+            assert!(
+                replays
+                    .lines()
+                    .any(|line| line.starts_with(run) && line.contains("echo:C0EXAMPLE03")),
+                "{replays}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_refuses_c3_records_and_settling_that_name_different_records() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/reply\n",
+        )?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("c3-records and c3-settling differ"));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_runs_w_until_no_window_waits() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("w-cycles"), "13")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/W/cycles"),
+            Some(&json!(13))
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/W/windows_left"),
+            Some(&json!(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_stops_w_after_two_cycles_without_progress() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("w-stuck"), "")?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("moved neither the marker nor the page")
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/W/cycles"),
+            Some(&json!(2))
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/W/windows_left"),
+            Some(&json!(1))
+        );
+        Ok(())
+    }
+
     #[test]
     fn thread_trial_runs_the_s1_windows_ingest_first_over_the_settling_windows() -> Result<()> {
         let rig = Rig::new()?;
