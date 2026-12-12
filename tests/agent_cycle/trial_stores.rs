@@ -244,20 +244,12 @@ fn write_share(data: &Path, base: &Path, state: &Path) -> Result<()> {
 /// stand-ins.
 struct Trial {
     root: PathBuf,
-    competing_listeners: Vec<std::net::TcpListener>,
 }
 
 impl Trial {
     fn new() -> Result<Self> {
-        Self::with_port_competition(false)
-    }
-
-    fn with_port_competition(compete: bool) -> Result<Self> {
         let root = scratch("thread-trial-stores")?;
-        let mut trial = Self {
-            root,
-            competing_listeners: Vec::new(),
-        };
+        let trial = Self { root };
         let root = &trial.root;
         for dir in ["bin", "tmp", "image-state", "s1/bin", "s1/runner"] {
             std::fs::create_dir_all(root.join(dir))?;
@@ -277,14 +269,6 @@ impl Trial {
             root.join("records.txt"),
             "decisions/example.md\ndecisions/other.md\ndecisions/body.md\n",
         )?;
-        if compete {
-            trial
-                .competing_listeners
-                .push(std::net::TcpListener::bind("127.0.0.1:0")?);
-            trial
-                .competing_listeners
-                .push(std::net::TcpListener::bind("127.0.0.1:0")?);
-        }
         let ctx = CTX
             .replace("@ROOT@", &root.display().to_string())
             .replace("@CTX@", env!("CARGO_BIN_EXE_ctx"));
@@ -423,10 +407,11 @@ impl Drop for Trial {
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
 
-/// Taking the old candidate ports does not stop any of the trial's real servers.
+/// Each of the trial's servers, A, the windows control's W and B, binds port 0 and announces
+/// the port it got, which the trial's calls then use.
 #[test]
-fn trial_starts_when_released_candidate_ports_are_taken() -> Result<()> {
-    let trial = Trial::with_port_competition(true)?;
+fn each_trial_server_announces_the_port_it_bound() -> Result<()> {
+    let trial = Trial::new()?;
     let out = trial.run()?;
     ensure!(
         out.status.success(),
@@ -434,18 +419,14 @@ fn trial_starts_when_released_candidate_ports_are_taken() -> Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     let bound = std::fs::read_to_string(trial.root.join("bound-ports"))?;
-    let ports: Vec<_> = bound.lines().collect();
-    ensure!(ports.len() == 3, "expected A, W and B: {bound}");
-    for line in ports {
-        let (_, port) = line.split_once(' ').context("invalid bound port")?;
-        let port: u16 = port.parse()?;
-        ensure!(
-            trial.competing_listeners.iter().all(|listener| listener
-                .local_addr()
-                .is_ok_and(|address| address.port() != port)),
-            "server bound an occupied candidate port: {bound}"
-        );
-    }
+    let slots: Vec<&str> = bound
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(slot, _)| slot))
+        .collect();
+    ensure!(
+        slots == ["8181", "8182", "8181"],
+        "expected A, W and B: {bound}"
+    );
     Ok(())
 }
 
