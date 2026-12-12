@@ -219,6 +219,19 @@ pub fn github_link(pointer: &str) -> Option<String> {
     Some(format!("https://github.com/{repository}/issues/{number}"))
 }
 
+/// Infers an issue link under the configured GitHub grammar. The caller still checks
+/// URL-prefix admission; literal `github:` keeps the context-free interpretation.
+fn github_link_configured(pointer: &str, schemes: &Schemes) -> Option<String> {
+    if pointer.starts_with("github:") {
+        return github_link(pointer);
+    }
+    let item = schemes.github_item(pointer)?;
+    Some(format!(
+        "https://github.com/{}/issues/{}",
+        item.repository, item.number
+    ))
+}
+
 /// The subjects of one window: what the key pattern matches and the web addresses under a link
 /// prefix, in the messages `listed` names, the messages an answer lists of the window, and then
 /// in the `tracked_by` of every open record, each once, at most [`MAX_SUBJECTS`].

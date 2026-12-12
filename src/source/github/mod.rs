@@ -52,6 +52,7 @@ use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
 pub use public::{open_requests, OpenRequests};
 pub use pulls::Wait;
 use records::stream_id;
+pub(crate) use watch::record_item;
 use watch::Watch;
 pub use watch::{github_item, seed_watch};
 

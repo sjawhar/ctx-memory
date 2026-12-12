@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+const BUILTIN_SCHEMES: [&str; 6] = ["slack", "gmail", "drive", "gcal", "github", "matrix"];
+
 /// A canonical source pointer consisting of its scheme and locator.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Pointer {
@@ -36,7 +38,7 @@ impl Schemes {
     /// Creates a parser registry containing every built-in scheme and valid configured schemes.
     #[must_use]
     pub fn new(configured: impl IntoIterator<Item = String>) -> Self {
-        let mut schemes = ["slack", "gmail", "drive", "gcal", "github", "matrix"]
+        let mut schemes = BUILTIN_SCHEMES
             .into_iter()
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
@@ -59,12 +61,22 @@ impl Schemes {
         configured: impl IntoIterator<Item = String>,
     ) -> Self {
         for scheme in configured {
-            if is_scheme(&scheme) {
+            if is_scheme(&scheme) && !BUILTIN_SCHEMES.contains(&scheme.as_str()) {
                 self.schemes.insert(scheme.clone());
                 self.github.insert(scheme);
             }
         }
         self
+    }
+
+    /// The borrowed item parts under a GitHub scheme's own prefix. Other built-in
+    /// schemes keep their grammar even when a GitHub source registers the same name.
+    pub(crate) fn github_item<'a>(&self, pointer: &'a str) -> Option<GithubItemParts<'a>> {
+        let (scheme, _) = pointer.split_once(':')?;
+        if scheme != "github" && !self.github.contains(scheme) {
+            return None;
+        }
+        github_item_parts(pointer)
     }
 
     /// Returns every registered pointer found in `text`, in source order.
@@ -424,6 +436,47 @@ fn is_github_owner_byte(byte: u8) -> bool {
 /// A byte a repository name may hold: alphanumeric, hyphen, underscore, or dot.
 fn is_github_repo_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+}
+
+/// A GitHub item's borrowed root, repository, and decimal number text.
+pub(crate) struct GithubItemParts<'a> {
+    pub root: &'a str,
+    pub repository: &'a str,
+    pub number: &'a str,
+}
+
+/// The item parts of a pointer with a GitHub locator. The number must end the
+/// locator or be followed by `/`; this does not validate the scheme or suffix.
+fn github_item_parts(pointer: &str) -> Option<GithubItemParts<'_>> {
+    let (_, locator) = pointer.split_once(':')?;
+    let (repository, suffix) = locator.split_once('#')?;
+    let (owner, repo) = repository.split_once('/')?;
+    if owner.is_empty()
+        || !owner.bytes().all(is_github_owner_byte)
+        || repo.is_empty()
+        || !repo.bytes().all(is_github_repo_byte)
+    {
+        return None;
+    }
+    let number_end = scan_while(suffix, 0, |byte| byte.is_ascii_digit());
+    if number_end == 0 || !matches!(byte_at(suffix, number_end), None | Some(b'/')) {
+        return None;
+    }
+    Some(GithubItemParts {
+        root: pointer.get(..pointer.len() - suffix.len() + number_end)?,
+        repository,
+        number: suffix.get(..number_end)?,
+    })
+}
+
+/// The item parts of a pointer whose canonical GitHub stream names the same repository.
+pub(crate) fn github_item_in_stream<'a>(
+    pointer: &'a str,
+    stream: &str,
+) -> Option<GithubItemParts<'a>> {
+    let repository = stream.strip_prefix("github:")?;
+    let item = github_item_parts(pointer)?;
+    (item.repository == repository).then_some(item)
 }
 
 /// Parses a GitHub pointer (contract C7) under `github` or a source's configured scheme:

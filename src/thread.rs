@@ -11,7 +11,8 @@ use crate::context::Context;
 use crate::delta::{cited_pointers, NewMessage};
 use crate::eligibility::Eligibility;
 use crate::output::printable;
-use crate::pointer::Schemes;
+use crate::pointer::{github_item_in_stream, Schemes};
+use crate::record::Record;
 use crate::store::Store;
 use crate::tree::Tree;
 
@@ -21,6 +22,17 @@ pub fn key(pointer: &str, thread: Option<&str>) -> String {
     thread
         .or_else(|| github_item(pointer))
         .unwrap_or(pointer)
+        .to_owned()
+}
+
+/// A stored record's explicit thread, its source-scheme GitHub item, or its pointer.
+/// Custom schemes need a canonical GitHub stream naming the same repository.
+pub(crate) fn record_key(record: &Record) -> String {
+    if record.thread.is_some() || record.pointer.starts_with("github:") {
+        return key(&record.pointer, record.thread.as_deref());
+    }
+    github_item_in_stream(&record.pointer, &record.stream)
+        .map_or(record.pointer.as_str(), |item| item.root)
         .to_owned()
 }
 
@@ -46,6 +58,16 @@ pub fn key_in(store: &Store, pointer: &str, thread: Option<&str>) -> Result<Stri
     Ok(store
         .thread_key_of(pointer)?
         .unwrap_or_else(|| key(pointer, thread)))
+}
+
+/// The exact stored key, configured GitHub item root, or context-free fallback,
+/// in that order.
+pub(crate) fn key_in_configured(store: &Store, schemes: &Schemes, pointer: &str) -> Result<String> {
+    Ok(store.thread_key_of(pointer)?.unwrap_or_else(|| {
+        schemes
+            .github_item(pointer)
+            .map_or_else(|| key(pointer, None), |item| item.root.to_owned())
+    }))
 }
 
 /// One thread with new messages in an answer.
