@@ -141,7 +141,11 @@ trait GithubApi {
     /// Gets a read-only token for `installation`, minted or read from the token secret, and
     /// lists the repositories it covers, or `None` when GitHub refused that to protect a rate
     /// limit.
-    fn repositories(&self, installation: u64) -> Result<Option<Listing>>;
+    fn repositories(
+        &self,
+        installation: u64,
+        on_limit: &mut dyn FnMut(&crate::api::github::Throttled, bool) -> bool,
+    ) -> Result<Option<Listing>>;
     /// `GET url` with `installation`'s token. With a token secret, a `401` is an error carrying
     /// [`crate::api::github::Unauthorized`].
     fn get(&self, installation: u64, url: &str) -> Result<Page>;
@@ -159,8 +163,12 @@ trait GithubApi {
 }
 
 impl GithubApi for GithubClient {
-    fn repositories(&self, installation: u64) -> Result<Option<Listing>> {
-        Self::repositories(self, installation)
+    fn repositories(
+        &self,
+        installation: u64,
+        on_limit: &mut dyn FnMut(&crate::api::github::Throttled, bool) -> bool,
+    ) -> Result<Option<Listing>> {
+        Self::repositories(self, installation, on_limit)
     }
 
     fn get(&self, installation: u64, url: &str) -> Result<Page> {

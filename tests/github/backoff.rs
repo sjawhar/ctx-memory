@@ -291,6 +291,36 @@ fn a_discovery_retry_refused_by_a_primary_limit_stops_the_run() -> Result<()> {
 }
 
 #[test]
+fn a_discovery_limit_retries_only_the_refused_page() -> Result<()> {
+    let mut stand = scenario();
+    stand.paged_repositories = true;
+    stand.throttle = vec![limited(3, 4000, Some(0))];
+    let (_, _, _, requests) = run_configured(
+        stand,
+        ENDS.get(..1).context("missing first end")?,
+        "",
+        &[],
+        false,
+    )?;
+    let listing: Vec<_> = requests
+        .first()
+        .context("missing run")?
+        .iter()
+        .filter(|arrival| arrival.target.starts_with("/installation/repositories?"))
+        .map(|arrival| arrival.target.as_str())
+        .collect();
+    assert_eq!(
+        listing,
+        vec![
+            "/installation/repositories?per_page=100",
+            "/installation/repositories?per_page=100&page=2",
+            "/installation/repositories?per_page=100&page=2",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_discovery_stop_keeps_every_existing_github_cursor() -> Result<()> {
     let (baseline, requests) = run(Vec::new(), 1)?;
     let count = requests.first().context("missing first run")?.len();

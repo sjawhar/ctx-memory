@@ -789,30 +789,24 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     }
 
     /// Discovery is outside the REST budget, but shares the run-wide secondary-limit state.
-    fn discovery<T>(&mut self, mut call: impl FnMut(&C, u64) -> Result<T>) -> Result<Option<T>> {
+    fn discovery<T>(
+        &mut self,
+        mut call: impl FnMut(&C, u64, &mut Governor) -> Result<T>,
+    ) -> Result<Option<T>> {
         let mut retried = false;
         loop {
             if self.globally_stopped() {
                 return Ok(None);
             }
-            match call(self.api, self.installation) {
+            match call(self.api, self.installation, self.governor) {
                 Ok(value) => return Ok(Some(value)),
                 Err(error) => {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
                         return Err(error);
                     };
-                    if refusal.remaining == Some(0) {
-                        self.governor.observe(
-                            self.installation,
-                            &Page {
-                                rate_remaining: refusal.remaining,
-                                ..Page::default()
-                            },
-                        );
-                    }
                     if !self
                         .governor
-                        .pause(refusal, retried, UnreadReason::RestThrottled)
+                        .discovery_pause(self.installation, refusal, retried)
                     {
                         return Ok(None);
                     }
@@ -823,12 +817,18 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     }
 
     pub(super) fn repositories(&mut self) -> Result<Option<Listing>> {
-        Ok(self.discovery(GithubApi::repositories)?.flatten())
+        Ok(self
+            .discovery(|api, installation, governor| {
+                api.repositories(installation, &mut |refusal, retried| {
+                    governor.discovery_pause(installation, refusal, retried)
+                })
+            })?
+            .flatten())
     }
 
     pub(super) fn repository(&mut self, owner: &str, name: &str) -> Result<RepositoryRead> {
         Ok(self
-            .discovery(|api, installation| api.repository(installation, owner, name))?
+            .discovery(|api, installation, _| api.repository(installation, owner, name))?
             .unwrap_or_else(|| {
                 RepositoryRead::Unanswered(
                     "GitHub refused the read to protect its rate limit".to_owned(),
@@ -1508,6 +1508,19 @@ impl Governor {
             Some(remaining) if *remaining < self.floor => Some(Stop::RateLimit),
             _ => None,
         }
+    }
+
+    fn discovery_pause(&mut self, installation: u64, refusal: &Throttled, retried: bool) -> bool {
+        if refusal.remaining == Some(0) {
+            self.observe(
+                installation,
+                &Page {
+                    rate_remaining: refusal.remaining,
+                    ..Page::default()
+                },
+            );
+        }
+        self.pause(refusal, retried, UnreadReason::RestThrottled)
     }
 
     /// Records a secondary refusal when the budget cannot pay for a retry, without sleeping.

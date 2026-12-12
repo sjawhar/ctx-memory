@@ -860,42 +860,57 @@ impl GithubClient {
     /// read for an earlier installation of a long run is not the one this installation reads
     /// with.
     ///
-    /// A rate refusal returns [`Throttled`], including its status and retry information.
+    /// A listing's rate refusal is sent to `on_limit`, with whether that page is a retry. If it
+    /// permits a retry, the same page is sent again; otherwise the listing returns `None`.
     ///
     /// # Errors
     ///
     /// Returns an error when the token cannot be minted or read, or GitHub refuses the listing
     /// for any other reason.
-    pub fn repositories(&self, installation: u64) -> Result<Option<Listing>> {
+    pub fn repositories(
+        &self,
+        installation: u64,
+        on_limit: &mut dyn FnMut(&Throttled, bool) -> bool,
+    ) -> Result<Option<Listing>> {
         self.read_tokens_again()?;
         let mut token = self.token(installation)?;
         let mut listing = Listing::default();
         let mut url = Some(format!("{}/installation/repositories?per_page=100", base()));
         while let Some(current) = url {
             // The caller names the installation, so the error says it once.
-            let mut attempt = 1;
+            let mut retried = false;
             let (status, headers, body) = loop {
-                let listed = self.send_with_token(installation, &mut token, |token| {
-                    client::get_json_with_headers(&current, token, &[], &api_headers())
-                });
-                match listed {
-                    Ok(reply) => break reply,
-                    Err(error) => {
-                        if let Some((status, headers)) = cut_short_throttle(&error) {
-                            let refusal = throttle_details(status, &headers);
-                            return Err(anyhow::Error::new(refusal));
+                let mut attempt = 1;
+                let reply = loop {
+                    let listed = self.send_with_token(installation, &mut token, |token| {
+                        client::get_json_with_headers(&current, token, &[], &api_headers())
+                    });
+                    match listed {
+                        Ok(reply) => break Ok(reply),
+                        Err(error) => {
+                            if let Some((status, headers)) = cut_short_throttle(&error) {
+                                break Err(throttle_details(status, &headers));
+                            }
+                            retry_after(error, attempt)?;
                         }
-                        retry_after(error, attempt)?;
                     }
+                    attempt += 1;
+                };
+                let refusal = match reply {
+                    Err(refusal) => refusal,
+                    Ok((status, headers, body))
+                        if throttled(status, &headers)
+                            || (status == StatusCode::FORBIDDEN && secondary_message(&body)) =>
+                    {
+                        throttle_details(status, &headers)
+                    }
+                    Ok(reply) => break reply,
+                };
+                if !on_limit(&refusal, retried) {
+                    return Ok(None);
                 }
-                attempt += 1;
+                retried = true;
             };
-            if throttled(status, &headers)
-                || (status == StatusCode::FORBIDDEN && secondary_message(&body))
-            {
-                let refusal = throttle_details(status, &headers);
-                return Err(anyhow::Error::new(refusal));
-            }
             if !status.is_success() {
                 bail!(
                     "listing repositories for installation {installation} failed: {status} {}",

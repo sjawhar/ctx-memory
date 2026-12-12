@@ -27,6 +27,7 @@ pub(super) struct Stand {
     pub(super) arrivals: Vec<Arrival>,
     pub(super) rendezvous: Option<(PathBuf, PathBuf, PathBuf)>,
     pub(super) hold_first_for_overlap: bool,
+    pub(super) paged_repositories: bool,
 }
 #[derive(Default)]
 pub(super) struct StandRepo {
@@ -188,11 +189,22 @@ impl Stand {
             ));
         }
         if request.path == "/installation/repositories" {
+            if self.paged_repositories && param(&query_of(&request.target), "page") == Some("2") {
+                return Ok(Response::json(
+                    200,
+                    r#"{"total_count":0,"repositories":[]}"#,
+                ));
+            }
             let repos: Vec<_> = self.repos.iter().map(|r| json!({"id":r.id,"full_name":format!("{}/{}",r.owner,r.name),"default_branch":"main"})).collect();
-            return Ok(Response::json(
+            let response = Response::json(
                 200,
                 json!({"total_count":repos.len(),"repositories":repos}).to_string(),
-            ));
+            );
+            if self.paged_repositories {
+                let host = request.headers.get("host").cloned().unwrap_or_default();
+                return Ok(response.header("Link", &format!("<http://{host}/installation/repositories?per_page=100&page=2>; rel=\"next\"")));
+            }
+            return Ok(response);
         }
         if request.path == "/graphql" {
             return Ok(Response::json(

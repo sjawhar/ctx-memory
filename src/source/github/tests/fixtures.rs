@@ -215,7 +215,11 @@ pub(super) fn is_fact_query(request: &Value) -> bool {
 }
 
 impl GithubApi for FakeGithub {
-    fn repositories(&self, installation: u64) -> Result<Option<Listing>> {
+    fn repositories(
+        &self,
+        installation: u64,
+        _on_limit: &mut dyn FnMut(&crate::api::github::Throttled, bool) -> bool,
+    ) -> Result<Option<Listing>> {
         self.installations_called.borrow_mut().push(installation);
         if self.throttled.contains(&installation) {
             return Ok(None);
