@@ -47,7 +47,7 @@ compare_listing() {
         fi
         if ((status != 0)); then
             printf 'could not read response headers for %s#%s %s\n' "$repo" "$number" "$kind" >&2
-            return "$status"
+            return 1
         fi
         jq -c --arg since "$since" 'map(select(.updated_at >= $since)) | sort_by(.id)' "$tmp/body" > "$tmp/filtered"
         whole=$(cat "$tmp/whole")

@@ -37,6 +37,7 @@ esac
 case "$*" in
 *'--include '*)
   printf 'HTTP/2.0 200 OK\r\n'
+  if [ "$mode" = malformed ]; then printf 'Link: incomplete\r\n'; exit 0; fi
   if [ "$mode" = paged ] || { [ "$mode" = mixed ] && case "$*" in *'pulls/1/comments?'*) true ;; *) false ;; esac; }; then
     printf 'Link: <https://example.test/?page=2>; rel="next", <https://example.test/?page=3>; rel="last"\r\n'
   fi
@@ -157,6 +158,19 @@ fn a_mixed_comparison_excludes_paged_listings_and_their_comments() -> Result<()>
     assert!(
         text(&output)
             .contains("compared 1 listings, kept 1 comments, read whole 2, differing 0, paged 1"),
+        "{}",
+        text(&output)
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_response_headers_fail_with_the_listing_name() -> Result<()> {
+    let output = Fake::new("malformed")?.run()?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        text(&output)
+            .contains("could not read response headers for example-org/tasks#1 issue-comments"),
         "{}",
         text(&output)
     );
