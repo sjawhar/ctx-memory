@@ -359,8 +359,6 @@ fn after_a_long_hold_each_slice_counts_its_horizons_from_its_own_start() -> Resu
     Ok(())
 }
 
-/// Checks the history calls of successive slices, each slice's in the order it made them, and
-/// that each slice read each thread of `polled` once.
 fn assert_slice_requests(
     api: &FakeSlackApi,
     channel: &str,

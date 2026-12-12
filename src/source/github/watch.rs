@@ -162,8 +162,7 @@ pub fn github_item(pointer: &str) -> Option<(String, u64)> {
     Some((format!("github:{repository}"), number))
 }
 
-/// The canonical GitHub stream and item a record names. Literal `github:` pointers
-/// retain their legacy interpretation; other schemes need matching stream metadata.
+/// The canonical GitHub stream and item a record names.
 pub(crate) fn record_item(record: &Record) -> Option<(String, u64)> {
     if record.pointer.starts_with("github:") {
         return github_item(&record.pointer);
