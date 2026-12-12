@@ -737,3 +737,76 @@ fn an_exclude_pattern_under_the_configured_scheme_drops_what_it_names() -> Resul
     remove_scratch(&assigned.root)?;
     Ok(())
 }
+
+fn merged_review_facts(tree: &Tree, scheme: &str) -> Value {
+    let pointer = format!("{scheme}:{OWNER}/{NAME}#2");
+    let raw = tree
+        .written
+        .lines
+        .iter()
+        .filter_map(|line| line.get("record"))
+        .find(|record| {
+            record.get("pointer") == Some(&json!(pointer))
+                && record.get("label") == Some(&json!("pull_request"))
+        })
+        .and_then(|record| record.get("raw"));
+    json!({
+        "draft": raw.and_then(|raw| raw.get("draft")),
+        "head": raw.and_then(|raw| raw.get("head")),
+        "review_requests": raw.and_then(|raw| raw.get("review_requests")),
+    })
+}
+
+#[test]
+fn a_configured_schemes_pull_request_record_carries_its_review_facts() -> Result<()> {
+    let expected = json!({
+        "draft": false,
+        "head": SHA,
+        "review_requests": [{"reviewer": PERSON, "team": false, "as_code_owner": false}],
+    });
+    let default = fetched("github-review-facts-default", Some("github"), true, &[])?;
+    let default_facts = merged_review_facts(&default, "github");
+    assert_eq!(
+        default_facts, expected,
+        "review facts missing: github; {}",
+        default.written.says
+    );
+    let alt = fetched("github-review-facts-alt", Some(SCHEME), true, &[])?;
+    assert_eq!(
+        merged_review_facts(&alt, SCHEME),
+        default_facts,
+        "review facts missing: gh-alt; {}",
+        alt.written.says
+    );
+    remove_scratch(&default.root)?;
+    remove_scratch(&alt.root)
+}
+
+#[test]
+fn a_configured_scheme_leaves_its_commits_unread_while_the_rule_is_on() -> Result<()> {
+    let path = format!("/repos/{OWNER}/{NAME}/commits");
+    let control = fetched("github-commit-reader-control", Some(SCHEME), false, &[])?;
+    assert!(
+        control.requests.iter().any(|request| request.path == path),
+        "unruled gh-alt did not read commits: {:?}; {}",
+        control.requests,
+        control.written.says
+    );
+    remove_scratch(&control.root)?;
+    for scheme in ["github", SCHEME] {
+        let tree = fetched(
+            &format!("github-commit-reader-{scheme}"),
+            Some(scheme),
+            true,
+            &[],
+        )?;
+        assert!(
+            !tree.requests.iter().any(|request| request.path == path),
+            "commits read under the rule: {scheme}; {:?}; {}",
+            tree.requests,
+            tree.written.says
+        );
+        remove_scratch(&tree.root)?;
+    }
+    Ok(())
+}

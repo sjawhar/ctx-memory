@@ -374,6 +374,10 @@ fn a_window_that_is_not_there_is_refused() -> Result<()> {
 }
 
 fn scoped_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
+    scoped_fixture_with_scheme(label, "github")
+}
+
+fn scoped_fixture_with_scheme(label: &str, scheme: &str) -> Result<(PathBuf, PathBuf)> {
     let (tree, _, request) = tree_with_source(label, r#"printf '%s' '{"items":[]}'"#, "")?;
     let config = std::fs::read_to_string(tree.join("ctx.toml"))?
         .replace(
@@ -384,8 +388,8 @@ fn scoped_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
             "link_prefixes = ['https://tracker.example/']",
             "link_prefixes = ['https://github.com/']",
         );
-    std::fs::write(tree.join("ctx.toml"), format!("{config}\n[[sources]]\nid = 'github'\nkind = 'github'\nperson_login = 'example-person'\n"))?;
-    std::fs::write(tree.join("decisions/x.md"), "---\ntype: decision\nstatus: closed\nsource: github:example-org/widgets#42/comment/1\n---\nThe thread's record.\n")?;
+    std::fs::write(tree.join("ctx.toml"), format!("{config}\n[[sources]]\nid = 'github'\nkind = 'github'\nscheme = '{scheme}'\nperson_login = 'example-person'\n"))?;
+    std::fs::write(tree.join("decisions/x.md"), format!("---\ntype: decision\nstatus: closed\nsource: {scheme}:example-org/widgets#42/comment/1\n---\nThe thread's record.\n"))?;
     let root = tree.parent().context("fixture root")?;
     let window = "20261025T130000Z-0000";
     let dir = root.join("data/windows").join(window);
@@ -413,6 +417,7 @@ fn scoped_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
             "ACME-43",
         ),
     ] {
+        let pointer = pointer.replacen("github:", &format!("{scheme}:"), 1);
         let record = serde_json::json!({"source":"github","record":{"pointer":pointer,"stream":"github:example-org/widgets","ts":at,"author":author,"text":text,"raw":{"author_type":kind}}});
         records.push_str(&record.to_string());
         records.push('\n');
@@ -752,4 +757,312 @@ fn local_thread_and_context_see_a_window_published_after_the_index_was_built() -
         "{sent}"
     );
     remove_fixture(&tree)
+}
+
+fn configured_context_rows(scheme: &str) -> Vec<Value> {
+    [
+        (
+            "github",
+            "widgets#42/comment/3",
+            "github:example-org/widgets",
+            "ci-example-agent",
+            "User",
+            "ACME-998",
+            Some("https://github.com/example-org/widgets/issues/998"),
+        ),
+        (
+            "github",
+            "widgets#42/comment/4",
+            "github:example-org/widgets",
+            "example-person",
+            "User",
+            "ACME-8",
+            None,
+        ),
+        (
+            "github",
+            "widgets#43/comment/4",
+            "github:example-org/widgets",
+            "example-person",
+            "User",
+            "ACME-44",
+            Some("https://github.com/example-org/widgets/issues/43"),
+        ),
+        (
+            "github",
+            "widgets@d56570d",
+            "github:example-org/widgets",
+            "example-person",
+            "User",
+            "ACME-55",
+            Some("https://github.com/example-org/widgets/commit/d56570d"),
+        ),
+        (
+            "mirror",
+            "widgets#42/comment/1",
+            "mirror:example-org/widgets",
+            "example-person",
+            "User",
+            "ACME-66",
+            Some("https://github.com/example-org/widgets/issues/66"),
+        ),
+        // Literal `github` grouping follows the pointer's repository, while a configured scheme
+        // requires matching stream metadata: a record of the item's stream whose pointer names
+        // another repository joins no thread of the stream's items.
+        (
+            "github",
+            "other#42/comment/99",
+            "github:example-org/widgets",
+            "example-person",
+            "User",
+            "ACME-77",
+            Some("https://github.com/example-org/widgets/issues/77"),
+        ),
+        (
+            "github",
+            "widgets#42/comment/5",
+            "github:example-org/widgets",
+            "build-bot[bot]",
+            "Bot",
+            "ACME-997",
+            Some("https://github.com/example-org/widgets/issues/997"),
+        ),
+    ]
+    .into_iter()
+    .map(|(source, locator, stream, author, kind, text, url)| {
+        let pointer_scheme = if source == "github" { scheme } else { "mirror" };
+        serde_json::json!({
+            "source": source,
+            "record": {
+                "pointer": format!("{pointer_scheme}:example-org/{locator}"),
+                "stream": stream, "ts": "2026-10-25T14:00:00Z",
+                "author": author, "text": text, "title": text,
+                "url": url,
+                "raw": {"author_type": kind},
+            },
+        })
+    })
+    .collect()
+}
+
+fn configured_context_fixture(scheme: &str, allowed: bool) -> Result<(PathBuf, PathBuf)> {
+    let label = format!("context-configured-{scheme}-{allowed}");
+    let (tree, request) = scoped_fixture_with_scheme(&label, scheme)?;
+    let mut config = std::fs::read_to_string(tree.join("ctx.toml"))?.replace(
+        "person_login = 'example-person'",
+        "person_login = 'example-person'\nagent_logins = ['*-example-agent']",
+    );
+    if !allowed {
+        config = config.replace(
+            "link_prefixes = ['https://github.com/']",
+            "link_prefixes = ['https://github.com/another-org/']",
+        );
+    }
+    std::fs::write(
+        tree.join("ctx.toml"),
+        format!("{config}\n[[sources]]\nid = 'mirror'\nkind = 'echo'\nscheme = 'mirror'\n"),
+    )?;
+    std::fs::write(
+        tree.join("decisions/x.md"),
+        format!(
+            "---\ntype: decision\nstatus: closed\n---\n\
+             {scheme}:example-org/widgets#42/review/999\n"
+        ),
+    )?;
+    std::fs::write(
+        tree.join("decisions/not-items.md"),
+        format!(
+            "---\ntype: decision\nstatus: closed\n---\n\
+             {scheme}:example-org/widgets@d56570d\n\
+             mirror:example-org/widgets#42/review/999\n\
+             unregistered:example-org/widgets#42/review/999\n"
+        ),
+    )?;
+    let root = tree.parent().context("fixture root")?;
+    let window = "20261025T140000Z-0000";
+    let dir = root.join("data/windows").join(window);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::json!({
+            "version": 1, "window": window,
+            "generated_at": "2026-10-25T14:00:00Z", "window_end": "2026-10-25T14:00:00Z",
+            "sources": {}, "warnings": [], "exit_status": "ok",
+        })
+        .to_string(),
+    )?;
+    let rows: Vec<_> = configured_context_rows(scheme)
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    std::fs::write(dir.join("records.jsonl"), format!("{}\n", rows.join("\n")))?;
+    std::fs::write(dir.join("rendered.md"), "# context controls\n")?;
+    git(&tree, &["add", "ctx.toml", "decisions"])?;
+    commit(&tree, "configured GitHub context cases")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    Ok((tree, request))
+}
+
+fn clear_context_request(request: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(request) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn configured_context_observation(answer: &Value, request: &std::path::Path) -> Result<Value> {
+    let observation = serde_json::json!({
+        "window": answer.get("window"), "subjects": answer.get("subjects"),
+    });
+    assert!(
+        answer.get("unavailable").is_none(),
+        "context subjects differ: context unavailable: {answer}"
+    );
+    if answer
+        .get("subjects")
+        .and_then(Value::as_array)
+        .is_some_and(|subjects| !subjects.is_empty())
+    {
+        let sent: Value = serde_json::from_str(&std::fs::read_to_string(request)?)?;
+        assert_eq!(
+            sent, observation,
+            "context subjects differ: program request differs from response"
+        );
+    } else {
+        assert!(
+            !request.exists(),
+            "context subjects differ: program ran with no subjects"
+        );
+    }
+    Ok(observation)
+}
+
+fn configured_local_context(
+    tree: &std::path::Path,
+    request: &std::path::Path,
+    args: &[&str],
+) -> Result<Value> {
+    clear_context_request(request)?;
+    let output = support::ctx_local(tree, args)?;
+    assert_eq!(
+        output.exit_code, 0,
+        "context subjects differ: local {args:?}; {}{}",
+        output.stdout, output.stderr
+    );
+    let answer: Value = serde_json::from_str(&output.stdout)?;
+    let answer = answer.get("data").context("local context response")?;
+    configured_context_observation(answer, request)
+}
+
+fn configured_server_context(
+    server: &Server,
+    request: &std::path::Path,
+    query: &str,
+) -> Result<Value> {
+    clear_context_request(request)?;
+    let reply = server.get(
+        server.tailnet_address()?,
+        &format!("/v1/context?{query}"),
+        &[("Tailscale-User-Login", CYCLE)],
+    )?;
+    assert_eq!(
+        reply.status, 200,
+        "context subjects differ: server {query}; {}",
+        reply.body
+    );
+    configured_context_observation(&reply.body, request)
+}
+
+fn configured_context_expected(scheme: &str, allowed: bool, thread: bool) -> Value {
+    let link = "https://github.com/example-org/widgets/issues/42";
+    let mut subjects = vec!["ACME-7", "ACME-8"];
+    if allowed {
+        if thread {
+            subjects.push(link);
+        } else {
+            subjects.insert(0, link);
+        }
+    }
+    let scope = if thread {
+        format!("thread:{scheme}:example-org/widgets#42/review/999")
+    } else {
+        "record:decisions/x.md".to_owned()
+    };
+    serde_json::json!({"window": scope, "subjects": subjects})
+}
+
+#[test]
+fn configured_github_scheme_context_uses_item_links_and_admission_rules() -> Result<()> {
+    use ctx_memory::context_source::scope::github_link;
+
+    for pointer in [
+        "gh-alt:example-org/widgets#42/comment/1",
+        "unregistered:example-org/widgets#42",
+    ] {
+        assert_eq!(
+            github_link(pointer),
+            None,
+            "context subjects differ: public API"
+        );
+    }
+    let mut parity = Vec::new();
+    for allowed in [true, false] {
+        for scheme in ["github", "gh-alt"] {
+            let (tree, request) = configured_context_fixture(scheme, allowed)?;
+            let pointer = format!("{scheme}:example-org/widgets#42/review/999");
+            let local_record = configured_local_context(
+                &tree,
+                &request,
+                &["--json", "context", "--record", "decisions/x.md"],
+            )?;
+            let local_thread = configured_local_context(
+                &tree,
+                &request,
+                &["--json", "context", "--thread", &pointer],
+            )?;
+            let server = Server::start(&tree, &[])?;
+            let server_record =
+                configured_server_context(&server, &request, "record=decisions%2Fx.md")?;
+            let query = format!("thread={scheme}%3Aexample-org%2Fwidgets%2342%2Freview%2F999");
+            let server_thread = configured_server_context(&server, &request, &query)?;
+            let negative = configured_local_context(
+                &tree,
+                &request,
+                &["--json", "context", "--record", "decisions/not-items.md"],
+            )?;
+            let server_negative =
+                configured_server_context(&server, &request, "record=decisions%2Fnot-items.md")?;
+            let actual = serde_json::json!({
+                "local_record": local_record, "local_thread": local_thread,
+                "server_record": server_record, "server_thread": server_thread,
+                "negative": negative, "server_negative": server_negative,
+            });
+            let empty = serde_json::json!({
+                "window": "record:decisions/not-items.md", "subjects": [],
+            });
+            let expected = serde_json::json!({
+                "local_record": configured_context_expected(scheme, allowed, false),
+                "server_record": configured_context_expected(scheme, allowed, false),
+                "local_thread": configured_context_expected(scheme, allowed, true),
+                "server_thread": configured_context_expected(scheme, allowed, true),
+                "negative": empty, "server_negative": empty,
+            });
+            assert_eq!(
+                actual, expected,
+                "context subjects differ: {scheme}; allowed={allowed}"
+            );
+            parity.push(actual.to_string().replace("gh-alt:", "github:"));
+            drop(server);
+            remove_fixture(&tree)?;
+        }
+    }
+    for pair in parity.as_chunks::<2>().0 {
+        assert_eq!(
+            pair.first(),
+            pair.get(1),
+            "context subjects differ: default/custom parity"
+        );
+    }
+    Ok(())
 }

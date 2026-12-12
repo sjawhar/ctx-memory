@@ -1354,6 +1354,10 @@ fn a_record_the_source_sends_twice_is_written_once_and_named_in_the_window() -> 
 
 /// A tree with the echo source and a GitHub source; `person_login` set when `ruled`.
 fn github_tree(root: &Path, ruled: bool) -> Result<PathBuf> {
+    github_tree_with_scheme(root, ruled, "github")
+}
+
+fn github_tree_with_scheme(root: &Path, ruled: bool, scheme: &str) -> Result<PathBuf> {
     let tree = root.join("tree");
     fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
     let rule = if ruled {
@@ -1363,7 +1367,7 @@ fn github_tree(root: &Path, ruled: bool) -> Result<PathBuf> {
     };
     fs::write(
         tree.join("ctx.toml"),
-        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n{rule}"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nscheme = \"{scheme}\"\n{rule}"),
     )
     .with_context(|| format!("writing {}", tree.join("ctx.toml").display()))?;
     Ok(tree)
@@ -1381,7 +1385,9 @@ fn github_window(data: &Path, id: &str, pointers: &[&str]) -> Result<()> {
     )?;
     let mut records = String::new();
     for pointer in pointers {
-        let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
+        let (_, locator) = pointer.split_once(':').context("a source scheme")?;
+        let repository = locator.split(['#', '@']).next().context("a repository")?;
+        let stream = format!("github:{repository}");
         std::fmt::Write::write_fmt(
             &mut records,
             format_args!(
@@ -1448,6 +1454,62 @@ fn watch_waiting_seeds_the_items_the_waiting_windows_name() -> Result<()> {
             "github:example-org/other": [3],
             "github:example-org/tasks": [58],
         }})
+    );
+    Ok(())
+}
+
+#[test]
+fn watch_waiting_seeds_the_items_of_records_under_a_configured_scheme() -> Result<()> {
+    let root = scratch("watch-waiting-configured-scheme")?;
+    let tree = github_tree_with_scheme(&root, true, "gh-alt")?;
+    let state = root.join("state");
+    let data = root.join("data");
+    github_window(
+        &data,
+        "20261025T120000Z-0000",
+        &[
+            "gh-alt:example-org/tasks#58/comment/1",
+            "gh-alt:example-org/tasks#58",
+        ],
+    )?;
+    github_window(
+        &data,
+        "20261025T130000Z-0000",
+        &[
+            "gh-alt:example-org/tasks@d56570d",
+            "gh-alt:example-org/other#3",
+        ],
+    )?;
+    let fetched = command(&tree, &state)?
+        .env("CTX_DATA_DIR", &data)
+        .args([
+            "fetch",
+            "--watch-waiting",
+            "--source",
+            "echo",
+            "--window-end",
+            "2026-10-25T18:00:00Z",
+        ])
+        .output()
+        .context("running configured-scheme waiting seed")?;
+    let watch = fs::read_to_string(data.join("sources/github/watch.json"));
+    remove_scratch(&root)?;
+    let stderr = String::from_utf8_lossy(&fetched.stderr);
+    assert_eq!(fetched.status.code(), Some(0), "not seeded: {fetched:?}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "ctx fetch: watch: seeded 2 item(s) from 2 window(s)"),
+        "not seeded: {fetched:?}"
+    );
+    let watch: Value = serde_json::from_str(&watch.context("not seeded: no watch list")?)?;
+    assert_eq!(
+        watch,
+        serde_json::json!({"version": 1, "items": {
+            "github:example-org/other": [3],
+            "github:example-org/tasks": [58],
+        }}),
+        "not seeded: {fetched:?}"
     );
     Ok(())
 }

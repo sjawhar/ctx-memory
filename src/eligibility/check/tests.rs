@@ -559,3 +559,113 @@ fn raw_team_and_unreviewed_ready_records_fail_without_request_logs() -> Result<(
     }
     Ok(())
 }
+
+fn configured_scheme_rows(scheme: &str) -> Vec<Row> {
+    let mut rows = vec![
+        row(
+            &format!("{scheme}:example-org/tasks#7/comment/12"),
+            "example-reviewer[bot]",
+            "@example-person please look",
+            Reason::Bot,
+        ),
+        row(
+            &format!("{scheme}:example-org/tasks@d56570d"),
+            "example-reviewer[bot]",
+            "@example-person fix",
+            Reason::Commit,
+        ),
+    ];
+    for number in [58, 60] {
+        let mut ready = row(
+            &format!("{scheme}:example-org/tasks#{number}/review-request/1792951800"),
+            "example-implementer[bot]",
+            "Ready for review",
+            Reason::ReviewRequestReady,
+        );
+        ready.record.label = Some("review-request".to_owned());
+        ready.report.label = Some("review-request".to_owned());
+        ready.record.raw = json!({
+            "kind": "ready", "requested": "example-person", "as_code_owner": true,
+            "code_owner_required": true, "head": "d56570d",
+            "review_requests": [{
+                "reviewer": "example-person", "team": false, "as_code_owner": true,
+            }],
+            "reviews": [{
+                "author": "example-reviewer[bot]", "state": "APPROVED", "commit": "d56570d",
+            }],
+        });
+        rows.push(ready);
+    }
+    for row in &mut rows {
+        row.record.stream = "github:example-org/tasks".to_owned();
+    }
+    rows
+}
+
+fn configured_scheme_expectations() -> Expectations {
+    Expectations {
+        ready: vec![
+            "github:example-org/tasks#58".to_owned(),
+            "github:example-org/tasks#59".to_owned(),
+        ],
+        requests: Some(vec![
+            RequestLine {
+                item: "github:example-org/tasks#60".to_owned(),
+                to: RequestTo::Person,
+                verdict: RequestVerdict::Ready,
+                why: Why::Ready,
+                checks: Vec::new(),
+            },
+            RequestLine {
+                item: "github:example-org/tasks#60".to_owned(),
+                to: RequestTo::Person,
+                verdict: RequestVerdict::Waiting,
+                why: Why::Waiting(Wait::UnreviewedHead),
+                checks: Vec::new(),
+            },
+        ]),
+        ..Expectations::default()
+    }
+}
+
+#[test]
+fn rows_under_a_configured_scheme_are_checked_as_their_github_rows() -> Result<()> {
+    let people = people()?;
+    let expectations = configured_scheme_expectations();
+    let default = judge(&configured_scheme_rows("github"), &people, &expectations);
+    let alt = judge(&configured_scheme_rows("gh-alt"), &people, &expectations);
+    let normalize = |report: &super::CheckReport| {
+        report
+            .findings
+            .iter()
+            .map(|finding| {
+                (
+                    finding.check.name(),
+                    finding.text.replace("gh-alt:", "github:"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![
+        (
+            "mentions-kept",
+            "dropped github:example-org/tasks#7/comment/12".to_owned(),
+        ),
+        (
+            "expected-ready",
+            "wrongly dropped github:example-org/tasks#59 (no request logged)".to_owned(),
+        ),
+        (
+            "requests-not-stored",
+            "stored github:example-org/tasks#60/review-request/1792951800 though its request was waiting (unreviewed-head)".to_owned(),
+        ),
+    ];
+    assert!(
+        default.outcome == Outcome::Failed
+            && alt.outcome == Outcome::Failed
+            && normalize(&default) == expected
+            && normalize(&alt) == expected,
+        "findings differ: github={default:?}; gh-alt={alt:?}; expected={expected:?}"
+    );
+    Ok(())
+}
