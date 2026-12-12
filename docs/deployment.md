@@ -479,7 +479,7 @@ After each pending read a cycle or thread round gives to its sessions, the runne
 - `run-cycle: backlog: unknown: <w> listed window(s) hold no new message and <later> later window(s) were not read` when listed windows are empty but later windows wait.
 - `run-cycle: backlog: unknown: the pending answer gives no readable window_end` when the age cannot be read.
 
-The window end is the fetch's start, copied from its manifest. It is a lower bound on when the window was stored, so the age overstates the wait since storage by the fetch's run time. These lines contain window IDs and counts, not message text. Windows mode writes one per cycle and another before a retry; thread mode writes one per round. A replay reads no pending answer and writes no backlog line. A `release` writes one in the operator job's log.
+The window end is the fetch's start, copied from its manifest. It is a lower bound on when the window was stored, so the age overstates the wait since storage by the fetch's run time. These lines contain window IDs and counts, not message text. Windows mode writes one per cycle and another before a retry; thread mode writes one per round. A replay reads no pending answer and writes no backlog line. A `release` writes two in the operator job's log when both reads succeed: one for the initial read and one for the release's own pending read.
 
 A tool call, when it ends, `"type": "tool_call"`:
 
