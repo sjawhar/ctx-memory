@@ -24,15 +24,33 @@ trap 'rm -rf "$tmp"' EXIT
 feed="repos/$repo/issues?state=all&sort=updated&direction=asc&since=$encoded&per_page=100"
 gh api "$feed" > "$tmp/feed"
 jq -r --argjson count "$items" '.[:$count][] | [.number, (if has("pull_request") then "pull" else "issue" end)] | @tsv' "$tmp/feed" > "$tmp/items"
-compared=0 kept=0 whole_count=0 differing=0
+compared=0 kept=0 whole_count=0 differing=0 paged=0
 : > "$tmp/differences"
 compare_listing() {
-    local number=$1 kind=$2 path=$3 pass whole filtered only_whole only_filtered
+    local number=$1 kind=$2 path=$3 pass whole filtered only_whole only_filtered status
     compared=$((compared + 1))
     for pass in 1 2; do
         gh api --paginate "$path" | jq -sc --arg since "$since" '(add // []) | map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/whole"
         whole_count=$((whole_count + 1))
-        gh api "$path&since=$encoded_earlier" | jq -c --arg since "$since" 'map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/filtered"
+        gh api --include "$path&since=$encoded_earlier" > "$tmp/response"
+        status=0
+        awk '
+            BEGIN { headers = 1; paged = 0 }
+            { sub(/\r$/, "") }
+            headers && $0 == "" { headers = 0; next }
+            headers && tolower($0) ~ /^link:/ && tolower($0) ~ /rel="next"/ { paged = 1 }
+            !headers { print }
+            END { if (headers) exit 2; if (paged) exit 3 }
+        ' "$tmp/response" > "$tmp/body" || status=$?
+        if ((status == 3)); then
+            paged=$((paged + 1))
+            break
+        fi
+        if ((status != 0)); then
+            printf 'could not read response headers for %s#%s %s\n' "$repo" "$number" "$kind" >&2
+            return "$status"
+        fi
+        jq -c --arg since "$since" 'map(select(.updated_at >= $since)) | sort_by(.id)' "$tmp/body" > "$tmp/filtered"
         whole=$(cat "$tmp/whole")
         filtered=$(cat "$tmp/filtered")
         if [[ $whole == "$filtered" ]]; then break; fi
@@ -52,7 +70,7 @@ while IFS=$'\t' read -r number kind; do
         compare_listing "$number" review-comments "repos/$repo/pulls/$number/comments?sort=created&direction=asc&per_page=100"
     fi
 done < "$tmp/items"
-printf 'compared %s listings, kept %s comments, read whole %s, differing %s\n' "$compared" "$kept" "$whole_count" "$differing"
+printf 'compared %s listings, kept %s comments, read whole %s, differing %s, paged %s\n' "$compared" "$kept" "$whole_count" "$differing" "$paged"
 cat "$tmp/differences"
 if ((compared == 0 || kept == 0)); then
     printf 'UNKNOWN: compared nothing\n'

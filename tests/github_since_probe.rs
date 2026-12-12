@@ -35,6 +35,14 @@ case "$*" in
   case "$*" in *'&since='*) ;; *'--paginate '*) ;; *) echo "whole read is not paginated: $*" >&2; exit 65 ;; esac ;;
 esac
 case "$*" in
+*'--include '*)
+  printf 'HTTP/2.0 200 OK\r\n'
+  if [ "$mode" = paged ]; then
+    printf 'Link: <https://example.test/?page=2>; rel="next", <https://example.test/?page=3>; rel="last"\r\n'
+  fi
+  printf '\r\n' ;;
+esac
+case "$*" in
 *'issues?'*)
   if [ "$mode" = empty ]; then echo '[]'; elif [ "$mode" = pull ]; then echo '[{"number":1,"pull_request":{}}]'; else echo '[{"number":1}]'; fi ;;
 *'issues/1/comments?'*)
@@ -42,7 +50,7 @@ case "$*" in
   *'since='*)
     count=0; [ ! -f "$here/count" ] || count=$(cat "$here/count")
     count=$((count + 1)); echo "$count" > "$here/count"
-    if [ "$mode" = missing ] || { [ "$mode" = transient ] && [ "$count" -eq 1 ]; }; then echo '[]'; else echo '[{"id":123,"updated_at":"2026-10-27T00:00:00Z"}]'; fi ;;
+    if [ "$mode" = missing ] || [ "$mode" = paged ] || { [ "$mode" = transient ] && [ "$count" -eq 1 ]; }; then echo '[]'; else echo '[{"id":123,"updated_at":"2026-10-27T00:00:00Z"}]'; fi ;;
   *) echo '[{"id":123,"updated_at":"2026-10-27T00:00:00Z"}]' ;;
   esac ;;
 *'pulls/1/comments?'*) echo '[{"id":456,"updated_at":"2026-10-27T00:00:00Z"}]' ;;
@@ -118,6 +126,19 @@ fn a_pull_request_compares_review_comments_too() -> Result<()> {
     assert!(output.status.success(), "{}", text(&output));
     assert!(
         text(&output).contains("compared 2 listings, kept 2 comments, read whole 2, differing 0"),
+        "{}",
+        text(&output)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_paged_since_answer_is_counted_as_fallback_not_a_difference() -> Result<()> {
+    let output = Fake::new("paged")?.run()?;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output)
+            .contains("compared 1 listings, kept 1 comments, read whole 1, differing 0, paged 1"),
         "{}",
         text(&output)
     );
