@@ -6,6 +6,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod backoff;
 mod client_contract;
 mod cursors_and_commits;
 mod fetch_eligibility;

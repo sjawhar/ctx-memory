@@ -1,0 +1,237 @@
+//! The retry wait never holds a run for a spent primary limit or a long pause.
+use super::super::collect::secondary_wait;
+use super::fixtures::*;
+use crate::api::github::Throttled;
+use std::time::Duration;
+
+#[test]
+fn secondary_wait_distinguishes_primary_and_long_limits() {
+    for (retry, remaining, expected) in [
+        (Some(30), Some(4000), Some(30)),
+        (None, Some(4000), Some(60)),
+        (None, Some(0), None),
+        (Some(120), Some(4000), None),
+    ] {
+        assert_eq!(
+            secondary_wait(retry.map(Duration::from_secs), remaining),
+            expected.map(Duration::from_secs)
+        );
+    }
+}
+
+#[test]
+fn a_fact_retry_spends_the_remaining_fact_budget() -> Result<()> {
+    for (budget, expected_calls) in [(1, 1), (2, 2)] {
+        let subject = repo("example-org", "tasks");
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        fake.page(
+            &issues_url(&api_base(), &subject, SINCE),
+            page(vec![issue(1, "2026-10-25T10:00:00Z")]),
+        );
+        fake.page(
+            &issue_comments_url(&api_base(), &subject, 1),
+            page(Vec::new()),
+        );
+        fake.fact_throttles.borrow_mut().push(Throttled {
+            status: 403,
+            retry_after: Some(Duration::ZERO),
+            remaining: Some(4000),
+        });
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+        let mut configured = config(vec![1], 600, 2000);
+        configured.person_login = Some("example-person".into());
+        configured.facts_query_budget = budget;
+        run(&fake, &request, &configured)?;
+        assert_eq!(fake.fact_queries(), expected_calls, "budget {budget}");
+        if budget == 1 {
+            let watch: Value =
+                serde_json::from_slice(&std::fs::read(request.state_dir.join("watch.json"))?)?;
+            assert!(watch
+                .pointer("/items/github:example-org~1tasks")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.contains(&json!(1))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_throttled_page_without_status_is_not_guessed() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    fake.page(
+        &issues_url(&api_base(), &subject, SINCE),
+        Page {
+            kind: PageKind::Throttled,
+            retry_after: Some(Duration::ZERO),
+            rate_remaining: Some(4000),
+            ..Page::default()
+        },
+    );
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
+    let stream = outcome
+        .streams
+        .get(&stream_id(&subject))
+        .context("missing stream")?;
+    assert_eq!(stream.status, StreamStatus::Error);
+    assert!(stream
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("throttled page lacks HTTP status")));
+    Ok(())
+}
+
+#[test]
+fn a_fact_retry_after_a_401_is_charged_before_sending() -> Result<()> {
+    for (budget, expected_calls) in [(1, 1), (2, 2)] {
+        let subject = repo("example-org", "tasks");
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        fake.page(
+            &issues_url(&api_base(), &subject, SINCE),
+            page(vec![issue(1, "2026-10-25T10:00:00Z")]),
+        );
+        fake.page(
+            &issue_comments_url(&api_base(), &subject, 1),
+            page(Vec::new()),
+        );
+        *fake.fact_unauthorized.borrow_mut() = 1;
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+        let mut configured = config(vec![1], 600, 2000);
+        configured.person_login = Some("example-person".into());
+        configured.facts_query_budget = budget;
+        run(&fake, &request, &configured)?;
+        assert_eq!(fake.fact_queries(), expected_calls, "budget {budget}");
+        assert_eq!(
+            fake.tokens_read_at.borrow().len(),
+            usize::from(budget == 2) + 1
+        );
+        if budget == 1 {
+            let watch: Value =
+                serde_json::from_slice(&std::fs::read(request.state_dir.join("watch.json"))?)?;
+            assert!(watch
+                .pointer("/items/github:example-org~1tasks")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.contains(&json!(1))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_prepass_401_retries_without_spending_the_fact_budget() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    quiet(&fake, &subject);
+    fake.changed(&subject, "2026-10-20T00:00:00Z");
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let mut configured = config(vec![1], 600, 2000);
+    configured.person_login = Some("example-person".into());
+    configured.facts_query_budget = 0;
+    let first = run(&fake, &request, &configured)?;
+    *fake.prepass_unauthorized.borrow_mut() = 1;
+    let second = run(&fake, &next_request(&request, &first)?, &configured)?;
+    assert_eq!(fake.asked(), vec![1, 1]);
+    assert_eq!(fake.fact_queries(), 0);
+    assert_eq!(
+        cursor_of(&second, &stream_id(&subject))?.as_deref(),
+        Some(LATER_END)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_token_refresh_does_not_spend_an_unsent_fact_query() -> Result<()> {
+    let first = repo("example-org", "first");
+    let second = repo("example-org", "second");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![first.clone()]), (2, vec![second.clone()])]),
+        token_read_failures: BTreeSet::from([2]),
+        ..FakeGithub::default()
+    };
+    for subject in [&first, &second] {
+        fake.page(
+            &issues_url(&api_base(), subject, SINCE),
+            page(vec![issue(1, "2026-10-25T10:00:00Z")]),
+        );
+        fake.page(
+            &issue_comments_url(&api_base(), subject, 1),
+            page(Vec::new()),
+        );
+    }
+    *fake.fact_unauthorized.borrow_mut() = 1;
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
+    let mut configured = config(vec![1, 2], 600, 2000);
+    configured.person_login = Some("example-person".into());
+    configured.facts_query_budget = 2;
+    run(&fake, &request, &configured)?;
+    assert_eq!(
+        fake.fact_queries(),
+        2,
+        "the second installation's fact query must still be sent"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_primary_limit_on_public_metadata_holds_only_its_installation() -> Result<()> {
+    let first = repo("example-org", "first");
+    let second = repo("example-org", "second");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![first.clone()]), (2, vec![second.clone()])]),
+        ..FakeGithub::default()
+    };
+    for subject in [&first, &second] {
+        quiet(&fake, subject);
+    }
+    fake.public_throttles.borrow_mut().insert(
+        "example-org/public".into(),
+        Throttled {
+            status: 403,
+            retry_after: None,
+            remaining: Some(0),
+        },
+    );
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
+    let mut configured = config(vec![1, 2], 600, 2000);
+    configured.person_login = Some("example-person".into());
+    configured
+        .public_repositories
+        .push(super::super::public::Named::parse("example-org/public")?);
+    let outcome = run(&fake, &request, &configured)?;
+    assert!(!fake
+        .get_log
+        .borrow()
+        .contains(&issues_url(&api_base(), &first, SINCE)));
+    assert!(fake
+        .get_log
+        .borrow()
+        .contains(&issues_url(&api_base(), &second, SINCE)));
+    assert_eq!(
+        cursor_of(&outcome, &stream_id(&first))?.as_deref(),
+        Some(CURSOR)
+    );
+    assert_eq!(
+        cursor_of(&outcome, &stream_id(&second))?.as_deref(),
+        Some(WINDOW_END)
+    );
+    Ok(())
+}

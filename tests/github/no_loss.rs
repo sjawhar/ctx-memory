@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::fixtures::scratch;
-use super::stand::{Stand, StandRepo};
+use super::stand::{Arrival, Stand, StandRepo};
 
 static NEXT_SCENARIO: AtomicUsize = AtomicUsize::new(0);
 
@@ -279,8 +279,8 @@ fn check_rendezvous(echo: &Path, github: &Path, timed_out: &Path) -> Result<()> 
     Ok(())
 }
 
-type Versions = BTreeMap<String, (String, String)>;
-type Snapshots = Vec<(Versions, Versions)>;
+pub(super) type Versions = BTreeMap<String, (String, String)>;
+pub(super) type Snapshots = Vec<(Versions, Versions)>;
 
 fn versions(stand: &Stand) -> Versions {
     let mut versions = BTreeMap::new();
@@ -356,13 +356,13 @@ fn scenario_command(
     Ok(cmd)
 }
 
-fn run_configured(
+pub(super) fn run_configured(
     mut stand: Stand,
     ends: &[&str],
     settings: &str,
     per_run: &[&str],
     rendezvous: bool,
-) -> Result<(Observed, usize, Snapshots, Vec<Vec<String>>)> {
+) -> Result<(Observed, usize, Snapshots, Vec<Vec<Arrival>>)> {
     let root = scratch(&format!(
         "no-loss-{}",
         NEXT_SCENARIO.fetch_add(1, Ordering::Relaxed)
@@ -433,7 +433,7 @@ fn run_configured(
             .arrivals
             .iter()
             .skip(start)
-            .map(|arrival| arrival.target.clone())
+            .cloned()
             .collect();
         requests.push(targets);
         snapshots.push((before, after));
@@ -685,9 +685,9 @@ fn the_reader_matches_the_golden_windows() -> Result<()> {
     );
     let second_requests = requests.get(1).context("missing second run's requests")?;
     assert!(
-        !second_requests
-            .iter()
-            .any(|target| target.starts_with("/repos/example-org/epsilon/issues?")),
+        !second_requests.iter().any(|arrival| arrival
+            .target
+            .starts_with("/repos/example-org/epsilon/issues?")),
         "push-only epsilon was read: {second_requests:?}"
     );
     assert!(

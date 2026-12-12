@@ -45,7 +45,7 @@ use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
-use collect::{collect_repo, Collected, Governor, Reader, Stop};
+use collect::{collect_repo, held_after_limit, Collected, Governor, Reader, Stop};
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
@@ -416,6 +416,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
     excluded: &Excluded,
     public: &[public::Named],
     api: &C,
+    governor: &mut Governor,
 ) -> Result<Listed> {
     let mut listed = Listed {
         repos: Vec::new(),
@@ -426,8 +427,8 @@ fn list_repositories<C: GithubApi + ?Sized>(
     };
     let mut unidentified = Vec::new();
     for &installation in installations {
-        let listing = api
-            .repositories(installation)
+        let listing = Reader::new(api, installation, governor)
+            .repositories()
             .with_context(|| format!("listing repositories for installation {installation}"))?;
         // GitHub refused to say what this installation covers, so none of its streams are known
         // this run. Their stored cursors stand untouched and the next fetch asks again.
@@ -467,7 +468,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
     }
     if let Some(&first) = installations.first() {
         for named in public {
-            match public::resolve(first, named, &listed, api)? {
+            match public::resolve(first, named, &listed, api, governor)? {
                 public::Public::Listed(..) | public::Public::Withheld => {}
                 public::Public::Read(repo) if excluded.ids.contains(&repo.id) => {
                     withhold(&mut listed, excluded, &repo);
@@ -574,13 +575,20 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     api: &C,
     out: &mut Out<'_>,
 ) -> Result<()> {
+    let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     let Listed {
         repos,
         withheld,
         any_throttled,
         warnings: listing_warnings,
         unread: listing_unread,
-    } = list_repositories(installations, excluded, &config.public_repositories, api)?;
+    } = list_repositories(
+        installations,
+        excluded,
+        &config.public_repositories,
+        api,
+        &mut governor,
+    )?;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
     emit_fetch_hello(request, &streams, out.sink)?;
     warn(out.sink, listing_warnings)?;
@@ -588,12 +596,9 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     let (mut state, warnings) = State::load(&request.state_dir)?;
     warn(out.sink, warnings)?;
     let rule = config.rule()?;
-    let asked = if rule.is_some() {
-        Asked::ItemsOnly
-    } else {
-        Asked::All
-    };
-    let unchanged = unchanged_repositories(&repos, request, &state, api, out.sink, asked)?;
+    let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
+    let unchanged =
+        unchanged_repositories(&repos, request, &state, api, out.sink, asked, &mut governor)?;
     if rule.is_some() {
         for gap in listing_unread {
             (out.log)(Event::FactsUnread(gap));
@@ -601,7 +606,6 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     }
     let exclusion = Exclusion::from_parts(&request.exclude, rule.as_ref().map(|_| "github:*@*"))?;
     let mut facts = facts_run(rule.as_ref(), request, out)?;
-    let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every repository in turn rather than the same ones first on every run. A
     // repository its installation's rate floor or GitHub's throttle held does not move that
@@ -620,9 +624,27 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     for (installation, repo) in repos.iter().cycle().skip(start).take(repos.len()) {
         let stream = stream_id(repo);
         let mut reader = Reader::new(api, *installation, &mut governor);
+        if reader.globally_stopped() {
+            state.unsettle(&stream);
+            super::emit_stream(
+                &stream,
+                held_after_limit(repo, request).map(|collected| reported(collected, out.log)),
+                out.sink,
+            )?;
+            continue;
+        }
         if let Some(head) = unchanged.get(&stream) {
             let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
-            state.settle(&stream, &collected.cursor);
+            let collected = if reader.globally_stopped() {
+                held_after_limit(repo, request)?
+            } else {
+                collected
+            };
+            if collected.stop.is_some() {
+                state.unsettle(&stream);
+            } else {
+                state.settle(&stream, &collected.cursor);
+            }
             super::emit_stream(&stream, Ok(reported(collected, out.log)), out.sink)?;
             continue;
         }
@@ -634,22 +656,18 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         };
         let collected =
             fresh.and_then(|()| collect_repo(repo, request, &exclusion, &mut facts, &mut reader));
-        match &collected {
-            Ok(collected)
-                if collected.stop.is_none()
-                    && collected.held == 0
-                    && !matches!(facts, Facts::Held) =>
-            {
-                state.settle(&stream, &collected.cursor);
-            }
-            Ok(collected) => {
-                if collected.stop.is_some_and(Stop::spent_the_budget) && first_stopped.is_none() {
-                    first_stopped = Some(stream.clone());
-                }
-                state.unsettle(&stream);
-            }
-            Err(_) => state.unsettle(&stream),
-        }
+        let collected = if reader.globally_stopped() {
+            held_after_limit(repo, request)
+        } else {
+            collected
+        };
+        mark_stream_state(
+            &mut state,
+            &stream,
+            &collected,
+            matches!(facts, Facts::Held),
+            &mut first_stopped,
+        );
         super::emit_stream(
             &stream,
             collected.map(|collected| reported(collected, out.log)),
@@ -657,22 +675,55 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         )?;
     }
     state.first = first_stopped.or(unplanned);
-    // A repository the deployment excludes by id keeps no state, whichever installations answered.
-    for stream in &withheld {
+    finish_source_run(
+        state,
+        &withheld,
+        &streams,
+        any_throttled,
+        facts,
+        &request.state_dir,
+    )
+}
+
+fn finish_source_run(
+    mut state: State,
+    withheld: &BTreeSet<String>,
+    streams: &[String],
+    any_throttled: bool,
+    facts: Facts<'_>,
+    state_dir: &std::path::Path,
+) -> Result<()> {
+    for stream in withheld {
         state.unsettle(stream);
     }
     if !any_throttled {
-        // Every installation answered, so a stream that is missing from this run is a
-        // repository the app no longer reads.
-        state.retain(&streams);
+        state.retain(streams);
     }
     if let Facts::Read(facts) = facts {
-        facts.finish(
-            (!any_throttled).then_some(streams.as_slice()),
-            &request.state_dir,
-        )?;
+        facts.finish((!any_throttled).then_some(streams), state_dir)?;
     }
-    state.save(&request.state_dir)
+    state.save(state_dir)
+}
+
+fn mark_stream_state(
+    state: &mut State,
+    stream: &str,
+    collected: &Result<Collected>,
+    facts_held: bool,
+    first_stopped: &mut Option<String>,
+) {
+    match collected {
+        Ok(collected) if collected.stop.is_none() && collected.held == 0 && !facts_held => {
+            state.settle(stream, &collected.cursor);
+        }
+        Ok(collected) => {
+            if collected.stop.is_some_and(Stop::spent_the_budget) && first_stopped.is_none() {
+                *first_stopped = Some(stream.to_owned());
+            }
+            state.unsettle(stream);
+        }
+        Err(_) => state.unsettle(stream),
+    }
 }
 
 /// What a stream's reads return to the source, each pending review request they found and
@@ -768,6 +819,7 @@ fn unchanged_repositories<C: GithubApi + ?Sized>(
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
     asked: Asked,
+    governor: &mut Governor,
 ) -> Result<BTreeMap<String, Option<String>>> {
     let mut candidates: BTreeMap<u64, Vec<(&Repo, Position)>> = BTreeMap::new();
     for (installation, repo) in repos {
@@ -791,7 +843,8 @@ fn unchanged_repositories<C: GithubApi + ?Sized>(
     for (installation, listed) in candidates {
         for batch in listed.chunks(ACTIVITY_BATCH) {
             let batch_repos: Vec<&Repo> = batch.iter().map(|(repo, _)| *repo).collect();
-            match newest_changes(api, installation, &batch_repos, asked) {
+            let mut reader = Reader::new(api, installation, governor);
+            match newest_changes(&mut reader, &batch_repos, asked) {
                 Ok(activity) => {
                     for ((repo, position), activity) in batch.iter().zip(activity) {
                         let quiet = activity.newest.is_none_or(|time| time < position.stored);
@@ -825,8 +878,7 @@ struct Activity {
 
 /// Asks GitHub when each of `repos` last changed, in their order.
 fn newest_changes<C: GithubApi + ?Sized>(
-    api: &C,
-    installation: u64,
+    reader: &mut Reader<'_, C>,
     repos: &[&Repo],
     asked: Asked,
 ) -> Result<Vec<Activity>> {
@@ -847,10 +899,7 @@ fn newest_changes<C: GithubApi + ?Sized>(
         parameters.join(", "),
         fields.join(" ")
     );
-    let answer = api.graphql(
-        installation,
-        &json!({ "query": query, "variables": variables }),
-    )?;
+    let answer = reader.graphql(&json!({ "query": query, "variables": variables }))?;
     if let Some(errors) = answer
         .get("errors")
         .and_then(Value::as_array)

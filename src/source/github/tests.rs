@@ -1,5 +1,6 @@
 //! Unit tests for the GitHub source.
 
+mod backoff;
 mod collect;
 mod cursor_state;
 mod excluded;

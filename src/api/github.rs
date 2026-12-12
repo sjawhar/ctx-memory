@@ -343,7 +343,11 @@ impl TokenRequest {
 /// It travels as context on the error, so a caller that can come back later tells a refusal of
 /// its pace from a refusal of the request itself.
 #[derive(Debug)]
-pub struct Throttled;
+pub struct Throttled {
+    pub status: u16,
+    pub retry_after: Option<Duration>,
+    pub remaining: Option<u32>,
+}
 
 impl std::fmt::Display for Throttled {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -505,18 +509,22 @@ impl App {
             let refusal = anyhow!(
                 "minting a token for installation {installation} failed: {status} {detail}"
             );
-            return Err(if throttled(status, &headers) {
-                refusal.context(Throttled)
-            } else if status == StatusCode::UNPROCESSABLE_ENTITY
-                && request
-                    .permissions
-                    .keys()
-                    .any(|name| READINESS_PERMISSIONS.contains(&name.as_str()))
-            {
-                refusal.context(OptionalPermissionsRefused)
-            } else {
-                refusal
-            });
+            return Err(
+                if throttled(status, &headers)
+                    || (status == StatusCode::FORBIDDEN && detail.contains("secondary rate limit"))
+                {
+                    refusal.context(throttle_details(status, &headers))
+                } else if status == StatusCode::UNPROCESSABLE_ENTITY
+                    && request
+                        .permissions
+                        .keys()
+                        .any(|name| READINESS_PERMISSIONS.contains(&name.as_str()))
+                {
+                    refusal.context(OptionalPermissionsRefused)
+                } else {
+                    refusal
+                },
+            );
         }
         // The answer holds the token, so its refusal is built without serde's message.
         let text = response
@@ -612,6 +620,9 @@ pub struct Page {
     pub items: Vec<Value>,
     /// `X-RateLimit-Remaining`, so a caller stops before the shared quota runs out.
     pub rate_remaining: Option<u32>,
+    /// The HTTP status and requested wait when GitHub limits the request.
+    pub status: Option<u16>,
+    pub retry_after: Option<Duration>,
     /// `X-RateLimit-Resource`: the limit `rate_remaining` counts, such as `core` for REST.
     pub rate_resource: Option<String>,
     /// The `rel="next"` URL from the `Link` header, when the listing has more pages.
@@ -818,9 +829,8 @@ impl GithubClient {
     /// Sends one request with `token`, the installation's, by `send`. When GitHub refuses a token
     /// from the token secret with `401` ([`Unauthorized`]), it reads the secret again, puts the
     /// installation's newest token in `token`, and sends the request once more with it, whose
-    /// answer stands. The repository listing and the GraphQL pre-pass, which the request budget
-    /// does not cover, send this way; a page read leaves the second try to its caller
-    /// ([`GithubClient::get_page`]).
+    /// answer stands. Installation and public-repository discovery send this way; repository
+    /// pages and GraphQL queries leave any second try to their budget-aware caller.
     ///
     /// # Errors
     ///
@@ -850,8 +860,7 @@ impl GithubClient {
     /// read for an earlier installation of a long run is not the one this installation reads
     /// with.
     ///
-    /// `None` means GitHub refused the discovery to protect a rate limit, in the mint or in the
-    /// listing: the installation is read by a later fetch, and nothing about it is known yet.
+    /// A rate refusal returns [`Throttled`], including its status and retry information.
     ///
     /// # Errors
     ///
@@ -859,11 +868,7 @@ impl GithubClient {
     /// for any other reason.
     pub fn repositories(&self, installation: u64) -> Result<Option<Listing>> {
         self.read_tokens_again()?;
-        let mut token = match self.token(installation) {
-            Ok(token) => token,
-            Err(error) if error.downcast_ref::<Throttled>().is_some() => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        let mut token = self.token(installation)?;
         let mut listing = Listing::default();
         let mut url = Some(format!("{}/installation/repositories?per_page=100", base()));
         while let Some(current) = url {
@@ -875,13 +880,21 @@ impl GithubClient {
                 });
                 match listed {
                     Ok(reply) => break reply,
-                    Err(error) if cut_short_throttle(&error).is_some() => return Ok(None),
-                    Err(error) => retry_after(error, attempt)?,
+                    Err(error) => {
+                        if let Some((status, headers)) = cut_short_throttle(&error) {
+                            let refusal = throttle_details(status, &headers);
+                            return Err(anyhow::Error::new(refusal));
+                        }
+                        retry_after(error, attempt)?;
+                    }
                 }
                 attempt += 1;
             };
-            if throttled(status, &headers) {
-                return Ok(None);
+            if throttled(status, &headers)
+                || (status == StatusCode::FORBIDDEN && secondary_message(&body))
+            {
+                let refusal = throttle_details(status, &headers);
+                return Err(anyhow::Error::new(refusal));
             }
             if !status.is_success() {
                 bail!(
@@ -908,28 +921,15 @@ impl GithubClient {
     /// Reads the repository `owner/name` with the installation's token, which reads a public
     /// repository the installation does not cover as any client reads public data.
     ///
-    /// `403` and `404` are a refusal ([`RepositoryRead::Refused`]). A refusal to protect a rate
-    /// limit, in the mint or in the read, and any other status are no verdict
-    /// ([`RepositoryRead::Unanswered`]). A read that gets no answer is sent again, as the
-    /// listing is ([`retry_after`]).
+    /// `403` and `404` are a refusal ([`RepositoryRead::Refused`]). A rate refusal returns
+    /// [`Throttled`]; other unsuccessful statuses give [`RepositoryRead::Unanswered`].
     ///
     /// # Errors
     ///
     /// Returns an error when the token cannot be minted or read, the read gets no answer in its
     /// tries, or GitHub answers the repository without its id, name or `private`.
     pub fn repository(&self, installation: u64, owner: &str, name: &str) -> Result<RepositoryRead> {
-        let throttled_read = || {
-            RepositoryRead::Unanswered(
-                "GitHub refused the read to protect its rate limit".to_owned(),
-            )
-        };
-        let mut token = match self.token(installation) {
-            Ok(token) => token,
-            Err(error) if error.downcast_ref::<Throttled>().is_some() => {
-                return Ok(throttled_read())
-            }
-            Err(error) => return Err(error),
-        };
+        let mut token = self.token(installation)?;
         let url = format!("{}/repos/{owner}/{name}", base());
         let mut attempt = 1;
         let (status, headers, body) = loop {
@@ -938,13 +938,21 @@ impl GithubClient {
             });
             match read {
                 Ok(reply) => break reply,
-                Err(error) if cut_short_throttle(&error).is_some() => return Ok(throttled_read()),
-                Err(error) => retry_after(error, attempt)?,
+                Err(error) => {
+                    if let Some((status, headers)) = cut_short_throttle(&error) {
+                        let refusal = throttle_details(status, &headers);
+                        return Err(anyhow::Error::new(refusal));
+                    }
+                    retry_after(error, attempt)?;
+                }
             }
             attempt += 1;
         };
-        if throttled(status, &headers) {
-            return Ok(throttled_read());
+        if throttled(status, &headers)
+            || (status == StatusCode::FORBIDDEN && secondary_message(&body))
+        {
+            let refusal = throttle_details(status, &headers);
+            return Err(anyhow::Error::new(refusal));
         }
         if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
             return Ok(RepositoryRead::Refused(status));
@@ -1002,12 +1010,14 @@ impl GithubClient {
             Ok(reply) => reply,
             Err(error) => {
                 // A throttle whose body GitHub cut short is still a throttle.
-                let Some(headers) = cut_short_throttle(&error) else {
+                let Some((status, headers)) = cut_short_throttle(&error) else {
                     return Err(error);
                 };
                 return Ok(Page {
                     rate_remaining: rate_remaining(&headers),
                     rate_resource: header_value(&headers, "x-ratelimit-resource"),
+                    status: Some(status.as_u16()),
+                    retry_after: retry_after_header(&headers),
                     kind: PageKind::Throttled,
                     ..Page::default()
                 });
@@ -1016,6 +1026,8 @@ impl GithubClient {
         let rated = Page {
             rate_remaining: rate_remaining(&headers),
             rate_resource: header_value(&headers, "x-ratelimit-resource"),
+            status: Some(status.as_u16()),
+            retry_after: retry_after_header(&headers),
             ..Page::default()
         };
         if status == StatusCode::CONFLICT {
@@ -1023,7 +1035,9 @@ impl GithubClient {
             // is empty and the stream stays healthy.
             return Ok(rated);
         }
-        if throttled(status, &headers) {
+        if throttled(status, &headers)
+            || (status == StatusCode::FORBIDDEN && secondary_message(&body))
+        {
             // GitHub is protecting a rate limit, so the listing is unfinished rather than
             // broken.
             return Ok(Page {
@@ -1070,15 +1084,74 @@ impl GithubClient {
     /// Returns an error when the token cannot be minted or read, the request fails, or GitHub
     /// answers with a status other than `200`.
     pub fn graphql(&self, installation: u64, request: &Value) -> Result<Value> {
-        let mut token = self.token(installation)?;
+        let token = self.token(installation)?;
         let url = format!("{}/graphql", base());
-        let (status, _, body) = self.send_with_token(installation, &mut token, |token| {
-            client::post_json(&url, token, request)
-        })?;
-        if !status.is_success() {
-            bail!("GitHub answered {status} {}, to POST {url}", excerpt(&body));
+        let reply = client::post_json(&url, &token, request);
+        if self.refused_a_secret_token(&reply) {
+            let refusal = match reply {
+                Ok((status, _, body)) => {
+                    anyhow!("GitHub answered {status} {}, to POST {url}", excerpt(&body))
+                }
+                Err(error) => error,
+            };
+            return Err(refusal.context(Unauthorized));
         }
-        Ok(body)
+        let (status, headers, body) = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some((status, headers)) = cut_short_throttle(&error) {
+                    return Err(error.context(throttle_details(status, &headers)));
+                }
+                return Err(error);
+            }
+        };
+        graphql_answer(status, &headers, body).with_context(|| format!("to POST {url}"))
+    }
+}
+
+fn graphql_answer(status: StatusCode, headers: &HeaderMap, body: Value) -> Result<Value> {
+    let secondary = secondary_message(&body);
+    if status.is_success() && secondary {
+        return Err(anyhow::Error::new(Throttled {
+            status: status.as_u16(),
+            retry_after: None,
+            remaining: None,
+        }));
+    }
+    if secondary || throttled(status, headers) {
+        return Err(anyhow::Error::new(throttle_details(status, headers)));
+    }
+    if !status.is_success() {
+        bail!("GitHub answered {status} {}", excerpt(&body));
+    }
+    Ok(body)
+}
+
+fn secondary_message(body: &Value) -> bool {
+    let limited = |value: &Value| {
+        value
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains("secondary rate limit"))
+    };
+    limited(body)
+        || body
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|errors| errors.iter().any(limited))
+}
+
+fn retry_after_header(headers: &HeaderMap) -> Option<Duration> {
+    header_value(headers, "retry-after")
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_secs)
+}
+
+fn throttle_details(status: StatusCode, headers: &HeaderMap) -> Throttled {
+    Throttled {
+        status: status.as_u16(),
+        retry_after: retry_after_header(headers),
+        remaining: rate_remaining(headers),
     }
 }
 
@@ -1158,11 +1231,11 @@ pub fn retry_after(error: anyhow::Error, attempt: u32) -> Result<()> {
 
 /// The headers of a refusal whose body GitHub cut short, when it refused to protect a rate
 /// limit.
-fn cut_short_throttle(error: &anyhow::Error) -> Option<HeaderMap> {
+fn cut_short_throttle(error: &anyhow::Error) -> Option<(StatusCode, HeaderMap)> {
     error
         .downcast_ref::<CutShort>()
         .filter(|cut| throttled(cut.status, &cut.headers))
-        .map(|cut| cut.headers.clone())
+        .map(|cut| (cut.status, cut.headers.clone()))
 }
 
 /// The request headers every GitHub REST call carries.
@@ -1321,6 +1394,30 @@ mod tests {
             );
         }
         map
+    }
+    #[test]
+    fn a_graphql_200_secondary_limit_is_throttled() {
+        let body =
+            serde_json::json!({"errors":[{"message":"You have exceeded a secondary rate limit."}]});
+        let answer = super::graphql_answer(
+            StatusCode::OK,
+            &headers(&[("retry-after", "30"), ("x-ratelimit-remaining", "0")]),
+            body,
+        );
+        assert!(answer.err().is_some_and(|error| error
+            .downcast_ref::<super::Throttled>()
+            .is_some_and(
+                |throttle| throttle.retry_after.is_none() && throttle.remaining.is_none()
+            )));
+    }
+
+    #[test]
+    fn a_403_secondary_limit_without_retry_header_is_throttled() {
+        let body = serde_json::json!({"message":"You have exceeded a secondary rate limit."});
+        let answer = super::graphql_answer(StatusCode::FORBIDDEN, &HeaderMap::new(), body);
+        assert!(answer
+            .err()
+            .is_some_and(|error| error.downcast_ref::<super::Throttled>().is_some()));
     }
 
     #[test]

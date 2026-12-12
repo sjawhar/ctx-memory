@@ -81,7 +81,7 @@ pub(super) struct FactsBudget(pub(super) u32);
 
 impl FactsBudget {
     /// Spends one query, or answers `false` when none is left.
-    fn spend(&mut self) -> bool {
+    pub(super) fn spend(&mut self) -> bool {
         let left = self.0 > 0;
         self.0 = self.0.saturating_sub(1);
         left
@@ -151,8 +151,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             continue;
         }
         let Ok(mut items) = reader
-            .api
-            .graphql(reader.installation, &items_query(repo, chunk))
+            .graphql_fact(&items_query(repo, chunk), &mut facts.budget)
             .and_then(|answer| parse_items(&answer, chunk))
         else {
             for number in chunk {
@@ -227,7 +226,7 @@ const MERGE_STATE_PAUSE: Duration = Duration::from_secs(3);
 /// usually answers; one that still does not leaves the request's facts incomplete. The second
 /// read costs one fact query, and is skipped when the budget cannot pay for it.
 fn reread_uncomputed_merge_states<C: GithubApi + ?Sized>(
-    reader: &Reader<'_, C>,
+    reader: &mut Reader<'_, C>,
     repo: &Repo,
     asks_merge: &BTreeSet<u64>,
     heads: &mut BTreeMap<u64, HeadFacts>,
@@ -534,15 +533,14 @@ const MERGE_BLOCKING_RULES: [&str; 3] = ["update", "required_signatures", "merge
 /// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer;
 /// for those in `asks_merge`, with whether GitHub would merge the change now.
 fn read_heads<C: GithubApi + ?Sized>(
-    reader: &Reader<'_, C>,
+    reader: &mut Reader<'_, C>,
     repo: &Repo,
     numbers: &[u64],
     asks_merge: &BTreeSet<u64>,
     budget: &mut FactsBudget,
 ) -> Option<BTreeMap<u64, HeadFacts>> {
     let mut answer = reader
-        .api
-        .graphql(reader.installation, &heads_query(repo, numbers, asks_merge))
+        .graphql_fact(&heads_query(repo, numbers, asks_merge), budget)
         .ok()?;
     let mut unread = BTreeMap::new();
     for (index, number) in numbers.iter().enumerate() {
@@ -569,7 +567,7 @@ fn read_heads<C: GithubApi + ?Sized>(
 
 fn read_contexts<C: GithubApi + ?Sized>(
     node: &mut Value,
-    reader: &Reader<'_, C>,
+    reader: &mut Reader<'_, C>,
     repo: &Repo,
     number: u64,
     budget: &mut FactsBudget,
@@ -595,8 +593,7 @@ fn read_contexts<C: GithubApi + ?Sized>(
             return Err(Wait::GraphqlBudget);
         }
         let page = reader
-            .api
-            .graphql(reader.installation, &contexts_query(repo, number, &cursor))
+            .graphql_fact(&contexts_query(repo, number, &cursor), budget)
             .map_err(|_| Wait::IncompleteFacts)?;
         append_contexts(node, &page).map_err(|_| Wait::IncompleteFacts)?;
     }

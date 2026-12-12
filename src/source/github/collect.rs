@@ -3,18 +3,21 @@
 use std::borrow::Borrow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::api::github::{api_base, retry_after, Page, PageKind, Repo, Unauthorized};
+use crate::api::github::{
+    api_base, retry_after, Listing, Page, PageKind, Repo, RepositoryRead, Throttled, Unauthorized,
+};
 use crate::exclude::Exclusion;
 use crate::record::Record;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::events::{RequestLine, Unread};
-use super::facts::{follow_items, merge_facts, Facts};
+use super::facts::{follow_items, merge_facts, Facts, FactsBudget};
 use super::pulls::Wait;
 use super::records::{
     comment_built, comment_time, commit_built, commit_time, commits_url, compare_url, head_url,
@@ -196,6 +199,20 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         window_end,
     );
     Ok(collected.finish(held_cursor.as_deref(), ruled, &stream))
+}
+
+/// Holds an unfinished stream after the run has stopped all GitHub reads. No partial records
+/// escape: in particular an item whose facts were not read must not be stored without them.
+pub(super) fn held_after_limit(repo: &Repo, request: &FetchRequest) -> Result<Collected> {
+    let stream = stream_id(repo);
+    let cursor = request.cursors.get(&stream).map(String::as_str);
+    let position = Position::read(cursor, request.window_end, request.backfill_hours)?;
+    let mut collected = Collected::new(given_cursor(cursor, &position));
+    collected.stop = Some(Stop::Throttled);
+    collected
+        .warnings
+        .push(Stop::Throttled.warning(&stream, None));
+    Ok(collected)
 }
 
 /// Ends a stream once its commits are read, or the run stopped in them.
@@ -744,6 +761,113 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         }
     }
 
+    pub(super) fn globally_stopped(&self) -> bool {
+        self.governor.limited == Limited::Stopped
+    }
+
+    /// Discovery is outside the REST budget, but shares the run-wide secondary-limit state.
+    fn discovery<T>(&mut self, mut call: impl FnMut(&C, u64) -> Result<T>) -> Result<Option<T>> {
+        let mut retried = false;
+        loop {
+            if self.globally_stopped() {
+                return Ok(None);
+            }
+            match call(self.api, self.installation) {
+                Ok(value) => return Ok(Some(value)),
+                Err(error) => {
+                    let Some(refusal) = error.downcast_ref::<Throttled>() else {
+                        return Err(error);
+                    };
+                    if refusal.remaining == Some(0) {
+                        self.governor.observe(
+                            self.installation,
+                            &Page {
+                                rate_remaining: refusal.remaining,
+                                ..Page::default()
+                            },
+                        );
+                    }
+                    if !self.governor.pause(refusal, retried) {
+                        return Ok(None);
+                    }
+                    retried = true;
+                }
+            }
+        }
+    }
+
+    pub(super) fn repositories(&mut self) -> Result<Option<Listing>> {
+        Ok(self.discovery(GithubApi::repositories)?.flatten())
+    }
+
+    pub(super) fn repository(&mut self, owner: &str, name: &str) -> Result<RepositoryRead> {
+        Ok(self
+            .discovery(|api, installation| api.repository(installation, owner, name))?
+            .unwrap_or_else(|| {
+                RepositoryRead::Unanswered(
+                    "GitHub refused the read to protect its rate limit".to_owned(),
+                )
+            }))
+    }
+
+    /// Sends a pre-pass query under the run's shared secondary-limit state.
+    pub(super) fn graphql(&mut self, request: &Value) -> Result<Value> {
+        self.graphql_retry(request, None)
+    }
+
+    /// A fact query was already charged; a retry spends one more fact query before sending.
+    pub(super) fn graphql_fact(
+        &mut self,
+        request: &Value,
+        budget: &mut FactsBudget,
+    ) -> Result<Value> {
+        self.graphql_retry(request, Some(budget))
+    }
+
+    fn graphql_retry(
+        &mut self,
+        request: &Value,
+        mut budget: Option<&mut FactsBudget>,
+    ) -> Result<Value> {
+        let mut retried = false;
+        let mut read_again = false;
+        loop {
+            if self.governor.limited == Limited::Stopped {
+                bail!("GitHub reads stopped after a secondary rate limit");
+            }
+            match self.api.graphql(self.installation, request) {
+                Ok(answer) => return Ok(answer),
+                Err(error) if error.downcast_ref::<Unauthorized>().is_some() => {
+                    if read_again {
+                        return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
+                    }
+                    if budget.as_ref().is_some_and(|budget| budget.0 == 0) {
+                        return Err(error.context("the GraphQL fact budget ran out"));
+                    }
+                    self.api
+                        .read_tokens_again()
+                        .with_context(|| format!("{error:#}"))?;
+                    if !budget.as_deref_mut().is_none_or(FactsBudget::spend) {
+                        return Err(error.context("the GraphQL fact budget ran out"));
+                    }
+                    read_again = true;
+                }
+                Err(error) => {
+                    let Some(refusal) = error.downcast_ref::<Throttled>() else {
+                        return Err(error);
+                    };
+                    if !self.governor.pause(refusal, retried) {
+                        return Err(error);
+                    }
+                    if !budget.as_deref_mut().is_none_or(FactsBudget::spend) {
+                        return Err(error.context("the GraphQL fact budget ran out"));
+                    }
+                    retried = true;
+                }
+            }
+        }
+    }
+
     fn drain(
         &mut self,
         first: String,
@@ -895,10 +1019,23 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         }
         let mut attempt = 1;
         let mut read_again = false;
+        let mut retried = false;
         let page = loop {
             self.governor.charge();
-            match self.api.get(self.installation, url) {
-                Ok(page) => break page,
+            let page = match self.api.get(self.installation, url) {
+                Ok(page) => page,
+                Err(error) if error.downcast_ref::<Throttled>().is_some() => {
+                    let Some(throttle) = error.downcast_ref::<Throttled>() else {
+                        return Err(error);
+                    };
+                    Page {
+                        kind: PageKind::Throttled,
+                        status: Some(throttle.status),
+                        retry_after: throttle.retry_after,
+                        rate_remaining: throttle.remaining,
+                        ..Page::default()
+                    }
+                }
                 Err(error) if self.governor.budget == 0 => return Err(error),
                 Err(error) if !read_again && error.downcast_ref::<Unauthorized>().is_some() => {
                     self.api
@@ -908,15 +1045,31 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     continue;
                 }
                 Err(error) if read_again && error.downcast_ref::<Unauthorized>().is_some() => {
-                    return Err(error.context(
-                        "GitHub refused the newest token too, after the token secret was read again",
-                    ));
+                    return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
                 }
-                Err(error) => retry_after(error, attempt)?,
+                Err(error) => {
+                    retry_after(error, attempt)?;
+                    attempt += 1;
+                    continue;
+                }
+            };
+            self.governor.observe(self.installation, &page);
+            if page.kind != PageKind::Throttled {
+                break page;
             }
-            attempt += 1;
+            let refusal = Throttled {
+                status: page.status.context("throttled page lacks HTTP status")?,
+                retry_after: page.retry_after,
+                remaining: page.rate_remaining,
+            };
+            if !self.governor.pause(&refusal, retried) {
+                return Ok(Err(Stop::Throttled));
+            }
+            if self.governor.budget == 0 {
+                return Ok(Err(Stop::Budget));
+            }
+            retried = true;
         };
-        self.governor.observe(self.installation, &page);
         match page.kind {
             // GitHub refused the pace, so the rest of this listing waits for the next fetch.
             PageKind::Throttled => Ok(Err(Stop::Throttled)),
@@ -1213,6 +1366,28 @@ impl Stop {
 /// carries no `X-RateLimit-Resource`.
 const REST_RESOURCE: &str = "core";
 
+pub(super) const SECONDARY_WAIT: Duration = Duration::from_secs(60);
+pub(super) const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// The wait for a secondary limit, unless it is a spent primary limit or too long for a run.
+pub(super) fn secondary_wait(
+    retry_after: Option<Duration>,
+    remaining: Option<u32>,
+) -> Option<Duration> {
+    if remaining == Some(0) {
+        return None;
+    }
+    let wait = retry_after.unwrap_or(SECONDARY_WAIT);
+    (wait <= MAX_WAIT).then_some(wait)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Limited {
+    None,
+    Paused,
+    Stopped,
+}
+
 /// Tracks the run's request budget and the remaining rate limit GitHub reports for each
 /// installation and resource.
 ///
@@ -1232,6 +1407,7 @@ pub(super) struct Governor {
     budget: u32,
     floor: u32,
     remaining: BTreeMap<u64, BTreeMap<String, u32>>,
+    limited: Limited,
 }
 
 impl Governor {
@@ -1240,11 +1416,15 @@ impl Governor {
             budget,
             floor,
             remaining: BTreeMap::new(),
+            limited: Limited::None,
         }
     }
 
     /// Why the next REST request for `installation` must not be sent, or `None` when it may.
     fn blocked(&self, installation: u64) -> Option<Stop> {
+        if self.limited == Limited::Stopped {
+            return Some(Stop::Throttled);
+        }
         if self.budget == 0 {
             return Some(Stop::Budget);
         }
@@ -1256,6 +1436,38 @@ impl Governor {
             Some(remaining) if *remaining < self.floor => Some(Stop::RateLimit),
             _ => None,
         }
+    }
+
+    /// Handles a rate refusal; returns true only when the refused request may be retried.
+    fn pause(&mut self, refusal: &Throttled, retried: bool) -> bool {
+        if refusal.remaining == Some(0) && !retried {
+            return false;
+        }
+        let wait = secondary_wait(refusal.retry_after, refusal.remaining);
+        let retry = refusal.retry_after.map_or_else(
+            || "none".to_owned(),
+            |value| format!("{} s", value.as_secs()),
+        );
+        if self.limited == Limited::None {
+            if let Some(wait) = wait {
+                let until = chrono::Utc::now()
+                    + chrono::TimeDelta::seconds(i64::try_from(wait.as_secs()).unwrap_or(60));
+                eprintln!("github: GitHub limited the request rate ({}, retry-after {}); the source waits until {}Z and sends the request once more", refusal.status, retry, until.format("%H:%M:%S"));
+                self.limited = Limited::Paused;
+                std::thread::sleep(wait);
+                return true;
+            }
+        }
+        if self.limited != Limited::Stopped {
+            let why = if wait.is_none() && refusal.remaining != Some(0) {
+                "over the 60 s a run waits"
+            } else {
+                "again"
+            };
+            eprintln!("github: GitHub limited the request rate {why} ({}, retry-after {}); the run sends no more GitHub requests, and each stream it did not finish holds its cursor", refusal.status, retry);
+            self.limited = Limited::Stopped;
+        }
+        false
     }
 
     /// Charges one request against the budget.

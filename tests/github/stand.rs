@@ -44,6 +44,7 @@ pub(super) struct Throttle {
     pub(super) retry_after: Option<u64>,
     pub(super) remaining: u32,
 }
+#[derive(Clone, Debug)]
 pub(super) struct Arrival {
     pub(super) target: String,
     pub(super) at: Instant,
