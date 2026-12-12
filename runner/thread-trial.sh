@@ -452,7 +452,75 @@ if [ -n "$c3" ]; then
     w_summary="$(jq -nc --argjson exit "$w_exit" --argjson cycles "$cycles" --argjson windows "$w_windows" --argjson windows_left "$windows_left" --argjson cost "$w_cost" '{exit:$exit,cycles:$cycles,windows:$windows,windows_left:$windows_left,cost:$cost}')"
     printf 'thread-trial: W %s\n' "$w_summary"
     stop_server "$pid_w"; pid_w=
+    if [ -d "$scratch/w-data/agent-sessions" ]; then
+        archive_reason=
+        if [ -e "$out/w-sessions" ] || [ -L "$out/w-sessions" ]; then
+            archive_reason="$out/w-sessions exists"
+        elif ! cp -R "$scratch/w-data/agent-sessions" "$out/w-sessions"; then
+            archive_reason='the copy failed'
+        elif ! (cd "$scratch/w-data/agent-sessions" && find . -type f -exec sha256sum -- {} +) >"$scratch/w-source-hashes" ||
+             ! (cd "$out/w-sessions" && find . -type f -exec sha256sum -- {} +) >"$scratch/w-copy-hashes" ||
+             ! sort "$scratch/w-source-hashes" >"$scratch/w-source-sorted" ||
+             ! sort "$scratch/w-copy-hashes" >"$scratch/w-copy-sorted" ||
+             ! cmp -s "$scratch/w-source-sorted" "$scratch/w-copy-sorted"; then
+            archive_reason='the copy differs'
+        fi
+        if [ -n "$archive_reason" ]; then
+            printf "thread-trial: W sessions not archived: %s; keeping W's state\n" "$archive_reason" >&2
+        else
+            w_files="$(wc -l <"$scratch/w-source-sorted")"
+            w_bytes="$(find "$out/w-sessions" -type f -printf '%s\n' | awk '{n+=$1} END {printf "%.0f", n}')"
+            printf 'thread-trial: begin W sessions\nsession\tevents\tbytes\n'
+            for w_session in "$out"/w-sessions/*; do
+                [ -d "$w_session" ] || continue
+                w_events=0
+                for w_event in "$w_session"/events*.jsonl; do
+                    [ -f "$w_event" ] || continue
+                    w_lines="$(awk 'END {print NR}' "$w_event")"
+                    w_events=$((w_events + w_lines))
+                done
+                w_size="$(find "$w_session" -type f -printf '%s\n' | awk '{n+=$1} END {printf "%.0f", n}')"
+                printf '%s\t%s\t%s\n' "${w_session##*/}" "$w_events" "$w_size"
+            done
+            printf 'thread-trial: end W sessions\n'
+            w_avail_before="$(df -B1 --output=avail "$scratch" | awk 'NR==2 {print $1}')"
+            rm -rf "$scratch/state-W" "$scratch/served-W" "$scratch/w-data/agent-sessions"
+            w_avail_after="$(df -B1 --output=avail "$scratch" | awk 'NR==2 {print $1}')"
+            printf 'thread-trial: W sessions archived to %s/w-sessions (%s files, %s bytes); removed state-W, served-W and w-data/agent-sessions; %s bytes freed\n' \
+                "$out" "$w_files" "$w_bytes" "$((w_avail_after - w_avail_before))"
+        fi
+    fi
 fi
+
+# A batch has returned only after its sessions were waited for and sealed. A directory still
+# owned by the session user or writable by its group or others is not sealed.
+compress_sessions() (
+    for session_dir in "$scratch"/runner-data/agent-sessions/*; do
+        [ -d "$session_dir" ] && [ ! -L "$session_dir" ] || continue
+        [ -n "$(find "$session_dir" -maxdepth 0 -type d -user "$(id -u)" ! -perm /022 -print)" ] || continue
+        [ ! -e "$session_dir.events.json" ] || continue
+        for events in "$session_dir"/events*.jsonl; do
+            [ -f "$events" ] && [ ! -L "$events" ] || continue
+            if [ -e "$events.gz" ] || [ -L "$events.gz" ]; then
+                printf 'thread-trial: cannot compress %s: destination exists; keeping original\n' "$events" >&2
+                continue
+            fi
+            tmp="$(mktemp "$events.gz.XXXXXX")" || {
+                printf 'thread-trial: cannot compress %s: cannot create temporary file; keeping original\n' "$events" >&2
+                continue
+            }
+            if gzip -c -- "$events" >"$tmp" && gzip -t -- "$tmp" &&
+               gzip -dc -- "$tmp" | cmp -s -- "$events" - &&
+               ln -- "$tmp" "$events.gz"; then
+                rm -f -- "$tmp" "$events"
+            else
+                rm -f -- "$tmp"
+                printf 'thread-trial: cannot compress %s: compression or verification failed; keeping original\n' "$events" >&2
+            fi
+        done
+    done
+)
+
 
 mkdir -p "$scratch/runner-data/windows" "$scratch/runner-data/agent-sessions"
 printf 'run\tcommits\n' >"$out/commits.tsv"
@@ -493,6 +561,7 @@ for run in A B C; do
         run_in_background env CLOUD_RUN_TASK_ATTEMPT="$attempt" CTX_INGEST_MODE=threads CTX_THREADS_PER_SESSION="$per" \
             CTX_INGEST_WORKERS="$workers" CTX_DATA_DIR="$scratch/runner-data" CTX_EXECUTION="trial-$run" \
             "$runner" replay "$batch" || run_exit=$?
+        compress_sessions
         attempt=$((attempt + 1))
     done
     ended="$(date +%s.%N)"
@@ -551,13 +620,40 @@ for run in A B C; do
         result="$scratch/runner-data/agent-sessions/$session.result.json"
         kind=-
         [ ! -f "$result" ] || kind="$(jq -r '.kind // "-"' "$result")"
+        rm -f "$scratch"/extract-events-*
         set --
-        [ ! -f "$session_dir/events.jsonl" ] || set -- "$@" "$session_dir/events.jsonl"
-        for events in "$session_dir"/events*.jsonl; do
-            [ "$events" = "$session_dir/events.jsonl" ] || [ ! -f "$events" ] || printf '%s\n' "$events"
+        for events in "$session_dir/events.jsonl" "$session_dir/events.jsonl.gz" "$session_dir"/events*.jsonl "$session_dir"/events*.jsonl.gz; do
+            [ -f "$events" ] || continue
+            case "$events" in
+            *.gz) [ ! -f "${events%.gz}" ] || continue ;;
+            esac
+            case "$events" in
+            "$session_dir/events.jsonl"|"$session_dir/events.jsonl.gz") ;;
+            *) printf '%s\n' "$events" ;;
+            esac
         done | sort -V >"$scratch/attempt-files"
+        if [ -f "$session_dir/events.jsonl" ]; then
+            set -- "$session_dir/events.jsonl"
+        elif [ -f "$session_dir/events.jsonl.gz" ]; then
+            set -- "$session_dir/events.jsonl.gz"
+        fi
         while IFS= read -r events; do set -- "$@" "$events"; done <"$scratch/attempt-files"
         [ "$#" -gt 0 ] || continue
+        attempt_files="$scratch/selected-attempt-files"
+        printf '%s\n' "$@" >"$attempt_files"
+        set --
+        extract_number=0
+        while IFS= read -r events; do
+            case "$events" in
+            *.gz)
+                extract_number=$((extract_number + 1))
+                extracted="$scratch/extract-events-$extract_number"
+                gzip -dc -- "$events" >"$extracted" || fail "could not decompress $events"
+                set -- "$@" "$extracted"
+                ;;
+            *) set -- "$@" "$events" ;;
+            esac
+        done <"$attempt_files"
         jq -Rnc --arg run "$run" --arg session "$session" --arg kind "$kind" '
             reduce (inputs | fromjson? | objects) as $event
               ({starts:{},puts:0,removals:0,rows:[]};
@@ -602,6 +698,7 @@ for run in A B C; do
                      verdict:$review.verdict,reason:$review.reason,evidence:($review.evidence|join(","))}
                   else {run:$run,session:$session,valid:false} end' "$events" >>"$scratch/reviews.jsonl"
         done
+        rm -f "$scratch"/extract-events-*
     done
 done
 jq -r '[.run,.session,.kind,.put,.path,(.changed|tostring)]|@tsv' "$scratch/changes.jsonl" >>"$scratch/changes.tsv"

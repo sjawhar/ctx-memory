@@ -264,8 +264,11 @@ server B after server A's is removed, so run B starts from the share alone and n
 fetched live; the records' base threads used to select the replay and check the cited read route
 come from server A, before any run. The disk under `TMPDIR` holds one index of the share at a
 time (5.04 GB on 2026-12-05), with the windows control's index of its windows and the tree copies.
-A server binds its port only once its index is built (`ctx serve --index-wait 3600`); the trial
-waits while the server runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
+After W, its sessions are copied to the output and verified file by file; only then are W's
+index, served clone and scratch sessions removed. Finished replay sessions' sealed event files
+are compressed after each batch and retained for extraction and output. A server binds its port
+only once its index is built (`ctx serve --index-wait 3600`); the trial waits while the server
+runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
 
 The output directory contains:
 
@@ -314,7 +317,12 @@ The output directory contains:
   id stops the trial before any server or run starts. `--project-from` defaults to `2026-11-27`,
   inclusive, and `--project-to` to `2026-12-04`, exclusive. Only those windows, and the windows
   after the marker, have their deltas read.
-- `tree-A.bundle`, `tree-B.bundle`, `sessions/`: copied trees and session evidence.
+- `tree-A.bundle`, `tree-B.bundle`, `sessions/`: copied trees and replay session evidence;
+  sealed event files in sessions may be gzip-compressed.
+- `w-sessions/`: W's session directories, copied and verified after W. If the copy cannot be
+  verified or the destination exists, the trial prints `thread-trial: W sessions not archived:`
+  to standard error and keeps W's state. On success the job log reports the archived session names,
+  event counts and sizes, and the space freed by removal.
 
 The job log prints each file between `thread-trial: begin <file>` and `thread-trial: end
 <file>` as soon as it is complete: after each run, a `thread-trial: run <run> {…}` line with its

@@ -395,6 +395,10 @@ set -eu
 echo "$CTX_EXECUTION|${CTX_LEASE_BUCKET-}|$HOME|${CTX_RUNNER_ROOT-}|$CTX_DATA_DIR|$*" >> "$TEST_ROOT/runs"
 printf 'trial-runner: %s\n' "$CTX_EXECUTION"
 if [ "$CTX_EXECUTION" = trial-W ]; then
+ s=${CTX_DATA_DIR%/w-data}
+ mkdir -p "$s/state-W" "$s/served-W"
+ echo index > "$s/state-W/store.sqlite3"
+ : > "$s/served-W/.keep"
  test -d "$CTX_DATA_DIR/windows/20261127T020000Z-0000"
  test ! -L "$CTX_DATA_DIR/windows/20261127T020000Z-0000"
  test -L "$CTX_DATA_DIR/windows/20261127T020000Z-0000/records.jsonl"
@@ -423,6 +427,26 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
 fi
 run_name="$CTX_EXECUTION"
 [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ] || run_name="$CTX_EXECUTION.a$CLOUD_RUN_TASK_ATTEMPT"
+if [ "$CTX_EXECUTION" = trial-A ] && [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ]; then
+ s=${CTX_DATA_DIR%/runner-data}
+ for path in state-W served-W w-data/agent-sessions w-tree.git; do
+  if [ -e "$s/$path" ]; then state=present; else state=absent; fi
+  echo "$path $state"
+ done > "$TEST_ROOT/w-paths-at-a"
+if [ -f "$TEST_ROOT/live-capture" ]; then
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/unsealed"
+ chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed"
+ printf 'unsealed' > "$CTX_DATA_DIR/agent-sessions/unsealed/events.jsonl"
+fi
+fi
+if [ "$CTX_EXECUTION" = trial-A ] && [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 1 ]; then
+ if [ -f "$CTX_DATA_DIR/agent-sessions/trial-A.r1w1/events.jsonl.gz" ] &&
+    [ ! -e "$CTX_DATA_DIR/agent-sessions/trial-A.r1w1/events.jsonl" ]; then
+  echo compressed > "$TEST_ROOT/batch-observation"
+ else
+  echo uncompressed > "$TEST_ROOT/batch-observation"
+ fi
+fi
 echo "$run_name $(tr '\n' ' ' < "$2")" >> "$TEST_ROOT/replays"
 [ ! -e "$CTX_DATA_DIR/agent-sessions/thread-state.json" ] || echo "$run_name" >> "$TEST_ROOT/inherited-state"
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/hold-b" ]; then : > "$TEST_ROOT/b-started"; sleep 60 > /dev/null 2>&1; fi
@@ -469,6 +493,13 @@ cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
 jq -nc --argjson cost "$cost" --argjson threads "$threads" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
 session="$run_name.r1w1"
+if [ -f "$TEST_ROOT/collision" ]; then
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
+ printf 'existing gzip' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl.gz"
+fi
+if [ -f "$TEST_ROOT/live-capture" ]; then
+ printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/$session-live.events.json"
+fi
 mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
 if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
  changes='[{"path":"decisions/example.md","changed":false}]'
@@ -491,6 +522,10 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
   cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl"
   jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:false}]}}}' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  fi
+fi
+if [ -d "$CTX_DATA_DIR/agent-sessions/$session" ]; then
+ mkdir -p "$TEST_ROOT/original/$session"
+ cp "$CTX_DATA_DIR/agent-sessions/$session"/events*.jsonl "$TEST_ROOT/original/$session/" 2>/dev/null || :
 fi
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f "$CTX_DATA_DIR/agent-sessions/$session.result.json"; fi
 "#;
@@ -1990,6 +2025,253 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    fn window_events(rig: &Rig) -> Result<Vec<u8>> {
+        let events = concat!(
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"cost\":{\"total\":1.5}}}}\n",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"cost\":{\"total\":2}}}}\n"
+        );
+        std::fs::write(rig.root.join("window-events"), events)?;
+        Ok(events.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn thread_trial_archives_ws_sessions_and_removes_ws_state_before_run_a() -> Result<()> {
+        let rig = Rig::new()?;
+        let events = window_events(&rig)?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(rig.root.join("out/w-sessions/trial-W/events.jsonl"))?,
+            events
+        );
+        assert_eq!(
+            std::fs::read_to_string(rig.root.join("w-paths-at-a"))?,
+            "state-W absent\nserved-W absent\nw-data/agent-sessions absent\nw-tree.git present\n"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("thread-trial: W sessions archived to")
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(&format!("trial-W\t2\t{}", events.len()))
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/runs/W/cost"),
+            Some(&json!(3.5))
+        );
+        for run in ["A", "B"] {
+            assert!(rig
+                .root
+                .join(format!("out/sessions/trial-{run}.r1w1"))
+                .is_dir());
+        }
+        assert!(
+            std::fs::read_to_string(rig.root.join("out/changes.tsv"))?.contains("B\ttrial-B.r1w1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_keeps_ws_state_when_its_sessions_are_not_archived() -> Result<()> {
+        let rig = Rig::new()?;
+        window_events(&rig)?;
+        std::fs::create_dir_all(rig.root.join("out"))?;
+        std::fs::write(rig.root.join("out/w-sessions"), "occupied")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("thread-trial: W sessions not archived:")
+        );
+        assert_eq!(std::fs::read_to_string(rig.root.join("w-paths-at-a"))?, "state-W present\nserved-W present\nw-data/agent-sessions present\nw-tree.git present\n");
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_keeps_ws_state_when_copy_fails_or_differs() -> Result<()> {
+        for mode in ["failure", "mismatch"] {
+            let rig = Rig::new()?;
+            window_events(&rig)?;
+            let script = if mode == "failure" {
+                "#!/bin/sh\ncase \"$*\" in *w-data/agent-sessions*' '*w-sessions*) exit 1;; esac\nexec /bin/cp \"$@\"\n"
+            } else {
+                "#!/bin/sh\ncase \"$*\" in *w-data/agent-sessions*' '*w-sessions*) /bin/cp \"$@\" || exit; printf corrupt >> \"$3/trial-W/events.jsonl\"; exit;; esac\nexec /bin/cp \"$@\"\n"
+            };
+            write_executable(&rig.root.join("bin/cp"), script)?;
+            let out = rig.run(false, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let reason = if mode == "failure" {
+                "the copy failed"
+            } else {
+                "the copy differs"
+            };
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "{mode}"
+            );
+            assert_eq!(std::fs::read_to_string(rig.root.join("w-paths-at-a"))?, "state-W present\nserved-W present\nw-data/agent-sessions present\nw-tree.git present\n");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_compresses_before_starting_the_next_batch() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("threads.txt"),
+            "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\necho:C0EXAMPLE03/reply\necho:C0EXAMPLE04/reply\necho:C0EXAMPLE05/reply\necho:C0EXAMPLE06/reply\n",
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(rig.root.join("batch-observation"))?,
+            "compressed\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_compresses_finished_batches_without_losing_extraction() -> Result<()> {
+        let compressed = Rig::new()?;
+        let control = Rig::new()?;
+        for rig in [&compressed, &control] {
+            put_reviews(rig)?;
+            std::fs::write(rig.root.join("distinct-attempts"), "")?;
+        }
+        std::fs::write(compressed.root.join("live-capture"), "")?;
+        write_executable(&control.root.join("bin/gzip"), "#!/bin/sh\nexit 1\n")?;
+        let control_out = control.run(false, false)?;
+        ensure!(
+            control_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&control_out.stderr)
+        );
+        let out = compressed.run(false, false)?;
+        let mut mismatches = Vec::new();
+        for file in [
+            "changes.tsv",
+            "reviews.tsv",
+            "commit-log.tsv",
+            "report-A.tsv",
+            "report-B.tsv",
+            "report-C.tsv",
+        ] {
+            let read = |rig: &Rig| -> Result<Vec<String>> {
+                Ok(std::fs::read_to_string(rig.root.join("out").join(file))?
+                    .lines()
+                    .map(|line| {
+                        let fields: Vec<_> = line.split('\t').collect();
+                        match fields.as_slice() {
+                            [run, _, session, path]
+                                if file == "commit-log.tsv" && *run != "run" =>
+                            {
+                                format!("{run}\t{session}\t{path}")
+                            }
+                            _ => line.to_owned(),
+                        }
+                    })
+                    .collect())
+            };
+            if read(&compressed)? != read(&control)? {
+                mismatches.push(file);
+            }
+        }
+        assert!(mismatches.is_empty(), "different outputs: {mismatches:?}");
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for name in ["events.jsonl", "events.1.jsonl"] {
+            let session = compressed.root.join("out/sessions/trial-B.r1w1");
+            assert!(!session.join(name).exists());
+            let decoded = Command::new("gzip")
+                .arg("-dc")
+                .arg(session.join(format!("{name}.gz")))
+                .output()?;
+            ensure!(decoded.status.success(), "gzip failed");
+            assert_eq!(
+                decoded.stdout,
+                std::fs::read(compressed.root.join("original/trial-B.r1w1").join(name))?
+            );
+        }
+        assert!(compressed
+            .root
+            .join("out/sessions/trial-B.r1w1.result.json")
+            .is_file());
+        assert_eq!(
+            std::fs::read(compressed.root.join("out/sessions/unsealed/events.jsonl"))?,
+            b"unsealed"
+        );
+        assert!(!compressed
+            .root
+            .join("out/sessions/unsealed/events.jsonl.gz")
+            .exists());
+        assert_eq!(
+            std::fs::read(
+                compressed
+                    .root
+                    .join("out/sessions/trial-A.r1w1-live.events.json")
+            )?,
+            b"live capture"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_keeps_original_when_gzip_or_verification_fails() -> Result<()> {
+        for mode in ["failure", "mismatch", "collision"] {
+            let rig = Rig::new()?;
+            std::fs::write(rig.root.join("live-capture"), "")?;
+            match mode {
+                "failure" => write_executable(&rig.root.join("bin/gzip"), "#!/bin/sh\nexit 1\n")?,
+                "mismatch" => write_executable(&rig.root.join("bin/gzip"), "#!/bin/sh\ncase \"$1\" in -dc) printf wrong;; *) exec /usr/bin/gzip \"$@\";; esac\n")?,
+                _ => std::fs::write(rig.root.join("collision"), "")?,
+            }
+            let out = rig.run(false, false)?;
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("thread-trial: cannot compress"),
+                "{mode}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let session = rig.root.join("out/sessions/trial-B.r1w1");
+            assert!(session.join("events.jsonl").is_file(), "{mode}");
+            assert!(rig
+                .root
+                .join("out/sessions/trial-B.r1w1-live.events.json")
+                .is_file());
+            assert_eq!(
+                std::fs::read(rig.root.join("out/sessions/unsealed/events.jsonl"))?,
+                b"unsealed"
+            );
+            assert!(!rig
+                .root
+                .join("out/sessions/unsealed/events.jsonl.gz")
+                .exists());
+            if mode == "collision" {
+                assert_eq!(
+                    std::fs::read(session.join("events.jsonl.gz"))?,
+                    b"existing gzip"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn thread_trial_reads_every_sealed_session_attempt() -> Result<()> {
         let rig = Rig::new()?;
@@ -2001,7 +2283,7 @@ exec /usr/bin/jq "$@"
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        for name in ["events.jsonl", "events.retry.jsonl"] {
+        for name in ["events.jsonl.gz", "events.retry.jsonl.gz"] {
             assert!(
                 rig.root
                     .join("out/sessions/trial-B.r1w1")
