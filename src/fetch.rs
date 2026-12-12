@@ -84,17 +84,9 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let mut backfills = backfill::load(&data.backfill())?;
     let staged = windows::stage(&data.windows(), options.window_end)?;
     let indexing = Instant::now();
-    let index = open_index(data, state)?;
+    let mut index = open_index(data, state)?;
     let indexed = indexing.elapsed();
-    let writer = Publisher {
-        context,
-        data,
-        index: Some(&index),
-        lease: lease.as_ref(),
-        exclusion: &exclusion,
-        schemes: source::configured_schemes(&context.config.sources)?,
-        owners: delta::Owners::discover(&context.tree, &context.config.sources),
-    };
+    let schemes = source::configured_schemes(&context.config.sources)?;
     let generated_at = Utc::now();
     let mut collected = Collected::default();
     let reads = begin_backfills(context, data, options, &mut backfills)?;
@@ -103,15 +95,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     for (spec, span) in reads {
         check_lease(lease.as_ref(), &format!("fetching {}", spec.id))?;
         let running = Instant::now();
-        let result = run_source(
-            context,
-            data,
-            spec,
-            &span,
-            &cursors,
-            &writer.schemes,
-            &exclusion,
-        )?;
+        let result = run_source(context, data, spec, &span, &cursors, &schemes, &exclusion)?;
         eprintln!(
             "ctx fetch: source {}: {:.1} s",
             spec.id,
@@ -123,12 +107,21 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
             result,
             &mut collected,
             data,
-            &index,
+            &mut index,
             &exclusion,
             &eligibility,
         )?;
     }
     let sourced = sourcing.elapsed();
+    let writer = Publisher {
+        context,
+        data,
+        index: Some(&index),
+        lease: lease.as_ref(),
+        exclusion: &exclusion,
+        schemes,
+        owners: delta::Owners::discover(&context.tree, &context.config.sources),
+    };
 
     let Collected {
         records,
@@ -794,7 +787,7 @@ fn collect_source_result(
     result: SourceRun,
     collected: &mut Collected,
     data: &DataDir,
-    index: &FetchIndex,
+    index: &mut FetchIndex,
     exclusion: &Exclusion,
     eligibility: &Eligibility,
 ) -> Result<()> {
@@ -834,6 +827,7 @@ fn collect_source_result(
             spec.id
         ));
     }
+    index.confirm(data, &fetched)?;
     let held = index.unchanged(&fetched)?;
     let WindowRecords {
         records,

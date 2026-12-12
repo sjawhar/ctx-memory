@@ -553,10 +553,55 @@ fn a_kept_index_that_lacks_a_window_catches_it_up_and_still_dedupes() -> Result<
     Ok(())
 }
 
-/// The next fetch keeps the index when the window it read is left alone. When that window was
-/// removed, its records rewritten, or its records file given the mode it already had, which
-/// moves the file's change time, the fetch reads every window again and says why in its index
-/// line, so an operator who sees a slow run sees the cause.
+#[test]
+fn a_hand_removed_record_is_delivered_on_the_next_fetch() -> Result<()> {
+    let root = scratch("index-hand-removal")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    let first = shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let first_id = window_id(&first)?;
+    let path = data.join("windows").join(&first_id).join("records.jsonl");
+    let records = fs::read_to_string(&path)?;
+    let kept = records
+        .lines()
+        .find(|line| line.contains("echo:C0EXAMPLE01/record"))
+        .context("missing kept record")?;
+    assert!(records.contains("echo:C0EXAMPLE02/record"));
+    fs::write(&path, format!("{kept}\n"))?;
+    let second = shared_fetch(
+        &tree,
+        &root.join("second"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[],
+    )?;
+    let second_id = window_id(&second)?;
+    let delivered = fs::read_to_string(data.join("windows").join(second_id).join("records.jsonl"))?;
+    let lines = fetch_lines(&second);
+    remove_scratch(&root)?;
+    assert!(delivered.contains("echo:C0EXAMPLE02/record"), "{delivered}");
+    assert!(
+        !delivered.contains("echo:C0EXAMPLE01/record"),
+        "{delivered}"
+    );
+    assert!(
+        lines.iter().any(|line| line
+            == &format!(
+                "ctx fetch: index: rebuilt (indexed window {first_id} changed), 1 window(s) read"
+            )),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+/// Removing a window rebuilds at catch-up. Rewriting its records or changing their mode rebuilds
+/// when the source sends a message that window delivered, and the log names the window.
 #[test]
 fn a_removed_or_changed_indexed_window_makes_the_next_fetch_say_it_rebuilt() -> Result<()> {
     let root = scratch("index-window-changed")?;
@@ -571,7 +616,8 @@ fn a_removed_or_changed_indexed_window_makes_the_next_fetch_say_it_rebuilt() -> 
             "2026-10-25T18:00:00Z",
             &[],
         )?;
-        let window = data.join("windows").join(window_id(&first)?);
+        let id = window_id(&first)?;
+        let window = data.join("windows").join(&id);
         let records = window.join("records.jsonl");
         match case {
             "removed" => fs::remove_dir_all(&window)?,
@@ -614,21 +660,31 @@ fn a_removed_or_changed_indexed_window_makes_the_next_fetch_say_it_rebuilt() -> 
         )?;
         let line = fetch_lines(&second)
             .into_iter()
-            .find(|line| line.starts_with("ctx fetch: index: "))
+            .find(|line| match case {
+                "rewritten" | "chmod" => {
+                    line.starts_with("ctx fetch: index: rebuilt (indexed window ")
+                }
+                _ => line.starts_with("ctx fetch: index: "),
+            })
             .unwrap_or_default();
-        said.push((case, line));
+        said.push((case, id, line));
     }
     remove_scratch(&root)?;
 
     let rebuilt = "ctx fetch: index: rebuilt (indexed window removed or changed)";
-    for (case, line) in &said {
+    for (case, id, line) in &said {
         let expected = match *case {
             "untouched" => {
                 line.starts_with("ctx fetch: index: kept, ")
                     && line.ends_with(" bytes, 0 window(s) caught up")
             }
             "removed" => *line == format!("{rebuilt}, 0 window(s) caught up"),
-            _ => *line == format!("{rebuilt}, 1 window(s) caught up"),
+            _ => {
+                *line
+                    == format!(
+                        "ctx fetch: index: rebuilt (indexed window {id} changed), 1 window(s) read"
+                    )
+            }
         };
         assert!(expected, "{case}: {line}");
     }

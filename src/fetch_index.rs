@@ -7,7 +7,7 @@
 //! with an empty disk reads the windows published since the last kept copy, not every window on
 //! the share.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,11 @@ use crate::windows::{self, Window};
 /// starts empty.
 pub const FETCH_INDEX_VERSION: u32 = 2;
 
+#[cfg(test)]
+thread_local! {
+    static STAMP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How [`FetchIndex::open`] found the kept index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Opened {
@@ -39,6 +44,7 @@ pub struct FetchIndex {
     conn: Connection,
     local: PathBuf,
     opened: Opened,
+    confirmed: BTreeSet<String>,
 }
 
 impl FetchIndex {
@@ -64,6 +70,7 @@ impl FetchIndex {
                     conn,
                     local,
                     opened: Opened::Kept { bytes },
+                    confirmed: BTreeSet::new(),
                 });
             }
             Ok(Kept::Refused(why)) => why,
@@ -88,6 +95,7 @@ impl FetchIndex {
             conn,
             local,
             opened: Opened::Rebuilt { why },
+            confirmed: BTreeSet::new(),
         })
     }
 
@@ -97,41 +105,100 @@ impl FetchIndex {
         &self.opened
     }
 
-    /// Reads every completed window the index has not read, oldest first, and returns how many
-    /// it read. A window counts by its name, not by its place: one older than the newest the
-    /// index read is read too. A removed or changed record file invalidates the cached
-    /// deliveries, which are rebuilt from the remaining completed windows.
+    /// Reads every completed window the index lacks, oldest first. A removed indexed window
+    /// rebuilds the index. Indexed windows are identified by name without checking their files.
     ///
     /// # Errors
     ///
     /// Returns an error when the windows cannot be listed or read, or SQLite cannot write.
     pub fn catch_up(&mut self, data: &DataDir) -> Result<usize> {
         let mut indexed = self.indexed()?;
-        let windows = windows::after(&data.windows(), None)?;
-        let stamps = windows
-            .iter()
-            .map(|window| Ok((window.id.as_str(), records_stamp(window)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        if indexed
-            .iter()
-            .any(|(id, stamp)| stamps.get(id.as_str()) != Some(stamp))
-        {
-            self.conn
-                .execute_batch("BEGIN; DELETE FROM delivered; DELETE FROM indexed; COMMIT;")
-                .context("discarding deliveries of removed or changed windows")?;
+        let directory = data.windows();
+        let ids = windows::window_ids(&directory)?;
+        if indexed.iter().any(|id| {
+            ids.binary_search_by(|candidate| candidate.as_str().cmp(id))
+                .is_err()
+        }) {
+            self.discard()?;
             indexed.clear();
-            self.opened = Opened::Rebuilt {
-                why: "indexed window removed or changed".to_owned(),
-            };
         }
         let mut read = 0;
-        for window in windows {
-            if !indexed.contains_key(window.id.as_str()) {
-                self.index_window(&window)?;
-                read += 1;
+        for id in ids {
+            if !indexed.contains(id.as_str()) {
+                let dir = directory.join(id.as_str());
+                if windows::is_complete(&dir) {
+                    self.index_window(&Window { id, dir })?;
+                    read += 1;
+                }
             }
         }
         Ok(read)
+    }
+
+    /// Checks once per run the record-file stamp of each window that delivered one of `records`.
+    /// A changed or missing file rebuilds the index and returns true.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index or the windows cannot be read or rebuilt.
+    pub fn confirm(&mut self, data: &DataDir, records: &[Record]) -> Result<bool> {
+        let candidates = {
+            let mut query = self.conn.prepare(
+                "SELECT DISTINCT d.window, i.stamp FROM delivered d JOIN indexed i ON i.window = d.window WHERE d.pointer = ?1"
+            ).context("preparing the delivered window lookup")?;
+            let mut candidates = BTreeMap::new();
+            for record in records.iter().filter(|record| !record.context) {
+                query
+                    .query_row(params![record.pointer], |row| {
+                        let id = row.get_ref(0)?.as_str()?;
+                        if !self.confirmed.contains(id) && !candidates.contains_key(id) {
+                            candidates.insert(id.to_owned(), row.get_ref(1)?.as_str()?.to_owned());
+                        }
+                        Ok(())
+                    })
+                    .optional()
+                    .with_context(|| {
+                        format!("looking up the window that delivered {}", record.pointer)
+                    })?;
+            }
+            candidates
+        };
+        for (id, stamp) in candidates {
+            let window = Window {
+                id: windows::WindowId::parse(&id)?,
+                dir: data.windows().join(&id),
+            };
+            let changed = match records_stamp(&window) {
+                Ok(current) => current != stamp,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    true
+                }
+                Err(error) => return Err(error),
+            };
+            if changed {
+                self.discard()?;
+                let read = self.catch_up(data)?;
+                eprintln!("ctx fetch: index: rebuilt (indexed window {id} changed), {read} window(s) read");
+                return Ok(true);
+            }
+            self.confirmed.insert(id);
+        }
+        Ok(false)
+    }
+
+    fn discard(&mut self) -> Result<()> {
+        self.conn
+            .execute_batch("BEGIN; DELETE FROM delivered; DELETE FROM indexed; COMMIT;")
+            .context("discarding deliveries of removed or changed windows")?;
+        self.confirmed.clear();
+        self.opened = Opened::Rebuilt {
+            why: "indexed window removed or changed".to_owned(),
+        };
+        Ok(())
     }
 
     /// Whether each record is the version of its message the newest window that delivered the
@@ -281,16 +348,16 @@ impl FetchIndex {
         Ok(bytes)
     }
 
-    /// The windows the index has read, with the identity of each record file.
-    fn indexed(&self) -> Result<BTreeMap<String, String>> {
+    /// The windows the index has read.
+    fn indexed(&self) -> Result<BTreeSet<String>> {
         let mut statement = self
             .conn
-            .prepare("SELECT window, stamp FROM indexed")
+            .prepare("SELECT window FROM indexed")
             .context("preparing the indexed windows lookup")?;
         let windows = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| row.get(0))
             .context("reading the indexed windows")?
-            .collect::<rusqlite::Result<BTreeMap<String, String>>>()
+            .collect::<rusqlite::Result<BTreeSet<String>>>()
             .context("collecting the indexed windows")?;
         Ok(windows)
     }
@@ -337,6 +404,8 @@ fn copy_kept(kept: &Path, local: &Path) -> Result<Kept> {
 /// Identifies a record file without rereading its contents. Completed windows are immutable;
 /// the metadata also detects replacement, truncation, and ordinary in-place edits or restores.
 fn records_stamp(window: &Window) -> Result<String> {
+    #[cfg(test)]
+    STAMP_READS.with(|reads| reads.set(reads.get() + 1));
     let path = window.dir.join("records.jsonl");
     let metadata = fs::metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
     let modified = metadata
@@ -788,6 +857,33 @@ mod tests {
     }
 
     #[test]
+    fn catch_up_reads_no_file_of_an_indexed_window() -> Result<()> {
+        let mut observed = Vec::new();
+        for count in [10_u16, 100] {
+            let dirs = Dirs::new(&format!("scan-{count}"))?;
+            for number in 0..count {
+                window(
+                    &dirs.data,
+                    &format!("20261025T120000Z-{number:04x}"),
+                    12,
+                    &[],
+                )?;
+            }
+            let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+            assert_eq!(index.catch_up(&dirs.data)?, usize::from(count));
+            window(&dirs.data, "20261025T130000Z-0000", 13, &[])?;
+            crate::windows::COMPLETION_CHECKS.with(|value| value.set(0));
+            super::STAMP_READS.with(|value| value.set(0));
+            assert_eq!(index.catch_up(&dirs.data)?, 1);
+            let completion = crate::windows::COMPLETION_CHECKS.with(std::cell::Cell::get);
+            let stamps = super::STAMP_READS.with(std::cell::Cell::get);
+            observed.push((count, completion, stamps));
+        }
+        assert_eq!(observed, vec![(10, 3, 2), (100, 3, 2)]);
+        Ok(())
+    }
+
+    #[test]
     fn catch_up_forgets_deliveries_of_a_deleted_window() -> Result<()> {
         let dirs = Dirs::new("deleted-window")?;
         window(
@@ -824,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn catch_up_replaces_deliveries_of_a_rewritten_window() -> Result<()> {
+    fn a_rewritten_window_is_found_when_a_message_it_delivered_comes_again() -> Result<()> {
         let dirs = Dirs::new("rewritten-window")?;
         let removed_only = "slack:C0EXAMPLE01/2";
         window(
@@ -840,21 +936,139 @@ mod tests {
             &dirs.data,
             "20261025T120000Z-0000",
             12,
-            &[record(MESSAGE, "replacement")],
+            &[record(MESSAGE, "A")],
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
+        assert_eq!(index.catch_up(&dirs.data)?, 0);
+        assert!(unchanged(&index, removed_only, "lost")?);
+        assert!(index.confirm(&dirs.data, &[record(MESSAGE, "A")])?);
+        std::fs::remove_file(dirs.data.fetch_index())?;
+        let mut rebuilt = FetchIndex::open(&dirs.data, &dirs.fresh_state("fresh"))?;
+        rebuilt.catch_up(&dirs.data)?;
+        assert_eq!(
+            index.unchanged(&[record(MESSAGE, "A"), record(removed_only, "lost")])?,
+            rebuilt.unchanged(&[record(MESSAGE, "A"), record(removed_only, "lost")])?
+        );
+        assert!(!unchanged(&index, removed_only, "lost")?);
+        Ok(())
+    }
+
+    #[test]
+    fn confirm_reads_each_consulted_window_once() -> Result<()> {
+        let dirs = Dirs::new("confirm-once")?;
+        let records: Vec<_> = (0..50)
+            .map(|number| record(&format!("slack:C0EXAMPLE01/{number}"), "text"))
+            .collect();
+        for group in 0..3 {
+            let own: Vec<_> = records
+                .iter()
+                .enumerate()
+                .filter(|(number, _)| number % 3 == group)
+                .map(|(_, record)| record.clone())
+                .collect();
+            window(
+                &dirs.data,
+                &format!("20261025T120000Z-{group:04x}"),
+                12,
+                &own,
+            )?;
+        }
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        super::STAMP_READS.with(|value| value.set(0));
+        assert!(!index.confirm(&dirs.data, &records)?);
+        assert_eq!(super::STAMP_READS.with(std::cell::Cell::get), 3);
+        super::STAMP_READS.with(|value| value.set(0));
+        assert!(!index.confirm(&dirs.data, &records)?);
+        assert_eq!(super::STAMP_READS.with(std::cell::Cell::get), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn confirm_rebuilds_when_a_delivering_window_loses_its_records_file() -> Result<()> {
+        let dirs = Dirs::new("missing-records")?;
+        let delivered = record(MESSAGE, "A");
+        let stored = window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            std::slice::from_ref(&delivered),
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        std::fs::remove_file(stored.dir.join("records.jsonl"))?;
+        assert_eq!(index.catch_up(&dirs.data)?, 0);
+        assert!(index.confirm(&dirs.data, std::slice::from_ref(&delivered))?);
+        assert!(!unchanged(&index, MESSAGE, "A")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_added_by_hand_is_found_at_the_next_rebuild() -> Result<()> {
+        let dirs = Dirs::new("added-by-hand")?;
+        let added = "slack:C0EXAMPLE01/2";
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "A")],
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(MESSAGE, "A"), record(added, "B")],
+        )?;
+        assert_eq!(index.catch_up(&dirs.data)?, 0);
+        assert!(!index.confirm(&dirs.data, &[record(added, "B")])?);
+        assert!(!unchanged(&index, added, "B")?);
+        let mut rebuilt = FetchIndex::open(&dirs.data, &dirs.fresh_state("rebuilt"))?;
+        assert_eq!(rebuilt.catch_up(&dirs.data)?, 1);
+        assert!(unchanged(&rebuilt, added, "B")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_added_by_hand_is_seen_at_the_next_rebuild() -> Result<()> {
+        let dirs = Dirs::new("version-added-by-hand")?;
+        let other = "slack:C0EXAMPLE01/2";
+        window(
+            &dirs.data,
+            "20261025T110000Z-0000",
+            11,
+            &[record(MESSAGE, "A")],
+        )?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(other, "other")],
+        )?;
+        let mut index = FetchIndex::open(&dirs.data, &dirs.state)?;
+        index.catch_up(&dirs.data)?;
+        index.keep(&dirs.data, || Ok(()))?;
+        window(
+            &dirs.data,
+            "20261025T120000Z-0000",
+            12,
+            &[record(other, "other"), record(MESSAGE, "B")],
         )?;
 
-        let mut index = FetchIndex::open(&dirs.data, &dirs.fresh_state("next-run"))?;
-        index.catch_up(&dirs.data)?;
-        assert_eq!(
-            (
-                unchanged(&index, MESSAGE, "A")?,
-                unchanged(&index, MESSAGE, "replacement")?,
-                unchanged(&index, removed_only, "lost")?,
-            ),
-            (false, true, false),
-            "the same window name does not prove its records are unchanged"
+        let mut next = FetchIndex::open(&dirs.data, &dirs.fresh_state("next"))?;
+        assert_eq!(next.catch_up(&dirs.data)?, 0);
+        assert!(!next.confirm(&dirs.data, &[record(MESSAGE, "A")])?);
+        assert!(unchanged(&next, MESSAGE, "A")?, "the next run suppresses A");
+
+        std::fs::remove_file(dirs.data.fetch_index())?;
+        let mut rebuilt = FetchIndex::open(&dirs.data, &dirs.fresh_state("rebuilt"))?;
+        assert_eq!(rebuilt.catch_up(&dirs.data)?, 2);
+        assert!(
+            !unchanged(&rebuilt, MESSAGE, "A")?,
+            "the rebuild delivers A again"
         );
-        assert_eq!(index.catch_up(&dirs.data)?, 0);
+        assert!(unchanged(&rebuilt, MESSAGE, "B")?);
         Ok(())
     }
 
