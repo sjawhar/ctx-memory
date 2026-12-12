@@ -379,6 +379,7 @@ run_thread_round() {
 		worker_verdict="$(judge_session "$worker_dir" "")"
 		worker_status="$(printf '%s' "$worker_verdict" | jq '.status')"
 		last_stop="$(printf '%s' "$worker_verdict" | jq -r '.stop')"
+		report_refused_session "$worker_dir" "$worker_status"
 		worker_result="$(thread_result "$worker_dir" "$worker_dir.threads.json" "$worker_status")"
 		worker_result="$(drop_missing_thread_records "$worker_result")"
 		worker_reviews="$(review_notes "$worker_dir" "$worker_dir.threads.json" "$worker_status")" || return 1
@@ -644,6 +645,7 @@ run_cite_gate() {
 		gate_verdict="$(judge_session "$gate_dir" "$(cross_complete_line)")"
 		gate_status="$(printf '%s' "$gate_verdict" | jq '.status')"
 		last_stop="$(printf '%s' "$gate_verdict" | jq -r '.stop')"
+		report_refused_session "$gate_dir" "$gate_status"
 		write_session_result "$gate_dir" cross "$gate_status" \
 			"$(thread_session_fields "$gate_dir.threads.json" '{"done":[],"notes":[]}')" || return 1
 		check_session_marker "after the cite gate"
@@ -728,6 +730,7 @@ run_cross_thread() {
 		cross_verdict="$(judge_session "$cross_dir" "$(cross_complete_line)")"
 		cross_status="$(printf '%s' "$cross_verdict" | jq '.status')"
 		last_stop="$(printf '%s' "$cross_verdict" | jq -r '.stop')"
+		report_refused_session "$cross_dir" "$cross_status"
 		write_session_result "$cross_dir" cross "$cross_status" \
 			"$(thread_session_fields "$cross_dir.threads.json" '{"done":[],"notes":[]}')"
 		check_session_marker "after the cross-thread step"

@@ -6,7 +6,7 @@ use std::process::Command;
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::thread_fixtures::{answer, field, stage_round, thread, Harness};
+use crate::thread_fixtures::{answer, field, refusal_lines, stage_round, thread, Harness};
 
 fn action(h: &Harness, done: &[&str]) -> Result<String> {
     h.put("done", &json!(done))?;
@@ -839,6 +839,79 @@ fn a_thread_done_in_an_earlier_round_is_not_assigned_again() -> Result<()> {
         .get("data/agent-sessions/trial-test.r2w1.threads.json")?
         .to_string()
         .contains("\"A\""));
+    Ok(())
+}
+
+#[test]
+fn a_refused_worker_names_its_session_and_a_model_error_writes_no_refusal_line() -> Result<()> {
+    for (answer, expected, failed) in [
+        (
+            json!({"done":[],"stop":"error","exit":1,"refused":true}),
+            vec!["run-cycle: the session was stopped by a model refusal: trial-test.r1w1"],
+            true,
+        ),
+        (json!({"done":[],"stop":"error","exit":1}), vec![], true),
+        (
+            json!({"refused":true,"stop":"stop","exit":0}),
+            vec![],
+            false,
+        ),
+    ] {
+        let h = Harness::new("thread-worker-refusal")?;
+        stage_round(&h)?;
+        h.put("answers", &json!([answer]))?;
+        let out = h.run("CTX_INGEST_WORKERS=1; run_thread_round 1; save_thread_state")?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(refusal_lines(&out), expected);
+        let state = h.get("data/agent-sessions/thread-state.json")?;
+        if failed {
+            assert_eq!(field(&state, "/failed/A/count")?, &json!(1));
+        } else {
+            assert!(state.pointer("/failed/A").is_none(), "{state}");
+            assert!(state.pointer("/handled/A").is_some(), "{state}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_cross_thread_session_names_itself_and_so_does_its_refused_fresh_session() -> Result<()>
+{
+    for (fresh, success, expected) in [
+        (
+            json!({"written":["decisions/x.md"]}),
+            true,
+            vec!["run-cycle: the session was stopped by a model refusal: trial-test.r1x"],
+        ),
+        (
+            json!({"stop":"error","exit":1,"refused":true}),
+            false,
+            vec![
+                "run-cycle: the session was stopped by a model refusal: trial-test.r1x",
+                "run-cycle: the session was stopped by a model refusal: trial-test.r1xr",
+            ],
+        ),
+    ] {
+        let h = Harness::new("thread-cross-refusal")?;
+        stage_round(&h)?;
+        h.put(
+            "answers",
+            &json!([noting_a(), {"stop":"error","exit":1,"refused":true}, fresh]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        assert_eq!(
+            out.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(refusal_lines(&out), expected);
+        assert!(h.calls().contains("start trial-test.r1xr"), "{}", h.calls());
+    }
     Ok(())
 }
 
