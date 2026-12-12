@@ -27,6 +27,14 @@ set -eu
 here=$(dirname "$0")
 mode=$(cat "$here/mode")
 case "$*" in
+*'issues/1/comments?'*|*'pulls/1/comments?'*)
+  case "$*" in
+    *'issues/1/comments?per_page=100'|*'issues/1/comments?per_page=100&since=2026-10-26T23%3A58%3A59Z'|*'pulls/1/comments?sort=created&direction=asc&per_page=100'|*'pulls/1/comments?sort=created&direction=asc&per_page=100&since=2026-10-26T23%3A58%3A59Z') ;;
+    *) echo "unexpected query: $*" >&2; exit 65 ;;
+  esac
+  case "$*" in *'&since='*) ;; *'--paginate '*) ;; *) echo "whole read is not paginated: $*" >&2; exit 65 ;; esac ;;
+esac
+case "$*" in
 *'issues?'*)
   if [ "$mode" = empty ]; then echo '[]'; elif [ "$mode" = pull ]; then echo '[{"number":1,"pull_request":{}}]'; else echo '[{"number":1}]'; fi ;;
 *'issues/1/comments?'*)

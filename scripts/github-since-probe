@@ -30,9 +30,9 @@ compare_listing() {
     local number=$1 kind=$2 path=$3 pass whole filtered only_whole only_filtered
     compared=$((compared + 1))
     for pass in 1 2; do
-        gh api --paginate "$path?per_page=100" | jq -sc --arg since "$since" '(add // []) | map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/whole"
+        gh api --paginate "$path" | jq -sc --arg since "$since" '(add // []) | map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/whole"
         whole_count=$((whole_count + 1))
-        gh api "$path?per_page=100&since=$encoded_earlier" | jq -c --arg since "$since" 'map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/filtered"
+        gh api "$path&since=$encoded_earlier" | jq -c --arg since "$since" 'map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/filtered"
         whole=$(cat "$tmp/whole")
         filtered=$(cat "$tmp/filtered")
         if [[ $whole == "$filtered" ]]; then break; fi
@@ -47,9 +47,9 @@ compare_listing() {
 }
 while IFS=$'\t' read -r number kind; do
     [[ -n $number ]] || continue
-    compare_listing "$number" issue-comments "repos/$repo/issues/$number/comments"
+    compare_listing "$number" issue-comments "repos/$repo/issues/$number/comments?per_page=100"
     if [[ $kind == pull ]]; then
-        compare_listing "$number" review-comments "repos/$repo/pulls/$number/comments"
+        compare_listing "$number" review-comments "repos/$repo/pulls/$number/comments?sort=created&direction=asc&per_page=100"
     fi
 done < "$tmp/items"
 printf 'compared %s listings, kept %s comments, read whole %s, differing %s\n' "$compared" "$kept" "$whole_count" "$differing"
