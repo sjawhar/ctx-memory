@@ -1,4 +1,4 @@
-use super::thread_fixtures::{answer, thread, Harness};
+use super::thread_fixtures::{answer, refusal_lines, thread, Harness};
 use crate::fixtures::runner_lib;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -1637,9 +1637,28 @@ fn a_non_open_status_is_outside_the_gate() -> Result<()> {
 }
 
 #[test]
+fn a_refused_cite_gate_session_names_itself() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let out = gate_run(
+        &h,
+        refused(),
+        json!({"stop":"error","exit":1,"refused":true}),
+    )?;
+    assert_eq!(
+        refusal_lines(&out),
+        ["run-cycle: the session was stopped by a model refusal: trial-test.r1g"]
+    );
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("cite gate refused decisions/x.md echo:C0EXAMPLE09/proof"));
+    assert!(h.calls().contains("marker advance w1"));
+    Ok(())
+}
+
+#[test]
 fn a_second_refusal_keeps_the_decline_logs_it_and_moves_the_marker() -> Result<()> {
     let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
     let out = gate_run(&h, refused(), refused())?;
+    assert_eq!(refusal_lines(&out), [] as [String; 0]);
     assert!(String::from_utf8_lossy(&out.stderr)
         .contains("cite gate refused decisions/x.md echo:C0EXAMPLE09/proof"));
     assert_eq!(
