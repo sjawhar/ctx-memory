@@ -153,7 +153,8 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         replay_cohort: None,
     };
     let publishing = Instant::now();
-    let published = writer.publish(staged, &records, manifest)?;
+    let (published, mut parts) = writer.publish(staged, &records, manifest)?;
+    let cursors_started = Instant::now();
     // The streams that stored their messages move their own cursors; a failed stream holds only
     // its own, so the next fetch re-reads only what this one did not store.
     check_lease(lease.as_ref(), "moving the cursors")?;
@@ -162,16 +163,13 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     if backfills.finish(&published.manifest) {
         backfill::write(&data.backfill(), &backfills)?;
     }
+    parts.cursors = cursors_started.elapsed().as_secs_f64();
+    let keeping = Instant::now();
     keep_index(index, data, lease.as_ref());
+    parts.keep = keeping.elapsed().as_secs_f64();
     let published_in = publishing.elapsed();
     release_the_lease(lease);
-    eprintln!(
-        "ctx fetch: timing: index {:.1} s, sources {:.1} s, publish {:.1} s, total {:.1} s",
-        indexed.as_secs_f64(),
-        sourced.as_secs_f64(),
-        published_in.as_secs_f64(),
-        started.elapsed().as_secs_f64()
-    );
+    parts.report(indexed, sourced, published_in, started);
     Ok(FetchOutcome {
         published,
         errored,
@@ -182,15 +180,24 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
 /// Opens the fetch index and reads into it the windows it lacks, saying in one line how the
 /// kept index was found and how many windows it lacked.
 fn open_index(data: &DataDir, state: &StateDir) -> Result<FetchIndex> {
+    let copying = Instant::now();
     let mut index = FetchIndex::open(data, state)?;
+    let copy = copying.elapsed();
+    let catching_up = Instant::now();
     // What the windows the kept index has not read delivered — a window whose write-back
     // failed, or one a run with an older kept index published — counts as delivered too.
     let caught_up = index.catch_up(data)?;
+    let catch_up = catching_up.elapsed();
     let opened = match index.opened() {
         Opened::Kept { bytes } => format!("kept, {bytes} bytes"),
         Opened::Rebuilt { why } => format!("rebuilt ({why})"),
     };
     eprintln!("ctx fetch: index: {opened}, {caught_up} window(s) caught up");
+    eprintln!(
+        "ctx fetch: index timing: copy {:.1} s, catch-up {:.1} s",
+        copy.as_secs_f64(),
+        catch_up.as_secs_f64()
+    );
     Ok(index)
 }
 
@@ -228,6 +235,39 @@ pub struct Published {
     pub delta: Delta,
 }
 
+#[derive(Default)]
+struct PublishTiming {
+    window: f64,
+    previous: f64,
+    delta: f64,
+    complete: f64,
+    index: f64,
+    cursors: f64,
+    keep: f64,
+}
+
+impl PublishTiming {
+    fn report(
+        &self,
+        indexed: std::time::Duration,
+        sourced: std::time::Duration,
+        published: std::time::Duration,
+        started: Instant,
+    ) {
+        eprintln!(
+            "ctx fetch: publish timing: window {:.1} s, previous {:.1} s, delta {:.1} s, complete {:.1} s, index {:.1} s, cursors {:.1} s, keep {:.1} s",
+            self.window, self.previous, self.delta, self.complete, self.index, self.cursors, self.keep
+        );
+        eprintln!(
+            "ctx fetch: timing: index {:.1} s, sources {:.1} s, publish {:.1} s, total {:.1} s",
+            indexed.as_secs_f64(),
+            sourced.as_secs_f64(),
+            published.as_secs_f64(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+}
+
 /// What a fetch and a replay both publish a staged window with.
 struct Publisher<'a> {
     context: &'a Context,
@@ -248,10 +288,16 @@ impl Publisher<'_> {
         staged: Window,
         records: &[SourcedRecord],
         manifest: Manifest,
-    ) -> Result<Published> {
+    ) -> Result<(Published, PublishTiming)> {
+        let mut timing = PublishTiming::default();
+        let started = Instant::now();
         check_lease(self.lease, "writing the window")?;
         write_window(&staged, records, &manifest)?;
+        timing.window = started.elapsed().as_secs_f64();
+        let started = Instant::now();
         let previous = windows::previous(&self.data.windows(), &staged.id)?;
+        timing.previous = started.elapsed().as_secs_f64();
+        let started = Instant::now();
         let snapshot = delta::open_snapshot(&self.context.tree, manifest.generated_at);
         let delta = delta::compute(
             &self.context.tree,
@@ -265,10 +311,14 @@ impl Publisher<'_> {
         )?;
         // Write delta.json, delta.md, and open-snapshot.json before completing the staged window.
         delta::write(&staged, &snapshot, &delta)?;
+        timing.delta = started.elapsed().as_secs_f64();
+        let started = Instant::now();
         // The compute can wait on Vertex AI for a long time, long enough for this copy to lose
         // the lease; a copy that lost it publishes nothing, so the window stays staged.
         check_lease(self.lease, "publishing the window")?;
         let window = windows::complete(staged, &self.data.windows())?;
+        timing.complete = started.elapsed().as_secs_f64();
+        let started = Instant::now();
         // The index learns what this window delivered only once the window is published: a
         // message whose delivered version the index holds is one no later fetch delivers as new,
         // so a run that stopped before publishing must leave nothing there. An index write that
@@ -276,11 +326,15 @@ impl Publisher<'_> {
         if let Some(index) = self.index {
             index.index_window(&window)?;
         }
-        Ok(Published {
-            window,
-            manifest,
-            delta,
-        })
+        timing.index = started.elapsed().as_secs_f64();
+        Ok((
+            Published {
+                window,
+                manifest,
+                delta,
+            },
+            timing,
+        ))
     }
 }
 
@@ -422,7 +476,7 @@ pub fn replay(context: &Context, options: &ReplayOptions) -> Result<ReplayOutcom
                 replay_of: Some(origin.clone()),
                 replay_cohort: Some(cohort.sha256.clone()),
             };
-            written.push(writer.publish(staged, &records, manifest)?);
+            written.push(writer.publish(staged, &records, manifest)?.0);
         }
         check_lease(lease.as_ref(), "noting the replayed window")?;
         progress.replayed.insert(origin.clone());

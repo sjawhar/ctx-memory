@@ -364,6 +364,82 @@ fn a_second_fetch_keeps_the_index_and_catches_up_nothing() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn the_fetch_names_how_long_each_part_of_index_and_publish_took() -> Result<()> {
+    let root = scratch("phase-parts")?;
+    let tree = tree(&root)?;
+    let output = shared_fetch(
+        &tree,
+        &root.join("state"),
+        &root.join("data"),
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    remove_scratch(&root)?;
+    let lines = fetch_lines(&output);
+    let parse = |prefix: &str, names: &[&str]| -> Result<Vec<f64>> {
+        let matching: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .collect();
+        assert_eq!(matching.len(), 1, "{prefix}: {lines:?}");
+        let parts: Vec<_> = matching
+            .first()
+            .context("missing timing line")?
+            .split(", ")
+            .collect();
+        assert_eq!(parts.len(), names.len(), "{prefix}: {parts:?}");
+        parts
+            .iter()
+            .zip(names)
+            .map(|(part, name)| {
+                let number = part
+                    .strip_prefix(&format!("{name} "))
+                    .and_then(|part| part.strip_suffix(" s"))
+                    .context("missing phase name or seconds")?;
+                let (whole, tenth) = number.split_once('.').context("missing decimal")?;
+                assert!(!whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()));
+                assert_eq!(tenth.len(), 1);
+                Ok(number.parse()?)
+            })
+            .collect()
+    };
+    let index = parse("ctx fetch: index timing: ", &["copy", "catch-up"])?;
+    let publish = parse(
+        "ctx fetch: publish timing: ",
+        &[
+            "window", "previous", "delta", "complete", "index", "cursors", "keep",
+        ],
+    )?;
+    let total = parse(
+        "ctx fetch: timing: ",
+        &["index", "sources", "publish", "total"],
+    )?;
+    assert!(
+        index.iter().sum::<f64>() <= total.first().context("missing index")? + 0.1 + f64::EPSILON
+    );
+    assert!(
+        publish.iter().sum::<f64>()
+            <= total.get(2).context("missing publish")? + 0.1 + f64::EPSILON
+    );
+    let index_line = lines
+        .iter()
+        .position(|line| line.starts_with("ctx fetch: index: "))
+        .context("missing index line")?;
+    let index_timing = lines
+        .iter()
+        .position(|line| line.starts_with("ctx fetch: index timing: "))
+        .context("missing index timing")?;
+    assert_eq!(index_timing, index_line + 1);
+    let mut last = lines.iter().rev();
+    assert!(is_timing(last.next().context("missing total timing")?));
+    assert!(last
+        .next()
+        .context("missing publish timing")?
+        .starts_with("ctx fetch: publish timing: "));
+    Ok(())
+}
+
 /// Each source says how long it ran, in a line of its own once it ends and before the fetch's
 /// timing line, so the slow source of a slow run is read from the log rather than estimated.
 #[test]
