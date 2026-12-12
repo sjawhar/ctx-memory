@@ -174,6 +174,38 @@ fn a_second_limit_reports_the_unread_facts_of_each_held_stream() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_graphql_limit_reports_unanswered_for_each_held_stream() -> Result<()> {
+    let (_, baseline) = run(Vec::new(), 1)?;
+    let first = baseline.first().context("missing baseline")?;
+    let index = first
+        .iter()
+        .position(|request| request.target == "/graphql")
+        .context("baseline sent no GraphQL query")?;
+    let (observed, requests) = run(
+        vec![
+            limited(index + 1, 4000, Some(0)),
+            limited(index + 2, 4000, Some(0)),
+        ],
+        1,
+    )?;
+    assert_eq!(
+        requests.first().context("missing limited run")?.len(),
+        index + 2
+    );
+    let lines: Vec<_> = observed.stderr.iter().flat_map(|s| s.lines()).collect();
+    for name in ["alpha", "beta", "gamma", "quiet", "epsilon"] {
+        let expected = format!(
+            r#"{{"event":"facts-unread","stream":"github:example-org/{name}","reason":"unanswered-query","count":null,"retryable":false}}"#
+        );
+        assert!(
+            lines.contains(&expected.as_str()),
+            "missing {expected}: {lines:?}"
+        );
+    }
+    Ok(())
+}
 #[test]
 fn a_long_retry_after_does_not_hold_the_run() -> Result<()> {
     let start = Instant::now();

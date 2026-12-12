@@ -624,19 +624,20 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     for (installation, repo) in repos.iter().cycle().skip(start).take(repos.len()) {
         let stream = stream_id(repo);
         let mut reader = Reader::new(api, *installation, &mut governor);
-        if reader.globally_stopped() {
+        if let Some(reason) = reader.stop_reason() {
             state.unsettle(&stream);
             super::emit_stream(
                 &stream,
-                held_after_limit(repo, request).map(|collected| reported(collected, out.log)),
+                held_after_limit(repo, request, rule.is_some(), reason, None)
+                    .map(|collected| reported(collected, out.log)),
                 out.sink,
             )?;
             continue;
         }
         if let Some(head) = unchanged.get(&stream) {
             let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
-            let collected = if reader.globally_stopped() {
-                held_after_limit(repo, request)?
+            let collected = if let Some(reason) = reader.stop_reason() {
+                held_after_limit(repo, request, rule.is_some(), reason, Some(collected))?
             } else {
                 collected
             };
@@ -656,8 +657,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         };
         let collected =
             fresh.and_then(|()| collect_repo(repo, request, &exclusion, &mut facts, &mut reader));
-        let collected = if reader.globally_stopped() {
-            held_after_limit(repo, request)
+        let collected = if let Some(reason) = reader.stop_reason() {
+            held_after_limit(repo, request, rule.is_some(), reason, collected.ok())
         } else {
             collected
         };

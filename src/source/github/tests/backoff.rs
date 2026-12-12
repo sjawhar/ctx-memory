@@ -1,5 +1,6 @@
 //! The retry wait never holds a run for a spent primary limit or a long pause.
-use super::super::collect::secondary_wait;
+use super::super::collect::{held_after_limit, secondary_wait, Collected};
+use super::super::events::{Event, Unread, UnreadReason};
 use super::fixtures::*;
 use crate::api::github::Throttled;
 use std::time::Duration;
@@ -233,5 +234,170 @@ fn a_primary_limit_on_public_metadata_holds_only_its_installation() -> Result<()
         cursor_of(&outcome, &stream_id(&second))?.as_deref(),
         Some(WINDOW_END)
     );
+    Ok(())
+}
+
+fn limited_facts() -> Throttled {
+    Throttled {
+        status: 403,
+        retry_after: Some(Duration::ZERO),
+        remaining: Some(4000),
+    }
+}
+
+fn unread_events(fake: &FakeGithub) -> Vec<Unread> {
+    fake.logged
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            Event::FactsUnread(unread) => Some(unread.clone()),
+            Event::ReviewRequest(_) => None,
+        })
+        .collect()
+}
+
+fn stopped_read(graphql: bool, ruled: bool) -> Result<Vec<Unread>> {
+    let first = repo("example-org", "first");
+    let second = repo("example-org", "second");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![first.clone(), second.clone()])]),
+        ..FakeGithub::default()
+    };
+    for subject in [&first, &second] {
+        quiet(&fake, subject);
+    }
+    if graphql {
+        fake.page(
+            &issues_url(&api_base(), &first, SINCE),
+            page(vec![issue(1, "2026-10-25T10:00:00Z")]),
+        );
+        fake.page(
+            &issue_comments_url(&api_base(), &first, 1),
+            page(Vec::new()),
+        );
+        fake.fact_throttles
+            .borrow_mut()
+            .extend([limited_facts(), limited_facts()]);
+    } else {
+        fake.page(
+            &issues_url(&api_base(), &first, SINCE),
+            Page {
+                kind: PageKind::Throttled,
+                status: Some(403),
+                retry_after: Some(Duration::ZERO),
+                rate_remaining: Some(4000),
+                ..Page::default()
+            },
+        );
+    }
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
+    let mut configured = config(vec![1], 600, 2000);
+    if ruled {
+        configured.person_login = Some("example-person".into());
+    }
+    run(&fake, &request, &configured)?;
+    Ok(unread_events(&fake))
+}
+
+#[test]
+fn a_rest_stop_logs_unread_for_each_held_stream_only_under_the_rule() -> Result<()> {
+    let unread = stopped_read(false, true)?;
+    for name in ["first", "second"] {
+        let stream = format!("github:example-org/{name}");
+        assert!(
+            unread.contains(&Unread::new(
+                Some(&stream),
+                UnreadReason::RestThrottled,
+                None
+            )),
+            "{unread:?}"
+        );
+    }
+    assert_eq!(stopped_read(false, false)?, Vec::<Unread>::new());
+    Ok(())
+}
+
+#[test]
+fn a_fact_query_stop_logs_unanswered_for_each_held_stream() -> Result<()> {
+    let unread = stopped_read(true, true)?;
+    for name in ["first", "second"] {
+        let stream = format!("github:example-org/{name}");
+        assert!(
+            unread.contains(&Unread::new(
+                Some(&stream),
+                UnreadReason::UnansweredQuery,
+                None
+            )),
+            "{unread:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_prepass_stop_logs_unanswered_for_each_held_stream() -> Result<()> {
+    let first = repo("example-org", "first");
+    let second = repo("example-org", "second");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![first.clone(), second.clone()])]),
+        ..FakeGithub::default()
+    };
+    for subject in [&first, &second] {
+        quiet(&fake, subject);
+        fake.changed(subject, "2026-10-20T00:00:00Z");
+    }
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
+    let mut configured = config(vec![1], 600, 2000);
+    configured.person_login = Some("example-person".into());
+    let initial = run(&fake, &request, &configured)?;
+    fake.prepass_throttles
+        .borrow_mut()
+        .extend([limited_facts(), limited_facts()]);
+    fake.logged.borrow_mut().clear();
+    run(&fake, &next_request(&request, &initial)?, &configured)?;
+    let unread = unread_events(&fake);
+    for name in ["first", "second"] {
+        let stream = format!("github:example-org/{name}");
+        assert!(
+            unread.contains(&Unread::new(
+                Some(&stream),
+                UnreadReason::UnansweredQuery,
+                None
+            )),
+            "{unread:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_held_stream_preserves_earlier_unread_reasons() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let stream = stream_id(&subject);
+    let request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+    let prior = Unread::new(Some(&stream), UnreadReason::UnreadGate, Some(2));
+    let mut previous = Collected::new(WINDOW_END.to_owned());
+    previous.unread.push(prior.clone());
+    let held = held_after_limit(
+        &subject,
+        &request,
+        true,
+        UnreadReason::UnansweredQuery,
+        Some(previous),
+    )?;
+    assert!(held.unread.contains(&prior), "{:?}", held.unread);
+    assert!(held.unread.contains(&Unread::new(
+        Some(&stream),
+        UnreadReason::UnansweredQuery,
+        None
+    )));
+    assert_eq!(held.cursor, CURSOR);
+    assert!(held.records.is_empty());
     Ok(())
 }
