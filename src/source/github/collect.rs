@@ -882,7 +882,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
                         return Err(error);
                     };
-                    if budget.as_ref().is_some_and(|budget| budget.0 == 0) {
+                    if refusal.remaining != Some(0)
+                        && budget.as_ref().is_some_and(|budget| budget.0 == 0)
+                    {
+                        self.governor
+                            .refused_without_retry(refusal, UnreadReason::UnansweredQuery);
                         return Err(error.context("the GraphQL fact budget ran out"));
                     }
                     if !self
@@ -1094,7 +1098,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 retry_after: page.retry_after,
                 remaining: page.rate_remaining,
             };
-            if self.governor.budget == 0 {
+            if self.governor.budget == 0 && refusal.remaining != Some(0) {
+                self.governor
+                    .refused_without_retry(&refusal, UnreadReason::RestThrottled);
                 return Ok(Err(Stop::Budget));
             }
             if !self
@@ -1501,6 +1507,17 @@ impl Governor {
         {
             Some(remaining) if *remaining < self.floor => Some(Stop::RateLimit),
             _ => None,
+        }
+    }
+
+    /// Records a secondary refusal when the budget cannot pay for a retry, without sleeping.
+    fn refused_without_retry(&mut self, refusal: &Throttled, reason: UnreadReason) {
+        if self.limit() == Limited::None
+            && secondary_wait(refusal.retry_after, refusal.remaining).is_some()
+        {
+            self.set_limit(Limited::Paused);
+        } else {
+            self.pause(refusal, false, reason);
         }
     }
 

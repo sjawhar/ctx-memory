@@ -1,6 +1,7 @@
 //! The retry wait never holds a run for a spent primary limit or a long pause.
-use super::super::collect::{held_after_limit, secondary_wait, Collected};
+use super::super::collect::{held_after_limit, secondary_wait, Collected, Governor, Reader, Stop};
 use super::super::events::{Event, Unread, UnreadReason};
+use super::super::facts::FactsBudget;
 use super::fixtures::*;
 use crate::api::github::Throttled;
 use std::time::Duration;
@@ -68,6 +69,124 @@ fn a_fact_retry_spends_the_remaining_fact_budget() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_primary_limit_on_the_last_rest_request_is_not_retryable() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    fake.page(
+        &issues_url(&api_base(), &subject, SINCE),
+        Page {
+            kind: PageKind::Throttled,
+            status: Some(403),
+            rate_remaining: Some(0),
+            ..Page::default()
+        },
+    );
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let mut configured = config(vec![1], 1, 0);
+    configured.person_login = Some("example-person".into());
+    run(&fake, &request, &configured)?;
+    let events = unread_events(&fake);
+    let line = events
+        .iter()
+        .find(|event| event.reason == UnreadReason::RestThrottled)
+        .context(format!("missing rest-throttled event: {events:?}"))?;
+    assert!(!line.retryable, "{line:?}");
+    assert!(Event::FactsUnread(line.clone())
+        .line()
+        .contains(r#""reason":"rest-throttled","count":null,"retryable":false"#));
+    Ok(())
+}
+
+#[test]
+fn a_secondary_limit_with_no_rest_budget_stops_a_later_fact_limit() -> Result<()> {
+    for retry_after in [Some(Duration::from_secs(3)), None] {
+        let fake = FakeGithub::default();
+        fake.page(
+            "first",
+            Page {
+                kind: PageKind::Throttled,
+                status: Some(403),
+                retry_after: Some(Duration::from_secs(3)),
+                rate_remaining: Some(4000),
+                ..Page::default()
+            },
+        );
+        fake.fact_throttles.borrow_mut().push(Throttled {
+            status: 403,
+            retry_after,
+            remaining: Some(4000),
+        });
+        let mut governor = Governor::new(1, 0);
+        let mut reader = Reader::new(&fake, 1, &mut governor);
+        assert!(matches!(reader.page("first", 0, false)?, Err(Stop::Budget)));
+        let started = std::time::Instant::now();
+        let result =
+            reader.graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(1));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "later fact limit waited"
+        );
+        assert!(result.is_err());
+        assert_eq!(reader.stop_reason(), Some(UnreadReason::UnansweredQuery));
+        assert_eq!(fake.fact_queries(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secondary_limit_with_no_fact_budget_stops_a_later_fact_limit() {
+    for retry_after in [Some(Duration::from_secs(3)), None] {
+        let fake = FakeGithub::default();
+        fake.fact_throttles.borrow_mut().extend([
+            Throttled {
+                status: 403,
+                retry_after: Some(Duration::from_secs(3)),
+                remaining: Some(4000),
+            },
+            Throttled {
+                status: 403,
+                retry_after,
+                remaining: Some(4000),
+            },
+        ]);
+        let mut governor = Governor::new(10, 0);
+        let mut reader = Reader::new(&fake, 1, &mut governor);
+        let query = json!({"variables":{"o":"example"}});
+        assert!(reader.graphql_fact(&query, &mut FactsBudget(0)).is_err());
+        let started = std::time::Instant::now();
+        let result = reader.graphql_fact(&query, &mut FactsBudget(1));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "later fact limit waited"
+        );
+        assert!(result.is_err());
+        assert_eq!(reader.stop_reason(), Some(UnreadReason::UnansweredQuery));
+        assert_eq!(fake.fact_queries(), 2);
+    }
+}
+
+#[test]
+fn a_primary_limit_on_the_last_fact_query_stays_a_throttle() {
+    let fake = FakeGithub::default();
+    fake.fact_throttles.borrow_mut().push(Throttled {
+        status: 403,
+        retry_after: None,
+        remaining: Some(0),
+    });
+    let mut governor = Governor::new(10, 0);
+    let mut reader = Reader::new(&fake, 1, &mut governor);
+    let error = reader.graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(0));
+    assert!(
+        error.is_err_and(|error| error.downcast_ref::<Throttled>().is_some()
+            && !error.to_string().contains("budget")),
+        "primary refusal was hidden by the budget"
+    );
 }
 
 #[test]
