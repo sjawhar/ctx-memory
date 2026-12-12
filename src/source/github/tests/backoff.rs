@@ -38,14 +38,25 @@ fn a_fact_retry_spends_the_remaining_fact_budget() -> Result<()> {
         );
         fake.fact_throttles.borrow_mut().push(Throttled {
             status: 403,
-            retry_after: Some(Duration::ZERO),
+            retry_after: Some(if budget == 1 {
+                Duration::from_secs(3)
+            } else {
+                Duration::ZERO
+            }),
             remaining: Some(4000),
         });
         let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
         let mut configured = config(vec![1], 600, 2000);
         configured.person_login = Some("example-person".into());
         configured.facts_query_budget = budget;
+        let started = std::time::Instant::now();
         run(&fake, &request, &configured)?;
+        if budget == 1 {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "exhausted fact budget slept"
+            );
+        }
         assert_eq!(fake.fact_queries(), expected_calls, "budget {budget}");
         if budget == 1 {
             let watch: Value =

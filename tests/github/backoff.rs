@@ -328,7 +328,8 @@ fn a_discovery_stop_keeps_every_existing_github_cursor() -> Result<()> {
 #[test]
 fn a_rest_retry_is_not_sent_without_a_budget_unit() -> Result<()> {
     let mut stand = scenario();
-    stand.throttle = vec![limited(3, 4000, Some(0))];
+    stand.throttle = vec![limited(3, 4000, Some(3))];
+    let started = Instant::now();
     let (observed, _, _, requests) = run_configured(
         stand,
         ENDS.get(..1).context("missing first end")?,
@@ -336,6 +337,20 @@ fn a_rest_retry_is_not_sent_without_a_budget_unit() -> Result<()> {
         &[],
         false,
     )?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "budget exhaustion slept"
+    );
+    assert_eq!(
+        observed
+            .stderr
+            .iter()
+            .flat_map(|s| s.lines())
+            .filter(|s| s.contains("the source waits until"))
+            .count(),
+        0,
+        "budget exhaustion used the run's pause"
+    );
     let requests = requests.first().context("missing run")?;
     assert_eq!(requests.len(), 3, "a retry was sent without budget");
     assert_eq!(requests.last().context("missing refusal")?.status, 403);

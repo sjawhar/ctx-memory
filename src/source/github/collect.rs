@@ -882,6 +882,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     let Some(refusal) = error.downcast_ref::<Throttled>() else {
                         return Err(error);
                     };
+                    if budget.as_ref().is_some_and(|budget| budget.0 == 0) {
+                        return Err(error.context("the GraphQL fact budget ran out"));
+                    }
                     if !self
                         .governor
                         .pause(refusal, retried, UnreadReason::UnansweredQuery)
@@ -1091,14 +1094,14 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 retry_after: page.retry_after,
                 remaining: page.rate_remaining,
             };
+            if self.governor.budget == 0 {
+                return Ok(Err(Stop::Budget));
+            }
             if !self
                 .governor
                 .pause(&refusal, retried, UnreadReason::RestThrottled)
             {
                 return Ok(Err(Stop::Throttled));
-            }
-            if self.governor.budget == 0 {
-                return Ok(Err(Stop::Budget));
             }
             retried = true;
         };
