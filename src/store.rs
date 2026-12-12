@@ -152,6 +152,8 @@ impl Store {
     /// resolve wrote. This call writes the schema version straight away, so a caller that
     /// wants the store at `path` to hold a complete replay builds it elsewhere and links or
     /// copies it in, as [`Store::rebuild`] does.
+    /// It does not validate an existing store's version or recompute its keys; use
+    /// [`Store::load`] for a saved cache.
     ///
     /// # Errors
     ///
@@ -1354,6 +1356,72 @@ mod tests {
         assert_eq!(threaded, 2, "the rebuilt store holds no thread keys");
         assert!(!old_row, "the rebuilt store kept the schema 5 file's rows");
         assert!(reused, "the store this build wrote was rebuilt again");
+        Ok(())
+    }
+
+    /// A schema 6 cache can hold configured GitHub records under individual pointers. Its
+    /// windows are already read, so only a rebuild groups those records under their item.
+    /// A `github` record keeps its key and each record keeps its text. Rebuilding must not
+    /// populate `thread` metadata, and the rebuilt store is reused on the next load.
+    #[test]
+    fn a_schema_6_store_rebuilds_configured_github_thread_keys() -> Result<()> {
+        let root = scratch("configured-thread-keys")?;
+        let data = DataDir::new(root.join("data"));
+        let state = StateDir::new(root.join("state"));
+        let item = "gh-alt:example-org/tasks#58";
+        let comment = "gh-alt:example-org/tasks#58/comment/1";
+        let review = "gh-alt:example-org/tasks#58/review/2";
+        let other_item = "github:example-org/tasks#7";
+        let mut records = [
+            record(comment, "comment on the item"),
+            record(review, "review of the item"),
+            record("github:example-org/tasks#7/comment/3", "another item"),
+        ];
+        for entry in &mut records {
+            entry.stream = "github:example-org/tasks".to_owned();
+        }
+        window(&data, "20261025T120000Z-0000", at(12), &records)?;
+        let old = Store::load(&data, &state)?;
+        old.conn.execute_batch(
+            "UPDATE record SET thread_key = pointer WHERE scheme = 'gh-alt';
+             PRAGMA user_version = 6;",
+        )?;
+        let legacy = old.thread_records(item)?.is_empty() && old.unread(&data)?.is_empty();
+        drop(old);
+        let view = |found: Record| (found.pointer, found.thread, found.text);
+        let threads = |store: &Store| {
+            [item, comment, review, other_item]
+                .into_iter()
+                .map(|key| -> Result<_> {
+                    let members = store.thread_records(key)?.into_iter().map(view);
+                    Ok((key, members.collect::<Vec<_>>()))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let first = Store::load(&data, &state)?;
+        let rebuilt = first.rebuilt().is_some();
+        let regrouped = threads(&first)?;
+        drop(first);
+        let second = Store::load(&data, &state)?;
+        let reused = second.rebuilt().is_none();
+        let kept = threads(&second)?;
+        drop(second);
+        remove_scratch(&root)?;
+        let [on_item, under_item, elsewhere] = records.map(view);
+        let expected = vec![
+            (item, vec![on_item, under_item]),
+            (comment, Vec::new()),
+            (review, Vec::new()),
+            (other_item, vec![elsewhere]),
+        ];
+        assert!(
+            legacy,
+            "the schema 6 store did not keep per-pointer keys of read windows"
+        );
+        assert!(rebuilt, "a schema 6 store was opened as it was");
+        assert_eq!(regrouped, expected, "the schema 6 thread keys survived");
+        assert!(reused, "the rebuilt store was rebuilt again");
+        assert_eq!(kept, expected, "the reused store changed its threads");
         Ok(())
     }
 
