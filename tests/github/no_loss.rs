@@ -247,7 +247,7 @@ fn window(root: &Path, id: &str) -> Result<WindowSeen> {
     })
 }
 pub(super) fn run_scenario(settings: &str, per_run: &[&str]) -> Result<(Observed, usize)> {
-    let (observed, max, _) = run_configured(scenario(), &ENDS, settings, per_run)?;
+    let (observed, max, _, _) = run_configured(scenario(), &ENDS, settings, per_run)?;
     Ok((observed, max))
 }
 
@@ -292,7 +292,7 @@ fn run_configured(
     ends: &[&str],
     settings: &str,
     per_run: &[&str],
-) -> Result<(Observed, usize, Snapshots)> {
+) -> Result<(Observed, usize, Snapshots, Vec<Vec<String>>)> {
     let served = stand.serve()?;
     let root = scratch(&format!(
         "no-loss-{}",
@@ -303,6 +303,7 @@ fn run_configured(
     let mut windows = Vec::new();
     let mut stderr = Vec::new();
     let mut snapshots = Vec::new();
+    let mut requests = Vec::new();
     for (i, end) in ends.iter().enumerate() {
         if i > 0 {
             between_runs(
@@ -311,6 +312,12 @@ fn run_configured(
             );
         }
         let before = versions(&*served.stand.lock().map_err(|_| anyhow!("stand poisoned"))?);
+        let start = served
+            .stand
+            .lock()
+            .map_err(|_| anyhow!("stand poisoned"))?
+            .arrivals
+            .len();
         fs::write(tree.join("ctx.toml"), format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"before\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\nsleep_seconds = 1\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\nagent_logins = [\"*-agent\"]\n{settings}{}\n\n[[sources]]\nid = \"after\"\nkind = \"echo\"\nscheme = \"second\"\nstreams = [\"C0EXAMPLE02\"]\n", per_run.get(i).unwrap_or(&"")))?;
         let credential = json!({"app_id":"1234567","private_key":include_str!("../fixtures/jwt-signing-key.pem")}).to_string();
         let path = format!(
@@ -356,6 +363,16 @@ fn run_configured(
             .context("missing window id")?;
         windows.push(window(&root, id)?);
         let after = versions(&*served.stand.lock().map_err(|_| anyhow!("stand poisoned"))?);
+        let targets = served
+            .stand
+            .lock()
+            .map_err(|_| anyhow!("stand poisoned"))?
+            .arrivals
+            .iter()
+            .skip(start)
+            .map(|arrival| arrival.target.clone())
+            .collect();
+        requests.push(targets);
         snapshots.push((before, after));
         stderr.push(err);
     }
@@ -369,7 +386,7 @@ fn run_configured(
     };
     let max = served.max_in_flight.load(Ordering::SeqCst);
     fs::remove_dir_all(root)?;
-    Ok((observed, max, snapshots))
+    Ok((observed, max, snapshots, requests))
 }
 fn pointers(window: &WindowSeen) -> Vec<&str> {
     window
@@ -495,7 +512,8 @@ fn changed_run(drop_comment: bool) -> Result<(Observed, Snapshots)> {
         "2026-10-27T00:45:00Z",
         "2026-10-27T01:00:00Z",
     ];
-    let (observed, _, snapshots) = run_configured(changing_scenario(drop_comment), &ends, "", &[])?;
+    let (observed, _, snapshots, _) =
+        run_configured(changing_scenario(drop_comment), &ends, "", &[])?;
     let (_, after_first) = snapshots.first().context("missing first snapshot")?;
     ensure!(
         !after_first.contains_key("github:example-org/alpha#7/comment/7010"),
@@ -544,7 +562,7 @@ fn the_invariant_check_reports_a_comment_a_since_answer_left_out() -> Result<()>
 }
 #[test]
 fn the_reader_matches_the_golden_windows() -> Result<()> {
-    let (observed, _) = run_scenario("", &[])?;
+    let (observed, _, _, requests) = run_configured(scenario(), &ENDS, "", &[])?;
     let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/github/golden/no_loss.json");
     let value = json!({"generated_by":"ctx 0.4.11","reader":"v0.4.11","observed":observed});
     if std::env::var("CTX_WRITE_GOLDEN").as_deref() == Ok("1") {
@@ -579,6 +597,12 @@ fn the_reader_matches_the_golden_windows() -> Result<()> {
         r.pointer("/record/author").and_then(Value::as_str),
         Some("ci-agent" | "helper[bot]")
     )));
+    let epsilon_pointer = "github:example-org/epsilon#1/comment/50002";
+    assert!(
+        pointers(observed.windows.get(2).context("missing third window")?)
+            .contains(&epsilon_pointer),
+        "missing {epsilon_pointer}"
+    );
     let second = pointers(observed.windows.get(1).context("missing second window")?);
     for pointer in [
         "github:example-org/beta#2/comment/20002",
@@ -592,12 +616,17 @@ fn the_reader_matches_the_golden_windows() -> Result<()> {
         .iter()
         .any(|p| p.starts_with("github:example-org/epsilon")));
     let third = pointers(observed.windows.get(2).context("missing third window")?);
-    for pointer in [
-        "github:example-org/alpha#1/comment/1001",
-        "github:example-org/epsilon#1/comment/50002",
-    ] {
-        assert!(third.contains(&pointer), "missing {pointer}");
-    }
+    assert!(
+        third.contains(&"github:example-org/alpha#1/comment/1001"),
+        "missing github:example-org/alpha#1/comment/1001"
+    );
+    let second_requests = requests.get(1).context("missing second run's requests")?;
+    assert!(
+        !second_requests
+            .iter()
+            .any(|target| target.starts_with("/repos/example-org/epsilon/issues?")),
+        "push-only epsilon was read: {second_requests:?}"
+    );
     assert!(
         !pointers(observed.windows.get(3).context("missing fourth window")?)
             .iter()

@@ -75,6 +75,24 @@ const ACTIVITY_FIELDS: &str = "pushedAt \
      issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } } \
      pullRequests(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } }";
 
+/// Which changes the pre-pass must discover.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Asked {
+    /// Under the eligibility rule, only issues and pull requests can be stored.
+    ItemsOnly,
+    /// Without the rule, pushes and the default branch head are also read.
+    All,
+}
+impl Asked {
+    const fn fields(self) -> &'static str {
+        match self {
+            Self::ItemsOnly => "issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } } \
+                 pullRequests(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } }",
+            Self::All => ACTIVITY_FIELDS,
+        }
+    }
+}
+
 /// Built-in source for GitHub issues, pull requests, reviews, comments, and commits.
 pub struct GithubSource;
 
@@ -569,8 +587,13 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
 
     let (mut state, warnings) = State::load(&request.state_dir)?;
     warn(out.sink, warnings)?;
-    let unchanged = unchanged_repositories(&repos, request, &state, api, out.sink)?;
     let rule = config.rule()?;
+    let asked = if rule.is_some() {
+        Asked::ItemsOnly
+    } else {
+        Asked::All
+    };
+    let unchanged = unchanged_repositories(&repos, request, &state, api, out.sink, asked)?;
     if rule.is_some() {
         for gap in listing_unread {
             (out.log)(Event::FactsUnread(gap));
@@ -716,10 +739,10 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
 /// A REST read lists the issues and pull requests changed since the stream's stored time, the
 /// follow-ups of those alone, and the default branch's commits the stream does not hold. One
 /// query asks [`ACTIVITY_BATCH`] repositories for the newest `updatedAt` of an issue and of a
-/// pull request, `pushedAt`, and the default branch head's `oid` and `committedDate`. A
-/// repository has nothing to list when all those times are older than its stored time and its
-/// head is the one its cursor names (or the cursor names none). GitHub charges 1 point a query
-/// (`rateLimit { cost }`), whatever the batch holds, in the runs measured.
+/// pull request. Without the rule it also asks for `pushedAt` and the default branch head's
+/// `oid` and `committedDate`. A repository is quiet when the relevant times are older than its
+/// stored time and, when commits are read, its head is the one its cursor names (or the cursor
+/// names none). GitHub charges 1 point a query (`rateLimit { cost }`) whatever the batch holds.
 ///
 /// That holds because GitHub moves an issue's or pull request's `updatedAt` for every follow-up
 /// a REST read lists. Probed with the app's token on one busy repository (GraphQL
@@ -731,6 +754,9 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
 /// default branch: on a few repositories it was older than the head's commit time, so the head
 /// is asked too, and its `oid` catches a push of commits dated before the stored time.
 ///
+/// Under the eligibility rule `github:*@*` excludes all commits, so `collect_repo` skips the
+/// commits phase and the issue and pull-request times alone decide whether a repository is quiet.
+///
 /// Only a stream that is settled — whose cursor is the one a run proposed after reading it to
 /// the end with nothing held — is asked about; any other is read through REST. A batch that
 /// GitHub answers with an error, or without every repository, is read through REST. Each
@@ -741,6 +767,7 @@ fn unchanged_repositories<C: GithubApi + ?Sized>(
     state: &State,
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
+    asked: Asked,
 ) -> Result<BTreeMap<String, Option<String>>> {
     let mut candidates: BTreeMap<u64, Vec<(&Repo, Position)>> = BTreeMap::new();
     for (installation, repo) in repos {
@@ -763,12 +790,12 @@ fn unchanged_repositories<C: GithubApi + ?Sized>(
     let mut unchanged = BTreeMap::new();
     for (installation, listed) in candidates {
         for batch in listed.chunks(ACTIVITY_BATCH) {
-            let asked: Vec<&Repo> = batch.iter().map(|(repo, _)| *repo).collect();
-            match newest_changes(api, installation, &asked) {
+            let batch_repos: Vec<&Repo> = batch.iter().map(|(repo, _)| *repo).collect();
+            match newest_changes(api, installation, &batch_repos, asked) {
                 Ok(activity) => {
                     for ((repo, position), activity) in batch.iter().zip(activity) {
                         let quiet = activity.newest.is_none_or(|time| time < position.stored);
-                        let same_head = position
+                        let same_head = asked == Asked::ItemsOnly || position
                             .head
                             .as_ref()
                             .is_none_or(|head| activity.head.as_ref() == Some(head));
@@ -801,6 +828,7 @@ fn newest_changes<C: GithubApi + ?Sized>(
     api: &C,
     installation: u64,
     repos: &[&Repo],
+    asked: Asked,
 ) -> Result<Vec<Activity>> {
     let mut parameters = Vec::with_capacity(repos.len());
     let mut fields = Vec::with_capacity(repos.len());
@@ -808,7 +836,8 @@ fn newest_changes<C: GithubApi + ?Sized>(
     for (index, repo) in repos.iter().enumerate() {
         parameters.push(format!("$o{index}: String!, $n{index}: String!"));
         fields.push(format!(
-            "r{index}: repository(owner: $o{index}, name: $n{index}) {{ {ACTIVITY_FIELDS} }}"
+            "r{index}: repository(owner: $o{index}, name: $n{index}) {{ {} }}",
+            asked.fields()
         ));
         variables.insert(format!("o{index}"), Value::String(repo.owner.clone()));
         variables.insert(format!("n{index}"), Value::String(repo.name.clone()));
@@ -848,7 +877,7 @@ fn newest_changes<C: GithubApi + ?Sized>(
                 .with_context(|| {
                     format!("its answer says nothing of {}/{}", repo.owner, repo.name)
                 })?;
-            newest_change(node)
+            newest_change(node, asked)
                 .with_context(|| format!("reading its answer for {}/{}", repo.owner, repo.name))
         })
         .collect()
@@ -857,20 +886,23 @@ fn newest_changes<C: GithubApi + ?Sized>(
 /// One repository's answer: the newest of its times, or `None` when it has no issue, pull
 /// request or commit, and its default branch head. A field the query asked for and the answer
 /// lacks is an error.
-fn newest_change(node: &Value) -> Result<Activity> {
-    let mut times = vec![nullable_time(node, "pushedAt")?];
+fn newest_change(node: &Value, asked: Asked) -> Result<Activity> {
+    let mut times = Vec::new();
     let mut head = None;
-    let branch = node
-        .get("defaultBranchRef")
-        .context("no defaultBranchRef")?;
-    if !branch.is_null() {
-        let target = branch.get("target").context("no default branch target")?;
-        times.push(Some(required_time(target, "committedDate")?));
-        let oid = target
-            .get("oid")
-            .and_then(Value::as_str)
-            .context("no default branch oid")?;
-        head = Some(oid.to_owned());
+    if asked == Asked::All {
+        times.push(nullable_time(node, "pushedAt")?);
+        let branch = node
+            .get("defaultBranchRef")
+            .context("no defaultBranchRef")?;
+        if !branch.is_null() {
+            let target = branch.get("target").context("no default branch target")?;
+            times.push(Some(required_time(target, "committedDate")?));
+            let oid = target
+                .get("oid")
+                .and_then(Value::as_str)
+                .context("no default branch oid")?;
+            head = Some(oid.to_owned());
+        }
     }
     for connection in ["issues", "pullRequests"] {
         let nodes = node
