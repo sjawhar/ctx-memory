@@ -126,8 +126,8 @@ fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
     );
     assert_eq!(
         api.hits("/graphql")?,
-        if matches!(facts, FillFacts::Throttled | FillFacts::ThrottledListing) {
-            // A second rate refusal stops the run before it can ask for item facts.
+        if matches!(facts, FillFacts::Throttled) {
+            // A second secondary limit stops the run before it can ask for item facts.
             0
         } else if matches!(facts, FillFacts::Unanswered) || facts.reads_heads() {
             2
@@ -430,8 +430,8 @@ pub(super) fn fill_listing(
     if matches!(facts, FillFacts::ThrottledListing) {
         api.then_json_with_headers(
             "/installation/repositories",
-            429,
-            &[("retry-after", "0")],
+            403,
+            &[("x-ratelimit-remaining", "0")],
             r#"{"message":"slow down"}"#,
         )?;
     }
