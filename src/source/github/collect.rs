@@ -884,7 +884,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         return Err(error.context("GitHub refused the newest token too, after the token secret was read again"));
                     }
                     if budget.as_ref().is_some_and(|budget| budget.0 == 0) {
-                        return Err(error.context("the GraphQL fact budget ran out"));
+                        return Err(error.context(FactBudgetExhausted));
                     }
                     self.api
                         .read_tokens_again()
@@ -903,7 +903,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                             UnreadReason::RestThrottled,
                             "the run has no budget to retry",
                         );
-                        return Err(error.context("the GraphQL fact budget ran out"));
+                        return Err(error.context(FactBudgetExhausted));
                     }
                     if !self
                         .governor

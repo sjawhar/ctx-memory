@@ -68,6 +68,19 @@ fn a_fact_retry_spends_the_remaining_fact_budget() -> Result<()> {
                 .pointer("/items/github:example-org~1tasks")
                 .and_then(Value::as_array)
                 .is_some_and(|items| items.contains(&json!(1))));
+            let unread = unread_events(&fake);
+            assert!(
+                unread.contains(&Unread::new(
+                    Some("github:example-org/tasks"),
+                    UnreadReason::GraphqlBudget,
+                    Some(1)
+                )),
+                "{unread:?}"
+            );
+            assert_eq!(
+                watch.get("resume"),
+                Some(&json!(["github:example-org/tasks", 1]))
+            );
         }
     }
     Ok(())
@@ -377,6 +390,19 @@ fn a_fact_retry_after_a_401_is_charged_before_sending() -> Result<()> {
                 .pointer("/items/github:example-org~1tasks")
                 .and_then(Value::as_array)
                 .is_some_and(|items| items.contains(&json!(1))));
+            let unread = unread_events(&fake);
+            assert!(
+                unread.contains(&Unread::new(
+                    Some("github:example-org/tasks"),
+                    UnreadReason::GraphqlBudget,
+                    Some(1)
+                )),
+                "{unread:?}"
+            );
+            assert_eq!(
+                watch.get("resume"),
+                Some(&json!(["github:example-org/tasks", 1]))
+            );
         }
     }
     Ok(())
