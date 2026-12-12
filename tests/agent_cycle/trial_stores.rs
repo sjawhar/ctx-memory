@@ -24,30 +24,53 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// A port no listener holds now: the trial's own ports, 8181 and 8182, are moved to two of these,
-/// so a test run never meets another program's server on them.
-fn free_port() -> Result<std::net::TcpListener> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?)
-}
-
 /// The `ctx` the trial and the runner stand-in call: the real binary, which first notes the
 /// state and data directories it is given in `ctx-env`, and, after every command but `serve`,
 /// the store files under the scratch the trial makes in `store-samples`, one line a command.
 /// `serve` notes the tree its server clones in `server-<the trial's port>` and becomes the
-/// server, so the trial stops it by the process it started.
+/// server, so the trial stops it by the process it started. Its local listener binds port 0;
+/// a pipe reader records the address it announces for calls to the trial's fixed URLs.
 const CTX: &str = r#"#!/bin/sh
 set -eu
 printf '%s\t%s\n' "${CTX_STATE_DIR-}" "${CTX_DATA_DIR-}" >> '@ROOT@/ctx-env'
-moved() { printf '%s' "$1" | sed -e 's/127\.0\.0\.1:8181/127.0.0.1:@MAIN@/g' -e 's/127\.0\.0\.1:8182/127.0.0.1:@WINDOWS@/g'; }
-if [ -n "${CTX_SERVER-}" ]; then CTX_SERVER="$(moved "$CTX_SERVER")"; fi
-if [ -n "${CTX_SERVER_AUDIENCE-}" ]; then CTX_SERVER_AUDIENCE="$(moved "$CTX_SERVER_AUDIENCE")"; fi
+moved() {
+    main=0 windows=0
+    for slot in 8181 8182; do
+        if [ -f "@ROOT@/address-$slot" ]; then
+            read -r pid port < "@ROOT@/address-$slot" || :
+            if [ -n "${pid-}" ] && kill -0 "$pid" 2>/dev/null; then
+                case "$slot" in 8181) main="$port" ;; 8182) windows="$port" ;; esac
+            fi
+        fi
+    done
+    printf '%s' "$1" | sed -e "s/127\\.0\\.0\\.1:8181/127.0.0.1:$main/g" -e "s/127\\.0\\.0\\.1:8182/127.0.0.1:$windows/g"
+}
 if [ "${1-}" = serve ]; then
     case "$*" in *8182*) slot=8182 ;; *) slot=8181 ;; esac
     printf '%s\n' "$CTX_MEMORY_REMOTE" > "@ROOT@/server-$slot"
     printf '%s\n' "$CTX_DATA_DIR" > "@ROOT@/server-data-$slot"
+    rm -f "@ROOT@/address-$slot"
+    pipe="@ROOT@/ready-$slot-$$"
+    mkfifo "$pipe"
+    (
+        while IFS= read -r line; do
+            case "$line" in
+                'local-listen 127.0.0.1:'*)
+                    printf '%s %s\n' "$$" "${line##*:}" > "@ROOT@/address-$slot-$$"
+                    mv "@ROOT@/address-$slot-$$" "@ROOT@/address-$slot"
+                    printf '%s %s\n' "$slot" "${line##*:}" >> '@ROOT@/bound-ports'
+                    ;;
+            esac
+            printf '%s\n' "$line"
+        done < "$pipe"
+        rm -f "$pipe"
+    ) &
+    for arg do shift; set -- "$@" "$(printf '%s' "$arg" | sed -e 's/127\.0\.0\.1:818[12]/127.0.0.1:0/g')"; done
+    exec '@CTX@' "$@" > "$pipe"
 fi
+if [ -n "${CTX_SERVER-}" ]; then CTX_SERVER="$(moved "$CTX_SERVER")"; fi
+if [ -n "${CTX_SERVER_AUDIENCE-}" ]; then CTX_SERVER_AUDIENCE="$(moved "$CTX_SERVER_AUDIENCE")"; fi
 for arg do shift; set -- "$@" "$(moved "$arg")"; done
-if [ "${1-}" = serve ]; then exec '@CTX@' "$@"; fi
 status=0
 '@CTX@' "$@" || status=$?
 { find '@ROOT@/tmp' -name store.sqlite3 -print 2>/dev/null | sort | tr '\n' ' '; echo; } >> '@ROOT@/store-samples'
@@ -246,13 +269,9 @@ impl Trial {
             root.join("records.txt"),
             "decisions/example.md\ndecisions/other.md\ndecisions/body.md\n",
         )?;
-        let (main, windows) = (free_port()?, free_port()?);
         let ctx = CTX
             .replace("@ROOT@", &root.display().to_string())
-            .replace("@CTX@", env!("CARGO_BIN_EXE_ctx"))
-            .replace("@MAIN@", &main.local_addr()?.port().to_string())
-            .replace("@WINDOWS@", &windows.local_addr()?.port().to_string());
-        drop((main, windows));
+            .replace("@CTX@", env!("CARGO_BIN_EXE_ctx"));
         let runner = RUNNER
             .replace("@ROOT@", &root.display().to_string())
             .replace(
@@ -387,6 +406,29 @@ impl Drop for Trial {
 
 /// A commit of example-org/tasks, which the eligibility rule drops.
 const COMMIT: &str = "github:example-org/tasks@d56570d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7";
+
+/// Each of the trial's servers, A, the windows control's W and B, binds port 0 and announces
+/// the port it got, which the trial's calls then use.
+#[test]
+fn each_trial_server_announces_the_port_it_bound() -> Result<()> {
+    let trial = Trial::new()?;
+    let out = trial.run()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bound = std::fs::read_to_string(trial.root.join("bound-ports"))?;
+    let slots: Vec<&str> = bound
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(slot, _)| slot))
+        .collect();
+    ensure!(
+        slots == ["8181", "8182", "8181"],
+        "expected A, W and B: {bound}"
+    );
+    Ok(())
+}
 
 /// A window published after startup contains another message in an existing thread. All three
 /// servers must see the two original messages, not the new one; the first count is the control
