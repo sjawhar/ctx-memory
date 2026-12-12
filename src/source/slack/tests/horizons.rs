@@ -263,7 +263,8 @@ fn after_a_long_hold_each_slice_counts_its_horizons_from_its_own_start() -> Resu
     let cursor = at("2026-10-01T00:00:00Z")?;
     let end = cursor + Duration::days(45);
     let channel = "C0EXAMPLE01".to_owned();
-    let discovered = slack_ts(cursor - Duration::hours(24));
+    let discovered_at = cursor - Duration::hours(24);
+    let discovered = slack_ts(discovered_at);
     let tracked = slack_ts(cursor - Duration::days(40));
     let future = slack_ts(cursor + Duration::days(40));
     let discovered_replies = [3_i64, 10, 17].map(|days| slack_ts(cursor + Duration::days(days)));
@@ -332,38 +333,55 @@ fn after_a_long_hold_each_slice_counts_its_horizons_from_its_own_start() -> Resu
     }
     std::fs::remove_dir_all(&root)?;
 
+    // Each slice first reads the history from 48 hours before its own start. Once that read
+    // begins after `discovered`'s parent, which the index then follows, the slice reads on back
+    // to that parent, through the moment before its first read began (`read_back`). The tracked
+    // thread's parent is older than each slice's thread horizon, so no read goes back to it.
+    let first_read =
+        |start: DateTime<Utc>| (start - Duration::hours(48), start + Duration::days(7));
+    let read_back = |start: DateTime<Utc>| {
+        (
+            discovered_at,
+            start - Duration::hours(48) - Duration::microseconds(1),
+        )
+    };
+    let [first, second, third] = [0_i64, 7, 14].map(|days| cursor + Duration::days(days));
     assert_slice_requests(
         &api,
         &channel,
         &[
-            (cursor - Duration::hours(48), cursor + Duration::days(7)),
-            (cursor + Duration::days(5), cursor + Duration::days(14)),
-            (cursor + Duration::days(12), cursor + Duration::days(21)),
+            &[first_read(first)],
+            &[first_read(second), read_back(second)],
+            &[first_read(third), read_back(third)],
         ],
         &[tracked.as_str(), discovered.as_str()],
     );
     Ok(())
 }
 
+/// Checks the history calls of successive slices, each slice's in the order it made them, and
+/// that each slice read each thread of `polled` once.
 fn assert_slice_requests(
     api: &FakeSlackApi,
     channel: &str,
-    bounds: &[(DateTime<Utc>, DateTime<Utc>)],
+    slices: &[&[(DateTime<Utc>, DateTime<Utc>)]],
     polled: &[&str],
 ) {
-    let history: Vec<HistoryCall> = bounds
+    let history: Vec<HistoryCall> = slices
         .iter()
+        .copied()
+        .flatten()
         .map(|&(oldest, latest)| (channel.to_owned(), oldest, latest))
         .collect();
     assert_eq!(*api.history_calls.borrow(), history);
     let reply_calls = api.reply_calls.borrow();
-    assert_eq!(reply_calls.len(), polled.len() * bounds.len());
+    assert_eq!(reply_calls.len(), polled.len() * slices.len());
     for parent in polled {
         let polls = reply_calls
             .iter()
             .filter(|(called_channel, called)| called_channel == channel && called == parent)
             .count();
-        assert_eq!(polls, bounds.len(), "polls of thread {parent}");
+        assert_eq!(polls, slices.len(), "polls of thread {parent}");
     }
 }
 

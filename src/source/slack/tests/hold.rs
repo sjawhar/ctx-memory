@@ -54,7 +54,11 @@ fn a_four_day_hold_loses_no_reply() -> Result<()> {
         channel,
         &[c],
     ));
-    reports.extend(cursor_differences(&catch_up, channel, &[request.window_end]));
+    reports.extend(cursor_differences(
+        &catch_up,
+        channel,
+        &[request.window_end],
+    ));
     assert!(reports.is_empty(), "{}", reports.join("\n"));
     Ok(())
 }

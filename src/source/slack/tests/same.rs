@@ -10,8 +10,8 @@ fn with_no_hold_a_fetch_reads_the_window_end_records_and_the_replies_counted_fro
 }
 
 #[test]
-fn with_a_one_day_thread_poll_the_first_replies_are_counted_one_day_from_the_cursor(
-) -> Result<()> {
+fn with_a_one_day_thread_poll_the_first_replies_are_counted_one_day_from_the_cursor() -> Result<()>
+{
     no_hold(1)
 }
 
@@ -29,8 +29,14 @@ fn no_hold(thread_poll_days: u32) -> Result<()> {
         &BTreeMap::from([(
             channel.to_owned(),
             BTreeMap::from([
-                (slack_ts(c - Duration::days(40)), slack_ts(c - poll + Duration::minutes(6))),
-                (slack_ts(c - Duration::days(41)), slack_ts(c - poll - Duration::hours(2))),
+                (
+                    slack_ts(c - Duration::days(40)),
+                    slack_ts(c - poll + Duration::minutes(6)),
+                ),
+                (
+                    slack_ts(c - Duration::days(41)),
+                    slack_ts(c - poll - Duration::hours(2)),
+                ),
             ]),
         )]),
     )?;

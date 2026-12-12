@@ -494,9 +494,9 @@ mod v0_4_5 {
 /// For generated channels of threads posted from minutes to 45 days ago, answered before and
 /// after the cursor and after the window end, the fetch stores every record the 0.4.5 fetch
 /// ([`v0_4_5`], its own code run against a copy of the same stub) stored, and reads no thread
-/// that fetch did not read, except a thread whose parent the history is now read back past and
-/// whose first reply came more than 48 hours late; the records it stores beyond the 0.4.5
-/// fetch's are only that thread's.
+/// that fetch did not read, except a thread its horizons, counted from the cursor rather than
+/// the window end, newly reach ([`reached_from_the_cursor`]); the records it stores beyond the
+/// 0.4.5 fetch's are only those threads'.
 #[test]
 fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
     let end = at("2026-10-25T18:00:00Z")?;
@@ -541,10 +541,10 @@ fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
                 "seed {seed}: {record} was lost"
             );
         }
-        let read_back = end - Duration::days(30)..start.min(end - Duration::hours(48));
+        let reached = reached_from_the_cursor(&threads, &index, start, end)?;
         for parent in read_now.difference(&read_before) {
             assert!(
-                read_back.contains(&slack_timestamp(parent)?),
+                reached.contains(parent),
                 "seed {seed}: {parent} was read though the 0.4.5 fetch did not read it"
             );
         }
@@ -573,6 +573,49 @@ fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
         "no generated channel read fewer threads than before"
     );
     Ok(())
+}
+
+/// The threads of `threads` that a fetch from cursor `start`, which starts from `index`, can
+/// read and the 0.4.5 fetch, which counts its horizons from the window end `end`, cannot:
+/// - a thread the index follows for 30 days after its last reply counted from the cursor, but
+///   not counted from the window end;
+/// - a thread with a reply since the cursor whose parent the 0.4.5 history read, from the
+///   earlier of the cursor and 48 hours before the window end, does not show, but the fetch's
+///   history reads can: its first-reply read, from 48 hours before the cursor, and its read on
+///   back from there to the oldest parent of a followed thread posted since its thread horizon,
+///   30 days before the cursor.
+fn reached_from_the_cursor(
+    threads: &[Generated],
+    index: &ThreadIndex,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<BTreeSet<String>> {
+    let horizon = start - Duration::days(30);
+    let read_from = start - Duration::hours(48);
+    let mut reached = BTreeSet::new();
+    let mut read_back_to = read_from;
+    for (parent, latest) in index.get(CHANNEL).into_iter().flatten() {
+        let latest_at = slack_timestamp(latest)?;
+        if latest_at < horizon {
+            continue;
+        }
+        if latest_at < end - Duration::days(30) {
+            reached.insert(parent.clone());
+        }
+        let posted = slack_timestamp(parent)?;
+        if (horizon..read_from).contains(&posted) {
+            read_back_to = read_back_to.min(posted);
+        }
+    }
+    let shown_before = start.min(end - Duration::hours(48));
+    for thread in threads {
+        if (read_back_to..shown_before).contains(&thread.parent)
+            && thread.replies.last().is_some_and(|newest| *newest > start)
+        {
+            reached.insert(slack_ts(thread.parent));
+        }
+    }
+    Ok(reached)
 }
 
 /// Slack as a read at `seen` shows the generated `threads`: each thread posted by then, with

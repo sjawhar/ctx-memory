@@ -143,6 +143,105 @@ fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
     );
     Ok(())
 }
+
+/// Each indexed channel keeps a thread for 30 days after its last reply, counted from its own
+/// cursor, as its thread horizon counts. A channel whose cursor is held behind keeps the threads
+/// its next fetches still follow, whether this run reads it or not, while a thread idle that long
+/// before a current channel's cursor, or before the window end for a channel with no cursor,
+/// still leaves the index. One cutoff for every channel, from the window end or from the oldest
+/// cursor, would drop the held threads or keep the idle ones.
+#[test]
+fn a_current_channel_does_not_prune_a_held_channels_thread() -> Result<()> {
+    let root = scratch("held-channel-retention")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let current = "C0EXAMPLE01";
+    let held = "C0EXAMPLE02";
+    let omitted = "C0EXAMPLE03";
+    let no_cursor = "C0EXAMPLE04";
+    // The idle threads' last reply is 32 days before the window end: past 30 days from the
+    // current cursor and from the window end. The held threads' last replies are past 30 days
+    // from the window end too, but within 30 days of their channels' cursors, 6 and 10 days
+    // back, and the held channel's fetch finds a reply its index did not know yet.
+    let idle = slack_ts(end - Duration::days(40));
+    let idle_reply = slack_ts(end - Duration::days(32));
+    let held_thread = slack_ts(end - Duration::days(37));
+    let held_known = slack_ts(end - Duration::days(35));
+    let held_reply = slack_ts(end - Duration::days(34));
+    let omitted_thread = slack_ts(end - Duration::days(39));
+    let omitted_reply = slack_ts(end - Duration::days(38));
+    let mut index = ThreadIndex::new();
+    for (channel, parent, latest) in [
+        (current, &idle, &idle_reply),
+        (held, &held_thread, &held_known),
+        (omitted, &omitted_thread, &omitted_reply),
+        (no_cursor, &idle, &idle_reply),
+    ] {
+        update_thread_activity(&mut index, channel, parent, latest)?;
+    }
+    write_index(&root, &index)?;
+    let mut api = FakeSlackApi::default();
+    api.replies_by_thread.insert(
+        (held.to_owned(), held_thread.clone()),
+        thread(&held_thread, &[&held_known, &held_reply]),
+    );
+    let channels = vec![current.to_owned(), held.to_owned()];
+    let mut request = fetch_request(&root, end, channels, Vec::new());
+    for (channel, cursor) in [
+        (current, end - Duration::minutes(15)),
+        (held, end - Duration::days(6)),
+        (omitted, end - Duration::days(10)),
+    ] {
+        request.cursors.insert(
+            channel.to_owned(),
+            cursor.to_rfc3339_opts(SecondsFormat::Secs, true),
+        );
+    }
+    let messages = fetch_messages(&request, &api)?;
+    let kept = read_thread_index(&request.state_dir)?;
+    std::fs::remove_dir_all(&root)?;
+
+    for (channel, parent, latest) in [
+        (held, &held_thread, &held_reply),
+        (omitted, &omitted_thread, &omitted_reply),
+    ] {
+        assert_eq!(
+            kept.get(channel).and_then(|threads| threads.get(parent)),
+            Some(latest),
+            "held channel lost its thread {channel}/{parent}"
+        );
+    }
+    assert_eq!(
+        kept,
+        ThreadIndex::from([
+            (
+                held.to_owned(),
+                BTreeMap::from([(held_thread.clone(), held_reply)]),
+            ),
+            (
+                omitted.to_owned(),
+                BTreeMap::from([(omitted_thread, omitted_reply)]),
+            ),
+        ]),
+        "only the held channels' threads stay indexed"
+    );
+    assert_eq!(
+        *api.reply_calls.borrow(),
+        vec![(held.to_owned(), held_thread)]
+    );
+    assert!(records(&messages).is_empty());
+    assert_eq!(
+        warnings(&messages),
+        vec!["1 tracked thread(s) idle over 30 days not polled"]
+    );
+    for channel in [current, held] {
+        assert_eq!(
+            stream_cursor(&messages, channel),
+            Some(end.to_rfc3339_opts(SecondsFormat::Secs, true))
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     let api = FakeSlackApi {
