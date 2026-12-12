@@ -616,6 +616,11 @@ cite_gate_failures() {
 run_cite_gate() {
 	gate_failed="$(cite_gate_failures "$cross_dir" "$gate_candidates")" || return 1
 	[ "$gate_failed" != '[]' ] || return 0
+	# A failed cite check invalidates the cross-session acknowledgement until the gate judges it.
+	acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$gate_failed" | jq -cs -L "$runner_lib" '
+		include "contract";
+		.[1] as $failed | [.[0][] | . as $ack
+			| select(any($failed[]; note_identity==($ack|note_identity))|not)]')" || return 1
 	gate_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}g"
 	gate_file="$gate_dir.round.json"
 	printf '%s\n' "$gate_failed" "$round_outcomes" "$round_written" "$round_changes" | jq -cs \

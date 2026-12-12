@@ -529,7 +529,7 @@ fn a_terminated_cross_step_keeps_the_threads_without_notes_and_counts_nothing() 
 }
 
 #[test]
-fn a_cite_gate_that_moves_the_marker_keeps_the_applied_thread() -> Result<()> {
+fn a_cite_gate_that_moves_the_marker_keeps_the_uncited_note_for_retry() -> Result<()> {
     let h = Harness::new("thread-real-gate-failure")?;
     stage_round(&h)?;
     h.put(
@@ -548,7 +548,74 @@ fn a_cite_gate_that_moves_the_marker_keeps_the_applied_thread() -> Result<()> {
     assert!(!out.status.success());
     assert!(h.calls().contains("start trial-test.r1g"), "{}", h.calls());
     assert!(!h.calls().contains("marker advance"), "{}", h.calls());
-    assert_eq!(handled_keys(&h)?, ["A", "B", "C"]);
+    assert_eq!(handled_keys(&h)?, ["B", "C"]);
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(field(&state, "/failed/A/count")?, &json!(1), "{state}");
+    assert_eq!(field(&state, "/notes/0/thread")?, &json!("A"), "{state}");
+    assert_eq!(
+        field(&state, "/notes/0/pointer")?,
+        &json!("echo:C0EXAMPLE01/1"),
+        "{state}"
+    );
+    assert_eq!(
+        field(&state, "/notes/0/windows")?,
+        &json!(["w1"]),
+        "{state}"
+    );
+    assert_eq!(
+        field(&state, "/notes")?.as_array().map(Vec::len),
+        Some(1),
+        "{state}"
+    );
+    assert_eq!(
+        field(&h.get("record-cites")?, "/data/cites")?,
+        &json!(["echo:C0EXAMPLE01/old"])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failing_cite_gate_keeps_other_threads_applied_notes() -> Result<()> {
+    let h = Harness::new("thread-gate-failure-other-note")?;
+    stage_round(&h)?;
+    h.put(
+        "record-cites",
+        &json!({"data":{"frontmatter":{"status":"open"},"cites":["echo:C0EXAMPLE01/old"]}}),
+    )?;
+    h.put("source-times", &json!({
+        "echo:C0EXAMPLE01/1":{"data":{"results":[{"records":[{"ts":"2026-11-20T00:00:00.000000000Z"}]}]}},
+        "echo:C0EXAMPLE01/old":{"data":{"results":[{"records":[{"ts":"2026-11-19T00:00:00.000000000Z"}]}]}}
+    }))?;
+    h.put("answers", &json!([
+        {"notes":[
+            {"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"},
+            {"thread":"B","record":"decisions/y.md","pointer":"echo:C0EXAMPLE02/1","change":"settle"}
+        ]},
+        {"written":["decisions/x.md","decisions/y.md"]},
+        {"moves_marker":true}
+    ]))?;
+    let out = h.run("run_thread_round 1")?;
+    assert!(!out.status.success());
+    assert!(h.calls().contains("start trial-test.r1g"), "{}", h.calls());
+    assert_eq!(handled_keys(&h)?, ["B", "C"]);
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(field(&state, "/failed/A/count")?, &json!(1), "{state}");
+    assert!(state.pointer("/failed/B").is_none(), "{state}");
+    assert_eq!(field(&state, "/notes/0/thread")?, &json!("A"), "{state}");
+    assert_eq!(
+        field(&state, "/notes/0/windows")?,
+        &json!(["w1"]),
+        "{state}"
+    );
+    assert_eq!(
+        field(&state, "/notes")?.as_array().map(Vec::len),
+        Some(1),
+        "{state}"
+    );
+    assert_eq!(
+        field(&h.get("record-cites")?, "/data/cites")?,
+        &json!(["echo:C0EXAMPLE01/old"])
+    );
     Ok(())
 }
 
