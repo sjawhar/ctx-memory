@@ -417,12 +417,14 @@ fn the_fetch_names_how_long_each_part_of_index_and_publish_took() -> Result<()> 
         "ctx fetch: timing: ",
         &["index", "sources", "publish", "total"],
     )?;
+    let rounding = |parts: &[f64]| parts.iter().map(|_| 0.05).sum::<f64>() + 0.05;
     assert!(
-        index.iter().sum::<f64>() <= total.first().context("missing index")? + 0.1 + f64::EPSILON
+        index.iter().sum::<f64>()
+            <= total.first().context("missing index")? + rounding(&index) + f64::EPSILON
     );
     assert!(
         publish.iter().sum::<f64>()
-            <= total.get(2).context("missing publish")? + 0.1 + f64::EPSILON
+            <= total.get(2).context("missing publish")? + rounding(&publish) + f64::EPSILON
     );
     let index_line = lines
         .iter()
