@@ -1,7 +1,6 @@
 //! GitHub repository collection and request governance.
 
 use std::borrow::Borrow;
-use std::cell::Cell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -1425,28 +1424,37 @@ pub(super) fn secondary_wait(
     (wait <= MAX_WAIT).then_some(wait)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Limited {
+    #[default]
     None,
     Paused,
     Stopped(UnreadReason),
 }
 
-thread_local! {
-    static RUN_LIMIT: Cell<Option<Limited>> = const { Cell::new(None) };
+/// The secondary-limit state carried by all GitHub operations of one fetch.
+#[derive(Default)]
+pub(crate) struct RunLimit {
+    limited: Limited,
 }
 
-/// Shares the secondary-limit state across the sources in one fetch lane.
-pub(crate) fn with_run_limits<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Limited>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            RUN_LIMIT.with(|state| state.set(self.0));
-        }
+impl RunLimit {
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(self.limited, Limited::Stopped(_))
     }
-    let previous = RUN_LIMIT.with(|state| state.replace(Some(Limited::None)));
-    let _restore = Restore(previous);
-    run()
+
+    pub(super) fn govern<T>(
+        &mut self,
+        budget: u32,
+        floor: u32,
+        run: impl FnOnce(&mut Governor) -> Result<T>,
+    ) -> Result<T> {
+        let mut governor = Governor::new(budget, floor);
+        governor.limited = std::mem::take(&mut self.limited);
+        let result = run(&mut governor);
+        self.limited = governor.limited;
+        result
+    }
 }
 
 /// Tracks the run's request budget and the remaining rate limit GitHub reports for each
@@ -1482,17 +1490,11 @@ impl Governor {
     }
 
     fn limit(&self) -> Limited {
-        RUN_LIMIT.with(|state| state.get().unwrap_or(self.limited))
+        self.limited
     }
 
     fn set_limit(&mut self, limited: Limited) {
-        RUN_LIMIT.with(|state| {
-            if state.get().is_some() {
-                state.set(Some(limited));
-            } else {
-                self.limited = limited;
-            }
-        });
+        self.limited = limited;
     }
 
     /// Why the next REST request for `installation` must not be sent, or `None` when it may.

@@ -175,6 +175,38 @@ pub trait Source {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()>;
 }
 
+/// State owned by one fetch and moved to its GitHub source lane after seeding.
+#[derive(Default)]
+pub(crate) struct FetchRun {
+    github: github::RunLimit,
+}
+
+impl FetchRun {
+    pub(crate) fn owns(kind: &str) -> bool {
+        kind == "github"
+    }
+
+    pub(crate) fn github_stopped(&self) -> bool {
+        self.github.stopped()
+    }
+
+    pub(crate) fn open_requests(
+        &mut self,
+        config: &serde_json::Value,
+        repository: &str,
+    ) -> Result<github::OpenRequests> {
+        github::open_requests_in_run(config, repository, &mut self.github)
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        request: &Request,
+        sink: &mut dyn FnMut(Message) -> Result<()>,
+    ) -> Result<()> {
+        github::run_with_limit(request, sink, &mut self.github)
+    }
+}
+
 /// Opens the source implementation configured by `spec`.
 ///
 /// # Errors

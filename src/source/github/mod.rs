@@ -45,11 +45,12 @@ use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
-pub(crate) use collect::with_run_limits;
+pub(crate) use collect::RunLimit;
 use collect::{collect_repo, held_after_limit, Collected, Governor, Reader, Stop};
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
+pub(crate) use public::open_requests_in_run;
 pub use public::{open_requests, OpenRequests};
 pub use pulls::Wait;
 use records::stream_id;
@@ -113,12 +114,22 @@ impl Default for GithubSource {
 
 impl Source for GithubSource {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()> {
-        match request {
-            Request::Fetch(request) => {
-                let config = parse_config(&request.config)?;
-                let installations = installations(&config)?;
-                let excluded = excluded(&config)?;
-                let client = GithubClient::load(&credentials::Config::new())?;
+        run_with_limit(request, sink, &mut RunLimit::default())
+    }
+}
+
+pub(crate) fn run_with_limit(
+    request: &Request,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+    limit: &mut RunLimit,
+) -> Result<()> {
+    match request {
+        Request::Fetch(request) => {
+            let config = parse_config(&request.config)?;
+            let installations = installations(&config)?;
+            let excluded = excluded(&config)?;
+            let client = GithubClient::load(&credentials::Config::new())?;
+            limit.govern(config.request_budget, config.rate_limit_floor, |governor| {
                 fetch_with_api(
                     request,
                     &config,
@@ -129,10 +140,11 @@ impl Source for GithubSource {
                         sink,
                         log: &mut |event| eprintln!("{}", event.line()),
                     },
+                    governor,
                 )
-            }
-            Request::Resolve(request) => emit_resolve_hello(request, sink),
+            })
         }
+        Request::Resolve(request) => emit_resolve_hello(request, sink),
     }
 }
 
@@ -583,8 +595,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     excluded: &Excluded,
     api: &C,
     out: &mut Out<'_>,
+    governor: &mut Governor,
 ) -> Result<()> {
-    let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     let Listed {
         repos,
         withheld,
@@ -596,7 +608,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         excluded,
         &config.public_repositories,
         api,
-        &mut governor,
+        governor,
     )?;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
     emit_fetch_hello(request, &streams, out.sink)?;
@@ -607,7 +619,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     let rule = config.rule()?;
     let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
     let unchanged =
-        unchanged_repositories(&repos, request, &state, api, out.sink, asked, &mut governor)?;
+        unchanged_repositories(&repos, request, &state, api, out.sink, asked, governor)?;
     if rule.is_some() {
         for gap in listing_unread {
             (out.log)(Event::FactsUnread(gap));
@@ -632,7 +644,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     let mut reading = None;
     for (installation, repo) in repos.iter().cycle().skip(start).take(repos.len()) {
         let stream = stream_id(repo);
-        let mut reader = Reader::new(api, *installation, &mut governor);
+        let mut reader = Reader::new(api, *installation, governor);
         if let Some(reason) = reader.stop_reason() {
             state.unsettle(&stream);
             super::emit_stream(

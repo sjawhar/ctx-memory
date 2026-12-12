@@ -74,7 +74,8 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let state = context.state()?;
     let data = context.data()?;
     validate_selection(&context.config.sources, &options.only)?;
-    seed::requested(context, data, options)?;
+    let mut source_run = source::FetchRun::default();
+    seed::requested(context, data, options, &mut source_run)?;
     let exclusion = Exclusion::configured(&context.config)?;
     let eligibility = Eligibility::configured(&context.config)?;
 
@@ -100,7 +101,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         })
         .collect::<Result<Vec<_>>>()?;
     check_lease(lease.as_ref(), "fetching the sources")?;
-    let results = run_sources(&prepared, &schemes)?;
+    let results = run_sources(&prepared, &schemes, source_run)?;
     for ((source, span), (result, elapsed)) in prepared.iter().zip(results) {
         let spec = source.spec;
         eprintln!(
@@ -715,6 +716,7 @@ fn begin_backfills<'a>(
 fn run_sources(
     prepared: &[(Prepared<'_>, Span)],
     schemes: &crate::pointer::Schemes,
+    source_run: source::FetchRun,
 ) -> Result<Vec<(SourceRun, Duration)>> {
     let mut lanes: BTreeMap<&str, Vec<(usize, &Prepared<'_>)>> = BTreeMap::new();
     for (index, (source, _)) in prepared.iter().enumerate() {
@@ -724,23 +726,26 @@ fn run_sources(
             .push((index, source));
     }
     let joined = std::thread::scope(|scope| {
+        let mut source_run = Some(source_run);
         let handles = lanes
-            .values()
-            .map(|lane| {
+            .iter()
+            .map(|(kind, lane)| {
+                let mut run = if source::FetchRun::owns(kind) {
+                    source_run.take()
+                } else {
+                    None
+                };
                 scope.spawn(move || {
-                    crate::source::github::with_run_limits(|| {
-                        let mut results = Vec::with_capacity(lane.len());
-                        for &(index, source) in lane {
-                            let started = Instant::now();
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    run_prepared(source, schemes)
-                                }))
-                                .map_err(|panic| source_panic(&source.spec.id, &*panic))?;
-                            results.push((index, result, started.elapsed()));
-                        }
-                        Ok::<_, anyhow::Error>(results)
-                    })
+                    let mut results = Vec::with_capacity(lane.len());
+                    for &(index, source) in lane {
+                        let started = Instant::now();
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_prepared(source, schemes, run.as_mut())
+                        }))
+                        .map_err(|panic| source_panic(&source.spec.id, &*panic))?;
+                        results.push((index, result, started.elapsed()));
+                    }
+                    Ok::<_, anyhow::Error>(results)
                 })
             })
             .collect::<Vec<_>>();
@@ -835,16 +840,21 @@ fn prepare_source<'a>(
     })
 }
 
-fn run_prepared(prepared: &Prepared<'_>, schemes: &crate::pointer::Schemes) -> SourceRun {
+fn run_prepared(
+    prepared: &Prepared<'_>,
+    schemes: &crate::pointer::Schemes,
+    run: Option<&mut source::FetchRun>,
+) -> SourceRun {
     let request = &prepared.request;
     let mut session = Session::new(request, schemes);
-    let outcome = match source::open(prepared.spec, request.source().scheme.as_str()) {
-        Ok(source) => {
-            let run = source.run(request, &mut |message| session.accept(message).map(|_| ()));
-            session.finish(run)
-        }
-        Err(error) => session.finish(Err(error)),
+    let outcome = if let Some(run) = run {
+        run.run(request, &mut |message| session.accept(message).map(|_| ()))
+    } else {
+        source::open(prepared.spec, request.source().scheme.as_str()).and_then(|source| {
+            source.run(request, &mut |message| session.accept(message).map(|_| ()))
+        })
     };
+    let outcome = session.finish(outcome);
     SourceRun {
         cursors: prepared.cursors.clone(),
         discovered: prepared.discovered.clone(),

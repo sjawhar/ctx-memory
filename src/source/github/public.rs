@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::api::github::{api_base, GithubClient, Repo, RepositoryRead};
 use crate::credentials;
 
-use super::collect::{Governor, Reader};
+use super::collect::{Governor, Reader, RunLimit};
 use super::events::{Unread, UnreadReason};
 use super::pulls::Wait;
 use super::records::stream_id;
@@ -192,11 +192,28 @@ pub enum OpenRequests {
 /// Returns an error when the configuration cannot be read or names no `person_login`, the
 /// source reads no repository of that name, or GitHub fails a read.
 pub fn open_requests(config: &Value, repository: &str) -> Result<OpenRequests> {
+    open_requests_in_run(config, repository, &mut RunLimit::default())
+}
+
+pub(crate) fn open_requests_in_run(
+    config: &Value,
+    repository: &str,
+    limit: &mut RunLimit,
+) -> Result<OpenRequests> {
     let config = parse_config(config)?;
     let installations = installations(&config)?;
     let excluded = excluded(&config)?;
     let client = GithubClient::load(&credentials::Config::new())?;
-    open_requests_with_api(&config, &installations, &excluded, repository, &client)
+    limit.govern(config.request_budget, config.rate_limit_floor, |governor| {
+        open_requests_with_api(
+            &config,
+            &installations,
+            &excluded,
+            repository,
+            &client,
+            governor,
+        )
+    })
 }
 
 pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
@@ -205,14 +222,14 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
     excluded: &Excluded,
     repository: &str,
     api: &C,
+    governor: &mut Governor,
 ) -> Result<OpenRequests> {
     let rule = config
         .rule()?
         .context("the open review requests of a repository are read for person_login, which the source does not set")?;
     let wanted = Named::parse(repository).map_err(|error| anyhow!("{error:#}"))?;
     let stream = wanted.stream();
-    let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
-    let listed = list_repositories(installations, excluded, &[], api, &mut governor)?;
+    let listed = list_repositories(installations, excluded, &[], api, governor)?;
     let named = config
         .public_repositories
         .iter()
@@ -222,7 +239,7 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
         .copied()
         .context("the source names no installation")?;
     let placed = if named {
-        Some(resolve(first, &wanted, &listed, api, &mut governor)?)
+        Some(resolve(first, &wanted, &listed, api, governor)?)
     } else {
         placed(&listed, &stream)
     };
@@ -247,7 +264,7 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
         ),
     };
     let stream = stream_id(&repo);
-    let mut reader = Reader::new(api, installation, &mut governor);
+    let mut reader = Reader::new(api, installation, governor);
     let person = rule.people.person();
     // GitHub pages the listing by page number, so one that closes on a page already read moves
     // every later pull request up a place: oldest first and read from the last page down, every

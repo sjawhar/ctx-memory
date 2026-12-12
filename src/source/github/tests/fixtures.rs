@@ -472,6 +472,8 @@ pub(super) fn run_declaring(
     let schemes = Schemes::new(["github".to_owned()]);
     let request_enum = Request::Fetch(request.clone());
     let mut session = Session::new(&request_enum, &schemes);
+    let mut governor =
+        super::super::collect::Governor::new(config.request_budget, config.rate_limit_floor);
     let run = fetch_with_api(
         request,
         config,
@@ -482,6 +484,7 @@ pub(super) fn run_declaring(
             sink: &mut |message| session.accept(message).map(|_| ()),
             log: &mut |event| api.logged.borrow_mut().push(event),
         },
+        &mut governor,
     );
     Ok(session.finish(run))
 }
