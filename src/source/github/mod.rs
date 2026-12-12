@@ -635,9 +635,14 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             )?;
             continue;
         }
+        let watched: Vec<_> = facts
+            .run()
+            .map(|facts| facts.watch.items(&stream).collect())
+            .unwrap_or_default();
         if let Some(head) = unchanged.get(&stream) {
             let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
             let collected = if let Some(reason) = reader.stop_reason() {
+                restore_watched(&mut facts, &stream, &watched);
                 held_after_limit(repo, request, rule.is_some(), reason, Some(collected))?
             } else {
                 collected
@@ -659,6 +664,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         let collected =
             fresh.and_then(|()| collect_repo(repo, request, &exclusion, &mut facts, &mut reader));
         let collected = if let Some(reason) = reader.stop_reason() {
+            restore_watched(&mut facts, &stream, &watched);
             held_after_limit(repo, request, rule.is_some(), reason, collected.ok())
         } else {
             collected
@@ -685,6 +691,15 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         facts,
         &request.state_dir,
     )
+}
+
+/// A held stream drops its records, so items watched before the read must be revisited.
+fn restore_watched(facts: &mut Facts<'_>, stream: &str, watched: &[u64]) {
+    if let Some(facts) = facts.run() {
+        for &number in watched {
+            facts.watch.keep(stream, number);
+        }
+    }
 }
 
 fn finish_source_run(

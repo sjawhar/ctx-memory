@@ -60,6 +60,7 @@ pub(super) struct FakeGithub {
     pub(super) graphql_log: RefCell<Vec<Value>>,
     /// Fact queries refused as secondary limits, in order.
     pub(super) fact_throttles: RefCell<Vec<crate::api::github::Throttled>>,
+    pub(super) fact_throttle_ordinals: RefCell<BTreeMap<usize, crate::api::github::Throttled>>,
     /// Pre-pass queries refused as secondary limits, in order.
     pub(super) prepass_throttles: RefCell<Vec<crate::api::github::Throttled>>,
     /// Fact queries refused with a token-secret 401 before the fake answers.
@@ -321,6 +322,10 @@ impl GithubApi for FakeGithub {
     fn graphql(&self, _installation: u64, request: &Value) -> Result<Value> {
         self.graphql_log.borrow_mut().push(request.clone());
         if is_fact_query(request) {
+            let ordinal = self.fact_queries();
+            if let Some(refusal) = self.fact_throttle_ordinals.borrow_mut().remove(&ordinal) {
+                return Err(anyhow::Error::new(refusal));
+            }
             let mut remaining = self.fact_unauthorized.borrow_mut();
             if *remaining > 0 {
                 *remaining -= 1;
