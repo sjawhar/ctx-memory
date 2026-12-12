@@ -4,7 +4,7 @@ use super::fixtures::*;
 use super::timeline::{cursor_differences, record_differences, Fetch, Post, RecordPair, Timeline};
 
 #[test]
-fn with_no_hold_a_fetch_reads_v0_3_13s_records_and_the_replies_counted_from_the_cursor(
+fn with_no_hold_a_fetch_reads_the_window_end_records_and_the_replies_counted_from_the_cursor(
 ) -> Result<()> {
     no_hold(30)
 }
