@@ -299,6 +299,35 @@ waiting_windows() {
 		| "run-cycle: window \(.window): \(.missing) of its \(.listed) listed messages have no disposition; the marker waits before it"'
 }
 
+# One backlog line on stderr for pending answer $1; a missing clock or unreadable end is unknown.
+# The words after "run-cycle: backlog: " are read by deployment alerts.
+report_backlog() {
+	backlog_now="$(date +%s)" || backlog_now=
+	case "$backlog_now" in
+	'' | *[!0-9]*) echo "run-cycle: backlog: unknown: the pending answer gives no readable window_end" >&2; return 0 ;;
+	esac
+	if backlog_line="$(printf '%s' "$1" | jq -r --argjson now "$backlog_now" '
+		.data.windows as $windows | (.data.later_windows // 0) as $later
+		| ([$windows[] | select(.listed_pointers | length > 0)] | first) as $oldest
+		| if $oldest == null then
+			if $later > 0 then
+				"run-cycle: backlog: unknown: \($windows|length) listed window(s) hold no new message and \($later) later window(s) were not read"
+			else "run-cycle: backlog: no message waits; 0 s old" end
+		  else
+			(try ($oldest.window_end | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null) as $end
+			| if $end == null then "run-cycle: backlog: unknown: the pending answer gives no readable window_end"
+			  else
+				([$windows[].listed_pointers | length] | add // 0) as $count
+				| "run-cycle: backlog: oldest waiting message in window \($oldest.window); \($count) listed message(s) in \($windows|length) window(s), \($later) later window(s); \([$now - $end, 0] | max) s old"
+			  end
+		  end' 2>/dev/null)"; then
+		printf '%s\n' "$backlog_line" >&2
+	else
+		echo "run-cycle: backlog: unknown: the pending answer gives no readable window_end" >&2
+	fi
+	return 0
+}
+
 # What the runner does once a cycle's session, the one in session_dir, has ended ($1 says when, as
 # read_marker_window takes it). The session must have left the marker where it was. The runner
 # then writes the ledger lines of what the session reported in its window-result line, under that

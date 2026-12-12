@@ -761,7 +761,10 @@ run_cross_thread() {
 read_thread_pending() {
 	set -- pending --threads --json
 	[ -z "${CTX_CYCLE_MAX_WINDOWS-}" ] || set -- "$@" --limit "$CTX_CYCLE_MAX_WINDOWS"
-	if pending="$(ctx "$@")"; then validate_pending "$pending"; else
+	if pending="$(ctx "$@")"; then
+		validate_pending "$pending"
+		report_backlog "$pending"
+	else
 		printf '%s\n' "$pending" >&2
 		return 1
 	fi

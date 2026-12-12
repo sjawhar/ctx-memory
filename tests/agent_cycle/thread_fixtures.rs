@@ -65,6 +65,7 @@ const FUNCTIONS: &[&str] = &[
     "check_session_marker",
     "move_marker",
     "read_marker_window",
+    "report_backlog",
     "validate_pending",
 ];
 

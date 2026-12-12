@@ -509,6 +509,7 @@ if [ -z "$pass" ] && [ -z "$replay_file" ]; then
 	# run has, and it is printed here rather than ending in a variable nobody reads.
 	if pending="$(ctx pending --json "$@")"; then
 		validate_pending "$pending"
+		report_backlog "$pending"
 		windows="$(printf '%s' "$pending" | jq '.data.windows | length')"
 	else
 		status=$?
@@ -1114,6 +1115,7 @@ if [ -n "$retry_reason" ]; then
 	refuse_unreadable_windows "$marker_window"
 	if pending="$(ctx pending --json ${CTX_CYCLE_MAX_WINDOWS:+--limit "$CTX_CYCLE_MAX_WINDOWS"})"; then
 		validate_pending "$pending"
+		report_backlog "$pending"
 		prepare_context "$pending"
 		cycle_prompt
 	else
