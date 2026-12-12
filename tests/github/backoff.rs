@@ -199,7 +199,7 @@ fn a_second_limit_reports_the_unread_facts_of_each_held_stream() -> Result<()> {
 }
 
 #[test]
-fn a_graphql_limit_reports_unanswered_for_each_held_stream() -> Result<()> {
+fn a_graphql_limit_reports_throttling_for_each_held_stream() -> Result<()> {
     let (_, baseline) = run(Vec::new(), 1)?;
     let first = baseline.first().context("missing baseline")?;
     let index = first
@@ -220,7 +220,7 @@ fn a_graphql_limit_reports_unanswered_for_each_held_stream() -> Result<()> {
     let lines: Vec<_> = observed.stderr.iter().flat_map(|s| s.lines()).collect();
     for name in ["alpha", "beta", "gamma", "quiet", "epsilon"] {
         let expected = format!(
-            r#"{{"event":"facts-unread","stream":"github:example-org/{name}","reason":"unanswered-query","count":null,"retryable":false}}"#
+            r#"{{"event":"facts-unread","stream":"github:example-org/{name}","reason":"rest-throttled","count":null,"retryable":false}}"#
         );
         assert!(
             lines.contains(&expected.as_str()),

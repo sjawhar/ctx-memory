@@ -138,6 +138,13 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let mut unread = 0_usize;
     let mut unanswered = 0_usize;
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
+        if reader.globally_stopped() {
+            for number in chunk {
+                facts.watch.keep(&stream, *number);
+            }
+            *gaps.entry(UnreadReason::RestThrottled).or_default() += chunk.len();
+            continue;
+        }
         let items = reader
             .graphql_fact(&items_query(repo, chunk), &mut facts.budget)
             .and_then(|answer| parse_items(&answer, chunk));
@@ -176,6 +183,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             }
         }
         let mut heads = if wanted.is_empty() {
+            BTreeMap::new()
+        } else if reader.globally_stopped() {
+            *gaps.entry(UnreadReason::RestThrottled).or_default() += wanted.len();
             BTreeMap::new()
         } else {
             match read_heads(reader, repo, &wanted, &asks_merge, &mut facts.budget) {
@@ -598,6 +608,9 @@ fn read_contexts<C: GithubApi + ?Sized>(
             .to_owned();
         if !seen.insert(cursor.clone()) {
             return Err(Wait::IncompleteFacts);
+        }
+        if reader.globally_stopped() {
+            return Err(Wait::RestThrottled);
         }
         let page = reader
             .graphql_fact(&contexts_query(repo, number, &cursor), budget)

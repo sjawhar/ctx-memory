@@ -134,7 +134,7 @@ fn a_secondary_limit_with_no_rest_budget_stops_a_later_fact_limit() -> Result<()
             "later fact limit waited"
         );
         assert!(result.is_err());
-        assert_eq!(reader.stop_reason(), Some(UnreadReason::UnansweredQuery));
+        assert_eq!(reader.stop_reason(), Some(UnreadReason::RestThrottled));
         assert_eq!(fake.fact_queries(), 1);
     }
     Ok(())
@@ -167,7 +167,7 @@ fn a_secondary_limit_with_no_fact_budget_stops_a_later_fact_limit() {
             "later fact limit waited"
         );
         assert!(result.is_err());
-        assert_eq!(reader.stop_reason(), Some(UnreadReason::UnansweredQuery));
+        assert_eq!(reader.stop_reason(), Some(UnreadReason::RestThrottled));
         assert_eq!(fake.fact_queries(), 2);
     }
 }
@@ -233,15 +233,19 @@ fn facts_after_stop(
 }
 
 #[test]
-fn stopped_fact_chunks_are_unanswered_without_consuming_budget_or_moving_resume() -> Result<()> {
+fn stopped_fact_chunks_are_throttled_without_consuming_budget_or_moving_resume() -> Result<()> {
     let (unread, budget, resume, watched, queries) = facts_after_stop(true, 1)?;
     assert_eq!(
         unread,
         vec![Unread::new(
             Some("github:example-org/tasks"),
-            UnreadReason::UnansweredQuery,
+            UnreadReason::RestThrottled,
             Some(20)
         )]
+    );
+    assert_eq!(
+        Event::FactsUnread(unread.first().context("missing unread line")?.clone()).line(),
+        r#"{"event":"facts-unread","stream":"github:example-org/tasks","reason":"rest-throttled","count":20,"retryable":false}"#
     );
     assert_eq!(budget, 1, "unsent fact queries consumed budget");
     assert_eq!(resume, None);
@@ -530,14 +534,15 @@ fn a_rest_stop_logs_unread_for_each_held_stream_only_under_the_rule() -> Result<
 }
 
 #[test]
-fn a_fact_query_stop_logs_unanswered_for_each_held_stream() -> Result<()> {
+fn a_fact_query_stop_logs_throttled_for_each_held_stream() -> Result<()> {
     let unread = stopped_read(true, true)?;
+    assert!(unread.contains(&Unread::new(Some("github:example-org/first"), UnreadReason::UnansweredQuery, Some(1))), "{unread:?}");
     for name in ["first", "second"] {
         let stream = format!("github:example-org/{name}");
         assert!(
             unread.contains(&Unread::new(
                 Some(&stream),
-                UnreadReason::UnansweredQuery,
+                UnreadReason::RestThrottled,
                 None
             )),
             "{unread:?}"
@@ -547,7 +552,7 @@ fn a_fact_query_stop_logs_unanswered_for_each_held_stream() -> Result<()> {
 }
 
 #[test]
-fn a_prepass_stop_logs_unanswered_for_each_held_stream() -> Result<()> {
+fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
     let first = repo("example-org", "first");
     let second = repo("example-org", "second");
     let fake = FakeGithub {
@@ -576,7 +581,7 @@ fn a_prepass_stop_logs_unanswered_for_each_held_stream() -> Result<()> {
         assert!(
             unread.contains(&Unread::new(
                 Some(&stream),
-                UnreadReason::UnansweredQuery,
+                UnreadReason::RestThrottled,
                 None
             )),
             "{unread:?}"

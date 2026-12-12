@@ -899,12 +899,12 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         && budget.as_ref().is_some_and(|budget| budget.0 == 0)
                     {
                         self.governor
-                            .refused_without_retry(refusal, UnreadReason::UnansweredQuery);
+                            .refused_without_retry(refusal, UnreadReason::RestThrottled);
                         return Err(error.context("the GraphQL fact budget ran out"));
                     }
                     if !self
                         .governor
-                        .pause(refusal, retried, UnreadReason::UnansweredQuery)
+                        .pause(refusal, retried, UnreadReason::RestThrottled)
                     {
                         return Err(error);
                     }
