@@ -23,7 +23,9 @@ use crate::windows::{self, Window, WindowId};
 
 /// The schema this build reads. A store written by another one is rebuilt from the files.
 /// Schema 6 is schema 5 with each record's thread key (`thread_key` and its index).
-const SCHEMA_VERSION: u32 = 6;
+/// Schema 7 keeps schema 6's tables and recomputes every thread key, so a configured GitHub
+/// scheme's records group under their item.
+const SCHEMA_VERSION: u32 = 7;
 
 /// Numbers the staging files of rebuilds that run at the same time in one process.
 static NEXT_REBUILD: AtomicUsize = AtomicUsize::new(0);

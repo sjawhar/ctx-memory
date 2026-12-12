@@ -125,7 +125,7 @@ impl Citing {
         for document in &tree.docs {
             let path = document.rel.to_string_lossy().into_owned();
             for pointer in cited_pointers(document, schemes) {
-                let key = key_in(store, &pointer, None)?;
+                let key = key_in_configured(store, schemes, &pointer)?;
                 citing
                     .records
                     .entry(key.clone())
@@ -237,7 +237,10 @@ pub fn inspect(
         let Some(pointer) = schemes.parse(input) else {
             bail!("invalid or unregistered pointer: {input}");
         };
-        inputs.push((input.clone(), key_in(&store, &pointer.to_string(), None)?));
+        inputs.push((
+            input.clone(),
+            key_in_configured(&store, &schemes, &pointer.to_string())?,
+        ));
     }
     for path in records {
         let document = context.tree.record(path)?;

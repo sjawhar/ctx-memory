@@ -86,7 +86,7 @@ fn prepare_thread(
         .schemes
         .parse(pointer)
         .ok_or_else(|| Refused::Malformed(format!("invalid or unregistered pointer: {pointer}")))?;
-    let key = thread::key_in(&cited.store, &parsed.to_string(), None)?;
+    let key = thread::key_in_configured(&cited.store, &cited.schemes, &parsed.to_string())?;
     let mut found = Found::default();
     cited.thread(&mut found, &key)?;
     for path in cited.citing.records(&key) {

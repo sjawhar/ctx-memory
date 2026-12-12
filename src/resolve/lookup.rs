@@ -302,7 +302,7 @@ pub(super) fn local_records(
     reach: Reach,
 ) -> Result<(Vec<crate::record::Record>, Option<NonZeroUsize>)> {
     if let Reach::Thread { newest } = reach {
-        let key = crate::thread::key_in(store, &pointer.to_string(), None)?;
+        let key = crate::thread::key_in_configured(store, schemes, &pointer.to_string())?;
         let mut records = store.thread_records(&key)?;
         records.retain(|record| eligibility.admits(record));
         let omitted =
