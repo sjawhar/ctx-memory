@@ -77,7 +77,20 @@ fn a_secondary_limit_pauses_the_reads_and_retries_once() -> Result<()> {
 
 #[test]
 fn a_retry_is_not_sent_when_the_refusal_drops_below_the_floor() -> Result<()> {
-    let (observed, requests) = run(vec![limited(20, 1999, Some(0))], 1)?;
+    let started = Instant::now();
+    let (observed, requests) = run(vec![limited(20, 1999, Some(3))], 1)?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "rate-floor refusal slept"
+    );
+    assert!(
+        !observed
+            .stderr
+            .iter()
+            .flat_map(|s| s.lines())
+            .any(|line| line.contains("waits until")),
+        "rate-floor refusal logged a wait"
+    );
     let first = requests.first().context("missing run")?;
     let refusal = first.get(19).context("missing refusal")?;
     assert_eq!(refusal.status, 403);

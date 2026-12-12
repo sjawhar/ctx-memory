@@ -898,8 +898,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     if refusal.remaining != Some(0)
                         && budget.as_ref().is_some_and(|budget| budget.0 == 0)
                     {
-                        self.governor
-                            .refused_without_retry(refusal, UnreadReason::RestThrottled);
+                        self.governor.refused_without_retry(
+                            refusal,
+                            UnreadReason::RestThrottled,
+                            "the run has no budget to retry",
+                        );
                         return Err(error.context("the GraphQL fact budget ran out"));
                     }
                     if !self
@@ -1106,19 +1109,23 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                 }
             };
 
-            if self.governor.budget == 0 && refusal.remaining != Some(0) {
-                self.governor
-                    .refused_without_retry(&refusal, UnreadReason::RestThrottled);
-                return Ok(Err(Stop::Budget));
+            if refusal.remaining != Some(0) {
+                if let Some(stop) = self.governor.blocked(self.installation) {
+                    let why = if matches!(stop, Stop::RateLimit) {
+                        "GitHub's remaining rate limit is low"
+                    } else {
+                        "the run has no budget to retry"
+                    };
+                    self.governor
+                        .refused_without_retry(&refusal, UnreadReason::RestThrottled, why);
+                    return Ok(Err(stop));
+                }
             }
             if !self
                 .governor
                 .pause(&refusal, retried, UnreadReason::RestThrottled)
             {
                 return Ok(Err(Stop::Throttled));
-            }
-            if let Some(stop) = self.governor.blocked(self.installation) {
-                return Ok(Err(stop));
             }
             retried = true;
         };
@@ -1531,8 +1538,8 @@ impl Governor {
         self.pause(refusal, retried, UnreadReason::RestThrottled)
     }
 
-    /// Records a secondary refusal when the budget cannot pay for a retry, without sleeping.
-    fn refused_without_retry(&mut self, refusal: &Throttled, reason: UnreadReason) {
+    /// Records a secondary refusal that cannot be retried, without sleeping.
+    fn refused_without_retry(&mut self, refusal: &Throttled, reason: UnreadReason, why: &str) {
         if self.limit() == Limited::None
             && secondary_wait(refusal.retry_after, refusal.remaining).is_some()
         {
@@ -1540,7 +1547,7 @@ impl Governor {
                 || "none".to_owned(),
                 |value| format!("{} s", value.as_secs()),
             );
-            eprintln!("github: GitHub limited the request rate without a retry ({}, retry-after {}); the run has no budget to retry", refusal.status, retry);
+            eprintln!("github: GitHub limited the request rate without a retry ({}, retry-after {}); {why}", refusal.status, retry);
             self.set_limit(Limited::Paused);
         } else {
             self.pause(refusal, false, reason);

@@ -148,6 +148,50 @@ fn a_secondary_limit_with_no_rest_budget_stops_a_later_fact_limit() -> Result<()
 }
 
 #[test]
+fn a_floor_blocked_refusal_still_stops_the_next_limit() -> Result<()> {
+    let fake = FakeGithub::default();
+    fake.page(
+        "first",
+        Page {
+            kind: PageKind::Throttled(Throttled {
+                status: 403,
+                retry_after: Some(Duration::from_secs(3)),
+                remaining: Some(1999),
+                resource: None,
+            }),
+            ..Page::default()
+        },
+    );
+    fake.fact_throttles.borrow_mut().push(Throttled {
+        status: 403,
+        retry_after: None,
+        remaining: Some(4000),
+        resource: None,
+    });
+    let mut governor = Governor::new(10, 2000);
+    let mut reader = Reader::new(&fake, 1, &mut governor);
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        reader.page("first", 0, false)?,
+        Err(Stop::RateLimit)
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "floor-blocked refusal slept"
+    );
+    assert!(reader
+        .graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(2))
+        .is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the next limit slept"
+    );
+    assert_eq!(reader.stop_reason(), Some(UnreadReason::RestThrottled));
+    assert_eq!(fake.fact_queries(), 1);
+    Ok(())
+}
+
+#[test]
 fn a_secondary_limit_with_no_fact_budget_stops_a_later_fact_limit() {
     for retry_after in [Some(Duration::from_secs(3)), None] {
         let fake = FakeGithub::default();
