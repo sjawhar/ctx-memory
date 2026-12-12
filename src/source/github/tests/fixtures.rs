@@ -358,13 +358,13 @@ pub(super) fn at(time: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(time)?.with_timezone(&Utc))
 }
 
-pub(super) fn request(cursors: BTreeMap<String, String>) -> Result<FetchRequest> {
+pub(super) fn request(scheme: &str, cursors: BTreeMap<String, String>) -> Result<FetchRequest> {
     Ok(FetchRequest {
         protocol: PROTOCOL_VERSION,
         source: SourceRef {
             id: "github".to_owned(),
             kind: "github".to_owned(),
-            scheme: "github".to_owned(),
+            scheme: scheme.to_owned(),
         },
         config: Value::Null,
         window_end: at(WINDOW_END)?,
@@ -412,7 +412,7 @@ pub(super) fn run_declaring(
         ids: excluded_repositories(config, None)?,
         list_ids: declared_list_ids(list_ids),
     };
-    let schemes = Schemes::new(["github".to_owned()]);
+    let schemes = Schemes::new([]).with_github_grammar([request.source.scheme.clone()]);
     let request_enum = Request::Fetch(request.clone());
     let mut session = Session::new(&request_enum, &schemes);
     let run = fetch_with_api(

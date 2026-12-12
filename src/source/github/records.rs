@@ -58,7 +58,12 @@ fn record(parts: Parts, repo: &Repo) -> Record {
     }
 }
 
-pub(super) fn issue_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) -> Built {
+pub(super) fn issue_built(
+    item: &Value,
+    repo: &Repo,
+    scheme: &str,
+    window_end: DateTime<Utc>,
+) -> Built {
     let Some(number) = item.get("number").and_then(Value::as_u64) else {
         return Built::Skip;
     };
@@ -75,7 +80,7 @@ pub(super) fn issue_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) 
     };
     Built::Record(Box::new(record(
         Parts {
-            pointer: format!("github:{}/{}#{number}", repo.owner, repo.name),
+            pointer: format!("{scheme}:{}/{}#{number}", repo.owner, repo.name),
             ts,
             label: Some(label.to_owned()),
             author: author_login(item),
@@ -105,6 +110,7 @@ pub(super) fn issue_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) 
 pub(super) fn comment_built(
     item: &Value,
     repo: &Repo,
+    scheme: &str,
     number: u64,
     window_end: DateTime<Utc>,
 ) -> Built {
@@ -119,7 +125,10 @@ pub(super) fn comment_built(
     }
     Built::Record(Box::new(record(
         Parts {
-            pointer: format!("github:{}/{}#{number}/comment/{id}", repo.owner, repo.name),
+            pointer: format!(
+                "{scheme}:{}/{}#{number}/comment/{id}",
+                repo.owner, repo.name
+            ),
             ts,
             label: Some("comment".to_owned()),
             author: author_login(item),
@@ -138,6 +147,7 @@ pub(super) fn comment_built(
 pub(super) fn review_built(
     item: &Value,
     repo: &Repo,
+    scheme: &str,
     number: u64,
     window_end: DateTime<Utc>,
 ) -> Built {
@@ -152,7 +162,7 @@ pub(super) fn review_built(
     }
     Built::Record(Box::new(record(
         Parts {
-            pointer: format!("github:{}/{}#{number}/review/{id}", repo.owner, repo.name),
+            pointer: format!("{scheme}:{}/{}#{number}/review/{id}", repo.owner, repo.name),
             ts,
             label: str_field(item, "state"),
             author: author_login(item),
@@ -171,6 +181,7 @@ pub(super) fn review_built(
 pub(super) fn review_comment_built(
     item: &Value,
     repo: &Repo,
+    scheme: &str,
     number: u64,
     window_end: DateTime<Utc>,
 ) -> Built {
@@ -186,7 +197,7 @@ pub(super) fn review_comment_built(
     Built::Record(Box::new(record(
         Parts {
             pointer: format!(
-                "github:{}/{}#{number}/review-comment/{id}",
+                "{scheme}:{}/{}#{number}/review-comment/{id}",
                 repo.owner, repo.name
             ),
             ts,
@@ -204,7 +215,12 @@ pub(super) fn review_comment_built(
     )))
 }
 
-pub(super) fn commit_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>) -> Built {
+pub(super) fn commit_built(
+    item: &Value,
+    repo: &Repo,
+    scheme: &str,
+    window_end: DateTime<Utc>,
+) -> Built {
     let Some(sha) = item.get("sha").and_then(Value::as_str) else {
         return Built::Skip;
     };
@@ -222,7 +238,7 @@ pub(super) fn commit_built(item: &Value, repo: &Repo, window_end: DateTime<Utc>)
         .to_owned();
     Built::Record(Box::new(record(
         Parts {
-            pointer: format!("github:{}/{}@{sha}", repo.owner, repo.name),
+            pointer: format!("{scheme}:{}/{}@{sha}", repo.owner, repo.name),
             ts,
             label: Some("commit".to_owned()),
             author: commit_author(item),
@@ -245,6 +261,7 @@ pub(super) fn review_request_built(
     item: &ItemFacts,
     kind: &Kind,
     repo: &Repo,
+    scheme: &str,
     person: &str,
     window_end: DateTime<Utc>,
 ) -> Built {
@@ -293,7 +310,7 @@ pub(super) fn review_request_built(
     Built::Record(Box::new(record(
         Parts {
             pointer: format!(
-                "github:{}/{}#{}/review-request/{}",
+                "{scheme}:{}/{}#{}/review-request/{}",
                 repo.owner,
                 repo.name,
                 item.number,
@@ -346,6 +363,7 @@ pub(super) fn assigned_built(
     item: &ItemFacts,
     event: &AssignEvent,
     repo: &Repo,
+    scheme: &str,
     person: &str,
     window_end: DateTime<Utc>,
 ) -> Built {
@@ -359,7 +377,7 @@ pub(super) fn assigned_built(
     Built::Record(Box::new(record(
         Parts {
             pointer: format!(
-                "github:{}/{}#{}/assigned/{}",
+                "{scheme}:{}/{}#{}/assigned/{}",
                 repo.owner,
                 repo.name,
                 item.number,
@@ -390,6 +408,7 @@ fn actor_name(actor: Option<&Login>) -> &str {
     actor.map_or("ghost", |actor| actor.login.as_str())
 }
 
+/// The repository's stream id stays `github:`, whatever scheme its record pointers use.
 pub(super) fn stream_id(repo: &Repo) -> String {
     format!("github:{}/{}", repo.owner, repo.name)
 }

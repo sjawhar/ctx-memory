@@ -32,7 +32,10 @@ fn a_stream_the_budget_stopped_is_read_in_full_by_the_next_run_whatever_graphql_
 
     // Run one pays for the issues feed alone, then runs out of budget before it finishes
     // any issue, so it holds the stream's cursor.
-    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let request = request(
+        "github",
+        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
+    )?;
     let first = run(&fake, &request, &config(vec![1], 1, 2000))?;
     assert_eq!(
         cursor_of(&first, &stream_id(&subject))?.as_deref(),
@@ -74,7 +77,10 @@ fn a_stream_that_failed_is_read_through_rest_by_the_next_run_whatever_graphql_sa
     quiet(&fake, &subject);
 
     // Run one finishes and settles the stream at its window end.
-    let first_request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+    let first_request = request(
+        "github",
+        BTreeMap::from([(stream.clone(), CURSOR.to_owned())]),
+    )?;
     let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
     assert_eq!(cursor_of(&first, &stream)?.as_deref(), Some(WINDOW_END));
 
@@ -157,7 +163,10 @@ fn a_listing_reads_every_page_its_link_names() -> Result<()> {
         page(vec![review(7002, "2026-10-25T13:30:00Z")]),
     );
 
-    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let request = request(
+        "github",
+        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
+    )?;
     let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
 
     let stored = pointers(&outcome);
@@ -228,7 +237,10 @@ fn a_repository_larger_than_the_budget_advances_across_runs_and_loses_nothing() 
         page(vec![early.clone()]),
     );
 
-    let mut request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+    let mut request = request(
+        "github",
+        BTreeMap::from([(stream.clone(), CURSOR.to_owned())]),
+    )?;
     let mut stored = BTreeSet::new();
     let mut cursors = Vec::new();
     // Two requests a run cover the feed and one issue's comments, so the third run finishes
@@ -286,7 +298,10 @@ fn a_feed_longer_than_the_budget_stops_where_its_issues_can_still_be_finished() 
 
     // Three requests: had the run read the feed to its end, nothing would be left for any
     // issue's comments, and every run would stop at the same place.
-    let request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+    let request = request(
+        "github",
+        BTreeMap::from([(stream.clone(), CURSOR.to_owned())]),
+    )?;
     let outcome = run(&fake, &request, &config(vec![1], 3, 2000))?;
 
     assert!(
@@ -326,7 +341,7 @@ fn a_stream_the_budget_held_is_read_by_the_next_run_at_the_same_budget() -> Resu
         .collect();
 
     // Run one: four requests read the first two repositories and hold the third.
-    let first_request = request(cursors)?;
+    let first_request = request("github", cursors)?;
     let first = run(&fake, &first_request, &config(vec![1], 4, 2000))?;
     assert_eq!(
         cursor_of(&first, &stream_id(&held_repo))?.as_deref(),
@@ -362,6 +377,7 @@ fn a_run_starts_at_the_repository_the_last_run_held() -> Result<()> {
     }
     let held = stream_id(&repo("example-org", "held"));
     let first_request = request(
+        "github",
         subjects
             .iter()
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
@@ -421,6 +437,7 @@ fn a_repository_the_budget_held_is_read_next_while_another_installation_is_under
     }
     let held = stream_id(&repo("other-org", "held"));
     let first_request = request(
+        "github",
         std::iter::once(&low)
             .chain(&subjects)
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
@@ -453,7 +470,10 @@ fn an_unchanged_repository_costs_no_request_on_the_next_run() -> Result<()> {
     };
     quiet(&fake, &subject);
     fake.changed(&subject, "2026-10-20T00:00:00Z");
-    let first_request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+    let first_request = request(
+        "github",
+        BTreeMap::from([(stream.clone(), CURSOR.to_owned())]),
+    )?;
     let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
     // A stream no run has settled is not asked about: its first read is a REST read.
     assert_eq!(fake.asked(), Vec::<usize>::new());
@@ -484,6 +504,7 @@ fn a_repository_changed_at_or_after_its_cursor_is_read_through_rest() -> Result<
         quiet(&fake, subject);
     }
     let first_request = request(
+        "github",
         [&changed, &same_second]
             .into_iter()
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
@@ -530,6 +551,7 @@ fn the_pre_pass_asks_fifty_repositories_a_query() -> Result<()> {
         fake.changed(subject, "2026-10-20T00:00:00Z");
     }
     let first_request = request(
+        "github",
         subjects
             .iter()
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
@@ -569,6 +591,7 @@ fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>
         fake.changed(subject, "2026-10-20T00:00:00Z");
     }
     let first_request = request(
+        "github",
         [&one, &two]
             .into_iter()
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
@@ -673,7 +696,10 @@ fn a_review_held_past_the_window_is_stored_by_the_next_run_whatever_graphql_says
     );
     fake.changed(&subject, "2026-10-25T11:00:00Z");
 
-    let first_request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let first_request = request(
+        "github",
+        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
+    )?;
     let first = run(&fake, &first_request, &config(vec![1], 600, 2000))?;
     assert!(
         !pointers(&first).contains("github:example-org/example-repo#2/review/7005"),
@@ -711,10 +737,13 @@ fn the_state_file_forgets_repositories_the_app_left_and_the_old_etag_file_is_del
     for repository in [&subject, &gone] {
         quiet(&fake, repository);
     }
-    let request = request(BTreeMap::from([
-        (stream_id(&subject), CURSOR.to_owned()),
-        (stream_id(&gone), CURSOR.to_owned()),
-    ]))?;
+    let request = request(
+        "github",
+        BTreeMap::from([
+            (stream_id(&subject), CURSOR.to_owned()),
+            (stream_id(&gone), CURSOR.to_owned()),
+        ]),
+    )?;
     let old = request.state_dir.join(OLD_ETAGS_FILE);
     std::fs::write(&old, r#"{"streams": {}}"#)?;
     let first = run(&fake, &request, &config(vec![1], 600, 2000))?;
@@ -752,7 +781,10 @@ fn a_state_file_this_build_cannot_read_costs_a_rest_read_of_every_repository() -
     };
     quiet(&fake, &subject);
     fake.changed(&subject, "2026-10-20T00:00:00Z");
-    let mut request = request(BTreeMap::from([(stream.clone(), WINDOW_END.to_owned())]))?;
+    let mut request = request(
+        "github",
+        BTreeMap::from([(stream.clone(), WINDOW_END.to_owned())]),
+    )?;
     request.window_end = at(LATER_END)?;
     let path = request.state_dir.join(STATE_FILE);
     std::fs::write(&path, "settled: not json")?;

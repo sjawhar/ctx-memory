@@ -700,7 +700,14 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
     }
     .cursor();
     let followed = facts.map_or_else(Followed::default, |facts| {
-        follow_items(repo, &[], facts, request.window_end, reader)
+        follow_items(
+            repo,
+            &request.source.scheme,
+            &[],
+            facts,
+            request.window_end,
+            reader,
+        )
     });
     Collected {
         records: followed.records,

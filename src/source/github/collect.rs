@@ -70,12 +70,12 @@ impl Collected {
 }
 
 /// Reads one repository's stream. A part of it the deployment excludes whole — every issue
-/// and pull request with their follow-ups (`github:<owner>/<repo>#…`), or every commit
-/// (`github:<owner>/<repo>@…`) — is not read at all: the fetch would drop all of it, and a
-/// repository whose agents commit thousands of times an hour would spend the run's budget on
-/// it. Under the eligibility rule (`facts`) no commit is read either, since the rule drops
-/// every one, and the facts of each issue listed are read ([`follow_items`]); while they
-/// cannot be ([`Facts::Held`]), the stream holds the cursor it was given.
+/// and pull request with their follow-ups (`<scheme>:<owner>/<repo>#…`), or every commit
+/// (`<scheme>:<owner>/<repo>@…`), under the source's configured scheme — is not read at all:
+/// the fetch would drop all of it, and a repository whose agents commit thousands of times an
+/// hour would spend the run's budget on it. Under the eligibility rule (`facts`) no commit is
+/// read either, since the rule drops every one, and the facts of each issue listed are read
+/// ([`follow_items`]); while they cannot be ([`Facts::Held`]), the stream holds its given cursor.
 pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     repo: &Repo,
     request: &FetchRequest,
@@ -84,6 +84,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     reader: &mut Reader<'_, C>,
 ) -> Result<Collected> {
     let stream = stream_id(repo);
+    let scheme = request.source.scheme.as_str();
     let window_end = request.window_end;
     let input_cursor = request.cursors.get(&stream).map(String::as_str);
     let position = Position::read(input_cursor, window_end, request.backfill_hours)?;
@@ -99,18 +100,19 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     // meanwhile; an issue that does is listed again, and the reserve and the issues the run
     // finishes both take it once, at its newest copy (`open_issues`).
     let reserve = |items: &[Value]| feed_reserve(items, &position);
-    let (listed, feed_stop) = if exclusion.covers(&format!("{stream}#")) {
-        (Vec::new(), None)
-    } else {
-        reader.drain(
-            issues_url(&base, repo, &rfc3339(position.resume)),
-            &reserve,
-            Paging::Forward,
-        )?
-    };
+    let (listed, feed_stop) =
+        if exclusion.covers(&format!("{scheme}:{}/{}#", repo.owner, repo.name)) {
+            (Vec::new(), None)
+        } else {
+            reader.drain(
+                issues_url(&base, repo, &rfc3339(position.resume)),
+                &reserve,
+                Paging::Forward,
+            )?
+        };
     let (issues, relisted) = finishable(listed, &position, feed_stop.is_some());
     for item in &issues {
-        push_built(&mut collected, issue_built(item, repo, window_end));
+        push_built(&mut collected, issue_built(item, repo, scheme, window_end));
     }
 
     // Phase two: each issue's comments, reviews and review comments, one issue after another
@@ -124,6 +126,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             let halt = follow_issue(
                 item,
                 repo,
+                scheme,
                 position.stored,
                 window_end,
                 reader,
@@ -147,7 +150,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             .iter()
             .filter_map(|item| item.get("number").and_then(Value::as_u64))
             .collect();
-        let followed = follow_items(repo, &numbers, facts, window_end, reader);
+        let followed = follow_items(repo, scheme, &numbers, facts, window_end, reader);
         merge_facts(&mut collected.records, &stream, &followed.facts);
         collected.records.extend(followed.records);
         collected.warnings.extend(followed.warnings);
@@ -177,13 +180,13 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
 
     // Phase three: the default branch's commits, once every issue is stored.
     let held_before_commits = collected.held;
-    let commits = if exclusion.covers(&format!("{stream}@")) {
+    let commits = if exclusion.covers(&format!("{scheme}:{}/{}@", repo.owner, repo.name)) {
         Commits::default()
     } else {
         read_commits(&base, repo, &position, window_end, reader)?
     };
     for item in &commits.items {
-        push_built(&mut collected, commit_built(item, repo, window_end));
+        push_built(&mut collected, commit_built(item, repo, scheme, window_end));
     }
     let collected = after_commits(
         collected,
@@ -1028,6 +1031,7 @@ fn unique_by_id(items: Vec<Value>) -> Vec<Value> {
 fn follow_issue<C: GithubApi + ?Sized>(
     item: &Value,
     repo: &Repo,
+    scheme: &str,
     stored: DateTime<Utc>,
     window_end: DateTime<Utc>,
     reader: &mut Reader<'_, C>,
@@ -1060,7 +1064,7 @@ fn follow_issue<C: GithubApi + ?Sized>(
             .iter()
             .filter(|item| !step.kind.stored_before(item, stored))
         {
-            push_built(collected, step.kind.build(item, repo, window_end));
+            push_built(collected, step.kind.build(item, repo, scheme, window_end));
         }
         if stop.is_some() {
             return Ok(stop);
@@ -1092,11 +1096,13 @@ enum FollowKind {
 }
 
 impl FollowKind {
-    fn build(&self, item: &Value, repo: &Repo, window_end: DateTime<Utc>) -> Built {
+    fn build(&self, item: &Value, repo: &Repo, scheme: &str, window_end: DateTime<Utc>) -> Built {
         match self {
-            Self::IssueComment(number) => comment_built(item, repo, *number, window_end),
-            Self::Review(number) => review_built(item, repo, *number, window_end),
-            Self::ReviewComment(number) => review_comment_built(item, repo, *number, window_end),
+            Self::IssueComment(number) => comment_built(item, repo, scheme, *number, window_end),
+            Self::Review(number) => review_built(item, repo, scheme, *number, window_end),
+            Self::ReviewComment(number) => {
+                review_comment_built(item, repo, scheme, *number, window_end)
+            }
         }
     }
 

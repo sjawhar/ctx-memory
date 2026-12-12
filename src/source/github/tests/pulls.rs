@@ -919,6 +919,7 @@ fn review_records_distinguish_absent_and_unreadable_classic_protection() -> Resu
             &item,
             &verdict,
             &repo("example-org", "tasks"),
+            "github",
             PERSON,
             at("2026-10-26T00:00:00Z")?,
         );

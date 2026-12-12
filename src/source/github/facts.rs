@@ -109,6 +109,7 @@ pub(super) struct Followed {
 /// person, and leaves it otherwise, as an item GitHub no longer has does.
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
+    scheme: &str,
     numbers: &[u64],
     facts: &mut FactsRun<'_>,
     window_end: DateTime<Utc>,
@@ -204,9 +205,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 *gaps.entry(reason).or_default() += 1;
             }
             request_lines(&stream, &item, &found, &mut followed.requests);
-            followed
-                .records
-                .extend(item_records(&item, &found, repo, person, window_end));
+            followed.records.extend(item_records(
+                &item, &found, repo, scheme, person, window_end,
+            ));
             if watched(&item, person) {
                 facts.watch.keep(&stream, *number);
             } else {
@@ -696,6 +697,7 @@ fn item_records(
     item: &ItemFacts,
     found: &Kind,
     repo: &Repo,
+    scheme: &str,
     person: &str,
     window_end: DateTime<Utc>,
 ) -> Vec<Record> {
@@ -705,8 +707,10 @@ fn item_records(
         .filter(|event| event.assignee.eq_ignore_ascii_case(person))
         .max_by_key(|event| event.at);
     [
-        Some(review_request_built(item, found, repo, person, window_end)),
-        assignment.map(|event| assigned_built(item, event, repo, person, window_end)),
+        Some(review_request_built(
+            item, found, repo, scheme, person, window_end,
+        )),
+        assignment.map(|event| assigned_built(item, event, repo, scheme, person, window_end)),
     ]
     .into_iter()
     .flatten()
