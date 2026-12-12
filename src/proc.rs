@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 
-/// How many runs a stop reaches at once. A fetch runs one source at a time; a run past this many
-/// is not tracked, and only its parent-death signal stops it.
+/// How many runs a stop reaches at once. A fetch runs different source kinds concurrently; a
+/// run past this many is not tracked, and only its parent-death signal stops it.
 const TRACKED_RUNS: usize = 32;
 
 /// The process group of each run under way, 0 for a free slot. The signal handler reads them, so

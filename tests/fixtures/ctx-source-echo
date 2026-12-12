@@ -12,6 +12,11 @@ streams=$(printf '%s' "$request" | sed -n 's/.*"streams":\[\([^]]*\)\].*/\1/p')
 window_end=$(printf '%s' "$request" | sed -n 's/.*"window_end":"\([^"]*\)".*/\1/p')
 state_dir=$(printf '%s' "$request" | sed -n 's/.*"state_dir":"\([^"]*\)".*/\1/p')
 
+sleep_seconds=$(printf '%s' "$request" | sed -n 's/.*"sleep_seconds":\([0-9.]*\).*/\1/p')
+if [ -n "$sleep_seconds" ]; then
+    sleep "$sleep_seconds"
+fi
+
 if [ -n "${ECHO_SLEEP-}" ]; then
     sleep "$ECHO_SLEEP" &
     sleeper=$!
@@ -31,7 +36,13 @@ fi
 # With ECHO_WAIT_FOR the source goes on only once that file exists, so a test holds a fetch
 # here for as long as it needs, however slow the machine is.
 if [ -n "${ECHO_WAIT_FOR-}" ]; then
+    waits=0
     while [ ! -e "$ECHO_WAIT_FOR" ]; do
+        if [ -n "${ECHO_WAIT_BOUND-}" ] && [ "$waits" -ge 100 ]; then
+            echo "echo source timed out waiting for GitHub" >&2
+            exit 1
+        fi
+        waits=$((waits + 1))
         sleep 0.1
     done
 fi

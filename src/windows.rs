@@ -323,10 +323,20 @@ pub fn newest(windows: &Path) -> Result<Window> {
 ///
 /// Returns an error when the window directory cannot be inspected.
 pub fn previous(windows: &Path, before: &WindowId) -> Result<Option<Window>> {
-    Ok(completed(windows, |_| true)?
+    if !windows.is_dir() {
+        return Err(anyhow!("no completed fetch windows"));
+    }
+    for id in window_ids(windows)?
         .into_iter()
-        .filter(|window| window.id < *before)
-        .max_by(|left, right| left.id.cmp(&right.id)))
+        .rev()
+        .filter(|id| id < before)
+    {
+        let dir = windows.join(id.as_str());
+        if is_complete(&dir) {
+            return Ok(Some(Window { id, dir }));
+        }
+    }
+    Ok(None)
 }
 
 /// Returns the completed windows after `marker`, oldest first.
@@ -422,6 +432,44 @@ pub(crate) fn complete(staged: Window, windows: &Path) -> Result<Window> {
     })
 }
 
+/// The window ids the directory names, sorted; names only, with no file checked.
+pub(crate) fn window_ids(windows: &Path) -> Result<Vec<WindowId>> {
+    if !windows.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(windows).with_context(|| format!("reading {}", windows.display()))? {
+        let entry = entry.with_context(|| format!("reading {}", windows.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(id) = WindowId::parse(name) else {
+            continue;
+        };
+        if entry
+            .file_type()
+            .with_context(|| format!("inspecting {}", entry.path().display()))?
+            .is_dir()
+        {
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Whether a window holds the three files that mark it complete.
+pub(crate) fn is_complete(dir: &Path) -> bool {
+    ["manifest.json", "records.jsonl", "rendered.md"]
+        .iter()
+        .all(|required| {
+            #[cfg(test)]
+            COMPLETION_CHECKS.with(|checked| checked.set(checked.get() + 1));
+            dir.join(required).is_file()
+        })
+}
+
 fn completed(windows: &Path, include: impl Fn(&WindowId) -> bool) -> Result<Vec<Window>> {
     if !windows.is_dir() {
         return Err(anyhow!("no completed fetch windows"));
@@ -446,14 +494,7 @@ fn completed(windows: &Path, include: impl Fn(&WindowId) -> bool) -> Result<Vec<
             continue;
         }
         let dir = entry.path();
-        if ["manifest.json", "records.jsonl", "rendered.md"]
-            .iter()
-            .all(|required| {
-                #[cfg(test)]
-                COMPLETION_CHECKS.with(|checked| checked.set(checked.get() + 1));
-                dir.join(required).is_file()
-            })
-        {
+        if is_complete(&dir) {
             found.push(Window { id, dir });
         }
     }
@@ -522,6 +563,64 @@ mod tests {
             jsonl.push(b'\n');
         }
         std::fs::write(dir.join("records.jsonl"), jsonl)?;
+        Ok(())
+    }
+
+    fn previous_fixture(label: &str, count: u16) -> Result<std::path::PathBuf> {
+        let root =
+            std::env::temp_dir().join(format!("ctx-previous-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        for number in 0..count {
+            let dir = root.join(format!("20261025T120000Z-{number:04x}"));
+            std::fs::create_dir(&dir)?;
+            for name in ["manifest.json", "records.jsonl", "rendered.md"] {
+                std::fs::write(dir.join(name), b"")?;
+            }
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn previous_checks_only_the_window_it_returns() -> Result<()> {
+        let root = previous_fixture("many", 200)?;
+        let before = WindowId::parse("20261025T120000Z-ffff")?;
+        super::COMPLETION_CHECKS.with(|n| n.set(0));
+        let found = super::previous(&root, &before)?;
+        let checks = super::COMPLETION_CHECKS.with(std::cell::Cell::get);
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(
+            found.map(|window| window.id.to_string()).as_deref(),
+            Some("20261025T120000Z-00c7")
+        );
+        assert_eq!(checks, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn previous_skips_an_incomplete_window() -> Result<()> {
+        let root = previous_fixture("incomplete", 2)?;
+        std::fs::remove_file(root.join("20261025T120000Z-0001/rendered.md"))?;
+        std::fs::create_dir(root.join(".tmp-20261025T120000Z-0002"))?;
+        let before = WindowId::parse("20261025T120000Z-0003")?;
+        super::COMPLETION_CHECKS.with(|n| n.set(0));
+        let found = super::previous(&root, &before)?;
+        let checks = super::COMPLETION_CHECKS.with(std::cell::Cell::get);
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(
+            found.map(|window| window.id.to_string()).as_deref(),
+            Some("20261025T120000Z-0000")
+        );
+        assert_eq!(checks, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn previous_returns_none_before_the_first_window() -> Result<()> {
+        let root = previous_fixture("first", 2)?;
+        let before = WindowId::parse("20261025T120000Z-0000")?;
+        let found = super::previous(&root, &before)?;
+        std::fs::remove_dir_all(&root)?;
+        assert!(found.is_none());
         Ok(())
     }
 

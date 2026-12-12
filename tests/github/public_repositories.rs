@@ -42,6 +42,8 @@ struct Github {
     rest: BTreeMap<String, (u16, Value)>,
     /// Response headers beside the answer to a path, such as a rate limit's.
     headers: BTreeMap<String, Vec<(String, String)>>,
+    /// Secondary limits returned in order for each path before its ordinary answer.
+    limits: BTreeMap<String, Vec<Option<u64>>>,
     /// What the GraphQL API answers of each item (`owner/name#n`) to a fact query.
     items: BTreeMap<String, Value>,
     /// What it answers of each pull request's head (`owner/name#n`).
@@ -101,7 +103,18 @@ impl Github {
         Ok((address, shared))
     }
 
-    fn answer(&self, request: &Recorded) -> Response {
+    fn answer(&mut self, request: &Recorded) -> Response {
+        if let Some(limits) = self.limits.get_mut(&request.path) {
+            if !limits.is_empty() {
+                let retry_after = limits.remove(0);
+                let response = Response::json(403, r#"{"message":"secondary rate limit"}"#)
+                    .header("x-ratelimit-remaining", "4000");
+                return match retry_after {
+                    Some(wait) => response.header("retry-after", &wait.to_string()),
+                    None => response,
+                };
+            }
+        }
         if request.path == "/installation/repositories" {
             let listed = match token_of(request).as_str() {
                 "ghs_1000002" => ("example-org/private", 1001),
@@ -752,5 +765,167 @@ fn a_rate_limited_public_read_keeps_the_repositorys_state_and_watch_list() -> Re
         "the stream's state is kept: {after}"
     );
     assert_eq!(watched.get(&format!("github:{PUBLIC}")), Some(&vec![5]));
+    Ok(())
+}
+
+fn github_for_seed_limits() -> Github {
+    let mut github = Github::new();
+    github.rest(
+        &format!("/repos/{PUBLIC}"),
+        200,
+        public_repository(PUBLIC, 2002),
+    );
+    github.rest(&format!("/repos/{PUBLIC}/issues"), 200, json!([]));
+    github.rest(
+        &format!("/repos/{PUBLIC}/pulls"),
+        200,
+        json!([{
+            "number": 40, "state": "open",
+            "requested_reviewers": [{"login": PERSON, "type": "User"}],
+            "requested_teams": []
+        }]),
+    );
+    github.items.insert(
+        format!("{PUBLIC}#40"),
+        fact_pull(
+            40,
+            vec![to_person(false)],
+            vec![asked(&actor("User", "ada"))],
+        ),
+    );
+    github
+}
+
+#[test]
+fn a_stopped_seed_is_retried_next_run_without_moving_cursors() -> Result<()> {
+    let (api, served) = github_for_seed_limits().serve()?;
+    let root = scratch("stopped-open-seed")?;
+    let settings = ruled(&format!("public_repositories = [\"{PUBLIC}\"]\n"));
+    let initial = ctx_fetch_until(api, &root, &settings, "2026-10-27T00:00:00Z", &[])?;
+    assert!(initial.status.success(), "{}", printed(&initial));
+    let cursors_before = std::fs::read(root.join("data/cursors.json"))?;
+    {
+        let mut github = served.lock().map_err(|_| anyhow!("stand-in poisoned"))?;
+        github.requests.clear();
+        github
+            .limits
+            .insert(format!("/repos/{PUBLIC}/pulls"), vec![Some(0), Some(0)]);
+    }
+    let stopped = ctx_fetch_until(
+        api,
+        &root,
+        &settings,
+        "2026-10-27T00:15:00Z",
+        &["--seed-open-requests", PUBLIC],
+    )?;
+    let log = stderr(&stopped);
+    assert!(log.contains("stopped by the rate limit"), "{log}");
+    assert!(
+        !log.contains(&format!("seeded 0 open review request(s) of {PUBLIC}")),
+        "{log}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("data/cursors.json"))?,
+        cursors_before
+    );
+    assert_eq!(watched(&root)?.get(&format!("github:{PUBLIC}")), None);
+    let requests = served
+        .lock()
+        .map_err(|_| anyhow!("stand-in poisoned"))?
+        .requests
+        .clone();
+    let last_limit = requests
+        .iter()
+        .rposition(|request| request.path == format!("/repos/{PUBLIC}/pulls"))
+        .context("missing seed request")?;
+    assert_eq!(
+        last_limit + 1,
+        requests.len(),
+        "requests followed the stopped seed"
+    );
+    let next = ctx_fetch_until(
+        api,
+        &root,
+        &settings,
+        "2026-10-27T00:30:00Z",
+        &["--seed-open-requests", PUBLIC],
+    )?;
+    assert!(next.status.success(), "{}", printed(&next));
+    assert!(stderr(&next).contains(&format!("seeded 1 open review request(s) of {PUBLIC}")));
+    assert_eq!(
+        watched(&root)?.get(&format!("github:{PUBLIC}")),
+        Some(&vec![40])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_seed_limit_makes_a_later_source_limit_stop_without_another_wait() -> Result<()> {
+    for retry_after in [Some(3), None] {
+        let mut github = github_for_seed_limits();
+        github
+            .limits
+            .insert(format!("/repos/{PUBLIC}/pulls"), vec![Some(0)]);
+        github.limits.insert(
+            "/repos/example-org/private/issues".to_owned(),
+            vec![retry_after],
+        );
+        let (api, served) = github.serve()?;
+        let root = scratch("seed-then-source-limit")?;
+        let started = std::time::Instant::now();
+        let output = ctx_fetch_with(
+            api,
+            &root,
+            &ruled(&format!("public_repositories = [\"{PUBLIC}\"]\n")),
+            &["--seed-open-requests", PUBLIC],
+        )?;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the source waited after the seed limit: {}",
+            printed(&output)
+        );
+        let log = stderr(&output);
+        assert!(
+            log.contains("GitHub limited the request rate again"),
+            "{log}"
+        );
+        assert_eq!(
+            asked_of(&served, "/repos/example-org/private/issues")?.len(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stopped_seed_sends_nothing_for_later_sources_or_seeds() -> Result<()> {
+    let mut github = github_for_seed_limits();
+    github
+        .limits
+        .insert(format!("/repos/{PUBLIC}/pulls"), vec![Some(0), Some(0)]);
+    let (api, served) = github.serve()?;
+    let root = scratch("stopped-multiple-seeds")?;
+    let settings = format!(
+        "{}\n[[sources]]\nid = \"github-two\"\nkind = \"github\"\nscheme = \"github2\"\n{}",
+        ruled(&format!("public_repositories = [\"{PUBLIC}\"]\n")),
+        ruled(&format!("public_repositories = [\"{PUBLIC}\"]\n"))
+    );
+    let output = ctx_fetch_with(api, &root, &settings, &["--seed-open-requests", PUBLIC])?;
+    let log = stderr(&output);
+    assert!(log.contains("source github-two:"), "{log}");
+    let requests = served
+        .lock()
+        .map_err(|_| anyhow!("stand-in poisoned"))?
+        .requests
+        .clone();
+    let last_limit = requests
+        .iter()
+        .rposition(|request| request.path == format!("/repos/{PUBLIC}/pulls"))
+        .context("missing seed request")?;
+    assert_eq!(
+        last_limit + 1,
+        requests.len(),
+        "a later source or seed sent GitHub requests"
+    );
     Ok(())
 }

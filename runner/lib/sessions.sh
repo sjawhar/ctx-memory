@@ -423,6 +423,14 @@ session_refused() {
 	grep -qE '"stopDetails":\{.*"type":"refusal"' "$1"
 }
 
+# A deployment's alert counts this line's words; changing them is an alert contract change.
+report_refused_session() {
+	if [ "$2" -ne 0 ] && session_refused "$1.events.json"; then
+		echo "run-cycle: the session was stopped by a model refusal: ${1##*/}"
+	fi
+	return 0
+}
+
 # The last message the model sent in the session whose captured stdout is in $1, as one line of
 # JSON, or `null` when it sent none. omp writes each message to its stdout once it is complete, as
 # a message_end event, and the model's messages are the ones whose role is "assistant"; the

@@ -55,6 +55,7 @@ const FUNCTIONS: &[&str] = &[
     "read_replay_threads",
     "release_thread",
     "session_refused",
+    "report_refused_session",
     "shell_rule",
     "record_changes",
     "sweep_findings",
@@ -206,8 +207,9 @@ start_session() {
       . as $answer
       | ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
       | {done:[$selected[] | {thread:.thread_key,dispositions:(if (.new_pointers|length)>0 then [{reason:"nothing-new",pointers:.new_pointers}] else [] end)}],notes:($answer.notes//[])} as $result
-      | {type:"message_end",message:{role:"assistant",stopReason:($answer.stop//"stop"),
-        content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}}' >> "$session_dir.events.json"
+      | {type:"message_end",message:({role:"assistant",stopReason:($answer.stop//"stop"),
+        content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}
+        + (if $answer.refused == true then {stopDetails:{category:"reasoning_extraction",explanation:"blocked",type:"refusal"}} else {} end))}' >> "$session_dir.events.json"
     printf '%s\n' "$answer" | jq -r '.exit // 0' > "$session_dir.status"
     if [ "$(printf '%s' "$answer" | jq -r '.terminated//false')" = true ]; then
         : > "$session_dir.terminated"
@@ -282,6 +284,14 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = remove_scratch(&self.root);
     }
+}
+
+pub(super) fn refusal_lines(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.starts_with("run-cycle: the session was stopped by a model refusal"))
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(super) fn answer(windows: &[(&str, Option<Value>)], threads: &[Value]) -> Value {
