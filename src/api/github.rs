@@ -340,13 +340,13 @@ impl TokenRequest {
 
 /// GitHub refused a request to protect a rate limit, rather than failing it.
 ///
-/// It travels as context on the error, so a caller that can come back later tells a refusal of
-/// its pace from a refusal of the request itself.
-#[derive(Debug)]
+/// Listing pages carry it in [`PageKind::Throttled`]; other requests return it as an error.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Throttled {
     pub status: u16,
     pub retry_after: Option<Duration>,
     pub remaining: Option<u32>,
+    pub resource: Option<String>,
 }
 
 impl std::fmt::Display for Throttled {
@@ -594,14 +594,14 @@ pub enum RepositoryRead {
 }
 
 /// What one request to a GitHub listing came back as.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum PageKind {
     /// GitHub answered with this page of the listing.
     #[default]
     Items,
     /// GitHub refused the request to protect a rate limit, so the listing is unfinished and
     /// has to be read again later.
-    Throttled,
+    Throttled(Throttled),
     /// `404 Not Found`. Most callers treat it as an error; a comparison of two commits answers
     /// it when they share no history, which its caller handles.
     Missing,
@@ -620,9 +620,6 @@ pub struct Page {
     pub items: Vec<Value>,
     /// `X-RateLimit-Remaining`, so a caller stops before the shared quota runs out.
     pub rate_remaining: Option<u32>,
-    /// The HTTP status and requested wait when GitHub limits the request.
-    pub status: Option<u16>,
-    pub retry_after: Option<Duration>,
     /// `X-RateLimit-Resource`: the limit `rate_remaining` counts, such as `core` for REST.
     pub rate_resource: Option<String>,
     /// The `rel="next"` URL from the `Link` header, when the listing has more pages.
@@ -1029,26 +1026,20 @@ impl GithubClient {
                     return Err(error);
                 };
                 return Ok(Page {
-                    rate_remaining: rate_remaining(&headers),
-                    rate_resource: header_value(&headers, "x-ratelimit-resource"),
-                    status: Some(status.as_u16()),
-                    retry_after: retry_after_header(&headers),
-                    kind: PageKind::Throttled,
+                    kind: PageKind::Throttled(throttle_details(status, &headers)),
                     ..Page::default()
                 });
             }
         };
-        let rated = Page {
+        let rated = || Page {
             rate_remaining: rate_remaining(&headers),
             rate_resource: header_value(&headers, "x-ratelimit-resource"),
-            status: Some(status.as_u16()),
-            retry_after: retry_after_header(&headers),
             ..Page::default()
         };
         if status == StatusCode::CONFLICT {
             // "Git Repository is empty." — the repository holds no commits yet, so the listing
             // is empty and the stream stays healthy.
-            return Ok(rated);
+            return Ok(rated());
         }
         if throttled(status, &headers)
             || (status == StatusCode::FORBIDDEN && secondary_message(&body))
@@ -1056,10 +1047,11 @@ impl GithubClient {
             // GitHub is protecting a rate limit, so the listing is unfinished rather than
             // broken.
             return Ok(Page {
-                kind: PageKind::Throttled,
-                ..rated
+                kind: PageKind::Throttled(throttle_details(status, &headers)),
+                ..Page::default()
             });
         }
+        let rated = rated();
         if status == StatusCode::NOT_FOUND {
             return Ok(Page {
                 kind: PageKind::Missing,
@@ -1131,6 +1123,7 @@ fn graphql_answer(status: StatusCode, headers: &HeaderMap, body: Value) -> Resul
             status: status.as_u16(),
             retry_after: None,
             remaining: None,
+            resource: None,
         }));
     }
     if secondary || throttled(status, headers) {
@@ -1167,6 +1160,7 @@ fn throttle_details(status: StatusCode, headers: &HeaderMap) -> Throttled {
         status: status.as_u16(),
         retry_after: retry_after_header(headers),
         remaining: rate_remaining(headers),
+        resource: header_value(headers, "x-ratelimit-resource"),
     }
 }
 

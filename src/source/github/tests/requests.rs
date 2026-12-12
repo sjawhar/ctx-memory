@@ -1818,10 +1818,12 @@ fn held_assignment_counts(limit: bool, status_limit: bool) -> Result<Vec<usize>>
     );
     if limit && status_limit {
         let throttled = Page {
-            kind: PageKind::Throttled,
-            status: Some(403),
-            retry_after: Some(std::time::Duration::ZERO),
-            rate_remaining: Some(4000),
+            kind: PageKind::Throttled(crate::api::github::Throttled {
+                status: 403,
+                retry_after: Some(std::time::Duration::ZERO),
+                remaining: Some(4000),
+                resource: None,
+            }),
             ..Page::default()
         };
         fake.queued
@@ -1835,6 +1837,7 @@ fn held_assignment_counts(limit: bool, status_limit: bool) -> Result<Vec<usize>>
                     status: 403,
                     retry_after: Some(std::time::Duration::ZERO),
                     remaining: Some(4000),
+                    resource: None,
                 },
             );
         }

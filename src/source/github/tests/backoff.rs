@@ -46,6 +46,7 @@ fn a_fact_retry_spends_the_remaining_fact_budget() -> Result<()> {
                 Duration::ZERO
             }),
             remaining: Some(4000),
+            resource: None,
         });
         let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
         let mut configured = config(vec![1], 600, 2000);
@@ -82,9 +83,12 @@ fn a_primary_limit_on_the_last_rest_request_is_not_retryable() -> Result<()> {
     fake.page(
         &issues_url(&api_base(), &subject, SINCE),
         Page {
-            kind: PageKind::Throttled,
-            status: Some(403),
-            rate_remaining: Some(0),
+            kind: PageKind::Throttled(Throttled {
+                status: 403,
+                retry_after: None,
+                remaining: Some(0),
+                resource: None,
+            }),
             ..Page::default()
         },
     );
@@ -111,10 +115,12 @@ fn a_secondary_limit_with_no_rest_budget_stops_a_later_fact_limit() -> Result<()
         fake.page(
             "first",
             Page {
-                kind: PageKind::Throttled,
-                status: Some(403),
-                retry_after: Some(Duration::from_secs(3)),
-                rate_remaining: Some(4000),
+                kind: PageKind::Throttled(Throttled {
+                    status: 403,
+                    retry_after: Some(Duration::from_secs(3)),
+                    remaining: Some(4000),
+                    resource: None,
+                }),
                 ..Page::default()
             },
         );
@@ -122,6 +128,7 @@ fn a_secondary_limit_with_no_rest_budget_stops_a_later_fact_limit() -> Result<()
             status: 403,
             retry_after,
             remaining: Some(4000),
+            resource: None,
         });
         let mut governor = Governor::new(1, 0);
         let mut reader = Reader::new(&fake, 1, &mut governor);
@@ -149,11 +156,13 @@ fn a_secondary_limit_with_no_fact_budget_stops_a_later_fact_limit() {
                 status: 403,
                 retry_after: Some(Duration::from_secs(3)),
                 remaining: Some(4000),
+                resource: None,
             },
             Throttled {
                 status: 403,
                 retry_after,
                 remaining: Some(4000),
+                resource: None,
             },
         ]);
         let mut governor = Governor::new(10, 0);
@@ -179,6 +188,7 @@ fn a_primary_limit_on_the_last_fact_query_stays_a_throttle() {
         status: 403,
         retry_after: None,
         remaining: Some(0),
+        resource: None,
     });
     let mut governor = Governor::new(10, 0);
     let mut reader = Reader::new(&fake, 1, &mut governor);
@@ -269,36 +279,6 @@ fn exhausted_fact_budget_still_holds_chunks_and_sets_resume() -> Result<()> {
     assert_eq!(resume, Some(("github:example-org/tasks".to_owned(), 1)));
     assert_eq!(watched, (1..=20).collect::<Vec<_>>());
     assert_eq!(queries, 0);
-    Ok(())
-}
-
-#[test]
-fn a_throttled_page_without_status_is_not_guessed() -> Result<()> {
-    let subject = repo("example-org", "tasks");
-    let fake = FakeGithub {
-        repos: BTreeMap::from([(1, vec![subject.clone()])]),
-        ..FakeGithub::default()
-    };
-    fake.page(
-        &issues_url(&api_base(), &subject, SINCE),
-        Page {
-            kind: PageKind::Throttled,
-            retry_after: Some(Duration::ZERO),
-            rate_remaining: Some(4000),
-            ..Page::default()
-        },
-    );
-    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
-    let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
-    let stream = outcome
-        .streams
-        .get(&stream_id(&subject))
-        .context("missing stream")?;
-    assert_eq!(stream.status, StreamStatus::Error);
-    assert!(stream
-        .error
-        .as_deref()
-        .is_some_and(|error| error.contains("throttled page lacks HTTP status")));
     Ok(())
 }
 
@@ -419,6 +399,7 @@ fn a_primary_limit_on_public_metadata_holds_only_its_installation() -> Result<()
             status: 403,
             retry_after: None,
             remaining: Some(0),
+            resource: None,
         },
     );
     let request = request(BTreeMap::from([
@@ -455,6 +436,7 @@ fn limited_facts() -> Throttled {
         status: 403,
         retry_after: Some(Duration::ZERO),
         remaining: Some(4000),
+        resource: None,
     }
 }
 
@@ -495,10 +477,12 @@ fn stopped_read(graphql: bool, ruled: bool) -> Result<Vec<Unread>> {
         fake.page(
             &issues_url(&api_base(), &first, SINCE),
             Page {
-                kind: PageKind::Throttled,
-                status: Some(403),
-                retry_after: Some(Duration::ZERO),
-                rate_remaining: Some(4000),
+                kind: PageKind::Throttled(Throttled {
+                    status: 403,
+                    retry_after: Some(Duration::ZERO),
+                    remaining: Some(4000),
+                    resource: None,
+                }),
                 ..Page::default()
             },
         );
@@ -536,7 +520,14 @@ fn a_rest_stop_logs_unread_for_each_held_stream_only_under_the_rule() -> Result<
 #[test]
 fn a_fact_query_stop_logs_throttled_for_each_held_stream() -> Result<()> {
     let unread = stopped_read(true, true)?;
-    assert!(unread.contains(&Unread::new(Some("github:example-org/first"), UnreadReason::UnansweredQuery, Some(1))), "{unread:?}");
+    assert!(
+        unread.contains(&Unread::new(
+            Some("github:example-org/first"),
+            UnreadReason::UnansweredQuery,
+            Some(1)
+        )),
+        "{unread:?}"
+    );
     for name in ["first", "second"] {
         let stream = format!("github:example-org/{name}");
         assert!(
@@ -613,5 +604,46 @@ fn a_held_stream_preserves_earlier_unread_reasons() -> Result<()> {
     )));
     assert_eq!(held.cursor, CURSOR);
     assert!(held.records.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_throttle_on_another_resource_does_not_hold_rest_reads() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    quiet(&fake, &subject);
+    let url = issues_url(&api_base(), &subject, SINCE);
+    fake.queued.borrow_mut().insert(
+        url.clone(),
+        vec![
+            Page {
+                kind: PageKind::Throttled(Throttled {
+                    status: 403,
+                    retry_after: Some(Duration::ZERO),
+                    remaining: Some(100),
+                    resource: Some("graphql".to_owned()),
+                }),
+                ..Page::default()
+            },
+            page(Vec::new()),
+        ],
+    );
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
+    let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
+    assert_eq!(
+        fake.get_log
+            .borrow()
+            .iter()
+            .filter(|read| **read == url)
+            .count(),
+        2
+    );
+    assert_eq!(
+        cursor_of(&outcome, &stream_id(&subject))?.as_deref(),
+        Some(WINDOW_END)
+    );
     Ok(())
 }

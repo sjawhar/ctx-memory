@@ -1068,19 +1068,26 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         let mut retried = false;
         let page = loop {
             self.governor.charge();
-            let page = match self.api.get(self.installation, url) {
-                Ok(page) => page,
-                Err(error) if error.downcast_ref::<Throttled>().is_some() => {
-                    let Some(throttle) = error.downcast_ref::<Throttled>() else {
-                        return Err(error);
-                    };
-                    Page {
-                        kind: PageKind::Throttled,
-                        status: Some(throttle.status),
-                        retry_after: throttle.retry_after,
-                        rate_remaining: throttle.remaining,
-                        ..Page::default()
+            let refusal = match self.api.get(self.installation, url) {
+                Ok(page) => match page.kind {
+                    PageKind::Throttled(refusal) => {
+                        self.governor.observe_rate(
+                            self.installation,
+                            refusal.resource.as_deref().unwrap_or(REST_RESOURCE),
+                            refusal.remaining,
+                        );
+                        refusal
                     }
+                    _ => {
+                        self.governor.observe(self.installation, &page);
+                        break page;
+                    }
+                },
+                Err(error) if error.downcast_ref::<Throttled>().is_some() => {
+                    let refusal = error.downcast::<Throttled>()?;
+                    self.governor
+                        .observe_rate(self.installation, REST_RESOURCE, refusal.remaining);
+                    refusal
                 }
                 Err(error) if self.governor.budget == 0 => return Err(error),
                 Err(error) if !read_again && error.downcast_ref::<Unauthorized>().is_some() => {
@@ -1099,15 +1106,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     continue;
                 }
             };
-            self.governor.observe(self.installation, &page);
-            if page.kind != PageKind::Throttled {
-                break page;
-            }
-            let refusal = Throttled {
-                status: page.status.context("throttled page lacks HTTP status")?,
-                retry_after: page.retry_after,
-                remaining: page.rate_remaining,
-            };
+
             if self.governor.budget == 0 && refusal.remaining != Some(0) {
                 self.governor
                     .refused_without_retry(&refusal, UnreadReason::RestThrottled);
@@ -1126,7 +1125,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         };
         match page.kind {
             // GitHub refused the pace, so the rest of this listing waits for the next fetch.
-            PageKind::Throttled => Ok(Err(Stop::Throttled)),
+            PageKind::Throttled(_) => Ok(Err(Stop::Throttled)),
             PageKind::Missing if !missing_ok => {
                 bail!("GitHub answered 404 Not Found, to GET {url}")
             }
@@ -1528,13 +1527,7 @@ impl Governor {
 
     fn discovery_pause(&mut self, installation: u64, refusal: &Throttled, retried: bool) -> bool {
         if refusal.remaining == Some(0) {
-            self.observe(
-                installation,
-                &Page {
-                    rate_remaining: refusal.remaining,
-                    ..Page::default()
-                },
-            );
+            self.observe_rate(installation, REST_RESOURCE, refusal.remaining);
         }
         self.pause(refusal, retried, UnreadReason::RestThrottled)
     }
@@ -1594,8 +1587,15 @@ impl Governor {
 
     /// Learns the rate limit of the installation and resource a page was counted against.
     fn observe(&mut self, installation: u64, page: &Page) {
-        if let Some(remaining) = page.rate_remaining {
-            let resource = page.rate_resource.as_deref().unwrap_or(REST_RESOURCE);
+        self.observe_rate(
+            installation,
+            page.rate_resource.as_deref().unwrap_or(REST_RESOURCE),
+            page.rate_remaining,
+        );
+    }
+
+    fn observe_rate(&mut self, installation: u64, resource: &str, remaining: Option<u32>) {
+        if let Some(remaining) = remaining {
             let resources = self.remaining.entry(installation).or_default();
             match resources.get_mut(resource) {
                 Some(count) => *count = remaining,
