@@ -1109,6 +1109,9 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             {
                 return Ok(Err(Stop::Throttled));
             }
+            if let Some(stop) = self.governor.blocked(self.installation) {
+                return Ok(Err(stop));
+            }
             retried = true;
         };
         match page.kind {

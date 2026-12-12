@@ -74,6 +74,29 @@ fn a_secondary_limit_pauses_the_reads_and_retries_once() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_retry_is_not_sent_when_the_refusal_drops_below_the_floor() -> Result<()> {
+    let (observed, requests) = run(vec![limited(20, 1999, Some(0))], 1)?;
+    let first = requests.first().context("missing run")?;
+    let refusal = first.get(19).context("missing refusal")?;
+    assert_eq!(refusal.status, 403);
+    assert!(
+        !first
+            .iter()
+            .skip(20)
+            .any(|request| request.target == refusal.target),
+        "a retry crossed the rate floor: {first:?}"
+    );
+    assert!(observed
+        .windows
+        .first()
+        .context("missing window")?
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("GitHub's remaining rate limit is low")));
+    Ok(())
+}
 #[test]
 fn a_spent_primary_limit_is_not_waited_for() -> Result<()> {
     let (observed, requests) = run(vec![limited(20, 0, None)], 2)?;
