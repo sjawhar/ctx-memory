@@ -415,13 +415,13 @@ pub(super) fn at(time: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(time)?.with_timezone(&Utc))
 }
 
-pub(super) fn request(scheme: &str, cursors: BTreeMap<String, String>) -> Result<FetchRequest> {
+pub(super) fn request(cursors: BTreeMap<String, String>) -> Result<FetchRequest> {
     Ok(FetchRequest {
         protocol: PROTOCOL_VERSION,
         source: SourceRef {
             id: "github".to_owned(),
             kind: "github".to_owned(),
-            scheme: scheme.to_owned(),
+            scheme: "github".to_owned(),
         },
         config: Value::Null,
         window_end: at(WINDOW_END)?,

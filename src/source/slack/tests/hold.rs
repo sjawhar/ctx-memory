@@ -2,7 +2,8 @@
 
 use super::fixtures::*;
 use super::timeline::{
-    cursor_differences, record_differences, reply_occurrences, Fetch, Post, Timeline,
+    catch_up_fetches, cursor_differences, record_differences, reply_occurrences, Fetch, Post,
+    Timeline,
 };
 
 #[test]
@@ -100,24 +101,15 @@ fn a_forty_five_day_hold_loses_no_reply() -> Result<()> {
         (Vec::new(), vec![(p, true), (r3, false)]),
         (Vec::new(), Vec::new()),
     ];
-    let mut catch_up: Vec<Fetch> = Vec::with_capacity(expected.len());
-    for (step, (window_end, from_cursor)) in (0_i64..).zip(expected) {
-        let previous = catch_up.last().unwrap_or(&initial);
-        request.cursors.insert(
-            channel.to_owned(),
-            stream_cursor(&previous.messages, channel)
-                .context("the preceding fetch returns a cursor")?,
-        );
-        request.window_end = c + Duration::days(45) + Duration::minutes(15 * step);
-        // Slack answers at this fetch's window end, not at the end of its seven-day slice.
-        api.clock.set(request.window_end);
-        catch_up.push(Fetch {
-            name: format!("catch-up {}", step + 1),
-            messages: fetch_messages(&request, &api)?,
-            window_end,
-            from_cursor,
-        });
-    }
+    let catch_up = catch_up_fetches(
+        c,
+        channel,
+        &api,
+        &mut request,
+        &initial,
+        expected,
+        "catch-up",
+    )?;
     std::fs::remove_dir_all(&root)?;
 
     let mut reports = record_differences(std::slice::from_ref(&initial));
@@ -188,23 +180,15 @@ fn isolated_thread_reports(
         (Vec::new(), Vec::new()),
         (Vec::new(), Vec::new()),
     ];
-    let mut catch_up: Vec<Fetch> = Vec::with_capacity(expected.len());
-    for (step, (window_end, from_cursor)) in (0_i64..).zip(expected) {
-        let previous = catch_up.last().unwrap_or(&initial);
-        request.cursors.insert(
-            channel.to_owned(),
-            stream_cursor(&previous.messages, channel)
-                .context("the preceding fetch returns a cursor")?,
-        );
-        request.window_end = c + Duration::days(45) + Duration::minutes(15 * step);
-        api.clock.set(request.window_end);
-        catch_up.push(Fetch {
-            name: format!("isolated catch-up {}", step + 1),
-            messages: fetch_messages(&request, &api)?,
-            window_end,
-            from_cursor,
-        });
-    }
+    let catch_up = catch_up_fetches(
+        c,
+        channel,
+        &api,
+        &mut request,
+        &initial,
+        expected,
+        "isolated catch-up",
+    )?;
     std::fs::remove_dir_all(&root)?;
 
     let mut reports = record_differences(std::slice::from_ref(&initial));

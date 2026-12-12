@@ -14,10 +14,7 @@ fn after_first(ruled: bool, item_changed: bool) -> Result<(FakeGithub, Repo, Sou
     if ruled {
         configured.person_login = Some("example-person".into());
     }
-    let first_request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let first_request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let first = run(&fake, &first_request, &configured)?;
     let next = next_request(&first_request, &first)?;
     let (push, item) = if item_changed {

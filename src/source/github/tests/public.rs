@@ -62,13 +62,10 @@ fn listing(public: &[&str], ruled: bool) -> Result<GithubConfig> {
 
 /// A request whose cursors name both repositories.
 fn both() -> Result<FetchRequest> {
-    request(
-        "github",
-        BTreeMap::from([
-            (stream_id(&installed()), CURSOR.to_owned()),
-            (stream_id(&upstream()), CURSOR.to_owned()),
-        ]),
-    )
+    request(BTreeMap::from([
+        (stream_id(&installed()), CURSOR.to_owned()),
+        (stream_id(&upstream()), CURSOR.to_owned()),
+    ]))
 }
 
 /// The run's warnings that name `name`.
@@ -126,10 +123,7 @@ fn a_repository_both_listed_and_installed_is_read_once() -> Result<()> {
     )?;
     let outcome = run(
         &fake,
-        &request(
-            "github",
-            BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-        )?,
+        &request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?,
         &config,
     )?;
 
@@ -213,10 +207,10 @@ fn an_unreadable_public_repository_warns_once_and_counts_as_unread() -> Result<(
         quiet(&fake, &installed());
         let outcome = run(
             &fake,
-            &request(
-                "github",
-                BTreeMap::from([(stream_id(&installed()), CURSOR.to_owned())]),
-            )?,
+            &request(BTreeMap::from([(
+                stream_id(&installed()),
+                CURSOR.to_owned(),
+            )]))?,
             &listing(&[HIDDEN], true)?,
         )?;
 

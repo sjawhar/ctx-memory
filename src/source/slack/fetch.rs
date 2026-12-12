@@ -303,6 +303,15 @@ pub(super) fn is_conversation_id(channel: &str, direct_messages: bool) -> bool {
         && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
+/// The time both fetch horizons and thread-index retention count back from.
+fn horizon_base(request: &FetchRequest, channel: &str) -> Result<DateTime<Utc>> {
+    window_start(
+        request.cursors.get(channel).map(String::as_str),
+        request.window_end,
+        0,
+    )
+}
+
 /// Fetches `streams` and saves the thread index; answers how many threads it read had a reply
 /// newer than the `latest_reply` the history showed.
 pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
@@ -323,30 +332,29 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     let mut ends = Vec::with_capacity(streams.len());
 
     for channel in streams {
-        let cursor = request.cursors.get(channel).map(String::as_str);
-        let result =
-            window_start(cursor, request.window_end, request.backfill_hours).and_then(|start| {
-                let span = Span {
-                    start,
-                    end: slice_end(start, request.window_end),
-                    window_end: request.window_end,
-                    base: if cursor.is_some() {
-                        start
-                    } else {
-                        request.window_end
-                    },
-                };
-                fetch_channel(
-                    api,
-                    channel,
-                    span,
-                    config,
-                    &request.source.scheme,
-                    &mut thread_index,
-                    &mut names,
-                )
-                .map(|read| (read, span))
-            });
+        let result = horizon_base(request, channel).and_then(|base| {
+            let start = if request.cursors.contains_key(channel) {
+                base
+            } else {
+                window_start(None, request.window_end, request.backfill_hours)?
+            };
+            let span = Span {
+                start,
+                end: slice_end(start, request.window_end),
+                window_end: request.window_end,
+                base,
+            };
+            fetch_channel(
+                api,
+                channel,
+                span,
+                config,
+                &request.source.scheme,
+                &mut thread_index,
+                &mut names,
+            )
+            .map(|read| (read, span))
+        });
         match result {
             Ok((read, span)) => {
                 let ChannelRead {
@@ -1090,11 +1098,7 @@ fn save_thread_index(
         config.thread_poll_days.max(DEFAULT_THREAD_POLL_DAYS),
     ));
     write_thread_index(&request.state_dir, index, |channel| {
-        let base = request
-            .cursors
-            .get(channel)
-            .and_then(|cursor| DateTime::parse_from_rfc3339(cursor).ok())
-            .map_or(request.window_end, |cursor| cursor.with_timezone(&Utc));
+        let base = horizon_base(request, channel).unwrap_or(request.window_end);
         base - retention
     })
 }

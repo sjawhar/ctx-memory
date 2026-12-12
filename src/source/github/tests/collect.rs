@@ -83,10 +83,7 @@ fn fetches_issues_prs_comments_reviews_and_default_branch_commits() -> Result<()
     );
     branch_at_a_merge(&fake, &base, &subject);
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
 
     assert_eq!(outcome.verbatim, Some(true));
@@ -157,10 +154,7 @@ fn commits_are_not_read_while_the_rule_is_on() -> Result<()> {
             person_login: ruled.then(|| "example-person".to_owned()),
             ..config(vec![1], 600, 2000)
         };
-        let request = request(
-            "github",
-            BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-        )?;
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
         let outcome = run(&fake, &request, &configured)?;
         Ok((fake, outcome))
     };
@@ -213,10 +207,7 @@ fn stops_at_request_budget_and_names_only_what_it_finished() -> Result<()> {
     fake.page("page-3", page(Vec::new()));
     fake.page(&issue_comments_url(&base, &subject, 1), page(Vec::new()));
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 3, 2000))?;
 
     // Three requests were paid for: two feed pages, then the first issue's comments, which
@@ -268,10 +259,7 @@ fn an_issue_the_feed_lists_twice_is_followed_once() -> Result<()> {
     );
     fake.page(&head_url(&base, &subject), page(Vec::new()));
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
 
     assert!(outcome.error.is_none(), "{:?}", outcome.error);
@@ -337,10 +325,7 @@ fn a_run_stopped_after_a_twice_listed_issue_resumes_after_the_newest_key_it_fini
         page(vec![comment(9001, "2026-10-25T12:00:00Z")]),
     );
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     // Two feed pages and one issue's comments.
     let outcome = run(&fake, &request, &config(vec![1], 3, 2000))?;
 
@@ -394,10 +379,7 @@ fn a_twice_listed_issue_is_reserved_once_under_a_tight_budget() -> Result<()> {
         );
         fake.page(&issue_comments_url(&base, &subject, 2), page(Vec::new()));
 
-        let request = request(
-            "github",
-            BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-        )?;
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
         let outcome = run(&fake, &request, &config(vec![1], budget, 2000))?;
         // (budget, requests sent, records stored, cursor)
         observed.push((
@@ -481,10 +463,7 @@ fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> 
             );
         }
 
-        let request = request(
-            "github",
-            BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-        )?;
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
         let outcome = run(&fake, &request, &config(vec![1], budget, 2000))?;
         // (budget, the run followed issue 1, its warnings about issues the feed listed again)
         observed.push((
@@ -495,10 +474,7 @@ fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> 
     }
 
     let (fake, second_page) = feed_with_a_costly_issue(&base, &subject);
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 5, 2000))?;
     let stopped_on_2 = fake.get_log.borrow().last() == Some(&second_page);
     observed.push((
@@ -591,10 +567,7 @@ fn a_page_sent_again_is_charged_for_each_time_it_was_sent() -> Result<()> {
     fake.page("page-2", page(Vec::new()));
     fake.page(&issue_comments_url(&base, &subject, 1), page(Vec::new()));
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 4, 2000))?;
 
     // The first page cost three of the four requests and the feed's second page the last one,
@@ -631,13 +604,10 @@ fn a_read_that_gets_no_answer_is_not_sent_again_past_the_budget() -> Result<()> 
     let feed = issues_url(&base, &first, SINCE);
     fake.no_answer.borrow_mut().insert(feed.clone(), 3);
 
-    let request = request(
-        "github",
-        BTreeMap::from([
-            (stream_id(&first), CURSOR.to_owned()),
-            (stream_id(&second), CURSOR.to_owned()),
-        ]),
-    )?;
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
     let outcome = run(&fake, &request, &config(vec![1], 1, 2000))?;
 
     // One request was sent in all: the first repository's feed, once. It errored that stream,
@@ -681,10 +651,7 @@ fn a_page_refused_with_401_is_read_again_and_charged_again() -> Result<()> {
     fake.page("page-2", page(Vec::new()));
     fake.page(&issue_comments_url(&base, &subject, 1), page(Vec::new()));
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 3, 2000))?;
 
     // The refused page and its second try cost two of the three requests and the feed's second
@@ -722,10 +689,7 @@ fn a_page_refused_with_401_is_not_sent_again_past_the_budget() -> Result<()> {
     let feed = issues_url(&base, &subject, SINCE);
     fake.unauthorized.borrow_mut().insert(feed.clone(), 1);
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 1, 2000))?;
 
     assert_eq!(*fake.get_log.borrow(), vec![feed]);
@@ -757,10 +721,7 @@ fn a_page_refused_with_401_twice_is_not_sent_a_third_time() -> Result<()> {
     let feed = issues_url(&base, &subject, SINCE);
     fake.unauthorized.borrow_mut().insert(feed.clone(), 2);
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 10, 2000))?;
 
     assert_eq!(*fake.get_log.borrow(), vec![feed.clone(), feed]);
@@ -793,7 +754,6 @@ fn each_installations_reads_start_from_a_fresh_read_of_the_tokens() -> Result<()
     }
 
     let request = request(
-        "github",
         [&first, &second, &third]
             .into_iter()
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
@@ -827,13 +787,10 @@ fn a_read_that_never_gets_an_answer_costs_three_requests_and_the_run_goes_on() -
     let other = issues_url(&base, &second, SINCE);
     fake.page(&other, page(Vec::new()));
 
-    let request = request(
-        "github",
-        BTreeMap::from([
-            (stream_id(&first), CURSOR.to_owned()),
-            (stream_id(&second), CURSOR.to_owned()),
-        ]),
-    )?;
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
     let outcome = run(&fake, &request, &config(vec![1], 4, 2000))?;
 
     // Three tries of the first feed, then the second feed with the one request left; the
@@ -873,10 +830,7 @@ fn stops_when_rate_limit_remaining_is_low() -> Result<()> {
     fake.page(&issues_url(&base, &subject, SINCE), first);
     fake.page("page-2", page(Vec::new()));
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
 
     // The second page was never asked, because the rate limit had fallen under the floor.
@@ -931,7 +885,7 @@ fn a_low_rate_limit_on_one_installation_holds_no_repository_of_another() -> Resu
     ]);
     let outcome = run(
         &fake,
-        &request("github", cursors)?,
+        &request(cursors)?,
         &config(vec![1_000_002, 1_000_001], 600, 2000),
     )?;
 
@@ -973,10 +927,7 @@ fn a_low_count_of_another_resource_holds_no_rest_listing() -> Result<()> {
     second.rate_resource = Some("core".to_owned());
     fake.page("page-2", second);
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     run(&fake, &request, &config(vec![1], 600, 2000))?;
 
     // The second page is asked for despite the low `graphql` count; its low `core` count
@@ -1009,7 +960,7 @@ fn only_listed_installations_are_called() -> Result<()> {
         (stream_id(&first), CURSOR.to_owned()),
         (stream_id(&second), CURSOR.to_owned()),
     ]);
-    let request = request("github", cursors)?;
+    let request = request(cursors)?;
     let outcome = run(
         &fake,
         &request,
@@ -1095,10 +1046,7 @@ fn a_default_branch_with_a_plus_still_reads_its_commits() -> Result<()> {
             page(vec![bump]),
         );
 
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
 
     assert!(outcome.error.is_none(), "{:?}", outcome.error);

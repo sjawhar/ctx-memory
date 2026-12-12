@@ -13,10 +13,7 @@ fn setup(stored: &str) -> Result<(FakeGithub, Repo, FetchRequest)> {
         &issues_url(&base, &subject, stored),
         page(vec![issue(1, "2026-10-26T15:00:00Z")]),
     );
-    let config = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), stored.to_owned())]),
-    )?;
+    let config = request(BTreeMap::from([(stream_id(&subject), stored.to_owned())]))?;
     Ok((fake, subject, config))
 }
 fn filtered(base: &str) -> String {

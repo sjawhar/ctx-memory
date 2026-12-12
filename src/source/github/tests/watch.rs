@@ -39,10 +39,8 @@ fn a_settled_stream_writes_its_watched_requests_under_the_configured_scheme() ->
     feed(&fake, vec![rest_pull(61)]);
     fake.page(&head_url(&api_base(), &tasks()), page(Vec::new()));
     fake.changed(&tasks(), UPDATED);
-    let first_request = request(
-        "gh-alt",
-        BTreeMap::from([(stream_id(&tasks()), CURSOR.to_owned())]),
-    )?;
+    let mut first_request = request(BTreeMap::from([(stream_id(&tasks()), CURSOR.to_owned())]))?;
+    first_request.source.scheme = "gh-alt".to_owned();
     knows(
         &fake,
         61,

@@ -121,6 +121,36 @@ pub(super) struct Fetch {
     pub(super) from_cursor: Vec<RecordPair>,
 }
 
+pub(super) fn catch_up_fetches(
+    c: DateTime<Utc>,
+    channel: &str,
+    api: &Timeline,
+    request: &mut FetchRequest,
+    initial: &Fetch,
+    expected: [(Vec<RecordPair>, Vec<RecordPair>); 7],
+    name_prefix: &str,
+) -> Result<Vec<Fetch>> {
+    let mut catch_up: Vec<Fetch> = Vec::with_capacity(expected.len());
+    for (step, (window_end, from_cursor)) in (0_i64..).zip(expected) {
+        let previous = catch_up.last().unwrap_or(initial);
+        request.cursors.insert(
+            channel.to_owned(),
+            stream_cursor(&previous.messages, channel)
+                .context("the preceding fetch returns a cursor")?,
+        );
+        request.window_end = c + Duration::days(45) + Duration::minutes(15 * step);
+        // Slack answers at this fetch's window end, not at the end of its seven-day slice.
+        api.clock.set(request.window_end);
+        catch_up.push(Fetch {
+            name: format!("{name_prefix} {}", step + 1),
+            messages: fetch_messages(request, api)?,
+            window_end,
+            from_cursor,
+        });
+    }
+    Ok(catch_up)
+}
+
 /// Compares sorted multisets, keeping repeated records in the difference reports.
 pub(super) fn record_differences(fetches: &[Fetch]) -> Vec<String> {
     let mut reports = Vec::new();

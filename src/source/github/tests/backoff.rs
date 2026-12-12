@@ -48,10 +48,7 @@ fn a_fact_retry_spends_the_remaining_fact_budget() -> Result<()> {
             remaining: Some(4000),
             resource: None,
         });
-        let request = request(
-            "github",
-            BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-        )?;
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
         let mut configured = config(vec![1], 600, 2000);
         configured.person_login = Some("example-person".into());
         configured.facts_query_budget = budget;
@@ -108,10 +105,7 @@ fn a_primary_limit_on_the_last_rest_request_is_not_retryable() -> Result<()> {
             ..Page::default()
         },
     );
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let mut configured = config(vec![1], 1, 0);
     configured.person_login = Some("example-person".into());
     run(&fake, &request, &configured)?;
@@ -275,7 +269,7 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
     let fake = FakeGithub::default();
     let subject = repo("example-org", "tasks");
     let stream = stream_id(&subject);
-    let request = request("github", BTreeMap::new())?;
+    let request = request(BTreeMap::new())?;
     let config = config(vec![1], 600, 0);
     let mut configured = config;
     configured.person_login = Some("example-person".into());
@@ -386,10 +380,7 @@ fn a_fact_retry_after_a_401_is_charged_before_sending() -> Result<()> {
             page(Vec::new()),
         );
         *fake.fact_unauthorized.borrow_mut() = 1;
-        let request = request(
-            "github",
-            BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-        )?;
+        let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
         let mut configured = config(vec![1], 600, 2000);
         configured.person_login = Some("example-person".into());
         configured.facts_query_budget = budget;
@@ -433,10 +424,7 @@ fn a_prepass_401_retries_without_spending_the_fact_budget() -> Result<()> {
     };
     quiet(&fake, &subject);
     fake.changed(&subject, "2026-10-20T00:00:00Z");
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let mut configured = config(vec![1], 600, 2000);
     configured.person_login = Some("example-person".into());
     configured.facts_query_budget = 0;
@@ -472,13 +460,10 @@ fn a_failed_token_refresh_does_not_spend_an_unsent_fact_query() -> Result<()> {
         );
     }
     *fake.fact_unauthorized.borrow_mut() = 1;
-    let request = request(
-        "github",
-        BTreeMap::from([
-            (stream_id(&first), CURSOR.to_owned()),
-            (stream_id(&second), CURSOR.to_owned()),
-        ]),
-    )?;
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
     let mut configured = config(vec![1, 2], 600, 2000);
     configured.person_login = Some("example-person".into());
     configured.facts_query_budget = 2;
@@ -511,13 +496,10 @@ fn a_primary_limit_on_public_metadata_holds_only_its_installation() -> Result<()
             resource: None,
         },
     );
-    let request = request(
-        "github",
-        BTreeMap::from([
-            (stream_id(&first), CURSOR.to_owned()),
-            (stream_id(&second), CURSOR.to_owned()),
-        ]),
-    )?;
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
     let mut configured = config(vec![1, 2], 600, 2000);
     configured.person_login = Some("example-person".into());
     configured
@@ -599,13 +581,10 @@ fn stopped_read(graphql: bool, ruled: bool) -> Result<Vec<Unread>> {
             },
         );
     }
-    let request = request(
-        "github",
-        BTreeMap::from([
-            (stream_id(&first), CURSOR.to_owned()),
-            (stream_id(&second), CURSOR.to_owned()),
-        ]),
-    )?;
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
     let mut configured = config(vec![1], 600, 2000);
     if ruled {
         configured.person_login = Some("example-person".into());
@@ -669,13 +648,10 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
         quiet(&fake, subject);
         fake.changed(subject, "2026-10-20T00:00:00Z");
     }
-    let request = request(
-        "github",
-        BTreeMap::from([
-            (stream_id(&first), CURSOR.to_owned()),
-            (stream_id(&second), CURSOR.to_owned()),
-        ]),
-    )?;
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
     let mut configured = config(vec![1], 600, 2000);
     configured.person_login = Some("example-person".into());
     let initial = run(&fake, &request, &configured)?;
@@ -703,10 +679,7 @@ fn a_prepass_stop_logs_throttled_for_each_held_stream() -> Result<()> {
 fn a_held_stream_preserves_earlier_unread_reasons() -> Result<()> {
     let subject = repo("example-org", "tasks");
     let stream = stream_id(&subject);
-    let request = request(
-        "github",
-        BTreeMap::from([(stream.clone(), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
     let prior = Unread::new(Some(&stream), UnreadReason::UnreadGate, Some(2));
     let mut previous = Collected::new(WINDOW_END.to_owned());
     previous.unread.push(prior.clone());
@@ -752,10 +725,7 @@ fn a_throttle_on_another_resource_does_not_hold_rest_reads() -> Result<()> {
             page(Vec::new()),
         ],
     );
-    let request = request(
-        "github",
-        BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]),
-    )?;
+    let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
     assert_eq!(
         fake.get_log

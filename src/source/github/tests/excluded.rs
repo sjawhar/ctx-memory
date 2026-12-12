@@ -73,7 +73,7 @@ fn a_repository_excluded_by_id_is_never_read_under_any_name() -> Result<()> {
                 (stream_id(&excluded), CURSOR.to_owned()),
                 (stream_id(&kept), CURSOR.to_owned()),
             ]);
-            let first_request = request("github", cursors)?;
+            let first_request = request(cursors)?;
             let first = run(&fake, &first_request, &config(vec![1, 2], 600, 2000))?;
             assert!(first.error.is_none(), "{:?}", first.error);
             assert!(
@@ -156,7 +156,7 @@ fn a_repository_excluded_by_id_under_a_new_name_is_warned_of() -> Result<()> {
             ..config(vec![1], 600, 2000)
         };
         crate::source::content_net::tests::take_logged();
-        let outcome = run_declaring(&fake, &request("github", cursors)?, &config, Some(declared))?;
+        let outcome = run_declaring(&fake, &request(cursors)?, &config, Some(declared))?;
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
         let named = outcome
             .warnings

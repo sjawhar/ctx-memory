@@ -180,10 +180,7 @@ pub(super) fn knows(fake: &FakeGithub, number: u64, item: Value, head: Option<Va
 }
 
 pub(super) fn first_request() -> Result<FetchRequest> {
-    request(
-        "github",
-        BTreeMap::from([(stream_id(&tasks()), CURSOR.to_owned())]),
-    )
+    request(BTreeMap::from([(stream_id(&tasks()), CURSOR.to_owned())]))
 }
 
 pub(super) fn labelled<'a>(outcome: &'a SourceOutcome, label: &str) -> Vec<&'a Record> {

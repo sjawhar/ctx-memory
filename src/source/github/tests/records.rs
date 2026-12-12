@@ -20,10 +20,7 @@ fn a_branch_read_once(
         &commits_url(&api_base(), subject, sha, SINCE),
         page(history),
     );
-    let first_request = request(
-        "github",
-        BTreeMap::from([(stream_id(subject), CURSOR.to_owned())]),
-    )?;
+    let first_request = request(BTreeMap::from([(stream_id(subject), CURSOR.to_owned())]))?;
     let first = run(fake, &first_request, &config(vec![1], 600, 2000))?;
     assert_eq!(
         cursor_of(&first, &stream_id(subject))?,
@@ -255,7 +252,6 @@ fn the_pre_pass_reads_a_repository_whose_head_moved_to_an_older_commit() -> Resu
         );
     }
     let first_request = request(
-        "github",
         [&steady, &pushed]
             .into_iter()
             .map(|subject| (stream_id(subject), CURSOR.to_owned()))
