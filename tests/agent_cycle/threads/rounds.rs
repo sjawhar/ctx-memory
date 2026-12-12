@@ -529,6 +529,92 @@ fn a_terminated_cross_step_keeps_the_threads_without_notes_and_counts_nothing() 
 }
 
 #[test]
+fn a_cite_gate_that_moves_the_marker_keeps_the_applied_thread() -> Result<()> {
+    let h = Harness::new("thread-real-gate-failure")?;
+    stage_round(&h)?;
+    h.put(
+        "record-cites",
+        &json!({"data":{"frontmatter":{"status":"open"},"cites":["echo:C0EXAMPLE01/old"]}}),
+    )?;
+    h.put("source-times", &json!({
+        "echo:C0EXAMPLE01/1":{"data":{"results":[{"records":[{"ts":"2026-11-20T00:00:00.000000000Z"}]}]}},
+        "echo:C0EXAMPLE01/old":{"data":{"results":[{"records":[{"ts":"2026-11-19T00:00:00.000000000Z"}]}]}}
+    }))?;
+    h.put(
+        "answers",
+        &json!([noting_a(), {"written":["decisions/x.md"]}, {"moves_marker":true}]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    assert!(!out.status.success());
+    assert!(h.calls().contains("start trial-test.r1g"), "{}", h.calls());
+    assert!(!h.calls().contains("marker advance"), "{}", h.calls());
+    assert_eq!(handled_keys(&h)?, ["A", "B", "C"]);
+    Ok(())
+}
+
+#[test]
+fn a_cite_gate_failure_keeps_threads_whose_notes_were_applied() -> Result<()> {
+    let h = Harness::new("thread-cross-applied-gate-failure")?;
+    stage_round(&h)?;
+    h.put(
+        "answers",
+        &json!([noting_a(), {"written":["decisions/x.md"]}]),
+    )?;
+    let out = h.run(
+        r#"
+run_cite_gate() { printf '%s' "$acknowledged_notes" > "$TEST_ROOT/gate-acks"; return 1; }
+run_thread_round 1
+"#,
+    )?;
+    assert!(!out.status.success());
+    assert!(h.calls().contains("start trial-test.r1x"));
+    assert!(!h.calls().contains("marker advance"));
+    let acks = h.get("gate-acks")?;
+    assert_eq!(field(&acks, "/0/thread")?, &json!("A"));
+    assert_eq!(field(&acks, "/0/disposition")?, &json!("record"));
+    assert_eq!(handled_keys(&h)?, ["A", "B", "C"]);
+    Ok(())
+}
+
+#[test]
+fn a_cite_gate_failure_reverts_a_thread_with_a_declined_or_unacknowledged_note() -> Result<()> {
+    for declined in [true, false] {
+        let h = Harness::new("thread-cross-partial-gate-failure")?;
+        stage_round(&h)?;
+        let first = json!({"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"});
+        let second = json!({"thread":"A","record":"decisions/y.md","pointer":"echo:C0EXAMPLE01/2","change":"settle"});
+        let result = json!({
+            "applied":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1"}],
+            "declined": if declined { json!([{"thread":"A","record":"decisions/y.md","pointer":"echo:C0EXAMPLE01/2","reason":"unsupported"}]) } else { json!([]) }
+        });
+        h.put("answers", &json!([
+            {"notes":[first,second]},
+            {"written":["decisions/x.md"],"text":format!("cross-thread-result {result}\ncross-thread step complete")}
+        ]))?;
+        let out = h.run(
+            r#"
+run_cite_gate() { printf '%s' "$acknowledged_notes" > "$TEST_ROOT/gate-acks"; return 1; }
+run_thread_round 1
+"#,
+        )?;
+        assert!(!out.status.success(), "declined={declined}");
+        let acks = h.get("gate-acks")?;
+        assert_eq!(field(&acks, "/0/disposition")?, &json!("record"), "{acks}");
+        assert_eq!(
+            acks.as_array().map(Vec::len),
+            Some(if declined { 2 } else { 1 }),
+            "{acks}"
+        );
+        if declined {
+            assert_eq!(field(&acks, "/1/disposition")?, &json!("none"), "{acks}");
+        }
+        assert_eq!(handled_keys(&h)?, ["B", "C"], "declined={declined}");
+        assert!(!h.calls().contains("marker advance"));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_round_with_no_notes_and_no_cycle_log_starts_no_cross_session() -> Result<()> {
     let h = Harness::new("thread-cross-empty")?;
     stage_round(&h)?;
