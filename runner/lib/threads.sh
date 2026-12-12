@@ -406,7 +406,12 @@ EOF
 			| select(($failed[.thread].count//0)<2) | del(.windows,.ack,.delivered)]')"
 	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
 	if ! run_cross_thread; then
-		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" | jq -cs '.[0].handled=.[1].handled | .[0]')"
+		# Only the threads with a note the step was to apply lose this round's handled state; every
+		# other thread of the round stays handled, so the next run does not work it again.
+		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" "$round_notes" | jq -cs '
+			.[1].handled as $before | .[2] as $notes | .[0]
+			| reduce ($notes|map(.thread)|unique[]) as $key (.;
+				if $before|has($key) then .handled[$key]=$before[$key] else del(.handled[$key]) end)')"
 		# last_stop: how the last session the run judged stopped, the cross-thread step's when it
 		# judged one, else the last worker's.
 		if [ "${last_stop-}" != terminated ] && [ -z "${run_terminated-}" ]; then

@@ -393,6 +393,25 @@ fn the_cross_thread_step_runs_once_after_the_workers_and_before_the_marker_moves
     Ok(())
 }
 
+/// The thread keys the saved thread state holds as handled, sorted.
+fn handled_keys(h: &Harness) -> Result<Vec<String>> {
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    let mut keys: Vec<String> = field(&state, "/handled")?
+        .as_object()
+        .with_context(|| format!("handled is no object in {state}"))?
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+/// One worker's answer that gives every thread it holds done, with one note for thread A that the
+/// cross-thread step is to apply.
+fn noting_a() -> Value {
+    json!({"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]})
+}
+
 #[test]
 fn no_window_is_passed_when_the_cross_thread_step_does_not_finish() -> Result<()> {
     let h = Harness::new("thread-cross-incomplete")?;
@@ -402,10 +421,110 @@ fn no_window_is_passed_when_the_cross_thread_step_does_not_finish() -> Result<()
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("no window of this round is passed"));
     assert!(!h.calls().contains("marker advance"));
-    assert_eq!(
-        field(&h.get("data/agent-sessions/thread-state.json")?, "/handled")?,
-        &json!({})
+    assert_eq!(handled_keys(&h)?, ["B", "C"]);
+    Ok(())
+}
+
+/// A cross-thread step its time limit stopped takes out of the handled set only the thread whose
+/// note it was to apply: the round's other threads stay handled and count no failure, and the
+/// noted thread counts one. The marker stays where it was and the round fails.
+#[test]
+fn a_cross_step_its_time_limit_stopped_keeps_the_rounds_threads_without_notes() -> Result<()> {
+    let h = Harness::new("thread-cross-time-limit")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([noting_a(), {}]))?;
+    stop_workers_at_the_time_limit(&h, "*.r1x")?;
+    let out = h.run("run_thread_round 1")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(!out.status.success(), "the round passed: {stderr}");
+    ensure!(
+        stderr.contains(
+            "run-cycle: the cross-thread step of round 1 did not finish; no window of this round is passed"
+        ),
+        "{stderr}"
     );
+    let calls = h.calls();
+    assert!(!calls.contains("marker advance"), "{calls}");
+    assert_eq!(handled_keys(&h)?, ["B", "C"]);
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(field(&state, "/failed/A/count")?, &json!(1), "{state}");
+    ensure!(
+        state.pointer("/failed/B").is_none() && state.pointer("/failed/C").is_none(),
+        "{state}"
+    );
+    Ok(())
+}
+
+/// After a run whose cross-thread step was cut off, the next run works only the thread whose note
+/// is still unapplied: the threads the state kept handled are done, and once the cross-thread step
+/// applies the kept note, the marker passes both windows.
+#[test]
+fn the_next_run_works_only_the_noted_thread_after_a_cut_off_cross_step() -> Result<()> {
+    let h = Harness::new("thread-cross-cut-off-next-run")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([noting_a(), {}]))?;
+    stop_workers_at_the_time_limit(&h, "*.r1x")?;
+    let first = h.run("run_thread_round 1")?;
+    ensure!(
+        !first.status.success(),
+        "the first run passed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    std::fs::remove_file(h.root.join("after-session"))?;
+    std::fs::remove_file(h.root.join("calls"))?;
+    h.put("starts", &json!(0))?;
+    h.put(
+        "answers",
+        &json!([{"done":["A"]},{"written":["decisions/x.md"]}]),
+    )?;
+    let second = h.run("run_thread_round 1")?;
+    ensure!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let calls = h.calls();
+    let workers: Vec<_> = calls
+        .lines()
+        .filter(|c| c.starts_with("start trial-test.r1w"))
+        .collect();
+    assert_eq!(workers, ["start trial-test.r1w1"], "{calls}");
+    let threads = h.get("data/agent-sessions/trial-test.r1w1.threads.json")?;
+    assert_eq!(
+        field(&threads, "/threads")?.as_array().map(Vec::len),
+        Some(1),
+        "{threads}"
+    );
+    assert_eq!(field(&threads, "/threads/0/thread_key")?, &json!("A"));
+    assert!(calls.contains("start trial-test.r1x"), "{calls}");
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r1x.round.json")?,
+            "/notes"
+        )?,
+        field(&noting_a(), "/notes")?
+    );
+    assert!(calls.contains("marker advance w2"), "{calls}");
+    Ok(())
+}
+
+/// A cross-thread step the runner's termination stopped keeps the round's threads without notes
+/// handled, as a step its time limit stopped does, and counts no failure for any thread.
+#[test]
+fn a_terminated_cross_step_keeps_the_threads_without_notes_and_counts_nothing() -> Result<()> {
+    let h = Harness::new("thread-cross-terminated")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([noting_a(), {"terminated":true}]))?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        !out.status.success(),
+        "the round passed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.calls().contains("marker advance"), "{}", h.calls());
+    assert_eq!(handled_keys(&h)?, ["B", "C"]);
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    assert_eq!(field(&state, "/failed")?, &json!({}), "{state}");
     Ok(())
 }
 
