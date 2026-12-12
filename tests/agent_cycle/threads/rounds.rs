@@ -620,6 +620,43 @@ fn a_failing_cite_gate_keeps_other_threads_applied_notes() -> Result<()> {
 }
 
 #[test]
+fn each_thread_round_writes_the_backlog_line_of_its_own_pending_read() -> Result<()> {
+    let h = Harness::new("thread-round-backlog")?;
+    let mut first = answer(&[("w1", None)], &[thread("A", 1, &["w1"])]);
+    first
+        .pointer_mut("/data/windows/0")
+        .and_then(Value::as_object_mut)
+        .context("first window")?
+        .insert("window_end".into(), json!("2026-12-12T00:15:00Z"));
+    let mut second = answer(&[("w2", None)], &[thread("B", 1, &["w2"])]);
+    second
+        .pointer_mut("/data/windows/0")
+        .and_then(Value::as_object_mut)
+        .context("second window")?
+        .insert("window_end".into(), json!("2026-12-12T00:45:00Z"));
+    h.put("pending-answers", &json!([first, second]))?;
+    h.put("answers", &json!([{}, {}]))?;
+    h.put("clock", &json!(1_797_041_880))?;
+    let out = h.run("unset pending; run_threads")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("run-cycle: backlog: "))
+        .collect();
+    assert_eq!(lines, [
+        "run-cycle: backlog: oldest waiting message in window w1; 1 listed message(s) in 1 window(s), 0 later window(s); 7380 s old",
+        "run-cycle: backlog: oldest waiting message in window w2; 1 listed message(s) in 1 window(s), 0 later window(s); 5580 s old",
+        "run-cycle: backlog: no message waits; 0 s old"
+    ]);
+    Ok(())
+}
+
+#[test]
 fn a_cite_gate_failure_keeps_threads_whose_notes_were_applied() -> Result<()> {
     let h = Harness::new("thread-cross-applied-gate-failure")?;
     stage_round(&h)?;
