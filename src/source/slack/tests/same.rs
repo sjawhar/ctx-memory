@@ -81,11 +81,20 @@ fn no_hold(thread_poll_days: u32) -> Result<()> {
     reports.extend(history_differences(&api, c, h));
     let expected_warning =
         format!("1 tracked thread(s) idle over {thread_poll_days} days not polled");
-    for fetch in &fetches {
+    // The index keeps a thread for `thread_poll_days` or 30 days, whichever is longer, after its
+    // last reply. With `thread_poll_days` 30, the first fetch's save drops S2, so only that
+    // fetch warns of it; with 1, the index keeps S2 and each fetch warns.
+    let s2_kept = c - poll - Duration::hours(2) >= c - poll.max(Duration::days(30));
+    for (number, fetch) in (1_u32..).zip(&fetches) {
+        let expected: Vec<&str> = if number == 1 || s2_kept {
+            vec![expected_warning.as_str()]
+        } else {
+            Vec::new()
+        };
         let actual = warnings(&fetch.messages);
-        if actual != [expected_warning.as_str()] {
+        if actual != expected {
             reports.push(format!(
-                "{}: warnings expected [{expected_warning:?}], got {actual:?}",
+                "{}: warnings expected {expected:?}, got {actual:?}",
                 fetch.name
             ));
         }
