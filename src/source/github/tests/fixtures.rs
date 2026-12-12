@@ -20,8 +20,8 @@ pub(super) use super::super::super::{
 pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
 pub(super) use super::super::events::Event;
 pub(super) use super::super::records::{
-    commits_url, compare_url, head_url, issue_comments_url, issues_url, pull_review_comments_url,
-    pull_reviews_url, stream_id,
+    commits_url, compare_url, head_url, issue_comments_since_url, issue_comments_url, issues_url,
+    pull_review_comments_url, pull_reviews_url, stream_id,
 };
 pub(super) use super::super::{
     declared_list_ids, excluded_repositories, fetch_with_api, installations, parse_config,
@@ -252,6 +252,15 @@ impl GithubApi for FakeGithub {
         }
         if let Some(page) = self.pages.borrow().get(url) {
             return Ok(page.clone());
+        }
+        if let Some((whole, since)) = url.split_once("&since=") {
+            if let Some(mut page) = self.pages.borrow().get(whole).cloned() {
+                let since = at(&since.replace("%3A", ":"))?;
+                page.items.retain(|item| {
+                    super::super::records::comment_time(item).is_some_and(|at| at >= since)
+                });
+                return Ok(page);
+            }
         }
         // A ruleset read the test does not answer finds no rules endpoint (`404`), so the
         // branch's classic protection rule decides.

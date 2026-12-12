@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo='' since='' items=30
+while (($#)); do
+    case "$1" in
+        --repo) repo=${2:?--repo needs owner/name}; shift 2 ;;
+        --since) since=${2:?--since needs a UTC timestamp}; shift 2 ;;
+        --items) items=${2:?--items needs a count}; shift 2 ;;
+        *) printf 'unknown argument: %s\n' "$1" >&2; exit 1 ;;
+    esac
+done
+if [[ ! $repo =~ ^[^/]+/[^/]+$ || -z $since || ! $items =~ ^[1-9][0-9]*$ ]]; then
+    printf 'usage: github-since-probe --repo owner/name --since UTC-RFC3339 [--items N]\n' >&2
+    exit 1
+fi
+stamp=$(date -u -d "$since" +%s)
+earlier=$(date -u -d "@$((stamp - 1))" +%Y-%m-%dT%H:%M:%SZ)
+encoded=$(jq -nr --arg value "$since" '$value | @uri')
+encoded_earlier=$(jq -nr --arg value "$earlier" '$value | @uri')
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+feed="repos/$repo/issues?state=all&sort=updated&direction=asc&since=$encoded&per_page=100"
+gh api "$feed" > "$tmp/feed"
+jq -r --argjson count "$items" '.[:$count][] | [.number, (if has("pull_request") then "pull" else "issue" end)] | @tsv' "$tmp/feed" > "$tmp/items"
+compared=0 kept=0 whole_count=0 differing=0
+: > "$tmp/differences"
+compare_listing() {
+    local number=$1 kind=$2 path=$3 pass whole filtered only_whole only_filtered
+    compared=$((compared + 1))
+    for pass in 1 2; do
+        gh api --paginate "$path?per_page=100" | jq -sc --arg since "$since" '(add // []) | map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/whole"
+        whole_count=$((whole_count + 1))
+        gh api "$path?per_page=100&since=$encoded_earlier" | jq -c --arg since "$since" 'map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/filtered"
+        whole=$(cat "$tmp/whole")
+        filtered=$(cat "$tmp/filtered")
+        if [[ $whole == "$filtered" ]]; then break; fi
+        if ((pass == 2)); then
+            differing=$((differing + 1))
+            only_whole=$(jq -nr --argjson a "$whole" --argjson b "$filtered" '($a - $b) | map(.id) | join(",")')
+            only_filtered=$(jq -nr --argjson a "$whole" --argjson b "$filtered" '($b - $a) | map(.id) | join(",")')
+            printf '%s#%s %s: only in the whole read: %s; only in the since read: %s\n' "$repo" "$number" "$kind" "$only_whole" "$only_filtered" >> "$tmp/differences"
+        fi
+    done
+    kept=$((kept + $(jq 'length' "$tmp/whole")))
+}
+while IFS=$'\t' read -r number kind; do
+    [[ -n $number ]] || continue
+    compare_listing "$number" issue-comments "repos/$repo/issues/$number/comments"
+    if [[ $kind == pull ]]; then
+        compare_listing "$number" review-comments "repos/$repo/pulls/$number/comments"
+    fi
+done < "$tmp/items"
+printf 'compared %s listings, kept %s comments, read whole %s, differing %s\n' "$compared" "$kept" "$whole_count" "$differing"
+cat "$tmp/differences"
+if ((compared == 0 || kept == 0)); then
+    printf 'UNKNOWN: compared nothing\n'
+    exit 1
+fi
+((differing == 0))

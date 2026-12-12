@@ -44,9 +44,12 @@ fn a_stream_the_budget_stopped_is_read_in_full_by_the_next_run_whatever_graphql_
     let second = run(&fake, &request, &config(vec![1], 600, 2000))?;
 
     assert!(
-        fake.get_log
-            .borrow()
-            .contains(&issue_comments_url(&base, &subject, 2)),
+        fake.get_log.borrow().contains(&issue_comments_since_url(
+            &base,
+            &subject,
+            2,
+            "2026-09-30T23:59:59Z"
+        )),
         "{:?}",
         fake.get_log.borrow()
     );

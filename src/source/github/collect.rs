@@ -18,8 +18,9 @@ use super::facts::{follow_items, merge_facts, Facts};
 use super::pulls::Wait;
 use super::records::{
     comment_built, comment_time, commit_built, commit_time, commits_url, compare_url, head_url,
-    issue_built, issue_comments_url, issues_url, item_time, pull_review_comments_url,
-    pull_reviews_url, review_built, review_comment_built, stream_id, Built, PAGE_SIZE,
+    issue_built, issue_comments_since_url, issue_comments_url, issues_url, item_time,
+    pull_review_comments_since_url, pull_review_comments_url, pull_reviews_url, review_built,
+    review_comment_built, stream_id, Built, PAGE_SIZE,
 };
 use super::{FetchRequest, GithubApi};
 
@@ -1022,9 +1023,8 @@ fn unique_by_id(items: Vec<Value>) -> Vec<Value> {
 /// Reads one issue's comments and, for a pull request, its reviews and review comments.
 /// Returns why it stopped, when it did not finish them.
 ///
-/// The comment listings are read whole (see `issue_comments_url`), and only the comments
-/// changed at or after `stored`, the time the stream is stored through, become records: an
-/// earlier run stored the others.
+/// Comment listings use a single filtered page when possible, and otherwise the whole listing.
+/// Only comments changed at or after `stored` become records.
 fn follow_issue<C: GithubApi + ?Sized>(
     item: &Value,
     repo: &Repo,
@@ -1041,21 +1041,27 @@ fn follow_issue<C: GithubApi + ?Sized>(
         url: issue_comments_url(&base, repo, number),
         kind: FollowKind::IssueComment(number),
         paging: Paging::Backward,
+        base: &base,
+        repo,
     }];
     if item.get("pull_request").is_some() {
         steps.push(FollowUp {
             url: pull_reviews_url(&base, repo, number),
             kind: FollowKind::Review(number),
             paging: Paging::Forward,
+            base: &base,
+            repo,
         });
         steps.push(FollowUp {
             url: pull_review_comments_url(&base, repo, number),
             kind: FollowKind::ReviewComment(number),
             paging: Paging::Backward,
+            base: &base,
+            repo,
         });
     }
     for step in steps {
-        let (items, stop) = reader.drain(step.url, &no_reserve, step.paging)?;
+        let (items, stop) = read_follow_up(&step, stored, reader)?;
         for item in items
             .iter()
             .filter(|item| !step.kind.stored_before(item, stored))
@@ -1069,6 +1075,33 @@ fn follow_issue<C: GithubApi + ?Sized>(
     Ok(None)
 }
 
+/// Reads changed comments when they fit in one answer. A paged filtered listing is discarded,
+/// then the whole listing is read backward; reviews are always read whole forward.
+fn read_follow_up<C: GithubApi + ?Sized>(
+    step: &FollowUp<'_>,
+    stored: DateTime<Utc>,
+    reader: &mut Reader<'_, C>,
+) -> Result<(Vec<Value>, Option<Stop>)> {
+    let since = stored
+        .checked_sub_signed(chrono::Duration::seconds(1))
+        .context("comment cursor cannot be moved back one second")?;
+    let since = rfc3339(since);
+    let url = match &step.kind {
+        FollowKind::IssueComment(number) => {
+            issue_comments_since_url(step.base, step.repo, *number, &since)
+        }
+        FollowKind::ReviewComment(number) => {
+            pull_review_comments_since_url(step.base, step.repo, *number, &since)
+        }
+        FollowKind::Review(_) => return reader.drain(step.url.clone(), &no_reserve, step.paging),
+    };
+    match reader.page(&url, 0, false)? {
+        Ok(page) if page.next.is_none() => Ok((page.items, None)),
+        Ok(_) => reader.drain(step.url.clone(), &no_reserve, Paging::Backward),
+        Err(reason) => Ok((Vec::new(), Some(reason))),
+    }
+}
+
 fn push_built(collected: &mut Collected, built: Built) {
     match built {
         Built::Record(record) => collected.records.push(*record),
@@ -1078,10 +1111,12 @@ fn push_built(collected: &mut Collected, built: Built) {
 }
 
 /// One follow-up listing an issue needs after the issues feed.
-struct FollowUp {
+struct FollowUp<'a> {
     url: String,
     kind: FollowKind,
     paging: Paging,
+    base: &'a str,
+    repo: &'a Repo,
 }
 
 /// The kind of a follow-up listing, which decides how its items become records.

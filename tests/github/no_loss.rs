@@ -1,6 +1,7 @@
 //! A four-window replay against the released reader.
 #![allow(dead_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -246,7 +247,53 @@ fn window(root: &Path, id: &str) -> Result<WindowSeen> {
     })
 }
 pub(super) fn run_scenario(settings: &str, per_run: &[&str]) -> Result<(Observed, usize)> {
-    let served = scenario().serve()?;
+    let (observed, max, _) = run_configured(scenario(), &ENDS, settings, per_run)?;
+    Ok((observed, max))
+}
+
+type Versions = BTreeMap<String, (String, String)>;
+type Snapshots = Vec<(Versions, Versions)>;
+
+fn versions(stand: &Stand) -> Versions {
+    let mut versions = BTreeMap::new();
+    for repo in &stand.repos {
+        for (kind, listing) in [
+            ("comment", &repo.comments),
+            ("review-comment", &repo.review_comments),
+        ] {
+            for (number, items) in listing {
+                for item in items {
+                    let login = item
+                        .pointer("/user/login")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if login.ends_with("-agent") || login.ends_with("[bot]") {
+                        continue;
+                    }
+                    if let (Some(id), Some(at), Some(body)) = (
+                        item.get("id").and_then(Value::as_u64),
+                        item.get("updated_at").and_then(Value::as_str),
+                        item.get("body").and_then(Value::as_str),
+                    ) {
+                        versions.insert(
+                            format!("github:{}/{}#{number}/{kind}/{id}", repo.owner, repo.name),
+                            (at.to_owned(), body.to_owned()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    versions
+}
+
+fn run_configured(
+    stand: Stand,
+    ends: &[&str],
+    settings: &str,
+    per_run: &[&str],
+) -> Result<(Observed, usize, Snapshots)> {
+    let served = stand.serve()?;
     let root = scratch(&format!(
         "no-loss-{}",
         NEXT_SCENARIO.fetch_add(1, Ordering::Relaxed)
@@ -255,13 +302,15 @@ pub(super) fn run_scenario(settings: &str, per_run: &[&str]) -> Result<(Observed
     fs::create_dir_all(&tree)?;
     let mut windows = Vec::new();
     let mut stderr = Vec::new();
-    for (i, end) in ENDS.iter().enumerate() {
+    let mut snapshots = Vec::new();
+    for (i, end) in ends.iter().enumerate() {
         if i > 0 {
             between_runs(
                 i,
                 &mut *served.stand.lock().map_err(|_| anyhow!("stand poisoned"))?,
             );
         }
+        let before = versions(&*served.stand.lock().map_err(|_| anyhow!("stand poisoned"))?);
         fs::write(tree.join("ctx.toml"), format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"before\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\nsleep_seconds = 1\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\nagent_logins = [\"*-agent\"]\n{settings}{}\n\n[[sources]]\nid = \"after\"\nkind = \"echo\"\nscheme = \"second\"\nstreams = [\"C0EXAMPLE02\"]\n", per_run.get(i).unwrap_or(&"")))?;
         let credential = json!({"app_id":"1234567","private_key":include_str!("../fixtures/jwt-signing-key.pem")}).to_string();
         let path = format!(
@@ -306,6 +355,8 @@ pub(super) fn run_scenario(settings: &str, per_run: &[&str]) -> Result<(Observed
             .and_then(Value::as_str)
             .context("missing window id")?;
         windows.push(window(&root, id)?);
+        let after = versions(&*served.stand.lock().map_err(|_| anyhow!("stand poisoned"))?);
+        snapshots.push((before, after));
         stderr.push(err);
     }
     let observed = Observed {
@@ -318,7 +369,7 @@ pub(super) fn run_scenario(settings: &str, per_run: &[&str]) -> Result<(Observed
     };
     let max = served.max_in_flight.load(Ordering::SeqCst);
     fs::remove_dir_all(root)?;
-    Ok((observed, max))
+    Ok((observed, max, snapshots))
 }
 fn pointers(window: &WindowSeen) -> Vec<&str> {
     window
@@ -326,6 +377,170 @@ fn pointers(window: &WindowSeen) -> Vec<&str> {
         .iter()
         .filter_map(|r| r.pointer("/record/pointer").and_then(Value::as_str))
         .collect()
+}
+fn changing_scenario(drop_comment: bool) -> Stand {
+    let mut stand = scenario();
+    if drop_comment {
+        stand.since_drops.insert(2003);
+    }
+    stand.changes.push((
+        "/repos/example-org/alpha/issues/7/comments".into(),
+        Box::new(|stand| {
+            if let Some(comments) = stand
+                .repos
+                .iter_mut()
+                .find(|repo| repo.name == "alpha")
+                .and_then(|repo| repo.comments.get_mut(&7))
+            {
+                comments.retain(|value| value.get("id").and_then(Value::as_u64) != Some(7010));
+            }
+        }),
+    ));
+    stand.changes.push((
+        "/repos/example-org/alpha/issues/7/comments?page=2".into(),
+        Box::new(|stand| {
+            if let Some(repo) = stand.repos.iter_mut().find(|repo| repo.name == "alpha") {
+                if let Some(item) = repo.comments.get_mut(&7).and_then(|items| {
+                    items
+                        .iter_mut()
+                        .find(|item| item.get("id").and_then(Value::as_u64) == Some(7120))
+                }) {
+                    let _ = set(item, "updated_at", json!("2026-10-27T00:02:00Z"));
+                    let _ = set(item, "body", json!("edited during fetch"));
+                }
+                if let Some(issue) = repo
+                    .issues
+                    .iter_mut()
+                    .find(|item| item.get("number").and_then(Value::as_u64) == Some(7))
+                {
+                    let _ = set(issue, "updated_at", json!("2026-10-27T00:02:00Z"));
+                }
+            }
+        }),
+    ));
+    stand.changes.push((
+        "/repos/example-org/beta/pulls/1/comments".into(),
+        Box::new(|stand| {
+            if let Some(repo) = stand.repos.iter_mut().find(|repo| repo.name == "beta") {
+                repo.review_comments.entry(1).or_default().push(comment(
+                    20100,
+                    "2026-10-27T00:03:00Z",
+                    "ada",
+                ));
+                if let Some(issue) = repo
+                    .issues
+                    .iter_mut()
+                    .find(|item| item.get("number").and_then(Value::as_u64) == Some(1))
+                {
+                    let _ = set(issue, "updated_at", json!("2026-10-27T00:03:00Z"));
+                }
+            }
+        }),
+    ));
+    stand
+}
+
+fn check_invariants(observed: &Observed, snapshots: &Snapshots, ends: &[&str]) -> Result<()> {
+    let mut versions_seen = BTreeSet::new();
+    let mut records_seen = BTreeSet::new();
+    for ((window, (before, after)), end) in observed.windows.iter().zip(snapshots).zip(ends) {
+        for sourced in &window.records {
+            let record = sourced.get("record").context("record missing")?;
+            let pointer = record
+                .get("pointer")
+                .and_then(Value::as_str)
+                .context("pointer missing")?;
+            let at = record
+                .get("ts")
+                .and_then(Value::as_str)
+                .context("timestamp missing")?;
+            ensure!(at <= *end, "{pointer} is after its window");
+            ensure!(
+                records_seen.insert((pointer.to_owned(), serde_json::to_string(record)?)),
+                "{pointer} stored twice"
+            );
+            if pointer.contains("/comment/") || pointer.contains("/review-comment/") {
+                let body = record
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .context("text missing")?;
+                versions_seen.insert((pointer.to_owned(), at.to_owned(), body.to_owned()));
+            }
+        }
+        for (pointer, (at, body)) in before {
+            if at.as_str() <= *end && after.get(pointer) == Some(&(at.clone(), body.clone())) {
+                ensure!(
+                    versions_seen.contains(&(pointer.clone(), at.clone(), body.clone())),
+                    "missing {pointer} at {at}"
+                );
+            }
+        }
+    }
+    if let Some((_, last)) = snapshots.last() {
+        for (pointer, (at, body)) in last {
+            ensure!(
+                versions_seen.contains(&(pointer.clone(), at.clone(), body.clone())),
+                "missing final {pointer} at {at}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn changed_run(drop_comment: bool) -> Result<(Observed, Snapshots)> {
+    let ends = [
+        "2026-10-27T00:00:00Z",
+        "2026-10-27T00:15:00Z",
+        "2026-10-27T00:30:00Z",
+        "2026-10-27T00:45:00Z",
+        "2026-10-27T01:00:00Z",
+    ];
+    let (observed, _, snapshots) = run_configured(changing_scenario(drop_comment), &ends, "", &[])?;
+    let (_, after_first) = snapshots.first().context("missing first snapshot")?;
+    ensure!(
+        !after_first.contains_key("github:example-org/alpha#7/comment/7010"),
+        "deletion did not fire"
+    );
+    ensure!(after_first.get("github:example-org/alpha#7/comment/7120").is_some_and(|(at, body)| at == "2026-10-27T00:02:00Z" && body == "edited during fetch"), "edit did not fire");
+    ensure!(
+        after_first.contains_key("github:example-org/beta#1/review-comment/20100"),
+        "review comment arrival did not fire"
+    );
+    Ok((observed, snapshots))
+}
+#[test]
+fn edits_during_a_run_lose_no_comment_and_store_none_twice() -> Result<()> {
+    let ends = [
+        "2026-10-27T00:00:00Z",
+        "2026-10-27T00:15:00Z",
+        "2026-10-27T00:30:00Z",
+        "2026-10-27T00:45:00Z",
+        "2026-10-27T01:00:00Z",
+    ];
+    let (observed, snapshots) = changed_run(false)?;
+    check_invariants(&observed, &snapshots, &ends)
+}
+#[test]
+fn the_invariant_check_reports_a_comment_a_since_answer_left_out() -> Result<()> {
+    let ends = [
+        "2026-10-27T00:00:00Z",
+        "2026-10-27T00:15:00Z",
+        "2026-10-27T00:30:00Z",
+        "2026-10-27T00:45:00Z",
+        "2026-10-27T01:00:00Z",
+    ];
+    let (observed, snapshots) = changed_run(true)?;
+    let error = check_invariants(&observed, &snapshots, &ends)
+        .err()
+        .context("the missing comment must fail")?;
+    eprintln!("since_drops control: {error:#}");
+    assert!(
+        error
+            .to_string()
+            .contains("github:example-org/alpha#2/comment/2003"),
+        "{error:#}"
+    );
+    Ok(())
 }
 #[test]
 fn the_reader_matches_the_golden_windows() -> Result<()> {
