@@ -577,7 +577,10 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             (out.log)(Event::FactsUnread(gap));
         }
     }
-    let exclusion = Exclusion::from_parts(&request.exclude, rule.as_ref().map(|_| "github:*@*"))?;
+    let commit_exclusion = rule
+        .as_ref()
+        .map(|_| format!("{}:*@*", request.source.scheme));
+    let exclusion = Exclusion::from_parts(&request.exclude, commit_exclusion.as_deref())?;
     let mut facts = facts_run(rule.as_ref(), request, out)?;
     let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     // The run starts at the repository the last run's budget stopped at and goes round, so the
