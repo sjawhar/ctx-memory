@@ -723,9 +723,14 @@ fn item_records(
 
 /// Puts what GitHub says of each pull request's review into the `raw` of the feed's own record
 /// of it: whether it is a draft, its head, its review decision, and its pending requests.
-pub(super) fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemFacts>) {
+pub(super) fn merge_facts(
+    records: &mut [Record],
+    repo: &Repo,
+    scheme: &str,
+    facts: &BTreeMap<u64, ItemFacts>,
+) {
     for (number, item) in facts {
-        let pointer = format!("{stream}#{number}");
+        let pointer = format!("{scheme}:{}/{}#{number}", repo.owner, repo.name);
         let Some(fields) = records
             .iter_mut()
             .find(|record| {

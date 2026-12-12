@@ -151,7 +151,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             .filter_map(|item| item.get("number").and_then(Value::as_u64))
             .collect();
         let followed = follow_items(repo, scheme, &numbers, facts, window_end, reader);
-        merge_facts(&mut collected.records, &stream, &followed.facts);
+        merge_facts(&mut collected.records, repo, scheme, &followed.facts);
         collected.records.extend(followed.records);
         collected.warnings.extend(followed.warnings);
         collected.unread.extend(followed.unread);
