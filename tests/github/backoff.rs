@@ -154,6 +154,26 @@ fn a_second_secondary_limit_stops_every_later_request() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_second_limit_reports_the_unread_facts_of_each_held_stream() -> Result<()> {
+    let (observed, requests) = run(
+        vec![limited(20, 4000, Some(0)), limited(40, 4000, Some(0))],
+        1,
+    )?;
+    assert_eq!(requests.first().context("missing run")?.len(), 40);
+    let lines: Vec<_> = observed.stderr.iter().flat_map(|s| s.lines()).collect();
+    for name in ["gamma", "quiet", "epsilon"] {
+        let expected = format!(
+            r#"{{"event":"facts-unread","stream":"github:example-org/{name}","reason":"rest-throttled","count":null,"retryable":false}}"#
+        );
+        assert!(
+            lines.contains(&expected.as_str()),
+            "missing {expected}: {lines:?}"
+        );
+    }
+    Ok(())
+}
 #[test]
 fn a_long_retry_after_does_not_hold_the_run() -> Result<()> {
     let start = Instant::now();
