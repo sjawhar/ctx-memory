@@ -500,6 +500,9 @@ fi
 if [ -f "$TEST_ROOT/live-capture" ]; then
  printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/$session-live.events.json"
 fi
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/beside-capture" ]; then
+ printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/$session.events.json"
+fi
 mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
 if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
  changes='[{"path":"decisions/example.md","changed":false}]'
@@ -521,6 +524,13 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/distinct-attempts" ]; then
   cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl"
   jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:false}]}}}' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ if [ -f "$TEST_ROOT/numbered-collision" ]; then
+  gzip -c "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl" > "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl.gz"
+ fi
+ if [ -f "$TEST_ROOT/no-final-newline" ]; then
+  truncate -s -1 "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+  truncate -s -1 "$CTX_DATA_DIR/agent-sessions/$session/events.1.jsonl"
+ fi
  fi
 fi
 if [ -d "$CTX_DATA_DIR/agent-sessions/$session" ]; then
@@ -2228,6 +2238,136 @@ exec /usr/bin/jq "$@"
                     .join("out/sessions/trial-A.r1w1-live.events.json")
             )?,
             b"live capture"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_does_not_compress_a_session_with_a_capture_beside_it() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("beside-capture"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let session = rig.root.join("out/sessions/trial-B.r1w1");
+        assert!(rig
+            .root
+            .join("out/sessions/trial-B.r1w1.events.json")
+            .is_file());
+        assert_eq!(
+            std::fs::read(session.join("events.jsonl"))?,
+            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
+        );
+        assert!(!session.join("events.jsonl.gz").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_reads_a_numbered_attempt_once_when_both_forms_exist() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(rig.root.join("distinct-attempts"), "")?;
+        std::fs::write(rig.root.join("numbered-collision"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let session = rig.root.join("out/sessions/trial-B.r1w1");
+        assert!(session.join("events.1.jsonl").is_file());
+        assert!(session.join("events.1.jsonl.gz").is_file());
+        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
+        assert_eq!(
+            changes
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t")
+                    && line.contains("decisions/example.md"))
+                .count(),
+            2,
+            "{changes}"
+        );
+        assert_eq!(
+            reviews
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
+                .count(),
+            2,
+            "{reviews}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_streams_decompression_without_writing_event_files() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(rig.root.join("distinct-attempts"), "")?;
+        write_executable(&rig.root.join("bin/gzip"), "#!/bin/sh\nif [ \"$1\" = -dc ] && [ -f /proc/$$/fd/1 ]; then echo file >> \"$TEST_ROOT/decompressed-to-file\"; fi\nexec /usr/bin/gzip \"$@\"\n")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !rig.root.join("decompressed-to-file").exists(),
+            "decompressed events were written to a file"
+        );
+        assert!(
+            std::fs::read_to_string(rig.root.join("out/changes.tsv"))?.contains("B\ttrial-B.r1w1")
+        );
+        assert!(
+            std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?.contains("B\ttrial-B.r1w1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_fails_if_a_compressed_attempt_cannot_be_read() -> Result<()> {
+        let rig = Rig::new()?;
+        write_executable(&rig.root.join("bin/gzip"), "#!/bin/sh\nif [ \"$1\" = -dc ]; then case \"$3\" in *.jsonl.gz) echo 'injected read error' >&2; exit 1;; esac; fi\nexec /usr/bin/gzip \"$@\"\n")?;
+        let out = rig.run(false, false)?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("injected read error"));
+        assert!(!rig.root.join("out/changes.tsv").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_keeps_attempt_boundaries_without_final_newlines() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(rig.root.join("distinct-attempts"), "")?;
+        std::fs::write(rig.root.join("no-final-newline"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
+        assert_eq!(
+            changes
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t")
+                    && line.contains("decisions/example.md"))
+                .count(),
+            2,
+            "{changes}"
+        );
+        assert_eq!(
+            reviews
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
+                .count(),
+            2,
+            "{reviews}"
         );
         Ok(())
     }

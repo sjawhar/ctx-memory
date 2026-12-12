@@ -521,6 +521,28 @@ compress_sessions() (
     done
 )
 
+# Stream attempts through a FIFO so decompression uses no scratch file. Waiting for the producer
+# separately makes a decompression error fail the trial rather than disappear behind jq's status.
+start_event_stream() {
+    mkfifo "$scratch/events-stream"
+    (
+        for event_file do
+            case "$event_file" in
+            *.gz) gzip -dc -- "$event_file" || exit 1 ;;
+            *) cat -- "$event_file" || exit 1 ;;
+            esac
+            # Keep attempts separate even when one ends without a newline.
+            printf '\n'
+        done
+    ) >"$scratch/events-stream" &
+    stream_pid=$!
+}
+finish_event_stream() {
+    stream_status=0
+    wait "$stream_pid" || stream_status=$?
+    rm -f "$scratch/events-stream"
+    [ "$stream_status" -eq 0 ] || fail 'could not read session events'
+}
 
 mkdir -p "$scratch/runner-data/windows" "$scratch/runner-data/agent-sessions"
 printf 'run\tcommits\n' >"$out/commits.tsv"
@@ -620,7 +642,6 @@ for run in A B C; do
         result="$scratch/runner-data/agent-sessions/$session.result.json"
         kind=-
         [ ! -f "$result" ] || kind="$(jq -r '.kind // "-"' "$result")"
-        rm -f "$scratch"/extract-events-*
         set --
         for events in "$session_dir/events.jsonl" "$session_dir/events.jsonl.gz" "$session_dir"/events*.jsonl "$session_dir"/events*.jsonl.gz; do
             [ -f "$events" ] || continue
@@ -639,21 +660,7 @@ for run in A B C; do
         fi
         while IFS= read -r events; do set -- "$@" "$events"; done <"$scratch/attempt-files"
         [ "$#" -gt 0 ] || continue
-        attempt_files="$scratch/selected-attempt-files"
-        printf '%s\n' "$@" >"$attempt_files"
-        set --
-        extract_number=0
-        while IFS= read -r events; do
-            case "$events" in
-            *.gz)
-                extract_number=$((extract_number + 1))
-                extracted="$scratch/extract-events-$extract_number"
-                gzip -dc -- "$events" >"$extracted" || fail "could not decompress $events"
-                set -- "$@" "$extracted"
-                ;;
-            *) set -- "$@" "$events" ;;
-            esac
-        done <"$attempt_files"
+        start_event_stream "$@"
         jq -Rnc --arg run "$run" --arg session "$session" --arg kind "$kind" '
             reduce (inputs | fromjson? | objects) as $event
               ({starts:{},puts:0,removals:0,rows:[]};
@@ -671,12 +678,14 @@ for run in A B C; do
                         .rows += [{run:$run,session:$session,kind:$kind,put:("rm:"+($ordinal|tostring)),path:$path,changed:true}]
                       else . end
                 else . end)
-            | .rows[]' "$@" >>"$scratch/changes.jsonl"
+            | .rows[]' <"$scratch/events-stream" >>"$scratch/changes.jsonl"
+        finish_event_stream
         if [ "$kind" != worker ]; then
             [ "$kind" = - ] || continue
             case "$session" in *.r*w*) ;; *) continue ;; esac
         fi
         for events do
+            start_event_stream "$events"
             jq -Rnc -L "$script_dir/lib" --arg run "$run" --arg session "$session" '
                 include "contract";
                 def pointer: type=="string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
@@ -696,9 +705,9 @@ for run in A B C; do
                 | if ($review|valid_review) then
                     {run:$run,session:$session,valid:true,thread:$review.thread,record:$review.record,
                      verdict:$review.verdict,reason:$review.reason,evidence:($review.evidence|join(","))}
-                  else {run:$run,session:$session,valid:false} end' "$events" >>"$scratch/reviews.jsonl"
+                  else {run:$run,session:$session,valid:false} end' <"$scratch/events-stream" >>"$scratch/reviews.jsonl"
+            finish_event_stream
         done
-        rm -f "$scratch"/extract-events-*
     done
 done
 jq -r '[.run,.session,.kind,.put,.path,(.changed|tostring)]|@tsv' "$scratch/changes.jsonl" >>"$scratch/changes.tsv"
