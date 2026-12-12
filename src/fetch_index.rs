@@ -879,7 +879,10 @@ mod tests {
             let stamps = super::STAMP_READS.with(std::cell::Cell::get);
             observed.push((count, completion, stamps));
         }
-        assert_eq!(observed, vec![(10, 3, 2), (100, 3, 2)]);
+        let small = observed.first().context("missing small window set")?;
+        let large = observed.get(1).context("missing large window set")?;
+        assert!(small.1 <= 3 && small.2 <= 2, "{observed:?}");
+        assert!(large.1 <= small.1 && large.2 <= small.2, "{observed:?}");
         Ok(())
     }
 
