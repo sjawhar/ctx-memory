@@ -6,8 +6,8 @@ use anyhow::{Context as _, Result};
 use serde_json::json;
 
 use crate::fixtures::{
-    cursor_at, cursors, every_stream_ok, guard, homeserver, ms, paths, pointer, records, remove,
-    scratch, texts, warnings, Fetch, ALICE, BOB, BOOKS, CODES, FAMILY,
+    cursor_at, cursors, every_stream_ok, homeserver, ms, paths, pointer, records, remove, scratch,
+    texts, warnings, Fetch, ALICE, BOB, BOOKS, CODES, FAMILY,
 };
 
 const MALLORY: &str = "@mallory:example.org";
@@ -23,7 +23,9 @@ fn edit_of(target: &str, body: &str) -> serde_json::Value {
 
 #[test]
 fn oversized_or_malformed_relation_ids_are_ignored_and_every_stream_ends() -> Result<()> {
-    let _environment = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let server = homeserver()?;
     server.room(BOOKS, Some("Book club"))?;
     let long_root = format!("${}", "a".repeat(3_000));
@@ -102,7 +104,9 @@ fn oversized_or_malformed_relation_ids_are_ignored_and_every_stream_ends() -> Re
 
 #[test]
 fn an_edit_or_redaction_whose_target_the_homeserver_refuses_is_skipped() -> Result<()> {
-    let _environment = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let server = homeserver()?;
     server.refuse("/event/$elsewhere", 403, "M_FORBIDDEN")?;
     server.send(
@@ -142,7 +146,9 @@ fn an_edit_or_redaction_whose_target_the_homeserver_refuses_is_skipped() -> Resu
 
 #[test]
 fn room_and_display_names_are_one_line_and_an_author_carries_their_matrix_id() -> Result<()> {
-    let _environment = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let server = homeserver()?;
     server.room(
         BOOKS,
@@ -192,7 +198,9 @@ fn room_and_display_names_are_one_line_and_an_author_carries_their_matrix_id() -
 
 #[test]
 fn the_lookups_an_edit_flood_asks_for_are_cached_and_capped_per_room() -> Result<()> {
-    let _environment = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let server = homeserver()?;
     let old = server.text(FAMILY, ALICE, ms(-600)?, "Old message")?;
     let dir = scratch("flood")?;
@@ -262,7 +270,9 @@ fn the_lookups_an_edit_flood_asks_for_are_cached_and_capped_per_room() -> Result
 
 #[test]
 fn a_redaction_of_an_edit_never_reads_as_a_removed_message() -> Result<()> {
-    let _environment = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let server = homeserver()?;
     let meet = server.text(FAMILY, ALICE, ms(-600)?, "Meet at 6")?;
     let edit = server.send(

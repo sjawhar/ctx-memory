@@ -10,17 +10,20 @@
 //! a stored record.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde_json::Value;
 
 use crate::config::SourceConfig;
 use crate::pointer::Pointer;
 use crate::record::Record;
+use crate::source::content_net::{ContentNet, NetSetting};
 use crate::store::Store;
 
+use super::content::text_hit;
 use super::records::{served_text, spellings, Spelling};
+use super::Exclusions;
 
 /// Where a stored Slack message keeps its sender's full name: the profile Slack sends with it.
 const FULL_NAME: &str = "$.raw.user_profile.real_name";
@@ -71,20 +74,55 @@ pub struct SpelledMessage {
 pub struct Mentions<'s> {
     store: &'s Store,
     schemes: Vec<String>,
+    nets: BTreeMap<String, ContentNet>,
     names: RefCell<BTreeMap<String, Option<String>>>,
     every_name: RefCell<BTreeMap<String, Vec<String>>>,
 }
 
 impl<'s> Mentions<'s> {
-    /// Serves the records of `schemes`, the Slack sources' ([`slack_schemes`]), from `store`.
-    #[must_use]
-    pub fn new(store: &'s Store, schemes: Vec<String>) -> Self {
-        Self {
+    /// Serves the configured Slack sources from `store`, without constructing excluded text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a source's scheme cannot be read.
+    pub fn new(store: &'s Store, sources: &[SourceConfig]) -> Result<Self> {
+        let schemes = slack_schemes(sources)?;
+        let mut invalid = BTreeSet::new();
+        let mut nets = BTreeMap::new();
+        for source in sources.iter().filter(|source| source.kind == "slack") {
+            let net = crate::source::config_json(source)
+                .and_then(|value| {
+                    serde_json::from_value::<Exclusions>(value).context("parsing Slack content net")
+                })
+                .and_then(|exclusions| {
+                    ContentNet::build(&exclusions.net_lists(), &crate::source::environment)
+                });
+            let scheme = crate::source::scheme(source)?;
+            match net {
+                Ok(net) => {
+                    nets.insert(scheme, net);
+                }
+                Err(error) => {
+                    invalid.insert(error.downcast_ref::<NetSetting>().map_or(
+                        "exclude_keys / exclude_terms / exclude_repositories / exclude_emails",
+                        |setting| setting.name(),
+                    ));
+                }
+            }
+        }
+        if !invalid.is_empty() {
+            eprintln!(
+                "warning: Slack mention filling disabled: invalid {}; serving stored text",
+                invalid.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
+        Ok(Self {
             store,
             schemes,
+            nets,
             names: RefCell::new(BTreeMap::new()),
             every_name: RefCell::new(BTreeMap::new()),
-        }
+        })
     }
 
     /// The text to serve for `record`, a record read from the store, when it is not the stored
@@ -97,10 +135,20 @@ impl<'s> Mentions<'s> {
         if !self.holds(&record.pointer) {
             return Ok(None);
         }
+        let Some(net) = record
+            .pointer
+            .split_once(':')
+            .and_then(|(scheme, _)| self.nets.get(scheme))
+        else {
+            return Ok(None);
+        };
         let Some(text) = record.raw.get("text").and_then(Value::as_str) else {
             return Ok(None);
         };
-        served_text(text, &record.text, &mut |id| self.name(id))
+        let Some(filled) = served_text(text, &record.text, &mut |id| self.name(id))? else {
+            return Ok(None);
+        };
+        Ok(text_hit(net, &filled).is_none().then_some(filled))
     }
 
     /// Replaces the text of `record`, a copy read from the store, with the text to serve.

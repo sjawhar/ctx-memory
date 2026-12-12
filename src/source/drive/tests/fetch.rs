@@ -835,3 +835,80 @@ fn a_failure_part_way_through_the_changes_leaves_the_cursor_alone() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn a_withheld_meet_transcript_is_exported_and_logged_once() -> Result<()> {
+    for excluded in [true, false] {
+        let mut notes = document(
+            "1WeeklySyncTranscript0000000",
+            "Weekly sync - Notes by Gemini",
+        );
+        if let Some(fields) = notes.as_object_mut() {
+            fields.insert(
+                "parents".to_owned(),
+                json!(["1WeeklySyncMeetingFolder0000"]),
+            );
+        }
+        let api = FakeDriveApi {
+            changes: Changes {
+                files: vec![notes.clone()],
+                next_page_token: "token-2".to_owned(),
+                ..Changes::default()
+            },
+            files: vec![
+                (
+                    "name = 'Google Meet'".to_owned(),
+                    vec![json!({
+                        "id": "1GoogleMeetFolderExample0000",
+                        "name": "Google Meet",
+                        "mimeType": "application/vnd.google-apps.folder",
+                        "modifiedTime": "2026-10-25T17:30:00Z"
+                    })],
+                ),
+                (
+                    "'1GoogleMeetFolderExample0000' in parents".to_owned(),
+                    vec![json!({
+                        "id": "1WeeklySyncMeetingFolder0000",
+                        "name": "Weekly sync - 2026/10/25 09:00 PDT",
+                        "mimeType": "application/vnd.google-apps.folder",
+                        "modifiedTime": "2026-10-25T17:30:00Z"
+                    })],
+                ),
+                (
+                    "'1WeeklySyncMeetingFolder0000' in parents".to_owned(),
+                    vec![notes],
+                ),
+            ],
+            exports: BTreeMap::from([(
+                "1WeeklySyncTranscript0000000".to_owned(),
+                ("Ada: the SYNTH-12 rollout ships.".to_owned(), false),
+            )]),
+            ..FakeDriveApi::default()
+        };
+        let config = if excluded {
+            json!({"exclude_keys": ["SYNTH"]})
+        } else {
+            json!({})
+        };
+        let request = request(config, Some((STREAM_CHANGES, "token-1")))?;
+        crate::source::content_net::tests::take_logged();
+        let messages = run_fetch(&api, &request)?;
+        let logged = crate::source::content_net::tests::take_logged();
+        let exports = api
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.starts_with("export 1WeeklySyncTranscript0000000"))
+            .count();
+        if excluded {
+            assert!(records(&messages).is_empty(), "{messages:?}");
+            assert_eq!(exports, 1, "exported twice: {:?}", api.calls.borrow());
+            assert_eq!(logged.len(), 1, "withheld twice: {logged:?}");
+        } else {
+            assert_eq!(records(&messages).len(), 1, "control: {messages:?}");
+            assert_eq!(exports, 1, "control exported: {:?}", api.calls.borrow());
+            assert!(logged.is_empty(), "control: {logged:?}");
+        }
+    }
+    Ok(())
+}

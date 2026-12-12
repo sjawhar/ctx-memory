@@ -1,0 +1,67 @@
+=== questions/which-proofs-team-b-takes.md
+--- W base..W
+(not run)
+--- B base..B
+(no change)
+--- C B..C
+(no change)
+=== questions/permission-for-snapshot-use.md
+--- W base..W
+(not run)
+--- B base..B
+diff --git a/questions/permission-for-snapshot-use.md b/questions/permission-for-snapshot-use.md
+index d108435..24921af 100644
+--- a/questions/permission-for-snapshot-use.md
++++ b/questions/permission-for-snapshot-use.md
+@@ -5,11 +5,18 @@ owner: example-person
+ waiting_on: [example-person]
+ question: Can Ada send the completed snapshots to the partner?
+ revisit_by: "2099-12-31"
+-quote: "I need your permission to send the completed snapshots to the partner on Thursday."
+-source: echo:C0EXAMPLE02/200
+-tier: 3
++quotes:
++  - quote: "I need your permission to send the completed snapshots to the partner on Thursday."
++    source: echo:C0EXAMPLE02/200
++    tier: 3
++  - quote: "Had the partner meeting with Bo and Cy yesterday."
++    source: echo:C0EXAMPLE02/300
++    tier: 3
+ ---
+ 
+ # Permission for snapshot use
+ 
+ Ada requested permission to send the completed snapshots.
++
++On 2026-11-20 Ada reported that the partner meeting with Bo and Cy had happened the day before.
++No cited source answers it, so the send waits on permission.
+--- C B..C
+(no change)
+=== meetings/2026-11-06-walkthrough.md
+--- W base..W
+(not run)
+--- B base..B
+(no change)
+--- C B..C
+(no change)
+=== metrics/daily-spend-2026-11-11.md
+--- W base..W
+(not run)
+--- B base..B
+(no change)
+--- C B..C
+(no change)
+=== metrics/daily-spend-2026-11-12.md
+--- W base..W
+(not run)
+--- B base..B
+(no change)
+--- C B..C
+(no change)
+=== decisions/use-one-region.md
+--- W base..W
+(not run)
+--- B base..B
+(no change)
+--- C B..C
+(no change)

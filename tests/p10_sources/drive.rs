@@ -8,11 +8,13 @@ use serde_json::{json, Value};
 use crate::fixtures::{
     fetch_from, fetch_request, remove_scratch, run_conformance, scratch, source_spec, timestamp,
 };
-use crate::support::fake_google::{clear_google_environment, environment_lock, FakeGoogle};
+use crate::support::fake_google::{clear_google_environment, FakeGoogle};
 
 #[test]
 fn drive_first_fetch_takes_a_start_page_token_and_exports_text() -> Result<()> {
-    let _environment = environment_lock();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("drive-first-fetch")?;
     let server = FakeGoogle::start(vec![
         (
@@ -148,7 +150,9 @@ const FILE_REFUSALS: [(&str, &str, &str, &str, &str); 4] = [
 
 #[test]
 fn a_drive_file_whose_export_is_refused_is_stored_as_metadata() -> Result<()> {
-    let _environment = environment_lock();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("drive-refused-export")?;
     // Each refusal is about the file itself. The deleted document's export has no route, so
     // this server answers it 404 `notFound`, as Drive does for a file deleted after the listing
@@ -235,7 +239,9 @@ fn a_drive_file_whose_export_is_refused_is_stored_as_metadata() -> Result<()> {
 
 #[test]
 fn a_drive_export_refused_for_the_caller_ends_the_stream_and_holds_its_cursor() -> Result<()> {
-    let _environment = environment_lock();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     // Each refusal says nothing about the file: the project's daily limit is spent, the token
     // lacks the Drive scope, or a proxy answered with its own page. Storing the file as its name
     // would move the cursor past text a later run can export.
@@ -312,7 +318,9 @@ fn a_drive_export_refused_for_the_caller_ends_the_stream_and_holds_its_cursor() 
 
 #[test]
 fn a_drive_changes_token_drive_refuses_is_listed_again_from_the_stored_time() -> Result<()> {
-    let _environment = environment_lock();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("drive-refused-token")?;
     let refused = refused_page_token();
     let server = FakeGoogle::start_answering(vec![
@@ -424,7 +432,9 @@ fn carried(outcome: &SourceOutcome) -> Vec<(String, bool)> {
 #[test]
 fn a_drive_file_changed_after_the_window_during_a_relisting_reaches_the_next_window() -> Result<()>
 {
-    let _environment = environment_lock();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("drive-relisting-after-window")?;
     let spec = source_spec("drive", "meet = false\n")?;
     let later = google_document_at(
@@ -532,7 +542,9 @@ fn a_drive_file_changed_after_the_window_during_a_relisting_reaches_the_next_win
 /// stores it at its end, which the host accepts, and the cursor moves on.
 #[test]
 fn a_drive_file_dated_in_the_future_is_stored_and_the_cursor_moves() -> Result<()> {
-    let _environment = environment_lock();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("drive-future-dated")?;
     let server = FakeGoogle::start(vec![
         (
@@ -593,7 +605,9 @@ fn a_drive_file_dated_in_the_future_is_stored_and_the_cursor_moves() -> Result<(
 
 #[test]
 fn a_drive_changes_feed_is_followed_page_by_page_to_its_new_start_token() -> Result<()> {
-    let _environment = environment_lock();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("drive-changes-pages")?;
     let pdf = |id: &str| {
         json!({"file": {
@@ -656,7 +670,6 @@ fn a_drive_changes_feed_is_followed_page_by_page_to_its_new_start_token() -> Res
 
 #[test]
 fn a_drive_fetch_declares_verbatim_and_cite_verify_checks_its_quote() -> Result<()> {
-    let _environment = environment_lock();
     let root = scratch("drive-verbatim")?;
     let tree = root.join("tree");
     let data = root.join("data");
@@ -734,6 +747,141 @@ fn a_drive_fetch_declares_verbatim_and_cite_verify_checks_its_quote() -> Result<
     assert_eq!(
         report.get("broken").and_then(Value::as_array).map(Vec::len),
         Some(0)
+    );
+    Ok(())
+}
+
+/// The one shared drive these tests follow, and the stream the source reads it on.
+const SHARED_DRIVE: &str = "0AEXAMPLEDRIVE";
+const SHARED_DRIVE_STREAM: &str = "shared-drive:0AEXAMPLEDRIVE";
+
+fn assert_shared_drive_outcome(
+    outcome: &SourceOutcome,
+    pointer: &str,
+    text: &str,
+    cursor: &str,
+) -> Result<()> {
+    assert!(!outcome.has_errors(), "{outcome:?}");
+    let [record] = outcome.records.as_slice() else {
+        anyhow::bail!("expected one shared-drive document: {outcome:?}");
+    };
+    assert_eq!(record.pointer, pointer);
+    assert_eq!(record.stream, SHARED_DRIVE_STREAM);
+    assert!(record.text.contains(text), "{}", record.text);
+    assert_eq!(
+        outcome
+            .streams
+            .get(SHARED_DRIVE_STREAM)
+            .and_then(|stream| stream.cursor.as_deref()),
+        Some(cursor)
+    );
+    Ok(())
+}
+
+fn shared_drive_http_server() -> Result<FakeGoogle> {
+    FakeGoogle::start(vec![
+        (
+            "/drive/v3/changes/startPageToken",
+            json!({"startPageToken": "shared-start"}),
+        ),
+        (
+            "/drive/v3/changes?",
+            json!({
+                "changes": [{"file": google_document("1OrchardChangedExample00000", "Revised orchard plan")}],
+                "newStartPageToken": "shared-next"
+            }),
+        ),
+        (
+            "/drive/v3/files/1OrchardFirstExample0000000/export",
+            json!("The orchard meeting transcript."),
+        ),
+        (
+            "/drive/v3/files/1OrchardChangedExample00000/export",
+            json!("The revised orchard plan."),
+        ),
+        (
+            "/drive/v3/files?",
+            json!({"files": [
+                google_document("1OrchardFirstExample0000000", "Orchard meeting")
+            ]}),
+        ),
+    ])
+}
+
+#[test]
+fn a_configured_shared_drive_is_listed_then_followed_with_its_own_http_cursor() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let root = scratch("shared-drive-http")?;
+    let server = shared_drive_http_server()?;
+    server.use_in_environment("ya29.drive-test");
+    let spec = source_spec(
+        "drive",
+        &format!("changes = false\nmeet = false\nshared_drives = [\"{SHARED_DRIVE}\"]\n"),
+    )?;
+    let config = json!({ "changes": false, "meet": false, "shared_drives": [SHARED_DRIVE] });
+    let source = source::open(&spec, "drive")?;
+    let request = fetch_request(&root, "drive", "drive", config.clone())?;
+    let first = run_conformance(source.as_ref(), &request);
+    let first_calls = server.requests()?.len();
+    let cursor = first
+        .streams
+        .get(SHARED_DRIVE_STREAM)
+        .and_then(|stream| stream.cursor.clone())
+        .unwrap_or_default();
+    let request = fetch_from(
+        &root,
+        "drive",
+        config,
+        &[(SHARED_DRIVE_STREAM, &cursor)],
+        "2026-10-25T19:00:00Z",
+        24,
+    )?;
+    let later = run_conformance(source.as_ref(), &request);
+    let requests = server.requests()?;
+    clear_google_environment();
+    remove_scratch(&root)?;
+
+    assert_shared_drive_outcome(
+        &first,
+        "drive:1OrchardFirstExample0000000",
+        "The orchard meeting transcript.",
+        "shared-start@2026-10-25T18:00:00Z",
+    )?;
+    assert_shared_drive_outcome(
+        &later,
+        "drive:1OrchardChangedExample00000",
+        "The revised orchard plan.",
+        "shared-next@2026-10-25T19:00:00Z",
+    )?;
+    let (first_requests, later_requests) = requests
+        .split_at_checked(first_calls)
+        .context("the recording holds both fetches")?;
+    let drive_id = format!("driveId={SHARED_DRIVE}");
+    let start = first_requests
+        .iter()
+        .find(|request| request.contains("/changes/startPageToken"))
+        .context("the shared drive took a start token")?;
+    assert!(start.contains(&drive_id), "{start}");
+    let listing = first_requests
+        .iter()
+        .find(|request| request.contains("/drive/v3/files?"))
+        .context("the shared drive listed its files")?;
+    assert!(listing.contains("corpora=drive"), "{listing}");
+    assert!(listing.contains(&drive_id), "{listing}");
+    let changes = later_requests
+        .iter()
+        .find(|request| request.contains("/drive/v3/changes?"))
+        .context("the later fetch followed changes")?;
+    assert!(changes.contains(&drive_id), "{changes}");
+    assert!(changes.contains("pageToken=shared-start"), "{changes}");
+    assert!(
+        !later_requests
+            .iter()
+            .any(|request| request.contains("/changes/startPageToken")
+                || request.contains("/drive/v3/files?")),
+        "{requests:?}"
     );
     Ok(())
 }

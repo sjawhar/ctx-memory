@@ -1,7 +1,8 @@
 #!/bin/sh
 # Drives a running ctx server through the surface an agent uses: the protocol check, the health
-# endpoint, a read command in remote mode, and - with --write - one record written, read back
-# and removed again.
+# endpoint, a read command in remote mode, and - with --write - one record written, refused as
+# stale under a hash it does not hold, written again under the hash `record show` gives, read
+# back and removed again.
 #
 # Usage:
 #   CTX_SERVER='http://ctx-memory.<tailnet>.ts.net' scripts/remote-smoke.sh [--write] [query]
@@ -57,14 +58,36 @@ fi
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 path="smoke/remote-$stamp.md"
-echo "--- ctx record put $path"
-"$ctx" record put "$path" - <<EOF
----
-type: note
-title: Remote smoke $stamp
----
-Written by scripts/remote-smoke.sh to prove the write path, and removed again.
-EOF
+record() {
+    printf -- '---\ntype: note\ntitle: Remote smoke %s\n---\n%s\n' "$stamp" "$1"
+}
+
+echo "--- ctx record put $path --expect-sha256 absent"
+record "Written by scripts/remote-smoke.sh to prove the write path, and removed again." |
+    "$ctx" record put "$path" --expect-sha256 absent -
+
+echo "--- ctx record put $path with a hash it does not hold: refused as stale_record"
+wrong=0000000000000000000000000000000000000000000000000000000000000000
+status=0
+stale=$(record "Rewritten under a hash the record never had." |
+    "$ctx" record put "$path" --expect-sha256 "$wrong" -) || status=$?
+echo "$stale"
+case "$status:$stale" in
+1:stale_record:*) ;;
+*)
+    echo "remote-smoke: a put under a wrong hash exited $status, not 1 with stale_record" >&2
+    exit 1
+    ;;
+esac
+
+echo "--- ctx record put $path --expect-sha256 <the sha256 ctx record show --json gives>"
+sha=$("$ctx" --json record show "$path" | sed -n 's/.*"sha256":"\([0-9a-f]\{64\}\)".*/\1/p')
+if [ -z "$sha" ]; then
+    echo "remote-smoke: ctx record show --json gave no sha256 for $path" >&2
+    exit 1
+fi
+record "Rewritten under the hash ctx record show gave, and removed again." |
+    "$ctx" record put "$path" --expect-sha256 "$sha" -
 
 echo "--- ctx record show $path"
 "$ctx" record show "$path"

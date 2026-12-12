@@ -12,4 +12,5 @@ mod support;
 mod fetch_integration;
 mod fixtures;
 mod object_protocol;
+mod run_command;
 mod server_integration;

@@ -41,6 +41,9 @@ fn last_precondition(writes: &[Recorded]) -> Result<String> {
 
 #[test]
 fn second_holder_cannot_acquire_live_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
 
     let first = Lease::acquire(BUCKET, "fetch", "fetch@one")?;
@@ -68,6 +71,9 @@ fn second_holder_cannot_acquire_live_lease() -> Result<()> {
 
 #[test]
 fn takeover_after_two_minutes() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
 
@@ -109,6 +115,9 @@ fn takeover_after_two_minutes() -> Result<()> {
 
 #[test]
 fn old_holder_check_fails_after_takeover() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
 
@@ -139,6 +148,9 @@ fn old_holder_check_fails_after_takeover() -> Result<()> {
 
 #[test]
 fn a_renewal_moves_the_generation_and_keeps_the_lease() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
     let (clock, now) = movable(start);
@@ -166,6 +178,9 @@ fn a_renewal_moves_the_generation_and_keeps_the_lease() -> Result<()> {
 
 #[test]
 fn a_holder_that_cannot_renew_stops_before_the_takeover_window() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
     let (clock, now) = movable(start);
@@ -192,6 +207,9 @@ fn a_holder_that_cannot_renew_stops_before_the_takeover_window() -> Result<()> {
 /// that crossed the line while it waited pass the check, with a push still to follow.
 #[test]
 fn a_check_judges_the_age_after_it_reads_the_object() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
     let start = at("2026-10-27T12:00:00Z")?;
     let storage = Arc::clone(&cloud.storage);
@@ -226,6 +244,9 @@ fn a_check_judges_the_age_after_it_reads_the_object() -> Result<()> {
 
 #[test]
 fn a_released_lease_is_free_at_once() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let cloud = Cloud::start()?;
 
     let first = Lease::acquire(BUCKET, "fetch", "fetch@one")?;
@@ -248,6 +269,9 @@ fn a_released_lease_is_free_at_once() -> Result<()> {
 /// or dropped, and holding one role's lease is not holding another's.
 #[test]
 fn this_process_holds_a_lease_only_while_it_has_it() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let _cloud = Cloud::start()?;
 
     assert!(!lease::holds("fetch"), "no lease is taken yet");

@@ -12,6 +12,11 @@ use ctx_memory::{
 };
 use serde_json::Value;
 
+#[path = "sweep/ingest_notes.rs"]
+mod ingest_notes;
+#[path = "sweep/ownership.rs"]
+mod ownership;
+
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
 fn test_root(label: &str) -> Result<PathBuf> {
@@ -688,6 +693,7 @@ fn starter_question(extra: &str) -> String {
          type: question\n\
          status: open\n\
          question: Who approves the budget?\n\
+         owner: Ada Lovelace\n\
          revisit_by: 2999-01-01\n\
          tier: 3\n\
          quote: \"the budget waits on an approver\"\n\

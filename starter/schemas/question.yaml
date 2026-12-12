@@ -5,6 +5,18 @@ required:
   - status
   - question
   - revisit_by
+allOf:
+  - if:
+      properties:
+        status: {enum: [open, deferred, proposed]}
+      required: [status]
+    then:
+      required: [owner]
+      if:
+        properties:
+          owner: {const: unassigned}
+      then:
+        required: [owner_note]
 anyOf:
   - required: [quote, source, tier]
   - required: [quotes]
@@ -12,7 +24,10 @@ properties:
   type:
     const: question
   status:
-    enum: [open, answered, deferred, closed, not_found]
+    enum: [open, answered, deferred, closed, not_found, superseded]
+  owner: {type: string, minLength: 1}
+  owner_note: {type: string, minLength: 1}
+  superseded_by: {type: string, minLength: 1}
   question:
     type: string
     minLength: 1

@@ -84,6 +84,22 @@ pub fn get_json_with_headers(
     json_reply(send(request, "GET", url)?, "GET", Answer::Data)
 }
 
+/// A status, response headers, and the body parsed as JSON or the error that says why it is
+/// not: a body that is not JSON, or one that ended early under a refusal ([`CutShort`]).
+pub type JsonAnswer = (StatusCode, HeaderMap, Result<Value>);
+
+/// `GET url` as [`get_json`] sends it, but a body that is not JSON, or one that ended early
+/// under a refusal, is the answer's third part rather than the error, so a caller that acts on
+/// the status, such as a rate limit's `429`, reads it whatever the body held.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be sent, or when the body of a success ended early.
+pub fn get_json_answer(url: &str, bearer: &str, query: &[(&str, String)]) -> Result<JsonAnswer> {
+    let request = authorized(client()?.get(url), bearer).query(query);
+    json_answer(send(request, "GET", url)?, "GET", Answer::Data)
+}
+
 /// `GET url` returning at most `limit` bytes, and whether the body was longer than that.
 ///
 /// # Errors
@@ -259,6 +275,13 @@ enum Answer {
 /// the status is a success, since the answer is missing, and a [`CutShort`] carrying the status
 /// and headers otherwise.
 fn json_reply(response: Response, method: &str, answer: Answer) -> Result<JsonReply> {
+    let (status, headers, body) = json_answer(response, method, answer)?;
+    Ok((status, headers, body?))
+}
+
+/// What [`json_reply`] answers, with the body's own failure kept beside the status and headers:
+/// only a success whose body ended early, a [`NoAnswer`], is the error.
+fn json_answer(response: Response, method: &str, answer: Answer) -> Result<JsonAnswer> {
     let status = response.status();
     let headers = response.headers().clone();
     let url = response.url().clone();
@@ -276,18 +299,19 @@ fn json_reply(response: Response, method: &str, answer: Answer) -> Result<JsonRe
                 "{}, reading the body of the {status} answer to {request}",
                 root_cause(&error.without_url())
             );
-            return Err(anyhow::Error::new(CutShort {
+            let cut = CutShort {
                 status,
-                headers,
+                headers: headers.clone(),
                 message,
-            }));
+            };
+            return Ok((status, headers, Err(anyhow::Error::new(cut))));
         }
     };
     let content_type = headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("no content type");
-    let value = parse_json(&body, status, &request, answer, content_type)?;
+    let value = parse_json(&body, status, &request, answer, content_type);
     Ok((status, headers, value))
 }
 

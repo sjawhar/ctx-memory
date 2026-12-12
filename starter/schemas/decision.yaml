@@ -5,6 +5,18 @@ required:
   - status
   - statement
   - revisit_by
+allOf:
+  - if:
+      properties:
+        status: {enum: [open, deferred, proposed]}
+      required: [status]
+    then:
+      required: [owner]
+      if:
+        properties:
+          owner: {const: unassigned}
+      then:
+        required: [owner_note]
 anyOf:
   - required: [quote, source, tier]
   - required: [quotes]
@@ -13,6 +25,9 @@ properties:
     const: decision
   status:
     enum: [open, decided, deferred, superseded, closed]
+  owner: {type: string, minLength: 1}
+  owner_note: {type: string, minLength: 1}
+  superseded_by: {type: string, minLength: 1}
   statement:
     type: string
     minLength: 1

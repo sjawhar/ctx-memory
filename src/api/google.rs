@@ -65,10 +65,9 @@ const FILE_REFUSALS: [(u16, &str); 5] = [
 ];
 
 /// The refusals of a permissions listing that are about the file or shared drive itself: the
-/// caller may only view it, so it may not see who holds it (`insufficientFilePermissions`, which
-/// Drive answered on 2026-11-21 for two files a Theorem login could only view), or it is gone, or
-/// the caller is no member of the drive (`notFound`). Every other refusal — a spent limit after
-/// retries, a token without the Drive scope, a `403` with no reason — is about the caller.
+/// caller may only view it, so it may not see who holds it (`insufficientFilePermissions`), or it
+/// is gone, or the caller is no member of the drive (`notFound`). Every other refusal — a spent
+/// limit after retries, a token without the Drive scope, a `403` with no reason — is about the caller.
 pub const PERMISSION_REFUSALS: [(u16, &str); 2] =
     [(403, "insufficientFilePermissions"), (404, "notFound")];
 
@@ -792,7 +791,7 @@ mod tests {
     /// failed call are errors. Control: the same replies, all listed, answer both pages' items.
     #[test]
     fn a_refused_page_is_the_listings_refusal_and_any_other_failure_an_error() -> Result<()> {
-        let page = |next: Option<&str>| json!({"permissions": [{"emailAddress": "ada@theorem.example"}], "nextPageToken": next});
+        let page = |next: Option<&str>| json!({"permissions": [{"emailAddress": "ada@example.org"}], "nextPageToken": next});
         let message = "The user does not have sufficient permissions for this file.";
         let list = |replies: Vec<Result<(u16, Value)>>| {
             let mut replies = replies.into_iter();

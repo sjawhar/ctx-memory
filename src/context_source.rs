@@ -1,12 +1,13 @@
 //! The context source: an optional program that says what a system the graph does not ingest,
-//! such as an issue tracker, knows about the subjects one window names.
+//! such as an issue tracker, knows about the subjects a window, thread or record names.
 //!
 //! `[context_source]` in `ctx.toml` names the program. It gets one JSON request on standard
 //! input, `{"window": <id>, "subjects": [<subject>…]}`, and answers on standard output with
 //! `{"items": [{"ref", "title", "status", "updated_at", "links"}…], "unavailable": <reason>}`.
 //! A subject is a key the configured pattern matches or a web address under a configured
-//! prefix, found in the window's messages and in the `tracked_by` of every open record. Of a
-//! window worked in pages, only the messages of the page `ctx pending` lists are read.
+//! prefix. A window uses the messages `ctx pending` lists of it, each by the record that stands
+//! for it (of a window worked in pages, the page `ctx pending` lists), and every open record's
+//! `tracked_by`; a thread or record uses only its own messages and citations.
 //!
 //! What it answers reaches an agent that reads text outside parties wrote, so every field is
 //! cut and cleaned here, whatever the program did: control characters go, a title is at most
@@ -15,9 +16,13 @@
 //! `https://` address or one pointer of a configured source. A program that is missing,
 //! fails, outlives its time or prints anything but that JSON makes the answer `unavailable`,
 //! never an error: context is optional, and the cycle goes on without it. Each run is one line
-//! on standard error.
+//! on standard error. A program that exits non-zero, is stopped by a signal or outlives its time,
+//! and wrote a line that is not blank on its standard error, adds one line before it, naming the
+//! program and how it ended, with the last such line, so the operator sees why; nothing it wrote
+//! there reaches the answer.
 
-use std::collections::{BTreeSet, HashSet};
+pub mod scope;
+
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -26,12 +31,44 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ContextSourceConfig;
-use crate::exclude::Exclusion;
 use crate::pointer::{is_web_address, Schemes};
 use crate::proc;
-use crate::redact::one_line;
-use crate::tree::Tree;
-use crate::windows::{Window, WindowId};
+use crate::redact::{flattened, one_line};
+
+/// What one context read is about, named as its caller gave it: `Scope` owns the name and
+/// `Scope<&str>` borrows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope<S = String> {
+    /// A completed window's id.
+    Window(S),
+    /// A source pointer, whose stored thread is read.
+    Thread(S),
+    /// A record's path in the tree.
+    Record(S),
+}
+
+impl<S: AsRef<str>> Scope<S> {
+    /// The same scope, its name borrowed.
+    #[must_use]
+    pub fn as_deref(&self) -> Scope<&str> {
+        match self {
+            Self::Window(window) => Scope::Window(window.as_ref()),
+            Self::Thread(pointer) => Scope::Thread(pointer.as_ref()),
+            Self::Record(path) => Scope::Record(path.as_ref()),
+        }
+    }
+
+    /// How the request to the program and the answer name the scope: a window by its id, a
+    /// thread or a record by its name after `thread:` or `record:`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self.as_deref() {
+            Scope::Window(window) => window.to_owned(),
+            Scope::Thread(pointer) => format!("thread:{pointer}"),
+            Scope::Record(path) => format!("record:{path}"),
+        }
+    }
+}
 
 /// The most seconds one run of the program may take, and the default.
 pub const TOTAL_SECONDS: u64 = 60;
@@ -47,7 +84,8 @@ pub const ITEM_BYTES: usize = 1536;
 pub const TITLE_CHARS: usize = 200;
 /// The most bytes of standard output read from the program; more makes the answer unavailable.
 pub const OUTPUT_BYTES: usize = 256 * 1024;
-/// The most bytes of standard error read from the program.
+/// The most bytes of the program's standard error kept: the whole lines among its last ones, where
+/// a failing program says why.
 const STDERR_BYTES: usize = 16 * 1024;
 /// The most characters of an item's `ref`, `status` or `updated_at`, and of a subject.
 const FIELD_CHARS: usize = 200;
@@ -172,12 +210,12 @@ pub fn validate(config: &ContextSourceConfig) -> Result<()> {
     Ok(())
 }
 
-/// Why a window's context cannot be asked for: the caller named it wrongly, or it is not there.
+/// Why the requested context scope is malformed or absent from the stored data.
 #[derive(Debug)]
 pub enum Refused {
-    /// Not a window id.
+    /// A malformed scope.
     Malformed(String),
-    /// No completed window by that id.
+    /// A scope that does not exist in the stored data.
     Missing(String),
 }
 
@@ -220,152 +258,14 @@ impl Limits {
     }
 }
 
-/// What one window's context needs, read from the tree: the program, the subjects, the
-/// pointer schemes the tree's sources own and the time the call may take. `None` when the tree
-/// has no context source.
+/// What one window's context needs, read from the tree by [`scope::prepare`]: the program, the
+/// subjects, the pointer schemes the tree's sources own and the time the call may take.
 pub struct Prepared {
     pub window: String,
     pub config: ContextSourceConfig,
     pub subjects: Vec<String>,
     pub schemes: Schemes,
     pub seconds: u64,
-}
-
-/// Reads what asking for `window`'s context needs, while the tree is held, so the program
-/// itself runs without it. At most `limits.max_subjects` subjects are kept.
-///
-/// # Errors
-///
-/// Returns [`Refused`] when `window` is not a completed window id, and another error when the
-/// window's records or the data directory cannot be read.
-pub fn prepare(
-    context: &crate::context::Context,
-    window: &str,
-    limits: Limits,
-) -> Result<Option<Prepared>> {
-    let id = WindowId::parse(window)
-        .map_err(|error| Refused::Malformed(one_line(&format!("{error:#}"))))?;
-    let Some(config) = context.config.context_source.clone() else {
-        return Ok(None);
-    };
-    let dir = context.data()?.windows().join(id.as_str());
-    let window = Window::open(dir)
-        .map_err(|_| Refused::Missing(format!("window {id} does not exist or is incomplete")))?;
-    let exclusion = Exclusion::configured(&context.config)?;
-    // A window worked in pages has the context of the page an answer lists now, so a cycle on a
-    // later page is not handed what the window's first page named.
-    let page = crate::marker::page_pointers(context, &window)?;
-    let mut subjects = subjects(&config, &window, &context.tree, &exclusion, page.as_ref())?;
-    subjects.truncate(limits.max_subjects);
-    let schemes = crate::source::configured_schemes(&context.config.sources)?;
-    let seconds = config
-        .timeout_secs
-        .unwrap_or(TOTAL_SECONDS)
-        .min(limits.seconds)
-        .min(TOTAL_SECONDS);
-    Ok(Some(Prepared {
-        window: id.as_str().to_owned(),
-        config,
-        subjects,
-        schemes,
-        seconds,
-    }))
-}
-
-/// The subjects of one window: what the key pattern matches and the web addresses under a link
-/// prefix, in the window's messages (less those the deployment excludes, and, when `only` names
-/// the messages of the page an answer lists, less every other) and then in the `tracked_by` of
-/// every open record, each once, at most [`MAX_SUBJECTS`].
-///
-/// # Errors
-///
-/// Returns an error when the window's records cannot be read or the key pattern does not
-/// compile.
-pub fn subjects(
-    config: &ContextSourceConfig,
-    window: &Window,
-    tree: &Tree,
-    exclusion: &Exclusion,
-    only: Option<&BTreeSet<String>>,
-) -> Result<Vec<String>> {
-    let pattern = config
-        .key_pattern
-        .as_deref()
-        .map(Regex::new)
-        .transpose()
-        .context("key_pattern")?;
-    let mut found = Found::default();
-    for sourced in window.records()? {
-        let record = &sourced.record;
-        if exclusion.matches(&record.pointer)
-            || only.is_some_and(|only| !only.contains(&record.pointer))
-        {
-            continue;
-        }
-        for text in [
-            Some(record.text.as_str()),
-            record.title.as_deref(),
-            record.url.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            found.scan(text, pattern.as_ref(), &config.link_prefixes);
-        }
-    }
-    for item in crate::open::open_items(tree) {
-        for entry in &item.tracked_by {
-            found.scan(entry, pattern.as_ref(), &config.link_prefixes);
-        }
-    }
-    Ok(found.subjects)
-}
-
-/// The subjects found so far, in the order they were found.
-#[derive(Default)]
-struct Found {
-    subjects: Vec<String>,
-    seen: HashSet<String>,
-    bytes: usize,
-}
-
-impl Found {
-    fn scan(&mut self, text: &str, pattern: Option<&Regex>, prefixes: &[String]) {
-        if !prefixes.is_empty() {
-            for word in text.split(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '<' | '>' | '|' | '(' | ')' | '[' | ']' | '"' | '\'')
-            }) {
-                let word = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-                if prefixes
-                    .iter()
-                    .any(|prefix| word.starts_with(prefix.as_str()))
-                {
-                    self.add(word);
-                }
-            }
-        }
-        if let Some(pattern) = pattern {
-            for found in pattern.find_iter(text) {
-                self.add(found.as_str());
-            }
-        }
-    }
-
-    fn add(&mut self, subject: &str) {
-        if self.subjects.len() >= MAX_SUBJECTS
-            || subject.is_empty()
-            || subject.chars().count() > FIELD_CHARS.max(LINK_CHARS)
-            || subject.chars().any(char::is_control)
-            || self.bytes.saturating_add(subject.len()) > SUBJECT_BYTES
-        {
-            return;
-        }
-        if self.seen.insert(subject.to_owned()) {
-            self.bytes += subject.len();
-            self.subjects.push(subject.to_owned());
-        }
-    }
 }
 
 /// Runs the context source for one window and answers with what it said, cleaned, or with
@@ -400,7 +300,12 @@ pub fn read(prepared: Prepared) -> WindowContext {
     } else {
         match call(&config, &window, &subjects, &schemes, budget, seconds) {
             Ok((items, dropped, unavailable)) => (items, dropped, unavailable.clone(), unavailable),
-            Err(failure) => (Vec::new(), 0, Some(failure.reason), Some(failure.detail)),
+            Err(failure) => {
+                if let Some(line) = &failure.stderr {
+                    eprintln!("{}", relay_line(&window, &config, &failure.reason, line));
+                }
+                (Vec::new(), 0, Some(failure.reason), Some(failure.detail))
+            }
         }
     };
     let answer = WindowContext {
@@ -415,6 +320,27 @@ pub fn read(prepared: Prepared) -> WindowContext {
         log_line(&answer, started.elapsed(), detail.as_deref())
     );
     answer
+}
+
+/// The line that relays the last line a failed program wrote on its standard error: the scope,
+/// the program and how it ended, then that line. It is outside text, so the whole line is one
+/// line with no credential and cut to a log line's length, as every line quoting outside text is
+/// ([`one_line`]); the credentials go before the cut, so no cut leaves part of one.
+fn relay_line(window: &str, config: &ContextSourceConfig, reason: &str, line: &str) -> String {
+    let program = config.command.first().map_or("", String::as_str);
+    one_line(&format!(
+        "context source: window {window}: {program}: {reason}; its last line on standard error: {line}"
+    ))
+}
+
+/// The last line of `stderr` with anything to show once flattened (no control character or
+/// white space alone), or `None` when every line is blank.
+fn last_stderr_line(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .rev()
+        .find(|line| !flattened(line).is_empty())
+        .map(str::to_owned)
 }
 
 /// The one line a run writes to standard error: counts and times, never an item's text.
@@ -435,10 +361,12 @@ fn log_line(answer: &WindowContext, elapsed: Duration, detail: Option<&str>) -> 
     one_line(&line)
 }
 
-/// Why a run gave no context: what the answer says, and what the log line says.
+/// Why a run gave no context: what the answer says, what the log line says, and, for a program
+/// that failed, the last line that is not blank of what it wrote on its standard error.
 struct Failure {
     reason: String,
     detail: String,
+    stderr: Option<String>,
 }
 
 impl Failure {
@@ -446,6 +374,15 @@ impl Failure {
         Self {
             reason: reason.to_owned(),
             detail: detail.into(),
+            stderr: None,
+        }
+    }
+
+    /// This failure, with the last line that is not blank of the program's standard error.
+    fn with_stderr(self, stderr: &str) -> Self {
+        Self {
+            stderr: last_stderr_line(stderr),
+            ..self
         }
     }
 }
@@ -481,7 +418,7 @@ fn call(
     )
     .map_err(|error| {
         let detail = format!("{error:#}");
-        if error.downcast_ref::<proc::TimedOut>().is_some() {
+        if let Some(stopped) = error.downcast_ref::<proc::TimedOut>() {
             Failure::new(
                 &format!(
                     "the context source did not answer within {}s",
@@ -489,6 +426,7 @@ fn call(
                 ),
                 detail,
             )
+            .with_stderr(stopped.stderr())
         } else {
             Failure::new(
                 &format!(
@@ -504,7 +442,7 @@ fn call(
             |code| format!("exited with status {code}"),
         );
         let reason = format!("the context source {status}");
-        return Err(Failure::new(&reason, reason.clone()));
+        return Err(Failure::new(&reason, reason.clone()).with_stderr(&output.stderr));
     }
     let answer: Answer = serde_json::from_str::<serde_json::Value>(&output.stdout)
         .ok()
@@ -667,7 +605,7 @@ fn single_line(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
-    fn config(pattern: Option<&str>, prefixes: &[&str]) -> ContextSourceConfig {
+    pub(super) fn config(pattern: Option<&str>, prefixes: &[&str]) -> ContextSourceConfig {
         ContextSourceConfig {
             command: vec!["true".to_owned()],
             callers: vec!["cycle@example.com".to_owned()],
@@ -675,48 +613,6 @@ mod tests {
             link_prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
             timeout_secs: None,
         }
-    }
-
-    fn scanned(config: &ContextSourceConfig, texts: &[&str]) -> Result<Vec<String>> {
-        let pattern = config.key_pattern.as_deref().map(Regex::new).transpose()?;
-        let mut found = Found::default();
-        for text in texts {
-            found.scan(text, pattern.as_ref(), &config.link_prefixes);
-        }
-        Ok(found.subjects)
-    }
-
-    /// A key the pattern matches and a link under a prefix are subjects, each once; a link
-    /// under no prefix is not, and a chat client's `<url|label>` wrapping and trailing
-    /// punctuation are not part of the link.
-    #[test]
-    fn keys_and_links_under_a_prefix_are_subjects() -> Result<()> {
-        let config = config(
-            Some(r"\b[A-Z][A-Z0-9]+-[0-9]+\b"),
-            &["https://tracker.example/"],
-        );
-        let subjects = scanned(
-            &config,
-            &[
-                "See OPS-12, and <https://tracker.example/issues/9|the issue>.",
-                "Also https://elsewhere.example/OPS-77 and OPS-12 again.",
-            ],
-        )?;
-        assert_eq!(
-            subjects,
-            ["https://tracker.example/issues/9", "OPS-12", "OPS-77"]
-        );
-        Ok(())
-    }
-
-    /// No more than [`MAX_SUBJECTS`] subjects go to the program however many a window names.
-    #[test]
-    fn subjects_stop_at_their_cap() -> Result<()> {
-        let config = config(Some(r"K-[0-9]+"), &[]);
-        let text: Vec<String> = (0..100).map(|n| format!("K-{n}")).collect();
-        let subjects = scanned(&config, &[&text.join(" ")])?;
-        assert_eq!(subjects.len(), MAX_SUBJECTS);
-        Ok(())
     }
 
     /// Every field is one line with no control character, a title is cut to
@@ -779,20 +675,6 @@ mod tests {
         assert!(dropped > 0);
         assert_eq!(items.len() + dropped, 501);
         assert!(items.iter().all(|item| item.reference != "OPS-NO-STATUS"));
-    }
-
-    /// Subjects stop once they take [`SUBJECT_BYTES`], however few of them there are.
-    #[test]
-    fn subjects_stop_at_their_byte_cap() -> Result<()> {
-        let config = config(None, &["https://tracker.example/"]);
-        let links: Vec<String> = (0..MAX_SUBJECTS)
-            .map(|n| format!("https://tracker.example/{n}/{}", "é".repeat(200)))
-            .collect();
-        let subjects = scanned(&config, &[&links.join(" ")])?;
-        let bytes: usize = subjects.iter().map(String::len).sum();
-        assert!(bytes <= SUBJECT_BYTES, "{bytes} bytes");
-        assert!(subjects.len() < MAX_SUBJECTS);
-        Ok(())
     }
 
     #[test]

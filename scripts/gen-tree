@@ -55,22 +55,24 @@ for ((n = 0; n < count; n++)); do
 
 	tier=$((n % 4 + 1))
 	price=$((100 + n % 900))
-	printf -- '---
+	printf -v id '%06d' "$n"
+	cat >"$root/decisions/record-$id.md" <<RECORD
+---
 type: decision
 status: open
-title: Vendor%d renewal
-statement: Renew the vendor%d contract at the agreed rate.
+title: Vendor$n renewal
+statement: Renew the vendor$n contract at the agreed rate.
 owner: Alice
-revisit_by: %s
-tier: %d
-quote: "The vendor%d renewal was agreed at %d dollars per seat."
-source: "example:note-%06d"
+revisit_by: $revisit
+tier: $tier
+quote: "The vendor$n renewal was agreed at $price dollars per seat."
+source: "example:note-$id"
 ---
 
-Renewal terms for vendor%d are unchanged from the previous period. The account team
+Renewal terms for vendor$n are unchanged from the previous period. The account team
 confirmed the seat count, the billing contact, and the renewal window in the planning
 review, and recorded the agreed rate in the contract index.
-' "$n" "$n" "$revisit" "$tier" "$n" "$price" "$n" "$n" >"$root/decisions/record-$(printf '%06d' "$n").md"
+RECORD
 done
 
 echo "gen-tree: wrote $count records to $root"

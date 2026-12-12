@@ -6,10 +6,10 @@ use anyhow::Result;
 use chrono::{TimeZone, Utc};
 use ctx_memory::marker::{Marker, Page, PageMessage};
 use ctx_memory::protocol::{
-    Captured, CommandRequest, Committed, DeleteRequest, Draft, Finding, MarkerRequest,
+    sha256_hex, Captured, CommandRequest, Committed, DeleteRequest, Draft, Finding, MarkerRequest,
     MarkerResponse, PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused,
-    COMMAND_ROUTE, DELETE_ROUTE, HEALTH_ROUTE, MARKER_ROUTE, PAGED_SINCE, PAGE_ROUTE,
-    PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, VERSION, VERSION_HEADER,
+    Stale, COMMAND_ROUTE, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, PAGED_SINCE,
+    PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, STALE_RECORD, VERSION, VERSION_HEADER,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -64,15 +64,79 @@ fn the_routes_are_the_paths_the_server_has_always_answered() {
 }
 
 /// The protocol version, its header and its probe are what a client and a server of another
-/// release read, so they are pinned: the v0.3 protocol, paged windows, is 1, and paging is
-/// refused a client older than it. A release that bumps the version changes these lines and the
-/// wire pins in tests/server.rs and tests/remote.rs.
+/// release read, so they are pinned: paging is refused a client older than protocol 1. A
+/// release that bumps the version changes these lines and the wire pins in tests/server.rs and
+/// tests/remote.rs.
 #[test]
 fn the_protocol_version_and_where_it_travels_are_pinned() {
-    assert_eq!(VERSION, 1);
     assert_eq!(PAGED_SINCE, 1);
     assert_eq!(VERSION_HEADER, "X-Ctx-Protocol");
     assert_eq!(HEALTH_ROUTE, "/healthz");
+}
+
+/// Protocol 2 is the record put guard: a client sends `expect_sha256` only to a server of
+/// protocol 2 or later, since an older one would write the record without checking it.
+#[test]
+fn the_protocol_is_2_since_the_record_put_guard() {
+    assert_eq!(VERSION, 2);
+    assert_eq!(GUARDED_SINCE, 2);
+}
+
+/// A put carries `expect_sha256` only when its writer names one, so an unguarded put keeps the
+/// bytes a protocol 1 client sends.
+#[test]
+fn a_put_body_carries_expect_sha256_only_when_given() -> Result<()> {
+    same_bytes(
+        &PutRequest {
+            content: "x".to_owned(),
+            expect_sha256: None,
+            path: "p".to_owned(),
+            session: None,
+        },
+        r#"{"content":"x","path":"p","session":null}"#,
+    )?;
+    same_bytes(
+        &PutRequest {
+            content: "x".to_owned(),
+            expect_sha256: Some("absent".to_owned()),
+            path: "p".to_owned(),
+            session: Some("s".to_owned()),
+        },
+        r#"{"content":"x","expect_sha256":"absent","path":"p","session":"s"}"#,
+    )?;
+    same_bytes(
+        &RecordFile {
+            content: "x".to_owned(),
+            expect_sha256: Some("absent".to_owned()),
+            path: "p".to_owned(),
+        },
+        r#"{"content":"x","expect_sha256":"absent","path":"p"}"#,
+    )
+}
+
+/// The answer to a stale put: `409` with this body, whose code a client tells apart from any
+/// other `409`.
+#[test]
+fn a_stale_answer_keeps_its_bytes() -> Result<()> {
+    assert_eq!(STALE_RECORD, "stale_record");
+    same_bytes(
+        &Stale {
+            code: STALE_RECORD.to_owned(),
+            error: "stale_record: decisions/g.md changed".to_owned(),
+            paths: vec!["decisions/g.md".to_owned()],
+        },
+        r#"{"code":"stale_record","error":"stale_record: decisions/g.md changed","paths":["decisions/g.md"]}"#,
+    )
+}
+
+/// The one hash the server checks, `record show` and `open` print and a writer sends back:
+/// lowercase hexadecimal SHA-256 of the record's bytes.
+#[test]
+fn the_record_hash_is_lowercase_hex_sha256() {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
 }
 
 /// The protocol route is newer than the version: a client of another release asks it first and
@@ -97,10 +161,12 @@ fn a_batch_put_request_keeps_its_route_and_bytes() -> Result<()> {
                 RecordFile {
                     path: "decisions/a.md".to_owned(),
                     content: "A".to_owned(),
+                    expect_sha256: None,
                 },
                 RecordFile {
                     path: "decisions/b.md".to_owned(),
                     content: "B".to_owned(),
+                    expect_sha256: None,
                 },
             ],
             session: Some("session-7".to_owned()),
@@ -193,12 +259,14 @@ fn a_put_request_keeps_its_bytes() -> Result<()> {
         &PutRequest {
             path: path.to_owned(),
             content: content.to_owned(),
+            expect_sha256: None,
             session: Some(session.to_owned()),
         },
         &old,
     )?;
     let bare: PutRequest = serde_json::from_str(r#"{"path":"a.md","content":"b"}"#)?;
     assert_eq!(bare.session, None);
+    assert_eq!(bare.expect_sha256, None);
     Ok(())
 }
 
@@ -252,6 +320,7 @@ fn a_committed_write_keeps_its_bytes() -> Result<()> {
     same_bytes(
         &Committed {
             commit: commit.to_owned(),
+            changes: Vec::new(),
         },
         &old,
     )

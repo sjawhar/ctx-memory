@@ -10,9 +10,11 @@ pub mod context_source;
 pub mod credentials;
 pub mod cursor;
 pub mod delta;
+pub mod eligibility;
 pub mod embed;
 pub mod exclude;
 pub mod fetch;
+pub mod fetch_index;
 pub mod git;
 pub mod index;
 pub mod lease;
@@ -38,5 +40,10 @@ pub mod slack_login;
 pub mod source;
 pub mod store;
 pub mod sweep;
+pub mod thread;
 pub mod tree;
 pub mod windows;
+
+#[cfg(test)]
+#[path = "../tests/support/test_environment.rs"]
+mod test_environment;

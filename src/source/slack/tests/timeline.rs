@@ -1,6 +1,5 @@
 //! Invented Slack timelines and complete per-fetch regression reports.
 
-use std::cell::Cell;
 use std::cmp::Reverse;
 
 use super::fixtures::*;
@@ -51,26 +50,30 @@ impl Timeline {
 }
 
 impl SlackApi for Timeline {
+    /// Answers in one page, as Slack does for a range shorter than its page size; a range with
+    /// no message is one empty page.
     fn history(
         &self,
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>> {
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()> {
         self.history_calls
             .borrow_mut()
             .push((channel.to_owned(), oldest, latest));
-        let Some(posts) = self.channels.get(channel) else {
-            return Ok(Vec::new());
-        };
         let clock = self.clock.get();
-        let mut found = Vec::with_capacity(posts.len());
-        for post in posts {
-            if oldest <= post.ts && post.ts <= latest && post.ts <= clock {
-                found.push(post.message(clock));
-            }
-        }
-        Ok(found)
+        let found = self
+            .channels
+            .get(channel)
+            .into_iter()
+            .flatten()
+            .filter(|post| oldest <= post.ts && post.ts <= latest && post.ts <= clock)
+            .map(|post| post.message(clock))
+            .collect();
+        // One page holds every message, so there is no next page to stop.
+        let _ = page(found)?;
+        Ok(())
     }
 
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {

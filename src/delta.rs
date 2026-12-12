@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 use crate::config::SourceConfig;
+use crate::eligibility::Eligibility;
 use crate::embed::{cosine, Embed, MEANING_THRESHOLD};
 use crate::exclude::Exclusion;
 use crate::index;
@@ -22,7 +23,7 @@ use crate::schema::{OPEN_KINDS, OPEN_STATES};
 use crate::source::slack::Mentions;
 use crate::source::{self, MAX_POINTER_BYTES};
 use crate::tree::{Doc, Tree};
-use crate::windows::{SourcedRecord, Window, WindowId};
+use crate::windows::{self, SourcedRecord, Window, WindowId};
 
 const MIN_QUOTE_WORDS: usize = 5;
 const EXCERPT_CHARS: usize = 160;
@@ -167,6 +168,18 @@ impl Delta {
         self.retain_replies(|pointer| !exclusion.matches(pointer));
     }
 
+    /// Leaves out every message `dropped` names, the pointers the eligibility rule refuses, and
+    /// every reply it names from the open flags, dropping a flag left with no reply, as
+    /// [`Delta::exclude`] does for an exclusion.
+    pub fn admit(&mut self, dropped: &BTreeSet<String>) {
+        if dropped.is_empty() {
+            return;
+        }
+        self.new_messages
+            .retain(|message| !dropped.contains(&message.pointer));
+        self.retain_replies(|pointer| !dropped.contains(pointer));
+    }
+
     /// Holds a delta written before sources were held to [`MAX_POINTER_BYTES`] to it, as the
     /// protocol now holds every record: a message or reply whose own pointer is longer is left
     /// out, as no source may name it, and a thread pointer that is longer is dropped from the
@@ -193,6 +206,21 @@ impl Delta {
             flag.replies.retain(|reply| keep(&reply.pointer));
         }
         self.unreviewed.retain(|flag| !flag.replies.is_empty());
+    }
+
+    /// Keeps the last entry of each message the delta lists, and of each reply an open flag
+    /// lists, in their order. A fetch that read one message twice, as the GitHub source read the
+    /// comments of an issue its feed listed twice, wrote both copies, and every reader of a
+    /// window counts its messages by pointer: the pages `ctx pending` cuts, the marker, the
+    /// eligibility rule and `ctx eligible` alike. The last entry is the newer version, when the
+    /// copies differ: [`compute`] listed a message's copies by time and, at one time, in the
+    /// order the window holds them, and a later record of a message is its newer version
+    /// ([`windows::supersedes`]).
+    fn once_each(&mut self) {
+        last_of_each(&mut self.new_messages, |message| &message.pointer);
+        for flag in &mut self.unreviewed {
+            last_of_each(&mut flag.replies, |reply| &reply.pointer);
+        }
     }
 
     /// The bytes this delta takes in a remote answer: printed the way `--json` prints it
@@ -241,7 +269,15 @@ impl Delta {
     /// passes the budget is listed with the open flags and record matches that fit
     /// (`fit_alone`).
     pub fn fit(&mut self, budget: usize) {
-        if self.answer_len() <= budget {
+        self.fit_listed(budget, |_| 0);
+    }
+
+    /// [`Delta::fit`], where each message the delta keeps also costs `listing` bytes elsewhere in
+    /// the answer, as `ctx pending` repeats each listed message's pointer in its window's
+    /// `listed_pointers`.
+    pub fn fit_listed(&mut self, budget: usize, listing: impl Fn(&NewMessage) -> usize) {
+        let listed: usize = self.new_messages.iter().map(&listing).sum();
+        if self.answer_len() + listed <= budget {
             return;
         }
         self.fit_changes(budget / CHANGES_SHARE);
@@ -294,7 +330,7 @@ impl Delta {
                 .filter(|index| !opened.get(**index).copied().unwrap_or(true))
                 .filter_map(|index| headers.get(*index))
                 .sum();
-            let cost = answer_len(message) + 1 + reply_bytes + header_bytes;
+            let cost = answer_len(message) + 1 + reply_bytes + header_bytes + listing(message);
             if kept > 0 && used + cost > budget {
                 break;
             }
@@ -310,7 +346,8 @@ impl Delta {
         self.omitted_messages = Some(self.omitted_messages.unwrap_or_default() + left_out);
         self.new_messages.truncate(kept);
         self.keep_replies_to_listed();
-        self.fit_alone(budget);
+        let listed: usize = self.new_messages.iter().map(&listing).sum();
+        self.fit_alone(budget.saturating_sub(listed));
     }
 
     /// Holds a delta whose one message, listed alone, still passes `budget` to it: it keeps
@@ -570,25 +607,24 @@ pub fn compute(
     })
 }
 
+/// The window's arrivals, oldest first: one for each message whose own record stands for it
+/// ([`windows::standing`]), so a message the window holds two versions of arrives once, as the
+/// newer, and one it holds only as context does not arrive. A reply is also matched by the text
+/// of the record that stands for its parent.
 fn arrivals(sourced_records: &[SourcedRecord]) -> Vec<Arrival<'_>> {
-    let texts = sourced_records
-        .iter()
-        .map(|sourced| {
-            (
-                sourced.record.pointer.as_str(),
-                sourced.record.text.as_str(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut arrivals = sourced_records
-        .iter()
+    let standing = windows::standing(sourced_records);
+    let mut arrivals = standing
+        .values()
         .filter(|sourced| !sourced.record.context)
         .map(|sourced| {
             let mut anchor_texts = vec![normalise(&sourced.record.text)];
-            if let Some(thread) = sourced.record.thread.as_deref() {
-                if let Some(parent) = texts.get(thread) {
-                    anchor_texts.push(normalise(parent));
-                }
+            if let Some(parent) = sourced
+                .record
+                .thread
+                .as_deref()
+                .and_then(|thread| standing.get(thread))
+            {
+                anchor_texts.push(normalise(&parent.record.text));
             }
             Arrival {
                 source: &sourced.source,
@@ -741,7 +777,17 @@ fn open_flags(
 }
 
 fn cited(document: &Doc, schemes: &Schemes) -> Cited {
-    let pointers = schemes
+    let pointers = cited_pointers(document, schemes);
+    Cited {
+        rel: document.rel.to_string_lossy().into_owned(),
+        pointers,
+        tokens: tokens(&document.raw),
+        quotes: quote_fragments(document.front.quote.as_deref(), document.body()),
+    }
+}
+
+pub(crate) fn cited_pointers(document: &Doc, schemes: &Schemes) -> BTreeSet<String> {
+    schemes
         .find_all(&document.raw)
         .into_iter()
         .flat_map(|found| {
@@ -751,13 +797,7 @@ fn cited(document: &Doc, schemes: &Schemes) -> Cited {
             }
             pointers
         })
-        .collect();
-    Cited {
-        rel: document.rel.to_string_lossy().into_owned(),
-        pointers,
-        tokens: tokens(&document.raw),
-        quotes: quote_fragments(document.front.quote.as_deref(), document.body()),
-    }
+        .collect()
 }
 
 fn is_open(document: &Doc) -> bool {
@@ -1106,7 +1146,10 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
 }
 
 /// Reads one window's durable delta, if it has been written, without the messages `exclusion`
-/// names, for an answer that hands its messages to an agent (`ctx pending`, `ctx delta`).
+/// names or `eligibility` refuses, for an answer that hands its messages to an agent
+/// (`ctx pending`, `ctx delta`). A window fetched before either existed is read this way, so
+/// its files are never rewritten. A message the file lists more than once, as a fetch that read
+/// it twice wrote it, is read once, at its last entry, its newer version.
 ///
 /// A message whose pointer is longer than [`MAX_POINTER_BYTES`], which only a delta written
 /// before sources were held to it can carry, is refused rather than left out: an answer
@@ -1114,12 +1157,21 @@ fn render_messages(lines: &mut Vec<String>, messages: &[NewMessage]) {
 ///
 /// # Errors
 ///
-/// Returns an error when the delta cannot be read, decoded, or uses another format version,
-/// or lists a message whose pointer is past the bound.
-pub fn read(window: &Window, exclusion: &Exclusion) -> Result<Option<Delta>> {
+/// Returns an error when the delta or, under the rule, the window's records cannot be read or
+/// decoded, the delta uses another format version, or it lists a message whose pointer is past
+/// the bound.
+pub fn read(
+    window: &Window,
+    exclusion: &Exclusion,
+    eligibility: &Eligibility,
+) -> Result<Option<Delta>> {
     let Some(mut delta) = read_file(window)? else {
         return Ok(None);
     };
+    if !eligibility.is_off() {
+        let dropped = eligibility.dropped_in(window, &delta)?;
+        delta.admit(&dropped);
+    }
     // What the deployment excludes is not handed to an agent, so it is not refused either.
     delta.exclude(exclusion);
     if let Some(long) = delta
@@ -1138,7 +1190,30 @@ pub fn read(window: &Window, exclusion: &Exclusion) -> Result<Option<Delta>> {
     Ok(Some(delta))
 }
 
-/// Reads one window's durable delta, if it has been written, as the file holds it.
+/// Reads one window's durable delta as [`read`] does, for a caller that cannot go on without one.
+///
+/// # Errors
+///
+/// As [`read`], and when the window has no delta yet.
+pub fn read_required(
+    window: &Window,
+    exclusion: &Exclusion,
+    eligibility: &Eligibility,
+) -> Result<Delta> {
+    read(window, exclusion, eligibility)?.ok_or_else(|| {
+        anyhow!(
+            concat!(
+                "window {} has no delta; `ctx delta --window {} --write` computes one where the ",
+                "fetch lease can be taken"
+            ),
+            window.id,
+            window.id
+        )
+    })
+}
+
+/// Reads one window's durable delta, if it has been written, as the file holds it, each message
+/// once ([`Delta::once_each`]).
 fn read_file(window: &Window) -> Result<Option<Delta>> {
     let path = window.dir.join("delta.json");
     let bytes = match fs::read(&path) {
@@ -1146,7 +1221,7 @@ fn read_file(window: &Window) -> Result<Option<Delta>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    let delta: Delta =
+    let mut delta: Delta =
         serde_json::from_slice(&bytes).with_context(|| format!("decoding {}", path.display()))?;
     if delta.version != 1 {
         bail!(
@@ -1155,7 +1230,31 @@ fn read_file(window: &Window) -> Result<Option<Delta>> {
             delta.version
         );
     }
+    delta.once_each();
     Ok(Some(delta))
+}
+
+/// Keeps the last of the `items` that `pointer` names alike, in their order.
+fn last_of_each<T>(items: &mut Vec<T>, pointer: impl Fn(&T) -> &str) {
+    let earlier_copies = {
+        let mut seen = BTreeSet::new();
+        let mut earlier = BTreeSet::new();
+        for (place, item) in items.iter().enumerate().rev() {
+            if !seen.insert(pointer(item)) {
+                earlier.insert(place);
+            }
+        }
+        earlier
+    };
+    if earlier_copies.is_empty() {
+        return;
+    }
+    let mut places = 0..;
+    items.retain(|_| {
+        places
+            .next()
+            .is_some_and(|at| !earlier_copies.contains(&at))
+    });
 }
 
 /// Combines the deltas of consecutive windows, oldest first, into one delta.

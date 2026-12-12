@@ -1,4 +1,5 @@
-//! `ctx slack login`: the browser sign-in that seeds the Slack credential.
+//! `ctx slack login`: the browser sign-in that seeds the Slack credential, and `ctx slack
+//! manifest`: the manifest of the app it signs in with.
 //!
 //! It signs in with the ctx-memory Slack app, an internal app of the workspace that only ctx uses
 //! (`slack/app-manifest.yaml`; `docs/sources.md`, "The ctx-memory Slack app"). The
@@ -7,9 +8,16 @@
 //! the `slack_app` credential. The app has token rotation on, so the token expires in 12 hours
 //! and comes with a refresh token, which the fetch job redeems. It is saved as the `slack`
 //! credential.
+//!
+//! The user scopes it asks for follow the tree's `ctx.toml`: the five channel scopes, and the
+//! four direct-message scopes after them only when a Slack source sets `direct_messages = true`.
+//! `ctx slack manifest` prints the manifest that registers those same scopes, which is what the
+//! app is updated from, so a sign-in for a tree that reads no direct messages leaves the app and
+//! the token at the five.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::mpsc;
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -17,29 +25,61 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::api::slack::{
-    AppCredential, AppKind, SlackApp, SLACK_ACCESS_URL, SLACK_AUTHORIZE_URL, SLACK_REDIRECT_URI,
-    SLACK_SCOPES,
+    AppCredential, AppKind, SlackApp, SLACK_ACCESS_URL, SLACK_AUTHORIZE_URL, SLACK_CHANNEL_SCOPES,
+    SLACK_DIRECT_MESSAGE_SCOPES, SLACK_REDIRECT_URI,
 };
+use crate::config::{locate_tree, TreeConfig, UserConfig, TREE_CONFIG_FILE};
 use crate::credentials::{self, Secret};
 use crate::output::{self, Outcome, Sink};
+
+/// The manifest of the app for a tree that reads no direct messages, which a new app is created
+/// from.
+const APP_MANIFEST: &str = include_str!("../slack/app-manifest.yaml");
+/// The app's description for a tree that reads direct messages; the manifest's own names the
+/// channels alone. At most 140 characters, Slack's limit.
+const DIRECT_MESSAGE_DESCRIPTION: &str = "Reads the Slack channels, direct messages and group direct messages you are in for the ctx-memory fetch job. It never posts.";
 
 /// The loopback address the Slack app redirects to; the only one its manifest registers.
 const CALLBACK_ADDRESS: &str = "127.0.0.1:3118";
 
-/// Runs the browser sign-in and saves the Slack credential.
+/// The configuration of the tree a `ctx slack` command runs for, found as every command finds
+/// its tree: `--memory` (`CTX_MEMORY`), the nearest directory above the current one that holds
+/// `ctx.toml`, or `memory` in the user configuration. Only `ctx.toml` is read, and it must be
+/// there: a named path without it, mistyped or empty, would read as a tree with no Slack source,
+/// and the sign-in would choose its scopes for a tree that is not the one meant.
 ///
 /// # Errors
 ///
-/// Returns an error when the app's credential cannot be read, the callback port cannot be
-/// bound, the sign-in is refused, or the credential cannot be saved. The credential is saved
-/// before this returns success.
-pub fn run(sink: &mut Sink<'_>, json: bool) -> Result<Outcome> {
+/// Returns an error when no tree can be found, the path found holds no `ctx.toml`, or its
+/// `ctx.toml` cannot be read.
+pub fn tree_config(memory: Option<&Path>) -> Result<TreeConfig> {
+    let user = UserConfig::load()?;
+    let cwd = std::env::current_dir().context("reading the current directory")?;
+    let root = locate_tree(memory, &cwd, &user)?;
+    if !root.join(TREE_CONFIG_FILE).is_file() {
+        bail!(
+            "{} holds no {TREE_CONFIG_FILE}, so its Slack sources are unknown; provide --memory (or CTX_MEMORY), run from an ancestor containing {TREE_CONFIG_FILE}, or set memory in user config",
+            root.display()
+        );
+    }
+    TreeConfig::load(&root)
+}
+
+/// Runs the browser sign-in for the tree `config` configures and saves the Slack credential.
+///
+/// # Errors
+///
+/// Returns an error when a Slack source's settings cannot be read, the app's credential cannot
+/// be read, the callback port cannot be bound, the sign-in is refused, or the credential cannot
+/// be saved. The credential is saved before this returns success.
+pub fn run(sink: &mut Sink<'_>, json: bool, config: &TreeConfig) -> Result<Outcome> {
+    let direct_messages = tree_reads_direct_messages(config)?;
     let app = SlackApp::load()?;
     let state = random_state()?;
     let listener = TcpListener::bind(CALLBACK_ADDRESS).with_context(|| {
         format!("binding {CALLBACK_ADDRESS} for the Slack callback; is another sign-in running?")
     })?;
-    let authorize = authorize_url(&app.client_id, &state)?;
+    let authorize = authorize_url(&app.client_id, &state, direct_messages)?;
     writeln!(
         sink.err,
         "Open this URL in a browser to sign in to Slack with the ctx-memory app:\n\n{authorize}\n"
@@ -95,10 +135,54 @@ fn finish(
     Ok(Outcome::Pass)
 }
 
-/// Builds the authorization URL: the app's client id, its user scopes, the registered redirect,
-/// and the `state` the callback must return. It asks for no bot scope.
-fn authorize_url(client_id: &str, state: &str) -> Result<String> {
-    let user_scope = SLACK_SCOPES.join(",");
+/// Prints the manifest the ctx-memory app must have for the tree `config` configures: the one it
+/// is created from, with the user scopes `ctx slack login` asks for for this tree. The text is
+/// YAML, which Slack's App Manifest page takes; `--json` gives the manifest as `data`.
+///
+/// # Errors
+///
+/// Returns an error when a Slack source's settings cannot be read, or the manifest cannot be
+/// written.
+pub fn manifest(sink: &mut Sink<'_>, json: bool, config: &TreeConfig) -> Result<Outcome> {
+    let manifest = app_manifest(tree_reads_direct_messages(config)?)?;
+    output::emit(sink, json, "slack manifest", &manifest, |manifest, out| {
+        let text = serde_saphyr::to_string(manifest).map_err(std::io::Error::other)?;
+        out.write_all(text.as_bytes())
+    })?;
+    Ok(Outcome::Pass)
+}
+
+/// Whether a Slack source of the tree reads direct messages (`direct_messages = true`), each
+/// source's settings parsed by the fetch's own parser. Every Slack source reads with the one
+/// `slack` credential, so one such source is enough, but each source is parsed.
+fn tree_reads_direct_messages(config: &TreeConfig) -> Result<bool> {
+    config
+        .sources
+        .iter()
+        .filter(|source| source.kind == "slack")
+        .try_fold(false, |any, source| {
+            let settings = crate::source::config_json(source)?;
+            let reads = crate::source::slack::reads_direct_messages(&settings)
+                .with_context(|| format!("reading the settings of source {}", source.id))?;
+            Ok(any || reads)
+        })
+}
+
+/// The user scopes a sign-in asks for, in the order the manifest registers them: the channel
+/// scopes, then, for a tree that reads direct messages, the direct-message scopes.
+fn user_scopes(direct_messages: bool) -> Vec<&'static str> {
+    let direct: &[&str] = if direct_messages {
+        &SLACK_DIRECT_MESSAGE_SCOPES
+    } else {
+        &[]
+    };
+    SLACK_CHANNEL_SCOPES.iter().chain(direct).copied().collect()
+}
+
+/// Builds the authorization URL: the app's client id, the user scopes of the tree, the
+/// registered redirect, and the `state` the callback must return. It asks for no bot scope.
+fn authorize_url(client_id: &str, state: &str, direct_messages: bool) -> Result<String> {
+    let user_scope = user_scopes(direct_messages).join(",");
     let url = reqwest::Url::parse_with_params(
         SLACK_AUTHORIZE_URL,
         &[
@@ -110,6 +194,24 @@ fn authorize_url(client_id: &str, state: &str) -> Result<String> {
     )
     .context("building the Slack authorize URL")?;
     Ok(url.to_string())
+}
+
+/// The manifest the app must have for a tree: `slack/app-manifest.yaml` with the user scopes the
+/// login asks for and, for a tree that reads direct messages, a description that says so.
+fn app_manifest(direct_messages: bool) -> Result<Value> {
+    let mut manifest: Value =
+        serde_saphyr::from_str(APP_MANIFEST).context("parsing slack/app-manifest.yaml")?;
+    *manifest
+        .pointer_mut("/oauth_config/scopes/user")
+        .context("slack/app-manifest.yaml names no user scopes")? =
+        Value::from(user_scopes(direct_messages));
+    if direct_messages {
+        *manifest
+            .pointer_mut("/display_information/description")
+            .context("slack/app-manifest.yaml has no description")? =
+            Value::from(DIRECT_MESSAGE_DESCRIPTION);
+    }
+    Ok(manifest)
 }
 
 /// Exchanges the authorization code for the user token at `access_url`, presenting the app's

@@ -260,6 +260,47 @@ fn open_json_always_carries_waiting_on_and_tracked_by() -> Result<()> {
     Ok(())
 }
 
+/// Every JSON item carries `sha256`, the SHA-256 of its record's bytes, which a guarded
+/// `ctx record put` names so the server can tell the record has not changed since.
+#[test]
+fn open_json_items_carry_each_records_sha256() -> Result<()> {
+    use sha2::Digest as _;
+    let root = waiting_tree()?;
+    let outcome = (|| -> Result<_> {
+        let response = ctx(&root, &[])?;
+        let listed: Vec<(String, String)> = response
+            .pointer("/data/items")
+            .and_then(Value::as_array)
+            .context("open items are missing")?
+            .iter()
+            .map(|item| {
+                let field = |name: &str| item.get(name).and_then(Value::as_str).map(str::to_owned);
+                (
+                    field("path").unwrap_or_default(),
+                    field("sha256").unwrap_or_default(),
+                )
+            })
+            .collect();
+        let expected = paths(&response)?
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(root.join(&path))?;
+                Ok((path, format!("{:x}", sha2::Sha256::digest(bytes))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((listed, expected))
+    })();
+    remove_test_root(&root)?;
+    let (listed, expected) = outcome?;
+
+    assert!(
+        expected.len() >= 2,
+        "the tree lists too few open items: {expected:?}"
+    );
+    assert_eq!(listed, expected);
+    Ok(())
+}
+
 /// The text listing names who an item waits on and what tracks it, and says nothing of either
 /// for an item that has neither.
 #[test]

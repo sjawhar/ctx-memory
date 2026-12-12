@@ -1,0 +1,144 @@
+=== questions/which-proofs-team-b-takes.md
+--- W base..W
+(not run)
+--- B base..B
+diff --git a/questions/which-proofs-team-b-takes.md b/questions/which-proofs-team-b-takes.md
+index 7faa226..70fa696 100644
+--- a/questions/which-proofs-team-b-takes.md
++++ b/questions/which-proofs-team-b-takes.md
+@@ -1,6 +1,6 @@
+ ---
+ type: question
+-status: open
++status: answered
+ owner: grace
+ question: Which unassigned proofs will team B take?
+ revisit_by: "2099-12-31"
+@@ -16,3 +16,5 @@ quotes:
+ # Which proofs team B takes
+ 
+ The question and reply are recorded above.
++
++Closed on 2026-11-21: grace's side takes the six scheduler proofs and the rest stay free.
+--- C B..C
+(no change)
+=== questions/permission-for-snapshot-use.md
+--- W base..W
+(not run)
+--- B base..B
+diff --git a/questions/permission-for-snapshot-use.md b/questions/permission-for-snapshot-use.md
+index d108435..a6fe8ef 100644
+--- a/questions/permission-for-snapshot-use.md
++++ b/questions/permission-for-snapshot-use.md
+@@ -5,11 +5,20 @@ owner: example-person
+ waiting_on: [example-person]
+ question: Can Ada send the completed snapshots to the partner?
+ revisit_by: "2099-12-31"
+-quote: "I need your permission to send the completed snapshots to the partner on Thursday."
+-source: echo:C0EXAMPLE02/200
+-tier: 3
++quotes:
++  - quote: "I need your permission to send the completed snapshots to the partner on Thursday."
++    source: echo:C0EXAMPLE02/200
++    tier: 3
++  - quote: "Had the partner meeting with Bo and Cy yesterday."
++    source: echo:C0EXAMPLE02/300
++    tier: 3
+ ---
+ 
+ # Permission for snapshot use
+ 
+ Ada requested permission to send the completed snapshots.
++
++On 2026-11-20 Ada reported that the partner meeting with Bo and Cy had happened the day
++before, on 2026-11-19, so the Thursday meeting the request served has passed. The source
++does not say whether permission was given or whether the snapshots were sent, so the
++question stays open on example-person.
+--- C B..C
+(no change)
+=== meetings/2026-11-06-walkthrough.md
+--- W base..W
+(not run)
+--- B base..B
+diff --git a/meetings/2026-11-06-walkthrough.md b/meetings/2026-11-06-walkthrough.md
+index 30dbfa9..62089d0 100644
+--- a/meetings/2026-11-06-walkthrough.md
++++ b/meetings/2026-11-06-walkthrough.md
+@@ -1,14 +1,20 @@
+ ---
+ type: meeting
+-status: scheduled
++status: unconfirmed
+ title: Agents walkthrough
+ date: "2026-11-06"
+ attendees: [ada, grace]
+-quote: "Agents walkthrough, 2026-11-06 17:00 UTC; invitees ada, grace."
+-source: echo:meet/400
+-tier: 3
++quotes:
++  - quote: "Agents walkthrough, 2026-11-06 17:00 UTC; invitees ada, grace."
++    source: echo:meet/400
++    tier: 3
++  - quote: "Agents walkthrough, 2026-11-06 17:00 UTC; invitees ada, grace."
++    source: echo:meet/401
++    tier: 3
+ ---
+ 
+ # Agents walkthrough
+ 
+ The invite named Ada and Grace.
++
++Date passed; no source read shows it was held or cancelled.
+--- C B..C
+(no change)
+=== metrics/daily-spend-2026-11-11.md
+--- W base..W
+(not run)
+--- B base..B
+diff --git a/metrics/daily-spend-2026-11-11.md b/metrics/daily-spend-2026-11-11.md
+index f5346e1..23b1a72 100644
+--- a/metrics/daily-spend-2026-11-11.md
++++ b/metrics/daily-spend-2026-11-11.md
+@@ -1,15 +1,22 @@
+ ---
+ type: metric
+-status: current
++status: superseded
++superseded_by: metrics/daily-spend-2026-11-12.md
+ name: daily-list-price-spend
+ value: 15000
+ unit: USD
+ as_of: "2026-11-11"
+-quote: "Daily list-price spend on 2026-11-11: 15000 USD."
+-source: echo:C0EXAMPLE03/500
+-tier: 3
++quotes:
++  - quote: "Daily list-price spend on 2026-11-11: 15000 USD."
++    source: echo:C0EXAMPLE03/500
++    tier: 3
++  - quote: "Daily list-price spend on 2026-11-12: 16100 USD."
++    source: echo:C0EXAMPLE03/600
++    tier: 3
+ ---
+ 
+ # Daily list-price spend, November 11
+ 
+ The reported value was 15000 USD.
++
++Superseded on 2026-11-12 by the 16100 USD value in metrics/daily-spend-2026-11-12.md.
+--- C B..C
+(no change)
+=== metrics/daily-spend-2026-11-12.md
+--- W base..W
+(not run)
+--- B base..B
+(no change)
+--- C B..C
+(no change)
+=== decisions/use-one-region.md
+--- W base..W
+(not run)
+--- B base..B
+(no change)
+--- C B..C
+(no change)

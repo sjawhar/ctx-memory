@@ -266,7 +266,7 @@ fn mail_an_excluded_address_takes_part_in_is_not_stored_on_any_path() -> Result<
         with_header(
             plain("00000000000000d2"),
             "To",
-            "ada@theorem.example, outside@partner.example",
+            "ada@example.org, outside@partner.example",
         ),
         with_header(plain("00000000000000d3"), "Cc", "<outside@partner.example>"),
         with_header(
@@ -274,11 +274,7 @@ fn mail_an_excluded_address_takes_part_in_is_not_stored_on_any_path() -> Result<
             "Reply-To",
             "outside@partner.example",
         ),
-        with_header(
-            plain("00000000000000d5"),
-            "From",
-            "Ada <ada@theorem.example>",
-        ),
+        with_header(plain("00000000000000d5"), "From", "Ada <ada@example.org>"),
     ];
     let config = json!({"exclude_emails": ["outside@partner.example"]});
     let stored = stored_on_each_path(&config, &messages)?;
@@ -308,21 +304,18 @@ fn mail_that_names_a_repository_or_the_projects_name_is_not_stored_on_any_path()
         with_header(message(id, "1792944000000", "Zmlyc3Q="), "Subject", subject)
     };
     let messages = [
-        plain(
-            "00000000000000t1",
-            "Review theorem-labs/synth before Friday",
-        ),
+        plain("00000000000000t1", "Review example-org/synth before Friday"),
         plain(
             "00000000000000t2",
-            "https://github.com/Theorem-Labs/Synth/pull/3",
+            "https://github.com/Example-Org/Synth/pull/3",
         ),
         plain("00000000000000t3", "Project Falcon kickoff"),
-        plain("00000000000000t4", "Review theorem-labs/public-repo"),
+        plain("00000000000000t4", "Review example-org/public-repo"),
         plain("00000000000000t5", "Quarterly plan"),
         plain("00000000000000t6", "the synth notes"),
     ];
     let config = json!({
-        "exclude_repositories": ["theorem-labs/synth"],
+        "exclude_repositories": ["example-org/synth"],
         "exclude_terms": ["Project Falcon"]
     });
     let stored = stored_on_each_path(&config, &messages)?;
@@ -363,7 +356,7 @@ fn an_excluded_address_is_named_however_a_header_writes_it() -> Result<()> {
             ("From", format!("\"{local}\"@{domain}")),
             ("To", format!("Side <{local}(the partner)@{domain}>")),
             ("Cc", format!("{local} @\r\n {domain}")),
-            ("To", format!("Partners: ada@theorem.example, {address};")),
+            ("To", format!("Partners: ada@example.org, {address};")),
             ("From", format!("=?UTF-8?B?{b}?= <list@lists.example>")),
             (
                 "Reply-To",
@@ -383,7 +376,7 @@ fn an_excluded_address_is_named_however_a_header_writes_it() -> Result<()> {
     let config = json!({"exclude_emails": ["outside@partner.example"]});
     for (address, excluded) in [
         ("Outside@Partner.example", true),
-        ("ada@theorem.example", false),
+        ("ada@example.org", false),
     ] {
         let messages = forms(address)
             .into_iter()
@@ -419,7 +412,7 @@ fn an_excluded_address_is_named_in_a_malformed_header() -> Result<()> {
     let config = json!({"exclude_emails": ["outside@partner.example"]});
     for (address, excluded) in [
         ("Outside@Partner.example", true),
-        ("ada@theorem.example", false),
+        ("ada@example.org", false),
     ] {
         let forms = [
             ("From", format!("Out Side <{address}")),
@@ -431,7 +424,7 @@ fn an_excluded_address_is_named_in_a_malformed_header() -> Result<()> {
             ("To", format!("\"Out Side <{address}>")),
             (
                 "From",
-                format!("\"'{address}' via Synth\" <synth@theorem.example>"),
+                format!("\"'{address}' via Synth\" <synth@example.org>"),
             ),
         ];
         let messages = forms

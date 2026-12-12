@@ -2,40 +2,52 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, SubsecRound as _, Utc};
 use serde_json::Value;
 
-use crate::api::slack::SlackClient;
+use crate::api::slack::{MethodCalls, SlackClient, SlackFailure};
 use crate::atomic::write_replace;
 use crate::record::Record;
+use crate::source::content_net;
 use crate::source::{
     slice_end, window_start, FetchRequest, Message, Op, ResolveRequest, StreamStatus,
     MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::auth::SlackAuth;
+use super::content::{net_hit, visit_mentions};
 use super::records::{
-    apply_scheme, is_timestamp, mentions, message_timestamp, record_from_message, slack_timestamp,
-    Mention,
+    apply_scheme, is_timestamp, message_timestamp, record_from_message, slack_timestamp, Mention,
 };
-use super::SlackConfig;
+use super::{PrivateChannels, SlackConfig, DEFAULT_THREAD_POLL_DAYS};
 
-/// History lookback from the cursor for first-reply discovery, capped by `thread_poll_days`.
-/// Without a cursor, the lookback counts from the window end.
-/// This bounds the history interval, not the delay between a parent and its first reply.
+/// How far back from the cursor, or from the window end without one, the history is read so
+/// that a message nobody had answered is shown again with the `latest_reply` its first reply
+/// gave it, capped by `thread_poll_days`. This bounds the history read, not the delay between a
+/// parent and its first reply: a message posted earlier is shown only when the history is read
+/// back past it for a followed thread (`read_back`).
 const FIRST_REPLY_HOURS: i64 = 48;
 pub(super) const THREAD_INDEX_FILE: &str = "threads.json";
 
+/// One page of a channel's history, newest message first, as a [`SlackApi::history`] read
+/// hands it over; the reader says whether to read the next.
+pub(super) type HistoryPage<'p> = dyn FnMut(Vec<Value>) -> Result<ControlFlow<()>> + 'p;
+
 pub(super) trait SlackApi {
+    /// Reads `channel`'s messages from `latest` back to `oldest`, both inclusive, one page at a
+    /// time, newest first as `conversations.history` pages them, until `page` breaks or the
+    /// messages run out.
     fn history(
         &self,
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>>;
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()>;
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>>;
     fn channel_info(&self, channel: &str) -> Result<Value>;
     fn user_info(&self, user: &str) -> Result<Option<Value>>;
@@ -49,8 +61,9 @@ impl SlackApi for SlackClient<'_> {
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>> {
-        Self::history(self, channel, oldest, latest)
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()> {
+        Self::history(self, channel, oldest, latest, page)
     }
 
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {
@@ -78,20 +91,35 @@ impl SlackApi for SlackClient<'_> {
     }
 }
 
+fn slack_failure(error: &anyhow::Error) -> Option<&SlackFailure> {
+    error.downcast_ref::<SlackFailure>().or_else(|| {
+        error
+            .downcast_ref::<LookupFailure>()
+            .and_then(|failure| failure.slack.as_ref())
+    })
+}
+
 fn is_absent_user(error: &anyhow::Error) -> bool {
-    matches!(
-        error.to_string().as_str(),
-        r#"slack users.info: "user_not_found""# | r#"slack users.info: "users_not_found""#
-    )
+    slack_failure(error).is_some_and(|failure| {
+        failure.method == "users.info"
+            && matches!(failure.code.as_str(), "user_not_found" | "users_not_found")
+    })
 }
 
-/// Whether a failed `conversations.info` lookup, as `Names` keeps it, says Slack does not
-/// know the channel, as it says of a private channel the user is not in.
-fn is_absent_channel(error: &str) -> bool {
-    error == r#"slack conversations.info: "channel_not_found""#
+fn is_missing_scope(error: &anyhow::Error) -> bool {
+    slack_failure(error).is_some_and(|failure| {
+        failure.method == "conversations.list" && failure.code == "missing_scope"
+    })
 }
 
-/// Resolves the token, discovers the streams, and fetches them.
+fn is_absent_channel(error: &LookupFailure) -> bool {
+    error.slack.as_ref().is_some_and(|failure| {
+        failure.method == "conversations.info" && failure.code == "channel_not_found"
+    })
+}
+
+/// Resolves the token, discovers the streams, and fetches them, then logs what that cost Slack
+/// ([`log_calls`]), whether the fetch succeeded or not.
 pub(super) fn run_fetch(
     request: &FetchRequest,
     config: &SlackConfig,
@@ -100,18 +128,52 @@ pub(super) fn run_fetch(
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let token = auth.access_token()?;
-    match api {
-        Some(api) => fetch_pipeline(request, config, &SlackClient::with_api(&token, api), sink),
-        None => fetch_pipeline(request, config, &SlackClient::new(&token), sink),
-    }
+    let client = match api {
+        Some(api) => SlackClient::with_api(&token, api),
+        None => SlackClient::new(&token),
+    };
+    let fetched = fetch_pipeline(request, config, &client, sink);
+    log_calls(
+        &request.source.id,
+        &client.calls(),
+        fetched.as_ref().ok().copied(),
+    );
+    fetched.map(|_| ())
 }
 
+/// Logs to standard error, in one line, what a fetch of the source `source` cost Slack: for
+/// each method it called, the requests it sent, retries included, and how many of them Slack
+/// answered with a rate limit; then how many threads it read had a reply newer than the
+/// `latest_reply` the history showed (`behind`), or `unknown` when the fetch failed.
+fn log_calls(source: &str, calls: &BTreeMap<String, MethodCalls>, behind: Option<usize>) {
+    let methods = calls
+        .iter()
+        .map(|(method, counted)| {
+            format!("{method} {}, 429s {}", counted.sent, counted.rate_limited)
+        })
+        .collect::<Vec<_>>();
+    let methods = if methods.is_empty() {
+        "none".to_owned()
+    } else {
+        methods.join("; ")
+    };
+    let behind = behind.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+    let line = format!(
+        "ctx fetch: source {source}: calls {methods}; threads with a reply newer than latest_reply {behind}"
+    );
+    eprintln!("{line}");
+    #[cfg(test)]
+    crate::source::content_net::tests::LOGGED.with(|logged| logged.borrow_mut().push(line));
+}
+
+/// Discovers the streams and fetches them; answers how many threads it read had a reply newer
+/// than the `latest_reply` the history showed.
 fn fetch_pipeline<C: SlackApi + ?Sized>(
     request: &FetchRequest,
     config: &SlackConfig,
     client: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
     let (streams, warnings) = discover_streams(client, config, false)?;
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
@@ -142,10 +204,6 @@ pub(super) fn emit_resolve_hello(
     })
 }
 
-/// Discovers the streams to fetch: public channels the signed-in user is in, plus the private
-/// channels the configuration lists. Direct and group messages are never listed, so they are
-/// never fetched; a configured channel that is not a readable public or private channel is warned
-/// and skipped.
 /// A fetch leaves out archived channels, which take no new messages; a resolve keeps them
 /// (`include_archived`), since what a fetch read there before is still in scope.
 pub(super) fn discover_streams<C: SlackApi + ?Sized>(
@@ -153,41 +211,75 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
     config: &SlackConfig,
     include_archived: bool,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let listing = api
-        .list_conversations("public_channel,private_channel", !include_archived)
-        .context("listing Slack conversations")?;
-    let mut by_id: BTreeMap<String, &Value> = BTreeMap::new();
-    for conversation in &listing {
-        if let Some(id) = conversation.get("id").and_then(Value::as_str) {
-            by_id.insert(id.to_owned(), conversation);
-        }
-    }
+    let listing = match api.list_conversations(conversation_types(config), !include_archived) {
+        Ok(listing) => listing,
+        Err(error) if is_missing_scope(&error) => bail!(
+            "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app to the manifest ctx slack manifest prints and run ctx slack login: {error:#}"
+        ),
+        Err(error) => return Err(error).context("listing Slack conversations"),
+    };
+    let mut listed = BTreeMap::new();
     let mut streams = BTreeSet::new();
     let mut warnings = Vec::new();
     for conversation in &listing {
         let Some(id) = conversation.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if !flag(conversation, "is_private") && flag(conversation, "is_member") {
+        if is_direct(conversation)
+            && conversation.get("user").and_then(Value::as_str) == Some("USLACKBOT")
+        {
+            continue;
+        }
+        listed.insert(id, conversation);
+        if discovered(conversation, config) {
             streams.insert(id.to_owned());
         }
     }
     for channel in &config.channels {
-        match by_id.get(channel) {
-            None => warnings.push(format!(
-                "configured Slack channel {channel:?} is not a public or private channel you can read; skipping"
-            )),
-            Some(conversation) if flag(conversation, "is_im") || flag(conversation, "is_mpim") => {
-                warnings.push(format!(
-                    "configured Slack channel {channel:?} is a direct or group message, which ctx never fetches; skipping"
-                ));
-            }
-            Some(_) => {
-                streams.insert(channel.clone());
-            }
+        let conversation = listed.get(channel.as_str());
+        let direct =
+            conversation.map_or_else(|| channel.starts_with('D'), |found| is_direct(found));
+        if direct && !config.direct_messages {
+            warnings.push(format!(
+                "configured Slack channel {channel:?} is a direct or group message, which ctx fetches only with direct_messages = true; skipping"
+            ));
+        } else if conversation.is_some() {
+            streams.insert(channel.clone());
+        } else {
+            let hint = if config.direct_messages {
+                ""
+            } else {
+                "; a group direct message needs direct_messages = true"
+            };
+            warnings.push(format!(
+                "configured Slack channel {channel:?} is not a conversation you are in that this source reads; skipping{hint}"
+            ));
         }
     }
     Ok((streams.into_iter().collect(), warnings))
+}
+
+fn discovered(conversation: &Value, config: &SlackConfig) -> bool {
+    let member = flag(conversation, "is_member");
+    if is_direct(conversation) {
+        return config.direct_messages;
+    }
+    if flag(conversation, "is_private") {
+        return member && config.private_channels == PrivateChannels::Member;
+    }
+    member
+}
+
+fn is_direct(conversation: &Value) -> bool {
+    flag(conversation, "is_im") || flag(conversation, "is_mpim")
+}
+
+pub(super) fn conversation_types(config: &SlackConfig) -> &'static str {
+    if config.direct_messages {
+        "public_channel,private_channel,mpim,im"
+    } else {
+        "public_channel,private_channel"
+    }
 }
 
 pub(super) fn flag(conversation: &Value, key: &str) -> bool {
@@ -198,28 +290,32 @@ pub(super) fn flag(conversation: &Value, key: &str) -> bool {
 }
 
 /// Whether `channel` is an id a fetch can read: `C` for a public or newer private channel, `G`
-/// for an older private channel. A `D` direct message never is. A `G` id can also be a group
-/// message, which only the conversation listing tells apart (`discover_streams`).
-pub(super) fn is_channel(channel: &str) -> bool {
+/// for an older private channel or a group message, and, with `direct_messages`, `D` for a
+/// direct message. Only the conversation listing tells a private channel and a group message
+/// apart (`discover_streams`).
+pub(super) fn is_conversation_id(channel: &str, direct_messages: bool) -> bool {
     let mut bytes = channel.bytes();
     let Some(first) = bytes.next() else {
         return false;
     };
     channel.len() >= 9
-        && matches!(first, b'C' | b'G')
+        && (matches!(first, b'C' | b'G') || (direct_messages && first == b'D'))
         && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
+/// Fetches `streams` and saves the thread index; answers how many threads it read had a reply
+/// newer than the `latest_reply` the history showed.
 pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     request: &FetchRequest,
     config: &SlackConfig,
     streams: &[String],
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
     let mut thread_index = read_thread_index(&request.state_dir)?;
     let mut names = Names::new(streams);
     let mut skipped_threads = 0_usize;
+    let mut behind_latest_reply = 0_usize;
     // A stream that ends Ok moves its cursor past this window, and the threads found in it are
     // polled again only through the index. So no stream ends until the index is saved: a save
     // that fails fails the run, and `Session::finish` ends every stream as an error, its cursor
@@ -233,6 +329,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                 let span = Span {
                     start,
                     end: slice_end(start, request.window_end),
+                    window_end: request.window_end,
                     base: if cursor.is_some() {
                         start
                     } else {
@@ -248,13 +345,19 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     &mut thread_index,
                     &mut names,
                 )
-                .map(|(records, skipped)| (records, skipped, span))
+                .map(|read| (read, span))
             });
         match result {
-            Ok((records, skipped, span)) => {
-                skipped_threads += skipped;
-                let end = span.end.to_rfc3339_opts(SecondsFormat::Secs, true);
-                if span.end < request.window_end {
+            Ok((read, span)) => {
+                let ChannelRead {
+                    records,
+                    idle_threads,
+                    behind,
+                } = read;
+                skipped_threads += idle_threads;
+                behind_latest_reply += behind;
+                let end = channel_cursor(span.end);
+                if span.end < span.window_end {
                     sink(Message::Warning {
                         stream: Some(channel.clone()),
                         message: format!(
@@ -264,14 +367,24 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     })?;
                 }
                 for record in records {
+                    if let Some(hit) = net_hit(&config.net, &record, names.named()) {
+                        content_net::withheld(&hit, &record.pointer);
+                        continue;
+                    }
+                    names.sent(&record);
                     sink(Message::Record(Box::new(record)))?;
                 }
-                ends.push(Message::StreamEnd {
-                    stream: channel.clone(),
-                    status: StreamStatus::Ok,
-                    cursor: Some(end),
-                    error: None,
-                });
+                ends.push(successful_channel_end(channel, end));
+            }
+            Err(error) if unavailable_discovered_channel(&error, channel, config) => {
+                let end = channel_cursor(request.window_end);
+                sink(Message::Warning {
+                    stream: Some(channel.clone()),
+                    message: format!(
+                        "{channel}: channel_not_found; skipping discovered conversation"
+                    ),
+                })?;
+                ends.push(successful_channel_end(channel, end));
             }
             Err(error) => {
                 ends.push(Message::StreamEnd {
@@ -299,11 +412,49 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
             message: warning,
         })?;
     }
-    write_thread_index(&request.state_dir, &thread_index)?;
+    // The index keeps a thread for the longer of `thread_poll_days` and its default, so that a
+    // setting lowered for a while forgets no thread it follows again once raised back.
+    let retention = config.thread_poll_days.max(DEFAULT_THREAD_POLL_DAYS);
+    let kept_since = request.window_end - Duration::days(i64::from(retention));
+    write_thread_index(&request.state_dir, &thread_index, kept_since)?;
     for end in ends {
         sink(end)?;
     }
-    Ok(())
+    Ok(behind_latest_reply)
+}
+
+/// The cursor a channel read through `at` moves to: `at` to the microsecond a Slack timestamp
+/// holds. In whole seconds, it would hand the next run again each message of the last fraction
+/// of a second before `at`.
+fn channel_cursor(at: DateTime<Utc>) -> String {
+    at.trunc_subsecs(6)
+        .to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
+fn successful_channel_end(channel: &str, cursor: String) -> Message {
+    Message::StreamEnd {
+        stream: channel.to_owned(),
+        status: StreamStatus::Ok,
+        cursor: Some(cursor),
+        error: None,
+    }
+}
+
+fn unavailable_discovered_channel(
+    error: &anyhow::Error,
+    channel: &str,
+    config: &SlackConfig,
+) -> bool {
+    !config
+        .channels
+        .iter()
+        .any(|configured| configured == channel)
+        && slack_failure(error).is_some_and(|failure| {
+            matches!(
+                failure.method.as_str(),
+                "conversations.info" | "conversations.history"
+            ) && failure.code == "channel_not_found"
+        })
 }
 
 /// The times one channel's fetch reads between.
@@ -313,8 +464,20 @@ struct Span {
     start: DateTime<Utc>,
     /// The end of this run's slice: messages up to it are emitted, and the cursor moves to it.
     end: DateTime<Utc>,
+    /// The window's end: the slice ends before it when the cursor is more than a slice behind,
+    /// and a reply posted after it says nothing about `latest_reply`.
+    window_end: DateTime<Utc>,
     /// The time both horizons count back from: the cursor, or the window end without one.
     base: DateTime<Utc>,
+}
+
+/// What one channel's fetch brought back.
+struct ChannelRead {
+    records: Vec<Record>,
+    /// Tracked threads idle longer than `thread_poll_days`, which were not read.
+    idle_threads: usize,
+    /// Threads read whose newest reply was newer than the `latest_reply` the history showed.
+    behind: usize,
 }
 
 fn fetch_channel<C: SlackApi + ?Sized>(
@@ -325,69 +488,95 @@ fn fetch_channel<C: SlackApi + ?Sized>(
     scheme: &str,
     thread_index: &mut ThreadIndex,
     names: &mut Names<'_>,
-) -> Result<(Vec<Record>, usize)> {
+) -> Result<ChannelRead> {
     let Span { start, end, .. } = span;
     let label = names.channel_label(api, channel)?;
     let horizon = span.base - Duration::days(i64::from(config.thread_poll_days));
-    // A reply usually does not appear in channel history. Read history back from the cursor,
-    // or the window end without one, to discover parents that now carry a first `latest_reply`.
-    // Cap this lookback at `thread_poll_days`. It bounds discovery, not parent-to-reply delay.
-    // Indexed threads qualify separately when their latest reply meets the same base's thread
-    // horizon. Emit only messages in (start, end], plus parents needed as context.
+    // A thread reply is not in the channel's history unless it was also sent to the channel,
+    // and a message nobody had answered when it was read carries no `latest_reply` to track its
+    // thread by. Reading the history back `FIRST_REPLY_HOURS` from the cursor, or from the
+    // window end without one, shows each such message again with the `latest_reply` its first
+    // reply gave it; a thread with replies is then followed through the index for
+    // `thread_poll_days` after its last reply, counted from the same time, and the history is
+    // read on back toward its parent (`read_back`) so that it shows that thread's
+    // `latest_reply` too. Only messages inside the cursor's window are emitted.
     let first_reply_horizon = (span.base - Duration::hours(FIRST_REPLY_HOURS)).max(horizon);
-    let history = api
-        .history(channel, start.min(first_reply_horizon), end)
-        .with_context(|| format!("reading Slack history for {channel}"))?;
-    let mut reply_parents = BTreeSet::new();
-    let mut skipped_threads = 0_usize;
+    let read_from = start.min(first_reply_horizon);
+    let (followed, skipped_threads) = followed_threads(thread_index, channel, horizon)?;
+    // Each thread parent the history shows, with its `latest_reply`.
+    let mut shown = BTreeMap::new();
     let mut messages = Vec::new();
     let mut emitted = BTreeSet::new();
-
-    if let Some(tracked) = thread_index.get(channel) {
-        for (parent, latest) in tracked {
-            let latest_at = slack_timestamp(latest)
-                .with_context(|| format!("parsing tracked Slack thread {channel}/{parent}"))?;
-            if latest_at >= horizon {
-                reply_parents.insert(parent.clone());
-            } else {
-                skipped_threads += 1;
+    api.history(channel, read_from, end, &mut |page| {
+        for message in page {
+            let timestamp = message_timestamp(&message)?;
+            note_thread(&message, timestamp, &mut shown);
+            if inside_window(&message, start, end)? && emitted.insert(timestamp.to_owned()) {
+                messages.push(message);
             }
         }
-    }
+        Ok(ControlFlow::Continue(()))
+    })
+    .with_context(|| format!("reading Slack history for {channel}"))?;
+    read_back(api, channel, read_from, horizon, &followed, &mut shown)
+        .with_context(|| format!("reading Slack history for {channel} back to its threads"))?;
 
-    for message in history {
-        let timestamp = message_timestamp(&message)?;
-        if is_thread_parent(&message) {
-            if let Some(latest) = message.get("latest_reply").and_then(Value::as_str) {
-                update_thread_activity(thread_index, channel, timestamp, latest)?;
-                if slack_timestamp(latest)? >= horizon {
-                    reply_parents.insert(timestamp.to_owned());
-                }
-            }
-        }
-        if inside_window(&message, start, end)? && emitted.insert(timestamp.to_owned()) {
-            messages.push(message);
+    // A thread is read only when a reply since the cursor can be in it: the history shows its
+    // `latest_reply` after the cursor, or does not show its parent at all. A reply at or before
+    // the cursor is never emitted (`inside_window`), so a thread whose latest reply is no later
+    // holds nothing this run would store. This trusts `latest_reply` to be current: one that
+    // lagged a new reply would lose that reply, since the cursor moves past it. The cursor
+    // decides, not the index: the index already holds a reply posted after the window end,
+    // which the run that saw it left for this one.
+    let mut reply_parents = BTreeSet::new();
+    for (parent, latest) in &shown {
+        update_thread_activity(thread_index, channel, parent, latest)?;
+        let latest_at = slack_timestamp(latest)?;
+        if latest_at > start && (latest_at >= horizon || followed.contains_key(parent)) {
+            reply_parents.insert(parent.clone());
         }
     }
+    reply_parents.extend(
+        followed
+            .keys()
+            .filter(|parent| !shown.contains_key(*parent))
+            .cloned(),
+    );
 
     let mut replies = Vec::new();
     let mut contexts = Vec::new();
+    let mut behind = 0_usize;
     for parent in reply_parents {
         let found = api
             .thread_messages(channel, &parent)
             .with_context(|| format!("reading Slack replies for {channel}/{parent}"))?;
         let mut parent_message = None;
         let mut emitted_reply = false;
+        let mut newest = None;
         for reply in found {
             let timestamp = message_timestamp(&reply)?;
             if timestamp == parent {
                 parent_message = Some(reply);
                 continue;
             }
+            // A reply posted after the window end can come while the run reads, after the
+            // history was read; only a reply by then says anything about `latest_reply`.
+            let posted = slack_timestamp(timestamp)?;
+            if posted <= span.window_end {
+                newest = newest.max(Some(posted));
+            }
             update_thread_activity(thread_index, channel, &parent, timestamp)?;
             if inside_window(&reply, start, end)? && emitted.insert(timestamp.to_owned()) {
                 emitted_reply = true;
                 replies.push(reply);
+            }
+        }
+        // The history's `latest_reply` decided which threads were read; a newer reply by the
+        // window end here says it lagged, and a thread it kept unread would have lost such a
+        // reply.
+        if let (Some(newest), Some(shown)) = (newest, shown.get(&parent)) {
+            if newest > slack_timestamp(shown)? {
+                behind += 1;
             }
         }
         if emitted_reply && !emitted.contains(&parent) {
@@ -415,7 +604,11 @@ fn fetch_channel<C: SlackApi + ?Sized>(
         apply_scheme(&mut record, scheme);
         records.push(record);
     }
-    Ok((records, skipped_threads))
+    Ok(ChannelRead {
+        records,
+        idle_threads: skipped_threads,
+        behind,
+    })
 }
 
 fn is_thread_parent(message: &Value) -> bool {
@@ -432,6 +625,95 @@ fn is_thread_parent(message: &Value) -> bool {
     has_replies && (thread.is_none() || thread == timestamp)
 }
 
+/// Notes the `latest_reply` of `message`, sent at `timestamp`, when it is a thread's parent.
+/// Slack gives a thread's parent message `reply_count`, `reply_users` and `latest_reply`, the
+/// timestamp of its newest reply
+/// (<https://docs.slack.dev/messaging/retrieving-messages#pulling_threads>), and
+/// `conversations.history` returns that parent message.
+fn note_thread(message: &Value, timestamp: &str, shown: &mut BTreeMap<String, String>) {
+    if !is_thread_parent(message) {
+        return;
+    }
+    if let Some(latest) = message.get("latest_reply").and_then(Value::as_str) {
+        shown.insert(timestamp.to_owned(), latest.to_owned());
+    }
+}
+
+/// The threads of `channel` the index still follows, each by its parent's timestamp with the
+/// time the parent was posted, and how many it follows no longer: those whose last reply is
+/// older than `horizon`.
+fn followed_threads(
+    index: &ThreadIndex,
+    channel: &str,
+    horizon: DateTime<Utc>,
+) -> Result<(BTreeMap<String, DateTime<Utc>>, usize)> {
+    let mut followed = BTreeMap::new();
+    let mut idle = 0_usize;
+    for (parent, latest) in index.get(channel).into_iter().flatten() {
+        let tracked = || format!("parsing tracked Slack thread {channel}/{parent}");
+        if slack_timestamp(latest).with_context(tracked)? >= horizon {
+            followed.insert(
+                parent.clone(),
+                slack_timestamp(parent).with_context(tracked)?,
+            );
+        } else {
+            idle += 1;
+        }
+    }
+    Ok((followed, idle))
+}
+
+/// Reads `channel`'s history on back from `read_from`, where the first-reply read began,
+/// toward the oldest parent of a `followed` thread posted since `horizon`, so that `shown`
+/// gets that thread's `latest_reply` and the thread itself need not be read.
+///
+/// One page shows up to 999 parents for one call, where reading their threads costs one call
+/// apiece. A channel busy with other messages can need many pages to reach a few parents, so
+/// the read stops once it has read as many pages as followed threads remain older than the
+/// oldest message it reached: it then costs at most twice the calls that reading those threads
+/// would. A followed thread it does not reach, like one posted before `horizon`, is read.
+fn read_back<C: SlackApi + ?Sized>(
+    api: &C,
+    channel: &str,
+    read_from: DateTime<Utc>,
+    horizon: DateTime<Utc>,
+    followed: &BTreeMap<String, DateTime<Utc>>,
+    shown: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let mut unreached: BTreeMap<&str, DateTime<Utc>> = followed
+        .iter()
+        .filter(|(parent, posted)| {
+            (horizon..read_from).contains(*posted) && !shown.contains_key(parent.as_str())
+        })
+        .map(|(parent, posted)| (parent.as_str(), *posted))
+        .collect();
+    let Some(oldest) = unreached.values().min().copied() else {
+        return Ok(());
+    };
+    // The first-reply read already read `read_from` itself.
+    let latest = read_from - Duration::microseconds(1);
+    let mut pages = 0_usize;
+    api.history(channel, oldest, latest, &mut |page| {
+        let mut reached = latest;
+        for message in &page {
+            let timestamp = message_timestamp(message)?;
+            reached = reached.min(slack_timestamp(timestamp)?);
+            unreached.remove(timestamp);
+            note_thread(message, timestamp, shown);
+        }
+        pages += 1;
+        let beyond = unreached
+            .values()
+            .filter(|posted| **posted < reached)
+            .count();
+        Ok(if pages < beyond {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        })
+    })
+}
+
 pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
     request: &ResolveRequest,
     config: &SlackConfig,
@@ -442,7 +724,7 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
     let pointers = request
         .pointers
         .iter()
-        .map(|pointer| parse_pointer(pointer, &request.source.scheme))
+        .map(|pointer| parse_pointer(pointer, &request.source.scheme, config.direct_messages))
         .collect::<Result<Vec<_>>>()?;
     // A resolve is reachable from any caller the server admits, so it reads only what a fetch
     // reads: the fetch's own discovery decides, before any message is read, rather than the
@@ -453,7 +735,7 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
     for (channel, timestamp) in pointers {
         if !readable.iter().any(|stream| stream == channel) {
             bail!(
-                "Slack conversation {channel} is not one this source fetches: ctx reads the public channels you are in and the private channels `channels` lists, never a direct or group message"
+                "Slack conversation {channel} is not one this source fetches: ctx reads the public channels you are in, the private channels `channels` lists or, with private_channels = \"member\", every private channel you are in, and a direct or group message only with direct_messages = true"
             );
         }
         let messages = resolve_messages(api, channel, timestamp)?;
@@ -470,6 +752,11 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
         let mut record =
             record_from_message(&message, &channel, &label, names.named(), &config.workspace)?;
         apply_scheme(&mut record, &request.source.scheme);
+        if let Some(hit) = net_hit(&config.net, &record, names.named()) {
+            content_net::withheld(&hit, &record.pointer);
+            continue;
+        }
+        names.sent(&record);
         sink(Message::Record(Box::new(record)))?;
     }
     if let Some(warning) = names.warning() {
@@ -481,16 +768,20 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
     Ok(())
 }
 
-fn parse_pointer<'a>(pointer: &'a str, scheme: &str) -> Result<(&'a str, &'a str)> {
+fn parse_pointer<'a>(
+    pointer: &'a str,
+    scheme: &str,
+    direct_messages: bool,
+) -> Result<(&'a str, &'a str)> {
     let (channel, timestamp) = pointer
         .strip_prefix(scheme)
         .and_then(|rest| rest.strip_prefix(':'))
         .and_then(|locator| locator.split_once('/'))
         .filter(|(_, timestamp)| is_timestamp(timestamp))
         .ok_or_else(|| anyhow!("{pointer} is not a Slack message pointer"))?;
-    if !is_channel(channel) {
+    if !is_conversation_id(channel, direct_messages) {
         bail!(
-            "{pointer} does not name a public or private channel: ctx never reads a direct or group message"
+            "{pointer} does not name a conversation this source fetches: ctx reads a direct or group message only with direct_messages = true"
         );
     }
     Ok((channel, timestamp))
@@ -507,10 +798,11 @@ fn resolve_messages<C: SlackApi + ?Sized>(
         .any(|message| message.get("ts").and_then(Value::as_str) == Some(timestamp))
     {
         let timestamp_at = slack_timestamp(timestamp)?;
-        messages.extend(
-            api.history(channel, timestamp_at, timestamp_at)
-                .with_context(|| format!("reading Slack message {channel}/{timestamp}"))?,
-        );
+        api.history(channel, timestamp_at, timestamp_at, &mut |page| {
+            messages.extend(page);
+            Ok(ControlFlow::Continue(()))
+        })
+        .with_context(|| format!("reading Slack message {channel}/{timestamp}"))?;
     }
     if !messages
         .iter()
@@ -530,6 +822,29 @@ fn resolve_messages<C: SlackApi + ?Sized>(
         .collect())
 }
 
+#[derive(Clone, Debug)]
+struct LookupFailure {
+    diagnostic: String,
+    slack: Option<SlackFailure>,
+}
+
+impl From<anyhow::Error> for LookupFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            slack: slack_failure(&error).cloned(),
+            diagnostic: format!("{error:#}"),
+        }
+    }
+}
+
+impl std::fmt::Display for LookupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.diagnostic)
+    }
+}
+
+impl std::error::Error for LookupFailure {}
+
 /// What one fetch or resolve run has learned from Slack about the ids in the messages it
 /// read: the name of each person who wrote or is mentioned in one, of each channel it reads,
 /// and of each channel a message mentions without a name. Slack is asked about each id once
@@ -544,9 +859,9 @@ struct Names<'r> {
     /// name, and a private channel this run does not read.
     unnamed: BTreeSet<String>,
     /// Each id whose lookup failed, with the error.
-    failed: BTreeMap<String, String>,
-    /// Each mentioned id that kept its id because its lookup failed, which the run warns of.
-    kept: BTreeSet<String>,
+    failed: BTreeMap<String, LookupFailure>,
+    failed_mentions_in_sent_records: BTreeSet<String>,
+    direct_message_users: BTreeMap<String, String>,
 }
 
 impl<'r> Names<'r> {
@@ -556,7 +871,8 @@ impl<'r> Names<'r> {
             named: BTreeMap::new(),
             unnamed: BTreeSet::new(),
             failed: BTreeMap::new(),
-            kept: BTreeSet::new(),
+            failed_mentions_in_sent_records: BTreeSet::new(),
+            direct_message_users: BTreeMap::new(),
         }
     }
 
@@ -569,12 +885,24 @@ impl<'r> Names<'r> {
         self.named.contains_key(id) || self.unnamed.contains(id) || self.failed.contains_key(id)
     }
 
-    /// The label of a channel this run reads: `#` and its name, or its id when Slack gives no
-    /// name. A failed lookup fails the channel's read, as it always has.
     fn channel_label<C: SlackApi + ?Sized>(&mut self, api: &C, channel: &str) -> Result<String> {
         self.look_up_channel(api, channel);
         if let Some(error) = self.failed.get(channel) {
-            bail!("reading Slack channel {channel}: {error}");
+            return Err(anyhow::anyhow!(error.clone()))
+                .with_context(|| format!("reading Slack channel {channel}"));
+        }
+        if let Some(person) = self.direct_message_users.get(channel).cloned() {
+            self.look_up_user(api, &person);
+            if let Some(error) = self.failed.get(&person) {
+                return Err(anyhow!(error.clone()))
+                    .with_context(|| format!("reading Slack user {person}"));
+            }
+            return Ok(format!(
+                "@{}",
+                self.named
+                    .get(&person)
+                    .map_or(person.as_str(), String::as_str)
+            ));
         }
         Ok(format!(
             "#{}",
@@ -594,37 +922,35 @@ impl<'r> Names<'r> {
             if let Some(author) = message.get("user").and_then(Value::as_str) {
                 self.look_up_user(api, author);
                 if let Some(error) = self.failed.get(author) {
-                    bail!("reading Slack user {author}: {error}");
+                    return Err(anyhow!(error.clone()))
+                        .with_context(|| format!("reading Slack user {author}"));
                 }
             }
-            let text = message
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            for mention in mentions(text) {
-                let id = match mention {
-                    Mention::User { id, .. } => {
-                        self.look_up_user(api, id);
-                        id
-                    }
-                    Mention::Channel { id, label: None } => {
-                        self.look_up_channel(api, id);
-                        id
-                    }
-                    Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => {
-                        continue
-                    }
-                };
-                if self
-                    .failed
-                    .get(id)
-                    .is_some_and(|error| !is_absent_channel(error))
-                {
-                    self.kept.insert(id.to_owned());
-                }
-            }
+            visit_mentions(message, &mut |mention| match mention {
+                Mention::User { id, .. } => self.look_up_user(api, id),
+                Mention::Channel { id, label: None } => self.look_up_channel(api, id),
+                Mention::Channel { .. } | Mention::Group { .. } | Mention::Everyone(_) => {}
+            });
         }
         Ok(())
+    }
+
+    fn sent(&mut self, record: &Record) {
+        if self.failed.is_empty() {
+            return;
+        }
+        visit_mentions(&record.raw, &mut |mention| {
+            let Some((_, id)) = mention.named() else {
+                return;
+            };
+            if self
+                .failed
+                .get(id)
+                .is_some_and(|error| !is_absent_channel(error))
+            {
+                self.failed_mentions_in_sent_records.insert(id.to_owned());
+            }
+        });
     }
 
     fn look_up_user<C: SlackApi + ?Sized>(&mut self, api: &C, id: &str) {
@@ -641,20 +967,26 @@ impl<'r> Names<'r> {
                 }
             },
             Err(error) => {
-                self.failed.insert(id.to_owned(), format!("{error:#}"));
+                self.failed.insert(id.to_owned(), error.into());
             }
         }
     }
 
     /// Learns a channel's name when the channel is public or one this run reads. A private
     /// channel the run does not read keeps its id, so no record shows a name its configuration
-    /// did not open.
+    /// did not open. A direct message has no name: it keeps the other person Slack names in it.
     fn look_up_channel<C: SlackApi + ?Sized>(&mut self, api: &C, id: &str) {
         if self.asked(id) {
             return;
         }
         match api.channel_info(id) {
             Ok(info) => {
+                if flag(&info, "is_im") {
+                    if let Some(person) = info.get("user").and_then(Value::as_str) {
+                        self.direct_message_users
+                            .insert(id.to_owned(), person.to_owned());
+                    }
+                }
                 let shown =
                     !flag(&info, "is_private") || self.readable.iter().any(|read| read == id);
                 match info.get("name").and_then(Value::as_str).filter(|_| shown) {
@@ -667,25 +999,25 @@ impl<'r> Names<'r> {
                 }
             }
             Err(error) => {
-                self.failed.insert(id.to_owned(), format!("{error:#}"));
+                self.failed.insert(id.to_owned(), error.into());
             }
         }
     }
 
     /// The warning for the mentions that kept their id because a lookup failed, if any did.
     fn warning(&self) -> Option<String> {
-        if self.kept.is_empty() {
+        if self.failed_mentions_in_sent_records.is_empty() {
             return None;
         }
         let failures = self
-            .kept
+            .failed_mentions_in_sent_records
             .iter()
             .filter_map(|id| self.failed.get(id).map(|error| format!("{id} ({error})")))
             .collect::<Vec<_>>()
             .join("; ");
         Some(format!(
             "Slack could not name {} mentioned id(s), which keep their id: {failures}",
-            self.kept.len()
+            self.failed_mentions_in_sent_records.len()
         ))
     }
 }
@@ -747,13 +1079,19 @@ pub(super) fn read_thread_index(state_dir: &Path) -> Result<ThreadIndex> {
     }
 }
 
-/// Writes the index, keeping every thread the file already holds.
+/// Writes the index, keeping every thread the file already holds whose last reply is at or
+/// after `kept_since`, and dropping the rest, so that the file every run reads and writes whole
+/// stops growing with threads idle that long.
 ///
 /// The index lives beside the windows, which every machine fetching this tree shares, while
 /// the fetch lock stays on one machine (`crate::fetch::acquire_lock`), so another fetch can
 /// have added a thread since this one read the file. A thread is only ever added or moved
 /// forward here, so merging what is on disk hides nothing and loses no reply.
-pub(super) fn write_thread_index(state_dir: &Path, index: &ThreadIndex) -> Result<()> {
+pub(super) fn write_thread_index(
+    state_dir: &Path,
+    index: &ThreadIndex,
+    kept_since: DateTime<Utc>,
+) -> Result<()> {
     let path = state_dir.join(THREAD_INDEX_FILE);
     let mut merged = read_thread_index(state_dir)?;
     for (channel, threads) in index {
@@ -761,7 +1099,90 @@ pub(super) fn write_thread_index(state_dir: &Path, index: &ThreadIndex) -> Resul
             update_thread_activity(&mut merged, channel, parent, latest)?;
         }
     }
-    let text = serde_json::to_string(&merged)
+    let mut followed = ThreadIndex::new();
+    for (channel, threads) in merged {
+        let mut kept = BTreeMap::new();
+        for (parent, latest) in threads {
+            if slack_timestamp(&latest)
+                .with_context(|| format!("parsing tracked Slack thread {channel}/{parent}"))?
+                >= kept_since
+            {
+                kept.insert(parent, latest);
+            }
+        }
+        if !kept.is_empty() {
+            followed.insert(channel, kept);
+        }
+    }
+    let text = serde_json::to_string(&followed)
         .with_context(|| format!("serializing {}", path.display()))?;
     write_replace(&path, text.as_bytes())
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn a_scope_diagnostic_is_not_a_structured_slack_failure() {
+        let error = anyhow!(r#"slack conversations.list: "missing_scope""#);
+        assert!(!is_missing_scope(&error));
+    }
+
+    #[test]
+    fn an_unavailable_diagnostic_is_not_a_structured_slack_failure() -> Result<()> {
+        let config = super::super::parse_config(&serde_json::json!({"workspace": "example-org"}))?;
+        for method in ["conversations.info", "conversations.history"] {
+            let error =
+                anyhow!("slack {method}: \"channel_not_found\"").context("reading a channel");
+            assert!(
+                !unavailable_discovered_channel(&error, "D0MISSING1", &config),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn structured_failures_select_only_the_matching_method_and_code() -> Result<()> {
+        let mut config =
+            super::super::parse_config(&serde_json::json!({"workspace": "example-org"}))?;
+        for (method, code, scope, absent) in [
+            ("conversations.list", "missing_scope", true, false),
+            ("conversations.info", "channel_not_found", false, true),
+            ("conversations.history", "channel_not_found", false, true),
+            ("users.info", "channel_not_found", false, false),
+            ("conversations.list", "channel_not_found", false, false),
+            ("conversations.info", "missing_scope", false, false),
+            (
+                "conversations.info",
+                "channel_not_found_in_proxy_response",
+                false,
+                false,
+            ),
+        ] {
+            let failure = LookupFailure::from(
+                anyhow!(SlackFailure::new(method, code)).context("outer context"),
+            );
+            assert_eq!(
+                failure.to_string(),
+                format!("outer context: slack {method}: {code:?}")
+            );
+            let error = anyhow!(failure).context("reading a channel");
+            assert_eq!(is_missing_scope(&error), scope, "{error:#}");
+            assert_eq!(
+                unavailable_discovered_channel(&error, "D0MISSING1", &config),
+                absent,
+                "{error:#}"
+            );
+            config.channels.push("D0MISSING1".to_owned());
+            assert!(!unavailable_discovered_channel(
+                &error,
+                "D0MISSING1",
+                &config
+            ));
+            config.channels.clear();
+        }
+        Ok(())
+    }
 }

@@ -2670,7 +2670,7 @@ mod tests {
             with(
                 "EVENT-ATTENDED",
                 "attendees",
-                json!([{"email": "ada@theorem.example"}, {"email": "outside@partner.example"}]),
+                json!([{"email": "ada@example.org"}, {"email": "outside@partner.example"}]),
             ),
             with(
                 "EVENT-HTML",
@@ -2680,7 +2680,7 @@ mod tests {
             with(
                 "EVENT-PUBLIC",
                 "attendees",
-                json!([{"email": "ada@theorem.example"}]),
+                json!([{"email": "ada@example.org"}]),
             ),
         ];
         for excluded in [true, false] {
@@ -2737,10 +2737,10 @@ mod tests {
         let items = vec![
             described(
                 "EVENT-REPO",
-                "Walk through github.com/theorem-labs/synth/pull/3",
+                "Walk through github.com/example-org/synth/pull/3",
             ),
             described("EVENT-NAME", "Project  Falcon weekly"),
-            described("EVENT-PUBLIC-REPO", "Walk through theorem-labs/public-repo"),
+            described("EVENT-PUBLIC-REPO", "Walk through example-org/public-repo"),
             described("EVENT-PUBLIC", "Quarterly plan"),
         ];
         for excluded in [true, false] {
@@ -2749,7 +2749,7 @@ mod tests {
             request.config = if excluded {
                 json!({
                     "calendars": ["team@example.com"],
-                    "exclude_repositories": ["theorem-labs/synth"],
+                    "exclude_repositories": ["example-org/synth"],
                     "exclude_terms": ["Project Falcon"]
                 })
             } else {

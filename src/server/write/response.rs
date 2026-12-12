@@ -1,8 +1,10 @@
 //! HTTP failure answers and their stable operational log line.
 
 use axum::http::{HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 
+use crate::protocol::{Stale, STALE_RECORD};
 use crate::redact::one_line;
 
 use super::Shared;
@@ -46,6 +48,39 @@ pub(super) fn unheld(shared: &Shared, route: &str, message: &str) -> Response {
 
 pub(super) fn failed(shared: &Shared, route: &str, message: &str) -> Response {
     not_written(shared, route, StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+/// The answer to a guarded put whose records changed since the writer read them: `409` with a
+/// [`Stale`] body naming each, and one [`WRITE_STALE`] line on standard error.
+pub(super) fn stale(shared: &Shared, route: &str, paths: Vec<String>) -> Response {
+    let it = if paths.len() == 1 { "it" } else { "them" };
+    let error = format!(
+        "{STALE_RECORD}: {} changed since the writer read {it}; read {it} again with ctx record \
+         show and write {it} again",
+        paths.join(", ")
+    );
+    eprintln!("{}", stale_line(route, &paths));
+    let body = Stale {
+        code: STALE_RECORD.to_owned(),
+        error: shared.hide_paths(&error),
+        paths,
+    };
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
+/// What every line about a stale write starts with. It is not [`WRITE_FAILED`]: nothing failed.
+/// The writer read a record that changed since, and reads it again and writes again, as writers
+/// that share records do all the time, so an alert on failed writes does not match it.
+const WRITE_STALE: &str = "write stale: ";
+
+/// The line [`stale`] prints, `write stale: <route> 409 <paths>`: the stale paths and nothing
+/// the write carried, one line as [`one_line`] makes it.
+fn stale_line(route: &str, paths: &[String]) -> String {
+    format!(
+        "{WRITE_STALE}{route} {} {}",
+        StatusCode::CONFLICT.as_u16(),
+        one_line(&paths.join(", "))
+    )
 }
 
 /// The answer to a write that did not happen, with why, logged as [`log_failure`] says. The

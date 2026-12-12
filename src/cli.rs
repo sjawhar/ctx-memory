@@ -13,8 +13,14 @@ use serde::Serialize;
 
 use crate::api::github;
 use crate::context::Context;
+use crate::context_source::Scope;
 use crate::cursor::{self, AdvanceOutcome, Cursors};
 use crate::delta;
+use crate::eligibility::check::{
+    self as eligible_check, read_list, read_requests, Expectations, Outcome as CheckOutcome,
+};
+use crate::eligibility::report::{self as eligible, Range, Selection};
+use crate::eligibility::{Decision, Eligibility};
 use crate::exclude::Exclusion;
 use crate::fetch::{self, FetchOptions, ReplayOptions};
 use crate::git;
@@ -27,10 +33,11 @@ use crate::open::{
 use crate::output::{self, Outcome, Sink};
 use crate::plugin::{run_external, PluginEnv};
 use crate::proc;
+use crate::protocol::{names_a_record_state, ABSENT};
 use crate::records_schema;
 use crate::redact;
 use crate::remote;
-use crate::resolve::{self, Resolved};
+use crate::resolve::{self, Reach, Resolved};
 use crate::schema::today_utc;
 use crate::search;
 use crate::server;
@@ -42,8 +49,9 @@ use crate::source::{
 };
 use crate::store::Store;
 use crate::sweep;
+use crate::thread::{self, Citing, ThreadInfo, ThreadView};
 use crate::tree::Doc;
-use crate::windows::{self, SourceManifest, Status, Window};
+use crate::windows::{self, SourceManifest, Status, Window, WindowId};
 
 #[derive(Parser)]
 #[command(name = "ctx", version, arg_required_else_help = true)]
@@ -116,6 +124,8 @@ pub enum Command {
         /// Keep the items whose `revisit_by` or `due` date has passed.
         #[arg(long)]
         overdue: bool,
+        #[arg(long)]
+        threads: bool,
     },
     /// Fetch all configured sources into a durable window, or with --replay deliver a cohort's
     /// messages again.
@@ -126,6 +136,8 @@ pub enum Command {
         window: Option<String>,
         #[arg(long)]
         write: bool,
+        #[arg(long, conflicts_with = "write")]
+        threads: bool,
     },
 
     /// Inspect durable source cursors.
@@ -140,11 +152,25 @@ pub enum Command {
         /// cycle. Omitted, every pending window is listed.
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long)]
+        threads: bool,
     },
-    /// Print what the tree's context source says about the subjects one window names.
+    /// Describe the threads named by source pointers or record paths.
+    Thread {
+        pointers: Vec<String>,
+        #[arg(long = "record", value_name = "PATH")]
+        records: Vec<String>,
+    },
+    /// List or count what the eligibility rule keeps and drops in stored windows.
+    Eligible(EligibleArgs),
+    /// Print context for exactly one window, thread or record.
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["window", "thread", "record"])))]
     Context {
-        /// The completed window's id.
-        window: String,
+        window: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        record: Option<String>,
         /// Send at most this many subjects (at most 30): what is left of a cycle's budget.
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
@@ -158,10 +184,13 @@ pub enum Command {
         #[command(subcommand)]
         command: MarkerCommand,
     },
-    /// Resolve citation pointers from the local store.
+    /// Resolve citation pointers from the local store. Exits 1 when a pointer is invalid or
+    /// names no configured source.
     Resolve {
         #[arg(long)]
         thread: bool,
+        #[arg(long, requires = "thread", value_name = "N")]
+        newest: Option<NonZeroUsize>,
         pointers: Vec<String>,
     },
     /// Verify citations in tree documents.
@@ -184,10 +213,15 @@ pub enum Command {
         #[command(subcommand)]
         command: RecordCommand,
     },
-    /// Sign in to Slack and save the credential for the fetch job.
+    /// Sign in to Slack for the fetch job, or print the manifest of the app it signs in with.
     Slack {
         #[command(subcommand)]
         command: SlackCommand,
+    },
+    /// Hold a role's lease while a program runs.
+    Lease {
+        #[command(subcommand)]
+        command: LeaseCommand,
     },
     /// Serve read commands and record writes over HTTP.
     Serve(server::ServeArgs),
@@ -210,6 +244,22 @@ pub struct FetchArgs {
         conflicts_with = "replay"
     )]
     source: Vec<String>,
+    /// Before reading the sources, add each issue and pull request that a window after the
+    /// marker names to the GitHub source's watch list, so this fetch and the next read their
+    /// review requests and assignments.
+    #[arg(long, conflicts_with = "replay")]
+    watch_waiting: bool,
+    /// Before reading the sources, add the issues and pull requests a file names, one
+    /// `github:<owner>/<repo>#<number>` a line, to the GitHub source's watch list, so this
+    /// fetch and the next read their review requests and assignments.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["replay", "watch_waiting"])]
+    watch_items: Option<PathBuf>,
+    /// Before reading the sources, add each open pull request of the repository OWNER/NAME
+    /// whose pending review requests name the GitHub source's person to its watch list, so this
+    /// fetch reads their review facts, however long ago they last changed. The source must read
+    /// the repository: an installation lists it, or `public_repositories` names it.
+    #[arg(long, value_name = "OWNER/NAME", conflicts_with = "replay")]
+    seed_open_requests: Option<String>,
     /// Deliver again, as new messages in new windows, the messages a cohort file lists, one line
     /// each: the window that first delivered it, a tab, and its pointer, sorted by window, then
     /// pointer. Each run takes the next whole windows of the file, writes one window for each
@@ -228,10 +278,68 @@ pub struct FetchArgs {
     max_windows: NonZeroUsize,
 }
 
+/// Arguments of `ctx eligible`.
+#[derive(clap::Args, Debug)]
+pub struct EligibleArgs {
+    /// List each new message of this window with its verdict.
+    #[arg(long, conflicts_with_all = ["from", "until"], required_unless_present = "from")]
+    window: Option<String>,
+    /// Count verdicts in every window at or after this one; the id need not name a window.
+    #[arg(long)]
+    from: Option<String>,
+    /// With --from: the last window to count, inclusive.
+    #[arg(long, requires = "from")]
+    until: Option<String>,
+    /// With --window: list only kept or only dropped messages.
+    #[arg(long, value_enum, requires = "window")]
+    only: Option<Decision>,
+    /// Judge the windows --from selects against the expectations and print the C1 report;
+    /// exit 1 when a check fails or nothing could be judged.
+    #[arg(long, requires = "from")]
+    check: bool,
+    /// With --check: pointers that must be kept, one a line.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    expect_kept: Option<PathBuf>,
+    /// With --check: items (`github:<owner>/<repo>#<n>`) that must have a kept ready
+    /// review-request record, one a line.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    expect_ready: Option<PathBuf>,
+    /// With --check: the review-request lines the fill's fetches logged.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    requests: Option<PathBuf>,
+    /// With --check: write every row, with its window and author, as JSON Lines.
+    #[arg(long, value_name = "FILE", requires = "check")]
+    rows: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 pub enum SlackCommand {
-    /// Sign in through the browser and save the Slack credential.
+    /// Sign in through the browser and save the Slack credential. It asks for the user scopes
+    /// the tree's Slack sources read with: the five channel scopes, and the four direct-message
+    /// scopes only when a Slack source sets `direct_messages = true`.
     Login,
+    /// Print the manifest the ctx-memory Slack app must have for this tree: the user scopes
+    /// `ctx slack login` asks for here. Paste it on the app's App Manifest page.
+    Manifest,
+}
+
+#[derive(Subcommand)]
+pub enum LeaseCommand {
+    /// Run a program while this copy holds the lease of `role`, in the bucket
+    /// `CTX_LEASE_BUCKET` names (with no bucket the program runs with no lease). Signals that
+    /// stop a job are passed on to the program, and a program whose lease is lost is stopped.
+    /// Exits with the program's status, 128 plus the signal that ended it, `--held-status` when
+    /// another copy holds the lease, or 1 when the lease cannot be taken or is lost.
+    Run {
+        /// The role: a lowercase letter, then lowercase letters, digits and '-'.
+        role: String,
+        /// The status to exit with, starting nothing, when another copy holds the lease.
+        #[arg(long, value_name = "N", default_value_t = 3)]
+        held_status: u8,
+        /// The program and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "PROGRAM")]
+        program: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -250,9 +358,20 @@ pub enum RecordCommand {
         /// `-` reads the record from standard input; anything else names a file.
         #[arg(default_value = "-")]
         source: String,
+        /// The `sha256` `ctx record show --json` gave for the record this write changes, or
+        /// `absent` for a new one. The server refuses the write as `stale_record` when the
+        /// record no longer is what was read; read it again and write it again.
+        #[arg(
+            long,
+            value_name = "HEX|absent",
+            value_parser = parse_expect_sha256,
+            conflicts_with = "batch"
+        )]
+        expect_sha256: Option<String>,
         /// Write several records in one commit, each checked against the tree with all of them
         /// in it, so new records may link each other. `-` reads them from standard input,
-        /// anything else names a file: a JSON list of `{"path": …, "content": …}` objects.
+        /// anything else names a file: a JSON list of `{"path": …, "content": …}` objects, each
+        /// with an optional `"expect_sha256"`.
         #[arg(long, value_name = "SOURCE", conflicts_with_all = ["path", "source"])]
         batch: Option<String>,
     },
@@ -308,26 +427,11 @@ pub enum MarkerCommand {
     /// Print the window the agent has handled up to, and the page of the window after it.
     Show,
     /// Move the marker to a completed window after the commit that handled it.
-    Advance {
-        window: String,
-        /// Declare that the window's new messages needed no record, and why, when the cycle
-        /// wrote none for them. The flag changes nothing the move does, reaches no server and
-        /// is stored nowhere: it is this session's own word about its own cycle, printed with
-        /// the answer and kept in the session's transcript, which the ingest runner reads
-        /// before it fails a cycle for skipping a window.
-        #[arg(long = "no-records", value_name = "REASON")]
-        no_records: Option<marker::NoRecords>,
-    },
+    Advance { window: String },
     /// Record that the agent has worked the window after the marker through the page `ctx
     /// pending` lists, after the commit that wrote its records: `ends_at` is the page's
     /// `page.ends_at`, the pointer of the message the page ends with.
-    Page {
-        window: String,
-        ends_at: String,
-        /// Declare that the page's new messages needed no record, and why, as on `advance`.
-        #[arg(long = "no-records", value_name = "REASON")]
-        no_records: Option<marker::NoRecords>,
-    },
+    Page { window: String, ends_at: String },
 }
 
 impl Command {
@@ -345,6 +449,8 @@ impl Command {
                 command: CursorCommand::Show,
             } => "cursor show".to_owned(),
             Self::Pending { .. } => "pending".to_owned(),
+            Self::Thread { .. } => "thread".to_owned(),
+            Self::Eligible(_) => "eligible".to_owned(),
             Self::Context { .. } => "context".to_owned(),
             Self::Marker {
                 command: MarkerCommand::Show,
@@ -377,6 +483,12 @@ impl Command {
             Self::Slack {
                 command: SlackCommand::Login,
             } => "slack login".to_owned(),
+            Self::Slack {
+                command: SlackCommand::Manifest,
+            } => "slack manifest".to_owned(),
+            Self::Lease {
+                command: LeaseCommand::Run { .. },
+            } => "lease run".to_owned(),
             Self::Serve(_) => "serve".to_owned(),
             Self::Protocol => "protocol".to_owned(),
             Self::External(arguments) => arguments
@@ -402,6 +514,8 @@ impl Command {
             | Self::Dossier { .. }
             | Self::Open { .. }
             | Self::Pending { .. }
+            | Self::Thread { .. }
+            | Self::Eligible(EligibleArgs { check: false, .. })
             | Self::Resolve { .. }
             | Self::Marker {
                 command: MarkerCommand::Show,
@@ -425,42 +539,37 @@ impl Command {
                     RecordCommand::Put {
                         path,
                         source,
+                        expect_sha256,
                         batch: None,
                     },
             } => Remote::Put {
                 // clap requires a path whenever `--batch` is absent.
                 path: path.as_deref().unwrap_or_default(),
                 source,
+                expect_sha256: expect_sha256.as_deref(),
             },
             Self::Record {
                 command: RecordCommand::Rm { path },
             } => Remote::Rm { path },
             Self::Marker {
-                command: MarkerCommand::Advance { window, no_records },
-            } => Remote::MarkerAdvance {
-                window,
-                no_records: *no_records,
-            },
+                command: MarkerCommand::Advance { window },
+            } => Remote::MarkerAdvance { window },
             Self::Marker {
-                command:
-                    MarkerCommand::Page {
-                        window,
-                        ends_at,
-                        no_records,
-                    },
-            } => Remote::MarkerPage {
-                window,
-                ends_at,
-                no_records: *no_records,
-            },
+                command: MarkerCommand::Page { window, ends_at },
+            } => Remote::MarkerPage { window, ends_at },
             Self::Context {
                 window,
+                thread,
+                record,
                 max_subjects,
                 seconds,
-            } => Remote::Context {
-                window,
-                limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
-            },
+            } => context_scope(window.as_deref(), thread.as_deref(), record.as_deref()).map_or(
+                Remote::Local,
+                |scope| Remote::Context {
+                    scope,
+                    limits: crate::context_source::Limits::capped(*max_subjects, *seconds),
+                },
+            ),
             Self::Protocol => Remote::Protocol,
             // `--write` replaces the window's `delta.json`, `delta.md` and
             // `open-snapshot.json`, which the fetch job owns.
@@ -472,7 +581,12 @@ impl Command {
             | Self::Cursor { .. }
             | Self::State { .. }
             | Self::Slack { .. }
+            // `lease run` takes a lease and runs a program on this machine.
+            | Self::Lease { .. }
             | Self::Serve(_)
+            // Its check flags name files on the caller's machine, which a server must never
+            // read as its own.
+            | Self::Eligible(EligibleArgs { check: true, .. })
             // What an external subcommand does is its own business.
             | Self::External(_) => Remote::Local,
         }
@@ -488,31 +602,24 @@ pub enum Remote<'a> {
     /// A read the server runs through `/v1/command`, answering with what it printed.
     Forward,
     /// `record put`: the record goes to `/v1/records/put`, read from `source` (`-` is
-    /// standard input).
-    Put { path: &'a str, source: &'a str },
+    /// standard input), with the hash of the record its writer read when it names one.
+    Put {
+        path: &'a str,
+        source: &'a str,
+        expect_sha256: Option<&'a str>,
+    },
     /// `record put --batch`: the records go to `/v1/records/put-batch` together, read as a
     /// JSON list from `source` (`-` is standard input).
     PutBatch { source: &'a str },
     /// `record rm`: `/v1/records/delete`.
     Rm { path: &'a str },
-    /// `marker advance`: `/v1/marker/advance`, under the server's write lease. The declaration
-    /// `--no-records` carries is the session's own, printed with the answer and never sent: the
-    /// route moves the marker the same way with or without it.
-    MarkerAdvance {
-        window: &'a str,
-        no_records: Option<marker::NoRecords>,
-    },
-    /// `marker page`: `/v1/marker/page`, under the server's write lease, with the same
-    /// declaration `marker advance` takes.
-    MarkerPage {
-        window: &'a str,
-        ends_at: &'a str,
-        no_records: Option<marker::NoRecords>,
-    },
-    /// `context`: `GET /v1/windows/{id}/context`, which only the callers the tree's
-    /// `[context_source]` names may read.
+    /// `marker advance`: `/v1/marker/advance`, under the server's write lease.
+    MarkerAdvance { window: &'a str },
+    /// `marker page`: `/v1/marker/page`, under the server's write lease.
+    MarkerPage { window: &'a str, ends_at: &'a str },
+    /// Context scoped to a window, thread or record, restricted to the tree's callers.
     Context {
-        window: &'a str,
+        scope: Scope<&'a str>,
         limits: crate::context_source::Limits,
     },
     /// `protocol`: the client's own protocol version, and `GET /v1/protocol` for the server's,
@@ -529,6 +636,8 @@ struct RulesPayload<'a> {
     /// each ingest cycle writes its entry, so the runner can tell that entry from the records a
     /// cycle wrote for its windows; `null` when the page names none.
     cycle_log: Option<&'a str>,
+    ingest_notes: Option<&'a str>,
+    ingest_notes_status: Option<&'static str>,
     /// The tree's own record schemas, so a writer sees which fields its record type requires
     /// before it writes, rather than after the server refuses the write.
     schemas: Vec<records_schema::SchemaFile>,
@@ -537,12 +646,33 @@ struct RulesPayload<'a> {
 #[derive(Serialize)]
 struct RecordShowPayload<'a> {
     path: String,
+    /// The hash a write of this record names as the text it read (`ctx record put
+    /// --expect-sha256`).
+    sha256: String,
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frontmatter: Option<serde_json::Value>,
+    /// Every pointer the record cites, anywhere in its text, as every reader of citations in ctx
+    /// finds them ([`crate::delta::cited_pointers`]); with `--json` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cites: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
 struct OpenPayload {
     items: Vec<OpenItemView>,
+}
+
+#[derive(Serialize)]
+struct ThreadPayload {
+    threads: Vec<ThreadInfo>,
+}
+
+#[derive(Serialize)]
+struct DeltaThreadPayload<'a> {
+    #[serde(flatten)]
+    delta: &'a delta::Delta,
+    threads: Vec<ThreadView>,
 }
 
 #[derive(Serialize)]
@@ -620,22 +750,15 @@ struct MarkerShowPayload {
     page: Option<marker::Page>,
 }
 
-/// What `marker advance` answers: the marker it left, in the shape `marker show` carries it,
-/// and the declaration the caller made about the window it passed, which is the caller's own
-/// word and is stored nowhere ([`marker::NoRecords`]).
+/// What `marker advance` answers: the marker it left, in the shape `marker show` carries it.
 #[derive(Serialize)]
 struct MarkerAdvancePayload {
     marker: Option<Marker>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    no_records: Option<marker::NoRecords>,
 }
 
 #[derive(Serialize)]
 struct MarkerPagePayload {
     page: marker::Page,
-    /// The declaration `marker page --no-records` carried, as on `advance`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    no_records: Option<marker::NoRecords>,
 }
 
 #[derive(Serialize)]
@@ -673,12 +796,27 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Outcome> {
         return run_external(arguments, &environment).map(|never| match never {});
     }
 
-    // `slack login` signs in and saves the credential; it loads no tree and reaches no server.
-    if let Command::Slack {
-        command: SlackCommand::Login,
+    // `slack login` and `slack manifest` read the tree's `ctx.toml` for the scopes its Slack
+    // sources read with, and no record; they reach no server.
+    if let Command::Slack { command } = &cli.command {
+        let config = slack_login::tree_config(cli.memory.as_deref())?;
+        return match command {
+            SlackCommand::Login => slack_login::run(sink, cli.json, &config),
+            SlackCommand::Manifest => slack_login::manifest(sink, cli.json, &config),
+        };
+    }
+
+    // `lease run` takes a lease and runs a program; it loads no tree and reaches no server.
+    if let Command::Lease {
+        command:
+            LeaseCommand::Run {
+                role,
+                held_status,
+                program,
+            },
     } = &cli.command
     {
-        return slack_login::run(sink, cli.json);
+        return lease::run(role, *held_status, program).map(Outcome::Code);
     }
 
     if let Some(outcome) = remote::run(cli, sink)? {
@@ -785,45 +923,45 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             owner,
             waiting_on,
             overdue,
-        } => {
-            let stale = if run.context.config.sources.is_empty() {
-                BTreeMap::new()
-            } else {
-                delta::staleness(
-                    &run.context.data()?.windows(),
-                    &run.context.tree,
-                    &Exclusion::configured(&run.context.config)?,
-                )?
-            };
-            let filter = OpenFilter {
+            threads,
+        } => run_open(
+            run,
+            &OpenFilter {
                 linked,
                 owners: owner,
                 waiting_on,
                 overdue: *overdue,
-            };
-            let mut items = open_items_with_filters(&run.context.tree, &filter, today_utc())?;
-            apply_staleness(&mut items, &stale);
-            let payload = OpenPayload { items };
-            run.emit("open", &payload, |payload, out| {
-                open::print(&payload.items, out)
-            })?;
-            Ok(Outcome::Pass)
-        }
+            },
+            *threads,
+        ),
         Command::Fetch(arguments) => run_fetch_command(run, arguments),
-        Command::Delta { window, write } => run_delta(run, window.as_deref(), *write),
+        Command::Delta {
+            window,
+            write,
+            threads,
+        } => run_delta(run, window.as_deref(), *write, *threads),
         Command::Cursor { command } => run_cursor(run, command),
-        Command::Pending { limit } => run_pending(run, *limit),
+        Command::Pending { limit, threads } => run_pending(run, *limit, *threads),
+        Command::Thread { pointers, records } => run_thread(run, pointers, records),
+        Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
             window,
+            thread,
+            record,
             max_subjects,
             seconds,
         } => run_context(
             run,
-            window,
+            context_scope(window.as_deref(), thread.as_deref(), record.as_deref())
+                .context("context needs one window, thread or record")?,
             crate::context_source::Limits::capped(*max_subjects, *seconds),
         ),
         Command::Marker { command } => run_marker(run, command),
-        Command::Resolve { thread, pointers } => run_resolve(run, pointers, *thread),
+        Command::Resolve {
+            thread,
+            newest,
+            pointers,
+        } => run_resolve(run, pointers, resolve_reach(*thread, *newest)),
         Command::Cite {
             command: CiteCommand::Verify { live, files },
         } => run_verify(run, files, *live),
@@ -841,8 +979,9 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
              server in the user config"
         )),
         Command::Slack { .. } => Err(anyhow!(
-            "slack login is dispatched before the tree commands"
+            "slack commands are dispatched before the tree commands"
         )),
+        Command::Lease { .. } => Err(anyhow!("lease run is dispatched before the tree commands")),
         Command::Serve(_) => Err(anyhow!("serve is dispatched before the tree commands")),
         Command::Protocol => Err(anyhow!("protocol is dispatched before the tree commands")),
         Command::External(_) => Err(anyhow!("external command dispatch failed")),
@@ -932,7 +1071,11 @@ fn run_source(run: &mut Run<'_, '_>, id: &str, op: SourceOperation) -> Result<Ou
         .ok_or_else(|| anyhow!("source {id} is not configured"))?;
     if matches!(op, SourceOperation::Fetch) && spec.kind == "slack" {
         return Err(anyhow!(
-            "ctx source run {id} --op fetch is refused: only ctx fetch may rotate the Slack credential"
+            concat!(
+                "ctx source run {id} --op fetch is refused: only ctx fetch may rotate the Slack ",
+                "credential"
+            ),
+            id = id
         ));
     }
     // As in `ctx fetch`: the source is of no use once this command is gone.
@@ -1030,6 +1173,9 @@ fn run_fetch_command(run: &mut Run<'_, '_>, arguments: &FetchArgs) -> Result<Out
             &FetchOptions {
                 window_end: arguments.window_end.unwrap_or_else(Utc::now),
                 only: arguments.source.clone(),
+                watch_waiting: arguments.watch_waiting,
+                watch_items: arguments.watch_items.clone(),
+                seed_open_requests: arguments.seed_open_requests.clone(),
             },
         ),
     }
@@ -1075,7 +1221,12 @@ fn run_replay(run: &mut Run<'_, '_>, options: &ReplayOptions) -> Result<Outcome>
 /// many minutes, and a server answers this read to anyone who may read the tree. A window
 /// without a delta is refused; `--write`, which only runs where the fetch lease can be taken,
 /// is what computes one.
-fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Result<Outcome> {
+fn run_delta(
+    run: &mut Run<'_, '_>,
+    requested: Option<&str>,
+    write: bool,
+    threads: bool,
+) -> Result<Outcome> {
     // `--write` replaces the window's `delta.json`, `delta.md` and `open-snapshot.json`, which
     // the fetch writes under its lease, on the share every machine reads. So a write takes the
     // fetch lease first, and computes nothing while another copy holds it.
@@ -1091,7 +1242,7 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
     let directory = windows::resolve_arg(requested.unwrap_or("newest"), &data.windows())?;
     let window = Window::open(directory)?;
     let exclusion = Exclusion::configured(&context.config)?;
-    let mut shown = if write {
+    if write {
         let previous = windows::previous(&data.windows(), &window.id)?;
         let schemes = source::configured_schemes(&context.config.sources)?;
         let owners = delta::Owners::discover(&context.tree, &context.config.sources);
@@ -1113,25 +1264,42 @@ fn run_delta(run: &mut Run<'_, '_>, requested: Option<&str>, write: bool) -> Res
             .context("before writing the delta")?;
         delta::write(&window, &snapshot, &computed)?;
         give_back(lease, run.sink.err);
-        computed
-    } else {
-        delta::read(&window, &exclusion)?.with_context(|| {
-            format!(
-                "window {} has no delta; `ctx delta --window {} --write` computes one where the fetch lease can be taken",
-                window.id, window.id
-            )
-        })?
-    };
+    }
+    let eligibility = Eligibility::configured(&context.config)?;
+    let mut shown = delta::read_required(&window, &exclusion, &eligibility)?;
     // A delta quotes each new message, which a Slack message serves with the people it
     // mentions named by the names the store holds, whatever the window's file says.
     let slack = slack_schemes(&context.config.sources)?;
     if !slack.is_empty() {
         let store = Store::load(data, context.state()?)?;
-        shown.serve(&Mentions::new(&store, slack))?;
+        shown.serve(&Mentions::new(&store, &context.config.sources)?)?;
     }
     // What is printed is also what a server answers with, so it is cut to one answer's size;
     // `omitted_messages` counts what the window's own delta.json lists beyond it.
     shown.fit(delta::ANSWER_DELTA_BYTES);
+    if threads {
+        let store = Store::load(data, context.state()?)?;
+        let schemes = source::configured_schemes(&context.config.sources)?;
+        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        let threads = thread::view(
+            shown
+                .new_messages
+                .iter()
+                .map(|message| (window.id.as_str(), message)),
+            &citing,
+            &store,
+            &eligibility,
+        )?;
+        let payload = DeltaThreadPayload {
+            delta: &shown,
+            threads,
+        };
+        run.emit("delta", &payload, |payload, out| {
+            writeln!(out, "{}", output::printable(&delta::render(payload.delta)))?;
+            thread::print_view(&payload.threads, out)
+        })?;
+        return Ok(Outcome::Pass);
+    }
     // A delta quotes each new message, which is a source's text.
     run.emit("delta", &shown, |delta, out| {
         writeln!(out, "{}", output::printable(&delta::render(delta)))
@@ -1167,23 +1335,94 @@ fn run_cursor(run: &mut Run<'_, '_>, command: &CursorCommand) -> Result<Outcome>
     Ok(Outcome::Pass)
 }
 
-/// `ctx context <window>` on a tree of this machine's own: the context source runs here, as
-/// the server would run it. A tree with none answers an empty list.
+fn context_scope<'a>(
+    window: Option<&'a str>,
+    thread: Option<&'a str>,
+    record: Option<&'a str>,
+) -> Option<Scope<&'a str>> {
+    window
+        .map(Scope::Window)
+        .or_else(|| thread.map(Scope::Thread))
+        .or_else(|| record.map(Scope::Record))
+}
+
 fn run_context(
     run: &mut Run<'_, '_>,
-    window: &str,
+    scope: Scope<&str>,
     limits: crate::context_source::Limits,
 ) -> Result<Outcome> {
-    let payload = crate::context_source::prepare(run.context, window, limits)?.map_or_else(
-        || crate::context_source::WindowContext::empty(window),
+    let payload = crate::context_source::scope::prepare(run.context, scope, limits)?.map_or_else(
+        || crate::context_source::WindowContext::empty(&scope.label()),
         crate::context_source::read,
     );
     run.emit("context", &payload, crate::context_source::print)?;
     Ok(Outcome::Pass)
 }
 
-fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>) -> Result<Outcome> {
-    let payload = marker::pending(run.context, limit)?;
+/// `ctx eligible`: what the eligibility rule keeps and drops in one window or a range of them,
+/// or with `--check`, C1's report on them.
+fn run_eligible(run: &mut Run<'_, '_>, arguments: &EligibleArgs) -> Result<Outcome> {
+    let range = arguments
+        .from
+        .as_deref()
+        .map(|from| -> Result<Range> {
+            Ok(Range {
+                from: WindowId::parse(from)?,
+                until: arguments
+                    .until
+                    .as_deref()
+                    .map(WindowId::parse)
+                    .transpose()?,
+            })
+        })
+        .transpose()?;
+    if !arguments.check {
+        let selection = match (&arguments.window, range) {
+            (Some(id), _) => Selection::Window {
+                id: id.clone(),
+                only: arguments.only,
+            },
+            (None, Some(range)) => Selection::Range(range),
+            // clap requires --window unless --from is given.
+            (None, None) => return Err(anyhow!("ctx eligible needs --window or --from")),
+        };
+        let report = eligible::report(run.context, &selection)?;
+        run.emit("eligible", &report, eligible::print)?;
+        return Ok(Outcome::Pass);
+    }
+    // clap requires --from with --check.
+    let range = range.context("ctx eligible --check needs --from")?;
+    let EligibleArgs {
+        expect_kept,
+        expect_ready,
+        requests,
+        rows,
+        ..
+    } = arguments;
+    let expectations = Expectations {
+        kept: expect_kept
+            .as_deref()
+            .map(read_list)
+            .transpose()?
+            .unwrap_or_default(),
+        ready: expect_ready
+            .as_deref()
+            .map(read_list)
+            .transpose()?
+            .unwrap_or_default(),
+        requests: requests.as_deref().map(read_requests).transpose()?,
+    };
+    let report = eligible_check::check(run.context, &range, &expectations, rows.as_deref())?;
+    run.emit("eligible", &report, eligible_check::print_check)?;
+    Ok(if report.outcome == CheckOutcome::Passed {
+        Outcome::Pass
+    } else {
+        Outcome::StructuralDefects
+    })
+}
+
+fn run_pending(run: &mut Run<'_, '_>, limit: Option<usize>, threads: bool) -> Result<Outcome> {
+    let payload = marker::pending(run.context, limit, threads)?;
     run.emit("pending", &payload, marker::print_pending)?;
     Ok(Outcome::Pass)
 }
@@ -1203,29 +1442,24 @@ fn run_marker(run: &mut Run<'_, '_>, command: &MarkerCommand) -> Result<Outcome>
                     .map_or(Ok(()), |page| marker::print_page(page, out))
             })?;
         }
-        MarkerCommand::Advance { window, no_records } => {
+        MarkerCommand::Advance { window } => {
             // The marker is on the share, and the server moves it under its write lease. A
             // move made here takes that lease while it writes, and moves nothing while another
             // copy, such as a running server, holds it.
-            let lease = lease::for_role("server").context(
-                "ctx marker advance moves the marker the server moves, so it takes the server lease",
-            )?;
+            let lease = lease::for_role("server").context(concat!(
+                "ctx marker advance moves the marker the server moves, so it takes the server ",
+                "lease"
+            ))?;
             let moved = marker::advance(run.context, window, &session_id::caller());
             give_back(lease, run.sink.err);
             let payload = MarkerAdvancePayload {
                 marker: Some(moved?),
-                no_records: *no_records,
             };
             run.emit("marker advance", &payload, |payload, out| {
-                marker::print(payload.marker.as_ref(), out)?;
-                marker::print_no_records(payload.no_records, out)
+                marker::print(payload.marker.as_ref(), out)
             })?;
         }
-        MarkerCommand::Page {
-            window,
-            ends_at,
-            no_records,
-        } => {
+        MarkerCommand::Page { window, ends_at } => {
             // The page record is on the share beside the marker, and the server writes it under
             // its write lease, as it moves the marker.
             let lease = lease::for_role("server").context(
@@ -1233,13 +1467,9 @@ fn run_marker(run: &mut Run<'_, '_>, command: &MarkerCommand) -> Result<Outcome>
             )?;
             let recorded = marker::page(run.context, window, ends_at, &session_id::caller());
             give_back(lease, run.sink.err);
-            let payload = MarkerPagePayload {
-                page: recorded?,
-                no_records: *no_records,
-            };
+            let payload = MarkerPagePayload { page: recorded? };
             run.emit("marker page", &payload, |payload, out| {
-                marker::print_page(&payload.page, out)?;
-                marker::print_no_records(payload.no_records, out)
+                marker::print_page(&payload.page, out)
             })?;
         }
     }
@@ -1257,6 +1487,14 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
         bytes: document.raw.len(),
         text: &document.raw,
         cycle_log: document.front.extra_str("cycle_log"),
+        ingest_notes: document.front.extra_str("ingest_notes"),
+        ingest_notes_status: run.context.tree.ingest_notes().map(|notes| {
+            if notes.is_ok() {
+                "valid"
+            } else {
+                "invalid"
+            }
+        }),
         schemas: records_schema::files(&run.context.tree)?,
     };
     // The rules page and each schema are the tree's own text, printed without the control
@@ -1277,7 +1515,18 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
     let document = run.context.tree.record(path)?;
     let payload = RecordShowPayload {
         path: document.rel.to_string_lossy().into_owned(),
+        sha256: crate::protocol::sha256_hex(document.raw.as_bytes()),
         text: &document.raw,
+        frontmatter: run.json.then(|| document.frontmatter_json()).transpose()?,
+        cites: run
+            .json
+            .then(|| -> Result<Vec<String>> {
+                let schemes = crate::source::configured_schemes(&run.context.config.sources)?;
+                Ok(crate::delta::cited_pointers(document, &schemes)
+                    .into_iter()
+                    .collect())
+            })
+            .transpose()?,
     };
     // The record is the tree's text, printed whole without its control characters.
     run.emit("record show", &payload, |payload, out| {
@@ -1292,16 +1541,31 @@ fn run_dossier(run: &mut Run<'_, '_>, entity: &str) -> Result<Outcome> {
     Ok(Outcome::Pass)
 }
 
-fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], thread: bool) -> Result<Outcome> {
+/// What `ctx resolve` reads of each pointer: clap takes `--newest` only with `--thread`.
+fn resolve_reach(thread: bool, newest: Option<NonZeroUsize>) -> Reach {
+    if thread {
+        Reach::Thread { newest }
+    } else {
+        Reach::One
+    }
+}
+
+fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], reach: Reach) -> Result<Outcome> {
     let payload = ResolvePayload {
-        results: resolve::resolve(run.context, pointers, thread)?,
+        results: resolve::resolve(run.context, pointers, reach)?,
     };
     let source_errors = payload.results.iter().any(|result| result.source_error);
+    let unresolvable = payload
+        .results
+        .iter()
+        .any(|result| result.pointer.is_none());
     run.emit("resolve", &payload, |payload, out| {
         resolve::print_resolved(&payload.results, out)
     })?;
     Ok(if source_errors {
         Outcome::SourceErrors
+    } else if unresolvable {
+        Outcome::StructuralDefects
     } else {
         Outcome::Pass
     })
@@ -1340,6 +1604,18 @@ fn parse_window_end(value: &str) -> std::result::Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(value)
         .map(|timestamp| timestamp.with_timezone(&Utc))
         .map_err(|error| format!("window end must be RFC 3339: {error}"))
+}
+
+/// `--expect-sha256`, taken only as the server takes it ([`names_a_record_state`]), so a value
+/// it would refuse is refused here, before anything is sent.
+fn parse_expect_sha256(value: &str) -> std::result::Result<String, String> {
+    if names_a_record_state(value) {
+        return Ok(value.to_owned());
+    }
+    Err(format!(
+        "neither 64 lowercase hexadecimal digits nor `{ABSENT}`: name the sha256 \
+         `ctx record show --json` gave for the record, or `{ABSENT}` when there was none"
+    ))
 }
 
 fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Result<()> {
@@ -1420,4 +1696,42 @@ fn print_replay(payload: &ReplayPayload<'_>, out: &mut dyn Write) -> std::io::Re
         )?;
     }
     writeln!(out, "{} origin window(s) left to replay", payload.remaining)
+}
+
+fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Result<Outcome> {
+    let context = run.context;
+    let stale = if context.config.sources.is_empty() {
+        BTreeMap::new()
+    } else {
+        delta::staleness(
+            &context.data()?.windows(),
+            &context.tree,
+            &Exclusion::configured(&context.config)?,
+        )?
+    };
+    let mut items = open_items_with_filters(&context.tree, filter, today_utc())?;
+    apply_staleness(&mut items, &stale);
+    if threads {
+        let store = Store::load(context.data()?, context.state()?)?;
+        let schemes = source::configured_schemes(&context.config.sources)?;
+        let citing = Citing::build(&context.tree, &schemes, &store)?;
+        for item in &mut items {
+            item.threads = Some(citing.keys_of(&item.path).map(str::to_owned).collect());
+        }
+    }
+    let payload = OpenPayload { items };
+    run.emit("open", &payload, |payload, out| {
+        open::print(&payload.items, out)
+    })?;
+    Ok(Outcome::Pass)
+}
+
+fn run_thread(run: &mut Run<'_, '_>, pointers: &[String], records: &[String]) -> Result<Outcome> {
+    let payload = ThreadPayload {
+        threads: thread::inspect(run.context, pointers, records)?,
+    };
+    run.emit("thread", &payload, |payload, out| {
+        thread::print(&payload.threads, out)
+    })?;
+    Ok(Outcome::Pass)
 }

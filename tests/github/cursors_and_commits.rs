@@ -7,7 +7,7 @@ use ctx_memory::source::Message;
 use serde_json::{json, Value};
 
 use crate::fixtures::{
-    against, busy_comment, busy_issue, fetch_busy, guard, minute, pointers, run_fetch,
+    against, busy_comment, busy_issue, fetch_busy, minute, pointers, run_fetch,
     run_fetch_excluding, run_fetch_until, scratch, stream_ends, Busy, BUSY, BUSY_ID, BUSY_STREAM,
 };
 use crate::support::fake_http::FakeHttp;
@@ -22,7 +22,9 @@ fn proposed(messages: &[Message], stream: &str) -> Option<String> {
 
 #[test]
 fn a_run_the_budget_stopped_reads_the_follow_up_it_did_not_reach_next_time() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let api = FakeHttp::start()?;
     api.json(
         "/app/installations/1000002/access_tokens",
@@ -178,7 +180,9 @@ fn a_review_held_over_two_runs(api: &FakeHttp) -> Result<()> {
 
 #[test]
 fn a_review_held_past_the_window_is_read_by_the_next_run_whatever_graphql_says() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let api = FakeHttp::start()?;
     a_review_held_over_two_runs(&api)?;
 
@@ -252,7 +256,9 @@ fn activity(newest: &str) -> Value {
 /// sent any more, the test asserts that the second run sends no REST request at all.
 #[test]
 fn an_unchanged_listing_costs_nothing_on_the_next_run_under_its_new_token() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let busy = Busy {
         activity: Some(activity("2026-10-20T00:00:00Z")),
         ..Busy::default()
@@ -329,7 +335,9 @@ fn busy_commit(sha: &str) -> String {
 /// the first run stored with the new one lists them.
 #[test]
 fn a_force_push_between_runs_leaves_no_rewritten_commit_unread() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let (mut commits, head) = linear(3);
     commits.insert(
         "f000001".to_owned(),
@@ -439,7 +447,9 @@ fn a_comparison_cut_short(label: &str, dated: fn(u64) -> String) -> Result<Vec<M
 /// commits it did not list are read from the head's history since the stored time.
 #[test]
 fn a_comparison_github_cuts_short_leaves_no_commit_unread() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let second = a_comparison_cut_short("compare-short", |index| {
         format!("2026-10-27T00:{:02}:{:02}Z", 1 + index / 60, index % 60)
     })?;
@@ -460,7 +470,9 @@ fn a_comparison_github_cuts_short_leaves_no_commit_unread() -> Result<()> {
 /// next run compares from it again rather than from a head past commits never read.
 #[test]
 fn a_comparison_cut_short_past_older_commits_holds_the_stored_head() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let second = a_comparison_cut_short("compare-short-old", |index| {
         format!("2026-10-26T10:{:02}:{:02}Z", index / 60, index % 60)
     })?;
@@ -484,7 +496,9 @@ fn a_comparison_cut_short_past_older_commits_holds_the_stored_head() -> Result<(
 /// second page. A listing that names the head read first cannot change.
 #[test]
 fn a_force_push_during_the_read_hides_no_commit_that_stays_on_the_branch() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let (commits, head) = linear(150);
     let busy = Busy {
         commits,
@@ -514,7 +528,9 @@ fn a_force_push_during_the_read_hides_no_commit_that_stays_on_the_branch() -> Re
 /// second, so the same issues were read on every run and the rest never.
 #[test]
 fn a_second_with_more_issues_than_one_runs_budget_is_finished_across_runs() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let busy = Busy {
         issues: (1..=150)
             .map(|number| busy_issue(number, "2026-10-26T12:00:00Z"))
@@ -595,7 +611,9 @@ fn commit_records(messages: &[Message]) -> Vec<String> {
 /// and never reached the rest.
 #[test]
 fn a_history_longer_than_one_runs_budget_is_read_across_runs_and_each_commit_once() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let (mut commits, head) = linear(350);
     commits.insert(
         "d000001".to_owned(),
@@ -691,7 +709,9 @@ fn a_history_longer_than_one_runs_budget_is_read_across_runs_and_each_commit_onc
 /// and the run spends no request on the commits.
 #[test]
 fn an_excluded_commit_stream_is_not_read() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let (commits, head) = linear(3);
     let busy = Busy {
         commits,
@@ -740,7 +760,9 @@ fn an_excluded_commit_stream_is_not_read() -> Result<()> {
 /// stays out. Control: the same run without the variable reads its issue.
 #[test]
 fn a_repository_the_environment_excludes_by_id_is_not_read() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     ctx_memory::source::enable_content_net();
     for excluded in [true, false] {
         let busy = Busy {
@@ -797,7 +819,9 @@ fn a_repository_the_environment_excludes_by_id_is_not_read() -> Result<()> {
 #[test]
 fn a_comparison_longer_than_one_runs_budget_is_read_across_runs_and_each_commit_once() -> Result<()>
 {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let (mut commits, head) = linear(3);
     let mut parent = head.clone();
     let mut newest = head.clone();
@@ -879,7 +903,9 @@ fn a_comparison_longer_than_one_runs_budget_is_read_across_runs_and_each_commit_
 /// comparison left out, and storing the new head would skip them.
 #[test]
 fn a_stopped_fill_of_a_short_comparison_keeps_the_stored_head() -> Result<()> {
-    let _guard = guard();
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
     let (mut commits, head) = linear(3);
     let mut parent = head.clone();
     for index in 1..=350_u64 {

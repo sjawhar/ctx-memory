@@ -1,6 +1,7 @@
 //! The skills ship with the package and are read by the agent that runs a cycle, so what
 //! they tell it to do is part of the contract.
 
+use std::io::Read as _;
 use std::path::Path;
 
 use anyhow::{bail, Context as _, Result};
@@ -13,6 +14,23 @@ fn skill(name: &str) -> Result<String> {
         .join(name)
         .join("SKILL.md");
     std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
+}
+
+fn markdown_tree(root: &Path) -> Result<String> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut text = String::new();
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                std::fs::File::open(&path)?.read_to_string(&mut text)?;
+                text.push('\n');
+            }
+        }
+    }
+    Ok(text)
 }
 
 /// Every `ctx …` command a skill writes in a code span, with each `<placeholder>` filled in.
@@ -61,7 +79,8 @@ fn runs_only_locally(argv: &[String]) -> Result<bool> {
 /// skill names no command that runs only on a machine with its own tree.
 #[test]
 fn the_ingest_skill_names_only_commands_the_server_answers() -> Result<()> {
-    let text = skill("ctx-memory-ingest")?;
+    let text =
+        markdown_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/ctx-memory-ingest"))?;
     let commands = ctx_commands(&text);
     assert!(
         commands.len() >= 8,
@@ -115,7 +134,8 @@ fn each_maintenance_pass_names_only_commands_the_server_answers() -> Result<()> 
 /// there leaves the session to guess what it held.
 #[test]
 fn every_file_the_ingest_skill_names_ships_with_it() -> Result<()> {
-    let text = skill("ctx-memory-ingest")?;
+    let text =
+        markdown_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/ctx-memory-ingest"))?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/ctx-memory-ingest");
     let named: Vec<&str> = text
         .split("skill://ctx-memory-ingest/")
@@ -157,5 +177,30 @@ fn the_reading_skill_description_fits_a_skill_list() -> Result<()> {
         chars <= 100,
         "the reading skill's description is {chars} characters; a skill list cuts it after 100: {description:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn the_command_check_sees_an_invalid_command_in_an_extracted_reference() -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("ctx-skill-coverage-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(root.join("references"))?;
+    std::fs::write(root.join("SKILL.md"), "Run `ctx rules --json`.")?;
+    std::fs::write(
+        root.join("references/thread.md"),
+        "Wrong: `ctx fetch`. Right: `ctx search words`.",
+    )?;
+    let commands = ctx_commands(&markdown_tree(&root)?);
+    std::fs::remove_dir_all(&root)?;
+    let mut local = Vec::new();
+    for (text, argv) in commands {
+        if runs_only_locally(&argv)? {
+            local.push(text);
+        }
+    }
+    assert_eq!(local, vec!["ctx fetch"]);
     Ok(())
 }

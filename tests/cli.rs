@@ -576,6 +576,70 @@ fn record_show_prints_the_whole_record() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn record_show_json_exposes_parsed_frontmatter_without_changing_text() -> Result<()> {
+    let tree = fixture_tree()?;
+    let text="---\ntype: question\nstatus: answered\nquotes:\n  - source: echo:C0EXAMPLE01/old\n    quote: 'The answer is yes: proceed.'\n    tier: 2\n---\n# Answer\nThe body stays intact.\n";
+    std::fs::write(tree.join("decisions/open.md"), text)?;
+    let shown = ctx_output(&tree, &["--json", "record", "show", "decisions/open.md"])?;
+    let plain = ctx_output(&tree, &["record", "show", "decisions/open.md"])?;
+    remove_scratch(&tree)?;
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(
+        shown.pointer("/data/frontmatter/status"),
+        Some(&serde_json::json!("answered"))
+    );
+    assert_eq!(
+        shown.pointer("/data/frontmatter/quotes/0/source"),
+        Some(&serde_json::json!("echo:C0EXAMPLE01/old"))
+    );
+    assert_eq!(shown.pointer("/data/text"), Some(&serde_json::json!(text)));
+    assert!(plain.status.success());
+    assert_eq!(String::from_utf8(plain.stdout)?, text);
+    Ok(())
+}
+
+/// `ctx record show --json` names in `data.cites` every pointer the record cites, read as ctx
+/// reads citations everywhere: anywhere in its text, the body included, and a Slack permalink as
+/// the message it links. A record that cites nothing gives `[]`, and the text form is unchanged.
+#[test]
+fn record_show_json_lists_every_pointer_the_record_cites() -> Result<()> {
+    let tree = fixture_tree()?;
+    let cited = "---\ntype: decision\nstatus: open\ntitle: Cited decision\n---\nAgreed in \
+                 slack:C0EXAMPLE01/1700000000.000001 and in \
+                 https://acme.slack.com/archives/C0EXAMPLE02/p1700000000000002 too.\n";
+    std::fs::write(tree.join("decisions/cited.md"), cited)?;
+    let shown = ctx_output(&tree, &["--json", "record", "show", "decisions/cited.md"]);
+    let none = ctx_output(&tree, &["--json", "record", "show", "decisions/open.md"]);
+    let plain = ctx_output(&tree, &["record", "show", "decisions/cited.md"]);
+    remove_scratch(&tree)?;
+    let (shown, none, plain) = (shown?, none?, plain?);
+    for output in [&shown, &none, &plain] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(
+        shown.pointer("/data/cites"),
+        Some(&serde_json::json!([
+            "slack:C0EXAMPLE01/1700000000.000001",
+            "slack:C0EXAMPLE02/1700000000.000002"
+        ]))
+    );
+    let none: Value = serde_json::from_slice(&none.stdout)?;
+    assert_eq!(none.pointer("/data/cites"), Some(&serde_json::json!([])));
+    assert_eq!(String::from_utf8(plain.stdout)?, cited);
+    Ok(())
+}
+
 /// A path that names no record of the tree is an error, never empty text: a cycle that read
 /// nothing must not take it for an empty record.
 #[test]
@@ -644,4 +708,208 @@ fn record_show_refuses_a_path_outside_the_tree() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn starter_schemas_require_an_owner_or_an_owner_note_on_open_records() -> Result<()> {
+    let root = scratch()?;
+    let tree = root.join("starter");
+    let copied = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("starter"))
+        .arg(&tree)
+        .status()?;
+    anyhow::ensure!(copied.success(), "copying the starter tree failed");
+    let rules = std::fs::read_to_string(tree.join("rules.md"))?;
+    std::fs::write(tree.join("rules.md"), format!("{rules}\n[[questions/q]]\n"))?;
+    let mut outputs = Vec::new();
+    for (status, extra, wanted, field) in [
+        ("open", "", 1, "owner"),
+        ("open", "owner: unassigned\n", 1, "owner_note"),
+        (
+            "open",
+            "owner: unassigned\nowner_note: the thread names no one\n",
+            0,
+            "",
+        ),
+        ("answered", "", 0, ""),
+        (
+            "superseded",
+            "superseded_by: questions/source-coverage.md\n",
+            0,
+            "",
+        ),
+    ] {
+        std::fs::write(tree.join("questions/q.md"),format!("---\ntype: question\nstatus: {status}\nquestion: Who owns the work?\nrevisit_by: 2027-01-22\ntier: 3\nquote: Who owns the work?\nsource: example-person discussion\n{extra}---\n# Ownership\n"))?;
+        let output = binary().arg("--memory").arg(&tree).arg("sweep").output()?;
+        outputs.push((output, wanted, field));
+    }
+    remove_scratch(&root)?;
+    for (output, wanted, field) in outputs {
+        let text = String::from_utf8(output.stdout)?;
+        assert_eq!(output.status.code(), Some(wanted), "{text}");
+        if !field.is_empty() {
+            assert!(text.contains(field), "{text}");
+        }
+    }
+    Ok(())
+}
+
+/// A tree with one Slack source, whose `ctx.toml` ends with `setting`.
+fn slack_tree(setting: &str) -> Result<PathBuf> {
+    let tree = scratch()?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"slack\"\nkind = \"slack\"\nworkspace = \"example\"\n{setting}"),
+    )?;
+    Ok(tree)
+}
+
+/// `ctx slack manifest` prints the manifest the app must have for the tree: the five channel
+/// scopes while its Slack source leaves `direct_messages` unset, and the nine once it sets
+/// `direct_messages = true`. The text it prints is YAML, as Slack's App Manifest page takes it,
+/// and holds the manifest `--json` gives.
+#[test]
+fn slack_manifest_registers_the_scopes_of_the_trees_sign_in() -> Result<()> {
+    let five = [
+        "channels:history",
+        "channels:read",
+        "groups:history",
+        "groups:read",
+        "users:read",
+    ];
+    let nine = [
+        &five[..],
+        &["im:history", "im:read", "mpim:history", "mpim:read"],
+    ]
+    .concat();
+    for (setting, scopes) in [("", five.to_vec()), ("direct_messages = true\n", nine)] {
+        let tree = slack_tree(setting)?;
+        let json = ctx(&tree, &["--json", "slack", "manifest"]);
+        let text = binary()
+            .arg("--memory")
+            .arg(&tree)
+            .args(["slack", "manifest"])
+            .output();
+        remove_scratch(&tree)?;
+        let (json, text) = (json?, text?);
+        assert_eq!(
+            json.pointer("/command"),
+            Some(&Value::from("slack manifest"))
+        );
+        assert_eq!(
+            json.pointer("/data/oauth_config/scopes/user"),
+            Some(&serde_json::json!(scopes)),
+            "the tree's setting: {setting:?}"
+        );
+        assert!(
+            text.status.success(),
+            "{}",
+            String::from_utf8_lossy(&text.stderr)
+        );
+        let printed: Value = serde_saphyr::from_str(&String::from_utf8(text.stdout)?)
+            .context("parsing the printed manifest as YAML")?;
+        assert_eq!(Some(&printed), json.pointer("/data"));
+    }
+    Ok(())
+}
+
+/// `ctx slack login` asks for the scopes of the tree's Slack sources, so it finds the tree
+/// first, as every command does. With no tree to find it fails, saying how to name one,
+/// before it reads the app's client secret or opens the callback port.
+#[test]
+fn slack_login_finds_the_tree_before_it_signs_in() -> Result<()> {
+    let root = scratch()?;
+    let output = binary()
+        .args(["slack", "login"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env_remove("CTX_MEMORY")
+        .env_remove("CTX_SECRET_SLACK_APP")
+        .env_remove("CTX_CREDENTIAL_SLACK_APP")
+        .env_remove("CTX_CREDENTIAL_SLACK_APP_FILE")
+        .stdin(std::process::Stdio::null())
+        .output();
+    remove_scratch(&root)?;
+    let output = output?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("could not locate a tree"), "{stderr}");
+    assert!(!stderr.contains("client id and secret"), "{stderr}");
+    Ok(())
+}
+
+/// The client secret of a stand-in Slack app, which no Slack workspace knows.
+const STAND_IN_SECRET: &str = "stand-in-client-secret";
+
+/// A `--memory` path that holds no `ctx.toml`, one that does not exist or an empty directory,
+/// names no tree whose Slack sources the scopes could follow, so `ctx slack login` and `ctx slack
+/// manifest` refuse it, saying how to name a tree. The sign-in stops before it reads the app's
+/// client secret: with a stand-in one set, it prints no authorize URL.
+#[test]
+fn slack_commands_refuse_a_path_that_holds_no_tree() -> Result<()> {
+    let root = scratch()?;
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty)?;
+    let missing = root.join("missing");
+    let mut runs = Vec::new();
+    for tree in [&missing, &empty] {
+        for command in ["login", "manifest"] {
+            let child = binary()
+                .arg("--memory")
+                .arg(tree)
+                .args(["slack", command])
+                .current_dir(&root)
+                .env("HOME", &root)
+                .env("XDG_CONFIG_HOME", &root)
+                // No `xdg-open` on this PATH: a sign-in that reaches its URL opens no browser.
+                .env("PATH", &root)
+                .env(
+                    "CTX_CREDENTIAL_SLACK_APP",
+                    serde_json::json!({
+                        "client_id": "1234567890.0987654321",
+                        "client_secret": STAND_IN_SECRET,
+                    })
+                    .to_string(),
+                )
+                .env_remove("CTX_SECRET_SLACK_APP")
+                .env_remove("CTX_CREDENTIAL_SLACK_APP_FILE")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+            runs.push((tree.display().to_string(), command, child.and_then(stopped)));
+        }
+    }
+    remove_scratch(&root)?;
+    for (tree, command, output) in runs {
+        let output = output?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        let run = format!("ctx --memory {tree} slack {command}");
+        assert_eq!(output.status.code(), Some(2), "{run}: {stderr}");
+        assert!(
+            stderr.contains("holds no ctx.toml") && stderr.contains("--memory"),
+            "{run}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("oauth/v2/authorize") && stdout.is_empty(),
+            "{run} printed a URL or a manifest: {stdout}{stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// The output of `child` once it exits, or once it is stopped after 20 seconds, as a sign-in
+/// that prints its URL and waits for the callback would be.
+fn stopped(mut child: std::process::Child) -> std::io::Result<std::process::Output> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+    }
+    child.wait_with_output()
 }

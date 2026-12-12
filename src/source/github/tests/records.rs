@@ -1,6 +1,10 @@
 //! GitHub record and default-branch commit tests.
 
+use super::super::records::{
+    comment_built, issue_built, review_built, review_comment_built, Built,
+};
 use super::fixtures::*;
+use crate::record::Record;
 /// A repository with no issue, whose default branch head is `head`, read once with the
 /// commits `history` names since the cursor, and returned with the cursors it proposed.
 fn a_branch_read_once(
@@ -291,5 +295,74 @@ fn the_pre_pass_reads_a_repository_whose_head_moved_to_an_older_commit() -> Resu
         "{:?}",
         pointers(&second)
     );
+    Ok(())
+}
+
+/// The record of `built`, or an error naming what it was instead.
+fn built_record(built: Built) -> Result<Record> {
+    match built {
+        Built::Record(record) => Ok(*record),
+        Built::Held => Err(anyhow!("the item was held")),
+        Built::Skip => Err(anyhow!("the item was skipped")),
+    }
+}
+
+/// Each record keeps what the eligibility rule judges by: who wrote it, as GitHub types the
+/// account, and for an issue or pull request its state and assignees.
+#[test]
+fn issue_and_comment_records_carry_author_type_state_and_assignees() -> Result<()> {
+    let subject = repo("example-org", "tasks");
+    let end = at(WINDOW_END)?;
+    let issue = built_record(issue_built(
+        &json!({
+            "number": 7,
+            "updated_at": "2026-10-25T17:00:00Z",
+            "state": "open",
+            "user": {"login": "example-implementer[bot]", "type": "Bot"},
+            "assignees": [{"login": "example-person"}],
+            "pull_request": {},
+        }),
+        &subject,
+        end,
+    ))?;
+    assert_eq!(
+        issue.raw,
+        json!({"author_type": "Bot", "state": "open", "assignees": ["example-person"]})
+    );
+    let comment = built_record(comment_built(
+        &json!({
+            "id": 11,
+            "updated_at": "2026-10-25T17:00:00Z",
+            "body": "looks fine",
+            "user": {"login": "ada", "type": "User"},
+        }),
+        &subject,
+        7,
+        end,
+    ))?;
+    assert_eq!(comment.raw, json!({"author_type": "User"}));
+    let review = built_record(review_built(
+        &json!({
+            "id": 12,
+            "submitted_at": "2026-10-25T17:00:00Z",
+            "state": "APPROVED",
+            "user": {"login": "example-reviewer[bot]", "type": "Bot"},
+        }),
+        &subject,
+        7,
+        end,
+    ))?;
+    assert_eq!(review.raw, json!({"author_type": "Bot"}));
+    let untyped = built_record(review_comment_built(
+        &json!({
+            "id": 13,
+            "updated_at": "2026-10-25T17:00:00Z",
+            "user": {"login": "ada"},
+        }),
+        &subject,
+        7,
+        end,
+    ))?;
+    assert_eq!(untyped.raw, json!({"author_type": null}));
     Ok(())
 }

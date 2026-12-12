@@ -30,8 +30,8 @@ use crate::protocol::{
 use crate::redact::credentials_in;
 
 use self::response::{
-    bad_request, deferred, failed, log_failure, not_written, remote_failed, too_old, unauthorized,
-    unheld,
+    bad_request, deferred, failed, log_failure, not_written, remote_failed, stale, too_old,
+    unauthorized, unheld,
 };
 use self::transaction::{apply, ApplyError};
 
@@ -41,9 +41,11 @@ mod validation;
 
 /// What one write did.
 enum Applied {
-    Committed(String),
+    Committed(Committed),
     Refused(Vec<Finding>),
     Conflict(String),
+    /// Each of these records the write guards changed since its writer read it.
+    Stale(Vec<String>),
     /// This copy may not write: another copy holds the write lease.
     Unheld(Unheld),
 }
@@ -93,14 +95,20 @@ enum Change {
 
 impl Change {
     /// Each file the change names, as the caller wrote its path, with the whole text a put
-    /// writes there, or `None` for a delete.
-    fn files(&self) -> Vec<(&str, Option<&str>)> {
+    /// writes there, or `None` for a delete, and the hash its writer expects it to hold.
+    fn files(&self) -> Vec<(&str, Option<&str>, Option<&str>)> {
         match self {
             Self::Put(records) => records
                 .iter()
-                .map(|record| (record.path.as_str(), Some(record.content.as_str())))
+                .map(|record| {
+                    (
+                        record.path.as_str(),
+                        Some(record.content.as_str()),
+                        record.expect_sha256.as_deref(),
+                    )
+                })
                 .collect(),
-            Self::Delete { path } => vec![(path.as_str(), None)],
+            Self::Delete { path } => vec![(path.as_str(), None, None)],
         }
     }
 
@@ -113,10 +121,13 @@ impl Change {
 }
 
 /// One file a write changes: its record path, as [`record_path`](crate::tree::record_path)
-/// made it, and the whole text a put writes there, or `None` for a delete.
+/// made it, the whole text a put writes there, or `None` for a delete, and the
+/// [`sha256_hex`](crate::protocol::sha256_hex) or [`ABSENT`](crate::protocol::ABSENT) its
+/// writer expects it to hold now, or `None` when the write guards nothing.
 struct Edit<'change> {
     path: String,
     content: Option<&'change str>,
+    expect: Option<&'change str>,
 }
 
 /// Answers `POST /v1/records/put`.
@@ -135,6 +146,7 @@ pub async fn put(
     let change = Change::Put(vec![RecordFile {
         path: request.path,
         content: request.content,
+        expect_sha256: request.expect_sha256,
     }]);
     write(listener, caller, PUT_ROUTE, change, request.session, &note).await
 }
@@ -498,9 +510,7 @@ fn answer_write(
     note: &Note,
 ) -> Response {
     match applied {
-        Ok(Applied::Committed(commit)) => {
-            (StatusCode::OK, Json(Committed { commit })).into_response()
-        }
+        Ok(Applied::Committed(committed)) => (StatusCode::OK, Json(committed)).into_response(),
         Ok(Applied::Refused(findings)) => {
             let kinds: Vec<&str> = findings
                 .iter()
@@ -524,6 +534,7 @@ fn answer_write(
             (StatusCode::UNPROCESSABLE_ENTITY, Json(Refused { findings })).into_response()
         }
         Ok(Applied::Conflict(why)) => not_written(shared, route, StatusCode::CONFLICT, &why),
+        Ok(Applied::Stale(paths)) => stale(shared, route, paths),
         Ok(Applied::Unheld(refusal)) => refuse(shared, route, &refusal),
         Err(ApplyError::Caller(error)) => bad_request(shared, route, &format!("{error:#}")),
         Err(ApplyError::Server(error)) => failed(shared, route, &format!("{error:#}")),

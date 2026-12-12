@@ -8,6 +8,8 @@ mod support;
 
 mod client_contract;
 mod cursors_and_commits;
+mod fetch_eligibility;
 mod fixtures;
 mod pagination;
+mod public_repositories;
 mod transport;

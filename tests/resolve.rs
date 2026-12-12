@@ -441,6 +441,88 @@ fn a_live_resolve_survives_a_rebuilt_store() -> Result<()> {
     Ok(())
 }
 
+/// The fetch writes windows and no machine's store, so a local read that built its store before
+/// a window was published reads that window the next time it runs.
+#[test]
+fn a_local_resolve_sees_a_window_published_after_its_store_was_built() -> Result<()> {
+    let root = scratch("late-window")?;
+    let tree = tree(&root, "the first text")?;
+    let state = root.join("state");
+    sources(&root)?;
+    window(
+        &root,
+        "20261025T120000Z-0000",
+        "2026-10-25T12:00:00Z",
+        "the first text",
+    )?;
+    let first = resolve(&tree, &state, "echo:C0EXAMPLE01/1", false)?;
+    let built = state.join("example/store.sqlite3").is_file();
+    window(
+        &root,
+        "20261025T130000Z-0000",
+        "2026-10-25T13:00:00Z",
+        "the edited text",
+    )?;
+    let second = resolve(&tree, &state, "echo:C0EXAMPLE01/1", false)?;
+    let (first_data, second_data) = (data(&first)?, data(&second)?);
+    remove_scratch(&root)?;
+
+    assert!(built, "the first resolve built no store");
+    assert_eq!(
+        (first.status.code(), second.status.code()),
+        (Some(0), Some(0))
+    );
+    assert!(
+        resolved_text(&first_data).is_some_and(|text| text.ends_with("\nthe first text")),
+        "{first_data}"
+    );
+    assert!(
+        resolved_text(&second_data).is_some_and(|text| text.ends_with("\nthe edited text")),
+        "the resolve answered from the store it built before the window: {second_data}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_local_resolve_reads_an_older_window_published_after_its_store_was_built() -> Result<()> {
+    let root = scratch("backfilled-window")?;
+    let tree = tree(&root, "the first text")?;
+    let state = root.join("state");
+    sources(&root)?;
+    window(
+        &root,
+        "20261025T130000Z-0000",
+        "2026-10-25T13:00:00Z",
+        "the first text",
+    )?;
+    let first = resolve(&tree, &state, "echo:C0EXAMPLE01/1", false)?;
+    assert_eq!(first.status.code(), Some(0));
+    assert!(
+        resolved_text(&data(&first)?).is_some_and(|text| text.ends_with("\nthe first text")),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    assert!(state.join("example/store.sqlite3").is_file());
+    window(
+        &root,
+        "20261025T120000Z-0000",
+        "2026-10-25T14:00:00Z",
+        "the edited text",
+    )?;
+    let warm = resolve(&tree, &state, "echo:C0EXAMPLE01/1", false)?;
+    let cold = resolve(&tree, &root.join("cold"), "echo:C0EXAMPLE01/1", false)?;
+    let (warm_data, cold_data) = (data(&warm)?, data(&cold)?);
+    remove_scratch(&root)?;
+
+    assert_eq!((warm.status.code(), cold.status.code()), (Some(0), Some(0)));
+    assert!(
+        resolved_text(&warm_data).is_some_and(|text| text.ends_with("\nthe edited text")),
+        "the warm resolve missed the backfill: {warm_data}"
+    );
+    assert_eq!(resolved_text(&warm_data), resolved_text(&cold_data));
+    Ok(())
+}
+
 #[test]
 fn a_read_never_writes_the_shared_data_directory() -> Result<()> {
     let root = scratch("read-only-share")?;
@@ -465,6 +547,35 @@ fn a_read_never_writes_the_shared_data_directory() -> Result<()> {
     assert_eq!(
         after, before,
         "ctx resolve and ctx cite verify leave the shared data directory untouched"
+    );
+    Ok(())
+}
+
+/// A pointer no configured source can own is a caller's mistake, and the exit says so; a
+/// stored one still exits 0.
+#[test]
+fn resolve_exits_one_for_an_unresolvable_pointer_and_zero_for_a_stored_one() -> Result<()> {
+    let root = scratch("resolve-exit")?;
+    let tree = tree(&root, "the first text")?;
+    let state = root.join("state");
+    sources(&root)?;
+    window(
+        &root,
+        "20261025T120000Z-0000",
+        "2026-10-25T12:00:00Z",
+        "the first text",
+    )?;
+    let stored = resolve(&tree, &state, "echo:C0EXAMPLE01/1", true)?;
+    let invalid = resolve(&tree, &state, "not-a-pointer", true)?;
+    remove_scratch(&root)?;
+    assert_eq!(stored.status.code(), Some(0));
+    assert_eq!(invalid.status.code(), Some(1));
+    let printed: Value = serde_json::from_slice(&invalid.stdout)?;
+    assert_eq!(
+        printed
+            .pointer("/data/results/0/error")
+            .and_then(Value::as_str),
+        Some("invalid or unregistered pointer")
     );
     Ok(())
 }
@@ -533,4 +644,365 @@ fn resolve_prints_none_of_the_window_s_control_characters() -> Result<()> {
         "the JSON text is not whole: {kept:?}"
     );
     Ok(())
+}
+
+fn thread_fixture(root: &Path, count: usize, ruled: bool) -> Result<PathBuf> {
+    let tree = tree_with(
+        root,
+        "source: github:example-org/widgets#42/comment/1\ntier: 1\nquote: the second message settles this question\n",
+    )?;
+    let config = if ruled {
+        "kind = \"github\"\nperson_login = \"example-person\"\nagent_logins = [\"*-example-agent\"]"
+    } else {
+        "kind = \"echo\"\nstreams = [\"github:example-org/widgets\"]"
+    };
+    fs::write(
+        tree.join("ctx.toml"),
+        format!("version = 1\nid = \"example\"\ndata_dir = {:?}\n[[sources]]\nid = \"github\"\nscheme = \"github\"\n{config}\n", root.join("data").display().to_string()),
+    )?;
+    window(
+        root,
+        "20261025T120000Z-0000",
+        "2026-10-25T12:00:00Z",
+        "unused",
+    )?;
+    let mut records = String::new();
+    for index in 0..count {
+        let pointer = if count == 4 {
+            [
+                "github:example-org/widgets#42",
+                "github:example-org/widgets#42/comment/1",
+                "github:example-org/widgets#42/review/2",
+                "github:example-org/widgets#43",
+            ]
+            .get(index)
+            .context("one pointer per fixture message")?
+            .to_string()
+        } else {
+            format!("github:example-org/widgets#42/comment/{}", index + 1)
+        };
+        let author = if ruled {
+            *["example-person", "build-bot[bot]", "ci-example-agent"]
+                .get(index % 3)
+                .context("fixture author")?
+        } else {
+            "example-person"
+        };
+        let at = chrono::DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z")?
+            + chrono::Duration::seconds(i64::try_from(index)?);
+        let text = if index == 2 {
+            "the second message settles this question"
+        } else {
+            "a different message with no settling words"
+        };
+        let record = serde_json::json!({
+            "source": "github",
+            "record": {"pointer": pointer, "stream": "github:example-org/widgets", "ts": at.to_rfc3339(),
+                "author": author, "text": text, "raw": {"author_type": if author.ends_with("[bot]") { "Bot" } else { "User" }}}
+        });
+        records.push_str(&serde_json::to_string(&record)?);
+        records.push('\n');
+    }
+    fs::write(
+        root.join("data/windows/20261025T120000Z-0000/records.jsonl"),
+        records,
+    )?;
+    fs::write(
+        root.join("data/sources.json"),
+        r#"{"version":1,"sources":{"github":{"verbatim":true}}}"#,
+    )?;
+    Ok(tree)
+}
+
+fn thread_run(tree: &Path, state: &Path, args: &[&str]) -> Result<Output> {
+    Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .args(["--memory", tree.to_str().context("UTF-8 tree path")?])
+        .args(args)
+        .env("CTX_STATE_DIR", state)
+        .env_remove("CTX_DATA_DIR")
+        .env("PATH", "/nonexistent")
+        .output()
+        .context("running thread resolve")
+}
+
+#[test]
+fn resolve_thread_returns_every_stored_message_of_a_github_item() -> Result<()> {
+    let root = scratch("github-thread")?;
+    let tree = thread_fixture(&root, 4, false)?;
+    let out = thread_run(
+        &tree,
+        &root.join("state"),
+        &[
+            "--json",
+            "resolve",
+            "--thread",
+            "github:example-org/widgets#42/comment/1",
+        ],
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let result = data(&out)?;
+    let text = result
+        .pointer("/results/0/text")
+        .and_then(Value::as_str)
+        .context("resolved text")?;
+    for pointer in [
+        "github:example-org/widgets#42\n",
+        "#42/comment/1",
+        "#42/review/2",
+    ] {
+        assert!(text.contains(pointer), "{text}");
+    }
+    assert!(!text.contains("#43"), "{text}");
+    remove_scratch(&root)
+}
+
+#[test]
+fn resolve_thread_takes_the_thread_key_itself() -> Result<()> {
+    let root = scratch("github-thread-key")?;
+    let tree = thread_fixture(&root, 4, false)?;
+    let out = thread_run(
+        &tree,
+        &root.join("state"),
+        &[
+            "--json",
+            "resolve",
+            "--thread",
+            "github:example-org/widgets#42",
+        ],
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let result = data(&out)?;
+    let text = result
+        .pointer("/results/0/text")
+        .and_then(Value::as_str)
+        .context("resolved text")?;
+    assert_eq!(text.matches("\ngithub:").count(), 3, "{text}");
+    assert!(!text.contains("#43"));
+    remove_scratch(&root)
+}
+
+#[test]
+fn resolve_thread_newest_keeps_the_newest_and_counts_the_rest() -> Result<()> {
+    let root = scratch("github-newest")?;
+    let tree = thread_fixture(&root, 5, false)?;
+    let args = [
+        "resolve",
+        "--thread",
+        "--newest",
+        "2",
+        "github:example-org/widgets#42",
+    ];
+    let out = thread_run(
+        &tree,
+        &root.join("state"),
+        &[&["--json"][..], &args].concat(),
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let result = data(&out)?;
+    assert_eq!(
+        result
+            .pointer("/results/0/omitted_messages")
+            .and_then(Value::as_u64),
+        Some(3)
+    );
+    let text = result
+        .pointer("/results/0/text")
+        .and_then(Value::as_str)
+        .context("resolved text")?;
+    assert!(
+        text.contains("#42/comment/4")
+            && text.contains("#42/comment/5")
+            && !text.contains("#42/comment/3"),
+        "{text}"
+    );
+    let text_out = thread_run(&tree, &root.join("state"), &args)?;
+    assert!(String::from_utf8(text_out.stdout)?
+        .contains("(3 older messages of this thread are not shown)"));
+    remove_scratch(&root)
+}
+
+#[test]
+fn resolve_thread_newest_bounds_a_long_thread() -> Result<()> {
+    let root = scratch("github-long")?;
+    let tree = thread_fixture(&root, 2000, false)?;
+    let out = thread_run(
+        &tree,
+        &root.join("state"),
+        &[
+            "--json",
+            "resolve",
+            "--thread",
+            "--newest",
+            "200",
+            "github:example-org/widgets#42",
+        ],
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let result = data(&out)?;
+    assert_eq!(
+        result
+            .pointer("/results/0/omitted_messages")
+            .and_then(Value::as_u64),
+        Some(1800)
+    );
+    let text = result
+        .pointer("/results/0/text")
+        .and_then(Value::as_str)
+        .context("resolved text")?;
+    assert_eq!(text.matches("\ngithub:").count(), 200);
+    assert!(text.contains("#42/comment/1801") && text.contains("#42/comment/2000"));
+    assert!(!text.contains("#42/comment/1800"));
+    assert!(out.stdout.len() < 1024 * 1024);
+    remove_scratch(&root)
+}
+
+/// `--newest 0` would keep no message and still claim to answer, so it is a usage error.
+#[test]
+fn resolve_thread_newest_refuses_zero() -> Result<()> {
+    let root = scratch("github-newest-zero")?;
+    let tree = thread_fixture(&root, 2, false)?;
+    let newest = |count: &str| {
+        thread_run(
+            &tree,
+            &root.join("state"),
+            &[
+                "resolve",
+                "--thread",
+                "--newest",
+                count,
+                "github:example-org/widgets#42",
+            ],
+        )
+    };
+    let zero = newest("0")?;
+    assert_eq!(zero.status.code(), Some(2), "{zero:?}");
+    let one = newest("1")?;
+    assert_eq!(one.status.code(), Some(0), "control: {one:?}");
+    remove_scratch(&root)
+}
+
+#[test]
+fn resolve_thread_leaves_out_messages_the_eligibility_rule_refuses() -> Result<()> {
+    let root = scratch("github-eligible")?;
+    let tree = thread_fixture(&root, 3, true)?;
+    let out = thread_run(
+        &tree,
+        &root.join("state"),
+        &[
+            "--json",
+            "resolve",
+            "--thread",
+            "github:example-org/widgets#42/comment/2",
+        ],
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let result = data(&out)?;
+    let text = result
+        .pointer("/results/0/text")
+        .and_then(Value::as_str)
+        .context("resolved text")?;
+    assert!(
+        text.contains("example-person")
+            && !text.contains("build-bot")
+            && !text.contains("ci-example-agent"),
+        "{text}"
+    );
+    remove_scratch(&root)
+}
+
+#[test]
+fn resolve_without_thread_and_cite_verify_keep_their_reading() -> Result<()> {
+    let root = scratch("github-cite-reach")?;
+    let tree = thread_fixture(&root, 4, false)?;
+    let out = thread_run(
+        &tree,
+        &root.join("state"),
+        &[
+            "--json",
+            "resolve",
+            "github:example-org/widgets#42/comment/1",
+        ],
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let result = data(&out)?;
+    let text = result
+        .pointer("/results/0/text")
+        .and_then(Value::as_str)
+        .context("resolved text")?;
+    assert!(text.contains("#42/comment/1") && !text.contains("#42/review/2"));
+    let checked = verify(&tree, &root.join("state"))?;
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    let same_source = "---\ntype: decision\nstatus: open\nsource: github:example-org/widgets#42/review/2\ntier: 1\nquote: the second message settles this question\n---\nA decision.\n";
+    fs::write(tree.join("decisions/example.md"), same_source)?;
+    assert_eq!(verify(&tree, &root.join("state"))?.status.code(), Some(0));
+    remove_scratch(&root)
+}
+
+#[test]
+fn thread_newest_counts_only_eligible_messages_even_when_an_ineligible_message_is_last(
+) -> Result<()> {
+    let root = scratch("thread-newest-eligible")?;
+    let tree = thread_fixture(&root, 8, true)?;
+    let out = thread_run(
+        &tree,
+        &root.join("state"),
+        &[
+            "--json",
+            "resolve",
+            "--thread",
+            "--newest",
+            "2",
+            "github:example-org/widgets#42",
+        ],
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let value = data(&out)?;
+    assert_eq!(
+        value.pointer("/results/0/omitted_messages"),
+        Some(&serde_json::json!(1))
+    );
+    let text = value
+        .pointer("/results/0/text")
+        .and_then(Value::as_str)
+        .context("resolved text")?;
+    assert!(
+        text.contains("#42/comment/4") && text.contains("#42/comment/7"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("#42/comment/1") && !text.contains("#42/comment/8"),
+        "{text}"
+    );
+    remove_scratch(&root)
+}
+
+#[test]
+fn cite_verify_accepts_a_stored_bot_quote_that_thread_resolve_excludes() -> Result<()> {
+    let root = scratch("bot-quote-eligible")?;
+    let tree = thread_fixture(&root, 3, true)?;
+    fs::write(tree.join("decisions/example.md"),"---\ntype: decision\nstatus: open\nsource: github:example-org/widgets#42/comment/2\ntier: 1\nquote: a different message with no settling words\n---\nA decision.\n")?;
+    let verified = verify(&tree, &root.join("state"))?;
+    assert_eq!(verified.status.code(), Some(0), "{verified:?}");
+    assert_eq!(checked(&verified)?, 1);
+    let resolved = thread_run(
+        &tree,
+        &root.join("state"),
+        &[
+            "--json",
+            "resolve",
+            "--thread",
+            "github:example-org/widgets#42",
+        ],
+    )?;
+    assert_eq!(resolved.status.code(), Some(0), "{resolved:?}");
+    let value = data(&resolved)?;
+    let text = value
+        .pointer("/results/0/text")
+        .and_then(Value::as_str)
+        .context("resolved text")?;
+    assert!(
+        !text.contains("#42/comment/2") && !text.contains("build-bot"),
+        "{text}"
+    );
+    remove_scratch(&root)
 }

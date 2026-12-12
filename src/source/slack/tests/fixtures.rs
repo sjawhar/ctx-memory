@@ -1,40 +1,46 @@
 //! Unit tests for the Slack source.
 
-pub(super) use std::cell::RefCell;
+#[path = "../../../../tests/support/fake_http.rs"]
+pub(super) mod http;
+
+pub(super) use std::cell::{Cell, RefCell};
 pub(super) use std::collections::BTreeMap;
 pub(super) use std::io::{BufRead as _, BufReader, Write as _};
 pub(super) use std::net::TcpListener;
 pub(super) use std::path::Path;
 pub(super) use std::sync::atomic::{AtomicUsize, Ordering};
-pub(super) use std::sync::{Arc, LazyLock, Mutex};
+pub(super) use std::sync::{Arc, Mutex};
 pub(super) use std::thread::JoinHandle;
 
 pub(super) use anyhow::{anyhow, bail, Context as _, Result};
 pub(super) use chrono::{DateTime, Duration, SecondsFormat, Utc};
 pub(super) use serde_json::{json, Value};
 
-pub(super) use crate::api::slack::{AppCredential, AppKind, ClaudeCodeCredential, SlackCredential};
-pub(super) use crate::record::Record;
-
+pub(super) use super::super::super::content_net::ContentNet;
 pub(super) use super::super::super::{
     DiscoveredStream, FetchRequest, Op, ResolveRequest, SourceRef, StreamStatus, PROTOCOL_VERSION,
 };
 pub(super) use super::super::auth::Authenticator;
 pub(super) use super::super::fetch::{
-    discover_streams, fetch_with_api, flag, is_channel, read_thread_index, resolve_with_api,
-    update_thread_activity, write_thread_index, SlackApi, ThreadIndex, THREAD_INDEX_FILE,
+    discover_streams, fetch_with_api, flag, is_conversation_id, read_thread_index,
+    resolve_with_api, update_thread_activity, write_thread_index, HistoryPage, SlackApi,
+    ThreadIndex, THREAD_INDEX_FILE,
 };
 pub(super) use super::super::records::{
     message_timestamp, record_from_message, served_text, slack_timestamp,
 };
 pub(super) use super::super::{
-    emit_resolve_hello, parse_config, run_fetch, Message, Request, SlackConfig, SlackSource, Source,
+    emit_resolve_hello, parse_config, run_fetch, Message, PrivateChannels, Request, SlackSource,
+    Source,
 };
+pub(super) use crate::api::slack::{
+    AppCredential, AppKind, ClaudeCodeCredential, SlackCredential, SlackFailure,
+};
+pub(super) use crate::record::Record;
 
 pub(super) type RecordingApi = (String, Arc<Mutex<Vec<String>>>, JoinHandle<Result<()>>);
 
 pub(super) static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
-pub(super) static ENVIRONMENT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub(super) fn fake_http_api(responses: Vec<String>) -> Result<RecordingApi> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -69,12 +75,25 @@ pub(super) fn fake_http_api(responses: Vec<String>) -> Result<RecordingApi> {
     Ok((format!("http://{address}"), requests, server))
 }
 
-#[derive(Default)]
+/// How many messages a page of the fake's history holds: Slack's largest, 999, unless a test
+/// sets fewer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PageSize(pub(super) usize);
+
+impl Default for PageSize {
+    fn default() -> Self {
+        Self(999)
+    }
+}
+
+#[derive(Clone, Default)]
 pub(super) struct FakeSlackApi {
     pub(super) channels: BTreeMap<String, Value>,
     /// Each channel's messages. `history` answers with those inside its inclusive
-    /// `oldest..=latest` range, as `conversations.history` does with `inclusive=true`.
+    /// `oldest..=latest` range, as `conversations.history` does with `inclusive=true`: newest
+    /// first, `history_page` to a page.
     pub(super) histories: BTreeMap<String, Vec<Value>>,
+    pub(super) history_page: PageSize,
     pub(super) replies_by_thread: BTreeMap<(String, String), Vec<Value>>,
     pub(super) users: BTreeMap<String, Option<Value>>,
     /// Users whose `users.info` call fails, with the Slack error it fails with.
@@ -83,16 +102,22 @@ pub(super) struct FakeSlackApi {
     pub(super) user_calls: RefCell<Vec<String>>,
     /// Channels whose `conversations.info` call fails, with the Slack error it fails with.
     pub(super) channel_errors: BTreeMap<String, String>,
+    pub(super) history_errors: BTreeMap<String, String>,
     /// Every channel the fetch or resolve asked `conversations.info` about, in order.
     pub(super) channel_calls: RefCell<Vec<String>>,
     pub(super) reply_calls: RefCell<Vec<(String, String)>>,
     pub(super) conversations: Vec<Value>,
-    pub(super) list_calls: std::cell::Cell<usize>,
+    /// The `types` each `conversations.list` call asked for, in order.
+    pub(super) list_types: RefCell<Vec<String>>,
+    /// When set, `conversations.list` fails with this Slack error.
+    pub(super) list_error: Option<String>,
     /// When set, `history` overwrites this file with text that is not JSON, as a damaged
     /// file or another writer would leave it for the thread index's merge read.
     pub(super) corrupt_index: Option<std::path::PathBuf>,
     /// Every history call the fetch made.
     pub(super) history_calls: RefCell<Vec<HistoryCall>>,
+    /// How many history pages the fetch read, over every call.
+    pub(super) history_pages: Cell<usize>,
 }
 
 /// One `history` call: the channel, and its `oldest` and `latest` bounds.
@@ -104,10 +129,14 @@ impl SlackApi for FakeSlackApi {
         channel: &str,
         oldest: DateTime<Utc>,
         latest: DateTime<Utc>,
-    ) -> Result<Vec<Value>> {
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()> {
         self.history_calls
             .borrow_mut()
             .push((channel.to_owned(), oldest, latest));
+        if let Some(error) = self.history_errors.get(channel) {
+            return Err(SlackFailure::new("conversations.history", error).into());
+        }
         if let Some(path) = &self.corrupt_index {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -118,10 +147,28 @@ impl SlackApi for FakeSlackApi {
         for message in self.histories.get(channel).into_iter().flatten() {
             let sent = slack_timestamp(message_timestamp(message)?)?;
             if sent >= oldest && sent <= latest {
-                found.push(message.clone());
+                found.push((sent, message.clone()));
             }
         }
-        Ok(found)
+        found.sort_by(|(left, _), (right, _)| right.cmp(left));
+        let PageSize(size) = self.history_page;
+        if size == 0 {
+            bail!("a page of Slack's history holds at least one message");
+        }
+        if found.is_empty() {
+            // Slack answers a range with no messages with one empty page.
+            self.history_pages.set(self.history_pages.get() + 1);
+            let _ = page(Vec::new())?;
+            return Ok(());
+        }
+        for chunk in found.chunks(size) {
+            self.history_pages.set(self.history_pages.get() + 1);
+            let messages = chunk.iter().map(|(_, message)| message.clone()).collect();
+            if page(messages)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {
@@ -138,7 +185,7 @@ impl SlackApi for FakeSlackApi {
     fn channel_info(&self, channel: &str) -> Result<Value> {
         self.channel_calls.borrow_mut().push(channel.to_owned());
         if let Some(error) = self.channel_errors.get(channel) {
-            bail!("slack conversations.info: {error:?}");
+            return Err(SlackFailure::new("conversations.info", error).into());
         }
         Ok(self
             .channels
@@ -150,16 +197,21 @@ impl SlackApi for FakeSlackApi {
     fn user_info(&self, user: &str) -> Result<Option<Value>> {
         self.user_calls.borrow_mut().push(user.to_owned());
         if let Some(error) = self.user_errors.get(user) {
-            bail!("slack users.info: {error:?}");
+            return Err(SlackFailure::new("users.info", error).into());
         }
         Ok(self.users.get(user).cloned().flatten())
     }
 
-    fn list_conversations(&self, _types: &str, exclude_archived: bool) -> Result<Vec<Value>> {
-        self.list_calls.set(self.list_calls.get() + 1);
+    fn list_conversations(&self, types: &str, exclude_archived: bool) -> Result<Vec<Value>> {
+        self.list_types.borrow_mut().push(types.to_owned());
+        if let Some(error) = &self.list_error {
+            return Err(SlackFailure::new("conversations.list", error).into());
+        }
+        let wanted: Vec<&str> = types.split(',').collect();
         Ok(self
             .conversations
             .iter()
+            .filter(|conversation| wanted.contains(&conversation_type(conversation)))
             .filter(|conversation| !(exclude_archived && flag(conversation, "is_archived")))
             .cloned()
             .collect())
@@ -174,6 +226,20 @@ pub(super) fn thread<S: AsRef<str>>(parent: &str, replies: &[S]) -> Vec<Value> {
         messages.push(json!({"ts": reply.as_ref(), "thread_ts": parent, "text": "reply"}));
     }
     messages
+}
+
+/// Which `conversations.list` type a conversation is, as Slack's `types` filter names them:
+/// Slack answers with a conversation only when the call asks for its type.
+fn conversation_type(conversation: &Value) -> &'static str {
+    if flag(conversation, "is_im") {
+        "im"
+    } else if flag(conversation, "is_mpim") {
+        "mpim"
+    } else if flag(conversation, "is_private") {
+        "private_channel"
+    } else {
+        "public_channel"
+    }
 }
 
 pub(super) fn scratch(label: &str) -> Result<std::path::PathBuf> {
@@ -192,8 +258,13 @@ pub(super) fn at(value: &str) -> Result<DateTime<Utc>> {
         .with_context(|| format!("parsing test timestamp {value}"))
 }
 
+/// `timestamp` as Slack writes a message's `ts`: seconds, and the microseconds after them.
 pub(super) fn slack_ts(timestamp: DateTime<Utc>) -> String {
-    format!("{}.000000", timestamp.timestamp())
+    format!(
+        "{}.{:06}",
+        timestamp.timestamp(),
+        timestamp.timestamp_subsec_micros()
+    )
 }
 
 pub(super) fn fetch_request(
@@ -277,5 +348,148 @@ pub(super) fn write_index(root: &Path, index: &ThreadIndex) -> Result<()> {
     let state = root.join("state");
     std::fs::create_dir_all(&state)?;
     std::fs::write(state.join(THREAD_INDEX_FILE), serde_json::to_string(index)?)?;
+    Ok(())
+}
+
+/// A Slack whose direct message, group direct message and private channel each carry `text`,
+/// sent at `sent`.
+pub(super) fn api_saying(text: &str, sent: &str) -> FakeSlackApi {
+    let said = |channel: &str| {
+        (
+            channel.to_owned(),
+            vec![json!({"ts": sent, "user": "U0ADA00001", "text": text})],
+        )
+    };
+    FakeSlackApi {
+        conversations: vec![
+            json!({"id": "C0PUBLIC01", "is_private": false, "is_member": true}),
+            json!({"id": "G0PRIVATE1", "is_private": true, "is_member": true}),
+            json!({"id": "D0DIRECT01", "is_im": true, "user": "U0ADA00001"}),
+            json!({"id": "G0GROUPDM1", "is_private": true, "is_mpim": true, "is_member": true}),
+        ],
+        channels: BTreeMap::from([
+            (
+                "C0PUBLIC01".to_owned(),
+                json!({"id": "C0PUBLIC01", "name": "general"}),
+            ),
+            (
+                "G0PRIVATE1".to_owned(),
+                json!({"id": "G0PRIVATE1", "name": "plans", "is_private": true}),
+            ),
+            (
+                "D0DIRECT01".to_owned(),
+                json!({"id": "D0DIRECT01", "is_im": true, "user": "U0ADA00001"}),
+            ),
+            (
+                "G0GROUPDM1".to_owned(),
+                json!({"id": "G0GROUPDM1", "name": "mpdm-ada--grace", "is_private": true, "is_mpim": true}),
+            ),
+        ]),
+        histories: BTreeMap::from([
+            said("C0PUBLIC01"),
+            said("G0PRIVATE1"),
+            said("D0DIRECT01"),
+            said("G0GROUPDM1"),
+        ]),
+        users: BTreeMap::from([(
+            "U0ADA00001".to_owned(),
+            Some(json!({"profile": {"display_name": "Ada Lovelace"}})),
+        )]),
+        ..Default::default()
+    }
+}
+
+/// A fetch of every conversation the person is in, with the net's lists `excluding` names.
+pub(super) fn fetch_request_excluding(
+    root: &Path,
+    end: DateTime<Utc>,
+    excluding: &Value,
+) -> Result<FetchRequest> {
+    let mut request = fetch_request(root, end, Vec::new(), Vec::new());
+    let config = request
+        .config
+        .as_object_mut()
+        .context("the fetch request's configuration is an object")?;
+    config.insert("direct_messages".to_owned(), json!(true));
+    config.insert("private_channels".to_owned(), json!("member"));
+    for (name, value) in excluding
+        .as_object()
+        .context("the exclusion lists are an object")?
+    {
+        config.insert(name.clone(), value.clone());
+    }
+    Ok(request)
+}
+
+/// Fetches every conversation the configuration reads, with the content net its lists make and
+/// nothing from the environment, as the fetch process builds it.
+pub(super) fn fetch_net(request: &FetchRequest, api: &FakeSlackApi) -> Result<Vec<Message>> {
+    let mut config = parse_config(&request.config)?;
+    config.net = ContentNet::build(&config.exclusions.net_lists(), &|_| Ok(None))?;
+    let (streams, _warnings) = discover_streams(api, &config, false)?;
+    let mut messages = Vec::new();
+    fetch_with_api(request, &config, &streams, api, &mut |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    Ok(messages)
+}
+
+pub(super) fn resolve_net(
+    config: &Value,
+    pointer: &str,
+    api: &FakeSlackApi,
+) -> Result<Vec<Message>> {
+    let request = ResolveRequest {
+        protocol: PROTOCOL_VERSION,
+        source: SourceRef {
+            id: "slack".to_owned(),
+            kind: "slack".to_owned(),
+            scheme: "slack".to_owned(),
+        },
+        config: config.clone(),
+        pointers: vec![pointer.to_owned()],
+        state_dir: std::env::temp_dir(),
+    };
+    let mut config = parse_config(&request.config)?;
+    config.net = ContentNet::build(&config.exclusions.net_lists(), &|_| Ok(None))?;
+    let mut messages = Vec::new();
+    resolve_with_api(&request, &config, api, &mut |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    Ok(messages)
+}
+
+pub(super) fn pointers(messages: &[Message]) -> Vec<String> {
+    let mut stored = records(messages)
+        .iter()
+        .map(|record| record.pointer.clone())
+        .collect::<Vec<_>>();
+    stored.sort();
+    stored
+}
+
+pub(super) fn assert_successful_window(messages: &[Message], stream: &str) -> Result<()> {
+    let ends = messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message, Message::StreamEnd { stream: ended, .. } if ended == stream
+            )
+        })
+        .collect::<Vec<_>>();
+    let [Message::StreamEnd {
+        status,
+        cursor,
+        error,
+        ..
+    }] = ends.as_slice()
+    else {
+        bail!("expected one stream end for {stream}: {messages:?}");
+    };
+    assert_eq!(*status, StreamStatus::Ok, "{messages:?}");
+    assert_eq!(cursor.as_deref(), Some("2026-10-25T18:00:00Z"));
+    assert!(error.is_none(), "{messages:?}");
     Ok(())
 }

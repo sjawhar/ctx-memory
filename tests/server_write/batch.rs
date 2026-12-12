@@ -1,8 +1,9 @@
 //! `/v1/records/put-batch`: records written together, checked against the tree with every one
 //! of them in it, and committed in one commit or not at all.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::fixtures::{good_record, put_body};
 use crate::support::{fetch_window, fixture_clone, git, remote_of, remove_fixture, Server};
@@ -13,6 +14,10 @@ const BATCH: &str = "/v1/records/put-batch";
 /// A good record under its own title that links `target`.
 fn linking(title: &str, target: &str) -> String {
     good_record().replace("Keep the echo cadence", title) + &format!("\nSee [[{target}]].\n")
+}
+
+fn sha256(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 fn batch_body(records: &[(&str, &str)], session: &str) -> Value {
@@ -86,6 +91,86 @@ fn a_pair_that_links_each_other_is_refused_one_at_a_time_and_lands_as_a_batch() 
         "{message}"
     );
     assert_eq!(author, "ada <ada@example.com>");
+    Ok(())
+}
+
+/// A new record lands in one batch with the page that links it, as the ingest skill tells a
+/// cycle to write it: the new record under `absent`, and the page, which exists already, under
+/// the hash of the text it was read as, now linking the new record. The batch is one commit, and
+/// `ctx sweep` reports no orphan for the new record, while a record written alone, which no page
+/// links, is one.
+#[test]
+fn a_new_record_and_its_linking_page_land_as_one_commit_with_no_orphan() -> Result<()> {
+    let tree = fixture_clone("write-batch-with-its-linking-page")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let parent = good_record().replace("Keep the echo cadence", "The page that links it");
+    let parent_linking = linking("The page that links it", "decisions/batch-child");
+    let child = good_record().replace("Keep the echo cadence", "A new record a page links");
+    let lone = good_record().replace("Keep the echo cadence", "A record no page links");
+    let server = Server::start(&tree, &[])?;
+    let parent_put = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body("decisions/batch-parent.md", &parent, "session-parent"),
+    )?;
+    let lone_put = server.post_as(
+        "ada@example.com",
+        "/v1/records/put",
+        &put_body("decisions/batch-lone.md", &lone, "session-lone"),
+    )?;
+    let before = git(&bare, &["rev-parse", "main"])?;
+    let together = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &json!({
+            "records": [
+                {"path": "decisions/batch-child.md", "content": child, "expect_sha256": "absent"},
+                {
+                    "path": "decisions/batch-parent.md",
+                    "content": parent_linking,
+                    "expect_sha256": sha256(&parent),
+                },
+            ],
+            "session": "session-linked",
+        }),
+    )?;
+    let swept = server.command(&["--json", "sweep"])?;
+    drop(server);
+    let head = git(&bare, &["rev-parse", "main"])?;
+    let below_head = git(&bare, &["rev-parse", "main~1"])?;
+    let changed = git(&bare, &["show", "--name-only", "--format=", "main"])?;
+    remove_fixture(&tree)?;
+
+    assert_eq!(parent_put.status, 200, "the page: {}", parent_put.body);
+    assert_eq!(lone_put.status, 200, "the lone record: {}", lone_put.body);
+    assert_eq!(together.status, 200, "unexpected body: {}", together.body);
+    assert_eq!(together.text("commit")?, head);
+    assert_eq!(
+        below_head, before,
+        "the batch is not one commit on top of main"
+    );
+    assert_eq!(
+        changed.lines().collect::<Vec<_>>(),
+        vec!["decisions/batch-child.md", "decisions/batch-parent.md"]
+    );
+    let envelope: Value = serde_json::from_str(swept.text("stdout")?)
+        .with_context(|| format!("decoding sweep: {}", swept.body))?;
+    let orphans: Vec<&str> = envelope
+        .pointer("/data/orphans")
+        .and_then(Value::as_array)
+        .with_context(|| format!("sweep lists no orphans: {envelope}"))?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        orphans.contains(&"decisions/batch-lone.md"),
+        "the record written alone is not an orphan, so the check cannot fail: {orphans:?}"
+    );
+    assert!(
+        !orphans.contains(&"decisions/batch-child.md"),
+        "the record written with the page that links it is an orphan: {orphans:?}"
+    );
     Ok(())
 }
 
@@ -199,4 +284,58 @@ fn a_batch_that_cannot_be_written_as_named_is_refused_before_the_tree_is_touched
     assert_eq!(head, start, "a refused batch moved main");
     assert_eq!(status, "", "a refused batch left files behind: {status}");
     Ok(())
+}
+
+#[test]
+fn a_mixed_batch_reports_which_record_contents_actually_changed() -> Result<()> {
+    let tree = fixture_clone("write-batch-change-evidence")?;
+    fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let first = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch_body(&[("decisions/same.md", &good_record())], "seed"),
+    )?;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let changed = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch_body(
+            &[
+                ("decisions/same.md", &good_record()),
+                ("decisions/new.md", &good_record()),
+            ],
+            "mixed",
+        ),
+    )?;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert_eq!(
+        changed.body.get("changes"),
+        Some(&json!([
+            {"path":"decisions/same.md","changed":false},
+            {"path":"decisions/new.md","changed":true}
+        ]))
+    );
+    let again = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch_body(
+            &[
+                ("decisions/same.md", &good_record()),
+                ("decisions/new.md", &good_record()),
+            ],
+            "unchanged",
+        ),
+    )?;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.text("commit")?, changed.text("commit")?);
+    assert_eq!(
+        again.body.get("changes"),
+        Some(&json!([
+            {"path":"decisions/same.md","changed":false},
+            {"path":"decisions/new.md","changed":false}
+        ]))
+    );
+    drop(server);
+    remove_fixture(&tree)
 }

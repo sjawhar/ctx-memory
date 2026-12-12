@@ -7,6 +7,7 @@ mod support;
 mod batch;
 mod clone_and_follow;
 mod fixtures;
+mod guard;
 mod lease_and_shutdown;
 mod logging;
 mod remote_failure;

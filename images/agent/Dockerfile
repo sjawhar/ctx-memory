@@ -2,8 +2,8 @@
 #
 # The ingest cycle image: the `ctx` binary, the ingest runner and the two skills of one ctx-memory
 # release, and the Oh My Pi (omp) release that runner/omp.lock pins. Its entrypoint is the
-# release's runner/run-cycle.sh, which runs one cycle: a headless omp session that turns the
-# pending windows into records through the ctx server. The image meets the contract of
+# release's runner/run-cycle.sh, which turns pending windows or threads into records through the
+# ctx server. It also carries the copied-tree trial tools. The image meets the contract of
 # docs/deployment.md, "The ingest cycle".
 #
 # It carries no model provider. The deployment mounts its own provider file and names it, and the
@@ -44,9 +44,16 @@ RUN apt-get update \
 # /out holds what the final stage copies, laid out as it lands: bin/ goes to /usr/local/bin and
 # opt/ to /opt/ctx-memory. Each archive's digest is checked before anything in it is extracted; the
 # `ctx` archive holds that one file. Of the share archive only the files the image contract names
-# are installed: the two skills, run-cycle.sh, policy.yml and ctx-record.ts. runner/omp.lock is
-# read below and not installed, and runner/models.example.yml is not installed, because the
-# provider file is the deployment's own.
+# are installed: the two skills, the cycle script, policy.yml and ctx-record.ts, and, from a release
+# whose runner has a library, the trial scripts and that library (each file run-cycle.sh's
+# RUNNER_LIBRARY names, from runner/lib to the directory lib beside run-cycle.sh, where it sources
+# them). A runner has a library when that line names files, when the archive holds runner/lib, or
+# when run-cycle.sh mentions RUNNER_LIBRARY at all; then a line the parse cannot read, and a file
+# the list names that the archive lacks, each fail the build. A release from before the library has
+# none of the three and ships neither, and a pull request's build installs the latest release,
+# which can be one of those.
+# runner/omp.lock is read below and not installed, and runner/models.example.yml is not installed,
+# because the provider file is the deployment's own.
 RUN set -eu; \
     case "$CTX_VERSION" in "" | *[!0-9A-Za-z.-]*) echo "CTX_VERSION must be a release version such as 0.2.9: '$CTX_VERSION'" >&2; exit 1 ;; esac; \
     for sum in "$CTX_SHA256" "$CTX_SHARE_SHA256"; do \
@@ -63,7 +70,14 @@ RUN set -eu; \
     tar -xzf /tmp/share.tar.gz -C /tmp/share --no-same-owner; \
     rm /tmp/ctx.tar.gz /tmp/share.tar.gz; \
     chmod 0755 /out/bin/ctx; \
-    install -m 0755 /tmp/share/runner/run-cycle.sh /out/bin/run-cycle.sh; \
+    install -m 0755 /tmp/share/runner/run-cycle.sh /out/bin/; \
+    library="$(sed -n 's/^RUNNER_LIBRARY="\(.*\)"$/\1/p' /tmp/share/runner/run-cycle.sh)"; \
+    if [ -n "$library" ] || [ -e /tmp/share/runner/lib ] || grep -q RUNNER_LIBRARY /tmp/share/runner/run-cycle.sh; then \
+        test -n "$library" || { echo "run-cycle.sh has a library, but no line RUNNER_LIBRARY=\"<files>\" names it" >&2; exit 1; }; \
+        install -d -m 0755 /out/bin/lib; \
+        install -m 0755 /tmp/share/runner/thread-report.sh /tmp/share/runner/thread-trial.sh /out/bin/; \
+        for file in $library; do install -m 0644 "/tmp/share/runner/lib/$file" /out/bin/lib/; done; \
+    fi; \
     install -m 0644 /tmp/share/runner/policy.yml /tmp/share/runner/ctx-record.ts /out/opt/; \
     cp -R /tmp/share/skills /out/opt/skills; \
     find /out/opt/skills -type d -exec chmod 0755 {} +; \
@@ -100,16 +114,16 @@ LABEL org.opencontainers.image.source=https://github.com/sjawhar/ctx-memory \
 # is util-linux's, and timeout and tail are coreutils'; all three are in the base image already.
 # ctx-agent has a fixed uid and gid, 10001, so a deployment can grant it read access to the share.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates jq \
+    && apt-get install -y --no-install-recommends ca-certificates git jq \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 ctx-agent \
     && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/ctx-agent \
         --shell /usr/sbin/nologin ctx-agent
-# ctx, omp and run-cycle.sh to /usr/local/bin, and the policy, the record tools and the skills to
-# /opt/ctx-memory, all root's and closed to writes. omp loads ctx-record.ts, the session's only
-# writes, with --trusted-extension. That flag stops extension discovery and nothing more: omp still
-# discovers custom tools, plugin tools and MCP servers under HOME and its working directory when
-# it starts. Those are closed below, by making every place they are read from root's.
+# ctx, omp, run-cycle.sh and its library (lib/) to /usr/local/bin, and the policy, the record tools
+# and the skills to /opt/ctx-memory, all root's and closed to writes. omp loads ctx-record.ts, the
+# session's only writes, with --trusted-extension. That flag stops extension discovery and nothing
+# more: omp still discovers custom tools, plugin tools and MCP servers under HOME and its working
+# directory when it starts. Those are closed below, by making every place they are read from root's.
 COPY --from=release /out/bin/ /usr/local/bin/
 COPY --from=release /out/opt/ /opt/ctx-memory/
 # HOME is where omp reads its settings (<HOME>/.omp/agent/config.yml), its model provider

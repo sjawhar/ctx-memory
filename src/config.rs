@@ -407,6 +407,13 @@ impl StateDir {
         self.root.join("fetch.lock")
     }
 
+    /// This machine's working copy of the fetch index ([`crate::fetch_index`]), which a fetch
+    /// copies from the share when it starts.
+    #[must_use]
+    pub fn fetch_index(&self) -> PathBuf {
+        self.root.join("fetch-index.sqlite3")
+    }
+
     /// The records live resolution obtained on this machine, which a rebuild replays.
     #[must_use]
     pub fn resolved(&self) -> PathBuf {
@@ -485,6 +492,12 @@ impl DataDir {
     #[must_use]
     pub fn marker_page(&self) -> PathBuf {
         self.root.join("marker-page.json")
+    }
+
+    /// The fetch index a fetch keeps between runs ([`crate::fetch_index`]).
+    #[must_use]
+    pub fn fetch_index(&self) -> PathBuf {
+        self.root.join("fetch-index").join("index.sqlite3")
     }
 
     /// The directory holding cached embedding vectors, one file per content hash (C1).
@@ -668,6 +681,10 @@ mod tests {
             PathBuf::from("/var/state/ctx/example/fetch.lock")
         );
         assert_eq!(
+            state.fetch_index(),
+            PathBuf::from("/var/state/ctx/example/fetch-index.sqlite3")
+        );
+        assert_eq!(
             state.source_state("source"),
             PathBuf::from("/var/state/ctx/example/sources/source")
         );
@@ -688,6 +705,10 @@ mod tests {
         assert_eq!(
             data.marker_page(),
             PathBuf::from("/mnt/share/memory/marker-page.json")
+        );
+        assert_eq!(
+            data.fetch_index(),
+            PathBuf::from("/mnt/share/memory/fetch-index/index.sqlite3")
         );
         assert_eq!(
             data.source_state("slack"),

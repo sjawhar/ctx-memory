@@ -27,6 +27,19 @@ fn with_and_without_the_list() -> [(Value, bool); 2] {
     ]
 }
 
+/// The eligibility rule's key is the source's own, so a tree that sets it loads; the rule
+/// itself reads the value ([`crate::eligibility`]).
+#[test]
+fn the_notification_rule_key_parses() {
+    for rule in ["all", "eligible-only"] {
+        assert!(
+            parse_config(&json!({"github_notification_rule": rule})).is_ok(),
+            "{rule}"
+        );
+    }
+    assert!(parse_config(&json!({"github_notification_rule": "some"})).is_err());
+}
+
 /// Mail from an excluded list is never a record on the history path, where no Gmail query
 /// applies, and the cursor moves past it as it moves past a promotion. Control: without the list
 /// configured, the same history stores both messages.

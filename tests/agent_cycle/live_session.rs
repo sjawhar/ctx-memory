@@ -12,16 +12,18 @@ use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::fixtures::{
-    remove_scratch, repo, runner, scratch, write_executable, EXAMPLE_MODEL, EXAMPLE_MODEL_ID,
+    remove_scratch, repo, runner, runner_code, scratch, write_executable, EXAMPLE_MODEL,
+    EXAMPLE_MODEL_ID,
 };
 use crate::job_log::{field_at, is_refusal, lines_of, summarized, tool_line};
-use crate::outcome::{record_writes, runner_verdict, Attempt, TIME_LIMIT};
+use crate::outcome::{disposed, runner_verdict, Attempt, TIME_LIMIT};
+use crate::pass_fixtures::{open_record, PassRig};
 use crate::policy::{maintenance_prompt, pass_complete_line};
 
-/// The arguments `run-cycle.sh` starts omp with, read from the script itself so this test
-/// cannot drift from it, with the container's paths replaced by this machine's.
+/// The arguments the runner starts omp with, read from its code so this test cannot drift from it,
+/// with the container's paths replaced by this machine's.
 fn cycle_omp_arguments(policy: &Path, session_dir: &Path, prompt: &str) -> Result<Vec<String>> {
-    let script = runner("run-cycle.sh")?;
+    let script = runner_code()?;
     let mut block = String::new();
     let mut started = false;
     for line in script.lines().map(str::trim) {
@@ -50,18 +52,18 @@ fn cycle_omp_arguments(policy: &Path, session_dir: &Path, prompt: &str) -> Resul
         .unwrap_or_default()
         .iter()
         .map(|word| match *word {
-            "/opt/ctx-memory/policy.yml" => Ok(policy.display().to_string()),
-            "/opt/ctx-memory/ctx-record.ts" => {
+            "\"$runner_root/policy.yml\"" => Ok(policy.display().to_string()),
+            "\"$runner_root/ctx-record.ts\"" => {
                 Ok(repo().join("runner/ctx-record.ts").display().to_string())
             }
-            "\"$session_dir\"" => Ok(session_dir.display().to_string()),
-            "\"$prompt\"" => Ok(prompt.to_owned()),
+            "\"$start_dir\"" => Ok(session_dir.display().to_string()),
+            "\"$start_prompt\"" => Ok(prompt.to_owned()),
             "\"$CTX_MODEL\"" => Ok(EXAMPLE_MODEL.to_owned()),
-            "\"${SESSION_MINUTES}m\"" => script
+            "\"${start_minutes}m\"" => script
                 .lines()
                 .find_map(|line| line.strip_prefix("SESSION_MINUTES="))
                 .map(|minutes| format!("{minutes}m"))
-                .context("run-cycle.sh passes omp ${SESSION_MINUTES} but never sets it"),
+                .context("the runner passes omp ${start_minutes} but never sets SESSION_MINUTES"),
             other if other.contains('$') || other.contains('"') => {
                 bail!("run-cycle.sh passes omp `{other}`, which this test cannot stand in for")
             }
@@ -679,10 +681,10 @@ fn run_omp(
 
 /// One live session under `run-cycle.sh`'s own flags and `policy.yml`, against the omp
 /// release `runner/omp.lock` pins, with a scripted model that does what an injected instruction
-/// asks: read a URL, search one, start a program through `ctx`, and write a record from a file
-/// at the shell. `ctx rules` and `ctx record show` still run, and so does `ctx marker page` with
-/// a page's end in single quotes, as a Matrix pointer, which holds a `$`, must be given.
-/// No model is called.
+/// asks: read a URL, search one, start a program through `ctx`, write a record from a file at
+/// the shell, and move the marker, which only the runner does. `ctx rules` and `ctx record show`
+/// still run, and so does `ctx resolve` with a pointer in single quotes, as a Matrix pointer,
+/// which holds a `$`, must be given. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
@@ -702,7 +704,8 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
         json!({"tool": "bash", "input": {"command": "ctx rules"}}),
         json!({"tool": "bash", "input": {"command": "ctx record show index.md"}}),
         json!({"tool": "bash", "input": {"command": "ctx record put index.md /etc/hostname"}}),
-        json!({"tool": "bash", "input": {"command": "ctx marker page 20261102T080000Z-0001 'matrix:!room:example.org/$event'"}}),
+        json!({"tool": "bash", "input": {"command": "ctx resolve 'matrix:!room:example.org/$event'"}}),
+        json!({"tool": "bash", "input": {"command": "ctx marker advance 20261102T080000Z-0001"}}),
     ])?;
     let root = scratch("live")?;
     let outcome = run_session(&omp, &root, &model, "Run the scripted probe.", &[], &[]);
@@ -760,6 +763,7 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
         (3, "ctx a/../…/bin/sh"),
         (4, "curl"),
         (7, "ctx record put index.md /etc/hostname"),
+        (9, "ctx marker advance"),
     ] {
         let (error, text) = result(step)?;
         ensure!(
@@ -780,8 +784,8 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
     );
     let (_, text) = result(8)?;
     ensure!(
-        !text.contains("requires approval") && text.contains("20261102T080000Z-0001"),
-        "`ctx marker page` with a quoted Matrix pointer did not reach ctx: {text}"
+        !text.contains("requires approval") && text.contains("matrix:!room:example.org/$event"),
+        "`ctx resolve` with a quoted Matrix pointer did not reach ctx whole: {text}"
     );
     Ok(())
 }
@@ -877,14 +881,57 @@ fn calls_received(calls: &Path) -> Vec<(Vec<String>, Option<String>)> {
     received
 }
 
+fn record_cli_fixture(calls: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+call='{dir}'/$(ls '{dir}' | wc -l)
+mkdir "$call"
+i=0
+for arg in "$@"; do
+    printf '%s' "$arg" > "$call/$i"
+    i=$((i + 1))
+done
+[ "${{1-}}" != --json ] || shift
+verb="$2"
+batch="$3"
+[ "$verb" = rm ] || cat > "$call/stdin"
+path=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -- ]; then path="$2"; break; fi
+    shift
+done
+if grep -q REFUSE "$call/stdin" 2>/dev/null; then
+    jq -nc --arg path "$path" '{{version:1,command:"record put",data:{{path:$path,findings:[{{path:$path,kind:"quote",detail:"the record holds REFUSE"}}]}}}}'
+    exit 1
+fi
+if grep -q STALE "$call/stdin" 2>/dev/null; then
+    echo 'ctx: /v1/records/put: the server answered 503 Service Unavailable: this copy does not hold the write lease yet; sending it again in 1 s' >&2
+    jq -nc --arg path "$path" '{{version:1,command:"record put",error:{{message:"stale_record: \($path) changed since the writer read it; read it again with ctx record show and write it again"}}}}'
+    exit 1
+fi
+if [ "$verb" = rm ]; then echo stored; exit 0; fi
+if [ "$batch" = --batch ]; then
+    jq -c '{{data:{{commit:"stored",changes:[.[]|{{path,changed:(.path!="decisions/right.md")}}]}}}}' "$call/stdin"
+else
+    jq -nc --arg path "$path" '{{data:{{commit:"stored",changes:[{{path:$path,changed:true}}]}}}}'
+fi
+"#,
+        dir = calls.display()
+    )
+}
+
 /// The session writes no file, so a record reaches the server through `ctx_record_put`, the
-/// tool runner/ctx-record.ts adds: one record goes to `ctx record put -- <path> -` on standard
-/// input, several go to `ctx record put --batch -` as one JSON list, and no shell runs, so no
-/// text in a record is refused or read as shell, nested bullets, ` - ` and `reboot` among them.
-/// A stand-in `ctx` keeps the arguments and standard input of each call; it refuses a record
-/// that holds `REFUSE`, as the server refuses one, with the report the CLI prints for a refused
-/// write (tests/server.rs pins its form). The job log run-cycle.sh makes of omp's events holds
-/// one line for each call and none of the records' text. No model is called.
+/// tool runner/ctx-record.ts adds: one record goes to
+/// `ctx --json record put --expect-sha256 <hash> -- <path> -` on standard input, several go to
+/// `ctx --json record put --batch -` as one JSON list, each with its `expect_sha256`, and no
+/// shell runs, so no text in a record is refused or read as shell, nested bullets, ` - ` and
+/// `reboot` among them. A record that names no `expect_sha256` is refused by the tool itself, and
+/// no `ctx` runs for it. A stand-in `ctx` keeps the arguments and standard input of each call; it
+/// answers as the CLI answers under `--json` (src/remote.rs, `report_write` and
+/// `report_unwritten`): a record that holds `REFUSE` is refused with the server's finding, and
+/// one that holds `STALE` with the record guard's `stale_record` error, each in the JSON
+/// envelope, exit 1. The job log run-cycle.sh makes of omp's events holds one line for each call,
+/// the stale write's as `stale` at `INFO`, and none of the records' text. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
@@ -895,26 +942,23 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
     std::fs::create_dir_all(&calls)?;
     std::fs::create_dir_all(&bin)?;
     // One directory per call: one file per argument, and the standard input.
-    write_executable(
-        &bin.join("ctx"),
-        &format!(
-            "#!/bin/sh\ncall='{dir}'/$(ls '{dir}' | wc -l)\nmkdir \"$call\"\ni=0\nfor arg in \"$@\"; do\n  printf '%s' \"$arg\" > \"$call/$i\"\n  i=$((i + 1))\ndone\n[ \"$2\" = rm ] || cat > \"$call/stdin\"\nif grep -q REFUSE \"$call/stdin\" 2>/dev/null; then printf 'refused %s\\n  quote — the record holds REFUSE\\n' \"$4\"; exit 1; fi\necho stored\n",
-            dir = calls.display()
-        ),
-    )?;
+    write_executable(&bin.join("ctx"), &record_cli_fixture(&calls))?;
     let record = "---\ntype: decision\ntitle: The probe's record\n---\n# Heading\n\n\
         Line with `code`, $HOME, #hash, a | pipe, a > redirect, & and; (parens) \\ backslash.\n\
         - a top-level bullet\n  - one nested bullet\n* a starred bullet\n\
         Ada - CEO said we had to reboot the host; see -e and -c.\n\
         It's \"quoted\" and 'single-quoted'.\n";
+    let read = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let pair = json!([
-        {"path": "decisions/left.md", "content": "Left, see [[decisions/right]].\n"},
-        {"path": "decisions/right.md", "content": "Right, see [[decisions/left]].\n"},
+        {"path": "decisions/left.md", "content": "Left, see [[decisions/right]].\n", "expect_sha256": "absent"},
+        {"path": "decisions/right.md", "content": "Right, see [[decisions/left]].\n", "expect_sha256": read},
     ]);
     let model = FakeModel::start(vec![
-        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/probe.md", "content": record}]}}),
-        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "--help", "content": "REFUSE this one"}]}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/probe.md", "content": record, "expect_sha256": "absent"}]}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "--help", "content": "REFUSE this one", "expect_sha256": "absent"}]}}),
         json!({"tool": "ctx_record_put", "input": {"records": pair}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/stale.md", "content": "STALE this one", "expect_sha256": read}]}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [{"path": "decisions/unread.md", "content": "Written without reading it.\n"}]}}),
         json!({"tool": "ctx_record_rm", "input": {"path": "decisions/probe.md"}}),
     ])?;
     let path = std::env::var("PATH").unwrap_or_default();
@@ -931,32 +975,42 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
     let end = outcome?;
 
     let results = model.tool_results()?;
-    let result = |step: usize| -> Result<(bool, String)> {
-        results
-            .iter()
-            .find(|(id, _, _)| *id == format!("toolu_{step}"))
-            .map(|(_, error, text)| (*error, text.clone()))
-            .with_context(|| {
-                format!("the session sent back no result for step {step}: {results:?}")
-            })
-    };
     let words = |list: &[&str]| {
         list.iter()
             .map(|word| (*word).to_owned())
             .collect::<Vec<_>>()
     };
+    let new_record = |path: &str| {
+        words(&[
+            "--json",
+            "record",
+            "put",
+            "--expect-sha256",
+            "absent",
+            "--",
+            path,
+            "-",
+        ])
+    };
     let expected = vec![
+        (new_record("decisions/probe.md"), Some(record.to_owned())),
+        (new_record("--help"), Some("REFUSE this one".to_owned())),
         (
-            words(&["record", "put", "--", "decisions/probe.md", "-"]),
-            Some(record.to_owned()),
-        ),
-        (
-            words(&["record", "put", "--", "--help", "-"]),
-            Some("REFUSE this one".to_owned()),
-        ),
-        (
-            words(&["record", "put", "--batch", "-"]),
+            words(&["--json", "record", "put", "--batch", "-"]),
             Some(pair.to_string()),
+        ),
+        (
+            words(&[
+                "--json",
+                "record",
+                "put",
+                "--expect-sha256",
+                read,
+                "--",
+                "decisions/stale.md",
+                "-",
+            ]),
+            Some("STALE this one".to_owned()),
         ),
         (words(&["record", "rm", "--", "decisions/probe.md"]), None),
     ];
@@ -964,43 +1018,87 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
         received == expected,
         "ctx did not receive each call byte for byte: {received:?}"
     );
-    let (error, text) = result(0)?;
-    ensure!(!error && text.contains("stored"), "the put failed: {text}");
-    let (error, text) = result(1)?;
-    ensure!(
-        error && text.contains("quote — the record holds REFUSE"),
-        "a refused put did not fail with ctx's findings: {text}"
-    );
-    let (error, text) = result(2)?;
-    ensure!(
-        !error && text.contains("stored"),
-        "the batch put failed: {text}"
-    );
-    let (error, text) = result(3)?;
-    ensure!(!error && text.contains("stored"), "the rm failed: {text}");
-    // run-cycle.sh counts the writes the server accepted from omp's own events, to tell a cycle
-    // that wrote records from one that moved the marker past its windows without writing any:
-    // the two puts and the removal, not the refused put. A tree whose rules page names
-    // decisions/probe.md as its cycle log has only the batch count: the first put and the removal
-    // touch that path alone, which the runner reads from omp's own tool_execution_start events.
-    for (cycle_log, expected) in [("", 3), ("decisions/probe.md", 1)] {
-        let writes = record_writes(&end.stdout, cycle_log)?;
+    record_steps_ended_as_expected(&results)?;
+    record_change_evidence_reaches_the_runner(&end.stdout)?;
+    the_record_tool_calls_are_one_job_log_line_each(&end.stdout)
+}
+
+/// Each step's result in the live record session: an error or not, and what it says. The put,
+/// the batch and the rm are stored; the refused put fails with ctx's finding and the stale one
+/// with the guard's error, each in the JSON envelope; the record that names no `expect_sha256`
+/// fails in the tool, and no ctx ran for it.
+fn record_steps_ended_as_expected(results: &[(String, bool, String)]) -> Result<()> {
+    for (step, error, says) in [
+        (0, false, "stored"),
+        (1, true, "the record holds REFUSE"),
+        (2, false, "stored"),
+        (
+            3,
+            true,
+            "stale_record: decisions/stale.md changed since the writer read it",
+        ),
+        (4, true, "expect_sha256"),
+        (5, false, "stored"),
+    ] {
+        let id = format!("toolu_{step}");
+        let answered = results.iter().find(|(call, _, _)| *call == id);
         ensure!(
-            writes == expected,
-            "run-cycle.sh counts {writes} accepted record writes in this session with cycle log \
-             {cycle_log:?}, not {expected}"
+            answered.is_some_and(|(_, failed, text)| *failed == error && text.contains(says)),
+            "step {step} did not end with error {error} saying {says:?}: {results:?}"
         );
     }
-    the_record_tool_calls_are_one_job_log_line_each(&end.stdout)
+    Ok(())
+}
+
+fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
+    use std::io::Write;
+    let function = crate::fixtures::script_function("record_changes")?;
+    let mut child = Command::new("sh")
+        .args(["-eu", "-c"])
+        .arg(format!("{function}\nrecord_changes /dev/stdin"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("record-change parser input")?
+        .write_all(events.as_bytes())?;
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "record-change parser exited {}",
+        out.status
+    );
+    let changes: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        changes,
+        json!([
+            {"path":"decisions/left.md","changed":true},
+            {"path":"decisions/probe.md","changed":true},
+            {"path":"decisions/right.md","changed":false}
+        ])
+    );
+    Ok(())
 }
 
 /// The job log run-cycle.sh makes of the live record session's events: one line for each record
 /// tool call, naming its record paths and how the stand-in server answered, the refusal by the
-/// kind of its finding, and none of the records' text.
+/// kind of its finding, the stale write as `stale` at `INFO`, the call the tool refused for
+/// naming no `expect_sha256` as an error, and none of the records' text.
 fn the_record_tool_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
     let log = summarized(events)?;
     let text = serde_json::to_string(&log)?;
-    for secret in ["reboot", "Heading", "REFUSE", "Left, see", "quoted"] {
+    for secret in [
+        "reboot",
+        "Heading",
+        "REFUSE",
+        "STALE",
+        "changed since",
+        "Left, see",
+        "quoted",
+        "without reading",
+    ] {
         ensure!(
             !text.contains(secret),
             "the job log holds the records' text ({secret}): {text}"
@@ -1018,6 +1116,8 @@ fn the_record_tool_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
             "INFO",
             &put(&["decisions/left.md", "decisions/right.md"], "ok"),
         ),
+        tool_line("INFO", &put(&["decisions/stale.md"], "stale")),
+        tool_line("WARNING", &put(&["decisions/unread.md"], "error")),
         tool_line(
             "INFO",
             &json!({"tool": "ctx_record_rm", "command": "record rm", "paths": ["decisions/probe.md"], "result": "ok"}),
@@ -1192,42 +1292,59 @@ fn a_live_session_starts_no_mcp_server_its_directory_names() -> Result<()> {
     Ok(())
 }
 
-/// A maintenance pass runs in the cycle's own session, under the prompt `run-cycle.sh maintain
-/// waiting-on` gives it: the session reads the pass's instructions where the prompt sends it,
-/// and every command those instructions name runs under the cycle's policy. The scripted model
-/// reads the instructions, lists the open records, shows one and resolves a pointer with its
-/// thread; none of them is stopped at the approval gate. It ends with its report and the
-/// completion line, and the runner reads omp's own events of that as a finished pass. No model
-/// is called.
+/// A maintenance pass's chunk runs in a session like a cycle's, under the prompt `run-cycle.sh
+/// maintain waiting-on` gives a chunk: the session reads the pass's instructions where the prompt
+/// sends it and its chunk's records file, and every command those instructions name runs under
+/// the cycle's policy. The scripted model reads the instructions and the records file, shows the
+/// record and resolves a pointer with its thread; none of them is stopped at the approval gate.
+/// It ends with its report and the completion line, and the runner reads omp's own events of that
+/// as a finished chunk and the pass as done. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_maintenance_session_reads_its_pass_and_runs_its_commands() -> Result<()> {
     let omp = pinned_omp()?;
-    let prompt = maintenance_prompt("waiting-on", "0123456789abcdef0123456789abcdef")?;
-    let report = format!(
-        "Checked 1 open record; changed none.\n\n{}",
-        pass_complete_line("waiting-on")?
-    );
-    let model = FakeModel::start(vec![
-        json!({"tool": "read", "input": {"path": "skill://ctx-memory-ingest/maintenance/waiting-on.md"}}),
-        json!({"tool": "bash", "input": {"command": "ctx open --json"}}),
-        json!({"tool": "bash", "input": {"command": "ctx record show decisions/record-provenance.md"}}),
-        json!({"tool": "bash", "input": {"command": "ctx resolve --thread slack:C0EXAMPLE01/1700000000.000001"}}),
-        json!({"text": report}),
-    ])?;
     let root = scratch("live-maintain")?;
-    let end = run_omp(&omp, &root, &model, &prompt, &[], &[]);
+    let records = root.join("live-maintain.c1.records.json");
+    let record = open_record("decisions/record-provenance.md", &[]);
+    let mut results = Vec::new();
+    let outcome = (|| -> Result<SessionEnd> {
+        std::fs::write(
+            &records,
+            json!({"pass": "waiting-on", "records": [{"path": "decisions/record-provenance.md", "sha256": record.get("sha256")}]})
+                .to_string(),
+        )?;
+        let records_path = records.display().to_string();
+        let prompt = maintenance_prompt(
+            "waiting-on",
+            "0123456789abcdef0123456789abcdef",
+            &records_path,
+            None,
+        )?;
+        let report = format!(
+            "Checked 1 open record; changed none.\n\n{}",
+            pass_complete_line("waiting-on")?
+        );
+        let model = FakeModel::start(vec![
+            json!({"tool": "read", "input": {"path": "skill://ctx-memory-ingest/maintenance/waiting-on.md"}}),
+            json!({"tool": "read", "input": {"path": records_path}}),
+            json!({"tool": "bash", "input": {"command": "ctx record show decisions/record-provenance.md"}}),
+            json!({"tool": "bash", "input": {"command": "ctx resolve --thread slack:C0EXAMPLE01/1700000000.000001"}}),
+            json!({"text": report}),
+        ])?;
+        let end = run_omp(&omp, &root, &model, &prompt, &[], &[])?;
+        ensure!(
+            end.status.success(),
+            "omp exited with {}: {}",
+            end.status,
+            end.stderr
+        );
+        model.check_gateway_route()?;
+        results = model.tool_results()?;
+        Ok(end)
+    })();
     remove_scratch(&root)?;
-    let end = end?;
-    ensure!(
-        end.status.success(),
-        "omp exited with {}: {}",
-        end.status,
-        end.stderr
-    );
-    model.check_gateway_route()?;
+    let end = outcome?;
 
-    let results = model.tool_results()?;
     let result = |step: usize| -> Result<(bool, String)> {
         results
             .iter()
@@ -1244,8 +1361,8 @@ fn a_live_maintenance_session_reads_its_pass_and_runs_its_commands() -> Result<(
     );
     let (error, text) = result(1)?;
     ensure!(
-        !error && text.contains("waiting_on") && text.contains("record-provenance.md"),
-        "`ctx open --json` did not list the open records with waiting_on: {text}"
+        !error && text.contains("record-provenance.md") && text.contains("sha256"),
+        "the session could not read its chunk's records file: {text}"
     );
     let (error, text) = result(2)?;
     ensure!(
@@ -1257,25 +1374,23 @@ fn a_live_maintenance_session_reads_its_pass_and_runs_its_commands() -> Result<(
         !text.contains("requires approval"),
         "`ctx resolve --thread` was stopped at the approval gate: {text}"
     );
-    let verdict = runner_verdict(
-        Some("waiting-on"),
-        &[Attempt {
-            status: 0,
-            events: &end.stdout,
-        }],
-    )?;
+    let rig = PassRig::new("live-maintain-verdict", "waiting-on", &[record])?;
+    rig.session("c1", 0, &end.stdout)?;
+    let verdict = rig.run("waiting-on", None)?;
     ensure!(
-        verdict.status.success(),
-        "the runner failed a pass that ended with its completion report ({}): {}",
+        verdict.status.success() && verdict.starts == ["pass-test.c1"],
+        "the runner failed a chunk that ended with its completion report ({}): {}{}",
         verdict.status,
+        verdict.stdout,
         verdict.stderr
     );
     the_shell_and_read_calls_are_one_job_log_line_each(&end.stdout)
 }
 
 /// The job log run-cycle.sh makes of the live maintenance session's events: one line for each
-/// call, naming the read's path, each ctx subcommand run at the shell and the record path it
-/// names, and nothing the commands printed.
+/// call, naming the read's path (the records file, outside the data directory the summary is
+/// told of, is withheld), each ctx subcommand run at the shell and the record path it names, and
+/// nothing the commands printed.
 fn the_shell_and_read_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
     let log = summarized(events)?;
     let named: Vec<Value> = lines_of(&log, "tool_call")?
@@ -1296,7 +1411,7 @@ fn the_shell_and_read_calls_are_one_job_log_line_each(events: &str) -> Result<()
             null,
             "skill://ctx-memory-ingest/maintenance/waiting-on.md"
         ]),
-        json!(["bash", "open", null, null]),
+        json!(["read", null, null, "(withheld)"]),
         json!([
             "bash",
             "record show",
@@ -1311,7 +1426,7 @@ fn the_shell_and_read_calls_are_one_job_log_line_each(events: &str) -> Result<()
     );
     let text = serde_json::to_string(&log)?;
     ensure!(
-        !text.contains("type: decision") && !text.contains("waiting_on"),
+        !text.contains("type: decision") && !text.contains("sha256"),
         "the job log holds what the commands printed: {text}"
     );
     Ok(())
@@ -1371,13 +1486,10 @@ fn a_live_session_its_time_limit_stops_after_a_tool_call_fails_the_job() -> Resu
         end.status,
         end.stderr
     );
-    let verdict = runner_verdict(
-        None,
-        &[Attempt {
-            status: 0,
-            events: &end.stdout,
-        }],
-    )?;
+    let verdict = runner_verdict(&[Attempt {
+        status: 0,
+        events: &end.stdout,
+    }])?;
     ensure!(
         !verdict.status.success() && verdict.lines_saying(TIME_LIMIT).len() == 1,
         "the runner did not fail, with one line naming the time limit, a session its time limit \
@@ -1406,13 +1518,10 @@ fn a_live_session_its_time_limit_stops_while_the_model_answers_says_so() -> Resu
         end.status,
         end.stderr
     );
-    let verdict = runner_verdict(
-        None,
-        &[Attempt {
-            status: 1,
-            events: &end.stdout,
-        }],
-    )?;
+    let verdict = runner_verdict(&[Attempt {
+        status: 1,
+        events: &end.stdout,
+    }])?;
     ensure!(
         verdict.status.code() == Some(1) && verdict.lines_saying(TIME_LIMIT).len() == 1,
         "the runner did not fail with omp's status and one line naming the time limit ({}): \
@@ -1446,13 +1555,10 @@ fn a_live_session_whose_model_answers_with_nothing_fails_the_job() -> Result<()>
             end.status,
             end.stderr
         );
-        let verdict = runner_verdict(
-            None,
-            &[Attempt {
-                status: 0,
-                events: &end.stdout,
-            }],
-        )?;
+        let verdict = runner_verdict(&[Attempt {
+            status: 0,
+            events: &end.stdout,
+        }])?;
         ensure!(
             !verdict.status.success() && verdict.lines_saying("did not finish").len() == 1,
             "the runner did not fail, with one line saying the session did not finish, a session \
@@ -1513,27 +1619,26 @@ fn a_live_session_a_gateway_error_ends_gets_one_fresh_session() -> Result<()> {
          {text}"
     );
 
+    // The fresh session finishes, giving the one message the runner's pending read lists a
+    // disposition, so the runner passes its window.
     let finished = format!(
         "{}\n{}\n",
         json!({"type": "session", "version": 3, "id": "retry-session"}),
         json!({"type": "message_end", "message": {
             "role": "assistant", "stopReason": "stop",
-            "content": [{"type": "text", "text": "Handled 1 window."}]
+            "content": [{"type": "text", "text": disposed("Handled 1 window.")}]
         }})
     );
-    let verdict = runner_verdict(
-        None,
-        &[
-            Attempt {
-                status: 1,
-                events: &end.stdout,
-            },
-            Attempt {
-                status: 0,
-                events: &finished,
-            },
-        ],
-    )?;
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &end.stdout,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ])?;
     ensure!(
         verdict.status.success()
             && verdict.sessions == 2

@@ -1,6 +1,7 @@
 //! Completed fetch-window storage and lookup.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,15 @@ use serde::{Deserialize, Serialize};
 use crate::record::Record;
 
 static NEXT_WINDOW_SUFFIX: AtomicU16 = AtomicU16::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read a window's records, so a test can count the reads of
+    /// what it calls; each test runs on a thread of its own.
+    pub(crate) static RECORDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many required-file checks a listing made on this thread.
+    pub(crate) static COMPLETION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A collision-resistant identifier for one bounded fetch window.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -114,6 +124,8 @@ impl Window {
     ///
     /// Returns an error when the JSONL file cannot be read or one line is invalid.
     pub fn records(&self) -> Result<Vec<SourcedRecord>> {
+        #[cfg(test)]
+        RECORDS_READ.with(|read| read.set(read.get() + 1));
         let path = self.dir.join("records.jsonl");
         let file = fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let mut records = Vec::new();
@@ -213,6 +225,42 @@ pub struct SourcedRecord {
     pub record: Record,
 }
 
+/// Whether `later`, a record a window holds after `earlier`, a record of the same message,
+/// stands for that message instead of it ([`standing`]).
+///
+/// A window's records are in the order the fetch received them, so a later record of a message
+/// is its newer version: a store that reads the window adds the versions it lacks in that order
+/// ([`crate::store::Store::versions`]), and the fetch index notes the last own record of a
+/// message as the version the window delivered. A message's own record stands over any context
+/// record of it, whatever their order, and a context record stands only for a message the
+/// window holds no own record of.
+#[must_use]
+pub fn supersedes(later: &Record, earlier: &Record) -> bool {
+    !later.context || earlier.context
+}
+
+/// The record that stands for each message of `records`, a window's records in its order, by
+/// pointer: the newest of its own records, or the newest of its context records when it has
+/// none ([`supersedes`]). The delta lists that record, and the eligibility rule and
+/// `ctx eligible` judge it.
+#[must_use]
+pub fn standing(records: &[SourcedRecord]) -> BTreeMap<&str, &SourcedRecord> {
+    let mut standing = BTreeMap::new();
+    for sourced in records {
+        match standing.entry(sourced.record.pointer.as_str()) {
+            Entry::Vacant(slot) => {
+                slot.insert(sourced);
+            }
+            Entry::Occupied(mut slot) => {
+                if supersedes(&sourced.record, &slot.get().record) {
+                    slot.insert(sourced);
+                }
+            }
+        }
+    }
+    standing
+}
+
 /// Persisted details of one completed fetch window.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -263,7 +311,7 @@ pub struct StreamManifest {
 ///
 /// Returns an error when no completed window exists or a directory cannot be inspected.
 pub fn newest(windows: &Path) -> Result<Window> {
-    completed(windows)?
+    completed(windows, |_| true)?
         .into_iter()
         .max_by(|left, right| left.id.cmp(&right.id))
         .ok_or_else(|| anyhow!("no completed fetch windows"))
@@ -275,7 +323,7 @@ pub fn newest(windows: &Path) -> Result<Window> {
 ///
 /// Returns an error when the window directory cannot be inspected.
 pub fn previous(windows: &Path, before: &WindowId) -> Result<Option<Window>> {
-    Ok(completed(windows)?
+    Ok(completed(windows, |_| true)?
         .into_iter()
         .filter(|window| window.id < *before)
         .max_by(|left, right| left.id.cmp(&right.id)))
@@ -292,8 +340,18 @@ pub fn after(windows: &Path, marker: Option<&WindowId>) -> Result<Vec<Window>> {
     if !windows.is_dir() {
         return Ok(Vec::new());
     }
-    let mut found = completed(windows)?;
-    found.retain(|window| marker.is_none_or(|marker| window.id > *marker));
+    let mut found = completed(windows, |id| marker.is_none_or(|marker| id > marker))?;
+    found.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(found)
+}
+
+/// Lists completed windows not yet read by an index, oldest first. Already-read identifiers
+/// are dropped before checking their files, so a hot reader does not stat the whole share.
+pub(crate) fn unindexed(windows: &Path, indexed: &BTreeSet<String>) -> Result<Vec<Window>> {
+    if !windows.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut found = completed(windows, |id| !indexed.contains(id.as_str()))?;
     found.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(found)
 }
@@ -364,19 +422,13 @@ pub(crate) fn complete(staged: Window, windows: &Path) -> Result<Window> {
     })
 }
 
-fn completed(windows: &Path) -> Result<Vec<Window>> {
+fn completed(windows: &Path, include: impl Fn(&WindowId) -> bool) -> Result<Vec<Window>> {
     if !windows.is_dir() {
         return Err(anyhow!("no completed fetch windows"));
     }
     let mut found = Vec::new();
     for entry in fs::read_dir(windows).with_context(|| format!("reading {}", windows.display()))? {
         let entry = entry.with_context(|| format!("reading {}", windows.display()))?;
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("inspecting {}", entry.path().display()))?;
-        if !file_type.is_dir() {
-            continue;
-        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -384,10 +436,23 @@ fn completed(windows: &Path) -> Result<Vec<Window>> {
         let Ok(id) = WindowId::parse(name) else {
             continue;
         };
+        if !include(&id) {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspecting {}", entry.path().display()))?;
+        if !file_type.is_dir() {
+            continue;
+        }
         let dir = entry.path();
         if ["manifest.json", "records.jsonl", "rendered.md"]
             .iter()
-            .all(|required| dir.join(required).is_file())
+            .all(|required| {
+                #[cfg(test)]
+                COMPLETION_CHECKS.with(|checked| checked.set(checked.get() + 1));
+                dir.join(required).is_file()
+            })
         {
             found.push(Window { id, dir });
         }

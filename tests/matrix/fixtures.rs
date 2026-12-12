@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{anyhow, Context as _, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -17,8 +16,6 @@ use serde_json::{json, Value};
 
 use crate::support::fake_matrix::{decode, FakeMatrix, TOKEN};
 
-/// Environment variables are process-wide, so these checks take turns.
-static ENVIRONMENT: Mutex<()> = Mutex::new(());
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) const ALICE: &str = "@alice:example.org";
@@ -32,12 +29,6 @@ pub(super) const CODES: &str = "!logincodes:example.org";
 
 /// The window end most checks fetch to.
 pub(super) const WINDOW_END: &str = "2026-10-25T18:00:00Z";
-
-pub(super) fn guard() -> MutexGuard<'static, ()> {
-    ENVIRONMENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 pub(super) fn scratch(label: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!(

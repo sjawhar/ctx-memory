@@ -94,6 +94,55 @@ fn threads_past_the_horizon_are_counted_in_a_warning() -> Result<()> {
     );
     Ok(())
 }
+
+/// A thread idle longer than `thread_poll_days`, at its default of 30 days, is not read, so the
+/// index lets it go: a busy channel adds about 1,200 threads a day, and an index that kept every
+/// one would grow without end and be read and written whole on every run. An idle thread of a
+/// channel this run did not read goes too. A followed thread stays, one whose parent is older
+/// than 30 days included: idle is counted from the last reply, not the parent.
+#[test]
+fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
+    let root = scratch("thread-prune")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let idle = slack_ts(end - Duration::days(40));
+    let followed = slack_ts(end - Duration::days(10));
+    let long_lived = slack_ts(end - Duration::days(40) - Duration::hours(1));
+    let mut index = ThreadIndex::new();
+    index.insert(
+        "C0EXAMPLE01".to_owned(),
+        BTreeMap::from([
+            (idle.clone(), slack_ts(end - Duration::days(31))),
+            (followed.clone(), slack_ts(end - Duration::days(2))),
+            (long_lived.clone(), slack_ts(end - Duration::days(2))),
+        ]),
+    );
+    index.insert(
+        "C0EXAMPLE02".to_owned(),
+        BTreeMap::from([(idle, slack_ts(end - Duration::days(35)))]),
+    );
+    write_index(&root, &index)?;
+
+    let request = fetch_request(&root, end, vec!["C0EXAMPLE01".to_owned()], Vec::new());
+    let messages = fetch_messages(&request, &FakeSlackApi::default())?;
+    let kept = read_thread_index(&root.join("state"))?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(
+        warnings(&messages),
+        vec!["1 tracked thread(s) idle over 30 days not polled"]
+    );
+    assert_eq!(
+        kept,
+        ThreadIndex::from([(
+            "C0EXAMPLE01".to_owned(),
+            BTreeMap::from([
+                (followed, slack_ts(end - Duration::days(2))),
+                (long_lived, slack_ts(end - Duration::days(2))),
+            ]),
+        )])
+    );
+    Ok(())
+}
 #[test]
 fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     let api = FakeSlackApi {
@@ -102,19 +151,14 @@ fn discovers_public_channels_and_listed_private_only() -> Result<()> {
             json!({"id": "C0PUBLICOUT", "is_private": false, "is_member": false}),
             json!({"id": "G0PRIVLIST0", "is_private": true, "is_member": true}),
             json!({"id": "G0PRIVUNLST", "is_private": true, "is_member": true}),
-            json!({"id": "C0GROUPDM01", "is_mpim": true}),
+            json!({"id": "G0GROUPDM01", "is_private": true, "is_mpim": true, "is_member": true}),
         ],
         ..Default::default()
     };
-    let config = SlackConfig {
-        workspace: "acme".to_owned(),
-        channels: vec![
-            "G0PRIVLIST0".to_owned(),
-            "C0GROUPDM01".to_owned(),
-            "D0DIRECT001".to_owned(),
-        ],
-        thread_poll_days: 30,
-    };
+    let config = parse_config(&json!({
+        "workspace": "acme",
+        "channels": ["G0PRIVLIST0", "G0GROUPDM01", "D0DIRECT001"],
+    }))?;
 
     let (streams, warnings) = discover_streams(&api, &config, false)?;
 
@@ -124,12 +168,283 @@ fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     );
     assert!(!streams.iter().any(|stream| stream == "C0PUBLICOUT"));
     assert!(!streams.iter().any(|stream| stream == "G0PRIVUNLST"));
+    // Slack lists a group message only for a call that asks for it, so one the configuration
+    // names is not read while direct messages are off.
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("C0GROUPDM01") && warning.contains("group message")));
+        .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("skipping")));
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("D0DIRECT001")));
+        .any(|warning| warning.contains("D0DIRECT001") && warning.contains("direct_messages")));
+    Ok(())
+}
+
+/// The conversations Slack lists for a person in one public channel, one private channel they
+/// are in, one private channel they are not, one direct message and one group direct message.
+fn conversations() -> Vec<Value> {
+    vec![
+        json!({"id": "C0PUBLIC01", "is_private": false, "is_member": true}),
+        json!({"id": "G0PRIVATE1", "is_private": true, "is_member": true}),
+        json!({"id": "G0PRIVOUT1", "is_private": true, "is_member": false}),
+        json!({"id": "D0DIRECT01", "is_im": true, "user": "U0ADA00001"}),
+        json!({"id": "G0GROUPDM1", "is_private": true, "is_mpim": true, "is_member": true}),
+    ]
+}
+
+#[test]
+fn discovers_direct_and_group_messages_only_when_configured() -> Result<()> {
+    let api = FakeSlackApi {
+        conversations: conversations(),
+        ..Default::default()
+    };
+
+    let listed = parse_config(&json!({"workspace": "acme"}))?;
+    let (streams, _warnings) = discover_streams(&api, &listed, false)?;
+    assert_eq!(streams, vec!["C0PUBLIC01".to_owned()]);
+
+    let direct = parse_config(&json!({"workspace": "acme", "direct_messages": true}))?;
+    let (streams, _warnings) = discover_streams(&api, &direct, false)?;
+    assert_eq!(
+        streams,
+        vec![
+            "C0PUBLIC01".to_owned(),
+            "D0DIRECT01".to_owned(),
+            "G0GROUPDM1".to_owned()
+        ]
+    );
+
+    assert_eq!(
+        api.list_types.borrow().as_slice(),
+        [
+            "public_channel,private_channel".to_owned(),
+            "public_channel,private_channel,mpim,im".to_owned()
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn discovers_every_private_channel_the_user_is_in_with_private_channels_member() -> Result<()> {
+    let api = FakeSlackApi {
+        conversations: conversations(),
+        ..Default::default()
+    };
+    let config = parse_config(&json!({"workspace": "acme", "private_channels": "member"}))?;
+
+    let (streams, warnings) = discover_streams(&api, &config, false)?;
+
+    assert_eq!(
+        streams,
+        vec!["C0PUBLIC01".to_owned(), "G0PRIVATE1".to_owned()]
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    Ok(())
+}
+
+#[test]
+fn private_channels_takes_listed_or_member() -> Result<()> {
+    assert_eq!(
+        parse_config(&json!({"workspace": "acme"}))?.private_channels,
+        PrivateChannels::Listed
+    );
+    assert_eq!(
+        parse_config(&json!({"workspace": "acme", "private_channels": "member"}))?.private_channels,
+        PrivateChannels::Member
+    );
+    let error = parse_config(&json!({"workspace": "acme", "private_channels": "everything"}))
+        .err()
+        .context("a private_channels that is neither must be refused")?;
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("listed") && error.contains("member"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_exclusion_settings_still_reject_unknown_source_fields() -> Result<()> {
+    assert!(parse_config(&json!({"workspace": "example-org", "exclude_key": ["SYNTH"]})).is_err());
+    let config = parse_config(&json!({
+        "workspace": "example-org", "exclude_keys": ["SYNTH"],
+        "exclude_terms": ["Falcon"], "exclude_repositories": ["example-org/private"],
+        "exclude_emails": ["partner@outside.example"]
+    }))?;
+    let lists = config.exclusions.net_lists();
+    assert_eq!(lists.keys, ["SYNTH"]);
+    assert_eq!(lists.terms, ["Falcon"]);
+    assert_eq!(lists.repositories, ["example-org/private"]);
+    assert_eq!(lists.addresses, ["partner@outside.example"]);
+    Ok(())
+}
+
+/// A Slack with one direct message from Ada, whose conversation Slack answers for as an IM.
+fn direct_message_api(sent: &str) -> FakeSlackApi {
+    FakeSlackApi {
+        conversations: conversations(),
+        channels: BTreeMap::from([(
+            "D0DIRECT01".to_owned(),
+            json!({"id": "D0DIRECT01", "is_im": true, "user": "U0ADA00001"}),
+        )]),
+        histories: BTreeMap::from([(
+            "D0DIRECT01".to_owned(),
+            vec![json!({"ts": sent, "user": "U0ADA00001", "text": "the engine is ready"})],
+        )]),
+        users: BTreeMap::from([(
+            "U0ADA00001".to_owned(),
+            Some(json!({"profile": {"display_name": "Ada Lovelace"}})),
+        )]),
+        ..Default::default()
+    }
+}
+
+/// Turns direct messages on in a fetch request's configuration.
+fn with_direct_messages(request: &mut FetchRequest) -> Result<()> {
+    request
+        .config
+        .as_object_mut()
+        .context("the fetch request's configuration is an object")?
+        .insert("direct_messages".to_owned(), json!(true));
+    Ok(())
+}
+
+#[test]
+fn a_direct_message_is_read_and_resolved_when_direct_messages_are_configured() -> Result<()> {
+    let root = scratch("direct-message")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let api = direct_message_api(&sent);
+    let mut request = fetch_request(&root, end, Vec::new(), Vec::new());
+    with_direct_messages(&mut request)?;
+    let config = parse_config(&request.config)?;
+
+    let (streams, _warnings) = discover_streams(&api, &config, false)?;
+    let mut messages = Vec::new();
+    fetch_with_api(&request, &config, &streams, &api, &mut |message| {
+        messages.push(message);
+        Ok(())
+    })?;
+
+    let fetched = records(&messages);
+    assert_eq!(
+        fetched
+            .iter()
+            .map(|record| record.pointer.as_str())
+            .collect::<Vec<_>>(),
+        vec![format!("slack:D0DIRECT01/{sent}")]
+    );
+
+    let (result, resolved) = resolve_with_config(
+        &api,
+        json!({"workspace": "acme", "direct_messages": true}),
+        &format!("slack:D0DIRECT01/{sent}"),
+    )?;
+    result?;
+    let answered = records(&resolved);
+    let [record] = answered.as_slice() else {
+        anyhow::bail!("resolved {} records, want 1", answered.len());
+    };
+    assert_eq!(record.text, "the engine is ready");
+    Ok(())
+}
+
+#[test]
+fn a_direct_message_is_labelled_with_the_other_persons_name() -> Result<()> {
+    let root = scratch("direct-message-label")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let api = direct_message_api(&sent);
+    let mut request = fetch_request(&root, end, vec!["D0DIRECT01".to_owned()], Vec::new());
+    with_direct_messages(&mut request)?;
+
+    let messages = fetch_messages(&request, &api)?;
+
+    let fetched = records(&messages);
+    let [record] = fetched.as_slice() else {
+        anyhow::bail!("fetched {} records, want 1", fetched.len());
+    };
+    assert_eq!(record.label.as_deref(), Some("@Ada Lovelace"));
+    Ok(())
+}
+
+#[test]
+fn a_sent_direct_message_keeps_its_author_and_the_other_persons_label() -> Result<()> {
+    let root = scratch("sent-direct-message")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let sent = slack_ts(end - Duration::hours(1));
+    let mut api = direct_message_api(&sent);
+    api.histories.insert(
+        "D0DIRECT01".to_owned(),
+        vec![json!({"ts": sent, "user": "U0EXAMPLE9", "text": "the engine is ready"})],
+    );
+    api.users.insert(
+        "U0EXAMPLE9".to_owned(),
+        Some(json!({"profile": {"display_name": "example-person"}})),
+    );
+    let mut request = fetch_request(&root, end, vec!["D0DIRECT01".to_owned()], Vec::new());
+    with_direct_messages(&mut request)?;
+    let fetched = fetch_messages(&request, &api)?;
+    let (result, resolved) = resolve_with_config(
+        &api,
+        json!({"workspace": "example-org", "direct_messages": true}),
+        &format!("slack:D0DIRECT01/{sent}"),
+    )?;
+    result?;
+    std::fs::remove_dir_all(root)?;
+    for messages in [&fetched, &resolved] {
+        let stored = records(messages);
+        let [record] = stored.as_slice() else {
+            bail!("expected the sent message: {messages:?}");
+        };
+        assert_eq!(record.label.as_deref(), Some("@Ada Lovelace"));
+        assert_eq!(record.author.as_deref(), Some("example-person"));
+        assert_eq!(record.author_id.as_deref(), Some("U0EXAMPLE9"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_scope_answer_names_the_scopes_and_the_login() -> Result<()> {
+    let api = FakeSlackApi {
+        list_error: Some("missing_scope".to_owned()),
+        ..Default::default()
+    };
+    let config = parse_config(&json!({"workspace": "acme", "direct_messages": true}))?;
+
+    let error = discover_streams(&api, &config, false)
+        .err()
+        .context("a refusal for lack of a scope must fail the fetch")?;
+
+    let error = format!("{error:#}");
+    for named in [
+        "im:read and mpim:read",
+        "groups:read",
+        "ctx slack manifest",
+        "ctx slack login",
+        "missing_scope",
+    ] {
+        assert!(error.contains(named), "{named}: {error}");
+    }
+    assert_eq!(
+        error,
+        "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app to the manifest ctx slack manifest prints and run ctx slack login: slack conversations.list: \"missing_scope\""
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unrelated_slack_error_is_not_reported_as_a_missing_scope() -> Result<()> {
+    let api = FakeSlackApi {
+        list_error: Some("missing_scope_in_proxy_response".to_owned()),
+        ..Default::default()
+    };
+    let config = parse_config(&json!({"workspace": "example-org", "direct_messages": true}))?;
+    let error = discover_streams(&api, &config, false)
+        .err()
+        .context("a listing error must fail discovery")?;
+    let error = format!("{error:#}");
+    assert!(error.contains("missing_scope_in_proxy_response"), "{error}");
+    assert!(!error.contains("ctx slack login"), "{error}");
     Ok(())
 }
 #[test]
@@ -187,11 +502,12 @@ fn a_thread_index_write_keeps_what_another_fetch_added() -> Result<()> {
     let mut concurrent = ThreadIndex::new();
     update_thread_activity(&mut concurrent, "C0EXAMPLE01", &theirs, &theirs)?;
     update_thread_activity(&mut concurrent, "C0EXAMPLE01", &mine, &mine)?;
-    write_thread_index(&root, &concurrent)?;
+    let horizon = end - Duration::days(30);
+    write_thread_index(&root, &concurrent, horizon)?;
 
     let mut held = ThreadIndex::new();
     update_thread_activity(&mut held, "C0EXAMPLE01", &mine, &newer)?;
-    write_thread_index(&root, &held)?;
+    write_thread_index(&root, &held, horizon)?;
     let written = read_thread_index(&root)?;
     std::fs::remove_dir_all(&root)?;
 
@@ -297,9 +613,9 @@ fn configured_scheme_is_used_for_fetched_records() -> Result<()> {
     reason = "one credential setup drives both the fetch and the live resolve of one parent"
 )]
 fn fractional_parent_is_retained_for_fetch_and_live_resolution() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let root = scratch("fractional-parent")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let parent = format!("{}.123456", (end - Duration::days(2)).timestamp());
@@ -562,10 +878,48 @@ fn a_first_reply_is_looked_for_only_within_the_thread_poll_horizon() -> Result<(
     Ok(())
 }
 
+/// A window end carries a fraction of a second. The cursor keeps it, to the microsecond that
+/// Slack's timestamps hold, so the next run does not read again a message the window stored:
+/// one posted in the last fraction of a second before the window end.
 #[test]
-fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_longer() -> Result<()> {
-    // History reaches 48 hours before the cursor to discover first replies. Indexed threads
-    // qualify while their last reply is within `thread_poll_days` before that cursor.
+fn a_message_just_before_a_fractional_window_end_is_read_once() -> Result<()> {
+    let root = scratch("cursor-fraction")?;
+    let first_end = at("2026-10-25T18:00:00.700Z")?;
+    let posted = slack_ts(at("2026-10-25T18:00:00Z")?).replace(".000000", ".500000");
+    let channel = "C0EXAMPLE01".to_owned();
+    let mut api = FakeSlackApi::default();
+    api.histories.insert(
+        channel.clone(),
+        vec![json!({"ts": posted, "text": "late", "user": "U0EXAMPLE9"})],
+    );
+    let mut request = fetch_request(&root, first_end, vec![channel.clone()], Vec::new());
+    request
+        .cursors
+        .insert(channel.clone(), "2026-10-25T17:45:00Z".to_owned());
+    let first = fetch_messages(&request, &api)?;
+    let cursor = stream_cursor(&first, &channel).context("the first run moved the cursor")?;
+    let mut next = fetch_request(
+        &root,
+        first_end + Duration::minutes(15),
+        vec![channel.clone()],
+        Vec::new(),
+    );
+    next.cursors.insert(channel.clone(), cursor.clone());
+    let second = fetch_messages(&next, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert_eq!(pointers(&first), [format!("slack:{channel}/{posted}")]);
+    assert_eq!(pointers(&second), Vec::<String>::new());
+    assert_eq!(cursor, "2026-10-25T18:00:00.700Z");
+    Ok(())
+}
+
+/// What a fetch of a channel with a message answered a day after it was posted, one answered
+/// three days after, and, when `followed`, a thread the index follows whose parent is 20 days
+/// old, read and stored: its history calls, the pointers it stored, and the threads it read.
+type ReadBack = (Vec<HistoryCall>, Vec<String>, Vec<(String, String)>);
+
+fn read_back_with(followed: bool) -> Result<ReadBack> {
     let root = scratch("first-reply-48h")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let channel = "C0EXAMPLE01".to_owned();
@@ -581,6 +935,7 @@ fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_long
     api.histories.insert(
         channel.clone(),
         vec![
+            json!({"ts": tracked, "reply_count": 2, "latest_reply": replies[2].1, "text": "tracked"}),
             json!({"ts": older, "reply_count": 1, "latest_reply": replies[1].1, "text": "older"}),
             json!({"ts": recent, "reply_count": 1, "latest_reply": replies[0].1, "text": "recent"}),
         ],
@@ -595,41 +950,88 @@ fn history_is_read_back_48_hours_for_first_replies_and_threads_are_followed_long
         );
     }
     let mut index = ThreadIndex::new();
-    index.insert(
-        channel.clone(),
-        BTreeMap::from([(tracked.clone(), slack_ts(end - Duration::days(1)))]),
-    );
+    if followed {
+        index.insert(
+            channel.clone(),
+            BTreeMap::from([(tracked.clone(), slack_ts(end - Duration::days(1)))]),
+        );
+    }
     write_index(&root, &index)?;
     let mut request = fetch_request(&root, end, vec![channel.clone()], Vec::new());
     request.cursors.insert(
-        channel.clone(),
+        channel,
         (end - Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true),
     );
     let messages = fetch_messages(&request, &api)?;
     std::fs::remove_dir_all(&root)?;
+    let stored = records(&messages)
+        .iter()
+        .map(|record| record.pointer.clone())
+        .collect();
+    let read = api.reply_calls.borrow().clone();
+    Ok((api.history_calls.take(), stored, read))
+}
+
+#[test]
+fn history_is_read_back_48_hours_for_first_replies() -> Result<()> {
+    // The history is read back 48 hours before the cursor, an hour before the window end here,
+    // so a message nobody had answered is shown again with its first reply.
+    let end = at("2026-10-25T18:00:00Z")?;
+    let (history, stored, read) = read_back_with(false)?;
 
     assert_eq!(
-        *api.history_calls.borrow(),
-        vec![(channel.clone(), end - Duration::hours(49), end)]
+        history,
+        vec![("C0EXAMPLE01".to_owned(), end - Duration::hours(49), end)]
     );
-    let fetched: Vec<&str> = records(&messages)
-        .iter()
-        .map(|record| record.pointer.as_str())
-        .collect();
-    assert!(fetched
-        .iter()
-        .any(|pointer| pointer.ends_with(&replies[0].1)));
-    assert!(fetched
-        .iter()
-        .any(|pointer| pointer.ends_with(&replies[2].1)));
-    // A parent outside the history interval is not discovered unless its thread is indexed.
-    assert!(!fetched
-        .iter()
-        .any(|pointer| pointer.ends_with(&replies[1].1)));
-    assert!(!api
-        .reply_calls
-        .borrow()
-        .contains(&(channel.clone(), older.clone())));
+    assert_eq!(
+        stored,
+        vec![
+            format!("slack:C0EXAMPLE01/{}", slack_ts(end - Duration::days(1))),
+            format!(
+                "slack:C0EXAMPLE01/{}",
+                slack_ts(end - Duration::minutes(20))
+            ),
+        ]
+    );
+    // The cost: a message posted more than 48 hours before the cursor is not shown again, so
+    // its first reply is not read, in a channel whose history is read no further back.
+    assert_eq!(
+        read,
+        vec![("C0EXAMPLE01".to_owned(), slack_ts(end - Duration::days(1)))]
+    );
+    Ok(())
+}
+
+#[test]
+fn history_is_read_back_to_a_followed_threads_parent() -> Result<()> {
+    // A thread with replies is followed for `thread_poll_days` after its last reply, counted
+    // from the cursor, and the history is read back to its parent to see whether it has a new
+    // one. That read also shows the `latest_reply` of every message on the way, so a message
+    // posted more than 48 hours before the cursor has its first reply read there too.
+    let end = at("2026-10-25T18:00:00Z")?;
+    let (history, stored, read) = read_back_with(true)?;
+
+    assert_eq!(
+        history,
+        vec![
+            ("C0EXAMPLE01".to_owned(), end - Duration::hours(49), end),
+            (
+                "C0EXAMPLE01".to_owned(),
+                end - Duration::days(20),
+                end - Duration::hours(49) - Duration::microseconds(1)
+            ),
+        ]
+    );
+    let reply = |minutes| {
+        format!(
+            "slack:C0EXAMPLE01/{}",
+            slack_ts(end - Duration::minutes(minutes))
+        )
+    };
+    for minutes in [10, 20, 30] {
+        assert!(stored.contains(&reply(minutes)), "{stored:?}");
+    }
+    assert_eq!(read.len(), 3, "{read:?}");
     Ok(())
 }
 
@@ -677,9 +1079,10 @@ fn a_long_gap_in_a_channel_is_read_one_slice_at_a_time() -> Result<()> {
 
 #[test]
 fn a_channel_pointer_names_only_a_conversation_a_fetch_can_read() {
-    assert!(is_channel("C0EXAMPLE01"));
-    assert!(is_channel("G0PRIVATE01"));
-    assert!(!is_channel("D0DIRECT001"));
+    assert!(is_conversation_id("C0EXAMPLE01", false));
+    assert!(is_conversation_id("G0PRIVATE01", false));
+    assert!(!is_conversation_id("D0DIRECT001", false));
+    assert!(is_conversation_id("D0DIRECT001", true));
 }
 
 /// A fake API that answers a thread in every conversation below, so only the scope check
@@ -717,6 +1120,18 @@ fn resolve_one(
     listed: &[&str],
     pointer: &str,
 ) -> Result<(Result<()>, Vec<Message>)> {
+    resolve_with_config(
+        api,
+        json!({"workspace": "acme", "channels": listed}),
+        pointer,
+    )
+}
+
+fn resolve_with_config(
+    api: &impl SlackApi,
+    config: Value,
+    pointer: &str,
+) -> Result<(Result<()>, Vec<Message>)> {
     let request = ResolveRequest {
         protocol: PROTOCOL_VERSION,
         source: SourceRef {
@@ -724,7 +1139,7 @@ fn resolve_one(
             kind: "slack".to_owned(),
             scheme: "slack".to_owned(),
         },
-        config: json!({"workspace": "acme", "channels": listed}),
+        config,
         pointers: vec![pointer.to_owned()],
         state_dir: std::env::temp_dir(),
     };
@@ -769,7 +1184,10 @@ fn a_direct_message_pointer_is_refused_before_any_slack_call() -> Result<()> {
 
     let error = result.err().context("a direct message must be refused")?;
     assert!(format!("{error:#}").contains("direct or group message"));
-    assert_eq!(api.list_calls.get(), 0, "the refusal called Slack");
+    assert!(
+        api.list_types.borrow().is_empty(),
+        "the refusal called Slack"
+    );
     Ok(())
 }
 
@@ -794,6 +1212,83 @@ fn resolve_never_reads_a_direct_or_group_message() -> Result<()> {
         api.reply_calls.borrow().is_empty(),
         "a refused conversation was read: {:?}",
         api.reply_calls.borrow()
+    );
+    Ok(())
+}
+
+/// A Slack that lists every conversation whatever `types` a call asks for, so only the source's
+/// own check of each listed conversation keeps a group message out while direct messages are
+/// off.
+struct EveryType(FakeSlackApi);
+
+impl SlackApi for EveryType {
+    fn history(
+        &self,
+        channel: &str,
+        oldest: DateTime<Utc>,
+        latest: DateTime<Utc>,
+        page: &mut HistoryPage<'_>,
+    ) -> Result<()> {
+        self.0.history(channel, oldest, latest, page)
+    }
+
+    fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>> {
+        self.0.thread_messages(channel, thread_ts)
+    }
+
+    fn channel_info(&self, channel: &str) -> Result<Value> {
+        self.0.channel_info(channel)
+    }
+
+    fn user_info(&self, user: &str) -> Result<Option<Value>> {
+        self.0.user_info(user)
+    }
+
+    fn list_conversations(&self, _types: &str, _exclude_archived: bool) -> Result<Vec<Value>> {
+        Ok(self.0.conversations.clone())
+    }
+}
+
+#[test]
+fn a_configured_group_message_is_read_only_with_direct_messages_whatever_slack_lists() -> Result<()>
+{
+    let timestamp = "1792951800.000100";
+    let api = EveryType(scoped_api(timestamp));
+    let config = json!({"workspace": "acme", "channels": ["G0GROUPDM01"]});
+
+    let (streams, warnings) = discover_streams(&api, &parse_config(&config)?, false)?;
+    assert!(
+        !streams.iter().any(|stream| stream == "G0GROUPDM01"),
+        "{streams:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("direct_messages")),
+        "{warnings:?}"
+    );
+    let (result, messages) =
+        resolve_with_config(&api, config, &format!("slack:G0GROUPDM01/{timestamp}"))?;
+    let error = result
+        .err()
+        .context("a group message must be refused while direct messages are off")?;
+    assert!(
+        format!("{error:#}").contains("direct or group message"),
+        "{error:#}"
+    );
+    assert!(records(&messages).is_empty());
+    assert!(
+        api.0.reply_calls.borrow().is_empty(),
+        "a refused conversation was read: {:?}",
+        api.0.reply_calls.borrow()
+    );
+
+    // Control: with direct messages on, the same listing brings the group message in.
+    let direct = json!({"workspace": "acme", "channels": ["G0GROUPDM01"], "direct_messages": true});
+    let (streams, _warnings) = discover_streams(&api, &parse_config(&direct)?, false)?;
+    assert!(
+        streams.iter().any(|stream| stream == "G0GROUPDM01"),
+        "{streams:?}"
     );
     Ok(())
 }
@@ -1125,9 +1620,9 @@ fn a_user_slack_gives_no_name_is_shown_by_the_mention_label() -> Result<()> {
 /// Slack is called exactly once for each.
 #[test]
 fn a_live_resolve_names_mentions_through_slacks_client() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let timestamp = "1792951800.000100";
     let message = json!({
         "ok": true,
@@ -1214,5 +1709,34 @@ fn a_live_resolve_names_mentions_through_slacks_client() -> Result<()> {
         [(Some("Kim"), "@U0GONE0001 ask @Grace Hopper in #C0PRIVATE1")]
     );
     assert!(warnings(&messages).is_empty(), "{:?}", warnings(&messages));
+    Ok(())
+}
+
+#[test]
+fn an_unlisted_configured_group_message_explains_how_to_enable_direct_messages() -> Result<()> {
+    let api = FakeSlackApi {
+        conversations: vec![json!({
+            "id": "G0GROUPDM01", "is_mpim": true, "is_private": true, "is_member": true
+        })],
+        ..Default::default()
+    };
+    for enabled in [false, true] {
+        let config = parse_config(&json!({
+            "workspace": "example-org", "channels": ["G0GROUPDM01"], "direct_messages": enabled
+        }))?;
+        let (streams, warnings) = discover_streams(&api, &config, false)?;
+        if enabled {
+            assert_eq!(streams, ["G0GROUPDM01"]);
+            assert!(warnings.is_empty(), "{warnings:?}");
+        } else {
+            assert!(streams.is_empty(), "{streams:?}");
+            let [warning] = warnings.as_slice() else {
+                bail!("expected one warning: {warnings:?}");
+            };
+            assert!(warning.contains("G0GROUPDM01"), "{warning}");
+            assert!(warning.contains("group direct message"), "{warning}");
+            assert!(warning.contains("direct_messages = true"), "{warning}");
+        }
+    }
     Ok(())
 }

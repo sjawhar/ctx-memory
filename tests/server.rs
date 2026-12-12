@@ -56,6 +56,87 @@ fn remote_help_answers_as_local_help_does() -> Result<()> {
     Ok(())
 }
 
+/// `ctx eligible` is a read the server forwards: a remote caller gets what a local run prints,
+/// each message of the window with its verdict.
+#[test]
+fn remote_eligible_is_forwarded() -> Result<()> {
+    let tree = fixture_tree("server-eligible")?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"server-test\"\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\n",
+    )?;
+    let id = "20261025T120000Z-0000";
+    let root = tree.parent().context("the tree has a parent")?;
+    let dir = root.join("data/windows").join(id);
+    std::fs::create_dir_all(&dir)?;
+    let end = "2026-10-25T12:00:00Z";
+    std::fs::write(
+        dir.join("manifest.json"),
+        json!({"version": 1, "window": id, "generated_at": end, "window_end": end,
+            "sources": {}, "warnings": [], "exit_status": "ok"})
+        .to_string(),
+    )?;
+    let messages = [
+        (
+            "github:example-org/tasks#7/comment/11",
+            "comment",
+            "ada",
+            "User",
+        ),
+        (
+            "github:example-org/tasks#7/comment/12",
+            "comment",
+            "example-reviewer[bot]",
+            "Bot",
+        ),
+        ("github:example-org/tasks@d56570d", "commit", "ada", "User"),
+    ];
+    let mut records = Vec::new();
+    let mut new_messages = Vec::new();
+    for (pointer, label, author, kind) in messages {
+        let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
+        records.push(
+            json!({"source": "github", "record": {"pointer": pointer, "stream": stream,
+                "ts": "2026-10-25T11:00:00Z", "label": label, "author": author,
+                "text": "a message", "raw": {"author_type": kind}}})
+            .to_string(),
+        );
+        new_messages.push(json!({"pointer": pointer, "label": label,
+            "ts": "2026-10-25T11:00:00Z", "author": author, "is_reply": false, "thread": null,
+            "excerpt": "a message", "matches": []}));
+    }
+    std::fs::write(dir.join("records.jsonl"), records.join("\n") + "\n")?;
+    std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    std::fs::write(
+        dir.join("delta.json"),
+        json!({"version": 1, "window": id, "window_end": end, "generated_at": end,
+            "previous_window": null, "new_messages": new_messages, "unreviewed": [],
+            "closed_since_previous": [], "opened_since_previous": []})
+        .to_string(),
+    )?;
+    let local = ctx_local(&tree, &["--json", "eligible", "--window", id])?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.command(&["--json", "eligible", "--window", id])?;
+    drop(server);
+    remove_fixture(&tree)?;
+
+    assert_eq!(reply.status, 200, "unexpected body: {}", reply.body);
+    assert_eq!(reply.field("exit_code")?, &json!(0), "{}", reply.body);
+    let rows = |stdout: &str| -> Result<Vec<Value>> {
+        let envelope: Value =
+            serde_json::from_str(stdout.trim()).with_context(|| format!("decoding {stdout}"))?;
+        Ok(envelope
+            .pointer("/data/windows/0/messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    };
+    let remote = rows(reply.text("stdout")?)?;
+    assert_eq!(remote.len(), 3, "{remote:?}");
+    assert_eq!(remote, rows(&local.stdout)?);
+    Ok(())
+}
+
 #[test]
 fn command_outside_allowlist_is_400() -> Result<()> {
     let tree = fixture_tree("server-allowlist")?;
@@ -89,7 +170,7 @@ fn healthz_reports_the_loaded_tree() -> Result<()> {
 
 /// The protocol version this release's server speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "1";
+const PROTOCOL: &str = "2";
 
 /// The server names its protocol version in `/healthz` and in `X-Ctx-Protocol` on every answer,
 /// a refusal and an unknown path among them, so a deployment and a client can each read it
@@ -107,7 +188,7 @@ fn healthz_and_every_answer_name_the_server_s_protocol_version() -> Result<()> {
     remove_fixture(&tree)?;
 
     assert_eq!(health.status, 200, "{}", health.body);
-    assert_eq!(health.field("protocol")?, &json!(1), "{}", health.body);
+    assert_eq!(health.field("protocol")?, &json!(2), "{}", health.body);
     assert_eq!(anonymous.status, 401, "{}", anonymous.body);
     assert_eq!(unknown.0, 404);
     for (what, status, protocol) in [
@@ -140,7 +221,7 @@ fn the_protocol_route_names_the_version_at_either_door_without_an_identity() -> 
 
     for (door, reply) in [("tailnet", &tailnet), ("identity-token", &ingress)] {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
-        assert_eq!(reply.body, json!({ "protocol": 1 }), "{door}");
+        assert_eq!(reply.body, json!({ "protocol": 2 }), "{door}");
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
     }
     let lines = request_lines(&printed)?;
@@ -2741,14 +2822,10 @@ fn an_argument_that_is_not_text_is_refused_not_a_panic() -> Result<()> {
 #[test]
 fn an_allowed_tagged_node_is_answered_by_its_tag() -> Result<()> {
     let tree = fixture_tree("server-tagged")?;
-    let root = tree.parent().context("the tree has no parent")?.to_owned();
-    let api = support::fake_tailscaled::FakeTailscaled::start(
-        &root.join("tailscaled"),
-        &[
-            ("100.64.0.7", &["tag:ctx-ingest"]),
-            ("100.64.0.8", &["tag:other"]),
-        ],
-    )?;
+    let api = support::fake_tailscaled::FakeTailscaled::start(&[
+        ("100.64.0.7", &["tag:ctx-ingest"]),
+        ("100.64.0.8", &["tag:other"]),
+    ])?;
     let socket = api.socket.to_str().context("socket path is not UTF-8")?;
     let mut server = Server::start(
         &tree,
@@ -2885,4 +2962,40 @@ fn allowed_tags_need_a_tailnet_listener_and_a_socket() -> Result<()> {
         assert!(stderr.contains(expected), "{label}: {stderr}");
     }
     Ok(())
+}
+
+#[test]
+fn the_read_door_answers_ctx_thread() -> Result<()> {
+    let tree = fixture_tree("server-thread")?;
+    std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"server-test\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n")?;
+    let root = tree.parent().context("fixture root")?;
+    let id = "20261025T120000Z-0000";
+    let dir = root.join("data/windows").join(id);
+    std::fs::create_dir_all(&dir)?;
+    let at = "2026-10-25T12:00:00Z";
+    std::fs::write(dir.join("manifest.json"), json!({"version":1,"window":id,"generated_at":at,"window_end":at,"sources":{},"warnings":[],"exit_status":"ok"}).to_string())?;
+    let records = [
+        json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/record","stream":"C0EXAMPLE01","ts":at,"text":"parent"}}),
+        json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/reply","thread":"echo:C0EXAMPLE01/record","stream":"C0EXAMPLE01","ts":at,"text":"reply"}}),
+    ];
+    std::fs::write(
+        dir.join("records.jsonl"),
+        records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.command(&["thread", "echo:C0EXAMPLE01/reply", "--json"])?;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.field("exit_code")?, &json!(0));
+    let out: Value = serde_json::from_str(reply.text("stdout")?)?;
+    assert_eq!(
+        out.pointer("/data/threads/0/thread_key"),
+        Some(&json!("echo:C0EXAMPLE01/record"))
+    );
+    drop(server);
+    remove_fixture(&tree)
 }

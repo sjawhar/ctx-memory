@@ -209,9 +209,9 @@ fn a_file_whose_description_names_a_key_is_not_exported_or_stored() -> Result<()
 #[test]
 fn a_file_that_names_a_repository_or_the_projects_name_is_not_stored() -> Result<()> {
     let files = vec![
-        document(NAMED, "theorem-labs/synth design notes"),
+        document(NAMED, "example-org/synth design notes"),
         document(INSIDE, "Weekly notes"),
-        document(KEPT, "theorem-labs/public-repo design notes"),
+        document(KEPT, "example-org/public-repo design notes"),
     ];
     let exports = BTreeMap::from([
         (NAMED.to_owned(), ("notes".to_owned(), false)),
@@ -224,7 +224,7 @@ fn a_file_that_names_a_repository_or_the_projects_name_is_not_stored() -> Result
     for excluded in [true, false] {
         let api = listing_of(files.clone(), exports.clone(), BTreeMap::new());
         let config = listing_config(if excluded {
-            json!({"exclude_repositories": ["theorem-labs/synth"], "exclude_terms": ["Project Falcon"]})
+            json!({"exclude_repositories": ["example-org/synth"], "exclude_terms": ["Project Falcon"]})
         } else {
             json!({})
         });
@@ -260,7 +260,7 @@ fn a_file_an_excluded_address_owns_or_is_shared_with_is_not_stored() -> Result<(
     let files = vec![
         held_by(NAMED, "owners", "Outside@Partner.example"),
         held_by(INSIDE, "permissions", "outside@partner.example"),
-        held_by(KEPT, "permissions", "ada@theorem.example"),
+        held_by(KEPT, "permissions", "ada@example.org"),
     ];
     let exports = BTreeMap::from([
         (NAMED.to_owned(), ("plan".to_owned(), false)),
@@ -337,8 +337,8 @@ fn a_file_an_excluded_address_modified_or_shared_is_not_stored() -> Result<()> {
         document_with(
             KEPT,
             json!({
-                "lastModifyingUser": {"emailAddress": "ada@theorem.example"},
-                "sharingUser": by("ada@theorem.example"),
+                "lastModifyingUser": {"emailAddress": "ada@example.org"},
+                "sharingUser": by("ada@example.org"),
                 "permissions": []
             }),
         ),
@@ -361,15 +361,12 @@ fn a_file_an_excluded_address_modified_or_shared_is_not_stored() -> Result<()> {
         let raw = kept.raw.to_string();
         assert!(kept.raw.get("sharingUser").is_none(), "{raw}");
         if excluded {
-            assert!(!raw.contains("theorem.example"), "{raw}");
-            assert_ne!(kept.author.as_deref(), Some("ada@theorem.example"));
+            assert!(!raw.contains("example.org"), "{raw}");
+            assert_ne!(kept.author.as_deref(), Some("ada@example.org"));
             assert_eq!(stored.len(), 1, "{stored:?}");
         } else {
-            assert!(
-                raw.contains(r#""emailAddress":"ada@theorem.example""#),
-                "{raw}"
-            );
-            assert_eq!(kept.author.as_deref(), Some("ada@theorem.example"));
+            assert!(raw.contains(r#""emailAddress":"ada@example.org""#), "{raw}");
+            assert_eq!(kept.author.as_deref(), Some("ada@example.org"));
             assert_eq!(stored.len(), 3, "{stored:?}");
         }
     }
@@ -408,21 +405,18 @@ fn a_shared_drive_file_is_checked_by_its_own_and_its_drives_permissions() -> Res
     let exports = BTreeMap::from(ids.map(|id| (id.to_owned(), ("plan".to_owned(), false))));
     let listed = |address: &str| vec![address.to_owned()];
     let permission_lists = BTreeMap::from([
-        ("file-member".to_owned(), listed("ada@theorem.example")),
+        ("file-member".to_owned(), listed("ada@example.org")),
         (
             "drive-outside".to_owned(),
             listed("Outside@Partner.example"),
         ),
         ("file-shared".to_owned(), listed("outside@partner.example")),
-        ("file-public".to_owned(), listed("ada@theorem.example")),
-        ("drive-public".to_owned(), listed("ada@theorem.example")),
-        (
-            "file-drive-unlisted".to_owned(),
-            listed("ada@theorem.example"),
-        ),
+        ("file-public".to_owned(), listed("ada@example.org")),
+        ("drive-public".to_owned(), listed("ada@example.org")),
+        ("file-drive-unlisted".to_owned(), listed("ada@example.org")),
         (
             "file-drive-unlisted-2".to_owned(),
-            listed("ada@theorem.example"),
+            listed("ada@example.org"),
         ),
     ]);
     let permission_refusals =
@@ -504,8 +498,8 @@ fn a_failed_permissions_listing_ends_the_stream_before_the_file() -> Result<()> 
                 BTreeMap::new(),
             );
             api.permission_lists = BTreeMap::from([
-                ("file-a".to_owned(), vec!["ada@theorem.example".to_owned()]),
-                ("drive-a".to_owned(), vec!["ada@theorem.example".to_owned()]),
+                ("file-a".to_owned(), vec!["ada@example.org".to_owned()]),
+                ("drive-a".to_owned(), vec!["ada@example.org".to_owned()]),
             ]);
             if fails {
                 api.permission_lists.remove(failing);

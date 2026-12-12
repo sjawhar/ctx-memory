@@ -9,6 +9,7 @@ pub mod fake_google;
 pub mod fake_http;
 pub mod fake_matrix;
 pub mod fake_tailscaled;
+pub mod test_environment;
 
 use std::io::{BufRead as _, BufReader, Read};
 use std::net::SocketAddr;
@@ -504,6 +505,21 @@ impl Server {
     }
 
     fn launch(tree: &Path, arguments: &[&str], environment: &[(&str, &str)]) -> Result<Self> {
+        Self::launch_with_stderr(tree, arguments, environment, Stdio::inherit())
+    }
+
+    pub fn start_with_stderr(tree: &Path, extra: &[&str], stderr: std::fs::File) -> Result<Self> {
+        let mut arguments = vec!["--tailnet-listen", "127.0.0.1:0"];
+        arguments.extend_from_slice(extra);
+        Self::launch_with_stderr(tree, &arguments, &[], Stdio::from(stderr))
+    }
+
+    fn launch_with_stderr(
+        tree: &Path,
+        arguments: &[&str],
+        environment: &[(&str, &str)],
+        stderr: Stdio,
+    ) -> Result<Self> {
         let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
         let mut command = binary();
         command
@@ -511,7 +527,7 @@ impl Server {
             .envs(tree_env(tree)?)
             .args(arguments)
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(stderr);
         for (name, value) in environment {
             command.env(name, value);
         }

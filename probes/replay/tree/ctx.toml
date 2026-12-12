@@ -1,0 +1,9 @@
+version = 1
+id = "replay-probe"
+folder_notes = ["index.md"]
+
+[[sources]]
+id = "echo"
+kind = "echo"
+scheme = "echo"
+streams = ["C0EXAMPLE01", "C0EXAMPLE02", "C0EXAMPLE03", "meet"]

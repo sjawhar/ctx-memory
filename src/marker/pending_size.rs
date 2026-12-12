@@ -11,14 +11,18 @@ use chrono::{DateTime, TimeZone as _, Utc};
 use super::{Pending, Serving};
 use crate::config::DataDir;
 use crate::delta::{Delta, NewMessage, OpenFlag, ReplyRef};
+use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::windows::{Manifest, Status};
+
+static OFF: Eligibility = Eligibility::off();
 
 /// Answers held to `budget` bytes, with pages of any count and no Slack source, which these
 /// tests do not exercise.
 fn serving(exclusion: &Exclusion, budget: usize) -> Serving<'_> {
     Serving {
         exclusion,
+        eligibility: &OFF,
         budget,
         page_messages: usize::MAX,
         mentions: None,

@@ -5,9 +5,9 @@ use super::fixtures::*;
 
 #[test]
 fn missing_credential_names_the_variable() -> Result<()> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let end = at("2026-10-25T18:00:00Z")?;
     let root = scratch("missing-credential")?;
     let request = fetch_request(&root, end, Vec::new(), Vec::new());
@@ -480,10 +480,7 @@ fn fetch_with_stored_credential(
     api: &str,
     root: &Path,
     now: DateTime<Utc>,
-) -> Result<Result<()>> {
-    let _environment = ENVIRONMENT_LOCK
-        .lock()
-        .map_err(|error| anyhow!("locking test environment: {error}"))?;
+) -> Result<()> {
     let request = fetch_request(root, now, Vec::new(), Vec::new());
     let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
         "CTX_SECRET_SLACK",
@@ -505,13 +502,16 @@ fn fetch_with_stored_credential(
             std::env::set_var(name, value);
         }
     }
-    Ok(result)
+    result
 }
 
 /// A token Slack has revoked fails the Slack fetch with a message that says what to run and
 /// why, for either shape of stored credential, and never carries the token itself.
 #[test]
 fn a_revoked_token_fails_the_fetch_with_the_cause_and_the_fix() -> Result<()> {
+    if !crate::test_environment::isolate()? {
+        return Ok(());
+    }
     let now = at("2026-10-25T18:00:00Z")?;
     // The source judges expiry against the clock, so both tokens are far from expiry and the
     // fetch makes no refresh call.
@@ -527,7 +527,7 @@ fn a_revoked_token_fails_the_fetch_with_the_cause_and_the_fix() -> Result<()> {
             Arc::clone(&log),
         )?;
         let root = scratch(&format!("revoked-{label}"))?;
-        let result = fetch_with_stored_credential(credential, &api_url, &root, now)?;
+        let result = fetch_with_stored_credential(credential, &api_url, &root, now);
         std::fs::remove_dir_all(&root)?;
 
         // Checked before the server is joined: a fetch that failed for another reason made no

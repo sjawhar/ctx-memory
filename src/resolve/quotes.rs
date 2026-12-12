@@ -6,7 +6,7 @@ use super::evidence::{
     claim_provenance, long_enough, Evidence, Provenance, QuoteClaim, QuoteSource,
     FRAGMENT_CHARACTERS, FRAGMENT_WORDS, NO_SOURCE, UNCHECKED_TIER, UNQUOTED_TIER,
 };
-use super::lookup::{resolve_with_live, thread_refresh_pointer, Lookup, ResolutionMode};
+use super::lookup::{resolve_with_live, thread_refresh_pointer, Lookup, Reach, ResolutionMode};
 use super::{broken, finding, Verification};
 use crate::pointer::Schemes;
 use crate::tree::{Doc, Tier};
@@ -66,7 +66,7 @@ pub(super) fn refresh_quote_sources(
         let resolved = resolve_with_live(
             lookup,
             &pointer,
-            true,
+            Reach::Replies,
             ResolutionMode::Verify {
                 live,
                 refresh: true,

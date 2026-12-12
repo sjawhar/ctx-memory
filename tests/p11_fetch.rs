@@ -69,6 +69,7 @@ fn ctx(tree: &Path, state: &Path, global: &[&str]) -> Result<Command> {
         "ECHO_SLEEP",
         "ECHO_WAIT_FOR",
         "ECHO_THREAD_STATE",
+        "ECHO_TWICE",
         "ECHO_VERSION",
     ] {
         command.env_remove(name);
@@ -204,7 +205,9 @@ fn data_dir_holds_windows_cursors_and_marker() -> Result<()> {
         (data.join(format!("windows/{window}/manifest.json")), true),
         (data.join("cursors.json"), true),
         (data.join("marker.json"), true),
-        (state.join("example/store.sqlite3"), true),
+        (data.join("fetch-index/index.sqlite3"), true),
+        (state.join("example/fetch-index.sqlite3"), true),
+        (state.join("example/store.sqlite3"), false),
         (state.join("example/windows"), false),
         (state.join("example/cursors.json"), false),
         (state.join("example/marker.json"), false),
@@ -217,6 +220,456 @@ fn data_dir_holds_windows_cursors_and_marker() -> Result<()> {
     for (found, expected, path) in &layout {
         assert_eq!(found, expected, "{} exists", path.display());
     }
+    Ok(())
+}
+
+/// A fetch into the shared data directory `data`, from the state directory `state`, with the
+/// echo knobs `knobs`.
+fn shared_fetch(
+    tree: &Path,
+    state: &Path,
+    data: &Path,
+    window_end: &str,
+    knobs: &[(&str, &str)],
+) -> Result<Output> {
+    let output = command(tree, state)?
+        .env("CTX_DATA_DIR", data)
+        .envs(knobs.iter().copied())
+        .args(["fetch", "--window-end", window_end])
+        .output()
+        .context("running ctx fetch")?;
+    if !output.status.success() {
+        bail!(
+            "ctx fetch exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(output)
+}
+
+/// The lines of a fetch's standard error that start with `ctx fetch: `.
+fn fetch_lines(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("ctx fetch: "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `line` is the fetch's timing line: each phase in seconds, to one decimal.
+fn is_timing(line: &str) -> bool {
+    let Some(phases) = line.strip_prefix("ctx fetch: timing: ") else {
+        return false;
+    };
+    let names = ["index", "sources", "publish", "total"];
+    let parts = phases.split(", ").collect::<Vec<_>>();
+    parts.len() == names.len()
+        && parts.iter().zip(names).all(|(part, name)| {
+            part.strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .and_then(|rest| rest.strip_suffix(" s"))
+                .and_then(|seconds| seconds.split_once('.'))
+                .is_some_and(|(whole, tenths)| {
+                    !whole.is_empty()
+                        && whole.bytes().all(|byte| byte.is_ascii_digit())
+                        && tenths.len() == 1
+                        && tenths.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+/// The warnings of `window`'s manifest in the data directory `data`.
+fn manifest_warnings(data: &Path, window: &str) -> Result<Vec<String>> {
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(data.join(format!("windows/{window}/manifest.json")))
+            .context("reading the window manifest")?,
+    )?;
+    Ok(manifest
+        .get("warnings")
+        .and_then(Value::as_array)
+        .context("the manifest lists its warnings")?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Every fetch job execution starts with an empty state directory. The fetch reads the index
+/// the last one kept on the share, rather than every window, and keeps it again, saying which
+/// it did and how long each phase took.
+#[test]
+fn a_second_fetch_keeps_the_index_and_catches_up_nothing() -> Result<()> {
+    let root = scratch("index-kept")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    let first = shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let kept = data.join("fetch-index/index.sqlite3").is_file();
+    let second = shared_fetch(
+        &tree,
+        &root.join("second"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[],
+    )?;
+    remove_scratch(&root)?;
+    let (first, second) = (fetch_lines(&first), fetch_lines(&second));
+
+    let phase = |lines: &[String], prefix: &str| {
+        lines
+            .iter()
+            .position(|line| line.starts_with(prefix))
+            .unwrap_or(usize::MAX)
+    };
+    assert!(
+        first
+            .iter()
+            .any(|line| line == "ctx fetch: index: rebuilt (no kept index), 0 window(s) caught up"),
+        "{first:?}"
+    );
+    assert!(kept, "the first fetch kept no index on the share");
+    assert!(
+        second
+            .iter()
+            .any(|line| line.starts_with("ctx fetch: index: kept, ")
+                && line.ends_with(" bytes, 0 window(s) caught up")),
+        "{second:?}"
+    );
+    for lines in [&first, &second] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("ctx fetch: index kept: ")
+                    && line.ends_with(" bytes")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| is_timing(line)).count(),
+            1,
+            "{lines:?}"
+        );
+        assert!(
+            phase(lines, "ctx fetch: index: ") < phase(lines, "ctx fetch: index kept: ")
+                && phase(lines, "ctx fetch: index kept: ") < phase(lines, "ctx fetch: timing: ")
+                && lines.last().is_some_and(|line| is_timing(line)),
+            "the lines are out of order: {lines:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Each source says how long it ran, in a line of its own once it ends and before the fetch's
+/// timing line, so the slow source of a slow run is read from the log rather than estimated.
+#[test]
+fn each_source_says_how_long_it_ran() -> Result<()> {
+    let root = scratch("source-timing")?;
+    let tree = root.join("tree");
+    fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+    fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n\n[[sources]]\nid = \"second\"\nkind = \"echo\"\nscheme = \"second\"\nstreams = [\"C0EXAMPLE02\"]\n",
+    )?;
+    let output = command(&tree, &root.join("state"))?
+        .env("ECHO_SLEEP", "1")
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()
+        .context("running ctx fetch")?;
+    remove_scratch(&root)?;
+    let lines = fetch_lines(&output);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let timed = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(at, line)| {
+            let (source, seconds) = line.strip_prefix("ctx fetch: source ")?.split_once(": ")?;
+            let seconds = seconds.strip_suffix(" s")?;
+            let (_, tenths) = seconds.split_once('.')?;
+            (tenths.len() == 1).then_some(())?;
+            Some((at, source.to_owned(), seconds.parse::<f64>().ok()?))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        timed
+            .iter()
+            .map(|(_, source, _)| source.as_str())
+            .collect::<Vec<_>>(),
+        ["echo", "second"],
+        "{lines:?}"
+    );
+    for (at, source, seconds) in &timed {
+        assert!(
+            *seconds >= 1.0,
+            "{source} slept a second but says {seconds} s"
+        );
+        assert!(
+            lines
+                .iter()
+                .position(|line| line.starts_with("ctx fetch: timing: "))
+                .is_some_and(|timing| *at < timing),
+            "{lines:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A kept index can lack a window: the write-back after it failed, or a run before it kept an
+/// older copy. The next fetch reads that window before its sources run, so a message the window
+/// delivered is not new when a source sends it again.
+#[test]
+fn a_kept_index_that_lacks_a_window_catches_it_up_and_still_dedupes() -> Result<()> {
+    let root = scratch("index-lacks-window")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    let kept = data.join("fetch-index/index.sqlite3");
+    let snapshot = root.join("snapshot.sqlite3");
+    shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[("ECHO_VERSION", "v1")],
+    )?;
+    fs::copy(&kept, &snapshot).context("copying the first kept index")?;
+    shared_fetch(
+        &tree,
+        &root.join("second"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[("ECHO_VERSION", "v2")],
+    )?;
+    fs::copy(&snapshot, &kept).context("restoring the first kept index")?;
+    let third = shared_fetch(
+        &tree,
+        &root.join("third"),
+        &data,
+        "2026-10-25T20:00:00Z",
+        &[("ECHO_VERSION", "v2")],
+    )?;
+    let window = window_id(&third)?;
+    let warnings = manifest_warnings(&data, &window)?;
+    let lines = fetch_lines(&third);
+    remove_scratch(&root)?;
+
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("ctx fetch: index: kept, ")
+                && line.ends_with(" bytes, 1 window(s) caught up")),
+        "{lines:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("were delivered again unchanged")),
+        "the window the kept index lacked did not count as delivered: {warnings:?}"
+    );
+    Ok(())
+}
+
+/// The next fetch keeps the index when the window it read is left alone. When that window was
+/// removed, its records rewritten, or its records file given the mode it already had, which
+/// moves the file's change time, the fetch reads every window again and says why in its index
+/// line, so an operator who sees a slow run sees the cause.
+#[test]
+fn a_removed_or_changed_indexed_window_makes_the_next_fetch_say_it_rebuilt() -> Result<()> {
+    let root = scratch("index-window-changed")?;
+    let tree = tree(&root)?;
+    let mut said = Vec::new();
+    for case in ["untouched", "removed", "rewritten", "chmod"] {
+        let data = root.join(case).join("data");
+        let first = shared_fetch(
+            &tree,
+            &root.join(case).join("first"),
+            &data,
+            "2026-10-25T18:00:00Z",
+            &[],
+        )?;
+        let window = data.join("windows").join(window_id(&first)?);
+        let records = window.join("records.jsonl");
+        match case {
+            "removed" => fs::remove_dir_all(&window)?,
+            "rewritten" => {
+                let text = fs::read_to_string(&records)?;
+                let kept = text.lines().next().context("the window holds no record")?;
+                assert!(
+                    text.lines().count() > 1,
+                    "the window holds one record: {text}"
+                );
+                fs::write(&records, format!("{kept}\n"))?;
+            }
+            "chmod" => {
+                // The change time moves only when the file system's clock ticks: every few
+                // milliseconds on Linux, every second on some file systems.
+                use std::os::unix::fs::MetadataExt as _;
+                let changed = |metadata: &fs::Metadata| (metadata.ctime(), metadata.ctime_nsec());
+                let before = changed(&fs::metadata(&records)?);
+                let mut tries = 0;
+                while changed(&fs::metadata(&records)?) == before {
+                    if tries == 300 {
+                        bail!(
+                            "a chmod did not move the change time of {}",
+                            records.display()
+                        );
+                    }
+                    tries += 1;
+                    thread::sleep(Duration::from_millis(10));
+                    fs::set_permissions(&records, fs::metadata(&records)?.permissions())?;
+                }
+            }
+            _ => {}
+        }
+        let second = shared_fetch(
+            &tree,
+            &root.join(case).join("second"),
+            &data,
+            "2026-10-25T19:00:00Z",
+            &[],
+        )?;
+        let line = fetch_lines(&second)
+            .into_iter()
+            .find(|line| line.starts_with("ctx fetch: index: "))
+            .unwrap_or_default();
+        said.push((case, line));
+    }
+    remove_scratch(&root)?;
+
+    let rebuilt = "ctx fetch: index: rebuilt (indexed window removed or changed)";
+    for (case, line) in &said {
+        let expected = match *case {
+            "untouched" => {
+                line.starts_with("ctx fetch: index: kept, ")
+                    && line.ends_with(" bytes, 0 window(s) caught up")
+            }
+            "removed" => *line == format!("{rebuilt}, 0 window(s) caught up"),
+            _ => *line == format!("{rebuilt}, 1 window(s) caught up"),
+        };
+        assert!(expected, "{case}: {line}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_index_write_back_still_publishes_and_a_fresh_fetch_catches_up() -> Result<()> {
+    let root = scratch("index-write-failed")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    let kept = data.join("fetch-index/index.sqlite3");
+    fs::create_dir_all(&kept)?;
+    let fetched = shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[("ECHO_VERSION", "v1")],
+    )?;
+    let published = window_id(&fetched)?;
+    for file in ["manifest.json", "records.jsonl", "rendered.md"] {
+        assert!(data.join("windows").join(&published).join(file).is_file());
+    }
+    let cursors: Value = serde_json::from_slice(&fs::read(data.join("cursors.json"))?)?;
+    for stream in ["C0EXAMPLE01", "C0EXAMPLE02"] {
+        let cursor = cursors
+            .get("sources")
+            .and_then(|sources| sources.get("echo"))
+            .and_then(|source| source.get(stream))
+            .context("the successful stream has a cursor")?;
+        assert_eq!(
+            cursor.get("cursor").and_then(Value::as_str),
+            Some("2026-10-25T18:00:00Z")
+        );
+        assert_eq!(
+            cursor.get("window").and_then(Value::as_str),
+            Some(published.as_str())
+        );
+    }
+    let lines = fetch_lines(&fetched);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("ctx fetch: index not kept: "))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    let left = fs::read_dir(data.join("fetch-index"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(left, vec![std::ffi::OsString::from("index.sqlite3")]);
+    fs::remove_dir(&kept)?;
+    let fresh = shared_fetch(
+        &tree,
+        &root.join("fresh"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[("ECHO_VERSION", "v1")],
+    )?;
+    let warnings = manifest_warnings(&data, &window_id(&fresh)?)?;
+    assert!(
+        fetch_lines(&fresh)
+            .iter()
+            .any(|line| line.ends_with("1 window(s) caught up")),
+        "{:?}",
+        fetch_lines(&fresh)
+    );
+    assert!(warnings
+        .iter()
+        .any(|warning| warning.contains("were delivered again unchanged")));
+    assert!(kept.is_file());
+    remove_scratch(&root)?;
+    Ok(())
+}
+
+#[test]
+fn a_damaged_kept_index_is_rebuilt() -> Result<()> {
+    let root = scratch("index-damaged")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    fs::write(
+        data.join("fetch-index/index.sqlite3"),
+        b"these bytes are no SQLite database ".repeat(128),
+    )?;
+    let second = shared_fetch(
+        &tree,
+        &root.join("second"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[],
+    )?;
+    let window = window_id(&second)?;
+    let warnings = manifest_warnings(&data, &window)?;
+    let lines = fetch_lines(&second);
+    remove_scratch(&root)?;
+
+    assert!(
+        lines.iter().any(|line| line
+            .starts_with("ctx fetch: index: rebuilt (kept index unreadable")
+            && line.ends_with("), 1 window(s) caught up")),
+        "{lines:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("were delivered again unchanged")),
+        "the rebuilt index forgot what the first window delivered: {warnings:?}"
+    );
     Ok(())
 }
 
@@ -841,6 +1294,250 @@ fn a_fetch_prints_the_warnings_of_its_window() -> Result<()> {
             .iter()
             .any(|listed| listed.as_str() == Some(warning)),
         "{json}"
+    );
+    Ok(())
+}
+
+/// A record the source sends twice in one fetch is written once, and the window's manifest
+/// says how many records each stream repeated, so the fetch's log shows it. Control: a fetch
+/// whose source sends each record once warns nothing of the kind.
+#[test]
+fn a_record_the_source_sends_twice_is_written_once_and_named_in_the_window() -> Result<()> {
+    let mut found = Vec::new();
+    for twice in [true, false] {
+        let root = scratch(&format!("record-twice-{twice}"))?;
+        let tree = tree(&root)?;
+        let state = root.join("state");
+        let mut command = command(&tree, &state)?;
+        command.args(["fetch", "--window-end", "2026-10-25T18:00:00Z"]);
+        if twice {
+            command.env("ECHO_TWICE", "C0EXAMPLE01");
+        }
+        let fetched = command.output().context("running ctx fetch")?;
+        let dir = state.join(format!("example/windows/{}", window_id(&fetched)?));
+        let records = fs::read_to_string(dir.join("records.jsonl"));
+        let manifest = fs::read(dir.join("manifest.json"));
+        remove_scratch(&root)?;
+        let copies = records?
+            .lines()
+            .filter(|line| line.contains(r#""pointer":"echo:C0EXAMPLE01/record""#))
+            .count();
+        let manifest: Value = serde_json::from_slice(&manifest?)?;
+        let warned: Vec<String> = manifest
+            .get("warnings")
+            .and_then(Value::as_array)
+            .context("the manifest lists its warnings")?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|warning| warning.contains("more than once in this fetch"))
+            .map(str::to_owned)
+            .collect();
+        found.push((twice, copies, warned));
+    }
+    assert_eq!(
+        found,
+        vec![
+            (
+                true,
+                1,
+                vec![
+                    "source echo stream C0EXAMPLE01: 1 record(s) repeated a version of a message \
+                     the source sent more than once in this fetch and are not written again"
+                        .to_owned()
+                ]
+            ),
+            (false, 1, Vec::new()),
+        ]
+    );
+    Ok(())
+}
+
+/// A tree with the echo source and a GitHub source; `person_login` set when `ruled`.
+fn github_tree(root: &Path, ruled: bool) -> Result<PathBuf> {
+    let tree = root.join("tree");
+    fs::create_dir(&tree).with_context(|| format!("creating {}", tree.display()))?;
+    let rule = if ruled {
+        "person_login = \"example-person\"\n"
+    } else {
+        ""
+    };
+    fs::write(
+        tree.join("ctx.toml"),
+        format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\n{rule}"),
+    )
+    .with_context(|| format!("writing {}", tree.join("ctx.toml").display()))?;
+    Ok(tree)
+}
+
+/// Writes a completed window `id` under `data` holding a GitHub record for each of `pointers`.
+fn github_window(data: &Path, id: &str, pointers: &[&str]) -> Result<()> {
+    let dir = data.join("windows").join(id);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::write(
+        dir.join("manifest.json"),
+        format!(
+            "{{\"version\":1,\"window\":\"{id}\",\"generated_at\":\"2026-10-25T12:00:00Z\",\"window_end\":\"2026-10-25T12:00:00Z\",\"sources\":{{}},\"warnings\":[],\"exit_status\":\"ok\"}}"
+        ),
+    )?;
+    let mut records = String::new();
+    for pointer in pointers {
+        let stream = pointer.split(['#', '@']).next().unwrap_or(pointer);
+        std::fmt::Write::write_fmt(
+            &mut records,
+            format_args!(
+                "{{\"source\":\"github\",\"record\":{{\"pointer\":\"{pointer}\",\"stream\":\"{stream}\",\"ts\":\"2026-10-25T11:00:00Z\",\"author\":\"ada\",\"text\":\"a message\",\"raw\":null}}}}\n"
+            ),
+        )?;
+    }
+    fs::write(dir.join("records.jsonl"), records)?;
+    fs::write(dir.join("rendered.md"), "# window\n")?;
+    Ok(())
+}
+
+/// Each issue and pull request the windows after the marker name goes on the GitHub source's
+/// watch list, once, and a commit names none.
+#[test]
+fn watch_waiting_seeds_the_items_the_waiting_windows_name() -> Result<()> {
+    let root = scratch("watch-waiting")?;
+    let tree = github_tree(&root, true)?;
+    let state = root.join("state");
+    let data = root.join("data");
+    github_window(
+        &data,
+        "20261025T120000Z-0000",
+        &[
+            "github:example-org/tasks#58/comment/1",
+            "github:example-org/tasks#58",
+        ],
+    )?;
+    github_window(
+        &data,
+        "20261025T130000Z-0000",
+        &[
+            "github:example-org/tasks@d56570d",
+            "github:example-org/other#3",
+        ],
+    )?;
+    let fetched = command(&tree, &state)?
+        .env("CTX_DATA_DIR", &data)
+        .args([
+            "fetch",
+            "--watch-waiting",
+            "--source",
+            "echo",
+            "--window-end",
+            "2026-10-25T18:00:00Z",
+        ])
+        .output()
+        .context("running ctx fetch --watch-waiting")?;
+    let watch = fs::read_to_string(data.join("sources/github/watch.json"));
+    remove_scratch(&root)?;
+
+    let stderr = String::from_utf8_lossy(&fetched.stderr);
+    assert_eq!(fetched.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "ctx fetch: watch: seeded 2 item(s) from 2 window(s)"),
+        "{stderr}"
+    );
+    let watch: Value = serde_json::from_str(&watch.context("the watch list was written")?)?;
+    assert_eq!(
+        watch,
+        serde_json::json!({"version": 1, "items": {
+            "github:example-org/other": [3],
+            "github:example-org/tasks": [58],
+        }})
+    );
+    Ok(())
+}
+
+#[test]
+fn watch_waiting_needs_a_person_login() -> Result<()> {
+    let root = scratch("watch-waiting-unruled")?;
+    let tree = github_tree(&root, false)?;
+    let state = root.join("state");
+    let fetched = command(&tree, &state)?
+        .env("CTX_DATA_DIR", root.join("data"))
+        .args([
+            "fetch",
+            "--watch-waiting",
+            "--source",
+            "echo",
+            "--window-end",
+            "2026-10-25T18:00:00Z",
+        ])
+        .output()
+        .context("running ctx fetch --watch-waiting")?;
+    remove_scratch(&root)?;
+
+    assert_eq!(fetched.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&fetched.stdout);
+    assert!(
+        stdout.contains("--watch-waiting needs a github source with person_login"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+/// `ctx fetch --watch-items` adds the items a file names to the GitHub source's watch list,
+/// each once, and refuses a line that names no item before it writes a list.
+#[test]
+fn watch_items_seeds_the_items_a_file_names() -> Result<()> {
+    let root = scratch("watch-items")?;
+    let tree = github_tree(&root, true)?;
+    let state = root.join("state");
+    let data = root.join("data");
+    let listed = root.join("items.txt");
+    fs::write(
+        &listed,
+        "github:example-org/tasks#58\n\ngithub:example-org/other#3\ngithub:example-org/tasks#58\n",
+    )?;
+    let bad = root.join("bad.txt");
+    fs::write(
+        &bad,
+        "github:example-org/tasks#58\ngithub:example-org/tasks@d56570d\n",
+    )?;
+    let fetch = |file: &Path| -> Result<std::process::Output> {
+        command(&tree, &state)?
+            .env("CTX_DATA_DIR", &data)
+            .args(["fetch", "--watch-items"])
+            .arg(file)
+            .args(["--source", "echo", "--window-end", "2026-10-25T18:00:00Z"])
+            .output()
+            .context("running ctx fetch --watch-items")
+    };
+    let refused = fetch(&bad);
+    let refused_watch = data.join("sources/github/watch.json").exists();
+    let fetched = fetch(&listed);
+    let watch = fs::read_to_string(data.join("sources/github/watch.json"));
+    remove_scratch(&root)?;
+
+    let refused = refused?;
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&refused.stdout)
+            .contains("github:example-org/tasks@d56570d is not github:<owner>/<repo>#<number>"),
+        "{}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert!(!refused_watch, "a refused file wrote a watch list");
+    let fetched = fetched?;
+    let stderr = String::from_utf8_lossy(&fetched.stderr);
+    assert_eq!(fetched.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("ctx fetch: watch: seeded 2 item(s) from ")),
+        "{stderr}"
+    );
+    let watch: Value = serde_json::from_str(&watch.context("the watch list was written")?)?;
+    assert_eq!(
+        watch,
+        serde_json::json!({"version": 1, "items": {
+            "github:example-org/other": [3],
+            "github:example-org/tasks": [58],
+        }})
     );
     Ok(())
 }
