@@ -198,6 +198,13 @@ pub(super) fn cursor_differences(
     expected: &[DateTime<Utc>],
 ) -> Vec<String> {
     let mut reports = Vec::new();
+    if fetches.len() != expected.len() {
+        reports.push(format!(
+            "{channel}: {} fetches for {} expected cursors",
+            fetches.len(),
+            expected.len()
+        ));
+    }
     for (fetch, &expected) in fetches.iter().zip(expected) {
         let actual = stream_cursor(&fetch.messages, channel);
         let expected = expected.to_rfc3339_opts(SecondsFormat::Secs, true);
