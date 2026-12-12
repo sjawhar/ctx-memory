@@ -10,6 +10,8 @@ mod client_contract;
 mod cursors_and_commits;
 mod fetch_eligibility;
 mod fixtures;
+mod no_loss;
 mod pagination;
 mod public_repositories;
+mod stand;
 mod transport;

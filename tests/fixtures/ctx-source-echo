@@ -12,6 +12,11 @@ streams=$(printf '%s' "$request" | sed -n 's/.*"streams":\[\([^]]*\)\].*/\1/p')
 window_end=$(printf '%s' "$request" | sed -n 's/.*"window_end":"\([^"]*\)".*/\1/p')
 state_dir=$(printf '%s' "$request" | sed -n 's/.*"state_dir":"\([^"]*\)".*/\1/p')
 
+sleep_seconds=$(printf '%s' "$request" | sed -n 's/.*"sleep_seconds":\([0-9.]*\).*/\1/p')
+if [ -n "$sleep_seconds" ]; then
+    sleep "$sleep_seconds"
+fi
+
 if [ -n "${ECHO_SLEEP-}" ]; then
     sleep "$ECHO_SLEEP" &
     sleeper=$!
