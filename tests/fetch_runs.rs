@@ -625,13 +625,18 @@ fn fetch_runs_uses_odd_and_even_medians_and_includes_the_300_second_boundary() -
 #[ignore = "requires a jaq 3.1.1 binary"]
 fn fetch_runs_reports_the_same_lines_under_jaq() -> Result<()> {
     let jaq = std::env::var_os("CTX_TEST_JAQ").context("set CTX_TEST_JAQ to a jaq 3.1.1 binary")?;
+    let jq = Command::new("sh")
+        .args(["-c", "command -v jq"])
+        .output()
+        .context("finding jq")?;
+    anyhow::ensure!(jq.status.success(), "jq is not on PATH");
+    let jq = String::from_utf8(jq.stdout)?.trim().to_owned();
     for (label, durations) in [
         ("odd", &[1000, 10, 100][..]),
         ("even", &[1000, 100, 300, 200][..]),
         ("boundary", &[301, 299][..]),
     ] {
-        let jq =
-            measured_durations_with_jq(label, durations, None, Some(Path::new("/usr/bin/jq")))?;
+        let jq = measured_durations_with_jq(label, durations, None, Some(Path::new(&jq)))?;
         let jaq = measured_durations_with_jq(label, durations, None, Some(Path::new(&jaq)))?;
         assert_eq!(
             jaq.status.code(),
@@ -657,7 +662,7 @@ fn fetch_runs_reports_the_same_lines_under_jaq() -> Result<()> {
         "--to",
         "2026-12-05T18:15:00Z",
     ];
-    fake.set_jq(Path::new("/usr/bin/jq"))?;
+    fake.set_jq(Path::new(&jq))?;
     let jq = fake.run("us-central1", &args)?;
     fs::remove_file(fake.root.join("jq"))?;
     fake.set_jq(Path::new(&jaq))?;

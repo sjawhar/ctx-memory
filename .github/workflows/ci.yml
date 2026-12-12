@@ -40,7 +40,9 @@ jobs:
           curl -fsSLo "$RUNNER_TEMP/jaq" https://github.com/01mf02/jaq/releases/download/v3.1.1/jaq-x86_64-unknown-linux-gnu
           printf '%s  %s\n' 5922c7b67d9bd6841d6676d1f954410c6bf04b47203dcb661c4f052dfef7f454 "$RUNNER_TEMP/jaq" | sha256sum --check --strict
           chmod +x "$RUNNER_TEMP/jaq"
-          CTX_TEST_JAQ="$RUNNER_TEMP/jaq" cargo test --test fetch_runs -- --ignored jaq
+          set -o pipefail
+          CTX_TEST_JAQ="$RUNNER_TEMP/jaq" cargo test --test fetch_runs -- --ignored --exact fetch_runs_reports_the_same_lines_under_jaq | tee "$RUNNER_TEMP/jaq-test-output"
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/jaq-test-output"
       # The ingest runner's live probe drives the omp release runner/omp.lock pins, with the
       # SHA-256 it names, and a digest that does not match fails the step. The probe is
       # #[ignore]d in the plain run above, which has no omp. The test that needs root runs in the
