@@ -200,10 +200,15 @@ fn a_primary_limit_on_the_last_fact_query_stays_a_throttle() {
     );
 }
 
-fn facts_after_stop(
-    stopped: bool,
+struct FactObservation {
+    unread: Vec<Unread>,
     budget: u32,
-) -> Result<(Vec<Unread>, u32, Option<(String, u64)>, Vec<u64>, usize)> {
+    resume: Option<(String, u64)>,
+    watched: Vec<u64>,
+    queries: usize,
+}
+
+fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
     let fake = FakeGithub::default();
     let subject = repo("example-org", "tasks");
     let stream = stream_id(&subject);
@@ -233,18 +238,24 @@ fn facts_after_stop(
     let numbers: Vec<_> = (1..=20).collect();
     let followed = follow_items(&subject, &numbers, &mut facts, at(WINDOW_END)?, &mut reader);
     let watched = facts.watch.items(&stream).collect();
-    Ok((
-        followed.unread,
-        facts.budget.0,
-        facts.first_unread,
+    Ok(FactObservation {
+        unread: followed.unread,
+        budget: facts.budget.0,
+        resume: facts.first_unread,
         watched,
-        fake.fact_queries(),
-    ))
+        queries: fake.fact_queries(),
+    })
 }
 
 #[test]
 fn stopped_fact_chunks_are_throttled_without_consuming_budget_or_moving_resume() -> Result<()> {
-    let (unread, budget, resume, watched, queries) = facts_after_stop(true, 1)?;
+    let FactObservation {
+        unread,
+        budget,
+        resume,
+        watched,
+        queries,
+    } = facts_after_stop(true, 1)?;
     assert_eq!(
         unread,
         vec![Unread::new(
@@ -266,7 +277,13 @@ fn stopped_fact_chunks_are_throttled_without_consuming_budget_or_moving_resume()
 
 #[test]
 fn exhausted_fact_budget_still_holds_chunks_and_sets_resume() -> Result<()> {
-    let (unread, budget, resume, watched, queries) = facts_after_stop(false, 0)?;
+    let FactObservation {
+        unread,
+        budget,
+        resume,
+        watched,
+        queries,
+    } = facts_after_stop(false, 0)?;
     assert_eq!(
         unread,
         vec![Unread::new(

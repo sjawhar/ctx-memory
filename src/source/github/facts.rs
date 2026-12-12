@@ -126,22 +126,13 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // The resume point only orders the reads: the run starts there and goes round, so an item
-    // listed fresh below it is read too, or kept for the next run when the budget runs out.
-    if let Some((resume_stream, number)) = facts.watch.resume() {
-        if resume_stream == stream {
-            let split = asked.partition_point(|candidate| *candidate < number);
-            asked.rotate_left(split);
-        }
-    }
+    prioritize_resume(&mut asked, &stream, &facts.watch);
     let mut followed = Followed::default();
     let mut unread = 0_usize;
     let mut unanswered = 0_usize;
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
         if reader.globally_stopped() {
-            for number in chunk {
-                facts.watch.keep(&stream, *number);
-            }
+            hold_chunk(facts, &stream, chunk, false);
             *gaps.entry(UnreadReason::RestThrottled).or_default() += chunk.len();
             continue;
         }
@@ -151,15 +142,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         let mut items = match items {
             Ok(items) => items,
             Err(error) => {
-                for number in chunk {
-                    facts.watch.keep(&stream, *number);
-                }
-                if error.is::<FactBudgetExhausted>() {
-                    if let Some(number) = chunk.first() {
-                        facts
-                            .first_unread
-                            .get_or_insert_with(|| (stream.clone(), *number));
-                    }
+                let exhausted = error.is::<FactBudgetExhausted>();
+                hold_chunk(facts, &stream, chunk, exhausted);
+                if exhausted {
                     unread += chunk.len();
                 } else {
                     unanswered += chunk.len();
@@ -230,6 +215,29 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     }
     fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
     followed
+}
+
+/// Resume only orders the reads: fresh items below it are still read or kept for the next run.
+fn prioritize_resume(asked: &mut [u64], stream: &str, watch: &Watch) {
+    if let Some((resume_stream, number)) = watch.resume() {
+        if resume_stream == stream {
+            let split = asked.partition_point(|candidate| *candidate < number);
+            asked.rotate_left(split);
+        }
+    }
+}
+
+fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], exhausted: bool) {
+    for number in chunk {
+        facts.watch.keep(stream, *number);
+    }
+    if exhausted {
+        if let Some(number) = chunk.first() {
+            facts
+                .first_unread
+                .get_or_insert_with(|| (stream.to_owned(), *number));
+        }
+    }
 }
 
 /// How long the run waits before it asks again for a merge state GitHub had not worked out.

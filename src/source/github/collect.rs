@@ -1069,20 +1069,19 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         let page = loop {
             self.governor.charge();
             let refusal = match self.api.get(self.installation, url) {
-                Ok(page) => match page.kind {
-                    PageKind::Throttled(refusal) => {
+                Ok(page) => {
+                    if let PageKind::Throttled(refusal) = page.kind {
                         self.governor.observe_rate(
                             self.installation,
                             refusal.resource.as_deref().unwrap_or(REST_RESOURCE),
                             refusal.remaining,
                         );
                         refusal
-                    }
-                    _ => {
+                    } else {
                         self.governor.observe(self.installation, &page);
                         break page;
                     }
-                },
+                }
                 Err(error) if error.downcast_ref::<Throttled>().is_some() => {
                     let refusal = error.downcast::<Throttled>()?;
                     self.governor
