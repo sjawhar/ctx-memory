@@ -406,7 +406,15 @@ EOF
 			| select(($failed[.thread].count//0)<2) | del(.windows,.ack,.delivered)]')"
 	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
 	if ! run_cross_thread; then
-		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" | jq -cs '.[0].handled=.[1].handled | .[0]')"
+		# Keep a thread's handled state only when all its notes were applied. A decline or a
+		# missing acknowledgement restores its state from before the round.
+		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" "$round_notes" "${acknowledged_notes:-[]}" | jq -cs -L "$runner_lib" '
+			include "contract";
+			.[1].handled as $before | .[2] as $notes | .[3] as $acks | .[0]
+			| reduce ([$notes[] | . as $note
+				| select(any($acks[]; .disposition=="record" and note_identity==($note|note_identity))|not)
+				| .thread] | unique[]) as $key (.;
+				if $before|has($key) then .handled[$key]=$before[$key] else del(.handled[$key]) end)')"
 		# last_stop: how the last session the run judged stopped, the cross-thread step's when it
 		# judged one, else the last worker's.
 		if [ "${last_stop-}" != terminated ] && [ -z "${run_terminated-}" ]; then
@@ -608,6 +616,11 @@ cite_gate_failures() {
 run_cite_gate() {
 	gate_failed="$(cite_gate_failures "$cross_dir" "$gate_candidates")" || return 1
 	[ "$gate_failed" != '[]' ] || return 0
+	# A failed cite check invalidates the cross-session acknowledgement until the gate judges it.
+	acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$gate_failed" | jq -cs -L "$runner_lib" '
+		include "contract";
+		.[1] as $failed | [.[0][] | . as $ack
+			| select(any($failed[]; note_identity==($ack|note_identity))|not)]')" || return 1
 	gate_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}g"
 	gate_file="$gate_dir.round.json"
 	printf '%s\n' "$gate_failed" "$round_outcomes" "$round_written" "$round_changes" | jq -cs \
