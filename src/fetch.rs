@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -92,14 +92,21 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let reads = begin_backfills(context, data, options, &mut backfills)?;
 
     let sourcing = Instant::now();
-    for (spec, span) in reads {
-        check_lease(lease.as_ref(), &format!("fetching {}", spec.id))?;
-        let running = Instant::now();
-        let result = run_source(context, data, spec, &span, &cursors, &schemes, &exclusion)?;
+    let prepared = reads
+        .into_iter()
+        .map(|(spec, span)| {
+            prepare_source(&context.tree, data, spec, &span, &cursors, &exclusion)
+                .map(|prepared| (prepared, span))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    check_lease(lease.as_ref(), "fetching the sources")?;
+    let results = run_sources(&prepared, &schemes)?;
+    for ((source, span), (result, elapsed)) in prepared.iter().zip(results) {
+        let spec = source.spec;
         eprintln!(
             "ctx fetch: source {}: {:.1} s",
             spec.id,
-            running.elapsed().as_secs_f64()
+            elapsed.as_secs_f64()
         );
         collected.warnings.extend(span.warning(&spec.id, &result));
         collect_source_result(
@@ -705,22 +712,92 @@ fn begin_backfills<'a>(
     Ok(reads)
 }
 
-fn run_source(
-    context: &Context,
+fn run_sources(
+    prepared: &[(Prepared<'_>, Span)],
+    schemes: &crate::pointer::Schemes,
+) -> Result<Vec<(SourceRun, Duration)>> {
+    let mut lanes: BTreeMap<&str, Vec<(usize, &Prepared<'_>)>> = BTreeMap::new();
+    for (index, (source, _)) in prepared.iter().enumerate() {
+        lanes
+            .entry(&source.spec.kind)
+            .or_default()
+            .push((index, source));
+    }
+    let joined = std::thread::scope(|scope| {
+        let handles = lanes
+            .values()
+            .map(|lane| {
+                scope.spawn(move || {
+                    let mut results = Vec::with_capacity(lane.len());
+                    for &(index, source) in lane {
+                        let started = Instant::now();
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_prepared(source, schemes)
+                        }))
+                        .map_err(|panic| source_panic(&source.spec.id, &*panic))?;
+                        results.push((index, result, started.elapsed()));
+                    }
+                    Ok::<_, anyhow::Error>(results)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .zip(lanes.values())
+            .map(|(handle, lane)| {
+                let id = lane
+                    .first()
+                    .map_or("unknown", |(_, source)| source.spec.id.as_str());
+                handle.join().map_err(|panic| source_panic(id, &*panic))?
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut results = std::iter::repeat_with(|| None)
+        .take(prepared.len())
+        .collect::<Vec<_>>();
+    for lane in joined {
+        for (index, result, elapsed) in lane? {
+            let slot = results
+                .get_mut(index)
+                .context("source lane returned an invalid index")?;
+            *slot = Some((result, elapsed));
+        }
+    }
+    results
+        .into_iter()
+        .map(|result| result.context("source lane returned no result"))
+        .collect()
+}
+
+fn source_panic(id: &str, panic: &(dyn std::any::Any + Send)) -> anyhow::Error {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic");
+    anyhow!("source {id} panicked: {message}")
+}
+
+struct Prepared<'a> {
+    spec: &'a SourceConfig,
+    request: SourceRequest,
+    cursors: BTreeMap<String, String>,
+    discovered: Vec<source::DiscoveredStream>,
+}
+
+fn prepare_source<'a>(
+    tree: &crate::tree::Tree,
     data: &DataDir,
-    spec: &SourceConfig,
+    spec: &'a SourceConfig,
     span: &Span,
     cursors: &Cursors,
-    schemes: &crate::pointer::Schemes,
     exclusion: &Exclusion,
-) -> Result<SourceRun> {
+) -> Result<Prepared<'a>> {
     let scheme = source::scheme(spec)?;
     let discovered = spec
         .discover_field
         .as_deref()
-        .map_or_else(Vec::new, |field| {
-            source::discover_streams(&context.tree, field)
-        });
+        .map_or_else(Vec::new, |field| source::discover_streams(tree, field));
     let requested_cursors = cursors
         .sources
         .get(&spec.id)
@@ -747,19 +824,29 @@ fn run_source(
         state_dir,
         exclude: source_exclude(spec, exclusion),
     });
-    let mut session = Session::new(&request, schemes);
-    let outcome = match source::open(spec, request.source().scheme.as_str()) {
+    Ok(Prepared {
+        spec,
+        request,
+        cursors: requested_cursors,
+        discovered,
+    })
+}
+
+fn run_prepared(prepared: &Prepared<'_>, schemes: &crate::pointer::Schemes) -> SourceRun {
+    let request = &prepared.request;
+    let mut session = Session::new(request, schemes);
+    let outcome = match source::open(prepared.spec, request.source().scheme.as_str()) {
         Ok(source) => {
-            let run = source.run(&request, &mut |message| session.accept(message).map(|_| ()));
+            let run = source.run(request, &mut |message| session.accept(message).map(|_| ()));
             session.finish(run)
         }
         Err(error) => session.finish(Err(error)),
     };
-    Ok(SourceRun {
-        cursors: requested_cursors,
-        discovered,
+    SourceRun {
+        cursors: prepared.cursors.clone(),
+        discovered: prepared.discovered.clone(),
         outcome,
-    })
+    }
 }
 
 /// What one fetch execution accumulates across its sources.

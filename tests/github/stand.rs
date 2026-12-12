@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ pub(super) struct Stand {
     pub(super) since_drops: BTreeSet<u64>,
     pub(super) changes: Vec<(String, Change)>,
     pub(super) arrivals: Vec<Arrival>,
+    pub(super) rendezvous: Option<(PathBuf, PathBuf, PathBuf)>,
 }
 #[derive(Default)]
 pub(super) struct StandRepo {
@@ -64,7 +66,7 @@ impl Stand {
             let at = Instant::now();
             let n = active.fetch_add(1, Ordering::SeqCst) + 1;
             maximum.fetch_max(n, Ordering::SeqCst);
-            let (response, index) = {
+            let (response, index, rendezvous) = {
                 let mut stand = serving
                     .lock()
                     .map_err(|_| anyhow!("GitHub stand-in poisoned"))?;
@@ -103,8 +105,28 @@ impl Stand {
                         i += 1;
                     }
                 }
-                (response, index)
+                (response, index, stand.rendezvous.clone())
             };
+            if let Some((echo_started, github_started, timed_out)) = rendezvous {
+                if std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&github_started)
+                    .is_ok()
+                {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !echo_started.exists() {
+                        if Instant::now() >= deadline {
+                            std::fs::write(
+                                &timed_out,
+                                "GitHub timed out waiting for the echo source",
+                            )?;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
             let hash = request
                 .target
                 .bytes()

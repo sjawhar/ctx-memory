@@ -247,8 +247,36 @@ fn window(root: &Path, id: &str) -> Result<WindowSeen> {
     })
 }
 pub(super) fn run_scenario(settings: &str, per_run: &[&str]) -> Result<(Observed, usize)> {
-    let (observed, max, _, _) = run_configured(scenario(), &ENDS, settings, per_run)?;
+    let (observed, max, _, _) = run_configured(scenario(), &ENDS, settings, per_run, false)?;
     Ok((observed, max))
+}
+
+fn run_scenario_with_rendezvous(
+    settings: &str,
+    per_run: &[&str],
+    rendezvous: bool,
+) -> Result<(Observed, usize)> {
+    let (observed, max, _, _) = run_configured(scenario(), &ENDS, settings, per_run, rendezvous)?;
+    Ok((observed, max))
+}
+
+fn clear_rendezvous(paths: &[&Path]) -> Result<()> {
+    for path in paths {
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_rendezvous(echo: &Path, github: &Path, timed_out: &Path) -> Result<()> {
+    ensure!(
+        !timed_out.exists(),
+        "GitHub timed out waiting for the echo source"
+    );
+    ensure!(echo.exists(), "echo source never started");
+    ensure!(github.exists(), "GitHub never started");
+    Ok(())
 }
 
 type Versions = BTreeMap<String, (String, String)>;
@@ -287,17 +315,69 @@ fn versions(stand: &Stand) -> Versions {
     versions
 }
 
+fn scenario_command(
+    root: &Path,
+    tree: &Path,
+    address: std::net::SocketAddr,
+    end: &str,
+) -> Result<Command> {
+    let credential =
+        json!({"app_id":"1234567","private_key":include_str!("../fixtures/jwt-signing-key.pem")})
+            .to_string();
+    let path = format!(
+        "{}/tests/fixtures:{}",
+        env!("CARGO_MANIFEST_DIR"),
+        std::env::var("PATH")?
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctx"));
+    cmd.args(["--json", "--memory"])
+        .arg(tree)
+        .args(["fetch", "--window-end", end])
+        .env("CTX_STATE_DIR", root.join("state"))
+        .env("CTX_DATA_DIR", root.join("data"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("CTX_GITHUB_API", format!("http://{address}"))
+        .env("CTX_CREDENTIAL_GITHUB_APP", credential)
+        .env("CTX_GITHUB_INSTALLATIONS", "1000002")
+        .env("PATH", path);
+    for name in [
+        "CTX_SERVER",
+        "CTX_MEMORY",
+        "CTX_MEMORY_REMOTE",
+        "CTX_EXCLUDE",
+        "CTX_LEASE_BUCKET",
+        "CLOUD_RUN_JOB",
+        "CTX_EMBED_MODEL",
+        "CTX_SECRET_GITHUB_APP",
+        "CTX_CREDENTIAL_GITHUB_APP_FILE",
+    ] {
+        cmd.env_remove(name);
+    }
+    Ok(cmd)
+}
+
 fn run_configured(
-    stand: Stand,
+    mut stand: Stand,
     ends: &[&str],
     settings: &str,
     per_run: &[&str],
+    rendezvous: bool,
 ) -> Result<(Observed, usize, Snapshots, Vec<Vec<String>>)> {
-    let served = stand.serve()?;
     let root = scratch(&format!(
         "no-loss-{}",
         NEXT_SCENARIO.fetch_add(1, Ordering::Relaxed)
     ))?;
+    let echo_started = root.join("echo-started");
+    let github_started = root.join("github-started");
+    let timed_out = root.join("github-timed-out");
+    if rendezvous {
+        stand.rendezvous = Some((
+            echo_started.clone(),
+            github_started.clone(),
+            timed_out.clone(),
+        ));
+    }
+    let served = stand.serve()?;
     let tree = root.join("tree");
     fs::create_dir_all(&tree)?;
     let mut windows = Vec::new();
@@ -305,6 +385,9 @@ fn run_configured(
     let mut snapshots = Vec::new();
     let mut requests = Vec::new();
     for (i, end) in ends.iter().enumerate() {
+        if rendezvous {
+            clear_rendezvous(&[&echo_started, &github_started, &timed_out])?;
+        }
         if i > 0 {
             between_runs(
                 i,
@@ -318,39 +401,19 @@ fn run_configured(
             .map_err(|_| anyhow!("stand poisoned"))?
             .arrivals
             .len();
-        fs::write(tree.join("ctx.toml"), format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"before\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\nsleep_seconds = 1\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\nagent_logins = [\"*-agent\"]\n{settings}{}\n\n[[sources]]\nid = \"after\"\nkind = \"echo\"\nscheme = \"second\"\nstreams = [\"C0EXAMPLE02\"]\n", per_run.get(i).unwrap_or(&"")))?;
-        let credential = json!({"app_id":"1234567","private_key":include_str!("../fixtures/jwt-signing-key.pem")}).to_string();
-        let path = format!(
-            "{}/tests/fixtures:{}",
-            env!("CARGO_MANIFEST_DIR"),
-            std::env::var("PATH")?
-        );
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctx"));
-        cmd.args(["--json", "--memory"])
-            .arg(&tree)
-            .args(["fetch", "--window-end", end])
-            .env("CTX_STATE_DIR", root.join("state"))
-            .env("CTX_DATA_DIR", root.join("data"))
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("CTX_GITHUB_API", format!("http://{}", served.address))
-            .env("CTX_CREDENTIAL_GITHUB_APP", credential)
-            .env("CTX_GITHUB_INSTALLATIONS", "1000002")
-            .env("PATH", path);
-        for name in [
-            "CTX_SERVER",
-            "CTX_MEMORY",
-            "CTX_MEMORY_REMOTE",
-            "CTX_EXCLUDE",
-            "CTX_LEASE_BUCKET",
-            "CLOUD_RUN_JOB",
-            "CTX_EMBED_MODEL",
-            "CTX_SECRET_GITHUB_APP",
-            "CTX_CREDENTIAL_GITHUB_APP_FILE",
-        ] {
-            cmd.env_remove(name);
+        let sleep_seconds = i32::from(!rendezvous);
+        fs::write(tree.join("ctx.toml"), format!("version = 1\nid = \"example\"\n\n[[sources]]\nid = \"before\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\nsleep_seconds = {sleep_seconds}\n\n[[sources]]\nid = \"github\"\nkind = \"github\"\nperson_login = \"example-person\"\nagent_logins = [\"*-agent\"]\n{settings}{}\n\n[[sources]]\nid = \"after\"\nkind = \"echo\"\nscheme = \"second\"\nstreams = [\"C0EXAMPLE02\"]\n", per_run.get(i).unwrap_or(&"")))?;
+        let mut cmd = scenario_command(&root, &tree, served.address, end)?;
+        if rendezvous {
+            cmd.env("ECHO_REQUEST_OUT", &echo_started)
+                .env("ECHO_WAIT_FOR", &github_started)
+                .env("ECHO_WAIT_BOUND", "1");
         }
         let out = cmd.output()?;
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if rendezvous {
+            check_rendezvous(&echo_started, &github_started, &timed_out)?;
+        }
         ensure!(
             out.status.success(),
             "fetch failed: {} {err}",
@@ -513,7 +576,7 @@ fn changed_run(drop_comment: bool) -> Result<(Observed, Snapshots)> {
         "2026-10-27T01:00:00Z",
     ];
     let (observed, _, snapshots, _) =
-        run_configured(changing_scenario(drop_comment), &ends, "", &[])?;
+        run_configured(changing_scenario(drop_comment), &ends, "", &[], false)?;
     let (_, after_first) = snapshots.first().context("missing first snapshot")?;
     ensure!(
         !after_first.contains_key("github:example-org/alpha#7/comment/7010"),
@@ -562,7 +625,7 @@ fn the_invariant_check_reports_a_comment_a_since_answer_left_out() -> Result<()>
 }
 #[test]
 fn the_reader_matches_the_golden_windows() -> Result<()> {
-    let (observed, _, _, requests) = run_configured(scenario(), &ENDS, "", &[])?;
+    let (observed, _, _, requests) = run_configured(scenario(), &ENDS, "", &[], false)?;
     let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/github/golden/no_loss.json");
     let value = json!({"generated_by":"ctx 0.4.11","reader":"v0.4.11","observed":observed});
     if std::env::var("CTX_WRITE_GOLDEN").as_deref() == Ok("1") {
@@ -646,33 +709,87 @@ fn the_reader_matches_the_golden_windows() -> Result<()> {
     assert_eq!(value, expected, "the reader changed the golden windows");
     Ok(())
 }
+
+fn two_github_sources_max_in_flight() -> Result<usize> {
+    let served = scenario().serve()?;
+    let root = scratch("two-github-sources")?;
+    let tree = root.join("tree");
+    fs::create_dir_all(&tree)?;
+    let exclusions =
+        "exclude_repository_ids = [9100000001, 9100000002, 9100000003, 9100000004, 9100000005]";
+    fs::write(tree.join("ctx.toml"), format!(
+        "version = 1\nid = \"example\"\n[[sources]]\nid = \"github-one\"\nkind = \"github\"\nscheme = \"github\"\n{exclusions}\n[[sources]]\nid = \"github-two\"\nkind = \"github\"\nscheme = \"github2\"\n{exclusions}\n"
+    ))?;
+    let credential =
+        json!({"app_id":"1234567","private_key":include_str!("../fixtures/jwt-signing-key.pem")})
+            .to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .args(["--json", "--memory"])
+        .arg(&tree)
+        .args(["fetch", "--content-net", "--window-end", ENDS[0]])
+        .env("CTX_STATE_DIR", root.join("state"))
+        .env("CTX_DATA_DIR", root.join("data"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("CTX_GITHUB_API", format!("http://{}", served.address))
+        .env("CTX_CREDENTIAL_GITHUB_APP", credential)
+        .env("CTX_GITHUB_INSTALLATIONS", "1000002")
+        .env_remove("CTX_SECRET_GITHUB_APP")
+        .env_remove("CTX_CREDENTIAL_GITHUB_APP_FILE")
+        .env_remove("CTX_LEASE_BUCKET")
+        .env_remove("CLOUD_RUN_JOB")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        answer.pointer("/data/sources/github-one").is_some()
+            && answer.pointer("/data/sources/github-two").is_some(),
+        "both GitHub sources must run"
+    );
+    let max = served.max_in_flight.load(Ordering::SeqCst);
+    fs::remove_dir_all(root)?;
+    Ok(max)
+}
+
 #[test]
 fn github_never_has_two_requests_in_flight() -> Result<()> {
     let (_, max) = run_scenario("", &[])?;
     assert_eq!(max, 1);
+    assert_eq!(
+        two_github_sources_max_in_flight()?,
+        1,
+        "two GitHub sources sent requests concurrently"
+    );
     Ok(())
 }
 #[test]
-fn v0411_reads_the_sources_one_after_another() -> Result<()> {
-    let (observed, _) = run_scenario("", &[])?;
-    for stderr in &observed.stderr {
-        let source_sum: f64 = stderr
-            .lines()
-            .filter(|s| s.starts_with("ctx fetch: source "))
-            .filter_map(|s| s.split_whitespace().rev().nth(1)?.parse::<f64>().ok())
-            .sum();
-        let line = stderr
-            .lines()
-            .find(|s| s.starts_with("ctx fetch: timing:"))
-            .context("missing timing")?;
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let sources: f64 = fields
-            .iter()
-            .position(|s| *s == "sources")
-            .and_then(|i| fields.get(i + 1))
-            .context("missing sources")?
-            .parse()?;
-        assert!(sources >= source_sum - 0.2, "{line}, sum {source_sum}");
+fn the_concurrent_sources_match_the_golden_windows() -> Result<()> {
+    let (observed, _) = run_scenario_with_rendezvous("", &[], true)?;
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/github/golden/no_loss.json");
+    let expected = read_json(&golden)?;
+    let actual = json!({"generated_by":"ctx 0.4.11","reader":"v0.4.11","observed":&observed});
+    let windows = expected
+        .pointer("/observed/windows")
+        .and_then(Value::as_array)
+        .context("golden windows are missing")?;
+    assert_eq!(
+        observed.windows.len(),
+        windows.len(),
+        "window count changed"
+    );
+    for (index, (window, golden)) in observed.windows.iter().zip(windows).enumerate() {
+        assert_eq!(
+            json!(window.record_order),
+            golden["record_order"],
+            "record_order changed in window {index}"
+        );
     }
+    assert_eq!(
+        actual, expected,
+        "the reader changed the golden windows, including record_order"
+    );
     Ok(())
 }

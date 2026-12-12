@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -5,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::Value;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -2882,4 +2884,346 @@ mod replay {
         assert_eq!(unlocked.windows.len(), 1, "{unlocked:?}");
         Ok(())
     }
+}
+
+fn concurrent_sources_tree(
+    root: &Path,
+    second: bool,
+    first_sleep: f64,
+    second_sleep: f64,
+) -> Result<PathBuf> {
+    use std::fmt::Write as _;
+    let tree = tree(root)?;
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ctx-source-echo"),
+        root.join("ctx-source-echo2"),
+    )?;
+    let mut config = format!(
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"first\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\nsleep_seconds = {first_sleep}\n",
+    );
+    if second {
+        write!(
+            config,
+            "\n[[sources]]\nid = \"second\"\nkind = \"echo2\"\nscheme = \"second\"\nstreams = [\"C0EXAMPLE02\"]\nsleep_seconds = {second_sleep}\n"
+        )?;
+    }
+    fs::write(tree.join("ctx.toml"), config)?;
+    Ok(tree)
+}
+
+fn source_phase_seconds(output: &Output) -> Result<f64> {
+    let lines = fetch_lines(output);
+    let timing = lines
+        .iter()
+        .find(|line| line.starts_with("ctx fetch: timing: "))
+        .context("fetch has no timing line")?;
+    let value = timing
+        .split(", ")
+        .find_map(|part| part.strip_prefix("sources "))
+        .and_then(|part| part.strip_suffix(" s"))
+        .context("timing line has no sources phase")?;
+    Ok(value.parse()?)
+}
+
+fn timed_sources(second: bool) -> Result<f64> {
+    let root = scratch("sources-timing")?;
+    let tree = concurrent_sources_tree(&root, second, 1.5, 1.5)?;
+    let output = command(&tree, &root.join("state"))?
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), fixture_path()?.display()),
+        )
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seconds = source_phase_seconds(&output)?;
+    remove_scratch(&root)?;
+    Ok(seconds)
+}
+
+#[test]
+fn one_source_takes_its_own_time() -> Result<()> {
+    let seconds = timed_sources(false)?;
+    assert!(seconds >= 1.5, "one source took {seconds} s");
+    Ok(())
+}
+
+#[test]
+fn sources_run_at_the_same_time() -> Result<()> {
+    let seconds = timed_sources(true)?;
+    assert!(seconds < 2.5, "two sources took {seconds} s");
+    Ok(())
+}
+
+#[test]
+fn sources_of_the_same_kind_run_in_configuration_order() -> Result<()> {
+    let root = scratch("source-kind-order")?;
+    let tree = tree(&root)?;
+    fs::write(tree.join("ctx.toml"), concat!(
+        "version = 1\nid = \"example\"\n",
+        "[[sources]]\nid = \"first\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n",
+        "[[sources]]\nid = \"second\"\nkind = \"echo\"\nscheme = \"other\"\nstreams = [\"C0EXAMPLE02\"]\n"
+    ))?;
+    let wrapper = root.join("ctx-source-echo");
+    support::write_executable(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+request=$(cat)
+case "$request" in
+  *C0EXAMPLE01*) id=first ;;
+  *C0EXAMPLE02*) id=second ;;
+  *) exit 1 ;;
+esac
+printf 'start %s\n' "$id" >>"$ECHO_ORDER_LOG"
+printf '%s\n' "$request" | "$ECHO_REAL_SOURCE"
+printf 'end %s\n' "$id" >>"$ECHO_ORDER_LOG"
+"#,
+    )?;
+    let order = root.join("order");
+    let output = command(&tree, &root.join("state"))?
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), fixture_path()?.display()),
+        )
+        .env("ECHO_ORDER_LOG", &order)
+        .env(
+            "ECHO_REAL_SOURCE",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ctx-source-echo"),
+        )
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let events = fs::read_to_string(&order)?;
+    remove_scratch(&root)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(events, "start first\nend first\nstart second\nend second\n");
+    Ok(())
+}
+
+#[test]
+fn a_source_that_cannot_be_prepared_runs_no_source() -> Result<()> {
+    let root = scratch("prepare-before-running")?;
+    let tree = concurrent_sources_tree(&root, true, 1.0, 0.0)?;
+    let state = root.join("state");
+    let sources = state.join("example/sources");
+    fs::create_dir_all(&sources)?;
+    fs::write(sources.join("second"), "not a directory")?;
+    let request = root.join("request.json");
+    let output = command(&tree, &state)?
+        .env("ECHO_REQUEST_OUT", &request)
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let ran = request.exists();
+    remove_scratch(&root)?;
+    assert!(!output.status.success());
+    assert!(
+        !ran,
+        "the first source ran before the second failed preparation"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_source_beside_a_slow_one_holds_only_its_own_cursor() -> Result<()> {
+    let root = scratch("one-source-fails")?;
+    let tree = concurrent_sources_tree(&root, true, 1.0, 0.0)?;
+    let state = root.join("state");
+    let output = command(&tree, &state)?
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), fixture_path()?.display()),
+        )
+        .env("ECHO_FAIL_STREAM", "C0EXAMPLE02")
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let id = window_id(&output)?;
+    let data = state.join("example");
+    let records = fs::read_to_string(data.join("windows").join(&id).join("records.jsonl"))?;
+    let manifest: Value = serde_json::from_slice(&fs::read(
+        data.join("windows").join(&id).join("manifest.json"),
+    )?)?;
+    let cursors: Value = serde_json::from_slice(&fs::read(data.join("cursors.json"))?)?;
+    remove_scratch(&root)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(records.contains("echo:C0EXAMPLE01/record"), "{records}");
+    assert_eq!(
+        manifest
+            .pointer("/sources/first/status")
+            .and_then(Value::as_str),
+        Some("ok")
+    );
+    assert_eq!(
+        manifest
+            .pointer("/sources/second/streams/C0EXAMPLE02/status")
+            .and_then(Value::as_str),
+        Some("error")
+    );
+    assert_eq!(
+        cursors
+            .pointer("/sources/first/C0EXAMPLE01/cursor")
+            .and_then(Value::as_str),
+        Some("2026-10-25T18:00:00Z")
+    );
+    assert!(
+        cursors.pointer("/sources/second/C0EXAMPLE02").is_none(),
+        "{cursors}"
+    );
+    Ok(())
+}
+
+fn run_two_slack_sources(
+    root: &Path,
+    address: std::net::SocketAddr,
+    storage: &support::fake_gcs::FakeGcs,
+) -> Result<(Output, Value)> {
+    let tree = tree(root)?;
+    fs::write(tree.join("ctx.toml"), concat!(
+        "version = 1\nid = \"example\"\n",
+        "[[sources]]\nid = \"first\"\nkind = \"slack\"\nscheme = \"slack\"\nworkspace = \"example\"\n",
+        "[[sources]]\nid = \"second\"\nkind = \"slack\"\nscheme = \"other-slack\"\nworkspace = \"example\"\n"
+    ))?;
+    // Refuse Web API connections locally after the real credential rotation.
+    let output = command(&tree, &root.join("state"))?
+        .env("CTX_LEASE_BUCKET", "example-bucket")
+        .env("CTX_STORAGE_URL", storage.url())
+        .env("GCE_METADATA_HOST", address.to_string())
+        .env("CTX_SECRET_MANAGER_URL", format!("http://{address}"))
+        .env("CTX_SECRET_SLACK", "projects/example/secrets/slack")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let id = window_id(&output)?;
+    let manifest = serde_json::from_slice(&fs::read(
+        root.join("state/example/windows")
+            .join(id)
+            .join("manifest.json"),
+    )?)?;
+    Ok((output, manifest))
+}
+
+fn slack_metadata_response() -> support::fake_http::Response {
+    let token = "metadata-token";
+    support::fake_http::Response::json(200, serde_json::json!({"access_token": token}).to_string())
+}
+
+fn slack_refresh_response() -> support::fake_http::Response {
+    let access = "new-access";
+    let refresh = "new-refresh";
+    support::fake_http::Response::json(
+        200,
+        serde_json::json!({"access_token": access, "refresh_token": refresh, "expires_in":43200})
+            .to_string(),
+    )
+}
+
+#[test]
+fn two_slack_sources_redeem_and_save_one_rotating_credential() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde_json::json;
+    use std::sync::{Arc, Condvar, Mutex};
+    use support::fake_http::{self, Response};
+
+    #[derive(Default)]
+    struct State {
+        credential: Value,
+        reads: usize,
+        refreshes: usize,
+        saves: usize,
+    }
+    let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+    let serving = Arc::clone(&state);
+    let address = fake_http::serve("Slack credential fixture", move |request, body| {
+        let (lock, changed) = &*serving;
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/computeMetadata/v1/instance/service-accounts/default/token") => {
+                Ok(slack_metadata_response())
+            }
+            ("GET", "/v1/projects/example/secrets/slack/versions/latest:access") => {
+                let mut state = lock
+                    .lock()
+                    .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+                state.reads += 1;
+                changed.notify_all();
+                Ok(Response::json(
+                    200,
+                    json!({"payload":{"data": STANDARD.encode(state.credential.to_string())}})
+                        .to_string(),
+                ))
+            }
+            ("POST", "/token") => {
+                let mut state = lock
+                    .lock()
+                    .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+                state.refreshes += 1;
+                let (_state, _) = changed
+                    .wait_timeout_while(state, Duration::from_secs(3), |state| state.reads < 2)
+                    .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+                Ok(slack_refresh_response())
+            }
+            ("POST", "/v1/projects/example/secrets/slack:addVersion") => {
+                let payload: Value = serde_json::from_slice(body)?;
+                let encoded = payload
+                    .pointer("/payload/data")
+                    .and_then(Value::as_str)
+                    .context("missing secret data")?;
+                let credential: Value = serde_json::from_slice(&STANDARD.decode(encoded)?)?;
+                let mut state = lock
+                    .lock()
+                    .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+                state.saves += 1;
+                state.credential = credential;
+                Ok(Response::json(200, r#"{"name":"version-2"}"#))
+            }
+            _ => Ok(Response::json(404, "{}")),
+        }
+    })?;
+    state
+        .0
+        .lock()
+        .map_err(|_| anyhow!("Slack fixture lock poisoned"))?
+        .credential = json!({
+        "access":"old-access", "refresh":"old-refresh", "expires":"2000-01-01T00:00:00Z",
+        "client_id":"example-client", "token_url":format!("http://{address}/token"), "resource":"example"
+    });
+    let storage = support::fake_gcs::FakeGcs::start()?;
+    let root = scratch("slack-rotation-lane")?;
+    let (output, manifest) = run_two_slack_sources(&root, address, &storage)?;
+    let state = state
+        .0
+        .lock()
+        .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+    assert_eq!(
+        state.refreshes,
+        1,
+        "credential refresh count: {manifest}, {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        state.saves, 1,
+        "the rotated credential was saved more than once"
+    );
+    assert_eq!(
+        state.credential.get("refresh").and_then(Value::as_str),
+        Some("new-refresh")
+    );
+    assert!(manifest
+        .pointer("/sources/first")
+        .is_some_and(Value::is_object));
+    assert!(manifest
+        .pointer("/sources/second")
+        .is_some_and(Value::is_object));
+    drop(state);
+    remove_scratch(&root)?;
+    Ok(())
 }
