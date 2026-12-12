@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -26,6 +26,7 @@ pub(super) struct Stand {
     pub(super) changes: Vec<(String, Change)>,
     pub(super) arrivals: Vec<Arrival>,
     pub(super) rendezvous: Option<(PathBuf, PathBuf, PathBuf)>,
+    pub(super) hold_first_for_overlap: bool,
 }
 #[derive(Default)]
 pub(super) struct StandRepo {
@@ -56,6 +57,25 @@ pub(super) struct Served {
     pub(super) stand: Arc<Mutex<Stand>>,
     pub(super) max_in_flight: Arc<AtomicUsize>,
 }
+
+fn hold_first_request(gate: &(Mutex<usize>, Condvar), index: usize, enabled: bool) -> Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    let (lock, signal) = gate;
+    let mut count = lock
+        .lock()
+        .map_err(|_| anyhow!("overlap barrier poisoned"))?;
+    *count += 1;
+    signal.notify_all();
+    if index == 0 {
+        let _ = signal
+            .wait_timeout_while(count, Duration::from_secs(2), |count| *count < 2)
+            .map_err(|_| anyhow!("overlap barrier poisoned"))?;
+    }
+    Ok(())
+}
+
 impl Stand {
     pub(super) fn serve(self) -> Result<Served> {
         let stand = Arc::new(Mutex::new(self));
@@ -63,11 +83,12 @@ impl Stand {
         let active = Arc::new(AtomicUsize::new(0));
         let max = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::clone(&max);
+        let overlap_gate = Arc::new((Mutex::new(0_usize), Condvar::new()));
         let address = fake_http::serve("a multi-repository GitHub", move |request, _| {
             let at = Instant::now();
             let n = active.fetch_add(1, Ordering::SeqCst) + 1;
             maximum.fetch_max(n, Ordering::SeqCst);
-            let (response, index, rendezvous) = {
+            let (response, index, rendezvous, hold_first) = {
                 let mut stand = serving
                     .lock()
                     .map_err(|_| anyhow!("GitHub stand-in poisoned"))?;
@@ -106,8 +127,14 @@ impl Stand {
                         i += 1;
                     }
                 }
-                (response, index, stand.rendezvous.clone())
+                (
+                    response,
+                    index,
+                    stand.rendezvous.clone(),
+                    stand.hold_first_for_overlap,
+                )
             };
+            hold_first_request(&overlap_gate, index, hold_first)?;
             if let Some((echo_started, github_started, timed_out)) = rendezvous {
                 if std::fs::OpenOptions::new()
                     .write(true)

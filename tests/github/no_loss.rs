@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::fixtures::scratch;
-use super::stand::{Arrival, Stand, StandRepo};
+use super::stand::{Arrival, Stand, StandRepo, Throttle};
 
 static NEXT_SCENARIO: AtomicUsize = AtomicUsize::new(0);
 
@@ -710,8 +710,11 @@ fn the_reader_matches_the_golden_windows() -> Result<()> {
     Ok(())
 }
 
-fn two_github_sources_max_in_flight() -> Result<usize> {
-    let served = scenario().serve()?;
+fn two_github_sources(throttle: Vec<Throttle>) -> Result<(usize, Vec<Arrival>)> {
+    let mut stand = scenario();
+    stand.hold_first_for_overlap = throttle.is_empty();
+    stand.throttle = throttle;
+    let served = stand.serve()?;
     let root = scratch("two-github-sources")?;
     let tree = root.join("tree");
     fs::create_dir_all(&tree)?;
@@ -750,8 +753,14 @@ fn two_github_sources_max_in_flight() -> Result<usize> {
         "both GitHub sources must run"
     );
     let max = served.max_in_flight.load(Ordering::SeqCst);
+    let arrivals = served
+        .stand
+        .lock()
+        .map_err(|_| anyhow!("stand-in poisoned"))?
+        .arrivals
+        .clone();
     fs::remove_dir_all(root)?;
-    Ok(max)
+    Ok((max, arrivals))
 }
 
 #[test]
@@ -759,9 +768,26 @@ fn github_never_has_two_requests_in_flight() -> Result<()> {
     let (_, max) = run_scenario("", &[])?;
     assert_eq!(max, 1);
     assert_eq!(
-        two_github_sources_max_in_flight()?,
+        two_github_sources(vec![])?.0,
         1,
         "two GitHub sources sent requests concurrently"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_second_limit_stops_later_github_sources() -> Result<()> {
+    let limit = |ordinal| Throttle {
+        ordinal,
+        status: 403,
+        retry_after: Some(0),
+        remaining: 4000,
+    };
+    let (_, arrivals) = two_github_sources(vec![limit(2), limit(3)])?;
+    assert_eq!(
+        arrivals.len(),
+        3,
+        "a later source sent requests: {arrivals:?}"
     );
     Ok(())
 }

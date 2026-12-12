@@ -728,16 +728,19 @@ fn run_sources(
             .values()
             .map(|lane| {
                 scope.spawn(move || {
-                    let mut results = Vec::with_capacity(lane.len());
-                    for &(index, source) in lane {
-                        let started = Instant::now();
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            run_prepared(source, schemes)
-                        }))
-                        .map_err(|panic| source_panic(&source.spec.id, &*panic))?;
-                        results.push((index, result, started.elapsed()));
-                    }
-                    Ok::<_, anyhow::Error>(results)
+                    crate::source::github::with_run_limits(|| {
+                        let mut results = Vec::with_capacity(lane.len());
+                        for &(index, source) in lane {
+                            let started = Instant::now();
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    run_prepared(source, schemes)
+                                }))
+                                .map_err(|panic| source_panic(&source.spec.id, &*panic))?;
+                            results.push((index, result, started.elapsed()));
+                        }
+                        Ok::<_, anyhow::Error>(results)
+                    })
                 })
             })
             .collect::<Vec<_>>();

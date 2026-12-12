@@ -1,6 +1,7 @@
 //! GitHub repository collection and request governance.
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -781,7 +782,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
     }
 
     pub(super) fn stop_reason(&self) -> Option<UnreadReason> {
-        match self.governor.limited {
+        match self.governor.limit() {
             Limited::Stopped(reason) => Some(reason),
             Limited::None | Limited::Paused => None,
         }
@@ -1419,6 +1420,23 @@ enum Limited {
     Stopped(UnreadReason),
 }
 
+thread_local! {
+    static RUN_LIMIT: Cell<Option<Limited>> = const { Cell::new(None) };
+}
+
+/// Shares the secondary-limit state across the sources in one fetch lane.
+pub(crate) fn with_run_limits<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Limited>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RUN_LIMIT.with(|state| state.set(self.0));
+        }
+    }
+    let previous = RUN_LIMIT.with(|state| state.replace(Some(Limited::None)));
+    let _restore = Restore(previous);
+    run()
+}
+
 /// Tracks the run's request budget and the remaining rate limit GitHub reports for each
 /// installation and resource.
 ///
@@ -1451,9 +1469,23 @@ impl Governor {
         }
     }
 
+    fn limit(&self) -> Limited {
+        RUN_LIMIT.with(|state| state.get().unwrap_or(self.limited))
+    }
+
+    fn set_limit(&mut self, limited: Limited) {
+        RUN_LIMIT.with(|state| {
+            if state.get().is_some() {
+                state.set(Some(limited));
+            } else {
+                self.limited = limited;
+            }
+        });
+    }
+
     /// Why the next REST request for `installation` must not be sent, or `None` when it may.
     fn blocked(&self, installation: u64) -> Option<Stop> {
-        if matches!(self.limited, Limited::Stopped(_)) {
+        if matches!(self.limit(), Limited::Stopped(_)) {
             return Some(Stop::Throttled);
         }
         if self.budget == 0 {
@@ -1479,24 +1511,24 @@ impl Governor {
             || "none".to_owned(),
             |value| format!("{} s", value.as_secs()),
         );
-        if self.limited == Limited::None {
+        if self.limit() == Limited::None {
             if let Some(wait) = wait {
                 let until = chrono::Utc::now()
                     + chrono::TimeDelta::seconds(i64::try_from(wait.as_secs()).unwrap_or(60));
                 eprintln!("github: GitHub limited the request rate ({}, retry-after {}); the source waits until {}Z and sends the request once more", refusal.status, retry, until.format("%H:%M:%S"));
-                self.limited = Limited::Paused;
+                self.set_limit(Limited::Paused);
                 std::thread::sleep(wait);
                 return true;
             }
         }
-        if !matches!(self.limited, Limited::Stopped(_)) {
+        if !matches!(self.limit(), Limited::Stopped(_)) {
             let why = if wait.is_none() && refusal.remaining != Some(0) {
                 "over the 60 s a run waits"
             } else {
                 "again"
             };
             eprintln!("github: GitHub limited the request rate {why} ({}, retry-after {}); the run sends no more GitHub requests, and each stream it did not finish holds its cursor", refusal.status, retry);
-            self.limited = Limited::Stopped(reason);
+            self.set_limit(Limited::Stopped(reason));
         }
         false
     }

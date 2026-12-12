@@ -45,6 +45,7 @@ use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
+pub(crate) use collect::with_run_limits;
 use collect::{collect_repo, held_after_limit, Collected, Governor, Reader, Stop};
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
