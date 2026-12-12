@@ -412,11 +412,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
             message: warning,
         })?;
     }
-    // The index keeps a thread for the longer of `thread_poll_days` and its default, so that a
-    // setting lowered for a while forgets no thread it follows again once raised back.
-    let retention = config.thread_poll_days.max(DEFAULT_THREAD_POLL_DAYS);
-    let kept_since = request.window_end - Duration::days(i64::from(retention));
-    write_thread_index(&request.state_dir, &thread_index, kept_since)?;
+    save_thread_index(request, config, &thread_index)?;
     for end in ends {
         sink(end)?;
     }
@@ -1079,9 +1075,33 @@ pub(super) fn read_thread_index(state_dir: &Path) -> Result<ThreadIndex> {
     }
 }
 
+/// Saves the index, keeping each thread for the longer of `thread_poll_days` and its default after
+/// its last reply, so that a setting lowered for a while forgets no thread it follows again once
+/// raised back. That time counts back from the cursor of the thread's channel, as the thread
+/// horizon does, so that a channel whose cursor is held behind keeps every thread its next fetches
+/// still follow, whether or not this run reads that channel. A channel with no cursor, or with one
+/// that does not parse, whose fetch fails before it reads, counts back from the window end.
+fn save_thread_index(
+    request: &FetchRequest,
+    config: &SlackConfig,
+    index: &ThreadIndex,
+) -> Result<()> {
+    let retention = Duration::days(i64::from(
+        config.thread_poll_days.max(DEFAULT_THREAD_POLL_DAYS),
+    ));
+    write_thread_index(&request.state_dir, index, |channel| {
+        let base = request
+            .cursors
+            .get(channel)
+            .and_then(|cursor| DateTime::parse_from_rfc3339(cursor).ok())
+            .map_or(request.window_end, |cursor| cursor.with_timezone(&Utc));
+        base - retention
+    })
+}
+
 /// Writes the index, keeping every thread the file already holds whose last reply is at or
-/// after `kept_since`, and dropping the rest, so that the file every run reads and writes whole
-/// stops growing with threads idle that long.
+/// after `kept_since` of its channel, and dropping the rest, so that the file every run reads
+/// and writes whole stops growing with threads idle that long.
 ///
 /// The index lives beside the windows, which every machine fetching this tree shares, while
 /// the fetch lock stays on one machine (`crate::fetch::acquire_lock`), so another fetch can
@@ -1090,7 +1110,7 @@ pub(super) fn read_thread_index(state_dir: &Path) -> Result<ThreadIndex> {
 pub(super) fn write_thread_index(
     state_dir: &Path,
     index: &ThreadIndex,
-    kept_since: DateTime<Utc>,
+    kept_since: impl Fn(&str) -> DateTime<Utc>,
 ) -> Result<()> {
     let path = state_dir.join(THREAD_INDEX_FILE);
     let mut merged = read_thread_index(state_dir)?;
@@ -1101,11 +1121,12 @@ pub(super) fn write_thread_index(
     }
     let mut followed = ThreadIndex::new();
     for (channel, threads) in merged {
+        let since = kept_since(&channel);
         let mut kept = BTreeMap::new();
         for (parent, latest) in threads {
             if slack_timestamp(&latest)
                 .with_context(|| format!("parsing tracked Slack thread {channel}/{parent}"))?
-                >= kept_since
+                >= since
             {
                 kept.insert(parent, latest);
             }

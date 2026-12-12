@@ -503,11 +503,11 @@ fn a_thread_index_write_keeps_what_another_fetch_added() -> Result<()> {
     update_thread_activity(&mut concurrent, "C0EXAMPLE01", &theirs, &theirs)?;
     update_thread_activity(&mut concurrent, "C0EXAMPLE01", &mine, &mine)?;
     let horizon = end - Duration::days(30);
-    write_thread_index(&root, &concurrent, horizon)?;
+    write_thread_index(&root, &concurrent, |_| horizon)?;
 
     let mut held = ThreadIndex::new();
     update_thread_activity(&mut held, "C0EXAMPLE01", &mine, &newer)?;
-    write_thread_index(&root, &held, horizon)?;
+    write_thread_index(&root, &held, |_| horizon)?;
     let written = read_thread_index(&root)?;
     std::fs::remove_dir_all(&root)?;
 
