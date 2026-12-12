@@ -760,6 +760,18 @@ fn short_comparison(
     }
 }
 
+/// No fact query was sent because its budget was exhausted.
+#[derive(Debug)]
+pub(super) struct FactBudgetExhausted;
+
+impl std::fmt::Display for FactBudgetExhausted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the GraphQL fact budget ran out")
+    }
+}
+
+impl std::error::Error for FactBudgetExhausted {}
+
 /// What one stream reads GitHub with: the client and installation, and the run's governor.
 pub(super) struct Reader<'r, C: ?Sized> {
     pub(super) api: &'r C,
@@ -840,7 +852,7 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         self.graphql_retry(request, None)
     }
 
-    /// A fact query was already charged; a retry spends one more fact query before sending.
+    /// Charges each fact query immediately before sending it.
     pub(super) fn graphql_fact(
         &mut self,
         request: &Value,
@@ -860,6 +872,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
             if self.globally_stopped() {
                 bail!("GitHub reads stopped after a secondary rate limit");
             }
+            if let Some(budget) = budget.as_deref_mut() {
+                if !budget.spend() {
+                    return Err(anyhow::Error::new(FactBudgetExhausted));
+                }
+            }
             match self.api.graphql(self.installation, request) {
                 Ok(answer) => return Ok(answer),
                 Err(error) if error.downcast_ref::<Unauthorized>().is_some() => {
@@ -872,9 +889,6 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                     self.api
                         .read_tokens_again()
                         .with_context(|| format!("{error:#}"))?;
-                    if !budget.as_deref_mut().is_none_or(FactsBudget::spend) {
-                        return Err(error.context("the GraphQL fact budget ran out"));
-                    }
                     read_again = true;
                 }
                 Err(error) => {
@@ -893,9 +907,6 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
                         .pause(refusal, retried, UnreadReason::UnansweredQuery)
                     {
                         return Err(error);
-                    }
-                    if !budget.as_deref_mut().is_none_or(FactsBudget::spend) {
-                        return Err(error.context("the GraphQL fact budget ran out"));
                     }
                     retried = true;
                 }

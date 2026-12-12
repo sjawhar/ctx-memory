@@ -1,7 +1,8 @@
 //! The retry wait never holds a run for a spent primary limit or a long pause.
 use super::super::collect::{held_after_limit, secondary_wait, Collected, Governor, Reader, Stop};
 use super::super::events::{Event, Unread, UnreadReason};
-use super::super::facts::FactsBudget;
+use super::super::facts::{follow_items, FactsBudget, FactsRun};
+use super::super::watch::Watch;
 use super::fixtures::*;
 use crate::api::github::Throttled;
 use std::time::Duration;
@@ -158,7 +159,7 @@ fn a_secondary_limit_with_no_fact_budget_stops_a_later_fact_limit() {
         let mut governor = Governor::new(10, 0);
         let mut reader = Reader::new(&fake, 1, &mut governor);
         let query = json!({"variables":{"o":"example"}});
-        assert!(reader.graphql_fact(&query, &mut FactsBudget(0)).is_err());
+        assert!(reader.graphql_fact(&query, &mut FactsBudget(1)).is_err());
         let started = std::time::Instant::now();
         let result = reader.graphql_fact(&query, &mut FactsBudget(1));
         assert!(
@@ -181,12 +182,90 @@ fn a_primary_limit_on_the_last_fact_query_stays_a_throttle() {
     });
     let mut governor = Governor::new(10, 0);
     let mut reader = Reader::new(&fake, 1, &mut governor);
-    let error = reader.graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(0));
+    let error = reader.graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(1));
     assert!(
         error.is_err_and(|error| error.downcast_ref::<Throttled>().is_some()
             && !error.to_string().contains("budget")),
         "primary refusal was hidden by the budget"
     );
+}
+
+fn facts_after_stop(
+    stopped: bool,
+    budget: u32,
+) -> Result<(Vec<Unread>, u32, Option<(String, u64)>, Vec<u64>, usize)> {
+    let fake = FakeGithub::default();
+    let subject = repo("example-org", "tasks");
+    let stream = stream_id(&subject);
+    let request = request(BTreeMap::new())?;
+    let config = config(vec![1], 600, 0);
+    let mut configured = config;
+    configured.person_login = Some("example-person".into());
+    let rule = configured.rule()?.context("missing rule")?;
+    let mut facts = FactsRun {
+        rule: &rule,
+        budget: FactsBudget(budget),
+        watch: Watch::load(&request.state_dir)?,
+        first_unread: None,
+        rules: BTreeMap::new(),
+    };
+    let mut governor = Governor::new(600, 0);
+    let mut reader = Reader::new(&fake, 1, &mut governor);
+    if stopped {
+        fake.fact_throttles
+            .borrow_mut()
+            .extend([limited_facts(), limited_facts()]);
+        assert!(reader
+            .graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(2))
+            .is_err());
+        assert!(reader.globally_stopped());
+    }
+    let numbers: Vec<_> = (1..=20).collect();
+    let followed = follow_items(&subject, &numbers, &mut facts, at(WINDOW_END)?, &mut reader);
+    let watched = facts.watch.items(&stream).collect();
+    Ok((
+        followed.unread,
+        facts.budget.0,
+        facts.first_unread,
+        watched,
+        fake.fact_queries(),
+    ))
+}
+
+#[test]
+fn stopped_fact_chunks_are_unanswered_without_consuming_budget_or_moving_resume() -> Result<()> {
+    let (unread, budget, resume, watched, queries) = facts_after_stop(true, 1)?;
+    assert_eq!(
+        unread,
+        vec![Unread::new(
+            Some("github:example-org/tasks"),
+            UnreadReason::UnansweredQuery,
+            Some(20)
+        )]
+    );
+    assert_eq!(budget, 1, "unsent fact queries consumed budget");
+    assert_eq!(resume, None);
+    assert_eq!(watched, (1..=20).collect::<Vec<_>>());
+    assert_eq!(queries, 2);
+    Ok(())
+}
+
+#[test]
+fn exhausted_fact_budget_still_holds_chunks_and_sets_resume() -> Result<()> {
+    let (unread, budget, resume, watched, queries) = facts_after_stop(false, 0)?;
+    assert_eq!(
+        unread,
+        vec![Unread::new(
+            Some("github:example-org/tasks"),
+            UnreadReason::GraphqlBudget,
+            Some(20)
+        )]
+    );
+    assert_eq!(budget, 0);
+    assert_eq!(resume, Some(("github:example-org/tasks".to_owned(), 1)));
+    assert_eq!(watched, (1..=20).collect::<Vec<_>>());
+    assert_eq!(queries, 0);
+    Ok(())
 }
 
 #[test]

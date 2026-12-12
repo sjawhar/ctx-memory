@@ -15,7 +15,7 @@ use crate::api::github::{api_base, PageKind, Repo};
 use crate::eligibility::raw::{self, PullFactsRaw};
 use crate::record::Record;
 
-use super::collect::Reader;
+use super::collect::{FactBudgetExhausted, Reader};
 use super::events::{Gates, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use super::pulls::{
     append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
@@ -138,27 +138,27 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     let mut unread = 0_usize;
     let mut unanswered = 0_usize;
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
-        if !facts.budget.spend() {
-            if let Some(number) = chunk.first() {
-                facts
-                    .first_unread
-                    .get_or_insert_with(|| (stream.clone(), *number));
-            }
-            for number in chunk {
-                facts.watch.keep(&stream, *number);
-            }
-            unread += chunk.len();
-            continue;
-        }
-        let Ok(mut items) = reader
+        let items = reader
             .graphql_fact(&items_query(repo, chunk), &mut facts.budget)
-            .and_then(|answer| parse_items(&answer, chunk))
-        else {
-            for number in chunk {
-                facts.watch.keep(&stream, *number);
+            .and_then(|answer| parse_items(&answer, chunk));
+        let mut items = match items {
+            Ok(items) => items,
+            Err(error) => {
+                for number in chunk {
+                    facts.watch.keep(&stream, *number);
+                }
+                if error.is::<FactBudgetExhausted>() {
+                    if let Some(number) = chunk.first() {
+                        facts
+                            .first_unread
+                            .get_or_insert_with(|| (stream.clone(), *number));
+                    }
+                    unread += chunk.len();
+                } else {
+                    unanswered += chunk.len();
+                }
+                continue;
             }
-            unanswered += chunk.len();
-            continue;
         };
         read_branch_rules(repo, &mut items, facts, reader, &mut followed);
         // Only a request GitHub gives no review decision turns on the merge state, so only its
@@ -177,17 +177,21 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         }
         let mut heads = if wanted.is_empty() {
             BTreeMap::new()
-        } else if !facts.budget.spend() {
-            unread += wanted.len();
-            BTreeMap::new()
-        } else if let Some(heads) =
-            read_heads(reader, repo, &wanted, &asks_merge, &mut facts.budget)
-        {
-            unanswered += wanted.len().saturating_sub(heads.len());
-            heads
         } else {
-            unanswered += wanted.len();
-            BTreeMap::new()
+            match read_heads(reader, repo, &wanted, &asks_merge, &mut facts.budget) {
+                Ok(Some(heads)) => {
+                    unanswered += wanted.len().saturating_sub(heads.len());
+                    heads
+                }
+                Ok(None) => {
+                    unanswered += wanted.len();
+                    BTreeMap::new()
+                }
+                Err(FactBudgetExhausted) => {
+                    unread += wanted.len();
+                    BTreeMap::new()
+                }
+            }
         };
         reread_uncomputed_merge_states(reader, repo, &asks_merge, &mut heads, &mut facts.budget);
         for (number, item) in chunk.iter().zip(items) {
@@ -239,13 +243,15 @@ fn reread_uncomputed_merge_states<C: GithubApi + ?Sized>(
         })
         .map(|(number, _)| *number)
         .collect();
-    if uncomputed.is_empty() || !budget.spend() {
+    if uncomputed.is_empty() || budget.0 == 0 || reader.globally_stopped() {
         return;
     }
     std::thread::sleep(MERGE_STATE_PAUSE);
     let numbers: Vec<u64> = uncomputed.iter().copied().collect();
-    for (number, head) in
-        read_heads(reader, repo, &numbers, &uncomputed, budget).unwrap_or_default()
+    for (number, head) in read_heads(reader, repo, &numbers, &uncomputed, budget)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
     {
         heads.insert(number, head);
     }
@@ -538,10 +544,12 @@ fn read_heads<C: GithubApi + ?Sized>(
     numbers: &[u64],
     asks_merge: &BTreeSet<u64>,
     budget: &mut FactsBudget,
-) -> Option<BTreeMap<u64, HeadFacts>> {
-    let mut answer = reader
-        .graphql_fact(&heads_query(repo, numbers, asks_merge), budget)
-        .ok()?;
+) -> Result<Option<BTreeMap<u64, HeadFacts>>, FactBudgetExhausted> {
+    let mut answer = match reader.graphql_fact(&heads_query(repo, numbers, asks_merge), budget) {
+        Ok(answer) => answer,
+        Err(error) if error.is::<FactBudgetExhausted>() => return Err(FactBudgetExhausted),
+        Err(_) => return Ok(None),
+    };
     let mut unread = BTreeMap::new();
     for (index, number) in numbers.iter().enumerate() {
         let Some(node) = answer.pointer_mut(&format!("/data/repository/i{index}")) else {
@@ -551,8 +559,10 @@ fn read_heads<C: GithubApi + ?Sized>(
             unread.insert(*number, reason);
         }
     }
-    let found = parse_heads(&answer, numbers).ok()?;
-    Some(
+    let Ok(found) = parse_heads(&answer, numbers) else {
+        return Ok(None);
+    };
+    Ok(Some(
         numbers
             .iter()
             .zip(found)
@@ -562,7 +572,7 @@ fn read_heads<C: GithubApi + ?Sized>(
                 Some((*number, head))
             })
             .collect(),
-    )
+    ))
 }
 
 fn read_contexts<C: GithubApi + ?Sized>(
@@ -589,12 +599,15 @@ fn read_contexts<C: GithubApi + ?Sized>(
         if !seen.insert(cursor.clone()) {
             return Err(Wait::IncompleteFacts);
         }
-        if !budget.spend() {
-            return Err(Wait::GraphqlBudget);
-        }
         let page = reader
             .graphql_fact(&contexts_query(repo, number, &cursor), budget)
-            .map_err(|_| Wait::IncompleteFacts)?;
+            .map_err(|error| {
+                if error.is::<FactBudgetExhausted>() {
+                    Wait::GraphqlBudget
+                } else {
+                    Wait::IncompleteFacts
+                }
+            })?;
         append_contexts(node, &page).map_err(|_| Wait::IncompleteFacts)?;
     }
     Ok(())
