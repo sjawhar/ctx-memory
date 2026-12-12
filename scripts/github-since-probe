@@ -28,7 +28,6 @@ compared=0 kept=0 whole_count=0 differing=0 paged=0
 : > "$tmp/differences"
 compare_listing() {
     local number=$1 kind=$2 path=$3 pass whole filtered only_whole only_filtered status
-    compared=$((compared + 1))
     for pass in 1 2; do
         gh api --paginate "$path" | jq -sc --arg since "$since" '(add // []) | map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/whole"
         whole_count=$((whole_count + 1))
@@ -44,7 +43,7 @@ compare_listing() {
         ' "$tmp/response" > "$tmp/body" || status=$?
         if ((status == 3)); then
             paged=$((paged + 1))
-            break
+            return 0
         fi
         if ((status != 0)); then
             printf 'could not read response headers for %s#%s %s\n' "$repo" "$number" "$kind" >&2
@@ -61,6 +60,7 @@ compare_listing() {
             printf '%s#%s %s: only in the whole read: %s; only in the since read: %s\n' "$repo" "$number" "$kind" "$only_whole" "$only_filtered" >> "$tmp/differences"
         fi
     done
+    compared=$((compared + 1))
     kept=$((kept + $(jq 'length' "$tmp/whole")))
 }
 while IFS=$'\t' read -r number kind; do

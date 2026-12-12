@@ -37,14 +37,14 @@ esac
 case "$*" in
 *'--include '*)
   printf 'HTTP/2.0 200 OK\r\n'
-  if [ "$mode" = paged ]; then
+  if [ "$mode" = paged ] || { [ "$mode" = mixed ] && case "$*" in *'pulls/1/comments?'*) true ;; *) false ;; esac; }; then
     printf 'Link: <https://example.test/?page=2>; rel="next", <https://example.test/?page=3>; rel="last"\r\n'
   fi
   printf '\r\n' ;;
 esac
 case "$*" in
 *'issues?'*)
-  if [ "$mode" = empty ]; then echo '[]'; elif [ "$mode" = pull ]; then echo '[{"number":1,"pull_request":{}}]'; else echo '[{"number":1}]'; fi ;;
+  if [ "$mode" = empty ]; then echo '[]'; elif [ "$mode" = pull ] || [ "$mode" = mixed ]; then echo '[{"number":1,"pull_request":{}}]'; else echo '[{"number":1}]'; fi ;;
 *'issues/1/comments?'*)
   case "$*" in
   *'since='*)
@@ -135,10 +135,28 @@ fn a_pull_request_compares_review_comments_too() -> Result<()> {
 #[test]
 fn a_paged_since_answer_is_counted_as_fallback_not_a_difference() -> Result<()> {
     let output = Fake::new("paged")?.run()?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        text(&output)
+            .contains("compared 0 listings, kept 0 comments, read whole 1, differing 0, paged 1"),
+        "{}",
+        text(&output)
+    );
+    assert!(
+        text(&output).contains("UNKNOWN: compared nothing"),
+        "{}",
+        text(&output)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mixed_comparison_excludes_paged_listings_and_their_comments() -> Result<()> {
+    let output = Fake::new("mixed")?.run()?;
     assert!(output.status.success(), "{}", text(&output));
     assert!(
         text(&output)
-            .contains("compared 1 listings, kept 1 comments, read whole 1, differing 0, paged 1"),
+            .contains("compared 1 listings, kept 1 comments, read whole 2, differing 0, paged 1"),
         "{}",
         text(&output)
     );
