@@ -324,20 +324,26 @@ fn route(root: &Path, state: &Mutex<State>, request: &Recorded, body: &[u8]) -> 
             refused
         });
     };
+    Ok(github_answer(owner, path))
+}
+
+fn github_answer(owner: &str, path: &str) -> Response {
+    if path == "/graphql" {
+        return Response::json(200, json!({"data":{"repository":{"i0":null}}}).to_string());
+    }
     if path == "/installation/repositories" {
-        return Ok(Response::json(
+        return Response::json(
             200,
             json!({
                 "total_count": 1,
                 "repositories": [{ "id": 1007, "full_name": format!("{owner}/{NOTES}"), "default_branch": "main" }],
-            })
-            .to_string(),
-        ));
+            }).to_string(),
+        );
     }
     let Some(rest) = path.strip_prefix(&format!("/repos/{owner}/{NOTES}/")) else {
-        return Ok(Response::json(404, "{\"message\":\"Not Found\"}"));
+        return Response::json(404, "{\"message\":\"Not Found\"}");
     };
-    Ok(match rest {
+    match rest {
         "issues" => Response::json(
             200,
             json!([{
@@ -353,7 +359,7 @@ fn route(root: &Path, state: &Mutex<State>, request: &Recorded, body: &[u8]) -> 
         "issues/1/comments" => Response::json(200, "[]"),
         "commits" => Response::json(409, "{\"message\":\"Git Repository is empty.\"}"),
         _ => Response::json(404, "{\"message\":\"Not Found\"}"),
-    })
+    }
 }
 
 /// A tree whose one source is GitHub, reading both installations, the other account's first.
@@ -621,6 +627,39 @@ fn token_secret_is_read_again_on_401() -> Result<()> {
         "the secret was not read again between the refusal and the second try"
     );
     assert!(stored?.contains(&format!("github:{OWNER}/{NOTES}#1")));
+    Ok(())
+}
+
+#[test]
+fn a_fact_query_401_retry_is_charged_before_each_send() -> Result<()> {
+    for (budget, expected) in [(1, 1), (2, 2)] {
+        let root = scratch(&format!("fact-token-budget-{budget}"))?;
+        let stand = Stand::start(&root, both_installations(1))?;
+        let stale = token(OWNER, 1);
+        stand.expire(&stale, "/graphql")?;
+        stand.add_version_on(&stale, "/graphql", both_installations(2))?;
+        let tree = local_tree(&root)?;
+        std::fs::write(tree.join("ctx.toml"), format!(
+            "version = 1\nid = \"example\"\n[[sources]]\nid = \"github\"\nkind = \"github\"\nscheme = \"github\"\ninstallations = [{OWNER_INSTALLATION}]\nperson_login = \"example-person\"\nfacts_query_budget = {budget}\n"
+        ))?;
+        let output = fetch(&stand, &root, &tree, &[])?;
+        let sent = stand.tokens_on("/graphql")?;
+        assert!(output.status.success(), "{}", says(&output));
+        assert_eq!(sent.len(), expected, "fact budget {budget}: {sent:?}");
+        assert_eq!(sent.first(), Some(&token(OWNER, 1)));
+        if budget == 2 {
+            assert_eq!(sent.get(1), Some(&token(OWNER, 2)));
+        } else {
+            let watch: Value = serde_json::from_slice(&std::fs::read(
+                root.join("data/sources/github/watch.json"),
+            )?)?;
+            assert!(watch
+                .pointer(&format!("/items/github:{OWNER}~1{NOTES}"))
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.contains(&json!(1))));
+        }
+        remove_scratch(&root)?;
+    }
     Ok(())
 }
 

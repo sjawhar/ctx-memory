@@ -11,7 +11,8 @@ use anyhow::{bail, Context as _, Result};
 use crate::config::{DataDir, SourceConfig};
 use crate::context::Context;
 use crate::eligibility::PersonRule;
-use crate::source::github::{github_item, open_requests, seed_watch, Event, OpenRequests, Unread};
+use crate::source::github::{github_item, seed_watch, Event, OpenRequests, Unread};
+use crate::source::FetchRun;
 use crate::windows;
 
 use super::FetchOptions;
@@ -25,7 +26,12 @@ use super::FetchOptions;
 ///
 /// Returns an error when a seed asked for fails, as [`from_waiting`], [`from_file`] and
 /// [`from_open_requests`] say.
-pub(super) fn requested(context: &Context, data: &DataDir, options: &FetchOptions) -> Result<()> {
+pub(super) fn requested(
+    context: &Context,
+    data: &DataDir,
+    options: &FetchOptions,
+    run: &mut FetchRun,
+) -> Result<()> {
     if options.watch_waiting {
         let (items, windows) = from_waiting(context, data)?;
         eprintln!("ctx fetch: watch: seeded {items} item(s) from {windows} window(s)");
@@ -38,8 +44,12 @@ pub(super) fn requested(context: &Context, data: &DataDir, options: &FetchOption
         );
     }
     if let Some(repository) = &options.seed_open_requests {
-        let items = from_open_requests(context, data, repository)?;
-        eprintln!("ctx fetch: watch: seeded {items} open review request(s) of {repository}");
+        let items = from_open_requests(context, data, repository, run)?;
+        if run.github_stopped() {
+            eprintln!("ctx fetch: watch: seed of {repository} stopped by the rate limit; it was not completed");
+        } else {
+            eprintln!("ctx fetch: watch: seeded {items} open review request(s) of {repository}");
+        }
     }
     Ok(())
 }
@@ -55,11 +65,17 @@ pub(super) fn requested(context: &Context, data: &DataDir, options: &FetchOption
 ///
 /// Returns an error when no GitHub source names a `person_login`, a source does not read the
 /// repository, GitHub fails a read, or a watch list cannot be read or written.
-fn from_open_requests(context: &Context, data: &DataDir, repository: &str) -> Result<usize> {
+fn from_open_requests(
+    context: &Context,
+    data: &DataDir,
+    repository: &str,
+    run: &mut FetchRun,
+) -> Result<usize> {
     let ruled = ruled_sources(context, "--seed-open-requests")?;
     let mut added = 0;
     for spec in ruled {
-        let found = open_requests(&crate::source::config_json(spec)?, repository)
+        let found = run
+            .open_requests(&crate::source::config_json(spec)?, repository)
             .with_context(|| format!("source {}", spec.id))?;
         match found {
             OpenRequests::Found { stream, numbers } => {

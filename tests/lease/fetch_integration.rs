@@ -330,7 +330,8 @@ fn a_lease_that_cannot_be_given_back_says_so_in_one_line() -> Result<()> {
                     form,
                     "ctx fetch: index",
                     "ctx fetch: source ",
-                    "ctx fetch: timing: "
+                    "ctx fetch: timing: ",
+                    "ctx fetch: publish timing: "
                 ]
             ),
             Vec::<String>::new(),

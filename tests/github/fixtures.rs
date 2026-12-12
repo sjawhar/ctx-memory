@@ -348,7 +348,7 @@ impl Busy {
 
 /// Whether `request` is the one a change keyed `key` waits for: a request to the path `key`
 /// names, and to the page it names after `?page=`, when it names one.
-fn triggers(key: &str, request: &Recorded) -> bool {
+pub(super) fn triggers(key: &str, request: &Recorded) -> bool {
     match key.split_once("?page=") {
         Some((path, page)) => {
             path == request.path && param(&query_of(&request.target), "page") == Some(page)
@@ -358,7 +358,7 @@ fn triggers(key: &str, request: &Recorded) -> bool {
 }
 
 /// A request's query parameters, decoded.
-fn query_of(target: &str) -> Vec<(String, String)> {
+pub(super) fn query_of(target: &str) -> Vec<(String, String)> {
     let Some((_, query)) = target.split_once('?') else {
         return Vec::new();
     };
@@ -393,7 +393,7 @@ fn encode(value: &str) -> String {
     value.replace(':', "%3A").replace('|', "%7C")
 }
 
-fn param<'q>(query: &'q [(String, String)], key: &str) -> Option<&'q str> {
+pub(super) fn param<'q>(query: &'q [(String, String)], key: &str) -> Option<&'q str> {
     query
         .iter()
         .find(|(name, _)| name == key)
@@ -406,7 +406,7 @@ fn per_page(query: &[(String, String)]) -> usize {
         .unwrap_or(30)
 }
 
-fn updated(item: &Value) -> String {
+pub(super) fn updated(item: &Value) -> String {
     item.get("updated_at")
         .and_then(Value::as_str)
         .unwrap_or_default()
@@ -430,7 +430,7 @@ fn kept(query: &[(String, String)], dropped: &[&str]) -> String {
 /// One page of the issues feed as GitHub answers it: the items changed since `since`, by
 /// `updated_at` and then by descending id (the order the real API showed on 2026-10-28), after
 /// the item the `after` cursor names, with a next link whose cursor names this page's last item.
-fn feed_page(issues: &[Value], url: &str, query: &[(String, String)]) -> Response {
+pub(super) fn feed_page(issues: &[Value], url: &str, query: &[(String, String)]) -> Response {
     let since = param(query, "since").unwrap_or_default();
     let size = per_page(query);
     let mut listed: Vec<&Value> = issues
@@ -464,7 +464,7 @@ fn feed_page(issues: &[Value], url: &str, query: &[(String, String)]) -> Respons
 
 /// The page of `items` that `query` asks for by number, and the `Link` header naming the next
 /// and the last page, when there are more.
-fn numbered(
+pub(super) fn numbered(
     items: &[Value],
     url: &str,
     query: &[(String, String)],
@@ -492,7 +492,7 @@ fn numbered(
     (page, link)
 }
 
-fn with_link(response: Response, link: Option<String>) -> Response {
+pub(super) fn with_link(response: Response, link: Option<String>) -> Response {
     match link {
         Some(link) => response.header("Link", &link),
         None => response,
@@ -501,7 +501,7 @@ fn with_link(response: Response, link: Option<String>) -> Response {
 
 /// One page of a comment listing as GitHub answers it: the items changed since `since`, in
 /// id order (or by `updated_at` when `sort=updated` is honoured), paged by page number.
-fn offset_page(
+pub(super) fn offset_page(
     items: &[Value],
     url: &str,
     query: &[(String, String)],

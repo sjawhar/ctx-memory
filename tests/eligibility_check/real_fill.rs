@@ -126,7 +126,10 @@ fn real_github_fill(facts: FillFacts) -> Result<(Fixture, Output)> {
     );
     assert_eq!(
         api.hits("/graphql")?,
-        if matches!(facts, FillFacts::Unanswered) || facts.reads_heads() {
+        if matches!(facts, FillFacts::Throttled) {
+            // A second secondary limit stops the run before it can ask for item facts.
+            0
+        } else if matches!(facts, FillFacts::Unanswered) || facts.reads_heads() {
             2
         } else {
             expected
@@ -200,7 +203,12 @@ fn fill_issues(api: &support::fake_http::FakeHttp, facts: FillFacts) -> Result<(
                 "html_url": "https://github.com/example-org/tasks/issues/1"}])
             .to_string(),
         ),
-        FillFacts::Throttled => api.json(path, 429, r#"{"message":"slow down"}"#),
+        FillFacts::Throttled => api.json_with_headers(
+            path,
+            429,
+            &[("retry-after", "0")],
+            r#"{"message":"slow down"}"#,
+        ),
         _ => api.json(path, 200, "[]"),
     }
 }
@@ -420,9 +428,10 @@ pub(super) fn fill_listing(
         .to_string(),
     )?;
     if matches!(facts, FillFacts::ThrottledListing) {
-        api.then_json(
+        api.then_json_with_headers(
             "/installation/repositories",
-            429,
+            403,
+            &[("x-ratelimit-remaining", "0")],
             r#"{"message":"slow down"}"#,
         )?;
     }

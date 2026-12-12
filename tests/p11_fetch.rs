@@ -1,3 +1,5 @@
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -5,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::Value;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -364,6 +366,84 @@ fn a_second_fetch_keeps_the_index_and_catches_up_nothing() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn the_fetch_names_how_long_each_part_of_index_and_publish_took() -> Result<()> {
+    let root = scratch("phase-parts")?;
+    let tree = tree(&root)?;
+    let output = shared_fetch(
+        &tree,
+        &root.join("state"),
+        &root.join("data"),
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    remove_scratch(&root)?;
+    let lines = fetch_lines(&output);
+    let parse = |prefix: &str, names: &[&str]| -> Result<Vec<f64>> {
+        let matching: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .collect();
+        assert_eq!(matching.len(), 1, "{prefix}: {lines:?}");
+        let parts: Vec<_> = matching
+            .first()
+            .context("missing timing line")?
+            .split(", ")
+            .collect();
+        assert_eq!(parts.len(), names.len(), "{prefix}: {parts:?}");
+        parts
+            .iter()
+            .zip(names)
+            .map(|(part, name)| {
+                let number = part
+                    .strip_prefix(&format!("{name} "))
+                    .and_then(|part| part.strip_suffix(" s"))
+                    .context("missing phase name or seconds")?;
+                let (whole, tenth) = number.split_once('.').context("missing decimal")?;
+                assert!(!whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()));
+                assert_eq!(tenth.len(), 1);
+                Ok(number.parse()?)
+            })
+            .collect()
+    };
+    let index = parse("ctx fetch: index timing: ", &["copy", "catch-up"])?;
+    let publish = parse(
+        "ctx fetch: publish timing: ",
+        &[
+            "window", "previous", "delta", "complete", "index", "cursors", "keep",
+        ],
+    )?;
+    let total = parse(
+        "ctx fetch: timing: ",
+        &["index", "sources", "publish", "total"],
+    )?;
+    let rounding = |parts: &[f64]| parts.iter().map(|_| 0.05).sum::<f64>() + 0.05;
+    assert!(
+        index.iter().sum::<f64>()
+            <= total.first().context("missing index")? + rounding(&index) + f64::EPSILON
+    );
+    assert!(
+        publish.iter().sum::<f64>()
+            <= total.get(2).context("missing publish")? + rounding(&publish) + f64::EPSILON
+    );
+    let index_line = lines
+        .iter()
+        .position(|line| line.starts_with("ctx fetch: index: "))
+        .context("missing index line")?;
+    let index_timing = lines
+        .iter()
+        .position(|line| line.starts_with("ctx fetch: index timing: "))
+        .context("missing index timing")?;
+    assert_eq!(index_timing, index_line + 1);
+    let mut last = lines.iter().rev();
+    assert!(is_timing(last.next().context("missing total timing")?));
+    assert!(last
+        .next()
+        .context("missing publish timing")?
+        .starts_with("ctx fetch: publish timing: "));
+    Ok(())
+}
+
 /// Each source says how long it ran, in a line of its own once it ends and before the fetch's
 /// timing line, so the slow source of a slow run is read from the log rather than estimated.
 #[test]
@@ -477,10 +557,55 @@ fn a_kept_index_that_lacks_a_window_catches_it_up_and_still_dedupes() -> Result<
     Ok(())
 }
 
-/// The next fetch keeps the index when the window it read is left alone. When that window was
-/// removed, its records rewritten, or its records file given the mode it already had, which
-/// moves the file's change time, the fetch reads every window again and says why in its index
-/// line, so an operator who sees a slow run sees the cause.
+#[test]
+fn a_hand_removed_record_is_delivered_on_the_next_fetch() -> Result<()> {
+    let root = scratch("index-hand-removal")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    let first = shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let first_id = window_id(&first)?;
+    let path = data.join("windows").join(&first_id).join("records.jsonl");
+    let records = fs::read_to_string(&path)?;
+    let kept = records
+        .lines()
+        .find(|line| line.contains("echo:C0EXAMPLE01/record"))
+        .context("missing kept record")?;
+    assert!(records.contains("echo:C0EXAMPLE02/record"));
+    fs::write(&path, format!("{kept}\n"))?;
+    let second = shared_fetch(
+        &tree,
+        &root.join("second"),
+        &data,
+        "2026-10-25T19:00:00Z",
+        &[],
+    )?;
+    let second_id = window_id(&second)?;
+    let delivered = fs::read_to_string(data.join("windows").join(second_id).join("records.jsonl"))?;
+    let lines = fetch_lines(&second);
+    remove_scratch(&root)?;
+    assert!(delivered.contains("echo:C0EXAMPLE02/record"), "{delivered}");
+    assert!(
+        !delivered.contains("echo:C0EXAMPLE01/record"),
+        "{delivered}"
+    );
+    assert!(
+        lines.iter().any(|line| line
+            == &format!(
+                "ctx fetch: index: rebuilt (indexed window {first_id} changed), 1 window(s) read"
+            )),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+/// Removing a window rebuilds at catch-up. Rewriting its records or changing their mode rebuilds
+/// when the source sends a message that window delivered, and the log names the window.
 #[test]
 fn a_removed_or_changed_indexed_window_makes_the_next_fetch_say_it_rebuilt() -> Result<()> {
     let root = scratch("index-window-changed")?;
@@ -495,7 +620,8 @@ fn a_removed_or_changed_indexed_window_makes_the_next_fetch_say_it_rebuilt() -> 
             "2026-10-25T18:00:00Z",
             &[],
         )?;
-        let window = data.join("windows").join(window_id(&first)?);
+        let id = window_id(&first)?;
+        let window = data.join("windows").join(&id);
         let records = window.join("records.jsonl");
         match case {
             "removed" => fs::remove_dir_all(&window)?,
@@ -538,21 +664,31 @@ fn a_removed_or_changed_indexed_window_makes_the_next_fetch_say_it_rebuilt() -> 
         )?;
         let line = fetch_lines(&second)
             .into_iter()
-            .find(|line| line.starts_with("ctx fetch: index: "))
+            .find(|line| match case {
+                "rewritten" | "chmod" => {
+                    line.starts_with("ctx fetch: index: rebuilt (indexed window ")
+                }
+                _ => line.starts_with("ctx fetch: index: "),
+            })
             .unwrap_or_default();
-        said.push((case, line));
+        said.push((case, id, line));
     }
     remove_scratch(&root)?;
 
     let rebuilt = "ctx fetch: index: rebuilt (indexed window removed or changed)";
-    for (case, line) in &said {
+    for (case, id, line) in &said {
         let expected = match *case {
             "untouched" => {
                 line.starts_with("ctx fetch: index: kept, ")
                     && line.ends_with(" bytes, 0 window(s) caught up")
             }
             "removed" => *line == format!("{rebuilt}, 0 window(s) caught up"),
-            _ => *line == format!("{rebuilt}, 1 window(s) caught up"),
+            _ => {
+                *line
+                    == format!(
+                        "ctx fetch: index: rebuilt (indexed window {id} changed), 1 window(s) read"
+                    )
+            }
         };
         assert!(expected, "{case}: {line}");
     }
@@ -2750,4 +2886,346 @@ mod replay {
         assert_eq!(unlocked.windows.len(), 1, "{unlocked:?}");
         Ok(())
     }
+}
+
+fn concurrent_sources_tree(
+    root: &Path,
+    second: bool,
+    first_sleep: f64,
+    second_sleep: f64,
+) -> Result<PathBuf> {
+    use std::fmt::Write as _;
+    let tree = tree(root)?;
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ctx-source-echo"),
+        root.join("ctx-source-echo2"),
+    )?;
+    let mut config = format!(
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"first\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\nsleep_seconds = {first_sleep}\n",
+    );
+    if second {
+        write!(
+            config,
+            "\n[[sources]]\nid = \"second\"\nkind = \"echo2\"\nscheme = \"second\"\nstreams = [\"C0EXAMPLE02\"]\nsleep_seconds = {second_sleep}\n"
+        )?;
+    }
+    fs::write(tree.join("ctx.toml"), config)?;
+    Ok(tree)
+}
+
+fn source_phase_seconds(output: &Output) -> Result<f64> {
+    let lines = fetch_lines(output);
+    let timing = lines
+        .iter()
+        .find(|line| line.starts_with("ctx fetch: timing: "))
+        .context("fetch has no timing line")?;
+    let value = timing
+        .split(", ")
+        .find_map(|part| part.strip_prefix("sources "))
+        .and_then(|part| part.strip_suffix(" s"))
+        .context("timing line has no sources phase")?;
+    Ok(value.parse()?)
+}
+
+fn timed_sources(second: bool) -> Result<f64> {
+    let root = scratch("sources-timing")?;
+    let tree = concurrent_sources_tree(&root, second, 1.5, 1.5)?;
+    let output = command(&tree, &root.join("state"))?
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), fixture_path()?.display()),
+        )
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seconds = source_phase_seconds(&output)?;
+    remove_scratch(&root)?;
+    Ok(seconds)
+}
+
+#[test]
+fn one_source_takes_its_own_time() -> Result<()> {
+    let seconds = timed_sources(false)?;
+    assert!(seconds >= 1.5, "one source took {seconds} s");
+    Ok(())
+}
+
+#[test]
+fn sources_run_at_the_same_time() -> Result<()> {
+    let seconds = timed_sources(true)?;
+    assert!(seconds < 2.5, "two sources took {seconds} s");
+    Ok(())
+}
+
+#[test]
+fn sources_of_the_same_kind_run_in_configuration_order() -> Result<()> {
+    let root = scratch("source-kind-order")?;
+    let tree = tree(&root)?;
+    fs::write(tree.join("ctx.toml"), concat!(
+        "version = 1\nid = \"example\"\n",
+        "[[sources]]\nid = \"first\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n",
+        "[[sources]]\nid = \"second\"\nkind = \"echo\"\nscheme = \"other\"\nstreams = [\"C0EXAMPLE02\"]\n"
+    ))?;
+    let wrapper = root.join("ctx-source-echo");
+    support::write_executable(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+request=$(cat)
+case "$request" in
+  *C0EXAMPLE01*) id=first ;;
+  *C0EXAMPLE02*) id=second ;;
+  *) exit 1 ;;
+esac
+printf 'start %s\n' "$id" >>"$ECHO_ORDER_LOG"
+printf '%s\n' "$request" | "$ECHO_REAL_SOURCE"
+printf 'end %s\n' "$id" >>"$ECHO_ORDER_LOG"
+"#,
+    )?;
+    let order = root.join("order");
+    let output = command(&tree, &root.join("state"))?
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), fixture_path()?.display()),
+        )
+        .env("ECHO_ORDER_LOG", &order)
+        .env(
+            "ECHO_REAL_SOURCE",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ctx-source-echo"),
+        )
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let events = fs::read_to_string(&order)?;
+    remove_scratch(&root)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(events, "start first\nend first\nstart second\nend second\n");
+    Ok(())
+}
+
+#[test]
+fn a_source_that_cannot_be_prepared_runs_no_source() -> Result<()> {
+    let root = scratch("prepare-before-running")?;
+    let tree = concurrent_sources_tree(&root, true, 1.0, 0.0)?;
+    let state = root.join("state");
+    let sources = state.join("example/sources");
+    fs::create_dir_all(&sources)?;
+    fs::write(sources.join("second"), "not a directory")?;
+    let request = root.join("request.json");
+    let output = command(&tree, &state)?
+        .env("ECHO_REQUEST_OUT", &request)
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let ran = request.exists();
+    remove_scratch(&root)?;
+    assert!(!output.status.success());
+    assert!(
+        !ran,
+        "the first source ran before the second failed preparation"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_source_beside_a_slow_one_holds_only_its_own_cursor() -> Result<()> {
+    let root = scratch("one-source-fails")?;
+    let tree = concurrent_sources_tree(&root, true, 1.0, 0.0)?;
+    let state = root.join("state");
+    let output = command(&tree, &state)?
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), fixture_path()?.display()),
+        )
+        .env("ECHO_FAIL_STREAM", "C0EXAMPLE02")
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let id = window_id(&output)?;
+    let data = state.join("example");
+    let records = fs::read_to_string(data.join("windows").join(&id).join("records.jsonl"))?;
+    let manifest: Value = serde_json::from_slice(&fs::read(
+        data.join("windows").join(&id).join("manifest.json"),
+    )?)?;
+    let cursors: Value = serde_json::from_slice(&fs::read(data.join("cursors.json"))?)?;
+    remove_scratch(&root)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(records.contains("echo:C0EXAMPLE01/record"), "{records}");
+    assert_eq!(
+        manifest
+            .pointer("/sources/first/status")
+            .and_then(Value::as_str),
+        Some("ok")
+    );
+    assert_eq!(
+        manifest
+            .pointer("/sources/second/streams/C0EXAMPLE02/status")
+            .and_then(Value::as_str),
+        Some("error")
+    );
+    assert_eq!(
+        cursors
+            .pointer("/sources/first/C0EXAMPLE01/cursor")
+            .and_then(Value::as_str),
+        Some("2026-10-25T18:00:00Z")
+    );
+    assert!(
+        cursors.pointer("/sources/second/C0EXAMPLE02").is_none(),
+        "{cursors}"
+    );
+    Ok(())
+}
+
+fn run_two_slack_sources(
+    root: &Path,
+    address: std::net::SocketAddr,
+    storage: &support::fake_gcs::FakeGcs,
+) -> Result<(Output, Value)> {
+    let tree = tree(root)?;
+    fs::write(tree.join("ctx.toml"), concat!(
+        "version = 1\nid = \"example\"\n",
+        "[[sources]]\nid = \"first\"\nkind = \"slack\"\nscheme = \"slack\"\nworkspace = \"example\"\n",
+        "[[sources]]\nid = \"second\"\nkind = \"slack\"\nscheme = \"other-slack\"\nworkspace = \"example\"\n"
+    ))?;
+    // Refuse Web API connections locally after the real credential rotation.
+    let output = command(&tree, &root.join("state"))?
+        .env("CTX_LEASE_BUCKET", "example-bucket")
+        .env("CTX_STORAGE_URL", storage.url())
+        .env("GCE_METADATA_HOST", address.to_string())
+        .env("CTX_SECRET_MANAGER_URL", format!("http://{address}"))
+        .env("CTX_SECRET_SLACK", "projects/example/secrets/slack")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let id = window_id(&output)?;
+    let manifest = serde_json::from_slice(&fs::read(
+        root.join("state/example/windows")
+            .join(id)
+            .join("manifest.json"),
+    )?)?;
+    Ok((output, manifest))
+}
+
+fn slack_metadata_response() -> support::fake_http::Response {
+    let token = "metadata-token";
+    support::fake_http::Response::json(200, serde_json::json!({"access_token": token}).to_string())
+}
+
+fn slack_refresh_response() -> support::fake_http::Response {
+    let access = "new-access";
+    let refresh = "new-refresh";
+    support::fake_http::Response::json(
+        200,
+        serde_json::json!({"access_token": access, "refresh_token": refresh, "expires_in":43200})
+            .to_string(),
+    )
+}
+
+#[test]
+fn two_slack_sources_redeem_and_save_one_rotating_credential() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde_json::json;
+    use std::sync::{Arc, Condvar, Mutex};
+    use support::fake_http::{self, Response};
+
+    #[derive(Default)]
+    struct State {
+        credential: Value,
+        reads: usize,
+        refreshes: usize,
+        saves: usize,
+    }
+    let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+    let serving = Arc::clone(&state);
+    let address = fake_http::serve("Slack credential fixture", move |request, body| {
+        let (lock, changed) = &*serving;
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/computeMetadata/v1/instance/service-accounts/default/token") => {
+                Ok(slack_metadata_response())
+            }
+            ("GET", "/v1/projects/example/secrets/slack/versions/latest:access") => {
+                let mut state = lock
+                    .lock()
+                    .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+                state.reads += 1;
+                changed.notify_all();
+                Ok(Response::json(
+                    200,
+                    json!({"payload":{"data": STANDARD.encode(state.credential.to_string())}})
+                        .to_string(),
+                ))
+            }
+            ("POST", "/token") => {
+                let mut state = lock
+                    .lock()
+                    .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+                state.refreshes += 1;
+                let (_state, _) = changed
+                    .wait_timeout_while(state, Duration::from_secs(3), |state| state.reads < 2)
+                    .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+                Ok(slack_refresh_response())
+            }
+            ("POST", "/v1/projects/example/secrets/slack:addVersion") => {
+                let payload: Value = serde_json::from_slice(body)?;
+                let encoded = payload
+                    .pointer("/payload/data")
+                    .and_then(Value::as_str)
+                    .context("missing secret data")?;
+                let credential: Value = serde_json::from_slice(&STANDARD.decode(encoded)?)?;
+                let mut state = lock
+                    .lock()
+                    .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+                state.saves += 1;
+                state.credential = credential;
+                Ok(Response::json(200, r#"{"name":"version-2"}"#))
+            }
+            _ => Ok(Response::json(404, "{}")),
+        }
+    })?;
+    state
+        .0
+        .lock()
+        .map_err(|_| anyhow!("Slack fixture lock poisoned"))?
+        .credential = json!({
+        "access":"old-access", "refresh":"old-refresh", "expires":"2000-01-01T00:00:00Z",
+        "client_id":"example-client", "token_url":format!("http://{address}/token"), "resource":"example"
+    });
+    let storage = support::fake_gcs::FakeGcs::start()?;
+    let root = scratch("slack-rotation-lane")?;
+    let (output, manifest) = run_two_slack_sources(&root, address, &storage)?;
+    let state = state
+        .0
+        .lock()
+        .map_err(|_| anyhow!("Slack fixture lock poisoned"))?;
+    assert_eq!(
+        state.refreshes,
+        1,
+        "credential refresh count: {manifest}, {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        state.saves, 1,
+        "the rotated credential was saved more than once"
+    );
+    assert_eq!(
+        state.credential.get("refresh").and_then(Value::as_str),
+        Some("new-refresh")
+    );
+    assert!(manifest
+        .pointer("/sources/first")
+        .is_some_and(Value::is_object));
+    assert!(manifest
+        .pointer("/sources/second")
+        .is_some_and(Value::is_object));
+    drop(state);
+    remove_scratch(&root)?;
+    Ok(())
 }

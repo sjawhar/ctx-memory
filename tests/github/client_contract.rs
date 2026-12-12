@@ -382,13 +382,12 @@ fn a_rate_limited_listing_holds_its_cursor_instead_of_erroring() -> Result<()> {
         })
         .to_string(),
     )?;
-    // GitHub answers a rate limit it is protecting with 429 (or 403 with the limit spent). The
-    // run has to come back later, which is what holding the cursor does; erroring the stream
-    // would make every fetch exit non-zero while the limit lasts.
-    api.json(
+    // A spent primary limit holds this installation's stream without failing it.
+    api.json_with_headers(
         "/repos/other-org/busy-repo/issues",
-        429,
-        &json!({ "message": "You have exceeded a secondary rate limit." }).to_string(),
+        403,
+        &[("x-ratelimit-remaining", "0")],
+        &json!({ "message": "API rate limit exceeded." }).to_string(),
     )?;
 
     let credential = json!({
@@ -456,12 +455,12 @@ fn a_throttled_repository_listing_skips_one_installation_only() -> Result<()> {
         201,
         &json!({ "token": "ghs_example", "expires_at": "2026-10-27T09:00:00Z" }).to_string(),
     )?;
-    // Each installation carries its own rate limit, so the first one being refused says nothing
-    // about the second. The first listing is throttled; the second answers.
-    api.then_json(
+    // A spent primary limit is per installation, so the second installation can still be read.
+    api.then_json_with_headers(
         "/installation/repositories",
-        429,
-        &json!({ "message": "You have exceeded a secondary rate limit." }).to_string(),
+        403,
+        &[("x-ratelimit-remaining", "0")],
+        &json!({ "message": "API rate limit exceeded." }).to_string(),
     )?;
     api.then_json(
         "/installation/repositories",
@@ -790,5 +789,181 @@ fn mint_four_times() -> Result<()> {
     })();
     std::env::remove_var("CTX_GITHUB_API");
     assert_eq!(result?, [false, true, false, true], "the tokens' limits");
+    Ok(())
+}
+
+#[test]
+fn a_truncated_graphql_throttle_still_carries_its_wait() -> Result<()> {
+    use ctx_memory::api::github::{App, GithubClient, Throttled};
+    use ctx_memory::credentials::Secret;
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let api = FakeHttp::start()?;
+    api.json(
+        "/app/installations/1000002/access_tokens",
+        201,
+        &json!({"token":"ghs_other","expires_at":"2099-01-01T00:00:00Z"}).to_string(),
+    )?;
+    api.json_with_headers(
+        "/graphql",
+        403,
+        &[
+            ("retry-after", "0"),
+            ("x-ratelimit-remaining", "4000"),
+            ("content-length", "1000"),
+        ],
+        "{",
+    )?;
+    std::env::set_var("CTX_GITHUB_API", api.url(""));
+    let result = (|| -> Result<()> {
+        let app = App::from_secret(&Secret::new(
+            crate::support::fake_github::FakeGithub::app_credential().clone(),
+        ))?;
+        let client = GithubClient::from_app(app);
+        let error = client
+            .graphql(1_000_002, &json!({"query":"query { viewer { login } }"}))
+            .err()
+            .context("the truncated answer must fail")?;
+        let throttle = error
+            .downcast_ref::<Throttled>()
+            .context("the refusal must retain its rate limit")?;
+        assert_eq!(throttle.status, 403);
+        assert_eq!(throttle.retry_after, Some(std::time::Duration::ZERO));
+        Ok(())
+    })();
+    std::env::remove_var("CTX_GITHUB_API");
+    result
+}
+
+#[test]
+fn a_public_repository_lookup_retries_a_secondary_limit() -> Result<()> {
+    let api = FakeHttp::start()?;
+    api.json(
+        "/app/installations/1000002/access_tokens",
+        201,
+        &json!({"token":"ghs_other","expires_at":"2099-01-01T00:00:00Z"}).to_string(),
+    )?;
+    api.json(
+        "/installation/repositories",
+        200,
+        r#"{"total_count":0,"repositories":[]}"#,
+    )?;
+    api.then_json_with_headers(
+        "/repos/example-org/public",
+        403,
+        &[("retry-after", "0"), ("x-ratelimit-remaining", "4000")],
+        r#"{"message":"You have exceeded a secondary rate limit."}"#,
+    )?;
+    api.then_json(
+        "/repos/example-org/public",
+        200,
+        r#"{"id":1001,"full_name":"example-org/public","default_branch":"main","private":false}"#,
+    )?;
+    api.json("/repos/example-org/public/issues", 200,
+        r#"[{"number":1,"id":10,"title":"Task","body":"a task","state":"open","user":{"login":"ada","type":"User"},"updated_at":"2026-10-26T23:30:00Z"}]"#)?;
+    api.json("/repos/example-org/public/issues/1/comments", 200, "[]")?;
+    api.json("/graphql", 200, r#"{"data":{"repository":{"i0":null}}}"#)?;
+    let root = scratch("public-secondary")?;
+    let result = crate::fixtures::ctx_fetch_with(
+        api.address(),
+        &root,
+        "person_login = \"example-person\"\npublic_repositories = [\"example-org/public\"]\n",
+        &[],
+    )?;
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(api.hits("/repos/example-org/public")?, 2);
+    assert!(crate::fixtures::fetched_window(&root)?
+        .0
+        .contains(&"github:example-org/public#1".to_owned()));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn a_public_lookup_stop_keeps_every_existing_github_cursor() -> Result<()> {
+    let api = FakeHttp::start()?;
+    api.json(
+        "/app/installations/1000002/access_tokens",
+        201,
+        &json!({"token":"ghs_other","expires_at":"2099-01-01T00:00:00Z"}).to_string(),
+    )?;
+    api.json("/installation/repositories", 200,
+        r#"{"total_count":1,"repositories":[{"id":1002,"full_name":"example-org/installed","default_branch":"main"}]}"#)?;
+    api.json(
+        "/repos/example-org/public",
+        200,
+        r#"{"id":1001,"full_name":"example-org/public","default_branch":"main","private":false}"#,
+    )?;
+    api.json("/repos/example-org/installed/issues", 200, "[]")?;
+    api.json("/repos/example-org/public/issues", 200, "[]")?;
+    let root = scratch("public-secondary-held")?;
+    let settings =
+        "person_login = \"example-person\"\npublic_repositories = [\"example-org/public\"]\n";
+    let first = crate::fixtures::ctx_fetch_until(
+        api.address(),
+        &root,
+        settings,
+        "2026-10-27T00:00:00Z",
+        &[],
+    )?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let path = root.join("data/cursors.json");
+    let before: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    api.json_with_headers(
+        "/repos/example-org/public",
+        403,
+        &[("retry-after", "0"), ("x-ratelimit-remaining", "4000")],
+        r#"{"message":"You have exceeded a secondary rate limit."}"#,
+    )?;
+    api.then_json_with_headers(
+        "/repos/example-org/public",
+        403,
+        &[("retry-after", "0"), ("x-ratelimit-remaining", "4000")],
+        r#"{"message":"You have exceeded a secondary rate limit."}"#,
+    )?;
+    api.then_json(
+        "/repos/example-org/public",
+        200,
+        r#"{"id":1001,"full_name":"example-org/public","default_branch":"main","private":false}"#,
+    )?;
+    let second = crate::fixtures::ctx_fetch_until(
+        api.address(),
+        &root,
+        settings,
+        "2026-10-27T00:15:00Z",
+        &[],
+    )?;
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let after: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    for name in ["installed", "public"] {
+        let pointer = format!("/sources/github/github:example-org~1{name}/cursor");
+        let old = before
+            .pointer(&pointer)
+            .context("first run did not write a cursor")?;
+        assert_eq!(
+            after.pointer(&pointer),
+            Some(old),
+            "{name} advanced after the stop"
+        );
+    }
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("GitHub limited the request rate again")
+    );
+    assert_eq!(api.hits("/repos/example-org/public")?, 3);
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -15,7 +15,7 @@ use crate::api::github::{api_base, PageKind, Repo};
 use crate::eligibility::raw::{self, PullFactsRaw};
 use crate::record::Record;
 
-use super::collect::Reader;
+use super::collect::{FactBudgetExhausted, Reader};
 use super::events::{Gates, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use super::pulls::{
     append_contexts, contexts_query, heads_query, items_query, kind, needs_head, parse_heads,
@@ -81,7 +81,7 @@ pub(super) struct FactsBudget(pub(super) u32);
 
 impl FactsBudget {
     /// Spends one query, or answers `false` when none is left.
-    fn spend(&mut self) -> bool {
+    pub(super) fn spend(&mut self) -> bool {
         let left = self.0 > 0;
         self.0 = self.0.saturating_sub(1);
         left
@@ -126,40 +126,31 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // The resume point only orders the reads: the run starts there and goes round, so an item
-    // listed fresh below it is read too, or kept for the next run when the budget runs out.
-    if let Some((resume_stream, number)) = facts.watch.resume() {
-        if resume_stream == stream {
-            let split = asked.partition_point(|candidate| *candidate < number);
-            asked.rotate_left(split);
-        }
-    }
+    prioritize_resume(&mut asked, &stream, &facts.watch);
     let mut followed = Followed::default();
     let mut unread = 0_usize;
     let mut unanswered = 0_usize;
     for chunk in asked.chunks(ITEMS_PER_QUERY) {
-        if !facts.budget.spend() {
-            if let Some(number) = chunk.first() {
-                facts
-                    .first_unread
-                    .get_or_insert_with(|| (stream.clone(), *number));
-            }
-            for number in chunk {
-                facts.watch.keep(&stream, *number);
-            }
-            unread += chunk.len();
+        if reader.globally_stopped() {
+            hold_chunk(facts, &stream, chunk, false);
+            *gaps.entry(UnreadReason::RestThrottled).or_default() += chunk.len();
             continue;
         }
-        let Ok(mut items) = reader
-            .api
-            .graphql(reader.installation, &items_query(repo, chunk))
-            .and_then(|answer| parse_items(&answer, chunk))
-        else {
-            for number in chunk {
-                facts.watch.keep(&stream, *number);
+        let items = reader
+            .graphql_fact(&items_query(repo, chunk), &mut facts.budget)
+            .and_then(|answer| parse_items(&answer, chunk));
+        let mut items = match items {
+            Ok(items) => items,
+            Err(error) => {
+                let exhausted = error.is::<FactBudgetExhausted>();
+                hold_chunk(facts, &stream, chunk, exhausted);
+                if exhausted {
+                    unread += chunk.len();
+                } else {
+                    unanswered += chunk.len();
+                }
+                continue;
             }
-            unanswered += chunk.len();
-            continue;
         };
         read_branch_rules(repo, &mut items, facts, reader, &mut followed);
         // Only a request GitHub gives no review decision turns on the merge state, so only its
@@ -178,17 +169,24 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
         }
         let mut heads = if wanted.is_empty() {
             BTreeMap::new()
-        } else if !facts.budget.spend() {
-            unread += wanted.len();
+        } else if reader.globally_stopped() {
+            *gaps.entry(UnreadReason::RestThrottled).or_default() += wanted.len();
             BTreeMap::new()
-        } else if let Some(heads) =
-            read_heads(reader, repo, &wanted, &asks_merge, &mut facts.budget)
-        {
-            unanswered += wanted.len().saturating_sub(heads.len());
-            heads
         } else {
-            unanswered += wanted.len();
-            BTreeMap::new()
+            match read_heads(reader, repo, &wanted, &asks_merge, &mut facts.budget) {
+                Ok(Some(heads)) => {
+                    unanswered += wanted.len().saturating_sub(heads.len());
+                    heads
+                }
+                Ok(None) => {
+                    unanswered += wanted.len();
+                    BTreeMap::new()
+                }
+                Err(FactBudgetExhausted) => {
+                    unread += wanted.len();
+                    BTreeMap::new()
+                }
+            }
         };
         reread_uncomputed_merge_states(reader, repo, &asks_merge, &mut heads, &mut facts.budget);
         for (number, item) in chunk.iter().zip(items) {
@@ -219,6 +217,29 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
     followed
 }
 
+/// Resume only orders the reads: fresh items below it are still read or kept for the next run.
+fn prioritize_resume(asked: &mut [u64], stream: &str, watch: &Watch) {
+    if let Some((resume_stream, number)) = watch.resume() {
+        if resume_stream == stream {
+            let split = asked.partition_point(|candidate| *candidate < number);
+            asked.rotate_left(split);
+        }
+    }
+}
+
+fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], exhausted: bool) {
+    for number in chunk {
+        facts.watch.keep(stream, *number);
+    }
+    if exhausted {
+        if let Some(number) = chunk.first() {
+            facts
+                .first_unread
+                .get_or_insert_with(|| (stream.to_owned(), *number));
+        }
+    }
+}
+
 /// How long the run waits before it asks again for a merge state GitHub had not worked out.
 const MERGE_STATE_PAUSE: Duration = Duration::from_secs(3);
 
@@ -227,7 +248,7 @@ const MERGE_STATE_PAUSE: Duration = Duration::from_secs(3);
 /// usually answers; one that still does not leaves the request's facts incomplete. The second
 /// read costs one fact query, and is skipped when the budget cannot pay for it.
 fn reread_uncomputed_merge_states<C: GithubApi + ?Sized>(
-    reader: &Reader<'_, C>,
+    reader: &mut Reader<'_, C>,
     repo: &Repo,
     asks_merge: &BTreeSet<u64>,
     heads: &mut BTreeMap<u64, HeadFacts>,
@@ -240,13 +261,15 @@ fn reread_uncomputed_merge_states<C: GithubApi + ?Sized>(
         })
         .map(|(number, _)| *number)
         .collect();
-    if uncomputed.is_empty() || !budget.spend() {
+    if uncomputed.is_empty() || budget.0 == 0 || reader.globally_stopped() {
         return;
     }
     std::thread::sleep(MERGE_STATE_PAUSE);
     let numbers: Vec<u64> = uncomputed.iter().copied().collect();
-    for (number, head) in
-        read_heads(reader, repo, &numbers, &uncomputed, budget).unwrap_or_default()
+    for (number, head) in read_heads(reader, repo, &numbers, &uncomputed, budget)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
     {
         heads.insert(number, head);
     }
@@ -534,16 +557,17 @@ const MERGE_BLOCKING_RULES: [&str; 3] = ["update", "required_signatures", "merge
 /// The heads of the pull requests `numbers`, by number, or `None` when GitHub did not answer;
 /// for those in `asks_merge`, with whether GitHub would merge the change now.
 fn read_heads<C: GithubApi + ?Sized>(
-    reader: &Reader<'_, C>,
+    reader: &mut Reader<'_, C>,
     repo: &Repo,
     numbers: &[u64],
     asks_merge: &BTreeSet<u64>,
     budget: &mut FactsBudget,
-) -> Option<BTreeMap<u64, HeadFacts>> {
-    let mut answer = reader
-        .api
-        .graphql(reader.installation, &heads_query(repo, numbers, asks_merge))
-        .ok()?;
+) -> Result<Option<BTreeMap<u64, HeadFacts>>, FactBudgetExhausted> {
+    let mut answer = match reader.graphql_fact(&heads_query(repo, numbers, asks_merge), budget) {
+        Ok(answer) => answer,
+        Err(error) if error.is::<FactBudgetExhausted>() => return Err(FactBudgetExhausted),
+        Err(_) => return Ok(None),
+    };
     let mut unread = BTreeMap::new();
     for (index, number) in numbers.iter().enumerate() {
         let Some(node) = answer.pointer_mut(&format!("/data/repository/i{index}")) else {
@@ -553,8 +577,10 @@ fn read_heads<C: GithubApi + ?Sized>(
             unread.insert(*number, reason);
         }
     }
-    let found = parse_heads(&answer, numbers).ok()?;
-    Some(
+    let Ok(found) = parse_heads(&answer, numbers) else {
+        return Ok(None);
+    };
+    Ok(Some(
         numbers
             .iter()
             .zip(found)
@@ -564,12 +590,12 @@ fn read_heads<C: GithubApi + ?Sized>(
                 Some((*number, head))
             })
             .collect(),
-    )
+    ))
 }
 
 fn read_contexts<C: GithubApi + ?Sized>(
     node: &mut Value,
-    reader: &Reader<'_, C>,
+    reader: &mut Reader<'_, C>,
     repo: &Repo,
     number: u64,
     budget: &mut FactsBudget,
@@ -591,13 +617,18 @@ fn read_contexts<C: GithubApi + ?Sized>(
         if !seen.insert(cursor.clone()) {
             return Err(Wait::IncompleteFacts);
         }
-        if !budget.spend() {
-            return Err(Wait::GraphqlBudget);
+        if reader.globally_stopped() {
+            return Err(Wait::RestThrottled);
         }
         let page = reader
-            .api
-            .graphql(reader.installation, &contexts_query(repo, number, &cursor))
-            .map_err(|_| Wait::IncompleteFacts)?;
+            .graphql_fact(&contexts_query(repo, number, &cursor), budget)
+            .map_err(|error| {
+                if error.is::<FactBudgetExhausted>() {
+                    Wait::GraphqlBudget
+                } else {
+                    Wait::IncompleteFacts
+                }
+            })?;
         append_contexts(node, &page).map_err(|_| Wait::IncompleteFacts)?;
     }
     Ok(())

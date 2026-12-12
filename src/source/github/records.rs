@@ -498,24 +498,27 @@ pub(super) fn issues_url(base: &str, repo: &Repo, since: &str) -> String {
     )
 }
 
-/// All of one issue's comments.
-///
-/// GitHub lists them in ascending id order whatever `sort` and `direction` say, and pages them
-/// by page number, so they are read last page first ([`Paging::Backward`]). Probed on
-/// 2026-10-28: `GET /repos/cli/cli/issues/14090/comments?per_page=3` with
-/// `sort=updated&direction=asc`, with `sort=updated&direction=desc`, and with no sort each
-/// answered ids 5205732659, 5205778319, 5228377485, with
-/// `Link: <…&page=2>; rel="next", <…&page=54>; rel="last"`. The listing names no `since`:
-/// GitHub's `since` keeps the comments last updated after it, so an edit of an older comment
-/// brings it into the listing at its id's place and moves every later comment one place on,
-/// onto a page that may be read already. Listed whole, the listing changes only by deletion,
-/// which the backward read handles, and `follow_issue` drops the comments changed before the
-/// time the stream is stored through. That costs one request per 100 comments of a thread that
-/// changed, rather than per 100 of its comments that changed.
+/// All of one issue's comments, in ascending id order.
+/// A whole listing is read backward so edits and deletions cannot hide a comment.
 pub(super) fn issue_comments_url(base: &str, repo: &Repo, number: u64) -> String {
     format!(
         "{base}/repos/{}/{}/issues/{number}/comments?per_page={PER_PAGE}",
         repo.owner, repo.name
+    )
+}
+
+/// Comments changed since `since`. A single answer is a complete listing; a paged answer must
+/// be discarded and the whole listing read backward because edits move items across its pages.
+pub(super) fn issue_comments_since_url(
+    base: &str,
+    repo: &Repo,
+    number: u64,
+    since: &str,
+) -> String {
+    format!(
+        "{}&since={}",
+        issue_comments_url(base, repo, number),
+        client::percent_encode(since)
     )
 }
 
@@ -536,14 +539,25 @@ pub(super) fn pull_reviews_url(base: &str, repo: &Repo, number: u64) -> String {
 /// a comment to the end and shift the next page's first comment onto a page already read;
 /// under `sort=created`, which is id order, an edit of a listed comment moves nothing, and the
 /// listing is read last page first ([`Paging::Backward`]) so a deletion hides nothing either.
-/// It names no `since`, for the reason `issue_comments_url` gives. Probed on 2026-10-28: on
-/// `GET /repos/cli/cli/pulls/14673/comments`, `sort=updated&direction=desc` answered newest
-/// first (ids 4295608262, 4295607645, …) where `sort=created&direction=asc` and no sort
-/// answered 4293684492, 4293684591, …; the `Link` header names `page=2` and `rel="last"`.
+/// A filtered listing may be used only when it has no next page.
 pub(super) fn pull_review_comments_url(base: &str, repo: &Repo, number: u64) -> String {
     format!(
         "{base}/repos/{}/{}/pulls/{number}/comments?sort=created&direction=asc&per_page={PER_PAGE}",
         repo.owner, repo.name
+    )
+}
+
+/// Review comments changed since `since`; as for issue comments, only one page is safe to use.
+pub(super) fn pull_review_comments_since_url(
+    base: &str,
+    repo: &Repo,
+    number: u64,
+    since: &str,
+) -> String {
+    format!(
+        "{}&since={}",
+        pull_review_comments_url(base, repo, number),
+        client::percent_encode(since)
     )
 }
 

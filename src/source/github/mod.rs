@@ -22,6 +22,7 @@
 //! one run's budget therefore advances across runs, and the next run starts at the repository
 //! the last one stopped at.
 
+mod activity;
 mod collect;
 mod cursor_state;
 mod events;
@@ -35,9 +36,8 @@ mod watch;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::api::github::{GithubClient, Listing, Page, Repo, RepositoryRead};
 use crate::credentials;
@@ -45,10 +45,13 @@ use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
 
 use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
-use collect::{collect_repo, Collected, Governor, Reader, Stop};
+use activity::{unchanged_repositories, Asked};
+pub(crate) use collect::RunLimit;
+use collect::{collect_repo, held_after_limit, Collected, Governor, Reader, Stop};
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
+pub(crate) use public::open_requests_in_run;
 pub use public::{open_requests, OpenRequests};
 pub use pulls::Wait;
 use records::stream_id;
@@ -66,14 +69,6 @@ const DEFAULT_REQUEST_BUDGET: u32 = 600;
 const DEFAULT_RATE_FLOOR: u32 = 2000;
 /// How many GraphQL fact queries one run may send under the eligibility rule.
 const DEFAULT_FACTS_QUERIES: u32 = 60;
-/// How many repositories one pre-pass query asks about.
-const ACTIVITY_BATCH: usize = 50;
-/// What the pre-pass asks about each repository: the newest change to an issue, to a pull
-/// request, to any branch, and the default branch's head.
-const ACTIVITY_FIELDS: &str = "pushedAt \
-     defaultBranchRef { target { oid ... on Commit { committedDate } } } \
-     issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } } \
-     pullRequests(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { updatedAt } }";
 
 /// Built-in source for GitHub issues, pull requests, reviews, comments, and commits.
 pub struct GithubSource;
@@ -94,12 +89,22 @@ impl Default for GithubSource {
 
 impl Source for GithubSource {
     fn run(&self, request: &Request, sink: &mut dyn FnMut(Message) -> Result<()>) -> Result<()> {
-        match request {
-            Request::Fetch(request) => {
-                let config = parse_config(&request.config)?;
-                let installations = installations(&config)?;
-                let excluded = excluded(&config)?;
-                let client = GithubClient::load(&credentials::Config::new())?;
+        run_with_limit(request, sink, &mut RunLimit::default())
+    }
+}
+
+pub(crate) fn run_with_limit(
+    request: &Request,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+    limit: &mut RunLimit,
+) -> Result<()> {
+    match request {
+        Request::Fetch(request) => {
+            let config = parse_config(&request.config)?;
+            let installations = installations(&config)?;
+            let excluded = excluded(&config)?;
+            let client = GithubClient::load(&credentials::Config::new())?;
+            limit.govern(config.request_budget, config.rate_limit_floor, |governor| {
                 fetch_with_api(
                     request,
                     &config,
@@ -110,10 +115,11 @@ impl Source for GithubSource {
                         sink,
                         log: &mut |event| eprintln!("{}", event.line()),
                     },
+                    governor,
                 )
-            }
-            Request::Resolve(request) => emit_resolve_hello(request, sink),
+            })
         }
+        Request::Resolve(request) => emit_resolve_hello(request, sink),
     }
 }
 
@@ -122,7 +128,11 @@ trait GithubApi {
     /// Gets a read-only token for `installation`, minted or read from the token secret, and
     /// lists the repositories it covers, or `None` when GitHub refused that to protect a rate
     /// limit.
-    fn repositories(&self, installation: u64) -> Result<Option<Listing>>;
+    fn repositories(
+        &self,
+        installation: u64,
+        on_limit: &mut dyn FnMut(&crate::api::github::Throttled, bool) -> bool,
+    ) -> Result<Option<Listing>>;
     /// `GET url` with `installation`'s token. With a token secret, a `401` is an error carrying
     /// [`crate::api::github::Unauthorized`].
     fn get(&self, installation: u64, url: &str) -> Result<Page>;
@@ -140,8 +150,12 @@ trait GithubApi {
 }
 
 impl GithubApi for GithubClient {
-    fn repositories(&self, installation: u64) -> Result<Option<Listing>> {
-        Self::repositories(self, installation)
+    fn repositories(
+        &self,
+        installation: u64,
+        on_limit: &mut dyn FnMut(&crate::api::github::Throttled, bool) -> bool,
+    ) -> Result<Option<Listing>> {
+        Self::repositories(self, installation, on_limit)
     }
 
     fn get(&self, installation: u64, url: &str) -> Result<Page> {
@@ -398,6 +412,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
     excluded: &Excluded,
     public: &[public::Named],
     api: &C,
+    governor: &mut Governor,
 ) -> Result<Listed> {
     let mut listed = Listed {
         repos: Vec::new(),
@@ -408,8 +423,8 @@ fn list_repositories<C: GithubApi + ?Sized>(
     };
     let mut unidentified = Vec::new();
     for &installation in installations {
-        let listing = api
-            .repositories(installation)
+        let listing = Reader::new(api, installation, governor)
+            .repositories()
             .with_context(|| format!("listing repositories for installation {installation}"))?;
         // GitHub refused to say what this installation covers, so none of its streams are known
         // this run. Their stored cursors stand untouched and the next fetch asks again.
@@ -449,7 +464,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
     }
     if let Some(&first) = installations.first() {
         for named in public {
-            match public::resolve(first, named, &listed, api)? {
+            match public::resolve(first, named, &listed, api, governor)? {
                 public::Public::Listed(..) | public::Public::Withheld => {}
                 public::Public::Read(repo) if excluded.ids.contains(&repo.id) => {
                     withhold(&mut listed, excluded, &repo);
@@ -555,6 +570,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     excluded: &Excluded,
     api: &C,
     out: &mut Out<'_>,
+    governor: &mut Governor,
 ) -> Result<()> {
     let Listed {
         repos,
@@ -562,15 +578,23 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         any_throttled,
         warnings: listing_warnings,
         unread: listing_unread,
-    } = list_repositories(installations, excluded, &config.public_repositories, api)?;
+    } = list_repositories(
+        installations,
+        excluded,
+        &config.public_repositories,
+        api,
+        governor,
+    )?;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
     emit_fetch_hello(request, &streams, out.sink)?;
     warn(out.sink, listing_warnings)?;
 
     let (mut state, warnings) = State::load(&request.state_dir)?;
     warn(out.sink, warnings)?;
-    let unchanged = unchanged_repositories(&repos, request, &state, api, out.sink)?;
     let rule = config.rule()?;
+    let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
+    let unchanged =
+        unchanged_repositories(&repos, request, &state, api, out.sink, asked, governor)?;
     if rule.is_some() {
         for gap in listing_unread {
             (out.log)(Event::FactsUnread(gap));
@@ -578,7 +602,6 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     }
     let exclusion = Exclusion::from_parts(&request.exclude, rule.as_ref().map(|_| "github:*@*"))?;
     let mut facts = facts_run(rule.as_ref(), request, out)?;
-    let mut governor = Governor::new(config.request_budget, config.rate_limit_floor);
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every repository in turn rather than the same ones first on every run. A
     // repository its installation's rate floor or GitHub's throttle held does not move that
@@ -596,10 +619,31 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     let mut reading = None;
     for (installation, repo) in repos.iter().cycle().skip(start).take(repos.len()) {
         let stream = stream_id(repo);
-        let mut reader = Reader::new(api, *installation, &mut governor);
+        let mut reader = Reader::new(api, *installation, governor);
+        if let Some(reason) = reader.stop_reason() {
+            state.unsettle(&stream);
+            super::emit_stream(
+                &stream,
+                held_after_limit(repo, request, rule.is_some(), reason, None)
+                    .map(|collected| reported(collected, out.log)),
+                out.sink,
+            )?;
+            continue;
+        }
+        let watched = watched_items(&mut facts, &stream);
         if let Some(head) = unchanged.get(&stream) {
             let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
-            state.settle(&stream, &collected.cursor);
+            let collected = if let Some(reason) = reader.stop_reason() {
+                restore_watched(&mut facts, &stream, &watched);
+                held_after_limit(repo, request, rule.is_some(), reason, Some(collected))?
+            } else {
+                collected
+            };
+            if collected.stop.is_some() {
+                state.unsettle(&stream);
+            } else {
+                state.settle(&stream, &collected.cursor);
+            }
             super::emit_stream(&stream, Ok(reported(collected, out.log)), out.sink)?;
             continue;
         }
@@ -611,22 +655,19 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         };
         let collected =
             fresh.and_then(|()| collect_repo(repo, request, &exclusion, &mut facts, &mut reader));
-        match &collected {
-            Ok(collected)
-                if collected.stop.is_none()
-                    && collected.held == 0
-                    && !matches!(facts, Facts::Held) =>
-            {
-                state.settle(&stream, &collected.cursor);
-            }
-            Ok(collected) => {
-                if collected.stop.is_some_and(Stop::spent_the_budget) && first_stopped.is_none() {
-                    first_stopped = Some(stream.clone());
-                }
-                state.unsettle(&stream);
-            }
-            Err(_) => state.unsettle(&stream),
-        }
+        let collected = if let Some(reason) = reader.stop_reason() {
+            restore_watched(&mut facts, &stream, &watched);
+            held_after_limit(repo, request, rule.is_some(), reason, collected.ok())
+        } else {
+            collected
+        };
+        mark_stream_state(
+            &mut state,
+            &stream,
+            &collected,
+            matches!(facts, Facts::Held),
+            &mut first_stopped,
+        );
         super::emit_stream(
             &stream,
             collected.map(|collected| reported(collected, out.log)),
@@ -634,22 +675,71 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         )?;
     }
     state.first = first_stopped.or(unplanned);
-    // A repository the deployment excludes by id keeps no state, whichever installations answered.
-    for stream in &withheld {
+    finish_source_run(
+        state,
+        &withheld,
+        &streams,
+        any_throttled,
+        facts,
+        &request.state_dir,
+    )
+}
+
+fn watched_items(facts: &mut Facts<'_>, stream: &str) -> Vec<u64> {
+    facts
+        .run()
+        .map(|facts| facts.watch.items(stream).collect())
+        .unwrap_or_default()
+}
+
+/// A held stream drops its records, so items watched before the read must be revisited.
+fn restore_watched(facts: &mut Facts<'_>, stream: &str, watched: &[u64]) {
+    if let Some(facts) = facts.run() {
+        for &number in watched {
+            facts.watch.keep(stream, number);
+        }
+    }
+}
+
+fn finish_source_run(
+    mut state: State,
+    withheld: &BTreeSet<String>,
+    streams: &[String],
+    any_throttled: bool,
+    facts: Facts<'_>,
+    state_dir: &std::path::Path,
+) -> Result<()> {
+    for stream in withheld {
         state.unsettle(stream);
     }
     if !any_throttled {
-        // Every installation answered, so a stream that is missing from this run is a
-        // repository the app no longer reads.
-        state.retain(&streams);
+        state.retain(streams);
     }
     if let Facts::Read(facts) = facts {
-        facts.finish(
-            (!any_throttled).then_some(streams.as_slice()),
-            &request.state_dir,
-        )?;
+        facts.finish((!any_throttled).then_some(streams), state_dir)?;
     }
-    state.save(&request.state_dir)
+    state.save(state_dir)
+}
+
+fn mark_stream_state(
+    state: &mut State,
+    stream: &str,
+    collected: &Result<Collected>,
+    facts_held: bool,
+    first_stopped: &mut Option<String>,
+) {
+    match collected {
+        Ok(collected) if collected.stop.is_none() && collected.held == 0 && !facts_held => {
+            state.settle(stream, &collected.cursor);
+        }
+        Ok(collected) => {
+            if collected.stop.is_some_and(Stop::spent_the_budget) && first_stopped.is_none() {
+                *first_stopped = Some(stream.to_owned());
+            }
+            state.unsettle(stream);
+        }
+        Err(_) => state.unsettle(stream),
+    }
 }
 
 /// What a stream's reads return to the source, each pending review request they found and
@@ -709,202 +799,6 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
         requests: followed.requests,
         ..Collected::new(cursor)
     }
-}
-
-/// The repositories in which a REST read would list nothing, by the GraphQL pre-pass.
-///
-/// A REST read lists the issues and pull requests changed since the stream's stored time, the
-/// follow-ups of those alone, and the default branch's commits the stream does not hold. One
-/// query asks [`ACTIVITY_BATCH`] repositories for the newest `updatedAt` of an issue and of a
-/// pull request, `pushedAt`, and the default branch head's `oid` and `committedDate`. A
-/// repository has nothing to list when all those times are older than its stored time and its
-/// head is the one its cursor names (or the cursor names none). GitHub charges 1 point a query
-/// (`rateLimit { cost }`), whatever the batch holds, in the runs measured.
-///
-/// That holds because GitHub moves an issue's or pull request's `updatedAt` for every follow-up
-/// a REST read lists. Probed with the app's token on one busy repository (GraphQL
-/// `pullRequests(first: 25, orderBy: UPDATED_AT DESC)` with each one's newest comment, review,
-/// review-thread comment, commit and timeline item): `updatedAt` equalled, to the second, the
-/// newest issue comment, the newest review, and a review with its review comment (a second
-/// apart), and came 5 s after a pushed commit's time. The REST feed's `updated_at` equalled
-/// GraphQL's `updatedAt` for all 25 pull requests compared. `pushedAt` alone does not cover the
-/// default branch: on a few repositories it was older than the head's commit time, so the head
-/// is asked too, and its `oid` catches a push of commits dated before the stored time.
-///
-/// Only a stream that is settled — whose cursor is the one a run proposed after reading it to
-/// the end with nothing held — is asked about; any other is read through REST. A batch that
-/// GitHub answers with an error, or without every repository, is read through REST. Each
-/// unchanged stream comes back with the head its cursor names, which its next cursor keeps.
-fn unchanged_repositories<C: GithubApi + ?Sized>(
-    repos: &[(u64, Repo)],
-    request: &FetchRequest,
-    state: &State,
-    api: &C,
-    sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<BTreeMap<String, Option<String>>> {
-    let mut candidates: BTreeMap<u64, Vec<(&Repo, Position)>> = BTreeMap::new();
-    for (installation, repo) in repos {
-        let stream = stream_id(repo);
-        let Some(cursor) = request.cursors.get(&stream) else {
-            continue;
-        };
-        if state.settled.get(&stream) != Some(cursor) {
-            continue;
-        }
-        if let Ok(position) =
-            Position::read(Some(cursor), request.window_end, request.backfill_hours)
-        {
-            candidates
-                .entry(*installation)
-                .or_default()
-                .push((repo, position));
-        }
-    }
-    let mut unchanged = BTreeMap::new();
-    for (installation, listed) in candidates {
-        for batch in listed.chunks(ACTIVITY_BATCH) {
-            let asked: Vec<&Repo> = batch.iter().map(|(repo, _)| *repo).collect();
-            match newest_changes(api, installation, &asked) {
-                Ok(activity) => {
-                    for ((repo, position), activity) in batch.iter().zip(activity) {
-                        let quiet = activity.newest.is_none_or(|time| time < position.stored);
-                        let same_head = position
-                            .head
-                            .as_ref()
-                            .is_none_or(|head| activity.head.as_ref() == Some(head));
-                        if quiet && same_head {
-                            unchanged.insert(stream_id(repo), position.head.clone());
-                        }
-                    }
-                }
-                Err(error) => sink(Message::Warning {
-                    stream: None,
-                    message: format!(
-                        "installation {installation}: GitHub's GraphQL API did not say when {} repositories last changed, so each is read through its REST listings: {error:#}",
-                        batch.len()
-                    ),
-                })?,
-            }
-        }
-    }
-    Ok(unchanged)
-}
-
-/// What the pre-pass learned of one repository: its newest change, and its default branch head.
-struct Activity {
-    newest: Option<DateTime<Utc>>,
-    head: Option<String>,
-}
-
-/// Asks GitHub when each of `repos` last changed, in their order.
-fn newest_changes<C: GithubApi + ?Sized>(
-    api: &C,
-    installation: u64,
-    repos: &[&Repo],
-) -> Result<Vec<Activity>> {
-    let mut parameters = Vec::with_capacity(repos.len());
-    let mut fields = Vec::with_capacity(repos.len());
-    let mut variables = serde_json::Map::new();
-    for (index, repo) in repos.iter().enumerate() {
-        parameters.push(format!("$o{index}: String!, $n{index}: String!"));
-        fields.push(format!(
-            "r{index}: repository(owner: $o{index}, name: $n{index}) {{ {ACTIVITY_FIELDS} }}"
-        ));
-        variables.insert(format!("o{index}"), Value::String(repo.owner.clone()));
-        variables.insert(format!("n{index}"), Value::String(repo.name.clone()));
-    }
-    let query = format!(
-        "query({}) {{ {} }}",
-        parameters.join(", "),
-        fields.join(" ")
-    );
-    let answer = api.graphql(
-        installation,
-        &json!({ "query": query, "variables": variables }),
-    )?;
-    if let Some(errors) = answer
-        .get("errors")
-        .and_then(Value::as_array)
-        .filter(|errors| !errors.is_empty())
-    {
-        let text: String = Value::Array(errors.clone())
-            .to_string()
-            .chars()
-            .take(300)
-            .collect();
-        bail!("it answered with errors: {text}");
-    }
-    let data = answer
-        .get("data")
-        .and_then(Value::as_object)
-        .context("its answer carries no data")?;
-    repos
-        .iter()
-        .enumerate()
-        .map(|(index, repo)| {
-            let node = data
-                .get(&format!("r{index}"))
-                .filter(|node| node.is_object())
-                .with_context(|| {
-                    format!("its answer says nothing of {}/{}", repo.owner, repo.name)
-                })?;
-            newest_change(node)
-                .with_context(|| format!("reading its answer for {}/{}", repo.owner, repo.name))
-        })
-        .collect()
-}
-
-/// One repository's answer: the newest of its times, or `None` when it has no issue, pull
-/// request or commit, and its default branch head. A field the query asked for and the answer
-/// lacks is an error.
-fn newest_change(node: &Value) -> Result<Activity> {
-    let mut times = vec![nullable_time(node, "pushedAt")?];
-    let mut head = None;
-    let branch = node
-        .get("defaultBranchRef")
-        .context("no defaultBranchRef")?;
-    if !branch.is_null() {
-        let target = branch.get("target").context("no default branch target")?;
-        times.push(Some(required_time(target, "committedDate")?));
-        let oid = target
-            .get("oid")
-            .and_then(Value::as_str)
-            .context("no default branch oid")?;
-        head = Some(oid.to_owned());
-    }
-    for connection in ["issues", "pullRequests"] {
-        let nodes = node
-            .get(connection)
-            .and_then(|found| found.get("nodes"))
-            .and_then(Value::as_array)
-            .with_context(|| format!("no {connection} nodes"))?;
-        for item in nodes {
-            times.push(Some(required_time(item, "updatedAt")?));
-        }
-    }
-    Ok(Activity {
-        newest: times.into_iter().flatten().max(),
-        head,
-    })
-}
-
-/// A time field that GitHub answers with `null` when there is none.
-fn nullable_time(node: &Value, field: &str) -> Result<Option<DateTime<Utc>>> {
-    match node.get(field) {
-        Some(Value::Null) => Ok(None),
-        Some(_) => required_time(node, field).map(Some),
-        None => bail!("no {field}"),
-    }
-}
-
-fn required_time(node: &Value, field: &str) -> Result<DateTime<Utc>> {
-    let raw = node
-        .get(field)
-        .and_then(Value::as_str)
-        .with_context(|| format!("no {field}"))?;
-    Ok(DateTime::parse_from_rfc3339(raw)
-        .with_context(|| format!("parsing {field} {raw}"))?
-        .with_timezone(&Utc))
 }
 
 #[cfg(test)]

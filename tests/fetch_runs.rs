@@ -23,6 +23,10 @@ struct Answers {
     lease_held: Vec<Value>,
     /// The log entries of the fetch's timing line.
     timing: Vec<Value>,
+    source: Vec<Value>,
+    index: Vec<Value>,
+    publish: Vec<Value>,
+    rate_limit: Vec<Value>,
 }
 
 /// A scratch directory holding the fake `gcloud` and the answers it gives.
@@ -49,6 +53,10 @@ impl Fake {
         fake.answer("audit.json", &Value::from(answers.audit.clone()))?;
         fake.answer("lease.json", &Value::from(answers.lease_held.clone()))?;
         fake.answer("timing.json", &Value::from(answers.timing.clone()))?;
+        fake.answer("source.json", &Value::from(answers.source.clone()))?;
+        fake.answer("index.json", &Value::from(answers.index.clone()))?;
+        fake.answer("publish.json", &Value::from(answers.publish.clone()))?;
+        fake.answer("rate_limit.json", &Value::from(answers.rate_limit.clone()))?;
         let gcloud = fake.root.join("gcloud");
         fs::write(
             &gcloud,
@@ -70,6 +78,10 @@ case "$1 $2" in
 	*'cloudaudit.googleapis.com%2Fsystem_event'*) kind=audit ;;
 	*'lease is held by'*) kind=lease ;;
 	*'ctx fetch: timing:'*) kind=timing ;;
+	*'ctx fetch: source '*) kind=source ;;
+	*'ctx fetch: index timing:'*) kind=index ;;
+	*'ctx fetch: publish timing:'*) kind=publish ;;
+	*'github: GitHub limited the request rate'*) kind=rate_limit ;;
 	*) exit 65 ;;
 	esac
 	if [ -f "$here/$kind.filter" ]; then
@@ -101,6 +113,12 @@ esac
             ),
         )?;
         make_executable(&date)
+    }
+
+    fn set_jq(&self, executable: &Path) -> Result<()> {
+        let jq = self.root.join("jq");
+        std::os::unix::fs::symlink(executable, &jq)?;
+        Ok(())
     }
 
     fn answer(&self, name: &str, value: &Value) -> Result<()> {
@@ -527,7 +545,12 @@ fn fetch_runs_rejects_each_lease_held_execution_even_in_a_covered_slot() -> Resu
     Ok(())
 }
 
-fn measured_durations(label: &str, durations: &[i64], maximum: Option<&str>) -> Result<Output> {
+fn measured_durations_with_jq(
+    label: &str,
+    durations: &[i64],
+    maximum: Option<&str>,
+    jq: Option<&Path>,
+) -> Result<Output> {
     let slot = time("2026-12-05T18:00:00Z")?;
     let listed = durations
         .iter()
@@ -548,12 +571,19 @@ fn measured_durations(label: &str, durations: &[i64], maximum: Option<&str>) -> 
             ..Answers::default()
         },
     )?;
+    if let Some(jq) = jq {
+        fake.set_jq(jq)?;
+    }
     let to = (slot + Duration::minutes(15 * i64::try_from(durations.len())?)).to_rfc3339();
     let mut arguments = vec!["--from", "2026-12-05T18:00:00Z", "--to", &to];
     if let Some(maximum) = maximum {
         arguments.extend(["--max-median-seconds", maximum]);
     }
     fake.run("us-central1", &arguments)
+}
+
+fn measured_durations(label: &str, durations: &[i64], maximum: Option<&str>) -> Result<Output> {
+    measured_durations_with_jq(label, durations, maximum, None)
 }
 
 #[test]
@@ -586,6 +616,182 @@ fn fetch_runs_uses_odd_and_even_medians_and_includes_the_300_second_boundary() -
         assert!(
             printed.contains(&format!("median {median} s")),
             "{label}: {printed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a jaq 3.1.1 binary"]
+fn fetch_runs_reports_the_same_lines_under_jaq() -> Result<()> {
+    let jaq = std::env::var_os("CTX_TEST_JAQ").context("set CTX_TEST_JAQ to a jaq 3.1.1 binary")?;
+    let jq = Command::new("sh")
+        .args(["-c", "command -v jq"])
+        .output()
+        .context("finding jq")?;
+    anyhow::ensure!(jq.status.success(), "jq is not on PATH");
+    let jq = String::from_utf8(jq.stdout)?.trim().to_owned();
+    for (label, durations) in [
+        ("odd", &[1000, 10, 100][..]),
+        ("even", &[1000, 100, 300, 200][..]),
+        ("boundary", &[301, 299][..]),
+    ] {
+        let jq = measured_durations_with_jq(label, durations, None, Some(Path::new(&jq)))?;
+        let jaq = measured_durations_with_jq(label, durations, None, Some(Path::new(&jaq)))?;
+        assert_eq!(
+            jaq.status.code(),
+            jq.status.code(),
+            "{label}: {}{}",
+            stdout(&jaq),
+            String::from_utf8_lossy(&jaq.stderr)
+        );
+        assert_eq!(stdout(&jaq), stdout(&jq), "{label}");
+    }
+    let slot = time("2026-12-05T18:00:00Z")?;
+    let fake = Fake::new("jaq-diagnostics", &Answers {
+        listed: vec![("us-central1", vec![execution("one", slot, 5, Some((120, true)))])],
+        source: vec![entry("one", slot, 10, "ctx fetch: source slack: 40.0 s")],
+        index: vec![entry("one", slot, 10, "ctx fetch: index timing: copy 1.0 s, catch-up 2.0 s")],
+        publish: vec![entry("one", slot, 10, "ctx fetch: publish timing: window 1.0 s, previous 2.0 s, delta 3.0 s, complete 4.0 s, index 5.0 s, cursors 6.0 s, keep 7.0 s")],
+        rate_limit: vec![entry("one", slot, 10, "github: GitHub limited the request rate (429, retry-after 60 s); the source waits until 18:01:00Z and sends the request once more")],
+        ..Answers::default()
+    })?;
+    let args = [
+        "--from",
+        "2026-12-05T18:00:00Z",
+        "--to",
+        "2026-12-05T18:15:00Z",
+    ];
+    fake.set_jq(Path::new(&jq))?;
+    let jq = fake.run("us-central1", &args)?;
+    fs::remove_file(fake.root.join("jq"))?;
+    fake.set_jq(Path::new(&jaq))?;
+    let jaq = fake.run("us-central1", &args)?;
+    assert_eq!(
+        jaq.status.code(),
+        jq.status.code(),
+        "{}",
+        String::from_utf8_lossy(&jaq.stderr)
+    );
+    assert_eq!(
+        stdout(&jaq),
+        stdout(&jq),
+        "{}",
+        String::from_utf8_lossy(&jaq.stderr)
+    );
+    assert!(stdout(&jaq).contains("source medians: slack 40.0 s"));
+    assert!(stdout(&jaq).contains("github rate-limit pauses 1"));
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_names_each_sources_median() -> Result<()> {
+    let slot = time("2026-12-05T18:00:00Z")?;
+    let fake = Fake::new(
+        "source-medians",
+        &Answers {
+            listed: vec![(
+                "us-central1",
+                vec![
+                    execution("first", slot, 5, Some((120, true))),
+                    execution("second", slot + Duration::minutes(15), 5, Some((120, true))),
+                    execution("failed", slot, 5, Some((120, false))),
+                ],
+            )],
+            source: vec![
+                entry("first", slot, 10, "ctx fetch: source slack: 40.0 s"),
+                entry("second", slot, 10, "ctx fetch: source slack: 50.0 s"),
+                entry("first", slot, 10, "ctx fetch: source github: 20.0 s"),
+                entry("second", slot, 10, "ctx fetch: source github: 40.0 s"),
+                entry(
+                    "first",
+                    slot,
+                    10,
+                    "ctx fetch: source slack: calls history 1, 429s 0",
+                ),
+                entry("failed", slot, 10, "ctx fetch: source slack: 900.0 s"),
+            ],
+            ..Answers::default()
+        },
+    )?;
+    let output = fake.run(
+        "us-central1",
+        &[
+            "--from",
+            "2026-12-05T18:00:00Z",
+            "--to",
+            "2026-12-05T18:30:00Z",
+        ],
+    )?;
+    let printed = stdout(&output);
+    assert!(
+        printed.contains("source medians: slack 45.0 s, github 30.0 s"),
+        "{printed}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_names_the_parts_of_index_and_publish() -> Result<()> {
+    let slot = time("2026-12-05T18:00:00Z")?;
+    let fake = Fake::new("part-medians", &Answers {
+        listed: vec![("us-central1", vec![
+            execution("first", slot, 5, Some((120, true))),
+            execution("second", slot + Duration::minutes(15), 5, Some((120, true))),
+        ])],
+        index: vec![
+            entry("first", slot, 10, "ctx fetch: index timing: copy 1.0 s, catch-up 1.0 s"),
+            entry("second", slot, 10, "ctx fetch: index timing: copy 2.0 s, catch-up 3.0 s"),
+        ],
+        publish: vec![
+            entry("first", slot, 10, "ctx fetch: publish timing: window 1.0 s, previous 2.0 s, delta 3.0 s, complete 4.0 s, index 5.0 s, cursors 6.0 s, keep 7.0 s"),
+            entry("second", slot, 10, "ctx fetch: publish timing: window 3.0 s, previous 4.0 s, delta 5.0 s, complete 6.0 s, index 7.0 s, cursors 8.0 s, keep 9.0 s"),
+        ],
+        ..Answers::default()
+    })?;
+    let output = fake.run(
+        "us-central1",
+        &[
+            "--from",
+            "2026-12-05T18:00:00Z",
+            "--to",
+            "2026-12-05T18:30:00Z",
+        ],
+    )?;
+    let printed = stdout(&output);
+    assert!(
+        printed.contains("index medians: copy 1.5 s, catch-up 2.0 s"),
+        "{printed}"
+    );
+    assert!(printed.contains("publish medians: window 2.0 s, previous 3.0 s, delta 4.0 s, complete 5.0 s, index 6.0 s, cursors 7.0 s, keep 8.0 s"), "{printed}");
+    Ok(())
+}
+
+#[test]
+fn fetch_runs_counts_github_rate_limit_pauses() -> Result<()> {
+    let slot = time("2026-12-05T18:00:00Z")?;
+    for count in [0, 1] {
+        let fake = Fake::new("rate-limit", &Answers {
+            listed: vec![("us-central1", vec![execution("first", slot, 5, Some((120, true)))])],
+            rate_limit: (0..count).map(|_| entry("first", slot, 10, "github: GitHub limited the request rate (429, retry-after 60 s); the source waits until 18:01:00Z and sends the request once more")).chain([
+                entry("first", slot, 11, "github: GitHub limited the request rate without a retry (403, retry-after 3 s); the run has no budget to retry"),
+                entry("first", slot, 12, "github: GitHub limited the request rate again (429, retry-after 60 s); the run sends no more GitHub requests, and each stream it did not finish holds its cursor"),
+            ]).collect(),
+            ..Answers::default()
+        })?;
+        let output = fake.run(
+            "us-central1",
+            &[
+                "--from",
+                "2026-12-05T18:00:00Z",
+                "--to",
+                "2026-12-05T18:15:00Z",
+            ],
+        )?;
+        let printed = stdout(&output);
+        assert!(
+            printed.contains(&format!("github rate-limit pauses {count}")),
+            "{printed}"
         );
     }
     Ok(())
@@ -804,6 +1010,26 @@ fn fetch_runs_scopes_each_log_filter_to_its_job_regions_and_time_bounds() -> Res
             "textPayload:\"ctx fetch: timing:\"",
             "2026-12-06T03:00:00Z",
         ),
+        (
+            "source",
+            "textPayload:\"ctx fetch: source \"",
+            "2026-12-06T03:00:00Z",
+        ),
+        (
+            "index",
+            "textPayload:\"ctx fetch: index timing:\"",
+            "2026-12-06T03:00:00Z",
+        ),
+        (
+            "publish",
+            "textPayload:\"ctx fetch: publish timing:\"",
+            "2026-12-06T03:00:00Z",
+        ),
+        (
+            "rate_limit",
+            "textPayload:\"github: GitHub limited the request rate\"",
+            "2026-12-06T03:00:00Z",
+        ),
     ] {
         fs::write(fake.root.join(format!("{kind}.filter")),
             format!("{job} AND {condition} AND timestamp>=\"2026-12-06T00:00:00Z\" AND timestamp<\"{end}\""))?;
@@ -829,7 +1055,7 @@ fn fetch_runs_scopes_each_log_filter_to_its_job_regions_and_time_bounds() -> Res
             .iter()
             .filter(|call| call.starts_with("logging read "))
             .count(),
-        3
+        7
     );
     assert!(
         printed.contains("span 2026-12-05T23:58:00Z to 2026-12-06T01:59:00Z"),

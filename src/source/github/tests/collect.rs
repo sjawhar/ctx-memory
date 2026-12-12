@@ -271,7 +271,7 @@ fn an_issue_the_feed_lists_twice_is_followed_once() -> Result<()> {
         pointers(&outcome)
     );
     assert_eq!(pointers(&outcome), BTreeSet::from([comment.to_owned()]));
-    let comments_url = issue_comments_url(&base, &subject, 1);
+    let comments_url = issue_comments_since_url(&base, &subject, 1, "2026-09-30T23:59:59Z");
     assert_eq!(
         fake.get_log
             .borrow()
@@ -329,7 +329,7 @@ fn a_run_stopped_after_a_twice_listed_issue_resumes_after_the_newest_key_it_fini
         cursor_of(&outcome, &stream_id(&subject))?.as_deref(),
         Some("feed=2026-10-25T11:00:00Z,issue=2@2026-10-01T00:00:00Z")
     );
-    let comments_of_1 = issue_comments_url(&base, &subject, 1);
+    let comments_of_1 = issue_comments_since_url(&base, &subject, 1, "2026-09-30T23:59:59Z");
     assert!(
         !fake.get_log.borrow().contains(&comments_of_1),
         "{:?}",
@@ -393,7 +393,16 @@ fn a_twice_listed_issue_is_reserved_once_under_a_tight_budget() -> Result<()> {
             (3, pages.clone(), BTreeSet::new(), Some(CURSOR.to_owned())),
             (
                 4,
-                [pages, vec![comments_of_1]].concat(),
+                [
+                    pages,
+                    vec![issue_comments_since_url(
+                        &base,
+                        &subject,
+                        1,
+                        "2026-09-30T23:59:59Z"
+                    )]
+                ]
+                .concat(),
                 BTreeSet::from(["github:example-org/example-repo#1/comment/9001".to_owned()]),
                 Some(CURSOR.to_owned())
             ),
@@ -412,14 +421,14 @@ fn a_twice_listed_issue_is_reserved_once_under_a_tight_budget() -> Result<()> {
 ///
 /// Last, a run that stops while it follows an issue before the re-listed one: the feed lists
 /// issues 1 and 2, then issue 1 again, changed before the window ended, so no cut drops it.
-/// Issue 2's comments take two pages, which cost two requests more than the reserve counts for
-/// them, so at budget 4 the budget runs out while the run follows issue 2, and it never follows
-/// issue 1: no warning.
+/// Issue 2's filtered answer has a next page, so the source starts the whole listing. At budget
+/// 5 it stops while it follows issue 2, and never follows issue 1: no warning.
 #[test]
 fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> {
     let base = api_base();
     let subject = repo("example-org", "example-repo");
     let comments_of_1 = issue_comments_url(&base, &subject, 1);
+    let since_comments_of_1 = issue_comments_since_url(&base, &subject, 1, "2026-09-30T23:59:59Z");
     let mut observed = Vec::new();
     for budget in [4, 5, 6] {
         let fake = FakeGithub {
@@ -455,18 +464,18 @@ fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> 
         // (budget, the run followed issue 1, its warnings about issues the feed listed again)
         observed.push((
             budget,
-            fake.get_log.borrow().contains(&comments_of_1),
+            fake.get_log.borrow().contains(&since_comments_of_1),
             relisted_warnings(&outcome),
         ));
     }
 
     let (fake, second_page) = feed_with_a_costly_issue(&base, &subject);
     let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
-    let outcome = run(&fake, &request, &config(vec![1], 4, 2000))?;
+    let outcome = run(&fake, &request, &config(vec![1], 5, 2000))?;
     let stopped_on_2 = fake.get_log.borrow().last() == Some(&second_page);
     observed.push((
-        4,
-        fake.get_log.borrow().contains(&comments_of_1),
+        5,
+        fake.get_log.borrow().contains(&since_comments_of_1),
         relisted_warnings(&outcome),
     ));
     assert!(stopped_on_2, "{:?}", fake.get_log.borrow());
@@ -487,8 +496,8 @@ fn the_relisted_warning_counts_only_the_issues_the_run_followed() -> Result<()> 
             (4, false, false, 0),
             (5, false, false, 0),
             (6, true, true, 1),
-            // The run that stops while it follows issue 2, at budget 4.
-            (4, false, false, 0)
+            // The run that stops while it follows issue 2, at budget 5.
+            (5, false, false, 0)
         ],
         "{observed:?}"
     );

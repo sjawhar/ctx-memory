@@ -121,6 +121,10 @@ ended=$((last + 3600))
 read_log audit 'logName:"cloudaudit.googleapis.com%2Fsystem_event"' "$first" "$ended"
 read_log lease 'textPayload:"lease is held by"' "$first" "$last"
 read_log timing 'textPayload:"ctx fetch: timing:"' "$first" "$ended"
+read_log source 'textPayload:"ctx fetch: source "' "$first" "$ended"
+read_log index 'textPayload:"ctx fetch: index timing:"' "$first" "$ended"
+read_log publish 'textPayload:"ctx fetch: publish timing:"' "$first" "$ended"
+read_log rate_limit 'textPayload:"github: GitHub limited the request rate"' "$first" "$ended"
 
 # The last line jq prints is the verdict; every line before it is the report.
 report=$(
@@ -129,13 +133,15 @@ report=$(
 		--argjson from "$from" --argjson to "$to" \
 		--argjson max "$max_median" --arg job "$CTX_FETCH_JOB" --arg regions "$CTX_FETCH_REGIONS" \
 		--slurpfile audit "$work/audit.json" --slurpfile lease "$work/lease.json" \
-		--slurpfile timing "$work/timing.json" '
+		--slurpfile timing "$work/timing.json" --slurpfile source "$work/source.json" \
+		--slurpfile index "$work/index.json" --slurpfile publish "$work/publish.json" \
+		--slurpfile rate_limit "$work/rate_limit.json" '
 	def epoch: if . == null then null else sub("\\.[0-9]+"; "") | fromdateiso8601 end;
 	def median:
 		sort | length as $n
 		| if $n == 0 then null
-		  elif $n % 2 == 1 then .[($n - 1) / 2]
-		  else (.[$n / 2 - 1] + .[$n / 2]) / 2 end;
+		  elif $n % 2 == 1 then .[($n - 1) / 2 | floor]
+		  else (.[($n / 2 | floor) - 1] + .[$n / 2 | floor]) / 2 end;
 	def tenths: (. * 10 | round) as $t | "\($t / 10 | floor).\($t % 10)";
 	def seconds: "\(tenths) s";
 	def duration: if . == null then "none" else "\(seconds) (\(. / 60 | tenths) min)" end;
@@ -155,7 +161,7 @@ report=$(
 			| capture("timing: index (?<index>[0-9.]+) s, sources (?<sources>[0-9.]+) s, publish (?<publish>[0-9.]+) s")
 			| map_values(tonumber))}] as $timed
 	| ($timed | map(.name)) as $timed_names
-	| [$runs[] | select(.succeeded or (.name | IN($timed_names[])))] as $published
+	| [$runs[] | select(.succeeded or (.name as $name | $timed_names | index($name) != null))] as $published
 	| ($published | map(.name)) as $names
 	| ($published | map(select(.end != null) | .end - .start) | median) as $median
 	| [range($first; $last; $quarter) as $slot
@@ -163,7 +169,20 @@ report=$(
 		| $slot] as $uncovered
 	| ([$lease[0][] | .labels["run.googleapis.com/execution_name"] // .insertId]
 		| unique) as $held
-	| [$timed[] | select(.name | IN($names[])) | .phases] as $phases
+	| [$timed[] | select(.name as $name | $names | index($name) != null) | .phases] as $phases
+	| [$source[0][]
+		| select(.labels["run.googleapis.com/execution_name"] as $name | $names | index($name) != null)
+		| (.textPayload // "" | capture("^ctx fetch: source (?<id>[^ :]+): (?<s>[0-9]+\\.[0-9]) s$"))
+		| .s |= tonumber] as $sources
+	| (reduce $sources[] as $source ([]; if index($source.id) then . else . + [$source.id] end)) as $source_ids
+	| [$index[0][]
+		| select(.labels["run.googleapis.com/execution_name"] as $name | $names | index($name) != null)
+		| (.textPayload // "" | capture("^ctx fetch: index timing: copy (?<copy>[0-9]+\\.[0-9]) s, catch-up (?<catch_up>[0-9]+\\.[0-9]) s$") | map_values(tonumber))] as $index_parts
+	| [$publish[0][]
+		| select(.labels["run.googleapis.com/execution_name"] as $name | $names | index($name) != null)
+		| (.textPayload // "" | capture("^ctx fetch: publish timing: window (?<window>[0-9]+\\.[0-9]) s, previous (?<previous>[0-9]+\\.[0-9]) s, delta (?<delta>[0-9]+\\.[0-9]) s, complete (?<complete>[0-9]+\\.[0-9]) s, index (?<index>[0-9]+\\.[0-9]) s, cursors (?<cursors>[0-9]+\\.[0-9]) s, keep (?<keep>[0-9]+\\.[0-9]) s$") | map_values(tonumber))] as $publish_parts
+	| [$rate_limit[0][] | select(.labels["run.googleapis.com/execution_name"] as $name | $names | index($name) != null)
+		| select((.textPayload // "") | test("^github: GitHub limited the request rate \\("))] as $pauses
 	| [range($first; $last; $quarter) as $slot
 		| select(any($runs[]; .start >= $slot and .start < $slot + $quarter) | not)
 		| $slot] as $unstarted
@@ -174,12 +193,22 @@ report=$(
 		"UNKNOWN: \($running | join(" ")) started in the span and had not ended when read; read the span again once they end",
 		"unknown"
 	  else
-		"scheduled starts \(($last - $first) / $quarter), executions \($runs | length), succeeded \([$runs[] | select(.succeeded)] | length), published \($published | length), median \($median | duration), slots \(($last - $first) / $quarter), slots without a published window \($uncovered | length), lease-held starts \($held | length)",
+		"scheduled starts \(($last - $first) / $quarter | floor), executions \($runs | length), succeeded \([$runs[] | select(.succeeded)] | length), published \($published | length), median \($median | duration), slots \(($last - $first) / $quarter | floor), slots without a published window \($uncovered | length), lease-held starts \($held | length)",
 		"slots without an execution \($unstarted | length)",
 		(if ($held | length) > 0 then "lease-held executions: \($held | join(" "))" else empty end),
 		(if ($phases | length) > 0 then
 			"phase medians: index \($phases | map(.index) | median | seconds), sources \($phases | map(.sources) | median | seconds), publish \($phases | map(.publish) | median | seconds)"
 		 else empty end),
+		(if ($source_ids | length) > 0 then
+			"source medians: \([$source_ids[] as $id | "\($id) \([$sources[] | select(.id == $id) | .s] | median | seconds)"] | join(", "))"
+		 else empty end),
+		(if ($index_parts | length) > 0 then
+			"index medians: copy \($index_parts | map(.copy) | median | seconds), catch-up \($index_parts | map(.catch_up) | median | seconds)"
+		 else empty end),
+		(if ($publish_parts | length) > 0 then
+			"publish medians: window \($publish_parts | map(.window) | median | seconds), previous \($publish_parts | map(.previous) | median | seconds), delta \($publish_parts | map(.delta) | median | seconds), complete \($publish_parts | map(.complete) | median | seconds), index \($publish_parts | map(.index) | median | seconds), cursors \($publish_parts | map(.cursors) | median | seconds), keep \($publish_parts | map(.keep) | median | seconds)"
+		 else empty end),
+		"github rate-limit pauses \($pauses | length)",
 		"span \($from | todate) to \($to | todate)",
 		(if ($uncovered | length) > 0 then
 			"slots without a published window: \($uncovered | map(todate) | join(" "))"

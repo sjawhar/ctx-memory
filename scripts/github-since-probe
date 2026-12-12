@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo='' since='' items=30
+while (($#)); do
+    case "$1" in
+        --repo) repo=${2:?--repo needs owner/name}; shift 2 ;;
+        --since) since=${2:?--since needs a UTC timestamp}; shift 2 ;;
+        --items) items=${2:?--items needs a count}; shift 2 ;;
+        *) printf 'unknown argument: %s\n' "$1" >&2; exit 1 ;;
+    esac
+done
+if [[ ! $repo =~ ^[^/]+/[^/]+$ || -z $since || ! $items =~ ^[1-9][0-9]*$ ]]; then
+    printf 'usage: github-since-probe --repo owner/name --since UTC-RFC3339 [--items N]\n' >&2
+    exit 1
+fi
+stamp=$(date -u -d "$since" +%s)
+earlier=$(date -u -d "@$((stamp - 1))" +%Y-%m-%dT%H:%M:%SZ)
+encoded=$(jq -nr --arg value "$since" '$value | @uri')
+encoded_earlier=$(jq -nr --arg value "$earlier" '$value | @uri')
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+feed="repos/$repo/issues?state=all&sort=updated&direction=asc&since=$encoded&per_page=100"
+gh api "$feed" > "$tmp/feed"
+jq -r --argjson count "$items" '.[:$count][] | [.number, (if has("pull_request") then "pull" else "issue" end)] | @tsv' "$tmp/feed" > "$tmp/items"
+compared=0 kept=0 whole_count=0 differing=0 paged=0
+: > "$tmp/differences"
+compare_listing() {
+    local number=$1 kind=$2 path=$3 pass whole filtered only_whole only_filtered status
+    for pass in 1 2; do
+        gh api --paginate "$path" | jq -sc --arg since "$since" '(add // []) | map(select(.updated_at >= $since)) | sort_by(.id)' > "$tmp/whole"
+        whole_count=$((whole_count + 1))
+        gh api --include "$path&since=$encoded_earlier" > "$tmp/response"
+        status=0
+        awk '
+            BEGIN { headers = 1; paged = 0 }
+            { sub(/\r$/, "") }
+            headers && $0 == "" { headers = 0; next }
+            headers && tolower($0) ~ /^link:/ && tolower($0) ~ /rel="next"/ { paged = 1 }
+            !headers { print }
+            END { if (headers) exit 2; if (paged) exit 3 }
+        ' "$tmp/response" > "$tmp/body" || status=$?
+        if ((status == 3)); then
+            paged=$((paged + 1))
+            return 0
+        fi
+        if ((status != 0)); then
+            printf 'could not read response headers for %s#%s %s\n' "$repo" "$number" "$kind" >&2
+            return 1
+        fi
+        jq -c --arg since "$since" 'map(select(.updated_at >= $since)) | sort_by(.id)' "$tmp/body" > "$tmp/filtered"
+        whole=$(cat "$tmp/whole")
+        filtered=$(cat "$tmp/filtered")
+        if [[ $whole == "$filtered" ]]; then break; fi
+        if ((pass == 2)); then
+            differing=$((differing + 1))
+            only_whole=$(jq -nr --argjson a "$whole" --argjson b "$filtered" '($a - $b) | map(.id) | join(",")')
+            only_filtered=$(jq -nr --argjson a "$whole" --argjson b "$filtered" '($b - $a) | map(.id) | join(",")')
+            printf '%s#%s %s: only in the whole read: %s; only in the since read: %s\n' "$repo" "$number" "$kind" "$only_whole" "$only_filtered" >> "$tmp/differences"
+        fi
+    done
+    compared=$((compared + 1))
+    kept=$((kept + $(jq 'length' "$tmp/whole")))
+}
+while IFS=$'\t' read -r number kind; do
+    [[ -n $number ]] || continue
+    compare_listing "$number" issue-comments "repos/$repo/issues/$number/comments?per_page=100"
+    if [[ $kind == pull ]]; then
+        compare_listing "$number" review-comments "repos/$repo/pulls/$number/comments?sort=created&direction=asc&per_page=100"
+    fi
+done < "$tmp/items"
+printf 'compared %s listings, kept %s comments, read whole %s, differing %s, paged %s\n' "$compared" "$kept" "$whole_count" "$differing" "$paged"
+cat "$tmp/differences"
+if ((compared == 0 || kept == 0)); then
+    printf 'UNKNOWN: compared nothing\n'
+    exit 1
+fi
+((differing == 0))

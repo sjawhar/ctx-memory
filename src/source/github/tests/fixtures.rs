@@ -20,8 +20,8 @@ pub(super) use super::super::super::{
 pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
 pub(super) use super::super::events::Event;
 pub(super) use super::super::records::{
-    commits_url, compare_url, head_url, issue_comments_url, issues_url, pull_review_comments_url,
-    pull_reviews_url, stream_id,
+    commits_url, compare_url, head_url, issue_comments_since_url, issue_comments_url, issues_url,
+    pull_review_comments_url, pull_reviews_url, stream_id,
 };
 pub(super) use super::super::{
     declared_list_ids, excluded_repositories, fetch_with_api, installations, parse_config,
@@ -58,6 +58,15 @@ pub(super) struct FakeGithub {
     pub(super) graphql_errors: RefCell<Option<Value>>,
     /// Every GraphQL request the source sent.
     pub(super) graphql_log: RefCell<Vec<Value>>,
+    /// Fact queries refused as secondary limits, in order.
+    pub(super) fact_throttles: RefCell<Vec<crate::api::github::Throttled>>,
+    pub(super) fact_throttle_ordinals: RefCell<BTreeMap<usize, crate::api::github::Throttled>>,
+    /// Pre-pass queries refused as secondary limits, in order.
+    pub(super) prepass_throttles: RefCell<Vec<crate::api::github::Throttled>>,
+    /// Fact queries refused with a token-secret 401 before the fake answers.
+    pub(super) fact_unauthorized: RefCell<u32>,
+    /// Pre-pass queries refused with a token-secret 401 before the fake answers.
+    pub(super) prepass_unauthorized: RefCell<u32>,
     /// How many more requests for each URL get no answer before GitHub answers it.
     pub(super) no_answer: RefCell<BTreeMap<String, u32>>,
     /// How many more requests for each URL GitHub refuses with `401`, as it refuses a token from
@@ -68,6 +77,8 @@ pub(super) struct FakeGithub {
     pub(super) failures: RefCell<BTreeMap<String, String>>,
     /// For each time the source read the token secret again, how many reads it had sent then.
     pub(super) tokens_read_at: RefCell<Vec<usize>>,
+    /// Refresh calls, one-based, that fail before another request can be sent.
+    pub(super) token_read_failures: BTreeSet<usize>,
     /// What the GraphQL API answers of each item (`owner/name#n`) to a fact query.
     pub(super) items: RefCell<BTreeMap<String, Value>>,
     /// What the GraphQL API answers of each pull request's head (`owner/name#n`).
@@ -84,6 +95,8 @@ pub(super) struct FakeGithub {
     /// What GitHub answers to `GET /repos/<owner>/<name>` for each repository no installation
     /// lists (`owner/name`): a status and a body. A repository with no entry answers `404`.
     pub(super) public: BTreeMap<String, (u16, Value)>,
+    /// Rate refusals of public-repository metadata reads.
+    pub(super) public_throttles: RefCell<BTreeMap<String, crate::api::github::Throttled>>,
     /// Each read of a repository by its name, with the installation whose token read it.
     pub(super) public_reads: RefCell<Vec<(u64, String)>>,
     /// Each page read, with the installation whose token read it.
@@ -202,7 +215,11 @@ pub(super) fn is_fact_query(request: &Value) -> bool {
 }
 
 impl GithubApi for FakeGithub {
-    fn repositories(&self, installation: u64) -> Result<Option<Listing>> {
+    fn repositories(
+        &self,
+        installation: u64,
+        _on_limit: &mut dyn FnMut(&crate::api::github::Throttled, bool) -> bool,
+    ) -> Result<Option<Listing>> {
         self.installations_called.borrow_mut().push(installation);
         if self.throttled.contains(&installation) {
             return Ok(None);
@@ -253,6 +270,15 @@ impl GithubApi for FakeGithub {
         if let Some(page) = self.pages.borrow().get(url) {
             return Ok(page.clone());
         }
+        if let Some((whole, since)) = url.split_once("&since=") {
+            if let Some(mut page) = self.pages.borrow().get(whole).cloned() {
+                let since = at(&since.replace("%3A", ":"))?;
+                page.items.retain(|item| {
+                    super::super::records::comment_time(item).is_some_and(|at| at >= since)
+                });
+                return Ok(page);
+            }
+        }
         // A ruleset read the test does not answer finds no rules endpoint (`404`), so the
         // branch's classic protection rule decides.
         if url.contains("/rules/branches/") {
@@ -269,6 +295,9 @@ impl GithubApi for FakeGithub {
         self.public_reads
             .borrow_mut()
             .push((installation, full_name.clone()));
+        if let Some(refusal) = self.public_throttles.borrow_mut().remove(&full_name) {
+            return Err(anyhow::Error::new(refusal));
+        }
         let Some((status, body)) = self.public.get(&full_name) else {
             return Ok(RepositoryRead::Refused(reqwest::StatusCode::NOT_FOUND));
         };
@@ -297,7 +326,29 @@ impl GithubApi for FakeGithub {
     fn graphql(&self, _installation: u64, request: &Value) -> Result<Value> {
         self.graphql_log.borrow_mut().push(request.clone());
         if is_fact_query(request) {
+            let ordinal = self.fact_queries();
+            if let Some(refusal) = self.fact_throttle_ordinals.borrow_mut().remove(&ordinal) {
+                return Err(anyhow::Error::new(refusal));
+            }
+            let mut remaining = self.fact_unauthorized.borrow_mut();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(anyhow!("GitHub answered 401 Unauthorized").context(Unauthorized));
+            }
+            let mut limits = self.fact_throttles.borrow_mut();
+            if !limits.is_empty() {
+                return Err(anyhow::Error::new(limits.remove(0)));
+            }
             return Ok(self.facts(request));
+        }
+        let mut limits = self.prepass_throttles.borrow_mut();
+        if !limits.is_empty() {
+            return Err(anyhow::Error::new(limits.remove(0)));
+        }
+        let mut remaining = self.prepass_unauthorized.borrow_mut();
+        if *remaining > 0 {
+            *remaining -= 1;
+            return Err(anyhow!("GitHub answered 401 Unauthorized").context(Unauthorized));
         }
         let variables = request
             .get("variables")
@@ -329,6 +380,12 @@ impl GithubApi for FakeGithub {
     fn read_tokens_again(&self) -> Result<()> {
         let sent = self.get_log.borrow().len();
         self.tokens_read_at.borrow_mut().push(sent);
+        if self
+            .token_read_failures
+            .contains(&self.tokens_read_at.borrow().len())
+        {
+            return Err(anyhow!("token secret unavailable"));
+        }
         Ok(())
     }
 
@@ -415,6 +472,8 @@ pub(super) fn run_declaring(
     let schemes = Schemes::new(["github".to_owned()]);
     let request_enum = Request::Fetch(request.clone());
     let mut session = Session::new(&request_enum, &schemes);
+    let mut governor =
+        super::super::collect::Governor::new(config.request_budget, config.rate_limit_floor);
     let run = fetch_with_api(
         request,
         config,
@@ -425,6 +484,7 @@ pub(super) fn run_declaring(
             sink: &mut |message| session.accept(message).map(|_| ()),
             log: &mut |event| api.logged.borrow_mut().push(event),
         },
+        &mut governor,
     );
     Ok(session.finish(run))
 }

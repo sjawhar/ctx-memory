@@ -1755,3 +1755,115 @@ fn a_change_whose_classic_protection_is_unreadable_stays_incomplete() -> Result<
         "incomplete-facts",
     )])
 }
+
+fn held_assignment_counts(limit: bool, status_limit: bool) -> Result<Vec<usize>> {
+    let fake = fake();
+    let mut feed_items = vec![rest_issue(7, &[PERSON])];
+    let pulls = if status_limit { 20..21 } else { 20..30 };
+    for number in pulls {
+        feed_items.push(rest_pull(number));
+        let item = if status_limit {
+            owner_pull(number)
+        } else {
+            fact_pull(
+                number,
+                "OPEN",
+                vec![to_person(false)],
+                vec![asked(&actor("Bot", "example-implementer"))],
+            )
+        };
+        let head = if status_limit {
+            Some(changed(
+                fact_head(HEAD, "COMPLETED", Some("SUCCESS")),
+                "/commits/nodes/0/commit/statusCheckRollup/contexts/nodes/0/name",
+                json!("other"),
+            )?)
+        } else {
+            None
+        };
+        knows(&fake, number, item, head);
+    }
+    feed(&fake, feed_items);
+    knows(
+        &fake,
+        7,
+        json!({
+            "__typename": "Issue", "number": 7, "state": "OPEN", "title": "Task 7",
+            "url": "https://github.com/example-org/tasks/issues/7",
+            "assignees": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{"login": PERSON}]},
+            "timelineItems": {"pageInfo": {"hasNextPage": false, "hasPreviousPage": false}, "nodes": [{
+                "__typename": "AssignedEvent", "createdAt": REQUESTED,
+                "actor": actor("Bot", "example-implementer"),
+                "assignee": {"__typename": "User", "login": PERSON}
+            }]}
+        }),
+        None,
+    );
+    let first_request = first_request()?;
+    let first = run(&fake, &first_request, &ruled(0))?;
+    assert!(watched_numbers(&first_request)?.contains(&7));
+    feed_since(&fake, WINDOW_END, Vec::new());
+    fake.changed(&tasks(), "2026-10-26T00:00:00Z");
+    let status_url = format!(
+        "{}/repos/example-org/tasks/commits/{HEAD}/status?per_page=100",
+        api_base()
+    );
+    fake.page(
+        &status_url,
+        Page {
+            combined_status: true,
+            total: Some(0),
+            ..Page::default()
+        },
+    );
+    if limit && status_limit {
+        let throttled = Page {
+            kind: PageKind::Throttled(crate::api::github::Throttled {
+                status: 403,
+                retry_after: Some(std::time::Duration::ZERO),
+                remaining: Some(4000),
+                resource: None,
+            }),
+            ..Page::default()
+        };
+        fake.queued
+            .borrow_mut()
+            .insert(status_url.clone(), vec![throttled.clone(), throttled]);
+    } else if limit {
+        for ordinal in [2, 3] {
+            fake.fact_throttle_ordinals.borrow_mut().insert(
+                ordinal,
+                crate::api::github::Throttled {
+                    status: 403,
+                    retry_after: Some(std::time::Duration::ZERO),
+                    remaining: Some(4000),
+                    resource: None,
+                },
+            );
+        }
+    }
+    let second_request = next_request(&first_request, &first)?;
+    let second = run(&fake, &second_request, &ruled(60))?;
+    fake.queued.borrow_mut().remove(&status_url);
+    let mut third_request = next_request(&second_request, &second)?;
+    third_request.window_end = at("2026-10-27T00:30:00Z")?;
+    let third = run(&fake, &third_request, &ruled(60))?;
+    Ok([first, second, third]
+        .iter()
+        .map(|outcome| labelled(outcome, "assigned").len())
+        .collect())
+}
+
+#[test]
+fn a_held_stream_keeps_watched_assignments_after_a_later_fact_limit() -> Result<()> {
+    assert_eq!(held_assignment_counts(false, false)?, vec![0, 1, 0]);
+    assert_eq!(held_assignment_counts(true, false)?, vec![0, 0, 1]);
+    Ok(())
+}
+
+#[test]
+fn a_held_stream_keeps_watched_assignments_after_a_later_status_limit() -> Result<()> {
+    assert_eq!(held_assignment_counts(false, true)?, vec![0, 1, 0]);
+    assert_eq!(held_assignment_counts(true, true)?, vec![0, 0, 1]);
+    Ok(())
+}
