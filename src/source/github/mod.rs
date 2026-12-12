@@ -601,10 +601,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             (out.log)(Event::FactsUnread(gap));
         }
     }
-    let commit_exclusion = rule
-        .as_ref()
-        .map(|_| format!("{}:*@*", request.source.scheme));
-    let exclusion = Exclusion::from_parts(&request.exclude, commit_exclusion.as_deref())?;
+    let exclusion = rule_exclusion(request, rule.is_some())?;
     let mut facts = facts_run(rule.as_ref(), request, out)?;
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every repository in turn rather than the same ones first on every run. A
@@ -687,6 +684,13 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         facts,
         &request.state_dir,
     )
+}
+
+/// The deployment's exclusions and, under the eligibility rule, every commit under the source's
+/// scheme, which the rule leaves unread.
+fn rule_exclusion(request: &FetchRequest, ruled: bool) -> Result<Exclusion> {
+    let commits = ruled.then(|| format!("{}:*@*", request.source.scheme));
+    Exclusion::from_parts(&request.exclude, commits.as_deref())
 }
 
 fn watched_items(facts: &mut Facts<'_>, stream: &str) -> Vec<u64> {
