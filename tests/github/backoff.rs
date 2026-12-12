@@ -351,6 +351,12 @@ fn a_rest_retry_is_not_sent_without_a_budget_unit() -> Result<()> {
         0,
         "budget exhaustion used the run's pause"
     );
+    assert!(
+        observed.stderr.iter().flat_map(|s| s.lines()).any(|line|
+            line == "github: GitHub limited the request rate without a retry (403, retry-after 3 s); the run has no budget to retry"
+        ),
+        "the refusal that used the pause was not logged"
+    );
     let requests = requests.first().context("missing run")?;
     assert_eq!(requests.len(), 3, "a retry was sent without budget");
     assert_eq!(requests.last().context("missing refusal")?.status, 403);

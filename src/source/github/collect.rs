@@ -1515,6 +1515,11 @@ impl Governor {
         if self.limit() == Limited::None
             && secondary_wait(refusal.retry_after, refusal.remaining).is_some()
         {
+            let retry = refusal.retry_after.map_or_else(
+                || "none".to_owned(),
+                |value| format!("{} s", value.as_secs()),
+            );
+            eprintln!("github: GitHub limited the request rate without a retry ({}, retry-after {}); the run has no budget to retry", refusal.status, retry);
             self.set_limit(Limited::Paused);
         } else {
             self.pause(refusal, false, reason);

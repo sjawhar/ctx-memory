@@ -773,7 +773,10 @@ fn fetch_runs_counts_github_rate_limit_pauses() -> Result<()> {
     for count in [0, 1] {
         let fake = Fake::new("rate-limit", &Answers {
             listed: vec![("us-central1", vec![execution("first", slot, 5, Some((120, true)))])],
-            rate_limit: (0..count).map(|_| entry("first", slot, 10, "github: GitHub limited the request rate (429, retry-after 60 s); the source waits until 18:01:00Z and sends the request once more")).chain(std::iter::once(entry("first", slot, 11, "github: GitHub limited the request rate again (429, retry-after 60 s); the run sends no more GitHub requests, and each stream it did not finish holds its cursor"))).collect(),
+            rate_limit: (0..count).map(|_| entry("first", slot, 10, "github: GitHub limited the request rate (429, retry-after 60 s); the source waits until 18:01:00Z and sends the request once more")).chain([
+                entry("first", slot, 11, "github: GitHub limited the request rate without a retry (403, retry-after 3 s); the run has no budget to retry"),
+                entry("first", slot, 12, "github: GitHub limited the request rate again (429, retry-after 60 s); the run sends no more GitHub requests, and each stream it did not finish holds its cursor"),
+            ]).collect(),
             ..Answers::default()
         })?;
         let output = fake.run(
