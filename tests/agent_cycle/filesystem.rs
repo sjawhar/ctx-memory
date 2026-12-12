@@ -248,6 +248,12 @@ impl CycleRig {
         omp: &str,
         env: &[(&str, &str)],
     ) -> Result<std::process::Output> {
+        self.session_command(ctx, omp, env)?
+            .output()
+            .context("running run-cycle.sh")
+    }
+
+    fn session_command(&self, ctx: &str, omp: &str, env: &[(&str, &str)]) -> Result<Command> {
         write_executable(
             &self.bin.join("setpriv"),
             "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\n\
@@ -256,7 +262,7 @@ impl CycleRig {
              find) exit 0 ;;\n\
              esac\nexec \"$@\"\n",
         )?;
-        self.run_with_stand_ins_and(ctx, omp, env)
+        self.stand_ins_command(ctx, omp, env)
     }
 
     /// Runs the whole runner with `ctx` and `omp` the stand-in programs given, and its key file
@@ -272,6 +278,12 @@ impl CycleRig {
         omp: &str,
         env: &[(&str, &str)],
     ) -> Result<std::process::Output> {
+        self.stand_ins_command(ctx, omp, env)?
+            .output()
+            .context("running run-cycle.sh")
+    }
+
+    fn stand_ins_command(&self, ctx: &str, omp: &str, env: &[(&str, &str)]) -> Result<Command> {
         write_ctx(&self.bin, ctx)?;
         write_executable(&self.bin.join("omp"), omp)?;
         let key_file = self.root.join("run/model-key");
@@ -288,10 +300,9 @@ impl CycleRig {
             &runner("models.example.yml")?
                 .replace("/run/ctx-agent/model-key", &key_file.display().to_string()),
         )?;
-        self.command_for(&copy)?
-            .envs(env.iter().copied())
-            .output()
-            .context("running run-cycle.sh")
+        let mut command = self.command_for(&copy)?;
+        command.envs(env.iter().copied());
+        Ok(command)
     }
 
     /// Makes `ctx` report no pending window and keep each call's arguments, one line per call,
@@ -2094,7 +2105,7 @@ fn real_tree(rig: &CycleRig, streams: usize, page_messages: usize) -> Result<Str
 /// `<window> <through> <last>` in `cycles` beside the rig, and ends on a final answer whose
 /// last line gives the page's messages a disposition, all of them, or all but the last when
 /// `leave_one_out`. The runner then records the page, or moves the marker past the window.
-fn page_cycle(rig: &CycleRig, leave_one_out: bool) -> Result<std::process::Output> {
+fn page_cycle_command(rig: &CycleRig, leave_one_out: bool) -> Result<Command> {
     let cycles = rig.root.join("cycles");
     let ctx = std::fs::read_to_string(rig.root.join("real-ctx"))?;
     let reported = if leave_one_out {
@@ -2102,7 +2113,7 @@ fn page_cycle(rig: &CycleRig, leave_one_out: bool) -> Result<std::process::Outpu
     } else {
         ".listed_pointers"
     };
-    rig.run_through_the_session(
+    rig.session_command(
         &ctx,
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{prompt}'\n\
@@ -2117,7 +2128,100 @@ fn page_cycle(rig: &CycleRig, leave_one_out: bool) -> Result<std::process::Outpu
             prompt = rig.omp_log.display(),
             cycles = cycles.display(),
         ),
+        &[],
     )
+}
+
+fn page_cycle(rig: &CycleRig, leave_one_out: bool) -> Result<std::process::Output> {
+    page_cycle_command(rig, leave_one_out)?
+        .output()
+        .context("running run-cycle.sh")
+}
+#[test]
+fn the_whole_runner_writes_the_backlog_line_before_its_session() -> Result<()> {
+    let rig = CycleRig::new("whole-backlog")?;
+    rig.pretend_root()?;
+    let window = real_tree(&rig, 1, 3)?;
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        rig.data.join("windows").join(&window).join("manifest.json"),
+    )?)?;
+    let end =
+        chrono::DateTime::parse_from_rfc3339(field_string(&manifest, "window_end")?)?.timestamp();
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+    )?;
+    let first = page_cycle(&rig, false)?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    let prefix = format!("run-cycle: backlog: oldest waiting message in window {window};");
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("run-cycle: backlog: "))
+        .collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    let line = lines.first().context("missing backlog line")?;
+    assert!(line.starts_with(&prefix), "{stderr}");
+    let age: i64 = line
+        .strip_suffix(" s old")
+        .context("missing age suffix")?
+        .rsplit_once("; ")
+        .context("missing age")?
+        .1
+        .parse()?;
+    assert!((age - (now - end).max(0)).abs() <= 120, "{stderr}");
+    assert!(String::from_utf8_lossy(&first.stdout)
+        .contains("pending window(s); starting the ingest session"));
+    let empty = page_cycle(&rig, false)?;
+    ensure!(
+        empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert!(String::from_utf8_lossy(&empty.stderr)
+        .contains("run-cycle: backlog: no message waits; 0 s old"));
+    assert!(String::from_utf8_lossy(&empty.stdout)
+        .contains("run-cycle: no pending windows; nothing to ingest"));
+    rig.remove()?;
+
+    // Capture both streams on one file description to establish their relative write order.
+    let rig = CycleRig::new("whole-backlog-order")?;
+    rig.pretend_root()?;
+    real_tree(&rig, 1, 3)?;
+    for (n, next) in [
+        (1, "pending window(s); starting the ingest session"),
+        (2, "run-cycle: no pending windows; nothing to ingest"),
+    ] {
+        let path = rig.root.join(format!("merged-{n}"));
+        let file = std::fs::File::create(&path)?;
+        let status = page_cycle_command(&rig, false)?
+            .stdout(file.try_clone()?)
+            .stderr(file)
+            .status()?;
+        ensure!(status.success(), "runner exited {status}");
+        let merged = std::fs::read_to_string(path)?;
+        assert!(
+            merged
+                .find("run-cycle: backlog: ")
+                .context("missing backlog line")?
+                < merged.find(next).context("missing next line")?,
+            "{merged}"
+        );
+    }
+    rig.remove()?;
+    Ok(())
+}
+
+fn field_string<'a>(value: &'a serde_json::Value, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .with_context(|| format!("missing {key} in {value}"))
 }
 
 /// The whole runner, cycle after cycle, over a real tree whose one window holds seven new

@@ -4,6 +4,7 @@
 //! harness and builders they share are in `thread_fixtures`.
 
 mod assignment;
+mod backlog;
 mod lifecycle;
 mod replay;
 mod rounds;
