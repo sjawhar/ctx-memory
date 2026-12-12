@@ -844,12 +844,18 @@ fn a_thread_done_in_an_earlier_round_is_not_assigned_again() -> Result<()> {
 
 #[test]
 fn a_refused_worker_names_its_session_and_a_model_error_writes_no_refusal_line() -> Result<()> {
-    for (answer, expected) in [
+    for (answer, expected, failed) in [
         (
             json!({"done":[],"stop":"error","exit":1,"refused":true}),
             vec!["run-cycle: the session was stopped by a model refusal: trial-test.r1w1"],
+            true,
         ),
-        (json!({"done":[],"stop":"error","exit":1}), vec![]),
+        (json!({"done":[],"stop":"error","exit":1}), vec![], true),
+        (
+            json!({"refused":true,"stop":"stop","exit":0}),
+            vec![],
+            false,
+        ),
     ] {
         let h = Harness::new("thread-worker-refusal")?;
         stage_round(&h)?;
@@ -861,13 +867,13 @@ fn a_refused_worker_names_its_session_and_a_model_error_writes_no_refusal_line()
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(refusal_lines(&out), expected);
-        assert_eq!(
-            field(
-                &h.get("data/agent-sessions/thread-state.json")?,
-                "/failed/A/count"
-            )?,
-            &json!(1)
-        );
+        let state = h.get("data/agent-sessions/thread-state.json")?;
+        if failed {
+            assert_eq!(field(&state, "/failed/A/count")?, &json!(1));
+        } else {
+            assert!(state.pointer("/failed/A").is_none(), "{state}");
+            assert!(state.pointer("/handled/A").is_some(), "{state}");
+        }
     }
     Ok(())
 }
