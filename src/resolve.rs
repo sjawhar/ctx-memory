@@ -120,16 +120,15 @@ pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<V
                     && resolved.text.is_none()
                     && resolved.records.is_empty()
                     && source_error.is_none();
+                let source_failed = source_error.is_some();
                 Ok(Resolved {
                     input: input.clone(),
                     pointer: Some(pointer.to_string()),
                     text: resolved.text,
                     records: resolved.records,
-                    error: source_error
-                        .clone()
-                        .or_else(|| missing.then(|| "not found".to_owned())),
+                    error: source_error.or_else(|| missing.then(|| "not found".to_owned())),
                     omitted_messages: resolved.omitted_messages,
-                    source_error: source_error.is_some(),
+                    source_error: source_failed,
                     missing,
                 })
             }
