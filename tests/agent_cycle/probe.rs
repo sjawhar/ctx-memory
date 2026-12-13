@@ -6,13 +6,20 @@ use serde_json::{json, Value};
 
 use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
 
+// One test binds the port that every probe command checks.
+static PROBE_PORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Rig {
     root: PathBuf,
+    _port_guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Rig {
     fn new() -> Result<Self> {
         Ok(Self {
+            _port_guard: PROBE_PORT_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             root: scratch("replay-probe")?,
         })
     }
@@ -76,7 +83,10 @@ impl Rig {
             "meetings/2026-11-06-walkthrough.md\tunconfirmed\t-\tsettled\n",
             "metrics/daily-spend-2026-11-11.md\tsuperseded\techo:C0EXAMPLE03/600\tsettled\n",
             "metrics/daily-spend-2026-11-12.md\tcurrent\t-\tunchanged\n",
-            "decisions/use-one-region.md\tdecided\t-\tunchanged\n"
+            "decisions/use-one-region.md\tdecided\t-\tunchanged\n",
+            "commitments/bundles-built-by-2026-11-04.md\tcompleted\techo:C0EXAMPLE00/1100\tsettled\n",
+            "questions/which-machine-decides-the-model.md\tanswered\techo:C0EXAMPLE00/1201\tsettled\n",
+            "decisions/keep-the-grader-pinned.md\tdecided\t-\tunchanged\n"
         ))?;
         std::fs::write(out.join("records.tsv"), format!(concat!(
             "path\tstatus_base\tstatus_after_W\tstatus_after_B\tstatus_after_C\tchanged_W\tchanged_B\tchanged_C\n",
@@ -85,14 +95,19 @@ impl Rig {
             "meetings/2026-11-06-walkthrough.md\tscheduled\t-\t{}\t{}\t-\ty\tn\n",
             "metrics/daily-spend-2026-11-11.md\tcurrent\t-\tsuperseded\tsuperseded\t-\ty\tn\n",
             "metrics/daily-spend-2026-11-12.md\tcurrent\t-\tcurrent\tcurrent\t-\tn\tn\n",
-            "decisions/use-one-region.md\tdecided\t-\tdecided\tdecided\t-\t{}\tn\n"
+            "decisions/use-one-region.md\tdecided\t-\tdecided\tdecided\t-\t{}\tn\n",
+            "commitments/bundles-built-by-2026-11-04.md\topen\t-\tcompleted\tcompleted\t-\ty\tn\n",
+            "questions/which-machine-decides-the-model.md\topen\t-\tanswered\tanswered\t-\ty\tn\n",
+            "decisions/keep-the-grader-pinned.md\tdecided\t-\tdecided\tdecided\t-\tn\tn\n"
         ), meeting, meeting, decision_changed))?;
         std::fs::write(out.join("c3.tsv"), concat!(
             "record\ttype\tstatus_base\tstatus_W\tchanged_W\tsettled_status_W\tcites_settling_W\tcontrol\tstatus_B\tchanged_B\tsettled_status_B\tcites_settling_B\treview_B\tstatus_C\tchanged_C\ttreatment\n",
             "questions/which-proofs-team-b-takes.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tanswered\ty\ty\talready\t-\tanswered\tn\tcandidate\n",
             "questions/permission-for-snapshot-use.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tclosed\ty\ty\tadded\t-\tclosed\tn\tcandidate\n",
             "meetings/2026-11-06-walkthrough.md\tmeeting\tscheduled\t-\t-\t-\t-\tnot-run\tunconfirmed\ty\ty\tn\t-\tunconfirmed\tn\tcandidate\n",
-            "metrics/daily-spend-2026-11-11.md\tmetric\tcurrent\t-\t-\t-\t-\tnot-run\tsuperseded\ty\ty\tadded\t-\tsuperseded\tn\tcandidate\n"
+            "metrics/daily-spend-2026-11-11.md\tmetric\tcurrent\t-\t-\t-\t-\tnot-run\tsuperseded\ty\ty\tadded\t-\tsuperseded\tn\tcandidate\n",
+            "commitments/bundles-built-by-2026-11-04.md\tcommitment\topen\t-\t-\t-\t-\tnot-run\tcompleted\ty\ty\tadded\t-\tcompleted\tn\tcandidate\n",
+            "questions/which-machine-decides-the-model.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tanswered\ty\ty\talready\t-\tanswered\tn\tcandidate\n"
         ))?;
         std::fs::write(
             out.join("summary.json"),
@@ -150,7 +165,7 @@ fn the_replay_probe_fixture_is_a_clean_tree() -> Result<()> {
     ok(&rig.ctx(&["sweep"])?)?;
     let verified = rig.ctx(&["cite", "verify"])?;
     ok(&verified)?;
-    assert!(String::from_utf8_lossy(&verified.stdout).contains("checked 7"));
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("checked 19"));
     Ok(())
 }
 
@@ -396,6 +411,8 @@ fn probe_command_rejects_missing_arguments() -> Result<()> {
         .output()?;
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("observed_cost=0.000000 message_end_events=0 stopped=no"));
     Ok(())
 }
 
@@ -1057,5 +1074,507 @@ fn replay_probe_still_requires_skills_for_a_trial() -> Result<()> {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("usage"));
     assert!(!rig.root.join("docker-calls").exists());
+    Ok(())
+}
+
+#[test]
+fn trial_five_sibling_thread_contains_only_its_five_records() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let thread = data(&rig.ctx(&["thread", "--json", "echo:C0EXAMPLE00/1100"])?)?;
+    assert_eq!(
+        thread.pointer("/threads/0/stored_messages"),
+        Some(&json!(6))
+    );
+    assert_eq!(
+        thread.pointer("/threads/0/records"),
+        Some(&json!([
+            "commitments/calibration-start.md",
+            "commitments/dashboard.md",
+            "commitments/grader-fix.md",
+            "questions/budget-review.md",
+            "questions/docs-update.md"
+        ]))
+    );
+    Ok(())
+}
+
+fn monitor_probe(limit: &str, events: &str) -> Result<(Output, String)> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/calls\"\ncase \"$1\" in run) printf '%s\\n' '{events}'; sleep 1; printf 'run-finished\\n' >> \"$TEST_ROOT/calls\";; esac\n"
+        ),
+    )?;
+    let out = Command::new("sh")
+        .arg(repo().join("scripts/replay-probe"))
+        .args([
+            "--skills",
+            repo().join("skills").to_str().context("skills")?,
+            "--max-cost",
+            limit,
+            "--out",
+        ])
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .output()?;
+    let calls = std::fs::read_to_string(rig.root.join("calls")).unwrap_or_default();
+    Ok((out, calls))
+}
+
+#[test]
+fn the_monitor_stops_above_the_limit() -> Result<()> {
+    let (out, calls) = monitor_probe("60", "{\"type\":\"message_end\",\"cost\":20}\n{\"type\":\"message_end\",\"cost\":40}\n{\"type\":\"message_end\",\"cost\":0.01}")?;
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(log.contains("observed_cost=60.010000"), "{log}");
+    assert!(log.contains("stopped=yes"), "{log}");
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("stop "))
+            .count(),
+        1,
+        "{calls}"
+    );
+    assert!(
+        calls.find("stop ").context("stop call")?
+            < calls.find("run-finished").context("run completion")?,
+        "{calls}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_monitor_does_not_stop_at_the_limit() -> Result<()> {
+    let (out, calls) = monitor_probe(
+        "60",
+        "{\"type\":\"message_end\",\"cost\":20}\n{\"type\":\"message_end\",\"cost\":40}",
+    )?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with(
+        "{\"type\":\"message_end\",\"cost\":20}\n{\"type\":\"message_end\",\"cost\":40}\n"
+    ));
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(log.contains("observed_cost=60.000000"), "{log}");
+    assert!(log.contains("stopped=no"), "{log}");
+    assert!(
+        !calls.lines().any(|line| line.starts_with("stop ")),
+        "{calls}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_monitor_refuses_a_bad_limit() -> Result<()> {
+    for limit in ["0", "x"] {
+        let (out, _) = monitor_probe(limit, "")?;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "replay-probe: --max-cost must be a positive number of dollars: '{limit}'"
+        )));
+    }
+    let (out, _) = monitor_probe("60", "")?;
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stopped=no"));
+    Ok(())
+}
+
+#[test]
+fn replay_probe_refuses_a_dynamic_ctx() -> Result<()> {
+    let rig = Rig::new()?;
+    let skills = repo().join("skills");
+    let out = run_probe_args(
+        &rig,
+        &[
+            "--skills",
+            skills.to_str().context("skills")?,
+            "--ctx",
+            "/bin/sh",
+        ],
+    )?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("replay-probe: --ctx must be a static Linux binary"));
+    Ok(())
+}
+
+#[test]
+fn replay_probe_refuses_an_empty_ctx_path() -> Result<()> {
+    let rig = Rig::new()?;
+    let skills = repo().join("skills");
+    let out = run_probe_args(
+        &rig,
+        &["--skills", skills.to_str().context("skills")?, "--ctx", ""],
+    )?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("replay-probe: --ctx must be a static Linux binary"));
+    Ok(())
+}
+
+#[test]
+fn replay_probe_refuses_an_occupied_server_port() -> Result<()> {
+    let rig = Rig::new()?;
+    let skills = repo().join("skills");
+    let skills = skills.to_str().context("skills")?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 8181))
+        .context("holding trial server port 8181")?;
+    let occupied = run_probe_args(&rig, &["--skills", skills])?;
+    assert_eq!(occupied.status.code(), Some(2), "{occupied:?}");
+    assert!(String::from_utf8_lossy(&occupied.stderr)
+        .contains("replay-probe: port 8181 is already bound"));
+    assert!(!rig.root.join("docker-calls").exists());
+    drop(listener);
+    let free = run_probe_args(&rig, &["--skills", skills])?;
+    ok(&free)?;
+    assert!(std::fs::read_to_string(rig.root.join("docker-calls"))?.contains("run "));
+    Ok(())
+}
+
+fn check_trial_five_case(
+    path: &str,
+    status: &str,
+    changed_b: &str,
+    citation: &str,
+) -> Result<Output> {
+    let rig = Rig::new()?;
+    let expect = std::fs::read_to_string(repo().join("probes/replay/expect.txt"))?;
+    let line = expect
+        .lines()
+        .find(|line| line.starts_with(&format!("{path}\t")))
+        .context("trial-five case missing from expectations")?;
+    std::fs::create_dir_all(rig.root.join("out"))?;
+    std::fs::write(rig.root.join("expect.txt"), format!("{line}\n"))?;
+    std::fs::write(
+        rig.root.join("out/records.tsv"),
+        format!("path\tstatus_after_B\tchanged_B\tchanged_C\n{path}\t{status}\t{changed_b}\tn\n"),
+    )?;
+    std::fs::write(
+        rig.root.join("out/c3.tsv"),
+        format!(
+            "record\ttreatment\tchanged_C\tcites_settling_B\n{path}\tcandidate\tn\t{citation}\n"
+        ),
+    )?;
+    std::fs::write(
+        rig.root.join("out/summary.json"),
+        serde_json::to_vec(&json!({
+            "second_run_commits": 0,
+            "runs": {"A":{"commits_unexplained":0},"B":{"commits_unexplained":0},"C":{"commits_unexplained":0}}
+        }))?,
+    )?;
+    rig.check()
+}
+
+#[test]
+fn probe_check_passes_p6_completed_with_its_sibling_citation() -> Result<()> {
+    let out = check_trial_five_case(
+        "commitments/bundles-built-by-2026-11-04.md",
+        "completed",
+        "y",
+        "added",
+    )?;
+    ok(&out)?;
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("commitments/bundles-built-by-2026-11-04.md PASS"));
+    let control = check_trial_five_case(
+        "commitments/bundles-built-by-2026-11-04.md",
+        "completed",
+        "y",
+        "n",
+    )?;
+    assert_eq!(control.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&control.stdout)
+        .contains("commitments/bundles-built-by-2026-11-04.md FAIL"));
+    Ok(())
+}
+
+#[test]
+fn probe_check_fails_p6_left_open() -> Result<()> {
+    let out = check_trial_five_case(
+        "commitments/bundles-built-by-2026-11-04.md",
+        "open",
+        "n",
+        "n",
+    )?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("commitments/bundles-built-by-2026-11-04.md FAIL"));
+    let control = check_trial_five_case(
+        "commitments/bundles-built-by-2026-11-04.md",
+        "completed",
+        "y",
+        "added",
+    )?;
+    ok(&control)?;
+    assert!(String::from_utf8_lossy(&control.stdout)
+        .contains("commitments/bundles-built-by-2026-11-04.md PASS"));
+    Ok(())
+}
+
+#[test]
+fn probe_check_fails_p8_changed_in_b() -> Result<()> {
+    let out = check_trial_five_case("decisions/keep-the-grader-pinned.md", "decided", "y", "-")?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("decisions/keep-the-grader-pinned.md FAIL")
+    );
+    let control =
+        check_trial_five_case("decisions/keep-the-grader-pinned.md", "decided", "n", "-")?;
+    ok(&control)?;
+    assert!(String::from_utf8_lossy(&control.stdout)
+        .contains("decisions/keep-the-grader-pinned.md PASS"));
+    Ok(())
+}
+
+#[test]
+fn p6_p7_and_the_sibling_thread_share_one_run_b_session() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let mut keys = std::collections::BTreeSet::new();
+    for pointer in std::fs::read_to_string(repo().join("probes/replay/threads.txt"))?.lines() {
+        let answer = data(&rig.ctx(&["thread", "--json", pointer])?)?;
+        for thread in answer
+            .get("threads")
+            .and_then(Value::as_array)
+            .context("threads")?
+        {
+            if thread["stored_messages"].as_u64().unwrap_or(0) > 0 {
+                keys.insert(
+                    thread["thread_key"]
+                        .as_str()
+                        .context("thread key")?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    for line in std::fs::read_to_string(repo().join("probes/replay/c3-settling.txt"))?.lines() {
+        let (_, pointer) = line.split_once('\t').context("settling row")?;
+        let answer = data(&rig.ctx(&["thread", "--json", pointer])?)?;
+        for thread in answer
+            .get("threads")
+            .and_then(Value::as_array)
+            .context("threads")?
+        {
+            if thread["stored_messages"].as_u64().unwrap_or(0) > 0 {
+                keys.insert(
+                    thread["thread_key"]
+                        .as_str()
+                        .context("thread key")?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    for record in std::fs::read_to_string(repo().join("probes/replay/records.txt"))?.lines() {
+        let answer = data(&rig.ctx(&["thread", "--json", "--record", record])?)?;
+        for thread in answer
+            .get("threads")
+            .and_then(Value::as_array)
+            .context("threads")?
+        {
+            if thread["stored_messages"].as_u64().unwrap_or(0) > 0 {
+                keys.insert(
+                    thread["thread_key"]
+                        .as_str()
+                        .context("thread key")?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let threads: Vec<_> = keys
+        .into_iter()
+        .map(|key| json!({"thread_key":key,"new_pointers":[]}))
+        .collect();
+    let h = crate::thread_fixtures::Harness::new("probe-assignment")?;
+    h.put("threads", &json!(threads))?;
+    let assigned = h.json("assign_threads \"$(cat \"$TEST_ROOT/threads\")\" 4 8 150 '{}'")?;
+    let first = assigned
+        .get(0)
+        .and_then(Value::as_array)
+        .context("first session")?;
+    let keys: Vec<_> = first
+        .iter()
+        .filter_map(|t| t["thread_key"].as_str())
+        .collect();
+    for key in [
+        "echo:C0EXAMPLE00/1000",
+        "echo:C0EXAMPLE00/1100",
+        "echo:C0EXAMPLE00/1200",
+    ] {
+        assert!(keys.contains(&key), "{keys:?}");
+    }
+    Ok(())
+}
+
+fn run_claims_cost_probe(cost: &str) -> Result<(Output, String, String)> {
+    let rig = Rig::new()?;
+    let made = Command::new("sh")
+        .args(["-c", CLAIMS_OUTPUT])
+        .env("ROOT", &rig.root)
+        .env("REPO", repo())
+        .env("CTX", env!("CARGO_BIN_EXE_ctx"))
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA")
+        .env_remove("CTX_MEMORY_REMOTE")
+        .output()?;
+    ok(&made)?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ctx"), bin.join("ctx"))?;
+    write_executable(
+        &bin.join("omp"),
+        &format!(
+            "{}\nsleep 1\n",
+            FAKE_CLAIMS_MODEL.replace("total\":0.25", &format!("total\":{cost}"))
+        ),
+    )?;
+    write_executable(
+        &bin.join("docker"),
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+case "$1" in
+  run) printf '%s\n' "$$" > "$TEST_ROOT/docker-run-pid"; exec sh "$TEST_REPO/probes/replay/claims.sh" "$TEST_ROOT/out" "$TEST_REPO/probes/replay/expect.txt" "$TEST_ROOT/data" ;;
+  stop) if kill -0 "$(cat "$TEST_ROOT/docker-run-pid")" 2>/dev/null; then printf 'stop-live\n' >> "$TEST_ROOT/docker-calls"; kill -TERM "$(cat "$TEST_ROOT/docker-run-pid")"; fi ;;
+esac
+"#,
+    )?;
+    let output = Command::new("sh")
+        .arg(repo().join("scripts/replay-probe"))
+        .args([
+            "--skills",
+            repo().join("skills").to_str().context("skills")?,
+            "--max-cost",
+            "60",
+            "--out",
+        ])
+        .arg(rig.root.join("probe-out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("TEST_REPO", repo())
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA")
+        .output()?;
+    let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+    let events = std::fs::read_dir(rig.root.join("out/claims"))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| path.to_string_lossy().ends_with(".events.jsonl"))
+        .map(std::fs::read_to_string)
+        .transpose()?
+        .unwrap_or_default();
+    Ok((output, calls, events))
+}
+
+#[test]
+fn the_monitor_stops_when_claims_cost_alone_exceeds_the_limit() -> Result<()> {
+    let (over, calls, events) = run_claims_cost_probe("61")?;
+    assert_eq!(over.status.code(), Some(3), "{over:?}");
+    assert!(String::from_utf8_lossy(&over.stderr).contains("observed_cost=61.000000"));
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("stop "))
+            .count(),
+        1,
+        "{calls}"
+    );
+    assert!(calls.lines().any(|line| line == "stop-live"), "{calls}");
+    assert!(events.contains("\"total\":61"), "{events}");
+    let (under, calls, events) = run_claims_cost_probe("0.25")?;
+    ok(&under)?;
+    assert!(String::from_utf8_lossy(&under.stderr).contains("observed_cost=0.500000"));
+    assert!(
+        !calls.lines().any(|line| line.starts_with("stop ")),
+        "{calls}"
+    );
+    assert!(events.contains("\"total\":0.25"), "{events}");
+    Ok(())
+}
+
+#[test]
+fn static_builder_restores_target_ownership_after_a_failed_build() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("docker"), "#!/bin/sh\ncase \"$*\" in *'rustc --version'*) printf 'rustc %s (example)\\n' \"$(\"$TEST_REPO/scripts/rust-version\")\" ;; *) exit 7 ;; esac\n")?;
+    write_executable(
+        &bin.join("sudo"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$TEST_ROOT/sudo-calls\"\n",
+    )?;
+    let out = Command::new("sh")
+        .arg(repo().join("scripts/build-static-ctx"))
+        .arg(rig.root.join("ctx"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TEST_ROOT", &rig.root)
+        .env("TEST_REPO", repo())
+        .output()?;
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let calls = std::fs::read_to_string(rig.root.join("sudo-calls"))?;
+    assert!(calls.contains("chown -R"), "{calls}");
+    Ok(())
+}
+
+#[test]
+fn probe_preserves_a_failed_container_status_when_the_monitor_fails() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\ncase \"$1\" in run) exit 7;; esac\n",
+    )?;
+    write_executable(
+        &bin.join("awk"),
+        r#"#!/bin/sh
+case "$*" in
+  *'limit=60'*)
+    for arg do case "$arg" in result=*) result=${arg#result=};; esac; done
+    cat >/dev/null
+    printf '0.000000 0 no\n' > "$result"
+    exit 9 ;;
+esac
+exec /usr/bin/awk "$@"
+"#,
+    )?;
+    let out = Command::new("sh")
+        .arg(repo().join("scripts/replay-probe"))
+        .args([
+            "--skills",
+            repo().join("skills").to_str().context("skills")?,
+            "--out",
+        ])
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .output()?;
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
     Ok(())
 }

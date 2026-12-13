@@ -118,12 +118,18 @@ while IFS="$tab" read -r path _ || [ -n "$path" ]; do
     mkdir -p "$session/home/.omp/agent" "$session/data" "$session/state" "$session/cache" "$session/config"
     printf 'providers:\n  anthropic:\n    baseUrl: "%s"\n    apiKey: ANTHROPIC_API_KEY\n' \
         "$CTX_MODEL_BASE_URL" >"$session/home/.omp/agent/models.yml"
+    mkfifo "$session/events"
+    tee "$out/claims/$name.events.jsonl" <"$session/events" |
+        jq --unbuffered -Rc 'fromjson? | select(.type? == "message_end" and .message.role? == "assistant")
+            | .message.usage.cost.total? | numbers | {type:"message_end",cost:.}' &
+    events_pid=$!
     env HOME="$session/home" XDG_DATA_HOME="$session/data" XDG_STATE_HOME="$session/state" \
         XDG_CACHE_HOME="$session/cache" XDG_CONFIG_HOME="$session/config" \
         omp -p --mode json --no-session --no-title --no-tools --no-lsp \
         --no-extensions --no-skills --no-rules --no-context-files --cwd "$work/cwd" \
         --model "$CTX_MODEL" --max-time 10m "$(cat "$out/claims/$name.prompt.txt")" </dev/null \
-        >"$out/claims/$name.events.jsonl" 2>"$out/claims/$name.stderr.txt" || status=$?
+        >"$session/events" 2>"$out/claims/$name.stderr.txt" || status=$?
+    wait "$events_pid" || status=1
     [ "$status" -eq 0 ] || printf 'replay-probe: claims session for %s exited %s\n' "$path" "$status"
     jq -Rnr 'reduce (inputs | fromjson? | select(.type? == "message_end" and .message.role? == "assistant") | .message) as $m (null; $m)
         | if . == null then empty else [.content[]? | select(.type == "text") | .text] | join("\n") end' \

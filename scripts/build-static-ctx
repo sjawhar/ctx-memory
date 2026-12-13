@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 1 ] || [ -z "$1" ]; then
+    echo 'usage: scripts/build-static-ctx <out-file>' >&2
+    exit 2
+fi
+case "$1" in
+    /*) out=$1 ;;
+    *) out="$PWD/$1" ;;
+esac
+repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+image="$(sed -n 's/^[[:space:]]*RUST_ALPINE:[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p' "$repo/.github/workflows/release.yml")"
+case "$image" in
+    rust@sha256:*) digest=${image#rust@sha256:} ;;
+    *) echo 'build-static-ctx: release.yml must name one pinned RUST_ALPINE image' >&2; exit 1 ;;
+esac
+case "$digest" in
+    *[!0-9a-f]*|'') echo 'build-static-ctx: invalid RUST_ALPINE digest' >&2; exit 1 ;;
+esac
+if [ "${#digest}" -ne 64 ]; then
+    echo 'build-static-ctx: invalid RUST_ALPINE digest' >&2
+    exit 1
+fi
+
+rust_version="$("$repo/scripts/rust-version")"
+image_version="$(docker run --rm "$image" rustc --version)"
+case "$image_version" in
+    "rustc $rust_version "*) ;;
+    *) echo "build-static-ctx: image has $image_version, but rust-toolchain.toml names $rust_version" >&2; exit 1 ;;
+esac
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64) target=x86_64-unknown-linux-musl ;;
+    Linux:aarch64) target=aarch64-unknown-linux-musl ;;
+    *) echo 'build-static-ctx: supported hosts are Linux x86_64 and aarch64' >&2; exit 1 ;;
+esac
+
+build_status=0
+docker run --rm -v "$repo:/src" -w /src \
+    -e RUSTUP_TOOLCHAIN="$rust_version" -e CARGO_BUILD_JOBS=4 -e TARGET="$target" \
+    "$image" sh -euc '
+        host="$(rustc -vV | sed -n "s/^host: //p")"
+        if [ "$host" != "$TARGET" ]; then
+            echo "this runner builds $host, not $TARGET" >&2
+            exit 1
+        fi
+        apk add --no-cache musl-dev linux-headers
+        cargo build --release --locked --bin ctx' || build_status=$?
+sudo chown -R "$(id -u):$(id -g)" "$repo/target"
+[ "$build_status" -eq 0 ] || exit "$build_status"
+
+dynamic="$(readelf -d "$repo/target/release/ctx")"
+if printf '%s\n' "$dynamic" | grep -q NEEDED; then
+    echo 'build-static-ctx: target/release/ctx names shared libraries:' >&2
+    printf '%s\n' "$dynamic" | grep NEEDED >&2
+    exit 1
+fi
+cp "$repo/target/release/ctx" "$out"

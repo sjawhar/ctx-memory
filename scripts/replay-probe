@@ -1,13 +1,21 @@
 #!/bin/sh
 set -eu
+# ShellCheck cannot trace assignments and arithmetic inside the EXIT trap.
+# shellcheck disable=SC2034
+started="$(date +%s)"
+observed=0.000000 events=0 stopped=no private='' image='' container=''
+# shellcheck disable=SC2154
+trap 'elapsed=$(($(date +%s) - started)); printf "replay-probe: monitor: elapsed_seconds=%s observed_cost=%s message_end_events=%s stopped=%s\n" "$elapsed" "$observed" "$events" "$stopped" >&2; [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || :; [ -z "$image" ] || docker image rm "$image" >/dev/null 2>&1 || :; [ -z "$private" ] || rm -rf "$private"' EXIT
+trap 'exit 1' HUP INT TERM
 
 usage() {
-    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>]' >&2
+    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>] [--ctx <file>] [--max-cost <usd>]' >&2
     echo '       replay-probe --claims-control --out <dir> [--skills <dir>] [--base-image <ref>]' >&2
     exit 2
 }
-skills='' out='' runner='' claims_control=''
-base='ghcr.io/sjawhar/ctx-memory/agent@sha256:cb7dd93f1ff406b46b6d37a7b428210ad73a7e0f114baa37599f8d14ddeeb66d'
+skills='' out='' runner='' claims_control='' ctx='' ctx_set=''
+max_cost=60
+base='ghcr.io/sjawhar/ctx-memory/agent@sha256:7d1bce4918d765626787dcece575cc48d1005e6df776789951ce593b54c5377d'
 while [ "$#" -gt 0 ]; do
     # --claims-control runs the claims reading's controls (probes/replay/claims-control.sh) in the
     # probe's image instead of the trial.
@@ -22,16 +30,41 @@ while [ "$#" -gt 0 ]; do
     --out) out="$2" ;;
     --base-image) base="$2" ;;
     --runner) runner="$2" ;;
+    --ctx) ctx="$2"; ctx_set=1 ;;
+    --max-cost) max_cost="$2" ;;
     *) usage ;;
     esac
     shift 2
 done
+if ! printf '%s\n' "$max_cost" | LC_ALL=C awk '/^([0-9]+([.][0-9]*)?|[.][0-9]+)$/ && $0+0>0 {ok=1} END {exit !ok}'; then
+    printf "replay-probe: --max-cost must be a positive number of dollars: '%s'\n" "$max_cost" >&2
+    exit 2
+fi
+if [ -n "$ctx_set" ]; then
+    if [ ! -f "$ctx" ] || ! readelf -h "$ctx" >/dev/null 2>&1 ||
+        ! dynamic="$(readelf -d "$ctx" 2>/dev/null)" || printf '%s\n' "$dynamic" | grep -q NEEDED; then
+        echo 'replay-probe: --ctx must be a static Linux binary' >&2
+        exit 2
+    fi
+    ctx="$(realpath "$ctx")"
+    printf 'replay-probe: ctx %s\n' "$(sha256sum "$ctx" | cut -d ' ' -f 1)"
+else
+    echo 'replay-probe: released ctx'
+fi
 repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 # The claims control reads no skill, but the image is built with one; the repository's serves.
 [ -z "$claims_control" ] || [ -n "$skills" ] || skills="$repo/skills"
 [ -n "$skills" ] && [ -d "$skills" ] && [ -n "$out" ] && [ -n "$base" ] || usage
 [ -n "${CTX_MODEL_BASE_URL:-}" ] || { echo 'replay-probe: CTX_MODEL_BASE_URL is required' >&2; exit 2; }
 [ -n "${ANTHROPIC_API_KEY:-}" ] || { echo 'replay-probe: ANTHROPIC_API_KEY is required' >&2; exit 2; }
+if ! listeners="$(ss -H -ltn 'sport = :8181')"; then
+    echo 'replay-probe: cannot inspect port 8181' >&2
+    exit 2
+fi
+if [ -n "$listeners" ]; then
+    echo 'replay-probe: port 8181 is already bound' >&2
+    exit 2
+fi
 skills="$(realpath "$skills")"
 if [ -n "$runner" ]; then
     [ -d "$runner" ] || usage
@@ -58,22 +91,49 @@ private="$(mktemp -d)"
 suffix="${private##*/}"
 image="ctx-replay-probe:$suffix"
 container="ctx-replay-probe-$suffix"
-cleanup() {
-    docker rm -f "$container" >/dev/null 2>&1 || :
-    docker image rm "$image" >/dev/null 2>&1 || :
-    rm -rf "$private"
-}
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
-docker build --build-arg "BASE=$base" --target "$target" --build-context "runner=$runner" \
-    --build-context "trial=$repo/runner" --build-context "skills=$skills" -t "$image" "$repo/probes/replay"
+if [ -n "$ctx_set" ]; then
+    mkdir "$private/ctx"
+    cp "$ctx" "$private/ctx/ctx"
+    docker build --build-arg "BASE=$base" --build-arg "RUNNER_STAGE=$target" --target with-ctx \
+        --build-context "runner=$runner" --build-context "trial=$repo/runner" \
+        --build-context "skills=$skills" --build-context "ctx=$private/ctx" -t "$image" "$repo/probes/replay"
+else
+    docker build --build-arg "BASE=$base" --target "$target" --build-context "runner=$runner" \
+        --build-context "trial=$repo/runner" --build-context "skills=$skills" -t "$image" "$repo/probes/replay"
+fi
 printf 'replay-probe: container %s\n' "$container"
 if [ -n "$claims_control" ]; then
     set -- /probe/claims-control.sh /out
 else
     set -- /probe/run.sh
 fi
+mkfifo "$private/output" "$private/monitor"
+jq --unbuffered -Rn 'inputs | (fromjson? // null) | select(.type? == "message_end" and (.cost | type) == "number") | .cost' \
+    <"$private/monitor" | awk -v limit="$max_cost" -v container="$container" -v result="$private/result" '
+    { sum += $1; count++
+      if (!stopped && sum > limit) {
+          stopped=1
+          printf "replay-probe: monitor: stopping: observed model cost exceeded $%s; observed cost $%.6f\n", limit, sum > "/dev/stderr"
+          system("docker stop " container " >/dev/null 2>&1")
+      }
+    }
+    END { printf "%.6f %d %s\n", sum, count, stopped ? "yes" : "no" > result }
+' &
+monitor_pid=$!
 docker run --rm --init --name "$container" --user 0 --network host \
     -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
     -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
-    "$image" "$@"
+    "$image" "$@" >"$private/output" &
+run_pid=$!
+tee "$private/monitor" <"$private/output"
+status=0
+wait "$run_pid" || status=$?
+wait "$monitor_pid" || { [ "$status" -ne 0 ] || status=1; }
+if [ -f "$private/result" ]; then
+    read -r observed events stopped <"$private/result"
+else
+    observed=unknown events=unknown stopped=unknown
+    [ "$status" -ne 0 ] || status=1
+fi
+[ "$stopped" != yes ] || exit 3
+exit "$status"

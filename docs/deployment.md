@@ -343,7 +343,8 @@ replay or incomplete cost evidence makes the trial exit nonzero.
 
 `scripts/replay-probe` runs the released agent image against a fixture tree and source windows.
 It replaces the image's skills with the directory passed to `--skills` and runs the thread trial
-without the windows control. The probe needs Docker and a model gateway reachable from the machine.
+without the windows control. The probe needs Docker, `ss`, a free local TCP port 8181, and a model
+gateway reachable from the machine.
 Set `CTX_MODEL_BASE_URL` to that gateway and supply its key as `ANTHROPIC_API_KEY` through the
 machine's credential workflow; do not put the key in a file in the repository or in a command
 argument. `CTX_MODEL` defaults to `anthropic/claude-opus-5`.
@@ -352,20 +353,29 @@ argument. `CTX_MODEL` defaults to `anthropic/claude-opus-5`.
 scripts/replay-probe --skills skills --out "$(mktemp -d)"
 ```
 
-`--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.10
+`--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.14
 image. `--runner <dir>` replaces the image's `run-cycle.sh`, `lib/` and `thread-report.sh` with
-those from the directory; without it the released runner stays in place. The command prints
-which runner it uses. One run is estimated at $10–$25, but its model cost depends on the sessions.
+those from the directory; without it the released runner stays in place. `--ctx <file>` replaces
+the image's `ctx` with a static Linux binary. Build one from this checkout with
+`scripts/build-static-ctx <out-file>`. The command prints the runner selection and the binary's
+SHA-256, or says it uses the released binary.
+
+`--max-cost <usd>` sets the model-cost limit, defaulting to 60 dollars. The monitor reads
+`message_end` costs from the container's standard output, including the claims sessions, and stops
+it when their sum exceeds the limit. It reports the elapsed time, observed cost, event count and
+whether it stopped the container; a cost stop exits 3. One run is estimated at $10–$25, but its
+model cost depends on the sessions.
 `--out` must name an empty directory; the command refuses a non-empty one rather than reuse old reports.
 The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
 
 The fixture checks an already-cited answer, an outcome in another thread, an unconfirmed meeting,
-an older metric value and a decision with nothing to change. `check.sh` prints a result for
-each expected record. It requires each settled record to be a B candidate with the expected
-status, no change in C, and the named settling citation when one is required. The unchanged
-records must have no B or C change. C must make no commits, and every commit path must be
-explained by a changed write or removal.
+an older metric value, a sibling-thread resolution under load, an already-cited answer under load,
+and a redundant replay with an escaped Unicode quote. `check.sh` prints a result for each expected
+record. It requires each settled record to be a B candidate with the expected status, no change in
+C, and the named settling citation when one is required. The unchanged records must have no B or
+C change. C must make no commits, and every commit path must be explained by a changed write or
+removal.
 
 After run C, `claims.sh` reads each case record that run B or run C changed against its sources.
 For each such record it starts one fresh model session with no tools, no skills and no saved

@@ -4,3 +4,11 @@ meetings/2026-11-06-walkthrough.md
 metrics/daily-spend-2026-11-11.md
 metrics/daily-spend-2026-11-12.md
 decisions/use-one-region.md
+commitments/bundles-built-by-2026-11-04.md
+commitments/grader-fix.md
+commitments/calibration-start.md
+questions/docs-update.md
+commitments/dashboard.md
+questions/budget-review.md
+questions/which-machine-decides-the-model.md
+decisions/keep-the-grader-pinned.md
