@@ -1,11 +1,10 @@
-//! Reply preservation when a no-hold fetch crosses a catch-up boundary.
-
-use std::collections::BTreeSet;
+//! Guards against crediting a read-back for a parent that only a no-hold fetch's required
+//! history shows, around a catch-up boundary. These chains cross the held run's boundaries, so
+//! they guard the credit rule and are not the aligned R1 comparison.
 
 use super::fixtures::*;
-use super::replies::{slack_as_of, Generated};
-
-const CHANNEL: &str = "C0EXAMPLE01";
+use super::pagination::{assert_held_keeps, fetch_once, pointer_at, CHANNEL};
+use super::replies::Generated;
 
 fn history_before(c: DateTime<Utc>, reply: DateTime<Utc>) -> Vec<Generated> {
     let e = c - Duration::hours(48);
@@ -26,6 +25,8 @@ fn history_before(c: DateTime<Utc>, reply: DateTime<Utc>) -> Vec<Generated> {
     threads
 }
 
+/// Fetches each `(window end, cursor it moves to)` step from cursor C, and checks that the last
+/// step stores nothing.
 fn fetch_chain(
     c: DateTime<Utc>,
     threads: &[Generated],
@@ -42,43 +43,22 @@ fn fetch_chain(
     write_index(&root, &index)?;
     let mut cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
     let mut found = Vec::new();
-    for (step, &(window_end, expected_cursor)) in steps.iter().enumerate() {
-        let api = slack_as_of(threads, window_end, PageSize(999));
-        let mut request = fetch_request(&root, window_end, vec![CHANNEL.to_owned()], Vec::new());
-        request.cursors.insert(CHANNEL.to_owned(), cursor.clone());
-        let messages = fetch_messages(&request, &api)?;
-        let ends: Vec<_> = messages
-            .iter()
-            .filter(|message| matches!(message, Message::StreamEnd { stream, .. } if stream == CHANNEL))
-            .collect();
-        let [Message::StreamEnd { status, error, .. }] = ends.as_slice() else {
-            bail!("expected one stream end for {CHANNEL}: {messages:?}");
-        };
-        assert_eq!(*status, StreamStatus::Ok, "{messages:?}");
-        assert!(error.is_none(), "{messages:?}");
-        cursor = stream_cursor(&messages, CHANNEL).context("the fetch returns its actual cursor")?;
-        assert_eq!(
-            cursor,
-            expected_cursor.to_rfc3339_opts(SecondsFormat::Secs, true),
-        );
-        let records = records(&messages);
+    for (step, &(window_end, moved_to)) in steps.iter().enumerate() {
+        let records = fetch_once(&root, threads, None, &mut cursor, window_end, moved_to)?.records;
         if step + 1 == steps.len() {
-            assert!(records.is_empty(), "the post-catch-up fetch replays records");
+            assert!(
+                records.is_empty(),
+                "the post-catch-up fetch replays records"
+            );
         }
-        found.extend(
-            records
-                .into_iter()
-                .map(|record| (record.pointer.clone(), record.context)),
-        );
+        found.extend(records);
     }
     std::fs::remove_dir_all(root)?;
     Ok(found)
 }
 
-fn pointer(timestamp: DateTime<Utc>) -> String {
-    format!("slack:{CHANNEL}/{}", slack_ts(timestamp))
-}
-
+/// Asserts the hold keeps the no-hold records, that both chains store each of `required` as an
+/// ordinary record, and that a chain storing Q's reply also stores Q's parent as context.
 fn assert_preserved(
     c: DateTime<Utc>,
     q_reply: DateTime<Utc>,
@@ -86,37 +66,23 @@ fn assert_preserved(
     no_hold: &[(String, bool)],
     held: &[(String, bool)],
 ) {
-    let held_pointers: BTreeSet<_> = held.iter().map(|(p, _)| p).collect();
+    assert_held_keeps(no_hold, held, c + Duration::minutes(2));
     for (name, records) in [("no-hold", no_hold), ("held", held)] {
-        let mut messages = BTreeMap::new();
-        for (pointer, context) in records {
-            if !context {
-                *messages.entry(pointer.as_str()).or_insert(0_usize) += 1;
-            }
-        }
-        for (pointer, count) in &messages {
-            assert_eq!(*count, 1, "{name} repeats {pointer}");
-        }
         for &timestamp in required {
-            assert_eq!(
-                messages.get(pointer(timestamp).as_str()).copied(),
-                Some(1),
+            assert!(
+                records.contains(&(pointer_at(timestamp), false)),
                 "{name} loses an ordinary message or its reply",
             );
         }
-        if records.iter().any(|(p, _)| p == &pointer(q_reply)) {
+        if records.iter().any(|(p, _)| p == &pointer_at(q_reply)) {
             assert!(
                 records.contains(&(
-                    pointer(c - Duration::hours(48) - Duration::seconds(1_500)),
+                    pointer_at(c - Duration::hours(48) - Duration::seconds(1_500)),
                     true,
                 )),
                 "{name} loses Q's parent context",
             );
         }
-    }
-    // A parent can be an ordinary record in one chain and repeated context in another.
-    for (p, _) in no_hold {
-        assert!(held_pointers.contains(p), "the hold loses {p}");
     }
 }
 

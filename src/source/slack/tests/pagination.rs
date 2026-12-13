@@ -3,7 +3,7 @@
 use super::fixtures::*;
 use super::replies::{slack_as_of, Generated};
 
-const CHANNEL: &str = "C0EXAMPLE01";
+pub(super) const CHANNEL: &str = "C0EXAMPLE01";
 
 fn paginated_fixture(
     c: DateTime<Utc>,
@@ -45,7 +45,13 @@ fn paginated_fixture(
     }
     let mut index = ThreadIndex::new();
     for thread in &threads {
-        if let Some(latest) = thread.replies.iter().copied().filter(|reply| *reply <= c).max() {
+        if let Some(latest) = thread
+            .replies
+            .iter()
+            .copied()
+            .filter(|reply| *reply <= c)
+            .max()
+        {
             update_thread_activity(
                 &mut index,
                 CHANNEL,
@@ -57,13 +63,28 @@ fn paginated_fixture(
     Ok((threads, index))
 }
 
-fn fetch_at(
+/// What one fetch of [`CHANNEL`] stored, and the history pages and thread reads it took.
+pub(super) struct Fetched {
+    pub(super) records: Vec<(String, bool)>,
+    /// The `latest` and length of each page Slack delivered under a page plan.
+    pub(super) delivered_pages: Vec<(DateTime<Utc>, usize)>,
+    pub(super) history_pages: usize,
+    pub(super) reply_calls: Vec<(String, String)>,
+}
+
+/// Fetches [`CHANNEL`] from `cursor` to `end` as Slack shows `threads` then, with `planned` as
+/// the page sizes of each history request by its `latest`, and moves `cursor` on to the cursor
+/// the fetch returns, which must be `moved_to`.
+pub(super) fn fetch_once(
     root: &Path,
     threads: &[Generated],
+    planned: Option<&BTreeMap<DateTime<Utc>, Vec<PageSize>>>,
     cursor: &mut String,
     end: DateTime<Utc>,
-) -> Result<Vec<(String, bool)>> {
-    let api = slack_as_of(threads, end, PageSize(999));
+    moved_to: DateTime<Utc>,
+) -> Result<Fetched> {
+    let mut api = slack_as_of(threads, end, PageSize(999));
+    api.planned_pages = planned.cloned();
     let mut request = fetch_request(root, end, vec![CHANNEL.to_owned()], Vec::new());
     request.cursors.insert(CHANNEL.to_owned(), cursor.clone());
     let messages = fetch_messages(&request, &api)?;
@@ -73,6 +94,22 @@ fn fetch_at(
         api.history_calls.borrow(),
         api.reply_calls.borrow(),
     );
+    let next = ended_ok(&messages)?;
+    assert_eq!(next, moved_to.to_rfc3339_opts(SecondsFormat::Secs, true));
+    *cursor = next;
+    Ok(Fetched {
+        records: records(&messages)
+            .into_iter()
+            .map(|record| (record.pointer.clone(), record.context))
+            .collect(),
+        delivered_pages: api.delivered_pages.into_inner(),
+        history_pages: api.history_pages.get(),
+        reply_calls: api.reply_calls.into_inner(),
+    })
+}
+
+/// The cursor of [`CHANNEL`]'s one stream end, which must be Ok.
+pub(super) fn ended_ok(messages: &[Message]) -> Result<String> {
     let ends: Vec<_> = messages
         .iter()
         .filter(|message| matches!(message, Message::StreamEnd { stream, .. } if stream == CHANNEL))
@@ -82,17 +119,57 @@ fn fetch_at(
     };
     assert_eq!(*status, StreamStatus::Ok, "{messages:?}");
     assert!(error.is_none(), "{messages:?}");
-    let next = stream_cursor(&messages, CHANNEL).context("the successful fetch returns a cursor")?;
-    assert_eq!(next, end.to_rfc3339_opts(SecondsFormat::Secs, true));
-    *cursor = next;
-    Ok(records(&messages)
-        .into_iter()
-        .map(|record| (record.pointer.clone(), record.context))
-        .collect())
+    stream_cursor(messages, CHANNEL).context("the successful fetch returns a cursor")
 }
 
-fn record_at(timestamp: DateTime<Utc>, context: bool) -> (String, bool) {
-    (format!("slack:{CHANNEL}/{}", slack_ts(timestamp)), context)
+fn fetch_at(
+    root: &Path,
+    threads: &[Generated],
+    cursor: &mut String,
+    end: DateTime<Utc>,
+) -> Result<Vec<(String, bool)>> {
+    Ok(fetch_once(root, threads, None, cursor, end, end)?.records)
+}
+
+pub(super) fn pointer_at(timestamp: DateTime<Utc>) -> String {
+    format!("slack:{CHANNEL}/{}", slack_ts(timestamp))
+}
+
+pub(super) fn record_at(timestamp: DateTime<Utc>, context: bool) -> (String, bool) {
+    (pointer_at(timestamp), context)
+}
+
+/// Asserts that `held` stores every record `no_hold` stores, that neither chain stores a message
+/// or reply twice, and that each stores the ordinary message at `normal`. A parent can be an
+/// ordinary record in one chain and context, perhaps repeated, in the other.
+pub(super) fn assert_held_keeps(
+    no_hold: &[(String, bool)],
+    held: &[(String, bool)],
+    normal: DateTime<Utc>,
+) {
+    let normal = pointer_at(normal);
+    for (name, chain) in [("no-hold", no_hold), ("held", held)] {
+        let mut counts = BTreeMap::new();
+        for (pointer, context) in chain {
+            if !context {
+                *counts.entry(pointer.as_str()).or_insert(0_usize) += 1;
+            }
+        }
+        for (pointer, count) in &counts {
+            assert_eq!(*count, 1, "{name} repeats {pointer}");
+        }
+        assert_eq!(
+            counts.get(normal.as_str()).copied(),
+            Some(1),
+            "{name} must store the ordinary message",
+        );
+    }
+    for (pointer, _) in no_hold {
+        assert!(
+            held.iter().any(|(kept, _)| kept == pointer),
+            "the hold loses {pointer}: no-hold={no_hold:?}, held={held:?}",
+        );
+    }
 }
 
 fn compare_hold(
@@ -119,12 +196,7 @@ fn compare_hold(
         c + Duration::minutes(30),
     )?);
     let mut held_cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let mut held = fetch_at(
-        &held_root,
-        threads,
-        &mut held_cursor,
-        c + Duration::days(4),
-    )?;
+    let mut held = fetch_at(&held_root, threads, &mut held_cursor, c + Duration::days(4))?;
     let post_hold = fetch_at(
         &held_root,
         threads,
@@ -140,10 +212,9 @@ fn compare_hold(
     );
     held.extend(post_hold);
     no_hold.sort_unstable();
-    held.sort_unstable();
     expected.sort_unstable();
     assert_eq!(no_hold, expected, "the no-hold baseline must be complete");
-    assert_eq!(held, no_hold, "the hold lost records the no-hold chain stored");
+    assert_held_keeps(&no_hold, &held, c + Duration::minutes(2));
     Ok(())
 }
 
@@ -206,9 +277,12 @@ fn a_paginated_hold_keeps_replies_discovered_after_its_index_grows() -> Result<(
     )
 }
 
-fn rows_below_first_reply_horizon(
+/// The ordinary message at `normal` and `rows` messages below 48 hours before `c`, row n at n
+/// seconds below it, each plain unless `answered_rows` gives it a reply.
+pub(super) fn rows_below_first_reply_horizon(
     c: DateTime<Utc>,
     normal: DateTime<Utc>,
+    rows: i64,
     answered_rows: &[(i64, DateTime<Utc>)],
 ) -> Vec<Generated> {
     let e = c - Duration::hours(48);
@@ -216,7 +290,7 @@ fn rows_below_first_reply_horizon(
         parent: normal,
         replies: Vec::new(),
     }];
-    for row in 1..=3_000 {
+    for row in 1..=rows {
         threads.push(Generated {
             parent: e - Duration::seconds(row),
             replies: answered_rows
@@ -229,7 +303,7 @@ fn rows_below_first_reply_horizon(
     threads
 }
 
-fn index_following(activity: &[(DateTime<Utc>, DateTime<Utc>)]) -> Result<ThreadIndex> {
+pub(super) fn index_following(activity: &[(DateTime<Utc>, DateTime<Utc>)]) -> Result<ThreadIndex> {
     let mut index = ThreadIndex::new();
     for &(parent, latest) in activity {
         update_thread_activity(&mut index, CHANNEL, &slack_ts(parent), &slack_ts(latest))?;
@@ -274,65 +348,22 @@ fn compare_hold_inclusion(
             c + Duration::days(4) + Duration::minutes(15),
         ],
     )?;
-    let normal = record_at(c + Duration::minutes(2), false);
-    for (name, chain) in [("no-hold", &no_hold), ("held", &held)] {
-        let mut counts = BTreeMap::new();
-        for (pointer, context) in chain {
-            if !context {
-                *counts.entry(pointer.as_str()).or_insert(0_usize) += 1;
-            }
-        }
-        for (pointer, count) in &counts {
-            assert_eq!(*count, 1, "{name} repeats {pointer}");
-        }
-        assert_eq!(
-            counts.get(normal.0.as_str()).copied(),
-            Some(1),
-            "{name} must store the ordinary message",
-        );
-    }
-    // A parent can be an ordinary record in one chain and repeated context in the other.
-    for (pointer, _) in &no_hold {
-        assert!(
-            held.iter().any(|(kept, _)| kept == pointer),
-            "the hold loses {pointer}: no-hold={no_hold:?}, held={held:?}",
-        );
-    }
+    assert_held_keeps(&no_hold, &held, c + Duration::minutes(2));
     Ok(())
 }
 
-/// Counting only unreached parents would give the second no-hold fetch more read-back
-/// allowance than the held fetch, even though both initially follow the same parents.
-#[test]
-fn a_paginated_hold_keeps_records_when_a_followed_parent_moves_into_read_back() -> Result<()> {
-    let c = at("2026-10-01T00:00:00Z")?;
-    let e = c - Duration::hours(48);
-    let latest = c - Duration::days(1);
-    let q_reply = c + Duration::minutes(20);
-    let answered_rows = [(1_500, q_reply), (3_000, latest)];
-    let normal = c + Duration::minutes(2);
-    let mut threads = rows_below_first_reply_horizon(c, normal, &answered_rows);
-    let parent = e + Duration::minutes(7);
-    threads.push(Generated {
-        parent,
-        replies: vec![latest],
-    });
-    let oldest = e - Duration::seconds(3_000);
-    let index = index_following(&[(parent, latest), (oldest, latest)])?;
-    compare_hold_inclusion(c, &threads, &index)
-}
-
-/// A parent without new replies still enters the saved index and can enlarge a later
-/// no-hold read-back; crediting only newly discovered active parents would miss it.
+/// P has no reply after the cursor, but the first no-hold fetch indexes it at row 999. The
+/// second no-hold fetch then counts P and reaches Q, so the held fetch must count P when its own
+/// read-back reaches it, not only parents with a reply after the cursor.
 #[test]
 fn a_paginated_hold_keeps_records_after_an_inactive_parent_enters_the_index() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let e = c - Duration::hours(48);
     let latest = c - Duration::days(1);
     let q_reply = c + Duration::minutes(20);
-    let answered_rows = [(10, latest), (1_500, q_reply), (3_000, latest)];
+    let answered_rows = [(999, latest), (1_500, q_reply), (3_000, latest)];
     let normal = c + Duration::minutes(2);
-    let threads = rows_below_first_reply_horizon(c, normal, &answered_rows);
+    let threads = rows_below_first_reply_horizon(c, normal, 3_000, &answered_rows);
     let oldest = e - Duration::seconds(3_000);
     let index = index_following(&[(oldest, latest)])?;
     compare_hold_inclusion(c, &threads, &index)
@@ -348,7 +379,7 @@ fn a_paginated_fetch_without_a_cursor_stops_before_the_unindexed_parent() -> Res
     let q_reply = window_end - Duration::minutes(5);
     let answered_rows = [(999, latest), (1_000, q_reply), (3_000, latest)];
     let normal = window_end - Duration::minutes(10);
-    let threads = rows_below_first_reply_horizon(window_end, normal, &answered_rows);
+    let threads = rows_below_first_reply_horizon(window_end, normal, 3_000, &answered_rows);
     let first_page_parent = e - Duration::seconds(999);
     let oldest = e - Duration::seconds(3_000);
     let index = index_following(&[(first_page_parent, latest), (oldest, latest)])?;
@@ -359,18 +390,9 @@ fn a_paginated_fetch_without_a_cursor_stops_before_the_unindexed_parent() -> Res
     let messages = fetch_messages(&request, &api)?;
     std::fs::remove_dir_all(&root)?;
 
-    let ends: Vec<_> = messages
-        .iter()
-        .filter(|message| matches!(message, Message::StreamEnd { stream, .. } if stream == CHANNEL))
-        .collect();
-    let [Message::StreamEnd { status, error, .. }] = ends.as_slice() else {
-        bail!("expected one stream end for {CHANNEL}: {messages:?}");
-    };
-    assert_eq!(*status, StreamStatus::Ok, "{messages:?}");
-    assert!(error.is_none(), "{messages:?}");
     assert_eq!(
-        stream_cursor(&messages, CHANNEL),
-        Some(window_end.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        ended_ok(&messages)?,
+        window_end.to_rfc3339_opts(SecondsFormat::Secs, true),
     );
     let actual: Vec<_> = records(&messages)
         .into_iter()

@@ -91,13 +91,16 @@ pub(super) struct FakeSlackApi {
     pub(super) channels: BTreeMap<String, Value>,
     /// Each channel's messages. `history` answers with those inside its inclusive
     /// `oldest..=latest` range, as `conversations.history` does with `inclusive=true`: newest
-    /// first, in pages of `history_page` unless `history_page_by_latest` holds the call's exact
-    /// `latest`.
+    /// first, in pages of `history_page` unless `planned_pages` is set.
     pub(super) histories: BTreeMap<String, Vec<Value>>,
     pub(super) history_page: PageSize,
-    /// The page sizes of a `history` call by its exact `latest`, first page first, the last size
-    /// repeated: Slack can fill one request's pages, or a request's first page, short.
-    pub(super) history_page_by_latest: BTreeMap<DateTime<Utc>, Vec<PageSize>>,
+    /// When set, the page sizes of each `history` call by its exact `latest`, first page first,
+    /// the last size repeated; a call with any other `latest` fails, so a test notices a request
+    /// it did not plan. Slack can fill one request's pages short, or answer a page with no
+    /// messages and a next cursor.
+    pub(super) planned_pages: Option<BTreeMap<DateTime<Utc>, Vec<PageSize>>>,
+    /// The `latest` and length of each page delivered under `planned_pages`, in order.
+    pub(super) delivered_pages: RefCell<Vec<(DateTime<Utc>, usize)>>,
     pub(super) replies_by_thread: BTreeMap<(String, String), Vec<Value>>,
     pub(super) users: BTreeMap<String, Option<Value>>,
     /// Users whose `users.info` call fails, with the Slack error it fails with.
@@ -155,10 +158,12 @@ impl SlackApi for FakeSlackApi {
             }
         }
         found.sort_by(|(left, _), (right, _)| right.cmp(left));
-        let schedule: &[PageSize] = self
-            .history_page_by_latest
-            .get(&latest)
-            .map_or(&[], Vec::as_slice);
+        let schedule: &[PageSize] = match &self.planned_pages {
+            Some(planned) => planned
+                .get(&latest)
+                .with_context(|| format!("an unplanned history request ending at {latest}"))?,
+            None => &[],
+        };
         let mut rest = found.as_slice();
         let mut index = 0;
         // Slack answers a range with no messages with one empty page.
@@ -168,10 +173,15 @@ impl SlackApi for FakeSlackApi {
                 .or(schedule.last())
                 .copied()
                 .unwrap_or(self.history_page);
-            if size == 0 {
-                bail!("a page of Slack's history holds at least one message");
+            if size == 0 && index + 1 >= schedule.len() {
+                bail!("the page size Slack repeats holds at least one message");
             }
             let (chunk, later) = rest.split_at(size.min(rest.len()));
+            if self.planned_pages.is_some() {
+                self.delivered_pages
+                    .borrow_mut()
+                    .push((latest, chunk.len()));
+            }
             self.history_pages.set(self.history_pages.get() + 1);
             let messages = chunk.iter().map(|(_, message)| message.clone()).collect();
             if page(messages)?.is_break() || later.is_empty() {
