@@ -1638,3 +1638,56 @@ esac
     );
     Ok(())
 }
+
+#[test]
+fn interruption_during_fifo_startup_does_not_wait_for_a_missing_reader() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    let scripts = rig.root.join("scripts");
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(&scripts)?;
+    write_executable(&bin.join("docker"), "#!/bin/sh\nexit 0\n")?;
+    let original = std::fs::read_to_string(repo().join("scripts/replay-probe"))?;
+    let anchor = "run_pid=$!\n";
+    ensure!(
+        original.matches(anchor).count() == 1,
+        "startup signal anchor"
+    );
+    let signal = r#"run_pid=$!
+(
+    sleep 8
+    [ -p "$private/output" ] || exit 0
+    : > "$TEST_ROOT/unblock"
+    timeout 1 sh -c ': > "$1"' sh "$private/monitor" || :
+    timeout 1 cat "$private/output" >/dev/null || :
+) &
+kill -TERM $$
+"#;
+    write_executable(
+        &scripts.join("replay-probe"),
+        &original.replacen(anchor, signal, 1),
+    )?;
+    let out = Command::new("sh")
+        .arg(scripts.join("replay-probe"))
+        .args([
+            "--skills",
+            repo().join("skills").to_str().context("skills")?,
+            "--out",
+        ])
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .output()?;
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        !rig.root.join("unblock").exists(),
+        "startup waited for the missing FIFO reader: {out:?}"
+    );
+    Ok(())
+}

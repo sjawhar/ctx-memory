@@ -2,17 +2,35 @@
 set -eu
 started="$(date +%s)"
 observed=0.000000 events=0 stopped=no private='' image='' container=''
-run_pid='' tee_pid='' monitor_pid=''
+run_pid='' tee_pid='' parser_pid='' monitor_pid='' stop_requested=''
 # shellcheck disable=SC2329
 finish() {
     exit_status=$?
     trap - EXIT
     trap '' HUP INT TERM
-    [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || :
+    [ -z "$container" ] || timeout 5 docker rm -f "$container" >/dev/null 2>&1 || :
+    if [ -n "$stop_requested" ]; then
+        owner_pid=$$
+        (
+            sleep 5 &
+            timer=$!
+            trap 'kill "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0' TERM
+            wait "$timer" || exit 0
+            for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
+                [ -n "$pid" ] || continue
+                children="$(cat "/proc/$owner_pid/task/$owner_pid/children" 2>/dev/null || :)"
+                case " $children " in *" $pid "*) kill -KILL "$pid" 2>/dev/null || : ;; esac
+            done
+        ) &
+        watchdog_pid=$!
+    fi
     [ -z "$run_pid" ] || wait "$run_pid" 2>/dev/null || :
     [ -z "$tee_pid" ] || wait "$tee_pid" 2>/dev/null || :
-    if [ -n "$monitor_pid" ] && [ -n "$tee_pid" ]; then
-        wait "$monitor_pid" 2>/dev/null || :
+    [ -z "$parser_pid" ] || wait "$parser_pid" 2>/dev/null || :
+    [ -z "$monitor_pid" ] || wait "$monitor_pid" 2>/dev/null || :
+    if [ -n "${watchdog_pid:-}" ]; then
+        kill "$watchdog_pid" 2>/dev/null || :
+        wait "$watchdog_pid" 2>/dev/null || :
     fi
     if [ -n "$private" ] && [ -f "$private/result" ]; then
         read -r observed events stopped <"$private/result" || :
@@ -25,7 +43,7 @@ finish() {
     exit "$exit_status"
 }
 trap finish EXIT
-trap 'exit 1' HUP INT TERM
+trap 'stop_requested=yes; exit 1' HUP INT TERM
 
 usage() {
     echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>] [--ctx <file>] [--max-cost <usd>]' >&2
@@ -126,9 +144,12 @@ if [ -n "$claims_control" ]; then
 else
     set -- /probe/run.sh
 fi
-mkfifo "$private/output" "$private/monitor"
+trap 'stop_requested=yes' HUP INT TERM
+mkfifo "$private/output" "$private/monitor" "$private/costs"
 jq --unbuffered -Rn 'inputs | (fromjson? // null) | select(.type? == "message_end" and (.cost | type) == "number") | .cost' \
-    <"$private/monitor" | awk -v limit="$max_cost" -v container="$container" -v result="$private/result" '
+    <"$private/monitor" >"$private/costs" &
+parser_pid=$!
+awk -v limit="$max_cost" -v container="$container" -v result="$private/result" '
     { sum += $1; count++
       if (!stopped && sum > limit) {
           stopped=1
@@ -140,7 +161,7 @@ jq --unbuffered -Rn 'inputs | (fromjson? // null) | select(.type? == "message_en
       }
     }
     END { printf "%.6f %d %s\n", sum, count, stopped ? "yes" : "no" > result }
-' &
+' <"$private/costs" &
 monitor_pid=$!
 docker run --rm --init --name "$container" --user 0 --network host \
     -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
@@ -149,9 +170,12 @@ docker run --rm --init --name "$container" --user 0 --network host \
 run_pid=$!
 tee "$private/monitor" <"$private/output" &
 tee_pid=$!
+trap 'stop_requested=yes; exit 1' HUP INT TERM
+[ -z "$stop_requested" ] || exit 1
 status=0
 wait "$tee_pid" || status=$?
 wait "$run_pid" || status=$?
+wait "$parser_pid" || { [ "$status" -ne 0 ] || status=1; }
 wait "$monitor_pid" || { [ "$status" -ne 0 ] || status=1; }
 if [ -f "$private/result" ]; then
     read -r observed events stopped <"$private/result"
