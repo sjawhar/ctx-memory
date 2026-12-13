@@ -185,7 +185,8 @@ pub enum Command {
         command: MarkerCommand,
     },
     /// Resolve citation pointers from the local store. Exits 1 when a pointer is invalid,
-    /// names no configured source, or names no message.
+    /// names no configured source, names no message without --thread, or its source fails to
+    /// resolve it.
     Resolve {
         #[arg(long)]
         thread: bool,
