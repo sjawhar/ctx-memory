@@ -214,6 +214,8 @@ pub struct Committed {
 pub struct RecordChange {
     pub path: String,
     pub changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 /// The answer to a write a check refused.

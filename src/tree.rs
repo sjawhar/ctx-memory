@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::NaiveDate;
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_saphyr::Options;
 
 use crate::config::{TreeConfig, RULES_FILE};
@@ -90,7 +90,7 @@ impl Tier {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
 enum TierValue {
     Numeric(u64),
@@ -115,7 +115,7 @@ impl fmt::Display for Tier {
 
 /// One verbatim claim: the quote, the source it came from, and how direct that source is.
 /// A record may carry several, beside or instead of the single `quote`/`source`/`tier`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct QuoteEntry {
     pub quote: String,
     pub source: Option<String>,
@@ -139,7 +139,7 @@ impl QuoteEntry {
 
 /// Frontmatter fields the library reasons about. Other frontmatter remains available in
 /// [`Self::extra`].
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, PartialEq)]
 pub struct Front {
     #[serde(rename = "type")]
     pub kind: Option<String>,
@@ -705,7 +705,7 @@ pub(crate) fn yaml_options() -> Options {
 
 /// Parses typed frontmatter fields. The error describes the offending value; the caller
 /// names the document.
-fn parse_front(raw: &str) -> Result<Front> {
+pub(crate) fn parse_front(raw: &str) -> Result<Front> {
     serde_saphyr::from_str_with_options(raw, yaml_options()).map_err(Into::into)
 }
 
