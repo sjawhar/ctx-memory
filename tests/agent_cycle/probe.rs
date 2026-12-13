@@ -165,7 +165,7 @@ fn the_replay_probe_fixture_is_a_clean_tree() -> Result<()> {
     ok(&rig.ctx(&["sweep"])?)?;
     let verified = rig.ctx(&["cite", "verify"])?;
     ok(&verified)?;
-    assert!(String::from_utf8_lossy(&verified.stdout).contains("checked 19"));
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("checked 34"));
     Ok(())
 }
 
@@ -1132,7 +1132,7 @@ fn replay_probe_prints_the_model_it_passes_to_the_container() -> Result<()> {
 }
 
 #[test]
-fn trial_five_sibling_thread_contains_only_its_five_records() -> Result<()> {
+fn trial_five_sibling_thread_contains_twenty_linked_records() -> Result<()> {
     let rig = Rig::new()?;
     rig.copy_fixture()?;
     let thread = data(&rig.ctx(&["thread", "--json", "echo:C0EXAMPLE00/1100"])?)?;
@@ -1147,7 +1147,22 @@ fn trial_five_sibling_thread_contains_only_its_five_records() -> Result<()> {
             "commitments/dashboard.md",
             "commitments/grader-fix.md",
             "questions/budget-review.md",
-            "questions/docs-update.md"
+            "questions/docs-update.md",
+            "questions/load-budget-01.md",
+            "questions/load-budget-02.md",
+            "questions/load-budget-03.md",
+            "questions/load-calibration-01.md",
+            "questions/load-calibration-02.md",
+            "questions/load-calibration-03.md",
+            "questions/load-dashboard-01.md",
+            "questions/load-dashboard-02.md",
+            "questions/load-dashboard-03.md",
+            "questions/load-docs-01.md",
+            "questions/load-docs-02.md",
+            "questions/load-docs-03.md",
+            "questions/load-grader-01.md",
+            "questions/load-grader-02.md",
+            "questions/load-grader-03.md"
         ]))
     );
     Ok(())
