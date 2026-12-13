@@ -187,7 +187,7 @@ fn a_paginated_hold_reads_every_reply_the_no_hold_sequence_reads() -> Result<()>
 }
 
 #[test]
-fn a_paginated_hold_preserves_discoveries_after_the_no_hold_index_grows() -> Result<()> {
+fn a_paginated_hold_keeps_replies_discovered_after_its_index_grows() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let a_reply = c + Duration::minutes(10);
     let q_reply = c + Duration::minutes(20);
