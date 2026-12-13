@@ -1,3 +1,6 @@
+#[path = "support/echo_env.rs"]
+mod echo_env;
+
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -14,23 +17,13 @@ use ctx_memory::{
     },
     store::Store,
 };
+use echo_env::{clear_echo_environment, ECHO_ENV_NAMES};
 use serde_json::Value;
 use support::fake_http::FakeHttp;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
 const STREAMS: [&str; 2] = ["C0EXAMPLE01", "C0EXAMPLE02"];
-const ECHO_ENV_NAMES: [&str; 9] = [
-    "ECHO_FAIL_STREAM",
-    "ECHO_BAD_SCHEME",
-    "ECHO_DUPLICATE_END",
-    "ECHO_NO_END",
-    "ECHO_LATE",
-    "ECHO_NO_HELLO",
-    "ECHO_SLEEP",
-    "ECHO_WAIT_FOR",
-    "ECHO_REQUEST_OUT",
-];
 
 fn scratch(label: &str) -> Result<PathBuf> {
     let suffix = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
@@ -57,12 +50,6 @@ fn fixture_path() -> Result<PathBuf> {
         "{}:{inherited}",
         directory.display()
     )))
-}
-
-fn clear_echo_environment(command: &mut std::process::Command) {
-    for name in ECHO_ENV_NAMES {
-        command.env_remove(name);
-    }
 }
 
 fn source_tree(root: &Path) -> Result<PathBuf> {

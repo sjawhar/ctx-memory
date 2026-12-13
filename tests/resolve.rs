@@ -1,3 +1,6 @@
+#[path = "support/echo_env.rs"]
+mod echo_env;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -88,9 +91,15 @@ fn sources(root: &Path) -> Result<()> {
     .with_context(|| format!("writing {}", path.display()))
 }
 
+fn binary() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
+    echo_env::clear_echo_environment(&mut command);
+    command
+}
+
 fn verify(tree: &Path, state: &Path) -> Result<Output> {
     let tree = tree.to_str().context("tree path is not valid UTF-8")?;
-    Command::new(env!("CARGO_BIN_EXE_ctx"))
+    binary()
         .args(["--json", "--memory", tree, "cite", "verify"])
         .env("CTX_STATE_DIR", state)
         .env_remove("CTX_DATA_DIR")
@@ -365,7 +374,7 @@ fn cite_verify_reads_a_declaration_that_reached_the_share_later() -> Result<()> 
 /// Runs `ctx resolve` against the tree, with the echo source on `PATH` only when asked.
 fn resolve(tree: &Path, state: &Path, pointer: &str, with_source: bool) -> Result<Output> {
     let tree = tree.to_str().context("tree path is not valid UTF-8")?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
+    let mut command = binary();
     command
         .args(["--json", "--memory", tree, "resolve", pointer])
         .env("CTX_STATE_DIR", state)
@@ -576,6 +585,139 @@ fn resolve_exits_one_for_an_unresolvable_pointer_and_zero_for_a_stored_one() -> 
             .pointer("/data/results/0/error")
             .and_then(Value::as_str),
         Some("invalid or unregistered pointer")
+    );
+    Ok(())
+}
+
+fn missing_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
+    let root = scratch(label)?;
+    let tree = tree(&root, "the first text")?;
+    sources(&root)?;
+    window(
+        &root,
+        "20261025T120000Z-0000",
+        "2026-10-25T12:00:00Z",
+        "the first text",
+    )?;
+    let records = root.join("data/windows/20261025T120000Z-0000/records.jsonl");
+    fs::write(
+        &records,
+        fs::read_to_string(&records)?.replace("C0EXAMPLE01/1", "C0EXAMPLE01/101"),
+    )?;
+    Ok((root, tree))
+}
+
+fn missing_resolve(root: &Path, tree: &Path, args: &[&str], empty: bool) -> Result<Output> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!("{}:{}", fixtures.display(), std::env::var("PATH")?);
+    let mut cmd = binary();
+    cmd.arg("--memory")
+        .arg(tree)
+        .args(args)
+        .env("CTX_STATE_DIR", root.join("state"))
+        .env_remove("CTX_DATA_DIR")
+        .env("PATH", path);
+    if empty {
+        cmd.env("ECHO_RESOLVE", "empty");
+    }
+    cmd.output().context("running resolve")
+}
+
+#[test]
+fn resolve_exits_one_for_a_pointer_that_names_no_message() -> Result<()> {
+    let (root, tree) = missing_fixture("missing-message")?;
+    let missing = "echo:C0EXAMPLE01/999";
+    let stored = "echo:C0EXAMPLE01/101";
+    let one = missing_resolve(&root, &tree, &["--json", "resolve", missing], true)?;
+    let found = missing_resolve(&root, &tree, &["--json", "resolve", stored], true)?;
+    let both = missing_resolve(&root, &tree, &["--json", "resolve", missing, stored], true)?;
+    let one_data = data(&one)?;
+    let found_data = data(&found)?;
+    let both_data = data(&both)?;
+    remove_scratch(&root)?;
+    assert_eq!(one.status.code(), Some(1), "{one:?}");
+    assert_eq!(
+        one_data.pointer("/results/0/pointer"),
+        Some(&serde_json::json!(missing))
+    );
+    assert_eq!(
+        one_data.pointer("/results/0/error"),
+        Some(&serde_json::json!("not found"))
+    );
+    assert_eq!(
+        one_data.pointer("/results/0/records"),
+        Some(&serde_json::json!([]))
+    );
+    assert_eq!(found.status.code(), Some(0), "{found:?}");
+    assert_eq!(found_data.pointer("/results/0/error"), Some(&Value::Null));
+    assert_eq!(
+        found_data
+            .pointer("/results/0/records")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(both.status.code(), Some(1), "{both:?}");
+    assert_eq!(
+        both_data.pointer("/results/0"),
+        one_data.pointer("/results/0")
+    );
+    assert_eq!(
+        both_data.pointer("/results/1"),
+        found_data.pointer("/results/0")
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_text_form_prints_not_found_as_an_error() -> Result<()> {
+    let (root, tree) = missing_fixture("missing-text")?;
+    let output = missing_resolve(&root, &tree, &["resolve", "echo:C0EXAMPLE01/999"], true)?;
+    remove_scratch(&root)?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("  error: not found"));
+    Ok(())
+}
+
+#[test]
+fn resolve_of_a_thread_the_source_answers_empty_still_exits_zero() -> Result<()> {
+    let (root, tree) = missing_fixture("missing-thread")?;
+    let output = missing_resolve(
+        &root,
+        &tree,
+        &["--json", "resolve", "--thread", "echo:C0EXAMPLE01/999"],
+        true,
+    )?;
+    let result = data(&output)?;
+    remove_scratch(&root)?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(result.pointer("/results/0/error"), Some(&Value::Null));
+    assert_eq!(
+        result.pointer("/results/0/records"),
+        Some(&serde_json::json!([]))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_echo_fixture_without_the_empty_mode_still_answers_every_pointer() -> Result<()> {
+    let (root, tree) = missing_fixture("echo-normal")?;
+    let output = missing_resolve(
+        &root,
+        &tree,
+        &["--json", "resolve", "echo:C0EXAMPLE01/999"],
+        false,
+    )?;
+    let result = data(&output)?;
+    remove_scratch(&root)?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(result.pointer("/results/0/error"), Some(&Value::Null));
+    assert_eq!(
+        result
+            .pointer("/results/0/records")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
     );
     Ok(())
 }

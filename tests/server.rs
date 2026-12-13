@@ -31,6 +31,66 @@ fn remote_search_matches_local() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_remote_resolve_of_a_missing_message_exits_one() -> Result<()> {
+    let tree = fixture_tree("server-missing-resolve")?;
+    std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"example\"\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n")?;
+    let root = tree.parent().context("fixture root")?;
+    let id = "20261025T120000Z-0000";
+    let dir = root.join("data/windows").join(id);
+    std::fs::create_dir_all(&dir)?;
+    let at = "2026-10-25T12:00:00Z";
+    std::fs::write(dir.join("manifest.json"), json!({"version":1,"window":id,"generated_at":at,"window_end":at,"sources":{},"warnings":[],"exit_status":"ok"}).to_string())?;
+    std::fs::write(
+        dir.join("records.jsonl"),
+        format!(
+            "{}\n",
+            json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/101","stream":"C0EXAMPLE01","ts":at,"text":"stored"}})
+        ),
+    )?;
+    std::fs::write(dir.join("rendered.md"), "# window\n")?;
+    let fixture_path = format!(
+        "{}:{}",
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .display(),
+        std::env::var("PATH")?
+    );
+    let server = Server::start_with_env(
+        &tree,
+        &[],
+        &[("PATH", &fixture_path), ("ECHO_RESOLVE", "empty")],
+    )?;
+    let missing = server.command(&["--json", "resolve", "echo:C0EXAMPLE01/999"])?;
+    let stored = server.command(&["--json", "resolve", "echo:C0EXAMPLE01/101"])?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(missing.field("exit_code")?, &json!(1), "{}", missing.body);
+    let missing_output: Value = serde_json::from_str(missing.text("stdout")?)?;
+    assert_eq!(
+        missing_output.pointer("/data/results/0/error"),
+        Some(&json!("not found"))
+    );
+    assert_eq!(
+        missing_output.pointer("/data/results/0/records"),
+        Some(&json!([]))
+    );
+    assert_eq!(stored.field("exit_code")?, &json!(0), "{}", stored.body);
+    let stored_output: Value = serde_json::from_str(stored.text("stdout")?)?;
+    assert_eq!(
+        stored_output.pointer("/data/results/0/error"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        stored_output
+            .pointer("/data/results/0/records")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    Ok(())
+}
+
 /// A remote caller that asks for help reads what a local one reads: the text on stdout and
 /// exit 0. Help is clap's answer, not an error, and the server used to report it as one.
 #[test]

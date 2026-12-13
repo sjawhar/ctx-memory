@@ -1,9 +1,13 @@
+#[path = "support/echo_env.rs"]
+mod echo_env;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use ctx_memory::{record::Record, store::Store};
+use echo_env::clear_echo_environment;
 use serde_json::Value;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -43,22 +47,6 @@ fn tree(root: &Path, document: Option<&str>) -> Result<PathBuf> {
         std::fs::write(tree.join("decision.md"), document)?;
     }
     Ok(tree)
-}
-
-fn clear_echo_environment(command: &mut std::process::Command) {
-    for name in [
-        "ECHO_FAIL_STREAM",
-        "ECHO_BAD_SCHEME",
-        "ECHO_NO_END",
-        "ECHO_LATE",
-        "ECHO_NO_HELLO",
-        "ECHO_SLEEP",
-        "ECHO_WAIT_FOR",
-        "ECHO_REQUEST_OUT",
-        "ECHO_EXIT",
-    ] {
-        command.env_remove(name);
-    }
 }
 
 #[test]
