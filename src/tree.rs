@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::NaiveDate;
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_saphyr::Options;
 
 use crate::config::{TreeConfig, RULES_FILE};
@@ -90,7 +90,7 @@ impl Tier {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
 enum TierValue {
     Numeric(u64),
@@ -115,7 +115,7 @@ impl fmt::Display for Tier {
 
 /// One verbatim claim: the quote, the source it came from, and how direct that source is.
 /// A record may carry several, beside or instead of the single `quote`/`source`/`tier`.
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct QuoteEntry {
     pub quote: String,
     pub source: Option<String>,

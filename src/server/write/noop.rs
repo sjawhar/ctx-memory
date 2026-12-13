@@ -1,6 +1,7 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
+use serde::Serialize;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
@@ -167,13 +168,8 @@ fn deduplicate_typed_quotes(quotes: &mut Vec<QuoteEntry>) {
     if quotes.len() < 2 {
         return;
     }
-    let mut unique = Vec::with_capacity(quotes.len());
-    for quote in quotes.drain(..) {
-        if !unique.contains(&quote) {
-            unique.push(quote);
-        }
-    }
-    *quotes = unique;
+    let mut seen = HashSet::with_capacity(quotes.len());
+    quotes.retain(|quote| first_occurrence(&mut seen, quote));
 }
 
 fn equivalent_frontmatter(old: &Value, new: &Value) -> bool {
@@ -198,13 +194,18 @@ fn equivalent_frontmatter(old: &Value, new: &Value) -> bool {
 }
 
 fn unique_quotes(quotes: &[Value]) -> Vec<&Value> {
-    let mut unique = Vec::with_capacity(quotes.len());
-    for quote in quotes {
-        if !unique.contains(&quote) {
-            unique.push(quote);
-        }
+    let mut seen = HashSet::with_capacity(quotes.len());
+    quotes
+        .iter()
+        .filter(|quote| first_occurrence(&mut seen, *quote))
+        .collect()
+}
+
+fn first_occurrence<T: Serialize + ?Sized>(seen: &mut HashSet<String>, value: &T) -> bool {
+    match serde_json::to_string(value) {
+        Ok(key) => seen.insert(key),
+        Err(_) => true,
     }
-    unique
 }
 
 fn keep_lines<'a>(stored: &str, sent: &'a str, front: bool) -> (Cow<'a, str>, bool) {
@@ -370,6 +371,69 @@ mod tests {
             "  - quote: \"aren’t blocked\"\n    source: echo:x/1\n---\nBody",
         );
         assert_eq!(settle(STORED, &sent).text, STORED);
+    }
+
+    fn many_quote_entries() -> Result<String, std::fmt::Error> {
+        use std::fmt::Write as _;
+        let mut quotes = String::new();
+        for index in 0..20_000 {
+            write!(&mut quotes, "  - quote: \"statement with a shared repeated prefix {index:05}\"\n    source: \"echo:x/{index:05}\"\n")?;
+        }
+        Ok(quotes)
+    }
+
+    #[test]
+    fn many_quotes_with_a_status_change_are_bounded() -> Result<(), std::fmt::Error> {
+        let quotes = many_quote_entries()?;
+        let stored = format!("---\nquotes:\n{quotes}status: open\n---\nBody\n");
+        let sent = format!("---\nquotes:\n{quotes}status: closed\n---\nBody\n");
+        let started = std::time::Instant::now();
+        let result = settle(&stored, &sent);
+        let elapsed = started.elapsed();
+        eprintln!("status-change settlement: {elapsed:?}");
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(10)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        assert_eq!(result.text, sent);
+        assert!(
+            elapsed < limit,
+            "settlement took {elapsed:?}, limit {limit:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn many_quotes_with_reordered_keys_are_bounded() -> Result<(), std::fmt::Error> {
+        let quotes = many_quote_entries()?;
+        let stored = format!("---\nstatus: open\nquotes:\n{quotes}---\nBody\n");
+        let sent = format!("---\nquotes:\n{quotes}status: open\n---\nBody\n");
+        let started = std::time::Instant::now();
+        let result = settle(&stored, &sent);
+        let elapsed = started.elapsed();
+        eprintln!("key-reordering settlement: {elapsed:?}");
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(10)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        assert_eq!(result.text, stored);
+        assert_eq!(result.kept, ["equivalent"]);
+        assert!(
+            elapsed < limit,
+            "settlement took {elapsed:?}, limit {limit:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_quotes_keep_their_first_seen_order() {
+        let stored = "---\nstatus: open\nquotes:\n  - quote: alpha\n    source: echo:x/1\n  - quote: beta\n    source: echo:x/2\n  - source: echo:x/1\n    quote: alpha\n---\nBody\n";
+        let sent = "---\nquotes:\n  - quote: alpha\n    source: echo:x/1\n  - quote: beta\n    source: echo:x/2\nstatus: open\n---\nBody\n";
+        let reversed = "---\nquotes:\n  - quote: beta\n    source: echo:x/2\n  - quote: alpha\n    source: echo:x/1\nstatus: open\n---\nBody\n";
+        assert_eq!(settle(stored, sent).text, stored);
+        assert_eq!(settle(stored, reversed).text, reversed);
     }
 
     #[test]
