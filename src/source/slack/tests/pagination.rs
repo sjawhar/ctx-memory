@@ -139,14 +139,16 @@ pub(super) fn record_at(timestamp: DateTime<Utc>, context: bool) -> (String, boo
     (pointer_at(timestamp), context)
 }
 
-/// Asserts that `held` stores every record `no_hold` stores, that neither chain stores a message
-/// or reply twice, and that each stores the ordinary message at `normal`. A parent can be an
-/// ordinary record in one chain and context, perhaps repeated, in the other.
+/// Asserts that `held` stores every record `no_hold` stores: each message or reply as an
+/// ordinary record, and each parent as context or, when posted after the initial `cursor`, as an
+/// ordinary record. Neither chain may store a message or reply twice, and each must store the
+/// ordinary message at `normal`.
 pub(super) fn assert_held_keeps(
     no_hold: &[(String, bool)],
     held: &[(String, bool)],
+    cursor: DateTime<Utc>,
     normal: DateTime<Utc>,
-) {
+) -> Result<()> {
     let normal = pointer_at(normal);
     for (name, chain) in [("no-hold", no_hold), ("held", held)] {
         let mut counts = BTreeMap::new();
@@ -164,12 +166,22 @@ pub(super) fn assert_held_keeps(
             "{name} must store the ordinary message",
         );
     }
-    for (pointer, _) in no_hold {
+    for (pointer, context) in no_hold {
+        let timestamp = pointer
+            .rsplit('/')
+            .next()
+            .context("a Slack pointer names its message")?;
+        let kept = if *context && slack_timestamp(timestamp)? > cursor {
+            held.iter().any(|(kept, _)| kept == pointer)
+        } else {
+            held.contains(&(pointer.clone(), *context))
+        };
         assert!(
-            held.iter().any(|(kept, _)| kept == pointer),
-            "the hold loses {pointer}: no-hold={no_hold:?}, held={held:?}",
+            kept,
+            "the hold loses {pointer} (context: {context}): no-hold={no_hold:?}, held={held:?}",
         );
     }
+    Ok(())
 }
 
 fn compare_hold(
@@ -214,8 +226,7 @@ fn compare_hold(
     no_hold.sort_unstable();
     expected.sort_unstable();
     assert_eq!(no_hold, expected, "the no-hold baseline must be complete");
-    assert_held_keeps(&no_hold, &held, c + Duration::minutes(2));
-    Ok(())
+    assert_held_keeps(&no_hold, &held, c, c + Duration::minutes(2))
 }
 
 #[test]
@@ -348,8 +359,7 @@ fn compare_hold_inclusion(
             c + Duration::days(4) + Duration::minutes(15),
         ],
     )?;
-    assert_held_keeps(&no_hold, &held, c + Duration::minutes(2));
-    Ok(())
+    assert_held_keeps(&no_hold, &held, c, c + Duration::minutes(2))
 }
 
 /// P has no reply after the cursor, but the first no-hold fetch indexes it at row 999. The

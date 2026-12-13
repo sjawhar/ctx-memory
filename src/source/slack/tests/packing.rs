@@ -61,7 +61,10 @@ fn window_end_records(sizes: &[usize]) -> Result<Vec<(String, bool)>> {
     let fetched = fetch_once(&root, &threads, Some(&planned), &mut cursor, end, end)?;
     std::fs::remove_dir_all(&root)?;
     assert!(
-        fetched.delivered_pages.iter().any(|(latest, _)| *latest < end),
+        fetched
+            .delivered_pages
+            .iter()
+            .any(|(latest, _)| *latest < end),
         "the fetch read no history back: {:?}",
         fetched.delivered_pages,
     );
@@ -123,9 +126,23 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
     write_index(&held_root, &index)?;
     let planned = Some(&planned);
     let mut no_hold_cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let mut no_hold =
-        fetch_once(&no_hold_root, &threads, planned, &mut no_hold_cursor, first, first)?.records;
-    let later = fetch_once(&no_hold_root, &threads, planned, &mut no_hold_cursor, second, second)?;
+    let mut no_hold = fetch_once(
+        &no_hold_root,
+        &threads,
+        planned,
+        &mut no_hold_cursor,
+        first,
+        first,
+    )?
+    .records;
+    let later = fetch_once(
+        &no_hold_root,
+        &threads,
+        planned,
+        &mut no_hold_cursor,
+        second,
+        second,
+    )?;
     assert!(
         later
             .delivered_pages
@@ -135,13 +152,27 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
     );
     no_hold.extend(later.records);
     let mut held_cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let catch_up = fetch_once(&held_root, &threads, planned, &mut held_cursor, resumed, resumed)?;
+    let catch_up = fetch_once(
+        &held_root,
+        &threads,
+        planned,
+        &mut held_cursor,
+        resumed,
+        resumed,
+    )?;
     assert!(
         catch_up.delivered_pages.contains(&(e - below, 10)),
         "the held read-back gets a short page: {:?}",
         catch_up.delivered_pages,
     );
-    let post_hold = fetch_once(&held_root, &threads, planned, &mut held_cursor, after, after)?;
+    let post_hold = fetch_once(
+        &held_root,
+        &threads,
+        planned,
+        &mut held_cursor,
+        after,
+        after,
+    )?;
     std::fs::remove_dir_all(&no_hold_root)?;
     std::fs::remove_dir_all(&held_root)?;
 
@@ -158,8 +189,7 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
     no_hold.sort_unstable();
     expected.sort_unstable();
     assert_eq!(no_hold, expected, "the no-hold baseline must be complete");
-    assert_held_keeps(&no_hold, &catch_up.records, c + Duration::minutes(2));
-    Ok(())
+    assert_held_keeps(&no_hold, &catch_up.records, c, c + Duration::minutes(2))
 }
 
 #[test]

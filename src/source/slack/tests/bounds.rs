@@ -42,7 +42,10 @@ fn a_full_page_read_stops_at_the_unreached_threads_comparator_bound() -> Result<
     // With one followed parent, every comparator run stops after its first page.
     assert_eq!(fetched.records, vec![record_at(normal, false)]);
     assert_eq!(fetched.history_pages, 2);
-    assert_eq!(fetched.reply_calls, vec![(CHANNEL.to_owned(), slack_ts(parent))]);
+    assert_eq!(
+        fetched.reply_calls,
+        vec![(CHANNEL.to_owned(), slack_ts(parent))]
+    );
     Ok(())
 }
 
@@ -104,7 +107,10 @@ fn a_read_back_never_reads_below_its_deepest_followed_parent() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let e = c - Duration::hours(48);
     let normal = c + Duration::minutes(2);
-    let answered = [(100, c - Duration::days(1)), (101, c + Duration::minutes(5))];
+    let answered = [
+        (100, c - Duration::days(1)),
+        (101, c + Duration::minutes(5)),
+    ];
     let threads = rows_below_first_reply_horizon(c, normal, 101, &answered);
     let fetched = fetch_from_c(&threads, &[e - Duration::seconds(100)])?;
 

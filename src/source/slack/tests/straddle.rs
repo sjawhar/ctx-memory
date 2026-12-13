@@ -65,8 +65,8 @@ fn assert_preserved(
     required: &[DateTime<Utc>],
     no_hold: &[(String, bool)],
     held: &[(String, bool)],
-) {
-    assert_held_keeps(no_hold, held, c + Duration::minutes(2));
+) -> Result<()> {
+    assert_held_keeps(no_hold, held, c, c + Duration::minutes(2))?;
     for (name, records) in [("no-hold", no_hold), ("held", held)] {
         for &timestamp in required {
             assert!(
@@ -84,6 +84,7 @@ fn assert_preserved(
             );
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -128,8 +129,7 @@ fn a_fetch_straddling_a_held_slice_cannot_fund_old_replies_with_a_future_parent(
         &[c + Duration::minutes(2), z, z_reply],
         &no_hold,
         &held,
-    );
-    Ok(())
+    )
 }
 
 #[test]
@@ -164,6 +164,5 @@ fn a_recent_parent_added_to_the_no_hold_index_cannot_fund_a_lost_old_reply() -> 
         &[c + Duration::minutes(2), y, y_reply],
         &no_hold,
         &held,
-    );
-    Ok(())
+    )
 }
