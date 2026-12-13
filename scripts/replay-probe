@@ -14,7 +14,7 @@ finish() {
         (
             sleep 5 &
             timer=$!
-            trap 'kill "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0' TERM
+            trap 'kill -KILL "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0' TERM
             wait "$timer" || exit 0
             for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
                 [ -n "$pid" ] || continue
