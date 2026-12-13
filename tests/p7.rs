@@ -224,9 +224,12 @@ fn binary() -> std::process::Command {
 }
 
 #[test]
-fn clears_echo_fixture_environment_from_child() -> std::io::Result<()> {
-    let mut command = std::process::Command::new("sh");
-    command
+fn clears_echo_fixture_environment_from_child() -> Result<()> {
+    if !support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let mut configured = std::process::Command::new("sh");
+    configured
         .args([
             "-c",
             "test -z \"${ECHO_RESOLVE+x}${ECHO_EXIT+x}${ECHO_NO_HELLO+x}${ECHO_UNLISTED+x}\"",
@@ -235,8 +238,24 @@ fn clears_echo_fixture_environment_from_child() -> std::io::Result<()> {
         .env("ECHO_EXIT", "1")
         .env("ECHO_NO_HELLO", "1")
         .env("ECHO_UNLISTED", "1");
-    echo_env::clear_echo_environment(&mut command);
-    assert!(command.status()?.success());
+    echo_env::clear_echo_environment(&mut configured);
+    assert!(configured.status()?.success());
+
+    std::env::set_var("ECHO_INHERITED_UNLISTED", "present");
+    let mut inherited = std::process::Command::new("sh");
+    inherited.args(["-c", "test -z \"${ECHO_INHERITED_UNLISTED+x}\""]);
+    echo_env::clear_echo_environment(&mut inherited);
+    for name in echo_env::ECHO_ENV_NAMES {
+        let setting = inherited
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+            .map(|(_, value)| value);
+        assert_eq!(setting, Some(None), "{name} was not removed");
+    }
+    assert!(
+        inherited.status()?.success(),
+        "an inherited variable reached the child"
+    );
     Ok(())
 }
 
