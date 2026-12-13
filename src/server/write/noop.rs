@@ -4,7 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::tree::yaml_options;
+use crate::tree::{parse_front, yaml_options, QuoteEntry};
+
+const MAX_LINE_SWAP_ATTEMPTS: usize = 32;
 
 pub(super) struct Settled<'a> {
     pub text: Cow<'a, str>,
@@ -31,7 +33,12 @@ pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
         return unchanged();
     };
     let floats = has_float(&old) || has_float(&new);
-    if !floats && equivalent_frontmatter(&old, &new) && stored_body.nfc().eq(sent_body.nfc()) {
+    // Float parsing can collapse distinct numbers, so it cannot prove equivalence.
+    if !floats
+        && equivalent_frontmatter(&old, &new)
+        && stored_body.nfc().eq(sent_body.nfc())
+        && (stored_front == sent_front || equivalent_typed_frontmatter(stored_front, sent_front))
+    {
         return Settled {
             text: Cow::Owned(stored.to_owned()),
             kept: vec!["equivalent"],
@@ -41,6 +48,7 @@ pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
     let new_front_end = sent.len() - sent_body.len();
     let (mut front, mut front_kept) =
         keep_lines(&stored[..old_front_end], &sent[..new_front_end], true);
+    // An apparent escape can be literal in YAML, so check the whole parsed value.
     if front_kept {
         let Ok(sent_json) = serde_json::to_string(&new) else {
             return unchanged();
@@ -84,6 +92,7 @@ fn parsed_sent_frontmatter<'a>(
 fn safe_frontmatter(candidate: &str, sent: &str, sent_json: &str) -> (String, bool) {
     let mut lines: Vec<&str> = sent.split_inclusive('\n').collect();
     let mut kept = false;
+    let mut attempts = 0;
     for (index, replacement) in candidate.split_inclusive('\n').enumerate() {
         let Some(original) = lines.get(index).copied() else {
             break;
@@ -91,6 +100,11 @@ fn safe_frontmatter(candidate: &str, sent: &str, sent_json: &str) -> (String, bo
         if replacement == original {
             continue;
         }
+        // Bound whole-document reparses under the tree lock; later lines stay as sent.
+        if attempts == MAX_LINE_SWAP_ATTEMPTS {
+            break;
+        }
+        attempts += 1;
         if let Some(line) = lines.get_mut(index) {
             *line = replacement;
         }
@@ -138,6 +152,28 @@ fn has_float(value: &Value) -> bool {
         Value::Object(fields) => fields.values().any(has_float),
         _ => false,
     }
+}
+
+fn equivalent_typed_frontmatter(stored: &str, sent: &str) -> bool {
+    let (Ok(mut stored), Ok(mut sent)) = (parse_front(stored), parse_front(sent)) else {
+        return false;
+    };
+    deduplicate_typed_quotes(&mut stored.quotes);
+    deduplicate_typed_quotes(&mut sent.quotes);
+    stored == sent
+}
+
+fn deduplicate_typed_quotes(quotes: &mut Vec<QuoteEntry>) {
+    if quotes.len() < 2 {
+        return;
+    }
+    let mut unique = Vec::with_capacity(quotes.len());
+    for quote in quotes.drain(..) {
+        if !unique.contains(&quote) {
+            unique.push(quote);
+        }
+    }
+    *quotes = unique;
 }
 
 fn equivalent_frontmatter(old: &Value, new: &Value) -> bool {
@@ -341,6 +377,66 @@ mod tests {
         let stored = "---\nstatus: open\n---\ncafé\n";
         let sent = "---\nstatus: open\n---\ncafe\u{301}\n";
         assert_eq!(settle(stored, sent).text, stored);
+    }
+
+    #[test]
+    fn numeric_spellings_in_text_fields_are_written_in_both_directions() {
+        let pairs = [
+            ("title", "+1", "1"),
+            ("title", "0x10", "16"),
+            ("title", "0o10", "8"),
+            ("title", "1_000", "1000"),
+            ("title", "-0", "0"),
+            ("quote", "+1", "1"),
+        ];
+        let mut dropped = Vec::new();
+        for (field, first, second) in pairs {
+            for (before, after) in [(first, second), (second, first)] {
+                let stored = format!("---\n{field}: {before}\n---\nBody\n");
+                let sent = format!("---\n{field}: {after}\n---\nBody\n");
+                if settle(&stored, &sent).text != sent {
+                    dropped.push(format!("{field}: {before} -> {after}"));
+                }
+            }
+        }
+        assert!(dropped.is_empty(), "dropped text changes: {dropped:?}");
+    }
+
+    #[test]
+    fn a_large_block_scalar_has_bounded_settlement_time() {
+        let stored = format!(
+            "---\nvalue: |\n{}---\nBody\n",
+            "  \"\\u2019\"\n".repeat(16_000)
+        );
+        let sent = format!("---\nvalue: |\n{}---\nBody\n", "  \"’\"\n".repeat(16_000));
+        let started = std::time::Instant::now();
+        let result = settle(&stored, &sent);
+        let elapsed = started.elapsed();
+        let limit = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(10)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        assert_eq!(result.text, sent);
+        assert!(
+            elapsed < limit,
+            "settlement took {elapsed:?}, limit {limit:?}"
+        );
+    }
+
+    #[test]
+    fn swaps_after_the_attempt_limit_keep_the_submitted_spelling() {
+        let stored = format!(
+            "---\nvalue: |\n{}title: \"aren\\u2019t\"\n---\nBody\n",
+            "  \"\\u2019\"\n".repeat(33)
+        );
+        let sent = format!(
+            "---\nvalue: |\n{}title: \"aren’t\"\n---\nBody\n",
+            "  \"’\"\n".repeat(33)
+        );
+        let result = settle(&stored, &sent);
+        assert_eq!(result.text, sent);
+        assert_eq!(result.kept, [] as [&str; 0]);
     }
 
     #[test]

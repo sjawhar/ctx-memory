@@ -151,3 +151,53 @@ fn stale_puts_with_float_changes_are_refused_in_both_directions() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn stale_puts_with_numeric_title_changes_are_refused_in_both_directions() -> Result<()> {
+    let mut unexpected = Vec::new();
+    for (index, (before, after)) in [
+        ("+1", "1"),
+        ("1", "+1"),
+        ("0x10", "16"),
+        ("16", "0x10"),
+        ("-0", "0"),
+        ("0", "-0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tree = fixture_clone(&format!("equivalent-stale-title-{index}"))?;
+        fetch_window(&tree)?;
+        let bare = remote_of(&tree)?;
+        let server = Server::start(&tree, &[])?;
+        let original =
+            good_record().replace("title: Keep the echo cadence", &format!("title: {before}"));
+        assert!(original.contains(&format!("title: {before}\n")));
+        let created = server.post_as("ada@example.com", PUT, &put(&original, "absent"))?;
+        assert_eq!(created.status, 200, "{}", created.body);
+        let current = format!("{original}Another fact.\n");
+        let updated = server.post_as("ada@example.com", PUT, &put(&current, &hash(&original)))?;
+        assert_eq!(updated.status, 200, "{}", updated.body);
+        let head = git(&bare, &["rev-parse", "main"])?;
+        let stale = current.replace(&format!("title: {before}\n"), &format!("title: {after}\n"));
+        assert_ne!(stale, current);
+        let refused = server.post_as("ada@example.com", PUT, &put(&stale, &hash(&original)))?;
+        let after_head = git(&bare, &["rev-parse", "main"])?;
+        let published_text = git(&bare, &["show", &format!("main:{PATH}")])?;
+        drop(server);
+        remove_fixture(&tree)?;
+        if refused.status != 409 || refused.body.get("code") != Some(&json!("stale_record")) {
+            unexpected.push(format!(
+                "{before} -> {after}: {} {}",
+                refused.status, refused.body
+            ));
+        }
+        assert_eq!(head, after_head);
+        assert_eq!(published_text + "\n", current);
+    }
+    assert!(
+        unexpected.is_empty(),
+        "stale writes not refused: {unexpected:?}"
+    );
+    Ok(())
+}
