@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Duration, SecondsFormat, SubsecRound as _, Utc};
 use serde_json::Value;
 
-use crate::api::slack::{MethodCalls, SlackClient, SlackFailure};
+use crate::api::slack::{MethodCalls, SlackClient, SlackFailure, HISTORY_PAGE};
 use crate::atomic::write_replace;
 use crate::record::Record;
 use crate::source::content_net;
@@ -333,7 +333,8 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
 
     for channel in streams {
         let result = horizon_base(request, channel).and_then(|base| {
-            let start = if request.cursors.contains_key(channel) {
+            let has_cursor = request.cursors.contains_key(channel);
+            let start = if has_cursor {
                 base
             } else {
                 window_start(None, request.window_end, request.backfill_hours)?
@@ -343,6 +344,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                 end: slice_end(start, request.window_end),
                 window_end: request.window_end,
                 base,
+                has_cursor,
             };
             fetch_channel(
                 api,
@@ -473,6 +475,18 @@ struct Span {
     window_end: DateTime<Utc>,
     /// The time both horizons count back from: the cursor, or the window end without one.
     base: DateTime<Utc>,
+    /// Whether the channel has a cursor, which decides how far the read-back reads
+    /// (`read_back`).
+    has_cursor: bool,
+}
+
+impl Span {
+    /// Where the first-reply read begins: `FIRST_REPLY_HOURS` back from the horizon base, but not
+    /// before `horizon`, and no later than the cursor or backfill start.
+    fn read_from(&self, horizon: DateTime<Utc>) -> DateTime<Utc> {
+        self.start
+            .min((self.base - Duration::hours(FIRST_REPLY_HOURS)).max(horizon))
+    }
 }
 
 /// What one channel's fetch brought back.
@@ -504,8 +518,7 @@ fn fetch_channel<C: SlackApi + ?Sized>(
     // `thread_poll_days` after its last reply, counted from the same time, and the history is
     // read on back toward its parent (`read_back`) so that it shows that thread's
     // `latest_reply` too. Only messages inside the cursor's window are emitted.
-    let first_reply_horizon = (span.base - Duration::hours(FIRST_REPLY_HOURS)).max(horizon);
-    let read_from = start.min(first_reply_horizon);
+    let read_from = span.read_from(horizon);
     let (followed, skipped_threads) = followed_threads(thread_index, channel, horizon)?;
     // Each thread parent the history shows, with its `latest_reply`.
     let mut shown = BTreeMap::new();
@@ -522,7 +535,7 @@ fn fetch_channel<C: SlackApi + ?Sized>(
         Ok(ControlFlow::Continue(()))
     })
     .with_context(|| format!("reading Slack history for {channel}"))?;
-    read_back(api, channel, read_from, horizon, &followed, &mut shown)
+    read_back(api, channel, span, horizon, &followed, &mut shown)
         .with_context(|| format!("reading Slack history for {channel} back to its threads"))?;
 
     // A thread is read only when a reply since the cursor can be in it: the history shows its
@@ -667,23 +680,24 @@ fn followed_threads(
     Ok((followed, idle))
 }
 
-/// Reads `channel`'s history on back from `read_from`, where the first-reply read began,
-/// toward the oldest parent of a `followed` thread posted since `horizon`, so that `shown`
-/// gets that thread's `latest_reply` and the thread itself need not be read.
+/// Reads `channel`'s history on back from where the first-reply read began, toward the oldest
+/// parent of a `followed` thread posted since `horizon`, so that `shown` gets that thread's
+/// `latest_reply` and the thread itself need not be read. It never reads past that oldest
+/// parent. A followed thread it does not reach, like one posted before `horizon`, is read.
 ///
-/// One page shows up to 999 parents for one call, where reading their threads costs one call
-/// apiece. A channel busy with other messages can need many pages to reach a few parents, so
-/// the read stops once it has read as many pages as followed threads remain older than the
-/// oldest message it reached: it then costs at most twice the calls that reading those threads
-/// would. A followed thread it does not reach, like one posted before `horizon`, is read.
+/// A channel busy with other messages can need many pages to reach a few parents, so the read
+/// is bounded by the threads it counts ([`CountedReach`]) for a channel with a cursor. Without
+/// one, it stops once it has read as many pages as followed threads remain older than the
+/// oldest message it reached.
 fn read_back<C: SlackApi + ?Sized>(
     api: &C,
     channel: &str,
-    read_from: DateTime<Utc>,
+    span: Span,
     horizon: DateTime<Utc>,
     followed: &BTreeMap<String, DateTime<Utc>>,
     shown: &mut BTreeMap<String, String>,
 ) -> Result<()> {
+    let read_from = span.read_from(horizon);
     let mut unreached: BTreeMap<&str, DateTime<Utc>> = followed
         .iter()
         .filter(|(parent, posted)| {
@@ -696,6 +710,26 @@ fn read_back<C: SlackApi + ?Sized>(
     };
     // The first-reply read already read `read_from` itself.
     let latest = read_from - Duration::microseconds(1);
+    if span.has_cursor {
+        let mut reach = CountedReach::new(unreached.len());
+        return api.history(channel, oldest, latest, &mut |page| {
+            for message in &page {
+                let timestamp = message_timestamp(message)?;
+                note_thread(message, timestamp, shown);
+                if unreached.remove(timestamp).is_some() {
+                    reach.reach_counted();
+                } else if let Some(latest_reply) = shown.get(timestamp) {
+                    reach.examine(slack_timestamp(latest_reply)? >= horizon);
+                } else {
+                    reach.examine(false);
+                }
+                if !reach.examines_next() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        });
+    }
     let mut pages = 0_usize;
     api.history(channel, oldest, latest, &mut |page| {
         let mut reached = latest;
@@ -716,6 +750,70 @@ fn read_back<C: SlackApi + ?Sized>(
             ControlFlow::Break(())
         })
     })
+}
+
+/// How far a cursor's read-back reads, counted in the messages it examines, newest first: row 1
+/// is the first message below where the first-reply read began.
+///
+/// It counts each followed thread whose parent the first-reply read did not show, and each
+/// parent it examines whose `latest_reply` is within the thread horizon. With N counted threads
+/// whose parents lie at rows `P₁ ≥ P₂ ≥ …`, a parent not reached yet being below every
+/// examined row, it examines row y when `y ≤ 999`, or when `k = ⌈y / 999⌉ ≤ N` and
+/// `P_k ≥ y − 998`: as far as the page-counted read-back over those threads, which reads on
+/// while more of them lie beyond the page it reached than it has read pages, can reach under
+/// any page sizes Slack returns. It examines at most 999 rows per counted thread.
+struct CountedReach {
+    /// Counted threads whose parents the read has not reached.
+    unreached: usize,
+    /// The rows of the counted parents it has reached, in the order it reached them, which is
+    /// shallowest first.
+    reached: Vec<usize>,
+    /// The last row examined.
+    row: usize,
+}
+
+impl CountedReach {
+    fn new(unreached: usize) -> Self {
+        Self {
+            unreached,
+            reached: Vec::new(),
+            row: 0,
+        }
+    }
+
+    /// Examines the next row, which holds a counted parent not reached before.
+    fn reach_counted(&mut self) {
+        self.row += 1;
+        self.unreached -= 1;
+        self.reached.push(self.row);
+    }
+
+    /// Examines the next row, which holds no counted parent; `counts` says whether it holds a
+    /// parent the read counts from now on.
+    fn examine(&mut self, counts: bool) {
+        self.row += 1;
+        if counts {
+            self.reached.push(self.row);
+        }
+    }
+
+    /// Whether the read examines the row after the last one it examined.
+    fn examines_next(&self) -> bool {
+        let next = self.row + 1;
+        if next <= HISTORY_PAGE {
+            return true;
+        }
+        let k = next.div_ceil(HISTORY_PAGE);
+        if k > self.unreached + self.reached.len() {
+            return false;
+        }
+        // A parent not reached yet is deeper than `next`, so the k deepest include it first.
+        k <= self.unreached
+            || self
+                .reached
+                .get(self.reached.len() + self.unreached - k)
+                .is_some_and(|row| row + (HISTORY_PAGE - 1) >= next)
+    }
 }
 
 pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
