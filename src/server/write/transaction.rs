@@ -579,7 +579,8 @@ fn attempt(
             return Ok(Applied::Conflict(why));
         }
     }
-    // The candidate is the published commit's tree, including ctx.toml. Its orphan set matches
+    // The candidate is the published commit's tree, including ctx.toml: the write changed only
+    // the files it names, and the clone held nothing else the remote lacks. Its orphan set matches
     // a disk load while the ignore rules outside that commit remain unchanged.
     remember_orphans(&shared.orphan_cache, &commit, candidate_orphans);
     *tree = candidate;
