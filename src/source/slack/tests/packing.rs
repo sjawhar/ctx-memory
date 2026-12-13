@@ -109,7 +109,7 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
     let second = c + Duration::minutes(30);
     let resumed = c + Duration::days(4);
     let after = resumed + Duration::minutes(15);
-    // Both reads from cursor C get ten-message read-back pages; the later no-hold read gets full
+    // Both reads from cursor C get ten-message read-back pages; the later no-hold reads get full
     // pages.
     let planned = plan(&[
         (first, &[999]),
@@ -117,6 +117,7 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
         (second, &[999]),
         (first - Duration::hours(48) - below, &[999]),
         (resumed, &[999]),
+        (second - Duration::hours(48) - below, &[999]),
         (after, &[999]),
         (resumed - Duration::hours(48) - below, &[999]),
     ]);
@@ -152,6 +153,17 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
         later.delivered_pages,
     );
     no_hold.extend(later.records);
+    for end in [resumed, after] {
+        let fetched = fetch_once(
+            &no_hold_root,
+            &threads,
+            planned,
+            &mut no_hold_cursor,
+            end,
+            end,
+        )?;
+        no_hold.extend(fetched.records);
+    }
     let mut held_cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
     let catch_up = fetch_once(
         &held_root,

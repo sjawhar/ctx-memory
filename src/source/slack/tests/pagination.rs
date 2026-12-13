@@ -194,29 +194,27 @@ pub(super) fn assert_held_keeps(
     Ok(())
 }
 
+/// The windows of the no-hold sequence that R1 compares with a hold from C to C+4d: they end at
+/// the held slice's end, C+4d, and then read the same window as the held run after it.
+fn no_hold_ends(c: DateTime<Utc>) -> [DateTime<Utc>; 4] {
+    let resumed = c + Duration::days(4);
+    [
+        c + Duration::minutes(15),
+        c + Duration::minutes(30),
+        resumed,
+        resumed + Duration::minutes(15),
+    ]
+}
+
 fn compare_hold(
     c: DateTime<Utc>,
     threads: &[Generated],
     index: &ThreadIndex,
     mut expected: Vec<(String, bool)>,
 ) -> Result<()> {
-    let no_hold_root = scratch("paginated-no-hold")?;
     let held_root = scratch("paginated-held")?;
-    write_index(&no_hold_root, index)?;
     write_index(&held_root, index)?;
-    let mut no_hold_cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let mut no_hold = fetch_at(
-        &no_hold_root,
-        threads,
-        &mut no_hold_cursor,
-        c + Duration::minutes(15),
-    )?;
-    no_hold.extend(fetch_at(
-        &no_hold_root,
-        threads,
-        &mut no_hold_cursor,
-        c + Duration::minutes(30),
-    )?);
+    let mut no_hold = fetch_chain_at(c, threads, index, &no_hold_ends(c))?;
     let mut held_cursor = c.to_rfc3339_opts(SecondsFormat::Secs, true);
     let mut held = fetch_at(&held_root, threads, &mut held_cursor, c + Duration::days(4))?;
     let post_hold = fetch_at(
@@ -225,7 +223,6 @@ fn compare_hold(
         &mut held_cursor,
         c + Duration::days(4) + Duration::minutes(15),
     )?;
-    std::fs::remove_dir_all(&no_hold_root)?;
     std::fs::remove_dir_all(&held_root)?;
 
     assert!(
@@ -363,12 +360,7 @@ fn a_paginated_hold_keeps_records_after_an_inactive_parent_enters_the_index() ->
     let threads = rows_below_first_reply_horizon(c, normal, 3_000, &answered_rows);
     let oldest = e - Duration::seconds(3_000);
     let index = index_following(&[(oldest, latest)])?;
-    let mut no_hold = fetch_chain_at(
-        c,
-        &threads,
-        &index,
-        &[c + Duration::minutes(15), c + Duration::minutes(30)],
-    )?;
+    let mut no_hold = fetch_chain_at(c, &threads, &index, &no_hold_ends(c))?;
     let held = fetch_chain_at(
         c,
         &threads,
@@ -409,12 +401,7 @@ fn a_hold_keeps_a_reply_found_beside_a_counted_parent() -> Result<()> {
     let normal = c + Duration::minutes(2);
     let threads = rows_below_first_reply_horizon(c, normal, 2_000, &answered_rows);
     let index = index_following(&[(e - Duration::seconds(2_000), latest)])?;
-    let mut no_hold = fetch_chain_at(
-        c,
-        &threads,
-        &index,
-        &[c + Duration::minutes(15), c + Duration::minutes(30)],
-    )?;
+    let mut no_hold = fetch_chain_at(c, &threads, &index, &no_hold_ends(c))?;
     let mut held = fetch_chain_at(
         c,
         &threads,
