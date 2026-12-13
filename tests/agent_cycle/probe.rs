@@ -1655,7 +1655,7 @@ fn interruption_during_fifo_startup_does_not_wait_for_a_missing_reader() -> Resu
     );
     let signal = r#"run_pid=$!
 (
-    sleep 8
+    sleep 2
     [ -p "$private/output" ] || exit 0
     : > "$TEST_ROOT/unblock"
     timeout 1 sh -c ': > "$1"' sh "$private/monitor" || :
