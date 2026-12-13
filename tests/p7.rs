@@ -1,3 +1,6 @@
+#[path = "support/echo_env.rs"]
+mod echo_env;
+
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -215,7 +218,25 @@ fn atomic_replace_replaces_complete_file_contents() -> Result<()> {
 }
 
 fn binary() -> std::process::Command {
-    std::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"));
+    echo_env::clear_echo_environment(&mut command);
+    command
+}
+#[test]
+fn clears_echo_fixture_environment_from_child() -> std::io::Result<()> {
+    let mut command = std::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            "test -z \"${ECHO_RESOLVE+x}${ECHO_EXIT+x}${ECHO_NO_HELLO+x}${ECHO_UNLISTED+x}\"",
+        ])
+        .env("ECHO_RESOLVE", "empty")
+        .env("ECHO_EXIT", "1")
+        .env("ECHO_NO_HELLO", "1")
+        .env("ECHO_UNLISTED", "1");
+    echo_env::clear_echo_environment(&mut command);
+    assert!(command.status()?.success());
+    Ok(())
 }
 
 fn run_ctx(tree: &Path, state_base: &Path, arguments: &[&str]) -> Result<std::process::Output> {

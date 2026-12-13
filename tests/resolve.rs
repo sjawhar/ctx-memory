@@ -1,3 +1,6 @@
+#[path = "support/echo_env.rs"]
+mod echo_env;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -88,9 +91,15 @@ fn sources(root: &Path) -> Result<()> {
     .with_context(|| format!("writing {}", path.display()))
 }
 
+fn binary() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
+    echo_env::clear_echo_environment(&mut command);
+    command
+}
+
 fn verify(tree: &Path, state: &Path) -> Result<Output> {
     let tree = tree.to_str().context("tree path is not valid UTF-8")?;
-    Command::new(env!("CARGO_BIN_EXE_ctx"))
+    binary()
         .args(["--json", "--memory", tree, "cite", "verify"])
         .env("CTX_STATE_DIR", state)
         .env_remove("CTX_DATA_DIR")
@@ -365,7 +374,7 @@ fn cite_verify_reads_a_declaration_that_reached_the_share_later() -> Result<()> 
 /// Runs `ctx resolve` against the tree, with the echo source on `PATH` only when asked.
 fn resolve(tree: &Path, state: &Path, pointer: &str, with_source: bool) -> Result<Output> {
     let tree = tree.to_str().context("tree path is not valid UTF-8")?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
+    let mut command = binary();
     command
         .args(["--json", "--memory", tree, "resolve", pointer])
         .env("CTX_STATE_DIR", state)
@@ -601,14 +610,13 @@ fn missing_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
 fn missing_resolve(root: &Path, tree: &Path, args: &[&str], empty: bool) -> Result<Output> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let path = format!("{}:{}", fixtures.display(), std::env::var("PATH")?);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctx"));
+    let mut cmd = binary();
     cmd.arg("--memory")
         .arg(tree)
         .args(args)
         .env("CTX_STATE_DIR", root.join("state"))
         .env_remove("CTX_DATA_DIR")
-        .env("PATH", path)
-        .env_remove("ECHO_RESOLVE");
+        .env("PATH", path);
     if empty {
         cmd.env("ECHO_RESOLVE", "empty");
     }
