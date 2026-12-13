@@ -1,11 +1,30 @@
 #!/bin/sh
 set -eu
-# ShellCheck cannot trace assignments and arithmetic inside the EXIT trap.
-# shellcheck disable=SC2034
 started="$(date +%s)"
 observed=0.000000 events=0 stopped=no private='' image='' container=''
-# shellcheck disable=SC2154
-trap 'elapsed=$(($(date +%s) - started)); printf "replay-probe: monitor: elapsed_seconds=%s observed_cost=%s message_end_events=%s stopped=%s\n" "$elapsed" "$observed" "$events" "$stopped" >&2; [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || :; [ -z "$image" ] || docker image rm "$image" >/dev/null 2>&1 || :; [ -z "$private" ] || rm -rf "$private"' EXIT
+run_pid='' tee_pid='' monitor_pid=''
+# shellcheck disable=SC2329
+finish() {
+    exit_status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || :
+    [ -z "$run_pid" ] || wait "$run_pid" 2>/dev/null || :
+    [ -z "$tee_pid" ] || wait "$tee_pid" 2>/dev/null || :
+    if [ -n "$monitor_pid" ] && [ -n "$tee_pid" ]; then
+        wait "$monitor_pid" 2>/dev/null || :
+    fi
+    if [ -n "$private" ] && [ -f "$private/result" ]; then
+        read -r observed events stopped <"$private/result" || :
+    fi
+    elapsed=$(($(date +%s) - started))
+    printf 'replay-probe: monitor: elapsed_seconds=%s observed_cost=%s message_end_events=%s stopped=%s\n' \
+        "$elapsed" "$observed" "$events" "$stopped" >&2
+    [ -z "$image" ] || docker image rm "$image" >/dev/null 2>&1 || :
+    [ -z "$private" ] || rm -rf "$private"
+    exit "$exit_status"
+}
+trap finish EXIT
 trap 'exit 1' HUP INT TERM
 
 usage() {
@@ -113,8 +132,11 @@ jq --unbuffered -Rn 'inputs | (fromjson? // null) | select(.type? == "message_en
     { sum += $1; count++
       if (!stopped && sum > limit) {
           stopped=1
+          printf "%.6f %d yes\n", sum, count > result; close(result)
           printf "replay-probe: monitor: stopping: observed model cost exceeded $%s; observed cost $%.6f\n", limit, sum > "/dev/stderr"
           system("docker stop " container " >/dev/null 2>&1")
+      } else {
+          printf "%.6f %d %s\n", sum, count, stopped ? "yes" : "no" > result; close(result)
       }
     }
     END { printf "%.6f %d %s\n", sum, count, stopped ? "yes" : "no" > result }
@@ -125,8 +147,10 @@ docker run --rm --init --name "$container" --user 0 --network host \
     -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
     "$image" "$@" >"$private/output" &
 run_pid=$!
-tee "$private/monitor" <"$private/output"
+tee "$private/monitor" <"$private/output" &
+tee_pid=$!
 status=0
+wait "$tee_pid" || status=$?
 wait "$run_pid" || status=$?
 wait "$monitor_pid" || { [ "$status" -ne 0 ] || status=1; }
 if [ -f "$private/result" ]; then

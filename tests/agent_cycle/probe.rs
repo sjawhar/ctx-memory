@@ -1578,3 +1578,63 @@ exec /usr/bin/awk "$@"
     assert_eq!(out.status.code(), Some(7), "{out:?}");
     Ok(())
 }
+
+#[test]
+fn the_monitor_reports_observed_cost_when_interrupted() -> Result<()> {
+    use std::io::BufRead as _;
+    use std::process::Stdio;
+
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        r#"#!/bin/sh
+case "$1" in
+  run) printf '%s\n' "$$" > "$TEST_ROOT/run-pid"; printf '%s\n' '{"type":"message_end","cost":20}'; exec sleep 3 ;;
+  rm) if [ -f "$TEST_ROOT/run-pid" ]; then kill -TERM "$(cat "$TEST_ROOT/run-pid")" 2>/dev/null || :; fi ;;
+esac
+"#,
+    )?;
+    let mut child = Command::new("sh")
+        .arg(repo().join("scripts/replay-probe"))
+        .args([
+            "--skills",
+            repo().join("skills").to_str().context("skills")?,
+            "--out",
+        ])
+        .arg(rig.root.join("out"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().context("probe stdout")?;
+    let mut lines = std::io::BufReader::new(stdout).lines();
+    let mut found = false;
+    for line in lines.by_ref() {
+        if line?.contains("\"cost\":20") {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "no cost event reached stdout");
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    assert!(killed.success());
+    let out = child.wait_with_output()?;
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("observed_cost=20.000000 message_end_events=1"),
+        "{stderr}"
+    );
+    Ok(())
+}
