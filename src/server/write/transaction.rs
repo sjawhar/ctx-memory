@@ -281,44 +281,35 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
         }
         edits.push(Edit {
             path,
-            content,
+            content: content.map(std::borrow::Cow::Borrowed),
             expect,
+            kept: Vec::new(),
         });
     }
     Ok((edits, refused))
 }
 
-/// The paths of `edits` whose record is no longer what its writer read, as the clone holds it
-/// at `absolutes`: a file whose [`sha256_hex`] is not the one expected, a file where
+/// The paths of `edits` whose record is no longer what its writer read, as `held` has it:
+/// a file whose [`sha256_hex`] is not the one expected, a file where
 /// [`ABSENT`] was expected, or no file where a hash was. A request each of whose files already
 /// holds the text it writes is not stale: it is the same write sent again after it landed, and
 /// has nothing left to change. A request that would change any file is checked against every
 /// expectation it names, so a batch that holds one record another writer already wrote is
 /// still refused whole.
-fn stale_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Result<Vec<String>, ApplyError> {
+fn stale_paths(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<String> {
     if edits.iter().all(|edit| edit.expect.is_none()) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let held = absolutes
-        .iter()
-        .map(|absolute| match std::fs::read(absolute) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(ApplyError::Server(
-                anyhow::Error::new(error).context(format!("reading {}", absolute.display())),
-            )),
-        })
-        .collect::<Result<Vec<Option<Vec<u8>>>, ApplyError>>()?;
     let sent_again = edits
         .iter()
-        .zip(&held)
-        .all(|(edit, held)| held.as_deref() == edit.content.map(str::as_bytes));
+        .zip(held)
+        .all(|(edit, held)| held.as_deref() == edit.content.as_deref().map(str::as_bytes));
     if sent_again {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    Ok(edits
+    edits
         .iter()
-        .zip(&held)
+        .zip(held)
         .filter(|(edit, held)| {
             edit.expect.is_some_and(|expect| {
                 held.as_deref()
@@ -327,7 +318,7 @@ fn stale_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Result<Vec<String>,
             })
         })
         .map(|(edit, _)| edit.path.clone())
-        .collect())
+        .collect()
 }
 
 /// [`Applied::Stale`] for each record of `edits` whose writer named the text it read and that
@@ -393,6 +384,34 @@ fn refused_before_writing(
     Ok(ignored)
 }
 
+fn read_held(absolutes: &[PathBuf]) -> Result<Vec<Option<Vec<u8>>>, ApplyError> {
+    absolutes
+        .iter()
+        .map(|absolute| match std::fs::read(absolute) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ApplyError::Server(
+                anyhow::Error::new(error).context(format!("reading {}", absolute.display())),
+            )),
+        })
+        .collect()
+}
+
+fn settle_edits<'a>(edits: &[Edit<'a>], held: &[Option<Vec<u8>>]) -> Vec<Edit<'a>> {
+    let mut settled = edits.to_vec();
+    for (edit, bytes) in settled.iter_mut().zip(held) {
+        if let (Some(sent), Some(stored)) = (
+            edit.content.as_deref(),
+            bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok()),
+        ) {
+            let result = super::noop::settle(stored, sent);
+            edit.content = Some(std::borrow::Cow::Owned(result.text));
+            edit.kept = result.kept;
+        }
+    }
+    settled
+}
+
 /// The body of one write, from the first change on disk to the push that publishes it.
 ///
 /// The tree with this write in it is a candidate until the write is published, and the server
@@ -429,9 +448,12 @@ fn attempt(
         *tree = Context::open(root)?;
         return Ok(Applied::Refused(refused));
     }
+    let held = read_held(&absolutes)?;
+    let settled = settle_edits(edits, &held);
+    let edits = settled.as_slice();
     // The clone holds `main` as the pull found it, so a record whose writer read another text
     // than this one is stale. The tree served is read again, so the writer reads it anew.
-    let stale = stale_paths(edits, &absolutes)?;
+    let stale = stale_paths(edits, &held);
     if !stale.is_empty() {
         *tree = Context::open(root)?;
         return Ok(Applied::Stale(stale));
@@ -456,7 +478,7 @@ fn attempt(
         *tree = candidate;
         return Ok(Applied::Committed(Committed {
             commit: before.to_owned(),
-            changes: record_content_changes(paths, ""),
+            changes: record_content_changes(edits, ""),
         }));
     }
 
@@ -534,7 +556,7 @@ fn attempt(
     *tree = candidate;
     Ok(Applied::Committed(Committed {
         commit,
-        changes: record_content_changes(paths, &diff),
+        changes: record_content_changes(edits, &diff),
     }))
 }
 
@@ -551,7 +573,7 @@ fn record_diff(repo: &Repo, base: &str) -> Result<String> {
     ])
 }
 
-fn record_content_changes(paths: Vec<String>, diff: &str) -> Vec<RecordChange> {
+fn record_content_changes(edits: &[Edit<'_>], diff: &str) -> Vec<RecordChange> {
     // Raw diff pairs each header with a NUL-separated path. Compare blob IDs, not modes.
     let mut fields = diff.split_terminator('\0');
     let modified: HashSet<&str> = std::iter::from_fn(|| Some((fields.next()?, fields.next()?)))
@@ -562,11 +584,12 @@ fn record_content_changes(paths: Vec<String>, diff: &str) -> Vec<RecordChange> {
             (before != after).then_some(path)
         })
         .collect();
-    paths
-        .into_iter()
-        .map(|path| RecordChange {
-            changed: modified.contains(path.as_str()),
-            path,
+    edits
+        .iter()
+        .map(|edit| RecordChange {
+            changed: modified.contains(edit.path.as_str()),
+            path: edit.path.clone(),
+            kept: edit.kept.iter().map(|kind| (*kind).to_owned()).collect(),
         })
         .collect()
 }
@@ -644,12 +667,12 @@ fn retry_line(retry: u32, why: &str) -> String {
 /// Writes or removes one record file, at `absolute`, which [`inside_the_tree`] returned for
 /// the edit's path.
 fn apply_to_disk(absolute: &Path, edit: &Edit<'_>) -> Result<(), ApplyError> {
-    if let Some(content) = edit.content {
+    if let Some(content) = &edit.content {
         if let Some(parent) = absolute.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        std::fs::write(absolute, content)
+        std::fs::write(absolute, content.as_bytes())
             .with_context(|| format!("writing {}", absolute.display()))?;
         return Ok(());
     }

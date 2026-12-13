@@ -6,6 +6,7 @@
 //! merge is rebased once and checked again before it is pushed a second time. A batch is one
 //! write: its records are checked together and land in one commit, or none of them does.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -35,6 +36,7 @@ use self::response::{
 };
 use self::transaction::{apply, ApplyError};
 
+mod noop;
 mod response;
 mod transaction;
 mod validation;
@@ -124,10 +126,12 @@ impl Change {
 /// made it, the whole text a put writes there, or `None` for a delete, and the
 /// [`sha256_hex`](crate::protocol::sha256_hex) or [`ABSENT`](crate::protocol::ABSENT) its
 /// writer expects it to hold now, or `None` when the write guards nothing.
+#[derive(Clone)]
 struct Edit<'change> {
     path: String,
-    content: Option<&'change str>,
+    content: Option<Cow<'change, str>>,
     expect: Option<&'change str>,
+    kept: Vec<&'static str>,
 }
 
 /// Answers `POST /v1/records/put`.

@@ -1,0 +1,298 @@
+use std::collections::{HashMap, VecDeque};
+
+use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::tree::yaml_options;
+
+pub(super) struct Settled {
+    pub text: String,
+    pub kept: Vec<&'static str>,
+}
+
+pub(super) fn settle(stored: &str, sent: &str) -> Settled {
+    let unchanged = || Settled {
+        text: sent.to_owned(),
+        kept: Vec::new(),
+    };
+    if stored == sent {
+        return unchanged();
+    }
+    let (Some((stored_front, stored_body)), Some((sent_front, sent_body))) =
+        (parts(stored), parts(sent))
+    else {
+        return unchanged();
+    };
+    let (Ok(mut old), Ok(mut new)) = (
+        serde_saphyr::from_str_with_options::<Value>(stored_front, yaml_options()),
+        serde_saphyr::from_str_with_options::<Value>(sent_front, yaml_options()),
+    ) else {
+        return unchanged();
+    };
+    deduplicate_quotes(&mut old);
+    deduplicate_quotes(&mut new);
+    if old == new && stored_body.nfc().eq(sent_body.nfc()) {
+        return Settled {
+            text: stored.to_owned(),
+            kept: vec!["equivalent"],
+        };
+    }
+    let old_front_end = stored.len() - stored_body.len();
+    let new_front_end = sent.len() - sent_body.len();
+    let (mut front, mut front_kept) =
+        keep_lines(&stored[..old_front_end], &sent[..new_front_end], true);
+    if front_kept && !same_frontmatter(&front, sent_front) {
+        (front, front_kept) = safe_frontmatter(&front, &sent[..new_front_end], sent_front);
+    }
+    let (body, body_kept) = keep_lines(stored_body, sent_body, false);
+    Settled {
+        text: format!("{front}{body}"),
+        kept: if front_kept || body_kept {
+            vec!["unicode-spelling"]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn safe_frontmatter(candidate: &str, sent: &str, sent_front: &str) -> (String, bool) {
+    let mut lines: Vec<&str> = sent.split_inclusive('\n').collect();
+    let mut kept = false;
+    for (index, replacement) in candidate.split_inclusive('\n').enumerate() {
+        let Some(original) = lines.get(index).copied() else {
+            break;
+        };
+        if replacement == original {
+            continue;
+        }
+        if let Some(line) = lines.get_mut(index) {
+            *line = replacement;
+        }
+        if same_frontmatter(&lines.concat(), sent_front) {
+            kept = true;
+        } else if let Some(line) = lines.get_mut(index) {
+            *line = original;
+        }
+    }
+    (lines.concat(), kept)
+}
+
+fn same_frontmatter(candidate: &str, sent_front: &str) -> bool {
+    let Some((front, _)) = parts(candidate) else {
+        return false;
+    };
+    let (Ok(candidate), Ok(sent)) = (
+        serde_saphyr::from_str_with_options::<Value>(front, yaml_options()),
+        serde_saphyr::from_str_with_options::<Value>(sent_front, yaml_options()),
+    ) else {
+        return false;
+    };
+    let (Ok(candidate), Ok(sent)) = (
+        serde_json::to_string(&candidate),
+        serde_json::to_string(&sent),
+    ) else {
+        return false;
+    };
+    candidate.nfc().eq(sent.nfc())
+}
+
+fn parts(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let front = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let mut offset = 0;
+    for line in front.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return Some((&front[..offset], &front[offset + line.len()..]));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn deduplicate_quotes(value: &mut Value) {
+    if let Some(quotes) = value.get_mut("quotes").and_then(Value::as_array_mut) {
+        let mut unique = Vec::with_capacity(quotes.len());
+        for quote in quotes.drain(..) {
+            if !unique.contains(&quote) {
+                unique.push(quote);
+            }
+        }
+        *quotes = unique;
+    }
+}
+
+fn keep_lines(stored: &str, sent: &str, front: bool) -> (String, bool) {
+    let mut old: HashMap<String, VecDeque<&str>> = HashMap::new();
+    for line in stored.split_inclusive('\n') {
+        old.entry(normalized_line(line, front))
+            .or_default()
+            .push_back(line);
+    }
+    let mut text = String::with_capacity(sent.len());
+    let mut kept = false;
+    for line in sent.split_inclusive('\n') {
+        let normalized = normalized_line(line, front);
+        if let Some(original) = old.get_mut(&normalized).and_then(VecDeque::pop_front) {
+            text.push_str(original);
+            kept |= original != line;
+        } else {
+            text.push_str(line);
+        }
+    }
+    (text, kept)
+}
+
+fn normalized_line(line: &str, front: bool) -> String {
+    if !front {
+        return line.nfc().collect();
+    }
+    let mut output = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    let mut single_quoted = false;
+    while let Some(c) = chars.next() {
+        if c == '\'' && !quoted {
+            single_quoted = !single_quoted;
+            output.push(c);
+        } else if c == '"' && !single_quoted {
+            quoted = !quoted;
+            output.push(c);
+        } else if c == '\\' && quoted {
+            let Some(next) = chars.next() else {
+                output.push(c);
+                break;
+            };
+            let count = match next {
+                'u' => 4,
+                'U' => 8,
+                _ => 0,
+            };
+            if count == 0 {
+                output.push(c);
+                output.push(next);
+                continue;
+            }
+            let digits: String = chars.by_ref().take(count).collect();
+            if digits.len() == count {
+                if let Ok(value) = u32::from_str_radix(&digits, 16) {
+                    if let Some(decoded) = char::from_u32(value) {
+                        output.push(decoded);
+                        continue;
+                    }
+                }
+            }
+            output.push(c);
+            output.push(next);
+            output.push_str(&digits);
+        } else {
+            output.push(c);
+        }
+    }
+    output.nfc().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settle;
+
+    const STORED: &str = "---\nstatus: open\nquotes:\n  - quote: \"aren\\u2019t blocked\"\n    source: echo:x/1\n---\nBody\n";
+    const SENT: &str = "---\nstatus: open\nquotes:\n  - quote: \"aren’t blocked\"\n    source: echo:x/1\n---\nBody\n";
+
+    #[test]
+    fn a_unicode_escape_in_a_single_quoted_scalar_is_literal() {
+        let stored = "---\nvalue: '\"aren\\u2019t\"'\n---\nold\n";
+        let sent = "---\nvalue: '\"aren’t\"'\n---\nnew\n";
+        assert_eq!(settle(stored, sent).text, sent);
+    }
+
+    #[test]
+    fn a_unicode_escape_in_a_block_scalar_is_literal() {
+        let stored = "---\nvalue: |\n  \"aren\\u2019t\"\n---\nold\n";
+        let sent = "---\nvalue: |\n  \"aren’t\"\n---\nnew\n";
+        assert_eq!(settle(stored, sent).text, sent);
+    }
+
+    #[test]
+    fn a_literal_escape_does_not_prevent_keeping_another_line() {
+        let stored = "---\ntitle: \"aren\\u2019t\"\nvalue: |\n  \"aren\\u2019t\"\n---\nold\n";
+        let sent = "---\ntitle: \"aren’t\"\nvalue: |\n  \"aren’t\"\n---\nnew\n";
+        let result = settle(stored, sent);
+        assert_eq!(
+            result.text,
+            "---\ntitle: \"aren\\u2019t\"\nvalue: |\n  \"aren’t\"\n---\nnew\n"
+        );
+        assert_eq!(result.kept, ["unicode-spelling"]);
+    }
+
+    #[test]
+    fn settle_keeps_the_stored_spelling_of_a_yaml_unicode_escape() {
+        let sent = SENT.replace(
+            "---\nBody",
+            "  - quote: new\n    source: echo:x/2\n---\nBody",
+        );
+        let result = settle(STORED, &sent);
+        assert!(result.text.contains("quote: \"aren\\u2019t blocked\""));
+        assert!(result.text.contains("source: echo:x/2"));
+        assert_eq!(result.kept, ["unicode-spelling"]);
+    }
+
+    #[test]
+    fn a_put_whose_frontmatter_parses_the_same_writes_nothing() {
+        let sent = "---\nquotes:\n  - source: echo:x/1\n    quote: 'aren’t blocked'\nstatus: 'open'\n---\nBody\n";
+        let result = settle(STORED, sent);
+        assert_eq!(result.text, STORED);
+        assert_eq!(result.kept, ["equivalent"]);
+    }
+
+    #[test]
+    fn a_put_that_repeats_a_quote_entry_already_present_writes_nothing() {
+        let sent = SENT.replace(
+            "---\nBody",
+            "  - quote: \"aren’t blocked\"\n    source: echo:x/1\n---\nBody",
+        );
+        assert_eq!(settle(STORED, &sent).text, STORED);
+    }
+
+    #[test]
+    fn an_nfc_equal_body_writes_nothing() {
+        let stored = "---\nstatus: open\n---\ncafé\n";
+        let sent = "---\nstatus: open\n---\ncafe\u{301}\n";
+        assert_eq!(settle(stored, sent).text, stored);
+    }
+
+    #[test]
+    fn a_one_letter_change_in_a_quote_is_written() {
+        let sent = SENT.replace("blocked", "blocks");
+        assert_ne!(settle(STORED, &sent).text, STORED);
+    }
+
+    #[test]
+    fn a_new_quote_from_an_already_cited_source_is_written() {
+        let sent = SENT.replace(
+            "---\nBody",
+            "  - quote: new\n    source: echo:x/1\n---\nBody",
+        );
+        assert_ne!(settle(STORED, &sent).text, STORED);
+    }
+
+    #[test]
+    fn a_status_change_with_an_already_cited_source_is_written() {
+        let sent = SENT.replace("status: open", "status: closed");
+        assert_ne!(settle(STORED, &sent).text, STORED);
+    }
+
+    #[test]
+    fn a_body_escape_is_text_not_spelling() {
+        let stored = "---\nstatus: open\n---\naren\\u2019t\n";
+        let sent = "---\nstatus: open\n---\naren’t\n";
+        assert_eq!(settle(stored, sent).text, sent);
+    }
+
+    #[test]
+    fn an_unparsable_frontmatter_is_written_as_sent() {
+        let sent = "---\nstatus: [\n---\naren’t\n";
+        assert_eq!(settle(STORED, sent).text, sent);
+    }
+}
