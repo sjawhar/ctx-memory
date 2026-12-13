@@ -3,10 +3,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::fixtures::good_record;
-use crate::support::{fetch_window, fixture_clone, git, remote_of, remove_fixture, Server};
+use crate::support::{fetch_window, fixture_clone, git, remote_of, remove_fixture, Reply, Server};
 
 const PATH: &str = "decisions/equivalent.md";
 const PUT: &str = "/v1/records/put";
+const BATCH: &str = "/v1/records/put-batch";
 
 fn stored() -> String {
     good_record().replace(
@@ -17,6 +18,21 @@ fn stored() -> String {
 
 fn put(text: &str, hash: &str) -> serde_json::Value {
     json!({"path": PATH, "content": text, "expect_sha256": hash, "session": "equivalent"})
+}
+
+fn create_linked(server: &Server, text: &str) -> Result<Reply> {
+    let index = "---\ntype: index\n---\n# Index\n\nRecords live under decisions/.\n\n[[decisions/equivalent]]\n";
+    server.post_as(
+        "ada@example.com",
+        BATCH,
+        &json!({
+            "records": [
+                {"path": PATH, "content": text, "expect_sha256": "absent"},
+                {"path": "index.md", "content": index},
+            ],
+            "session": "equivalent"
+        }),
+    )
 }
 
 fn hash(text: &str) -> String {
@@ -30,7 +46,7 @@ fn an_equivalent_put_answers_changed_false_and_commits_nothing() -> Result<()> {
     let bare = remote_of(&tree)?;
     let server = Server::start(&tree, &[])?;
     let original = stored();
-    let first = server.post_as("ada@example.com", PUT, &put(&original, "absent"))?;
+    let first = create_linked(&server, &original)?;
     assert_eq!(first.status, 200, "{}", first.body);
     let before = git(&bare, &["rev-list", "--count", "main"])?;
     let sent = original
@@ -56,12 +72,7 @@ fn a_changing_put_keeps_the_stored_unicode_spelling_in_the_commit() -> Result<()
     let bare = remote_of(&tree)?;
     let server = Server::start(&tree, &[])?;
     let original = stored();
-    assert_eq!(
-        server
-            .post_as("ada@example.com", PUT, &put(&original, "absent"))?
-            .status,
-        200
-    );
+    assert_eq!(create_linked(&server, &original)?.status, 200);
     let sent = format!("{}An additional fact.\n", original.replace("\\u2019", "’"));
     let reply = server.post_as("ada@example.com", PUT, &put(&sent, &hash(&original)))?;
     let committed = git(&bare, &["show", &format!("main:{PATH}")])?;
@@ -84,12 +95,7 @@ fn a_retried_put_after_its_settled_write_landed_is_not_stale() -> Result<()> {
     let bare = remote_of(&tree)?;
     let server = Server::start(&tree, &[])?;
     let original = stored();
-    assert_eq!(
-        server
-            .post_as("ada@example.com", PUT, &put(&original, "absent"))?
-            .status,
-        200
-    );
+    assert_eq!(create_linked(&server, &original)?.status, 200);
     let sent = format!("{}An additional fact.\n", original.replace("\\u2019", "’"));
     let request = put(&sent, &hash(&original));
     let first = server.post_as("ada@example.com", PUT, &request)?;
@@ -131,7 +137,7 @@ fn stale_puts_with_float_changes_are_refused_in_both_directions() -> Result<()> 
         let original =
             good_record().replace("tier: 1\n---", &format!("tier: 1\nvalue: {before}\n---"));
         assert!(original.contains(&format!("value: {before}\n")));
-        let created = server.post_as("ada@example.com", PUT, &put(&original, "absent"))?;
+        let created = create_linked(&server, &original)?;
         assert_eq!(created.status, 200, "{}", created.body);
         let current = format!("{original}Another fact.\n");
         let updated = server.post_as("ada@example.com", PUT, &put(&current, &hash(&original)))?;
@@ -173,7 +179,7 @@ fn stale_puts_with_numeric_title_changes_are_refused_in_both_directions() -> Res
         let original =
             good_record().replace("title: Keep the echo cadence", &format!("title: {before}"));
         assert!(original.contains(&format!("title: {before}\n")));
-        let created = server.post_as("ada@example.com", PUT, &put(&original, "absent"))?;
+        let created = create_linked(&server, &original)?;
         assert_eq!(created.status, 200, "{}", created.body);
         let current = format!("{original}Another fact.\n");
         let updated = server.post_as("ada@example.com", PUT, &put(&current, &hash(&original)))?;
