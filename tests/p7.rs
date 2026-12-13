@@ -222,6 +222,7 @@ fn binary() -> std::process::Command {
     echo_env::clear_echo_environment(&mut command);
     command
 }
+
 #[test]
 fn clears_echo_fixture_environment_from_child() -> std::io::Result<()> {
     let mut command = std::process::Command::new("sh");

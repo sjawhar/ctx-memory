@@ -1,3 +1,6 @@
+#[path = "support/echo_env.rs"]
+mod echo_env;
+
 mod support;
 
 use std::fs;
@@ -56,26 +59,7 @@ fn ctx(tree: &Path, state: &Path, global: &[&str]) -> Result<Command> {
         .args(["--memory", tree])
         .env("CTX_STATE_DIR", state)
         .env("PATH", fixture_path()?);
-    for name in [
-        "ECHO_AFTER_END",
-        "ECHO_BAD_SCHEME",
-        "ECHO_DUPLICATE_END",
-        "ECHO_ERROR_CURSOR",
-        "ECHO_EXIT",
-        "ECHO_FAIL_STREAM",
-        "ECHO_LATE",
-        "ECHO_NO_END",
-        "ECHO_NO_HELLO",
-        "ECHO_PID_OUT",
-        "ECHO_REQUEST_OUT",
-        "ECHO_SLEEP",
-        "ECHO_WAIT_FOR",
-        "ECHO_THREAD_STATE",
-        "ECHO_TWICE",
-        "ECHO_VERSION",
-    ] {
-        command.env_remove(name);
-    }
+    echo_env::clear_echo_environment(&mut command);
     Ok(command)
 }
 
