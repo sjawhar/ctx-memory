@@ -91,9 +91,13 @@ pub(super) struct FakeSlackApi {
     pub(super) channels: BTreeMap<String, Value>,
     /// Each channel's messages. `history` answers with those inside its inclusive
     /// `oldest..=latest` range, as `conversations.history` does with `inclusive=true`: newest
-    /// first, `history_page` to a page.
+    /// first, in pages of `history_page` unless `history_page_by_latest` holds the call's exact
+    /// `latest`.
     pub(super) histories: BTreeMap<String, Vec<Value>>,
     pub(super) history_page: PageSize,
+    /// The page sizes of a `history` call by its exact `latest`, first page first, the last size
+    /// repeated: Slack can fill one request's pages, or a request's first page, short.
+    pub(super) history_page_by_latest: BTreeMap<DateTime<Utc>, Vec<PageSize>>,
     pub(super) replies_by_thread: BTreeMap<(String, String), Vec<Value>>,
     pub(super) users: BTreeMap<String, Option<Value>>,
     /// Users whose `users.info` call fails, with the Slack error it fails with.
@@ -151,22 +155,30 @@ impl SlackApi for FakeSlackApi {
             }
         }
         found.sort_by(|(left, _), (right, _)| right.cmp(left));
-        let PageSize(size) = self.history_page;
-        if size == 0 {
-            bail!("a page of Slack's history holds at least one message");
-        }
-        if found.is_empty() {
-            // Slack answers a range with no messages with one empty page.
-            self.history_pages.set(self.history_pages.get() + 1);
-            let _ = page(Vec::new())?;
-            return Ok(());
-        }
-        for chunk in found.chunks(size) {
+        let schedule: &[PageSize] = self
+            .history_page_by_latest
+            .get(&latest)
+            .map_or(&[], Vec::as_slice);
+        let mut rest = found.as_slice();
+        let mut index = 0;
+        // Slack answers a range with no messages with one empty page.
+        loop {
+            let PageSize(size) = schedule
+                .get(index)
+                .or(schedule.last())
+                .copied()
+                .unwrap_or(self.history_page);
+            if size == 0 {
+                bail!("a page of Slack's history holds at least one message");
+            }
+            let (chunk, later) = rest.split_at(size.min(rest.len()));
             self.history_pages.set(self.history_pages.get() + 1);
             let messages = chunk.iter().map(|(_, message)| message.clone()).collect();
-            if page(messages)?.is_break() {
+            if page(messages)?.is_break() || later.is_empty() {
                 break;
             }
+            rest = later;
+            index += 1;
         }
         Ok(())
     }
