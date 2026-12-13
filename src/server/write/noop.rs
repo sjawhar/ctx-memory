@@ -30,10 +30,8 @@ pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
     ) else {
         return unchanged();
     };
-    if has_float(&old) || has_float(&new) {
-        return unchanged();
-    }
-    if equivalent_frontmatter(&old, &new) && stored_body.nfc().eq(sent_body.nfc()) {
+    let floats = has_float(&old) || has_float(&new);
+    if !floats && equivalent_frontmatter(&old, &new) && stored_body.nfc().eq(sent_body.nfc()) {
         return Settled {
             text: Cow::Owned(stored.to_owned()),
             kept: vec!["equivalent"],
@@ -298,16 +296,36 @@ mod tests {
 
     #[test]
     fn distinct_large_numeric_values_are_written() {
-        let stored = "---\nvalue: 100000000000000000001\n---\nBody\n";
-        let sent = "---\nvalue: 100000000000000000000\n---\nBody\n";
-        assert_eq!(settle(stored, sent).text, sent);
+        let first = "---\nvalue: 100000000000000000001\n---\nBody\n";
+        let second = "---\nvalue: 100000000000000000000\n---\nBody\n";
+        assert_eq!(settle(first, second).text, second);
+        assert_eq!(settle(second, first).text, first);
     }
 
     #[test]
     fn signed_zero_change_is_written() {
-        let stored = "---\nvalue: 0.0\n---\nBody\n";
-        let sent = "---\nvalue: -0.0\n---\nBody\n";
-        assert_eq!(settle(stored, sent).text, sent);
+        let first = "---\nvalue: 0.0\n---\nBody\n";
+        let second = "---\nvalue: -0.0\n---\nBody\n";
+        assert_eq!(settle(first, second).text, second);
+        assert_eq!(settle(second, first).text, first);
+    }
+
+    #[test]
+    fn a_float_record_with_only_an_escape_respelling_is_equivalent() {
+        let stored = "---\nvalue: 1.5\ntitle: \"aren\\u2019t\"\n---\nBody\n";
+        let sent = "---\nvalue: 1.5\ntitle: \"aren’t\"\n---\nBody\n";
+        let result = settle(stored, sent);
+        assert_eq!(result.text, stored);
+        assert_eq!(result.kept, ["equivalent"]);
+    }
+
+    #[test]
+    fn a_changed_float_record_keeps_its_stored_escape() {
+        let stored = "---\nvalue: 1.5\ntitle: \"aren\\u2019t\"\n---\nBody\n";
+        let sent = "---\nvalue: 1.5\ntitle: \"aren’t\"\n---\nBody\nNew fact.\n";
+        let result = settle(stored, sent);
+        assert_eq!(result.text, format!("{stored}New fact.\n"));
+        assert_eq!(result.kept, ["unicode-spelling"]);
     }
 
     #[test]

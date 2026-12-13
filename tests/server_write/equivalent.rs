@@ -112,3 +112,42 @@ fn a_retried_put_after_its_settled_write_landed_is_not_stale() -> Result<()> {
     assert_eq!(before, after);
     Ok(())
 }
+
+#[test]
+fn stale_puts_with_float_changes_are_refused_in_both_directions() -> Result<()> {
+    for (index, (before, after)) in [
+        ("100000000000000000001", "100000000000000000000"),
+        ("100000000000000000000", "100000000000000000001"),
+        ("0.0", "-0.0"),
+        ("-0.0", "0.0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tree = fixture_clone(&format!("equivalent-stale-float-{index}"))?;
+        fetch_window(&tree)?;
+        let bare = remote_of(&tree)?;
+        let server = Server::start(&tree, &[])?;
+        let original =
+            good_record().replace("tier: 1\n---", &format!("tier: 1\nvalue: {before}\n---"));
+        assert!(original.contains(&format!("value: {before}\n")));
+        let created = server.post_as("ada@example.com", PUT, &put(&original, "absent"))?;
+        assert_eq!(created.status, 200, "{}", created.body);
+        let current = format!("{original}Another fact.\n");
+        let updated = server.post_as("ada@example.com", PUT, &put(&current, &hash(&original)))?;
+        assert_eq!(updated.status, 200, "{}", updated.body);
+        let head = git(&bare, &["rev-parse", "main"])?;
+        let stale = current.replace(&format!("value: {before}\n"), &format!("value: {after}\n"));
+        assert_ne!(stale, current);
+        let refused = server.post_as("ada@example.com", PUT, &put(&stale, &hash(&original)))?;
+        let after_head = git(&bare, &["rev-parse", "main"])?;
+        let published_text = git(&bare, &["show", &format!("main:{PATH}")])?;
+        drop(server);
+        remove_fixture(&tree)?;
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        assert_eq!(refused.body.get("code"), Some(&json!("stale_record")));
+        assert_eq!(head, after_head);
+        assert_eq!(published_text + "\n", current);
+    }
+    Ok(())
+}
