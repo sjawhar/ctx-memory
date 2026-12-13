@@ -1,4 +1,5 @@
 #!/bin/sh
+# Checks a remote server's read surface and, with --write, its guarded write round trip.
 #
 # Usage:
 #   CTX_SERVER='http://ctx-memory.<tailnet>.ts.net' scripts/remote-smoke.sh [--write] [query]

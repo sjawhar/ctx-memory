@@ -18,7 +18,7 @@ use crate::tree::{record_path, Tree};
 use super::super::{identity::Caller, unpoisoned, OrphanCache};
 use super::validation::{
     check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, instruction_file,
-    is_rules_page, too_long, unloaded,
+    is_rules_page, too_long, unloaded, OrphanBase,
 };
 use super::{Applied, Change, Edit, Shared, Unheld};
 
@@ -467,9 +467,13 @@ fn attempt(
         *tree = Context::open(root)?;
         return Ok(Applied::Stale(stale));
     }
-    let orphaned_before = matches!(change, Change::Put(_))
-        .then(|| cached_orphans(&shared.orphan_cache, root, before))
-        .transpose()?;
+    let orphaned_before = if matches!(change, Change::Put(_)) {
+        cached_orphans(&shared.orphan_cache, root, before)?
+    } else {
+        None
+    };
+    // A refused repair restores an unreadable base; keep the last readable served snapshot.
+    let base_unreadable = matches!(change, Change::Put(_)) && orphaned_before.is_none();
     let added = added_paths(edits, &absolutes);
     for (edit, absolute) in edits.iter().zip(&absolutes) {
         apply_to_disk(absolute, edit)?;
@@ -478,10 +482,17 @@ fn attempt(
     let warned_ingest_notes = warn_ingest_notes(&candidate);
     protect_ingest_notes(&candidate, edits)?;
 
-    let checked = check(&candidate, edits, orphaned_before.as_deref(), &added)?;
+    let baseline = matches!(change, Change::Put(_)).then(|| {
+        orphaned_before
+            .as_deref()
+            .map_or(OrphanBase::Unreadable, OrphanBase::Known)
+    });
+    let checked = check(&candidate, edits, baseline, &added)?;
     if !checked.findings.is_empty() {
         repo.reset_to(before)?;
-        *tree = Context::open(root)?;
+        if !base_unreadable {
+            *tree = Context::open(root)?;
+        }
         return Ok(Applied::Refused(checked.findings));
     }
     let mut candidate_orphans = checked.orphans;
@@ -544,13 +555,7 @@ fn attempt(
         let rebased = repo.head()?;
         let on_upstream = if matches!(change, Change::Put(_)) {
             let base = repo.run(&["rev-parse", &upstream])?;
-            Some(cached_orphans_at(
-                &shared.orphan_cache,
-                repo,
-                root,
-                &base,
-                &rebased,
-            )?)
+            cached_orphans_at(&shared.orphan_cache, repo, root, &base, &rebased)?
         } else {
             None
         };
@@ -559,12 +564,19 @@ fn attempt(
             warn_ingest_notes(&candidate);
         }
         protect_ingest_notes(&candidate, edits)?;
-        let checked = check(&candidate, edits, on_upstream.as_deref(), &added)?;
+        let baseline = matches!(change, Change::Put(_)).then(|| {
+            on_upstream
+                .as_deref()
+                .map_or(OrphanBase::Unreadable, OrphanBase::Known)
+        });
+        let checked = check(&candidate, edits, baseline, &added)?;
         if !checked.findings.is_empty() {
             // The rebase put this write on a tree it no longer fits. Leave `main` as the
             // remote has it and tell the caller what broke.
             repo.reset_to(before)?;
-            *tree = Context::open(root)?;
+            if !base_unreadable {
+                *tree = Context::open(root)?;
+            }
             return Ok(Applied::Refused(checked.findings));
         }
         candidate_orphans = checked.orphans;
@@ -599,18 +611,25 @@ thread_local! {
     static BASE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn cached_orphans(cache: &OrphanCache, root: &Path, commit: &str) -> Result<Arc<HashSet<String>>> {
+fn cached_orphans(
+    cache: &OrphanCache,
+    root: &Path,
+    commit: &str,
+) -> Result<Option<Arc<HashSet<String>>>> {
     let mut cached = unpoisoned(cache);
     if let Some((key, orphans)) = cached.as_ref() {
         if key == commit {
-            return Ok(Arc::clone(orphans));
+            return Ok(Some(Arc::clone(orphans)));
         }
     }
-    let orphans = Arc::new(orphan_set(&Context::open(root)?.tree)?);
+    let Ok(context) = Context::open(root) else {
+        return Ok(None);
+    };
+    let orphans = Arc::new(orphan_set(&context.tree)?);
     #[cfg(test)]
     BASE_LOADS.with(|loads| loads.set(loads.get() + 1));
     *cached = Some((commit.to_owned(), Arc::clone(&orphans)));
-    Ok(orphans)
+    Ok(Some(orphans))
 }
 
 fn remember_orphans(cache: &OrphanCache, commit: &str, orphans: Vec<String>) {
@@ -634,12 +653,12 @@ fn cached_orphans_at(
     root: &Path,
     base: &str,
     back_to: &str,
-) -> Result<Arc<HashSet<String>>, ApplyError> {
+) -> Result<Option<Arc<HashSet<String>>>, ApplyError> {
     if let Some(orphans) = unpoisoned(cache)
         .as_ref()
         .and_then(|(key, orphans)| (key == base).then(|| Arc::clone(orphans)))
     {
-        return Ok(orphans);
+        return Ok(Some(orphans));
     }
     repo.reset_to(base)?;
     let result = cached_orphans(cache, root, base);
@@ -789,14 +808,17 @@ mod tests {
         std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
         std::fs::write(root.join("orphan.md"), "# Orphan\n")?;
         let cache = Mutex::new(None);
-        let initial = cached_orphans(&cache, &root, "first")?;
+        let initial = cached_orphans(&cache, &root, "first")?.context("initial base")?;
         std::fs::remove_dir_all(&root)?;
-        let same = cached_orphans(&cache, &root, "first")?;
-        let changed = cached_orphans(&cache, &root, "second");
+        let same = cached_orphans(&cache, &root, "first")?.context("cached base")?;
+        let changed = cached_orphans(&cache, &root, "second")?;
 
         assert!(initial.contains("orphan.md"));
         assert!(std::sync::Arc::ptr_eq(&initial, &same));
-        assert!(changed.is_err(), "a different commit must reload from disk");
+        assert!(
+            changed.is_none(),
+            "a different commit must reload from disk"
+        );
         Ok(())
     }
 
@@ -924,10 +946,10 @@ mod tests {
         for iteration in 0..5 {
             let commit = format!("commit-{iteration}");
             let start = std::time::Instant::now();
-            let loaded = cached_orphans(&cache, root, &commit)?;
+            let loaded = cached_orphans(&cache, root, &commit)?.context("cold base")?;
             cold.push(start.elapsed());
             let start = std::time::Instant::now();
-            let reused = cached_orphans(&cache, root, &commit)?;
+            let reused = cached_orphans(&cache, root, &commit)?.context("warm base")?;
             warm.push(start.elapsed());
             assert!(std::sync::Arc::ptr_eq(&loaded, &reused));
         }

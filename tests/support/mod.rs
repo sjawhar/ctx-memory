@@ -260,6 +260,7 @@ pub fn fixture_tree(label: &str) -> Result<FixtureTree> {
     Ok(tree)
 }
 
+/// An orphan-admission test must use paths outside this list, or the seed page hides the refusal.
 pub const SEED_LINKS: &[&str] = &[
     "decisions/same.md",
     "decisions/a.md",

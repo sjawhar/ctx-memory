@@ -11,7 +11,7 @@ use crate::protocol::Finding;
 use crate::redact::{credentials_in, redacted};
 use crate::resolve;
 use crate::sweep;
-use crate::tree::{Doc, Resolution, Tree};
+use crate::tree::{wikilinks, Doc, Resolution, Tree};
 
 use super::{Change, Edit};
 
@@ -46,13 +46,20 @@ pub(super) struct Checked {
     pub orphans: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OrphanBase<'a> {
+    Known(&'a HashSet<String>),
+    Unreadable,
+}
+
 /// Every reason the files a write changes would fail `ctx sweep` or `ctx cite verify`.
 ///
 /// A put may add no orphan: a record that `ctx sweep` reports under ORPHANS in the tree with
 /// the write in it, and did not report in the tree the write starts from. Both sets come from
-/// the sweep's orphan rule over trees loaded from disk. A record and its linking page can go
-/// in one batch. A delete is not checked: it adds no record, and checking it would prevent
-/// removing either of two records that link each other.
+/// the sweep's orphan rule over trees loaded from disk. If the before tree cannot load, only
+/// newly added paths are checked for orphans so an unreadable record can be repaired. A record
+/// and its linking page can go in one batch. A delete is not checked: it adds no record, and
+/// checking it would prevent removing either of two records that link each other.
 ///
 /// The per-path checks match findings by the written paths, so a path the tree does not load
 /// as a record would pass them by finding nothing. A put is therefore refused unless each
@@ -64,7 +71,7 @@ pub(super) struct Checked {
 pub(super) fn check(
     context: &Context,
     edits: &[Edit<'_>],
-    orphaned_before: Option<&HashSet<String>>,
+    orphaned_before: Option<OrphanBase<'_>>,
     added: &[String],
 ) -> Result<Checked> {
     let loaded = |path: &str| {
@@ -142,45 +149,59 @@ pub(super) fn check(
 fn orphan_findings(
     tree: &Tree,
     after: &[String],
-    before: &HashSet<String>,
+    before: OrphanBase<'_>,
     edits: &[Edit<'_>],
     added: &[String],
 ) -> Vec<Finding> {
     after
         .iter()
-        .filter(|path| !before.contains(*path))
+        .filter(|path| match before {
+            OrphanBase::Known(before) => !before.contains(*path),
+            OrphanBase::Unreadable => added.contains(*path),
+        })
         .map(|path| {
-            let collision = tree.docs.iter().find(|doc| doc.rel == Path::new(path)).and_then(|doc| {
-                let stem = path.strip_suffix(".md")?;
-                let Resolution::Ambiguous(positions) = tree.resolve(doc, stem) else {
-                    return None;
-                };
-                let matches: Vec<String> = positions
-                    .iter()
-                    .filter_map(|&position| tree.docs.get(position))
-                    .map(|candidate| candidate.rel.to_string_lossy().into_owned())
-                    .collect();
-                let added_matches: Vec<&str> = matches
-                    .iter()
-                    .filter(|candidate| added.contains(candidate))
-                    .map(String::as_str)
-                    .collect();
-                if added_matches.is_empty() {
+            let unreachable = tree.docs.iter().enumerate().find(|(_, doc)| doc.rel == Path::new(path)).and_then(|(position, doc)| {
+                let ordinary = format!("[[{path}]]");
+                let resolution = wikilinks(&ordinary).first().map(|link| tree.resolve(doc, &link.target));
+                if matches!(&resolution, Some(Resolution::Found(found)) if *found == position) {
                     return None;
                 }
-                let choice = if added_matches.len() == 1 {
-                    "Give"
-                } else {
-                    "Give one of"
+                let ambiguous = match resolution {
+                    Some(Resolution::Ambiguous(positions)) if positions.contains(&position) => Some(positions),
+                    _ => None,
                 };
-                Some(format!(
-                    "no page links to {path} once this write is in, so `ctx sweep` would report it under ORPHANS. The ordinary link to it, `[[{path}]]`, is ambiguous because a folder note shares its stem: it matches {}. {choice} {}, which this write adds, another file name, change every link to it in this call, and write the call again.",
-                    matches.join(", "),
-                    added_matches.join(" and ")
-                ))
+                if let Some(positions) = ambiguous {
+                    let matches: Vec<String> = positions
+                        .iter()
+                        .filter_map(|&position| tree.docs.get(position))
+                        .map(|candidate| candidate.rel.to_string_lossy().into_owned())
+                        .collect();
+                    let added_matches: Vec<&str> = matches
+                        .iter()
+                        .filter(|candidate| added.contains(candidate))
+                        .map(String::as_str)
+                        .collect();
+                    if !added_matches.is_empty() {
+                        let choice = if added_matches.len() == 1 { "Give" } else { "Give one of" };
+                        return Some(format!(
+                            "no page links to {path} once this write is in, so `ctx sweep` would report it under ORPHANS. The ordinary link to it, `[[{path}]]`, is ambiguous because a folder note shares its stem: it matches {}. {choice} {}, which this write adds, another file name, change every link to it in this call, and write the call again.",
+                            matches.join(", "),
+                            added_matches.join(" and ")
+                        ));
+                    }
+                }
+                if edits.iter().any(|edit| edit.path == *path && edit.content.is_some()) {
+                    Some(format!(
+                        "no page links to {path} once this write is in, so `ctx sweep` would report it under ORPHANS. The ordinary link `[[{path}]]` does not reach that record. Give {path} another file name, update its links, and write the call again."
+                    ))
+                } else {
+                    Some(format!(
+                        "no page links to {path} once this write is in, so `ctx sweep` would report it under ORPHANS. This write does not write {path}, and the ordinary link `[[{path}]]` does not reach it. Keep a working link or give a colliding record another file name."
+                    ))
+                }
             });
-            let detail = if let Some(collision) = collision {
-                collision
+            let detail = if let Some(unreachable) = unreachable {
+                unreachable
             } else if edits.iter().any(|edit| edit.path == *path && edit.content.is_some()) {
                 format!(
                     "no page links to {path} once this write is in, so `ctx sweep` would report it under ORPHANS. Write it in the same call as a page that links it by its full path, `[[{path}]]`: one `ctx record put --batch -` (or one `ctx_record_put` call) that holds {path} and the whole text of that page, with the `sha256` that `ctx record show --json` gave for it."
