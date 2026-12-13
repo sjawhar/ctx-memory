@@ -405,8 +405,14 @@ fn settle_edits<'a>(edits: &[Edit<'a>], held: &[Option<Vec<u8>>]) -> Vec<Edit<'a
             bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok()),
         ) {
             let result = super::noop::settle(stored, sent);
-            edit.content = Some(std::borrow::Cow::Owned(result.text));
+            let text = match result.text {
+                std::borrow::Cow::Owned(text) => Some(text),
+                std::borrow::Cow::Borrowed(_) => None,
+            };
             edit.kept = result.kept;
+            if let Some(text) = text {
+                edit.content = Some(std::borrow::Cow::Owned(text));
+            }
         }
     }
     settled

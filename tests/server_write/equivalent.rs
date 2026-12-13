@@ -93,6 +93,11 @@ fn a_retried_put_after_its_settled_write_landed_is_not_stale() -> Result<()> {
     let sent = format!("{}An additional fact.\n", original.replace("\\u2019", "’"));
     let request = put(&sent, &hash(&original));
     let first = server.post_as("ada@example.com", PUT, &request)?;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(
+        first.body.pointer("/changes/0/kept"),
+        Some(&json!(["unicode-spelling"]))
+    );
     let before = git(&bare, &["rev-list", "--count", "main"])?;
     let retry = server.post_as("ada@example.com", PUT, &request)?;
     let after = git(&bare, &["rev-list", "--count", "main"])?;

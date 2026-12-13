@@ -148,8 +148,9 @@ Each flag reports whether that record's content changed, including mixed batches
 rebased over a concurrent change. An unchanged put retains the existing commit and false
 flags. A change may include `kept: ["equivalent"]` when parsed frontmatter and Unicode-normalized
 body are unchanged, or `kept: ["unicode-spelling"]` when a changed record retains stored
-Unicode spellings. `ctx record put --json` exposes these as `data.commit` and `data.changes`;
-its text output is unchanged.
+Unicode spellings. Frontmatter containing a number parsed as floating point is not settled
+against the stored version. `ctx record put --json` exposes these as `data.commit` and
+`data.changes`; its text output is unchanged.
 
 A read costs no tree load, and no delta the copy has already read. The unreviewed replies `ctx open` reports come from the durable delta of every completed window on the share, and a window's delta is written once, when the fetch completes the window: a call lists the share's windows and looks at each `delta.json`, and reads and parses only the ones this copy has not read or that were written since. So a warm copy answers `ctx open` without parsing a delta at all, however many the share holds. A window whose delta `ctx delta --window <id> --write` computes again is read again, and a window that is gone from the share is dropped. A `ctx open` run without a server reads the windows it needs once and exits.
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
@@ -5,14 +6,14 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::tree::yaml_options;
 
-pub(super) struct Settled {
-    pub text: String,
+pub(super) struct Settled<'a> {
+    pub text: Cow<'a, str>,
     pub kept: Vec<&'static str>,
 }
 
-pub(super) fn settle(stored: &str, sent: &str) -> Settled {
+pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
     let unchanged = || Settled {
-        text: sent.to_owned(),
+        text: Cow::Borrowed(sent),
         kept: Vec::new(),
     };
     if stored == sent {
@@ -23,17 +24,18 @@ pub(super) fn settle(stored: &str, sent: &str) -> Settled {
     else {
         return unchanged();
     };
-    let (Ok(mut old), Ok(mut new)) = (
+    let (Ok(old), Ok(new)) = (
         serde_saphyr::from_str_with_options::<Value>(stored_front, yaml_options()),
         serde_saphyr::from_str_with_options::<Value>(sent_front, yaml_options()),
     ) else {
         return unchanged();
     };
-    deduplicate_quotes(&mut old);
-    deduplicate_quotes(&mut new);
-    if old == new && stored_body.nfc().eq(sent_body.nfc()) {
+    if has_float(&old) || has_float(&new) {
+        return unchanged();
+    }
+    if equivalent_frontmatter(&old, &new) && stored_body.nfc().eq(sent_body.nfc()) {
         return Settled {
-            text: stored.to_owned(),
+            text: Cow::Owned(stored.to_owned()),
             kept: vec!["equivalent"],
         };
     }
@@ -41,21 +43,31 @@ pub(super) fn settle(stored: &str, sent: &str) -> Settled {
     let new_front_end = sent.len() - sent_body.len();
     let (mut front, mut front_kept) =
         keep_lines(&stored[..old_front_end], &sent[..new_front_end], true);
-    if front_kept && !same_frontmatter(&front, sent_front) {
-        (front, front_kept) = safe_frontmatter(&front, &sent[..new_front_end], sent_front);
+    if front_kept {
+        let Ok(sent_json) = serde_json::to_string(&new) else {
+            return unchanged();
+        };
+        if !same_frontmatter(&front, &sent_json) {
+            (front, front_kept) = safe_frontmatter(&front, &sent[..new_front_end], &sent_json);
+        }
     }
     let (body, body_kept) = keep_lines(stored_body, sent_body, false);
+    if !front_kept && !body_kept {
+        return unchanged();
+    }
+    let text = format!("{front}{body}");
+    let kept = if text == stored {
+        vec!["equivalent"]
+    } else {
+        vec!["unicode-spelling"]
+    };
     Settled {
-        text: format!("{front}{body}"),
-        kept: if front_kept || body_kept {
-            vec!["unicode-spelling"]
-        } else {
-            Vec::new()
-        },
+        text: Cow::Owned(text),
+        kept,
     }
 }
 
-fn safe_frontmatter(candidate: &str, sent: &str, sent_front: &str) -> (String, bool) {
+fn safe_frontmatter(candidate: &str, sent: &str, sent_json: &str) -> (String, bool) {
     let mut lines: Vec<&str> = sent.split_inclusive('\n').collect();
     let mut kept = false;
     for (index, replacement) in candidate.split_inclusive('\n').enumerate() {
@@ -68,7 +80,7 @@ fn safe_frontmatter(candidate: &str, sent: &str, sent_front: &str) -> (String, b
         if let Some(line) = lines.get_mut(index) {
             *line = replacement;
         }
-        if same_frontmatter(&lines.concat(), sent_front) {
+        if same_frontmatter(&lines.concat(), sent_json) {
             kept = true;
         } else if let Some(line) = lines.get_mut(index) {
             *line = original;
@@ -77,23 +89,17 @@ fn safe_frontmatter(candidate: &str, sent: &str, sent_front: &str) -> (String, b
     (lines.concat(), kept)
 }
 
-fn same_frontmatter(candidate: &str, sent_front: &str) -> bool {
+fn same_frontmatter(candidate: &str, sent_json: &str) -> bool {
     let Some((front, _)) = parts(candidate) else {
         return false;
     };
-    let (Ok(candidate), Ok(sent)) = (
-        serde_saphyr::from_str_with_options::<Value>(front, yaml_options()),
-        serde_saphyr::from_str_with_options::<Value>(sent_front, yaml_options()),
-    ) else {
+    let Ok(candidate) = serde_saphyr::from_str_with_options::<Value>(front, yaml_options()) else {
         return false;
     };
-    let (Ok(candidate), Ok(sent)) = (
-        serde_json::to_string(&candidate),
-        serde_json::to_string(&sent),
-    ) else {
+    let Ok(candidate) = serde_json::to_string(&candidate) else {
         return false;
     };
-    candidate.nfc().eq(sent.nfc())
+    candidate.nfc().eq(sent_json.nfc())
 }
 
 fn parts(text: &str) -> Option<(&str, &str)> {
@@ -111,16 +117,44 @@ fn parts(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn deduplicate_quotes(value: &mut Value) {
-    if let Some(quotes) = value.get_mut("quotes").and_then(Value::as_array_mut) {
-        let mut unique = Vec::with_capacity(quotes.len());
-        for quote in quotes.drain(..) {
-            if !unique.contains(&quote) {
-                unique.push(quote);
-            }
-        }
-        *quotes = unique;
+fn has_float(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => !number.is_u64() && !number.is_i64(),
+        Value::Array(items) => items.iter().any(has_float),
+        Value::Object(fields) => fields.values().any(has_float),
+        _ => false,
     }
+}
+
+fn equivalent_frontmatter(old: &Value, new: &Value) -> bool {
+    if old == new {
+        return true;
+    }
+    let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
+        return false;
+    };
+    old.len() == new.len()
+        && old.iter().all(|(key, value)| {
+            let Some(other) = new.get(key) else {
+                return false;
+            };
+            if key == "quotes" {
+                if let (Some(left), Some(right)) = (value.as_array(), other.as_array()) {
+                    return unique_quotes(left) == unique_quotes(right);
+                }
+            }
+            value == other
+        })
+}
+
+fn unique_quotes(quotes: &[Value]) -> Vec<&Value> {
+    let mut unique = Vec::with_capacity(quotes.len());
+    for quote in quotes {
+        if !unique.contains(&quote) {
+            unique.push(quote);
+        }
+    }
+    unique
 }
 
 fn keep_lines(stored: &str, sent: &str, front: bool) -> (String, bool) {
@@ -263,24 +297,53 @@ mod tests {
     }
 
     #[test]
+    fn distinct_large_numeric_values_are_written() {
+        let stored = "---\nvalue: 100000000000000000001\n---\nBody\n";
+        let sent = "---\nvalue: 100000000000000000000\n---\nBody\n";
+        assert_eq!(settle(stored, sent).text, sent);
+    }
+
+    #[test]
+    fn signed_zero_change_is_written() {
+        let stored = "---\nvalue: 0.0\n---\nBody\n";
+        let sent = "---\nvalue: -0.0\n---\nBody\n";
+        assert_eq!(settle(stored, sent).text, sent);
+    }
+
+    #[test]
+    fn an_nfc_equal_frontmatter_is_labelled_equivalent() {
+        let stored = "---\ntitle: café\n---\nBody\n";
+        let sent = "---\ntitle: cafe\u{301}\n---\nBody\n";
+        let result = settle(stored, sent);
+        assert_eq!(result.text, stored);
+        assert_eq!(result.kept, ["equivalent"]);
+    }
+
+    #[test]
+    fn an_unchanged_put_borrows_its_input() {
+        let result = settle(STORED, STORED);
+        assert_eq!(result.text.as_ptr(), STORED.as_ptr());
+    }
+
+    #[test]
     fn a_one_letter_change_in_a_quote_is_written() {
-        let sent = SENT.replace("blocked", "blocks");
-        assert_ne!(settle(STORED, &sent).text, STORED);
+        let sent = STORED.replace("blocked", "blocks");
+        assert_eq!(settle(STORED, &sent).text, sent);
     }
 
     #[test]
     fn a_new_quote_from_an_already_cited_source_is_written() {
-        let sent = SENT.replace(
+        let sent = STORED.replace(
             "---\nBody",
             "  - quote: new\n    source: echo:x/1\n---\nBody",
         );
-        assert_ne!(settle(STORED, &sent).text, STORED);
+        assert_eq!(settle(STORED, &sent).text, sent);
     }
 
     #[test]
     fn a_status_change_with_an_already_cited_source_is_written() {
-        let sent = SENT.replace("status: open", "status: closed");
-        assert_ne!(settle(STORED, &sent).text, STORED);
+        let sent = STORED.replace("status: open", "status: closed");
+        assert_eq!(settle(STORED, &sent).text, sent);
     }
 
     #[test]
