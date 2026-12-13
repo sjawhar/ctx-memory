@@ -15,6 +15,78 @@ fn with_a_one_day_thread_poll_the_first_replies_are_counted_one_day_from_the_cur
     no_hold(1)
 }
 
+/// S is followed, and its parent is old enough that only a thread horizon counted from the cursor
+/// still reaches it. The read-back from cursor C toward S shows Q again once Q's first reply has
+/// come; a fetch that counts its horizons from the window end never shows Q again.
+#[test]
+fn with_no_hold_a_read_back_toward_a_followed_thread_shows_an_old_message_again() -> Result<()> {
+    let c = at("2026-10-01T00:00:00Z")?;
+    let s = c - Duration::days(30) + Duration::minutes(5);
+    let s_reply = c - Duration::days(2);
+    let q = c - Duration::days(10);
+    let q_reply = c + Duration::minutes(5);
+    let plain = c + Duration::minutes(10);
+    let channel = "C0EXAMPLE01";
+    let ends = [c, c + Duration::minutes(15), c + Duration::minutes(30)];
+    let api = Timeline::new(
+        c,
+        BTreeMap::from([(
+            channel.to_owned(),
+            vec![
+                Post {
+                    ts: s,
+                    replies: vec![s_reply],
+                },
+                Post {
+                    ts: q,
+                    replies: vec![q_reply],
+                },
+                Post {
+                    ts: plain,
+                    replies: Vec::new(),
+                },
+            ],
+        )]),
+    );
+    let root = scratch("no-hold-read-back")?;
+    write_index(
+        &root,
+        &BTreeMap::from([(
+            channel.to_owned(),
+            BTreeMap::from([(slack_ts(s), slack_ts(s_reply))]),
+        )]),
+    )?;
+    let mut request = fetch_request(&root, c, vec![channel.to_owned()], Vec::new());
+    // Each fetch's records under the window-end rule, then the ones its cursor adds.
+    let expected = [
+        (Vec::new(), Vec::new()),
+        (vec![(plain, false)], vec![(q, true), (q_reply, false)]),
+        (Vec::new(), Vec::new()),
+    ];
+    let mut fetches: Vec<Fetch> = Vec::with_capacity(ends.len());
+    for ((number, end), (window_end, from_cursor)) in (1_u32..).zip(ends).zip(expected) {
+        if let Some(previous) = fetches.last() {
+            let cursor = stream_cursor(&previous.messages, channel)
+                .context("the fetch before returns a cursor")?;
+            request.cursors.insert(channel.to_owned(), cursor);
+        }
+        request.window_end = end;
+        api.clock.set(end);
+        fetches.push(Fetch {
+            name: format!("fetch {number}"),
+            messages: fetch_messages(&request, &api)?,
+            window_end,
+            from_cursor,
+        });
+    }
+    std::fs::remove_dir_all(&root)?;
+
+    let mut reports = record_differences(&fetches);
+    reports.extend(cursor_differences(&fetches, channel, &ends));
+    assert!(reports.is_empty(), "{}", reports.join("\n"));
+    Ok(())
+}
+
 fn no_hold(thread_poll_days: u32) -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let w = c + Duration::minutes(15);
