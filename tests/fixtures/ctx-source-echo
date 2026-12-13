@@ -58,6 +58,9 @@ fi
 printf '{"type":"hello","protocol":1,"scheme":"%s","ops":["fetch","resolve"],"verbatim":true,"streams":[%s]}\n' "$scheme" "$streams"
 
 if [ "$op" = "resolve" ]; then
+    if [ "${ECHO_RESOLVE-}" = "empty" ]; then
+        exit 0
+    fi
     pointers=$(printf '%s' "$request" | sed -n 's/.*"pointers":\[\([^]]*\)\].*/\1/p' | tr ',' ' ' | tr -d '"')
     for pointer in $pointers; do
         stream=${pointer#*:}

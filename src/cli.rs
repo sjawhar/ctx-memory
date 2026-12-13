@@ -184,8 +184,8 @@ pub enum Command {
         #[command(subcommand)]
         command: MarkerCommand,
     },
-    /// Resolve citation pointers from the local store. Exits 1 when a pointer is invalid or
-    /// names no configured source.
+    /// Resolve citation pointers from the local store. Exits 1 when a pointer is invalid,
+    /// names no configured source, or names no message.
     Resolve {
         #[arg(long)]
         thread: bool,
@@ -1558,7 +1558,7 @@ fn run_resolve(run: &mut Run<'_, '_>, pointers: &[String], reach: Reach) -> Resu
     let unresolvable = payload
         .results
         .iter()
-        .any(|result| result.pointer.is_none());
+        .any(|result| result.pointer.is_none() || result.missing);
     run.emit("resolve", &payload, |payload, out| {
         resolve::print_resolved(&payload.results, out)
     })?;

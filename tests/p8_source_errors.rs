@@ -48,6 +48,7 @@ fn tree(root: &Path, document: Option<&str>) -> Result<PathBuf> {
 fn clear_echo_environment(command: &mut std::process::Command) {
     for name in [
         "ECHO_FAIL_STREAM",
+        "ECHO_RESOLVE",
         "ECHO_BAD_SCHEME",
         "ECHO_NO_END",
         "ECHO_LATE",

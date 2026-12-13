@@ -41,6 +41,8 @@ pub struct Resolved {
     pub omitted_messages: Option<NonZeroUsize>,
     #[serde(skip)]
     pub source_error: bool,
+    #[serde(skip)]
+    pub missing: bool,
 }
 
 /// One source message selected by a resolve, independent of its human-readable rendering.
@@ -114,14 +116,21 @@ pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<V
             Some(pointer) => {
                 let resolved = resolve_with_live(lookup, &pointer, reach, ResolutionMode::Resolve)?;
                 let source_error = resolved.source_error;
+                let missing = matches!(reach, Reach::One)
+                    && resolved.text.is_none()
+                    && resolved.records.is_empty()
+                    && source_error.is_none();
                 Ok(Resolved {
                     input: input.clone(),
                     pointer: Some(pointer.to_string()),
                     text: resolved.text,
                     records: resolved.records,
-                    error: source_error.clone(),
+                    error: source_error
+                        .clone()
+                        .or_else(|| missing.then(|| "not found".to_owned())),
                     omitted_messages: resolved.omitted_messages,
                     source_error: source_error.is_some(),
+                    missing,
                 })
             }
             None => Ok(Resolved {
@@ -131,6 +140,7 @@ pub fn resolve(context: &Context, pointers: &[String], reach: Reach) -> Result<V
                 records: Vec::new(),
                 error: Some("invalid or unregistered pointer".to_owned()),
                 source_error: false,
+                missing: false,
                 omitted_messages: None,
             }),
         })

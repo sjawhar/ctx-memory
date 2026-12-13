@@ -20,8 +20,9 @@ use support::fake_http::FakeHttp;
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
 const STREAMS: [&str; 2] = ["C0EXAMPLE01", "C0EXAMPLE02"];
-const ECHO_ENV_NAMES: [&str; 9] = [
+const ECHO_ENV_NAMES: [&str; 10] = [
     "ECHO_FAIL_STREAM",
+    "ECHO_RESOLVE",
     "ECHO_BAD_SCHEME",
     "ECHO_DUPLICATE_END",
     "ECHO_NO_END",

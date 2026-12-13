@@ -580,6 +580,140 @@ fn resolve_exits_one_for_an_unresolvable_pointer_and_zero_for_a_stored_one() -> 
     Ok(())
 }
 
+fn missing_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
+    let root = scratch(label)?;
+    let tree = tree(&root, "the first text")?;
+    sources(&root)?;
+    window(
+        &root,
+        "20261025T120000Z-0000",
+        "2026-10-25T12:00:00Z",
+        "the first text",
+    )?;
+    let records = root.join("data/windows/20261025T120000Z-0000/records.jsonl");
+    fs::write(
+        &records,
+        fs::read_to_string(&records)?.replace("C0EXAMPLE01/1", "C0EXAMPLE01/101"),
+    )?;
+    Ok((root, tree))
+}
+
+fn missing_resolve(root: &Path, tree: &Path, args: &[&str], empty: bool) -> Result<Output> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!("{}:{}", fixtures.display(), std::env::var("PATH")?);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctx"));
+    cmd.arg("--memory")
+        .arg(tree)
+        .args(args)
+        .env("CTX_STATE_DIR", root.join("state"))
+        .env_remove("CTX_DATA_DIR")
+        .env("PATH", path)
+        .env_remove("ECHO_RESOLVE");
+    if empty {
+        cmd.env("ECHO_RESOLVE", "empty");
+    }
+    cmd.output().context("running resolve")
+}
+
+#[test]
+fn resolve_exits_one_for_a_pointer_that_names_no_message() -> Result<()> {
+    let (root, tree) = missing_fixture("missing-message")?;
+    let missing = "echo:C0EXAMPLE01/999";
+    let stored = "echo:C0EXAMPLE01/101";
+    let one = missing_resolve(&root, &tree, &["--json", "resolve", missing], true)?;
+    let found = missing_resolve(&root, &tree, &["--json", "resolve", stored], true)?;
+    let both = missing_resolve(&root, &tree, &["--json", "resolve", missing, stored], true)?;
+    let one_data = data(&one)?;
+    let found_data = data(&found)?;
+    let both_data = data(&both)?;
+    remove_scratch(&root)?;
+    assert_eq!(one.status.code(), Some(1), "{one:?}");
+    assert_eq!(
+        one_data.pointer("/results/0/pointer"),
+        Some(&serde_json::json!(missing))
+    );
+    assert_eq!(
+        one_data.pointer("/results/0/error"),
+        Some(&serde_json::json!("not found"))
+    );
+    assert_eq!(
+        one_data.pointer("/results/0/records"),
+        Some(&serde_json::json!([]))
+    );
+    assert_eq!(found.status.code(), Some(0), "{found:?}");
+    assert_eq!(found_data.pointer("/results/0/error"), Some(&Value::Null));
+    assert_eq!(
+        found_data
+            .pointer("/results/0/records")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(both.status.code(), Some(1), "{both:?}");
+    assert_eq!(
+        both_data.pointer("/results/0"),
+        one_data.pointer("/results/0")
+    );
+    assert_eq!(
+        both_data.pointer("/results/1"),
+        found_data.pointer("/results/0")
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_text_form_prints_not_found_as_an_error() -> Result<()> {
+    let (root, tree) = missing_fixture("missing-text")?;
+    let output = missing_resolve(&root, &tree, &["resolve", "echo:C0EXAMPLE01/999"], true)?;
+    remove_scratch(&root)?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("  error: not found"));
+    Ok(())
+}
+
+#[test]
+fn resolve_of_a_thread_the_source_answers_empty_still_exits_zero() -> Result<()> {
+    let (root, tree) = missing_fixture("missing-thread")?;
+    let output = missing_resolve(
+        &root,
+        &tree,
+        &["--json", "resolve", "--thread", "echo:C0EXAMPLE01/999"],
+        true,
+    )?;
+    let result = data(&output)?;
+    remove_scratch(&root)?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(result.pointer("/results/0/error"), Some(&Value::Null));
+    assert_eq!(
+        result.pointer("/results/0/records"),
+        Some(&serde_json::json!([]))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_echo_fixture_without_the_empty_mode_still_answers_every_pointer() -> Result<()> {
+    let (root, tree) = missing_fixture("echo-normal")?;
+    let output = missing_resolve(
+        &root,
+        &tree,
+        &["--json", "resolve", "echo:C0EXAMPLE01/999"],
+        false,
+    )?;
+    let result = data(&output)?;
+    remove_scratch(&root)?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(result.pointer("/results/0/error"), Some(&Value::Null));
+    assert_eq!(
+        result
+            .pointer("/results/0/records")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    Ok(())
+}
+
 /// A message whose text would drive a terminal: it sets the window title (`OSC 0`, ended by
 /// `BEL`), clears the screen (`CSI 2J`), returns the carriage and backs over a character, and
 /// starts a sequence with the one-character C1 `CSI` (U+009B). Written with JSON escapes, as a
