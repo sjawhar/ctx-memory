@@ -2,11 +2,11 @@ mod support;
 
 use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use support::{fetch_window, fixture_clone, git, remote_of, remove_fixture, Server};
 
 #[test]
-fn the_write_smoke_passes_against_a_local_server() -> Result<()> {
+fn the_write_smoke_passes_against_a_server_that_refuses_orphans() -> Result<()> {
     let tree = fixture_clone("remote-smoke")?;
     fetch_window(&tree)?;
     let bare = remote_of(&tree)?;
@@ -45,17 +45,102 @@ fn the_write_smoke_passes_against_a_local_server() -> Result<()> {
         .env_remove("no_proxy")
         .output()?;
     let files = git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
-    let count = git(&bare, &["rev-list", "--count", &format!("{start}..main")])?;
+    let commits = git(&bare, &["rev-list", "--reverse", &format!("{start}..main")])?;
+    let paths: Result<Vec<Vec<String>>> = commits
+        .lines()
+        .map(|commit| {
+            git(&bare, &["show", "--format=", "--name-only", commit])
+                .map(|files| files.lines().map(str::to_owned).collect())
+        })
+        .collect();
     drop(server);
     remove_fixture(&tree)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
     assert!(stdout.contains("write round trip finished"), "{stdout}");
+    assert!(stdout.contains("refused smoke/remote-"), "{stdout}");
+    assert!(
+        stdout.contains("orphan — no page links to smoke/remote-"),
+        "{stdout}"
+    );
     assert!(
         !files.lines().any(|path| path.starts_with("smoke/")),
         "{files}"
     );
-    assert_eq!(count, "3");
+    let paths = paths?;
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    let first = paths.first().context("pair commit")?;
+    assert_eq!(first.len(), 2, "{first:?}");
+    let primary = first
+        .iter()
+        .find(|path| {
+            path.starts_with("smoke/remote-")
+                && std::path::Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext == "md")
+                && !path.ends_with("-pair.md")
+        })
+        .context("primary smoke record")?;
+    let stem = primary
+        .strip_suffix(".md")
+        .context("primary markdown suffix")?;
+    let pair = format!("{stem}-pair.md");
+    assert_eq!(first, &[pair.clone(), primary.clone()]);
+    assert_eq!(paths.get(1), Some(&vec![primary.clone()]));
+    assert_eq!(paths.get(2), Some(&vec![primary.clone()]));
+    assert_eq!(paths.get(3), Some(&vec![pair]));
+    Ok(())
+}
+#[test]
+fn the_write_smoke_fails_when_a_lone_put_lands_and_removes_it() -> anyhow::Result<()> {
+    let root = support::scratch("remote-smoke-cleanup")?;
+    let fake = root.join("ctx");
+    support::write_executable(
+        &fake,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$CALL_LOG"
+if [ "$1" = record ] && [ "$2" = show ] && [ "$SHOW_EXISTS" = no ]; then exit 1; fi
+if [ "$1" = record ] && [ "$2" = rm ] && [ "$FAIL_REMOVE" = yes ]; then exit 1; fi
+exit 0
+"#,
+    )?;
+    for (show_exists, fail_remove) in [("yes", "no"), ("no", "no"), ("yes", "yes")] {
+        let log = root.join(format!("calls-{show_exists}-{fail_remove}"));
+        let output = std::process::Command::new("scripts/remote-smoke.sh")
+            .arg("--write")
+            .env("CTX_BIN", &fake)
+            .env("CTX_SERVER", "https://example.run.app")
+            .env("CALL_LOG", &log)
+            .env("SHOW_EXISTS", show_exists)
+            .env("FAIL_REMOVE", fail_remove)
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        let calls = std::fs::read_to_string(&log)?;
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("was not refused as orphan"), "{stderr}");
+        let put = calls
+            .lines()
+            .position(|line| line.starts_with("record put smoke/remote-"))
+            .context("lone put")?;
+        let removal = calls.lines().position(|line| {
+            line.starts_with("record rm smoke/remote-") && line.ends_with("-lone.md")
+        });
+        if show_exists == "yes" {
+            assert!(removal.is_some_and(|position| position > put), "{calls}");
+            if fail_remove == "yes" {
+                assert!(
+                    stderr.contains("could not remove smoke/remote-"),
+                    "{stderr}"
+                );
+                assert!(!stderr.contains("removed smoke/remote-"), "{stderr}");
+            } else {
+                assert!(stderr.contains("removed smoke/remote-"), "{stderr}");
+            }
+        } else {
+            assert!(removal.is_none(), "{calls}");
+        }
+    }
+    support::remove_scratch(&root)?;
     Ok(())
 }

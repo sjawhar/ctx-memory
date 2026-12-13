@@ -199,7 +199,7 @@ Every request also names the caller's session, in an `X-Ctx-Session` header: `CT
 
 `/v1/command` is the read door: it runs the allowlisted read commands only, `record show` among them, and refuses any argv that writes, such as `delta --write`, which replaces the newest window's files, or `record put` and `record rm`. Records are written through `/v1/records/put`, `/v1/records/put-batch` and `/v1/records/delete`, the marker through `/v1/marker/advance`, and a page of the window after it through `/v1/marker/page`; each holds the write lease. A marker moved or a page recorded through the server names the signed-in caller and the session it names, and a window the caller names wrongly is answered by its id. No answer names the server's own directories: an error from any route, a finding, and what a command run through `/v1/command` prints show the clone as `<tree>`, the data directory as `<data>` and the state directory as `<state>` (`reading <data>/windows: No such file or directory`). The one exception is the record a `record show` that succeeds prints: it goes out as the tree holds it, because a cycle writes it back whole. The server's own log keeps the paths.
 
-`scripts/remote-smoke.sh` drives a running server through that surface, and with `--write` also writes one record, reads it back and removes it again.
+`scripts/remote-smoke.sh` drives a running server through that surface. With `--write`, it checks that an unlinked record is refused, then writes, rewrites, reads and removes a linked pair. Between the two removals one commit contains an orphan, so do not run `--write` during a sweep measurement window.
 
 ### Protocol versions
 
