@@ -9,20 +9,38 @@ finish() {
     trap - EXIT
     trap '' HUP INT TERM
     [ -z "$container" ] || timeout 5 docker rm -f "$container" >/dev/null 2>&1 || :
-    if [ -n "$stop_requested" ]; then
+    if [ -n "$stop_requested" ] && [ -n "$run_pid$tee_pid$parser_pid$monitor_pid" ]; then
         owner_pid=$$
-        (
-            sleep 5 &
-            timer=$!
-            trap 'kill -KILL "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0' TERM
-            wait "$timer" || exit 0
+        if mkfifo "$private/watchdog-ready"; then
+            (
+                timer=''
+                cancel=''
+                trap 'cancel=yes' TERM
+                sleep 5 &
+                timer=$!
+                trap 'kill -KILL "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0' TERM
+                [ -z "$cancel" ] || { kill -KILL "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0; }
+                printf 'ready\n' >"$private/watchdog-ready"
+                wait "$timer" || exit 0
+                for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
+                    [ -n "$pid" ] || continue
+                    children="$(cat "/proc/$owner_pid/task/$owner_pid/children" 2>/dev/null || :)"
+                    case " $children " in *" $pid "*) kill -KILL "$pid" 2>/dev/null || : ;; esac
+                done
+            ) &
+            watchdog_pid=$!
+            # shellcheck disable=SC2016
+            if ! timeout 5 sh -c 'read -r ready <"$1" && [ "$ready" = ready ]' sh "$private/watchdog-ready"; then
+                kill -KILL "$watchdog_pid" 2>/dev/null || :
+                wait "$watchdog_pid" 2>/dev/null || :
+                watchdog_pid=''
+            fi
+        fi
+        if [ -z "${watchdog_pid:-}" ]; then
             for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
-                [ -n "$pid" ] || continue
-                children="$(cat "/proc/$owner_pid/task/$owner_pid/children" 2>/dev/null || :)"
-                case " $children " in *" $pid "*) kill -KILL "$pid" 2>/dev/null || : ;; esac
+                [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || :
             done
-        ) &
-        watchdog_pid=$!
+        fi
     fi
     [ -z "$run_pid" ] || wait "$run_pid" 2>/dev/null || :
     [ -z "$tee_pid" ] || wait "$tee_pid" 2>/dev/null || :
