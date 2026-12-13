@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    printf 'usage: scripts/sweep-runs --repo OWNER/NAME --workflow FILE --branch BRANCH --from UTC --to UTC\n' >&2
+    exit 2
+}
+
+unknown() {
+    printf 'sweep-runs: UNKNOWN: %s\n' "$1"
+    exit 2
+}
+
+repo='' workflow='' branch='' from='' to=''
+while (($#)); do
+    (($# >= 2)) || usage
+    case $1 in
+        --repo) [[ -z $repo ]] || usage; repo=$2 ;;
+        --workflow) [[ -z $workflow ]] || usage; workflow=$2 ;;
+        --branch) [[ -z $branch ]] || usage; branch=$2 ;;
+        --from) [[ -z $from ]] || usage; from=$2 ;;
+        --to) [[ -z $to ]] || usage; to=$2 ;;
+        *) usage ;;
+    esac
+    shift 2
+done
+[[ $repo =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ && -n $workflow && $workflow != -* && -n $branch && $branch != -* ]] || usage
+utc='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+[[ $from =~ $utc && $to =~ $utc ]] || usage
+from_epoch=$(date -u -d "$from" +%s.%N 2>/dev/null) || usage
+to_epoch=$(date -u -d "$to" +%s.%N 2>/dev/null) || usage
+jq -en --argjson a "$from_epoch" --argjson b "$to_epoch" '$a < $b' >/dev/null || usage
+from_day=$(date -u -d "$from" +%F)
+to_day=$(date -u -d "$to" +%F)
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+if ! gh run list --repo "$repo" --workflow "$workflow" --branch "$branch" \
+    --created "$from_day..$to_day" --limit 1000 \
+    --json databaseId,createdAt,headSha,conclusion,status >"$work/list.json"; then
+    unknown 'the run list could not be read'
+fi
+if ! count=$(jq -er 'if type == "array" then length else error("not a list") end' "$work/list.json"); then
+    unknown 'the run list could not be read'
+fi
+((count < 1000)) || unknown 'the list may be cut at 1000 runs; narrow --from and --to'
+if ! jq -r --argjson from "$from_epoch" --argjson to "$to_epoch" '
+    def epoch: . as $t | (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) + (if $t | test("\\.[0-9]+Z$") then $t | capture("\\.(?<f>[0-9]+)Z$").f | "0." + . | tonumber else 0 end);
+    [ .[] | [.databaseId, .createdAt, .headSha, (.conclusion // "" | if . == "" then "-" else . end), .status]
+      | if (.[0] | type) == "number" and (.[1] | type) == "string" and (.[2] | type) == "string" and (.[3] | type) == "string" and (.[4] | type) == "string" then . else error("invalid run") end
+      | . + [(.[1] | epoch)] ]
+    | .[] | select(.[5] >= $from and .[5] < $to) | .[:5] | @tsv' "$work/list.json" >"$work/runs"; then
+    unknown 'the run list could not be parsed'
+fi
+
+runs=0 passed=0 red_orphans=0 red_other=0 red_no_sweep=0 not_run=0 not_finished=0 unread=0
+while IFS=$'\t' read -r id created sha conclusion status; do
+    [[ -n $id ]] || continue
+    ((runs+=1))
+    if [[ $status != completed ]]; then
+        ((not_finished+=1))
+    elif [[ $conclusion == success ]]; then
+        ((passed+=1))
+    elif [[ $conclusion == cancelled || $conclusion == skipped ]]; then
+        ((not_run+=1))
+    elif [[ $conclusion == failure ]]; then
+        if ! gh run view "$id" --repo "$repo" --log-failed >"$work/log"; then
+            ((unread+=1))
+            printf 'run %s %s %.8s unread\n' "$id" "$created" "$sha"
+            continue
+        fi
+        sed -E $'s/\033\\[[0-9;]*[[:alpha:]]//g; s/^[^\t]*\t[^\t]*\t[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]* //' "$work/log" >"$work/clean"
+        orphan_count='' paths='' other=0 in_orphans=0
+        while IFS= read -r line; do
+            if [[ $line =~ ^ORPHANS\ —\ no\ document\ links\ here\ \(([0-9]+)\)$ ]]; then
+                orphan_count=${BASH_REMATCH[1]}
+                in_orphans=1
+            elif ((in_orphans)) && [[ $line == '  '* ]]; then
+                path=${line#  }
+                if [[ -n $paths ]]; then paths+=", "; fi
+                paths+=$path
+            else
+                in_orphans=0
+                case $line in
+                    'GAPS — links with no file ('*| 'AMBIGUOUS — links with multiple files ('*| 'STALE — open past its date ('*| 'UNDATED — open with no revisit_by/due date ('*| 'UNTIERED — no authority tier ('*| 'UNQUOTED — no verbatim quote ('*| 'NEGATIVES — direct source not identified ('*| 'RULES — '*| 'SCHEMAS — records that do not match their type ('*| 'FRONTMATTER — records whose frontmatter does not parse ('*) other=1 ;;
+                esac
+            fi
+        done <"$work/clean"
+        if [[ -n $orphan_count ]]; then
+            ((red_orphans+=1))
+            printf 'run %s %s %.8s red-orphans %s: %s\n' "$id" "$created" "$sha" "$orphan_count" "$paths"
+        elif ((other)); then
+            ((red_other+=1))
+            printf 'run %s %s %.8s red-other\n' "$id" "$created" "$sha"
+        else
+            ((red_no_sweep+=1))
+            printf 'run %s %s %.8s red-no-sweep\n' "$id" "$created" "$sha"
+        fi
+    else
+        ((unread+=1))
+        printf 'run %s %s %.8s unread\n' "$id" "$created" "$sha"
+    fi
+done <"$work/runs"
+((runs > 0)) || unknown 'no run in the window'
+printf 'sweep-runs: runs %s, passed %s, red-orphans %s, red-other %s, red-no-sweep %s, not-run %s, not-finished %s, unread %s\n' \
+    "$runs" "$passed" "$red_orphans" "$red_other" "$red_no_sweep" "$not_run" "$not_finished" "$unread"
+((unread == 0)) || unknown "$unread logs could not be read"
+((red_orphans + red_other == 0)) || exit 1
