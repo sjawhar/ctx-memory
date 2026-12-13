@@ -239,10 +239,20 @@ fn a_delete_that_leaves_a_record_unlinked_lands_and_the_sweep_reports_it() -> Re
     )?;
     let swept = server.command(&["--json", "sweep"])?;
     let result: Value = serde_json::from_str(swept.text("stdout")?)?;
+    let next_index = "---\ntype: index\n---\n# Index\n\n[[decisions/next]]\n";
+    let next = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch(&[
+            ("index.md", next_index),
+            ("decisions/next.md", &good_record()),
+        ]),
+    )?;
     drop(server);
     remove_fixture(&tree)?;
     assert_eq!(initial.status, 200, "{}", initial.body);
     assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(next.status, 200, "{}", next.body);
     assert!(
         result
             .pointer("/data/orphans")
@@ -301,10 +311,21 @@ fn a_put_rebased_onto_a_main_with_an_orphan_of_its_own_lands() -> Result<()> {
         BATCH,
         &batch(&[("decisions/child.md", &good_record()), ("index.md", page)]),
     )?;
+    let next_index =
+        "---\ntype: index\n---\n# Index\n\n[[decisions/child]]\n[[decisions/followup]]\n";
+    let next = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch(&[
+            ("index.md", next_index),
+            ("decisions/followup.md", &good_record()),
+        ]),
+    )?;
     let files = git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
     drop(server);
     remove_fixture(&tree)?;
     assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(next.status, 200, "{}", next.body);
     assert!(
         files.lines().any(|path| path == "decisions/merged.md"),
         "{files}"
@@ -351,6 +372,47 @@ fn a_put_rebased_onto_a_main_that_took_its_link_out_is_refused() -> Result<()> {
     assert_eq!(head, incoming);
     Ok(())
 }
+
+#[test]
+fn a_linked_existing_orphan_cannot_be_unlinked_again() -> Result<()> {
+    let tree = fixture_clone("orphan-link-then-drop")?;
+    fetch_window(&tree)?;
+    std::fs::create_dir_all(tree.join("decisions"))?;
+    std::fs::write(tree.join("decisions/stray.md"), good_record())?;
+    git(&tree, &["add", "decisions/stray.md"])?;
+    commit(&tree, "seed an unlinked record")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
+    let bare = remote_of(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let linked = "---\ntype: index\n---\n# Index\n\n[[decisions/stray]]\n";
+    let initial = server.post_as(
+        "ada@example.com",
+        PUT,
+        &put_body("index.md", linked, "link"),
+    )?;
+    let before = git(&bare, &["rev-parse", "main"])?;
+    let unlinked = "---\ntype: index\n---\n# Index\n";
+    let answer = server.post_as(
+        "ada@example.com",
+        PUT,
+        &put_body("index.md", unlinked, "unlink"),
+    )?;
+    let after = git(&bare, &["rev-parse", "main"])?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(initial.status, 200, "{}", initial.body);
+    assert_eq!(answer.status, 422, "{}", answer.body);
+    assert_eq!(finding_kinds(&answer), vec!["orphan"]);
+    let finding = answer
+        .field("findings")?
+        .as_array()
+        .and_then(|items| items.first())
+        .context("orphan finding")?;
+    assert_eq!(finding.get("path"), Some(&json!("decisions/stray.md")));
+    assert_eq!(before, after);
+    Ok(())
+}
+
 struct Case {
     name: &'static str,
     seed: Vec<(&'static str, String)>,

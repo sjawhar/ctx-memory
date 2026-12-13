@@ -260,15 +260,14 @@ pub fn fixture_tree(label: &str) -> Result<FixtureTree> {
     Ok(tree)
 }
 
-/// Tests that put new records alone need a page linking those paths before the put. Tests of
-/// linking use paths not listed here.
+/// These links let tests whose subject is not orphan admission put records independently.
+/// Tests of orphan admission use paths outside this list.
 pub const SEED_LINKS: &[&str] = &[
     "decisions/same.md",
     "decisions/a.md",
     "decisions/signed.md",
     "decisions/folder.md/inner.md",
     "decisions/tracked.md",
-    "decisions/gap.md",
     " decisions/g.md",
     "\u{2003}decisions/g.md",
     "decisions/batch-parent.md",
@@ -289,14 +288,11 @@ pub const SEED_LINKS: &[&str] = &[
     "decisions/cadence-two.md",
     "decisions/cadence-three.md",
     "decisions/left.md",
-    "decisions/anonymous.md",
     "decisions/stored.md",
     "decisions/unpushed.md",
     "decisions/stale.md",
-    "decisions/zeppelin.md",
     "decisions/one.md",
     "decisions/two.md",
-    "decisions/three.md",
     "decisions/patience.md",
     "decisions/retried.md",
     "decisions/deferred.md",
@@ -311,7 +307,6 @@ pub const SEED_LINKS: &[&str] = &[
     "decisions/contested.md",
     "decisions/other.md",
     "decisions/slow.md",
-    "decisions/quote.md",
     "decisions/web.md",
     "decisions/absence.md",
     "decisions/broken.md",
@@ -510,7 +505,9 @@ pub fn fetch_window(tree: &Path) -> Result<String> {
 }
 
 pub fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_ctx"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ctx"));
+    command.env("TOKIO_WORKER_THREADS", "4");
+    command
 }
 
 /// What one local `ctx` run produced.

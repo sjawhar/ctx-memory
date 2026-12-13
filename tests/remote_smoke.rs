@@ -101,7 +101,7 @@ fn the_write_smoke_fails_when_a_lone_put_lands_and_removes_it() -> anyhow::Resul
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$CALL_LOG"
 if [ "$1" = record ] && [ "$2" = show ] && [ "$SHOW_EXISTS" = no ]; then exit 1; fi
-if [ "$1" = record ] && [ "$2" = rm ] && [ "$FAIL_REMOVE" = yes ]; then exit 1; fi
+if [ "$1" = record ] && [ "$2" = rm ] && [ "$FAIL_REMOVE" = yes ]; then exit 3; fi
 exit 0
 "#,
     )?;
@@ -138,7 +138,12 @@ exit 0
                 assert!(stderr.contains("removed smoke/remote-"), "{stderr}");
             }
         } else {
-            assert!(removal.is_none(), "{calls}");
+            assert!(
+                !calls
+                    .lines()
+                    .any(|line| line == "record rm" || line.starts_with("record rm ")),
+                "{calls}"
+            );
         }
     }
     support::remove_scratch(&root)?;

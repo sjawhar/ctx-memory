@@ -489,7 +489,6 @@ fn attempt(
     // lost, or was "unknown" — has nothing to commit: its records are already published, in
     // the commit the clone is on.
     if repo.uncommitted()?.is_empty() {
-        remember_orphans(&shared.orphan_cache, before, candidate_orphans);
         *tree = candidate;
         return Ok(Applied::Committed(Committed {
             commit: before.to_owned(),
@@ -580,8 +579,8 @@ fn attempt(
             return Ok(Applied::Conflict(why));
         }
     }
-    // The candidate is the published commit's tree: the write changed only the files it names,
-    // and the clone held nothing else the remote lacks.
+    // The candidate is the published commit's tree, including ctx.toml. Its orphan set matches
+    // a disk load while the ignore rules outside that commit remain unchanged.
     remember_orphans(&shared.orphan_cache, &commit, candidate_orphans);
     *tree = candidate;
     Ok(Applied::Committed(Committed {
