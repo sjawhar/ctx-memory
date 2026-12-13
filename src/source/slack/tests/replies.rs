@@ -320,9 +320,9 @@ impl Draw {
 }
 
 /// One generated thread: its parent's time and its replies' times, oldest first.
-struct Generated {
-    parent: DateTime<Utc>,
-    replies: Vec<DateTime<Utc>>,
+pub(super) struct Generated {
+    pub(super) parent: DateTime<Utc>,
+    pub(super) replies: Vec<DateTime<Utc>>,
 }
 
 /// Writes into `api` a channel of up to 25 threads posted from a minute to 45 days before
@@ -620,7 +620,11 @@ fn reached_from_the_cursor(
 
 /// Slack as a read at `seen` shows the generated `threads`: each thread posted by then, with
 /// only the replies posted by then, and `latest_reply` the newest of those.
-fn slack_as_of(threads: &[Generated], seen: DateTime<Utc>, page: PageSize) -> FakeSlackApi {
+pub(super) fn slack_as_of(
+    threads: &[Generated],
+    seen: DateTime<Utc>,
+    page: PageSize,
+) -> FakeSlackApi {
     let mut api = FakeSlackApi {
         history_page: page,
         ..FakeSlackApi::default()

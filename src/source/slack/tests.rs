@@ -7,6 +7,7 @@ mod fetch;
 mod fixtures;
 mod hold;
 mod horizons;
+mod pagination;
 mod rate_limits;
 mod records;
 mod replies;
