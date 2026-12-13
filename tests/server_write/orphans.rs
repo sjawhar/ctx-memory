@@ -533,6 +533,113 @@ fn a_repair_rebased_onto_unreadable_main_lands_and_the_next_put_lands() -> Resul
 }
 
 #[test]
+fn a_refused_rebased_repair_keeps_the_unreadable_base_and_answers_422() -> Result<()> {
+    let tree = fixture_clone("unreadable-rebase-refused")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let root = tree.parent().context("fixture root")?;
+    let other = root.join("outside-repair");
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            bare.to_str().context("bare path")?,
+            "outside-repair",
+        ],
+    )?;
+    std::fs::create_dir_all(other.join("decisions"))?;
+    std::fs::create_dir_all(other.join("projects"))?;
+    std::fs::write(other.join("decisions/bad.md"), [0xff, 0xfe])?;
+    std::fs::write(
+        other.join("projects/plan.md"),
+        page("[[decisions/planned]]"),
+    )?;
+    git(&other, &["add", "."])?;
+    commit(&other, "seed an unreadable base")?;
+    git(&other, &["push", "--quiet", "origin", "main"])?;
+    merge_during_the_push(&tree, "projects/plan.md", &page(""))?;
+    let record = good_record();
+    let answer = server.post_as(
+        "ada@example.com",
+        BATCH,
+        &batch(&[
+            ("decisions/bad.md", &record),
+            ("decisions/planned.md", &record),
+        ]),
+    )?;
+    let restored = std::fs::read(tree.join("decisions/bad.md"))?;
+    let planned_exists = tree.join("decisions/planned.md").exists();
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(answer.status, 422, "{}", answer.body);
+    assert_eq!(finding_kinds(&answer), vec!["orphan"]);
+    let findings = answer.field("findings")?.as_array().context("findings")?;
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.get("path") == Some(&json!("decisions/planned.md"))),
+        "{findings:?}"
+    );
+    assert_eq!(restored, [0xff, 0xfe]);
+    assert!(!planned_exists, "the refused record remained on disk");
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_base_is_logged_once_with_its_tree_path_hidden() -> Result<()> {
+    let tree = fixture_clone("unreadable-base-log")?;
+    fetch_window(&tree)?;
+    let bare = remote_of(&tree)?;
+    let root = tree.parent().context("fixture root")?;
+    let log_path = root.join("server-stderr");
+    let server = Server::start_with_stderr(
+        &tree,
+        &["--pull-interval", "3600"],
+        std::fs::File::create(&log_path)?,
+    )?;
+    let other = root.join("outside-repair");
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            bare.to_str().context("bare path")?,
+            "outside-repair",
+        ],
+    )?;
+    std::fs::create_dir_all(other.join("decisions"))?;
+    std::fs::write(other.join("decisions/bad.md"), [0xff, 0xfe])?;
+    git(&other, &["add", "decisions/bad.md"])?;
+    commit(&other, "add unreadable record")?;
+    git(&other, &["push", "--quiet", "origin", "main"])?;
+    let answer = server.post_as(
+        "ada@example.com",
+        PUT,
+        &put_body("decisions/bad.md", &good_record(), "repair"),
+    )?;
+    drop(server);
+    let log = std::fs::read_to_string(log_path)?;
+    let tree_path = tree.to_string_lossy().into_owned();
+    remove_fixture(&tree)?;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("orphan base could not load: "))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    let line = lines.first().context("missing base-load log")?;
+    assert!(line.contains("<tree>/decisions/bad.md"), "{line}");
+    assert!(
+        line.contains("stream did not contain valid UTF-8"),
+        "{line}"
+    );
+    assert!(!line.contains(&tree_path), "{line}");
+    Ok(())
+}
+
+#[test]
 fn an_old_folder_note_collision_without_added_paths_uses_the_unwritten_detail() -> Result<()> {
     let tree = fixture_clone("old-folder-collision")?;
     fetch_window(&tree)?;

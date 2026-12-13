@@ -467,8 +467,14 @@ fn attempt(
         *tree = Context::open(root)?;
         return Ok(Applied::Stale(stale));
     }
+    let report_base_error = |error: &anyhow::Error| {
+        eprintln!(
+            "orphan base could not load: {}",
+            one_line(&shared.hide_paths(&format!("{error:#}")))
+        );
+    };
     let orphaned_before = if matches!(change, Change::Put(_)) {
-        cached_orphans(&shared.orphan_cache, root, before)?
+        cached_orphans(&shared.orphan_cache, root, before, &report_base_error)?
     } else {
         None
     };
@@ -555,7 +561,14 @@ fn attempt(
         let rebased = repo.head()?;
         let on_upstream = if matches!(change, Change::Put(_)) {
             let base = repo.run(&["rev-parse", &upstream])?;
-            cached_orphans_at(&shared.orphan_cache, repo, root, &base, &rebased)?
+            cached_orphans_at(
+                &shared.orphan_cache,
+                repo,
+                root,
+                &base,
+                &rebased,
+                &report_base_error,
+            )?
         } else {
             None
         };
@@ -615,6 +628,7 @@ fn cached_orphans(
     cache: &OrphanCache,
     root: &Path,
     commit: &str,
+    report_error: &impl Fn(&anyhow::Error),
 ) -> Result<Option<Arc<HashSet<String>>>> {
     let mut cached = unpoisoned(cache);
     if let Some((key, orphans)) = cached.as_ref() {
@@ -622,8 +636,12 @@ fn cached_orphans(
             return Ok(Some(Arc::clone(orphans)));
         }
     }
-    let Ok(context) = Context::open(root) else {
-        return Ok(None);
+    let context = match Context::open(root) {
+        Ok(context) => context,
+        Err(error) => {
+            report_error(&error);
+            return Ok(None);
+        }
     };
     let orphans = Arc::new(orphan_set(&context.tree)?);
     #[cfg(test)]
@@ -653,6 +671,7 @@ fn cached_orphans_at(
     root: &Path,
     base: &str,
     back_to: &str,
+    report_error: &impl Fn(&anyhow::Error),
 ) -> Result<Option<Arc<HashSet<String>>>, ApplyError> {
     if let Some(orphans) = unpoisoned(cache)
         .as_ref()
@@ -661,7 +680,7 @@ fn cached_orphans_at(
         return Ok(Some(orphans));
     }
     repo.reset_to(base)?;
-    let result = cached_orphans(cache, root, base);
+    let result = cached_orphans(cache, root, base, report_error);
     repo.reset_to(back_to)?;
     Ok(result?)
 }
@@ -808,10 +827,12 @@ mod tests {
         std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
         std::fs::write(root.join("orphan.md"), "# Orphan\n")?;
         let cache = Mutex::new(None);
-        let initial = cached_orphans(&cache, &root, "first")?.context("initial base")?;
+        let ignore_error = |_: &anyhow::Error| {};
+        let initial =
+            cached_orphans(&cache, &root, "first", &ignore_error)?.context("initial base")?;
         std::fs::remove_dir_all(&root)?;
-        let same = cached_orphans(&cache, &root, "first")?.context("cached base")?;
-        let changed = cached_orphans(&cache, &root, "second")?;
+        let same = cached_orphans(&cache, &root, "first", &ignore_error)?.context("cached base")?;
+        let changed = cached_orphans(&cache, &root, "second", &ignore_error)?;
 
         assert!(initial.contains("orphan.md"));
         assert!(std::sync::Arc::ptr_eq(&initial, &same));
@@ -941,15 +962,18 @@ mod tests {
         let records = crate::context::Context::open(root)?.tree.docs.len();
         assert!(records > 0, "the timing tree loaded no records");
         let cache = Mutex::new(None);
+        let ignore_error = |_: &anyhow::Error| {};
         let mut cold = Vec::new();
         let mut warm = Vec::new();
         for iteration in 0..5 {
             let commit = format!("commit-{iteration}");
             let start = std::time::Instant::now();
-            let loaded = cached_orphans(&cache, root, &commit)?.context("cold base")?;
+            let loaded =
+                cached_orphans(&cache, root, &commit, &ignore_error)?.context("cold base")?;
             cold.push(start.elapsed());
             let start = std::time::Instant::now();
-            let reused = cached_orphans(&cache, root, &commit)?.context("warm base")?;
+            let reused =
+                cached_orphans(&cache, root, &commit, &ignore_error)?.context("warm base")?;
             warm.push(start.elapsed());
             assert!(std::sync::Arc::ptr_eq(&loaded, &reused));
         }
