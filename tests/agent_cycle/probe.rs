@@ -1702,6 +1702,16 @@ fn interruption_during_fifo_startup_does_not_wait_for_a_missing_reader() -> Resu
     std::fs::create_dir_all(&scripts)?;
     write_executable(&bin.join("docker"), "#!/bin/sh\nexit 0\n")?;
     let original = std::fs::read_to_string(repo().join("scripts/replay-probe"))?;
+    let watchdog_anchor = "            timer=$!\n";
+    ensure!(
+        original.matches(watchdog_anchor).count() == 1,
+        "watchdog timer anchor"
+    );
+    let original = original.replacen(
+        watchdog_anchor,
+        "            timer=$!\n            sleep 1\n",
+        1,
+    );
     let anchor = "run_pid=$!\n";
     ensure!(
         original.matches(anchor).count() == 1,
