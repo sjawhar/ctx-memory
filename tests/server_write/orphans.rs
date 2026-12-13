@@ -1,5 +1,3 @@
-//! Orphan-adding puts are refused without changing the remote.
-
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 

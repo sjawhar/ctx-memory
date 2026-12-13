@@ -1,6 +1,4 @@
 #!/bin/sh
-# Drives a running ctx server through the surface an agent uses: protocol, health and reads.
-# With --write it proves an orphan is refused, then writes, rewrites and removes a linked pair.
 #
 # Usage:
 #   CTX_SERVER='http://ctx-memory.<tailnet>.ts.net' scripts/remote-smoke.sh [--write] [query]

@@ -260,8 +260,6 @@ pub fn fixture_tree(label: &str) -> Result<FixtureTree> {
     Ok(tree)
 }
 
-/// These links let tests whose subject is not orphan admission put records independently.
-/// Tests of orphan admission use paths outside this list.
 pub const SEED_LINKS: &[&str] = &[
     "decisions/same.md",
     "decisions/a.md",
