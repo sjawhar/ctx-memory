@@ -1168,14 +1168,14 @@ fn trial_five_sibling_thread_contains_twenty_linked_records() -> Result<()> {
     Ok(())
 }
 
-fn monitor_probe(limit: &str, events: &str) -> Result<(Output, String)> {
+fn monitor_probe(limit: &str, events: &str, wait_for_stop: bool) -> Result<(Output, String)> {
     let rig = Rig::new()?;
     let bin = rig.root.join("bin");
     std::fs::create_dir_all(&bin)?;
     write_executable(
         &bin.join("docker"),
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/calls\"\ncase \"$1\" in run) printf '%s\\n' '{events}'; sleep 1; printf 'run-finished\\n' >> \"$TEST_ROOT/calls\";; esac\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/calls\"\ncase \"$1\" in\n  run) printf '%s\\n' '{events}'; if [ \"$TEST_WAIT_FOR_STOP\" = yes ]; then timeout 15 sh -c 'while [ ! -e \"$1\" ]; do sleep 0.02; done' sh \"$TEST_ROOT/stopped\" || exit 9; fi; printf 'run-finished\\n' >> \"$TEST_ROOT/calls\" ;;\n  stop) : > \"$TEST_ROOT/stopped\" ;;\nesac\n"
         ),
     )?;
     let out = Command::new("sh")
@@ -1194,6 +1194,10 @@ fn monitor_probe(limit: &str, events: &str) -> Result<(Output, String)> {
         )
         .env("TMPDIR", &rig.root)
         .env("TEST_ROOT", &rig.root)
+        .env(
+            "TEST_WAIT_FOR_STOP",
+            if wait_for_stop { "yes" } else { "no" },
+        )
         .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
         .env("ANTHROPIC_API_KEY", "not-a-key")
         .output()?;
@@ -1203,7 +1207,7 @@ fn monitor_probe(limit: &str, events: &str) -> Result<(Output, String)> {
 
 #[test]
 fn the_monitor_stops_above_the_limit() -> Result<()> {
-    let (out, calls) = monitor_probe("60", "{\"type\":\"message_end\",\"cost\":20}\n{\"type\":\"message_end\",\"cost\":40}\n{\"type\":\"message_end\",\"cost\":0.01}")?;
+    let (out, calls) = monitor_probe("60", "{\"type\":\"message_end\",\"cost\":20}\n{\"type\":\"message_end\",\"cost\":40}\n{\"type\":\"message_end\",\"cost\":0.01}", true)?;
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains("observed_cost=60.010000"), "{log}");
@@ -1229,6 +1233,7 @@ fn the_monitor_does_not_stop_at_the_limit() -> Result<()> {
     let (out, calls) = monitor_probe(
         "60",
         "{\"type\":\"message_end\",\"cost\":20}\n{\"type\":\"message_end\",\"cost\":40}",
+        false,
     )?;
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).ends_with(
@@ -1247,13 +1252,13 @@ fn the_monitor_does_not_stop_at_the_limit() -> Result<()> {
 #[test]
 fn the_monitor_refuses_a_bad_limit() -> Result<()> {
     for limit in ["0", "x"] {
-        let (out, _) = monitor_probe(limit, "")?;
+        let (out, _) = monitor_probe(limit, "", false)?;
         assert_eq!(out.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&out.stderr).contains(&format!(
             "replay-probe: --max-cost must be a positive number of dollars: '{limit}'"
         )));
     }
-    let (out, _) = monitor_probe("60", "")?;
+    let (out, _) = monitor_probe("60", "", false)?;
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("stopped=no"));
     Ok(())
@@ -1507,7 +1512,7 @@ fn run_claims_cost_probe(cost: &str) -> Result<(Output, String, String)> {
     write_executable(
         &bin.join("omp"),
         &format!(
-            "{}\nsleep 1\n",
+            "{}\nif [ \"$TEST_WAIT_FOR_STOP\" = yes ]; then timeout 15 sh -c 'while [ ! -e \"$1\" ]; do sleep 0.02; done' sh \"$TEST_ROOT/claims-stopped\" || exit 9; fi\n",
             FAKE_CLAIMS_MODEL.replace("total\":0.25", &format!("total\":{cost}"))
         ),
     )?;
@@ -1517,7 +1522,7 @@ fn run_claims_cost_probe(cost: &str) -> Result<(Output, String, String)> {
 printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
 case "$1" in
   run) printf '%s\n' "$$" > "$TEST_ROOT/docker-run-pid"; exec sh "$TEST_REPO/probes/replay/claims.sh" "$TEST_ROOT/out" "$TEST_REPO/probes/replay/expect.txt" "$TEST_ROOT/data" ;;
-  stop) if kill -0 "$(cat "$TEST_ROOT/docker-run-pid")" 2>/dev/null; then printf 'stop-live\n' >> "$TEST_ROOT/docker-calls"; kill -TERM "$(cat "$TEST_ROOT/docker-run-pid")"; fi ;;
+  stop) if kill -0 "$(cat "$TEST_ROOT/docker-run-pid")" 2>/dev/null; then printf 'stop-live\n' >> "$TEST_ROOT/docker-calls"; kill -TERM "$(cat "$TEST_ROOT/docker-run-pid")"; : > "$TEST_ROOT/claims-stopped"; fi ;;
 esac
 "#,
     )?;
@@ -1538,6 +1543,10 @@ esac
         .env("TMPDIR", &rig.root)
         .env("TEST_ROOT", &rig.root)
         .env("TEST_REPO", repo())
+        .env(
+            "TEST_WAIT_FOR_STOP",
+            if cost == "61" { "yes" } else { "no" },
+        )
         .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
         .env("ANTHROPIC_API_KEY", "not-a-key")
         .env_remove("CTX_SERVER")
@@ -1660,8 +1669,8 @@ fn the_monitor_reports_observed_cost_when_interrupted() -> Result<()> {
         &bin.join("docker"),
         r#"#!/bin/sh
 case "$1" in
-  run) printf '%s\n' "$$" > "$TEST_ROOT/run-pid"; printf '%s\n' '{"type":"message_end","cost":20}'; exec sleep 3 ;;
-  rm) if [ -f "$TEST_ROOT/run-pid" ]; then kill -TERM "$(cat "$TEST_ROOT/run-pid")" 2>/dev/null || :; fi ;;
+  run) printf '%s\n' "$$" > "$TEST_ROOT/run-pid"; printf '%s\n' '{"type":"message_end","cost":20}'; exec timeout 15 sh -c 'while [ ! -e "$1" ]; do sleep 0.02; done' sh "$TEST_ROOT/interrupted" ;;
+  rm) : > "$TEST_ROOT/interrupted"; if [ -f "$TEST_ROOT/run-pid" ]; then kill -TERM "$(cat "$TEST_ROOT/run-pid")" 2>/dev/null || :; fi ;;
 esac
 "#,
     )?;
