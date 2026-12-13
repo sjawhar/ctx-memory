@@ -131,7 +131,7 @@ fn fetch_at(
     Ok(fetch_once(root, threads, None, cursor, end, end)?.records)
 }
 
-pub(super) fn pointer_at(timestamp: DateTime<Utc>) -> String {
+fn pointer_at(timestamp: DateTime<Utc>) -> String {
     format!("slack:{CHANNEL}/{}", slack_ts(timestamp))
 }
 
@@ -139,10 +139,20 @@ pub(super) fn record_at(timestamp: DateTime<Utc>, context: bool) -> (String, boo
     (pointer_at(timestamp), context)
 }
 
+fn posted_at(pointer: &str) -> Result<DateTime<Utc>> {
+    slack_timestamp(
+        pointer
+            .rsplit('/')
+            .next()
+            .context("a Slack pointer names its message")?,
+    )
+}
+
 /// Asserts that `held` stores every record `no_hold` stores: each message or reply as an
 /// ordinary record, and each parent as context or, when posted after the initial `cursor`, as an
-/// ordinary record. Neither chain may store a message or reply twice, and each must store the
-/// ordinary message at `normal`.
+/// ordinary record. Every ordinary record in either chain is posted after `cursor`. Neither
+/// chain may store a message or reply twice, and each must store the ordinary message at
+/// `normal`.
 pub(super) fn assert_held_keeps(
     no_hold: &[(String, bool)],
     held: &[(String, bool)],
@@ -154,6 +164,10 @@ pub(super) fn assert_held_keeps(
         let mut counts = BTreeMap::new();
         for (pointer, context) in chain {
             if !context {
+                assert!(
+                    posted_at(pointer)? > cursor,
+                    "{name} stores {pointer}, posted by the cursor, as an ordinary record",
+                );
                 *counts.entry(pointer.as_str()).or_insert(0_usize) += 1;
             }
         }
@@ -167,11 +181,7 @@ pub(super) fn assert_held_keeps(
         );
     }
     for (pointer, context) in no_hold {
-        let timestamp = pointer
-            .rsplit('/')
-            .next()
-            .context("a Slack pointer names its message")?;
-        let kept = if *context && slack_timestamp(timestamp)? > cursor {
+        let kept = if *context && posted_at(pointer)? > cursor {
             held.iter().any(|(kept, _)| kept == pointer)
         } else {
             held.contains(&(pointer.clone(), *context))
@@ -339,31 +349,8 @@ fn fetch_chain_at(
     Ok(found)
 }
 
-fn compare_hold_inclusion(
-    c: DateTime<Utc>,
-    threads: &[Generated],
-    index: &ThreadIndex,
-) -> Result<()> {
-    let no_hold = fetch_chain_at(
-        c,
-        threads,
-        index,
-        &[c + Duration::minutes(15), c + Duration::minutes(30)],
-    )?;
-    let held = fetch_chain_at(
-        c,
-        threads,
-        index,
-        &[
-            c + Duration::days(4),
-            c + Duration::days(4) + Duration::minutes(15),
-        ],
-    )?;
-    assert_held_keeps(&no_hold, &held, c, c + Duration::minutes(2))
-}
-
 /// P has no reply after the cursor, but the first no-hold fetch indexes it at row 999. The
-/// second no-hold fetch then counts P and reaches Q, so the held fetch must count P when its own
+/// second no-hold fetch counts P and reaches Q, so the held fetch must count P when its own
 /// read-back reaches it, not only parents with a reply after the cursor.
 #[test]
 fn a_paginated_hold_keeps_records_after_an_inactive_parent_enters_the_index() -> Result<()> {
@@ -376,7 +363,85 @@ fn a_paginated_hold_keeps_records_after_an_inactive_parent_enters_the_index() ->
     let threads = rows_below_first_reply_horizon(c, normal, 3_000, &answered_rows);
     let oldest = e - Duration::seconds(3_000);
     let index = index_following(&[(oldest, latest)])?;
-    compare_hold_inclusion(c, &threads, &index)
+    let mut no_hold = fetch_chain_at(
+        c,
+        &threads,
+        &index,
+        &[c + Duration::minutes(15), c + Duration::minutes(30)],
+    )?;
+    let held = fetch_chain_at(
+        c,
+        &threads,
+        &index,
+        &[
+            c + Duration::days(4),
+            c + Duration::days(4) + Duration::minutes(15),
+        ],
+    )?;
+    let mut expected = vec![
+        record_at(normal, false),
+        record_at(e - Duration::seconds(1_500), true),
+        record_at(q_reply, false),
+    ];
+    no_hold.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(no_hold, expected, "the no-hold baseline must be complete");
+    assert_held_keeps(&no_hold, &held, c, normal)
+}
+
+/// Only B is followed. A at row 999 is answered at C+10m, so the hold counts it and reads on to
+/// Q′ and Q″ just below, whose first replies came at C+5m and C+20m. No read-back over B alone
+/// reaches them, but the no-hold fetches store both replies once A is in their index.
+#[test]
+fn a_hold_keeps_a_reply_found_beside_a_counted_parent() -> Result<()> {
+    let c = at("2026-10-01T00:00:00Z")?;
+    let e = c - Duration::hours(48);
+    let latest = c - Duration::days(1);
+    let a_reply = c + Duration::minutes(10);
+    let first_reply = c + Duration::minutes(5);
+    let second_reply = c + Duration::minutes(20);
+    let answered_rows = [
+        (999, a_reply),
+        (1_000, first_reply),
+        (1_001, second_reply),
+        (2_000, latest),
+    ];
+    let normal = c + Duration::minutes(2);
+    let threads = rows_below_first_reply_horizon(c, normal, 2_000, &answered_rows);
+    let index = index_following(&[(e - Duration::seconds(2_000), latest)])?;
+    let mut no_hold = fetch_chain_at(
+        c,
+        &threads,
+        &index,
+        &[c + Duration::minutes(15), c + Duration::minutes(30)],
+    )?;
+    let mut held = fetch_chain_at(
+        c,
+        &threads,
+        &index,
+        &[
+            c + Duration::days(4),
+            c + Duration::days(4) + Duration::minutes(15),
+        ],
+    )?;
+    let mut expected = vec![
+        record_at(normal, false),
+        record_at(e - Duration::seconds(999), true),
+        record_at(a_reply, false),
+        record_at(e - Duration::seconds(1_000), true),
+        record_at(first_reply, false),
+        record_at(e - Duration::seconds(1_001), true),
+        record_at(second_reply, false),
+    ];
+    no_hold.sort_unstable();
+    held.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(no_hold, expected, "the no-hold baseline must be complete");
+    assert_eq!(
+        held, expected,
+        "the hold stores each reply its found parents reach"
+    );
+    assert_held_keeps(&no_hold, &held, c, normal)
 }
 
 /// Without a cursor, reaching A leaves only B beyond the first page, so the existing

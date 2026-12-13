@@ -109,7 +109,8 @@ fn a_hold_under_request_dependent_page_fills_reads_every_no_hold_reply() -> Resu
     let second = c + Duration::minutes(30);
     let resumed = c + Duration::days(4);
     let after = resumed + Duration::minutes(15);
-    // The held read-back from E gets ten-message pages; every other request gets full pages.
+    // Both reads from cursor C get ten-message read-back pages; the later no-hold read gets full
+    // pages.
     let planned = plan(&[
         (first, &[999]),
         (e - below, &[10]),

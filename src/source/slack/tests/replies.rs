@@ -252,11 +252,11 @@ fn many_followed_threads_are_read_back_a_page_at_a_time() -> Result<()> {
     Ok(())
 }
 
-/// A channel busy with other messages can hold a followed thread's parent many pages back. The
-/// read back stops once it has read as many pages as threads remain beyond it, and reads
-/// those threads instead, so it never costs much more than reading them would.
+/// A channel busy with other messages can hold a followed thread's parent many pages back. With
+/// one followed thread a cursor's read-back examines up to 999 messages, however few Slack puts
+/// on a page, so it reaches a parent 201 messages back and need not read its thread.
 #[test]
-fn a_busy_channel_is_read_back_only_while_that_costs_less_than_reading_its_threads() -> Result<()> {
+fn a_busy_channel_is_read_back_to_its_counted_reach() -> Result<()> {
     let root = scratch("read-back-busy")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let mut api = FakeSlackApi {
@@ -283,13 +283,10 @@ fn a_busy_channel_is_read_back_only_while_that_costs_less_than_reading_its_threa
     std::fs::remove_dir_all(&root)?;
 
     assert_eq!(stored(&messages), Vec::<(String, bool)>::new());
-    // One empty page for the last 48 hours and one page back, against the 21 pages that
-    // reach the parent: then the one thread is read.
-    assert_eq!(api.history_pages.get(), 2);
-    assert_eq!(
-        *api.reply_calls.borrow(),
-        vec![(CHANNEL.to_owned(), parent)]
-    );
+    // One empty page for the last 48 hours, then 21 pages of ten messages to the parent, whose
+    // latest reply is before the cursor.
+    assert_eq!(api.history_pages.get(), 22);
+    assert_eq!(*api.reply_calls.borrow(), Vec::<(String, String)>::new());
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 //! they guard the credit rule and are not the aligned R1 comparison.
 
 use super::fixtures::*;
-use super::pagination::{assert_held_keeps, fetch_once, pointer_at, CHANNEL};
+use super::pagination::{assert_held_keeps, fetch_once, record_at, CHANNEL};
 use super::replies::Generated;
 
 fn history_before(c: DateTime<Utc>, reply: DateTime<Utc>) -> Vec<Generated> {
@@ -57,34 +57,17 @@ fn fetch_chain(
     Ok(found)
 }
 
-/// Asserts the hold keeps the no-hold records, that both chains store each of `required` as an
-/// ordinary record, and that a chain storing Q's reply also stores Q's parent as context.
+/// Asserts that the no-hold chain stores exactly `expected`, and that the hold keeps it.
 fn assert_preserved(
     c: DateTime<Utc>,
-    q_reply: DateTime<Utc>,
-    required: &[DateTime<Utc>],
-    no_hold: &[(String, bool)],
+    mut expected: Vec<(String, bool)>,
+    mut no_hold: Vec<(String, bool)>,
     held: &[(String, bool)],
 ) -> Result<()> {
-    assert_held_keeps(no_hold, held, c, c + Duration::minutes(2))?;
-    for (name, records) in [("no-hold", no_hold), ("held", held)] {
-        for &timestamp in required {
-            assert!(
-                records.contains(&(pointer_at(timestamp), false)),
-                "{name} loses an ordinary message or its reply",
-            );
-        }
-        if records.iter().any(|(p, _)| p == &pointer_at(q_reply)) {
-            assert!(
-                records.contains(&(
-                    pointer_at(c - Duration::hours(48) - Duration::seconds(1_500)),
-                    true,
-                )),
-                "{name} loses Q's parent context",
-            );
-        }
-    }
-    Ok(())
+    no_hold.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(no_hold, expected, "the no-hold baseline must be complete");
+    assert_held_keeps(&no_hold, held, c, c + Duration::minutes(2))
 }
 
 #[test]
@@ -123,13 +106,13 @@ fn a_fetch_straddling_a_held_slice_cannot_fund_old_replies_with_a_future_parent(
         &threads,
         &[(window_end, s), (window_end, window_end), (post, post)],
     )?;
-    assert_preserved(
-        c,
-        q_reply,
-        &[c + Duration::minutes(2), z, z_reply],
-        &no_hold,
-        &held,
-    )
+    // No no-hold fetch reaches Q, so neither stores its reply.
+    let expected = vec![
+        record_at(c + Duration::minutes(2), false),
+        record_at(z, false),
+        record_at(z_reply, false),
+    ];
+    assert_preserved(c, expected, no_hold, &held)
 }
 
 #[test]
@@ -158,11 +141,13 @@ fn a_recent_parent_added_to_the_no_hold_index_cannot_fund_a_lost_old_reply() -> 
     .collect();
     let no_hold = fetch_chain(c, &threads, &no_hold_steps)?;
     let held = fetch_chain(c, &threads, &[(window_end, window_end), (post, post)])?;
-    assert_preserved(
-        c,
-        q_reply,
-        &[c + Duration::minutes(2), y, y_reply],
-        &no_hold,
-        &held,
-    )
+    // Y is an ordinary record of the fetch to Y and context of the fetch that stores its reply;
+    // no no-hold fetch reaches Q.
+    let expected = vec![
+        record_at(c + Duration::minutes(2), false),
+        record_at(y, false),
+        record_at(y, true),
+        record_at(y_reply, false),
+    ];
+    assert_preserved(c, expected, no_hold, &held)
 }

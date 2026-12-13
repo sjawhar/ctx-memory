@@ -77,6 +77,37 @@ fn a_read_back_reaches_the_widest_comparator_row_and_no_further() -> Result<()> 
 }
 
 #[test]
+fn found_parents_extend_the_read_back_to_their_widest_row() -> Result<()> {
+    let c = at("2026-10-01T00:00:00Z")?;
+    let e = c - Duration::hours(48);
+    let latest = c - Duration::days(1);
+    let probe_reply = c + Duration::minutes(5);
+    let normal = c + Duration::minutes(2);
+    // Only B, at row 2,000, is followed. A at row 500 and Q at row 1,400 were answered within the
+    // thread horizon, so each counts once examined: rows 500, 1,400 and 2,000 reach row 1,998.
+    for (probe_row, read) in [(1_998, true), (1_999, false)] {
+        let answered = [
+            (500, latest),
+            (1_400, latest),
+            (probe_row, probe_reply),
+            (2_000, latest),
+        ];
+        let threads = rows_below_first_reply_horizon(c, normal, 2_000, &answered);
+        let mut expected = vec![record_at(normal, false)];
+        if read {
+            expected.push(record_at(e - Duration::seconds(probe_row), true));
+            expected.push(record_at(probe_reply, false));
+        }
+        assert_eq!(
+            sorted(fetch_from_c(&threads, &[e - Duration::seconds(2_000)])?.records),
+            sorted(expected),
+            "probe at row {probe_row}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn fifty_followed_parents_on_one_page_extend_the_read_back_by_their_widest_run() -> Result<()> {
     let c = at("2026-10-01T00:00:00Z")?;
     let e = c - Duration::hours(48);
