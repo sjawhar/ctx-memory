@@ -24,10 +24,10 @@ pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
     else {
         return unchanged();
     };
-    let (Ok(old), Ok(new)) = (
-        serde_saphyr::from_str_with_options::<Value>(stored_front, yaml_options()),
-        serde_saphyr::from_str_with_options::<Value>(sent_front, yaml_options()),
-    ) else {
+    let Ok(old) = serde_saphyr::from_str_with_options::<Value>(stored_front, yaml_options()) else {
+        return unchanged();
+    };
+    let Some(new) = parsed_sent_frontmatter(stored_front, sent_front, &old) else {
         return unchanged();
     };
     let floats = has_float(&old) || has_float(&new);
@@ -64,6 +64,20 @@ pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
     Settled {
         text: Cow::Owned(text),
         kept,
+    }
+}
+
+fn parsed_sent_frontmatter<'a>(
+    stored_front: &str,
+    sent_front: &str,
+    old: &'a Value,
+) -> Option<Cow<'a, Value>> {
+    if stored_front == sent_front {
+        Some(Cow::Borrowed(old))
+    } else {
+        serde_saphyr::from_str_with_options(sent_front, yaml_options())
+            .ok()
+            .map(Cow::Owned)
     }
 }
 
@@ -232,8 +246,18 @@ fn normalized_line(line: &str, front: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_lines, settle};
+    use super::{keep_lines, parsed_sent_frontmatter, settle};
+    use serde_json::json;
     use std::borrow::Cow;
+
+    #[test]
+    fn identical_frontmatter_reuses_the_parsed_value() {
+        let old = json!({"value": 1});
+        let same = parsed_sent_frontmatter("value: 1", "value: 1", &old);
+        assert!(matches!(same, Some(Cow::Borrowed(value)) if std::ptr::eq(value, &old)));
+        let different = parsed_sent_frontmatter("value: 1", "value: 2", &old);
+        assert!(matches!(different, Some(Cow::Owned(value)) if value == json!({"value": 2})));
+    }
 
     #[test]
     fn identical_lines_are_borrowed_without_normalizing() {
