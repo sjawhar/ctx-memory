@@ -79,6 +79,8 @@ The driver exits 0 only when the duration median is at most 300 seconds (or `--m
 
 Where the share lets only root write, both containers run as root.
 
+[`scripts/sweep-runs`](../scripts/sweep-runs) lists a repository's sweep workflow runs over a fixed UTC interval: `scripts/sweep-runs --repo OWNER/NAME --workflow sweep.yml --branch main --from <start-UTC> --to <end-UTC>`. It reads the failed runs' logs and reports orphan findings, other sweep findings, failures without a sweep, cancelled or unfinished runs, and unread logs. The interval includes its start and excludes its end. Exit 0 means no run reported orphan or other sweep findings; exit 1 means at least one did. Exit 2 means the input was invalid or the reading is unknown, including an empty window, an unreadable log or a list that may be cut at 1,000 runs. A failed run without sweep output is counted separately and does not by itself change exit 0.
+
 ### Enabling the GitHub eligibility rule
 
 The GitHub App needs `statuses: read` and `checks: read` for a change ever to be marked ready.
