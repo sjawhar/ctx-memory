@@ -254,7 +254,7 @@ mod tests {
     fn identical_frontmatter_reuses_the_parsed_value() {
         let old = json!({"value": 1});
         let same = parsed_sent_frontmatter("value: 1", "value: 1", &old);
-        assert!(matches!(same, Some(Cow::Borrowed(value)) if std::ptr::eq(value, &old)));
+        assert!(matches!(same, Some(Cow::Borrowed(value)) if std::ptr::eq(value, &raw const old)));
         let different = parsed_sent_frontmatter("value: 1", "value: 2", &old);
         assert!(matches!(different, Some(Cow::Owned(value)) if value == json!({"value": 2})));
     }
