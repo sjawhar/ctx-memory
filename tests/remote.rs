@@ -1432,3 +1432,96 @@ fn record_put_batch_lands_with_fresh_hashes_and_is_refused_whole_with_one_stale(
     assert_eq!((held_a + "\n", held_b + "\n"), (new_a, new_b));
     Ok(())
 }
+#[test]
+fn record_put_of_a_new_record_alone_exits_1_naming_the_orphan_and_the_batch_lands() -> Result<()> {
+    let tree = support::fixture_clone("remote-orphan")?;
+    support::fetch_window(&tree)?;
+    let server = support::Server::start(&tree, &LOCAL_DOOR)?;
+    let origin = format!("http://{}", server.local_address()?);
+    let environment = [("CTX_SERVER", origin.as_str())];
+    let record = support::cited_record();
+    let args = [
+        "record",
+        "put",
+        "--expect-sha256",
+        "absent",
+        "decisions/lonely.md",
+        "-",
+    ];
+    let text = run_client(&args, Some(&record), &environment)?;
+    let json = run_client(
+        &[
+            "--json",
+            "record",
+            "put",
+            "--expect-sha256",
+            "absent",
+            "decisions/lonely.md",
+            "-",
+        ],
+        Some(&record),
+        &environment,
+    )?;
+    let shown = run_client(
+        &["--json", "record", "show", "index.md"],
+        None,
+        &environment,
+    )?;
+    let envelope: serde_json::Value = serde_json::from_str(&shown.stdout)?;
+    let original = envelope
+        .pointer("/data/text")
+        .and_then(serde_json::Value::as_str)
+        .context("index text")?;
+    let hash = envelope
+        .pointer("/data/sha256")
+        .and_then(serde_json::Value::as_str)
+        .context("index hash")?;
+    let page = format!("{original}\n- [[decisions/lonely.md]]\n");
+    let body = json!([{ "path": "decisions/lonely.md", "content": record, "expect_sha256": "absent" }, { "path": "index.md", "content": page, "expect_sha256": hash }]).to_string();
+    let landed = run_client(
+        &["record", "put", "--batch", "-"],
+        Some(&body),
+        &environment,
+    )?;
+    drop(server);
+    support::remove_fixture(&tree)?;
+    assert_eq!(text.exit_code, 1, "{}{}", text.stdout, text.stderr);
+    assert!(
+        text.stdout.starts_with("refused decisions/lonely.md"),
+        "{}",
+        text.stdout
+    );
+    assert!(
+        text.stdout.lines().any(|line| line
+            .starts_with("  orphan — no page links to decisions/lonely.md once this write is in")),
+        "{}",
+        text.stdout
+    );
+    assert_eq!(json.exit_code, 1, "{}{}", json.stdout, json.stderr);
+    let refusal: serde_json::Value = serde_json::from_str(&json.stdout)?;
+    assert_eq!(
+        refusal.pointer("/data/findings/0/kind"),
+        Some(&json!("orphan"))
+    );
+    assert_eq!(
+        refusal.pointer("/data/findings/0/path"),
+        Some(&json!("decisions/lonely.md"))
+    );
+    assert_eq!(landed.exit_code, 0, "{}{}", landed.stdout, landed.stderr);
+    let lines: Vec<_> = landed.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", landed.stdout);
+    let first = lines
+        .first()
+        .context("first committed path")?
+        .split_once(' ')
+        .context("commit and path")?;
+    let second = lines
+        .get(1)
+        .context("second committed path")?
+        .split_once(' ')
+        .context("commit and path")?;
+    assert_eq!(first.0, second.0);
+    assert_eq!(first.1, "decisions/lonely.md");
+    assert_eq!(second.1, "index.md");
+    Ok(())
+}

@@ -1,5 +1,6 @@
 //! Validation of records, paths and credentials before a write commits.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
@@ -10,7 +11,7 @@ use crate::protocol::Finding;
 use crate::redact::{credentials_in, redacted};
 use crate::resolve;
 use crate::sweep;
-use crate::tree::Doc;
+use crate::tree::{Doc, Resolution, Tree};
 
 use super::{Change, Edit};
 
@@ -40,19 +41,32 @@ pub(super) fn inside_the_tree(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(absolute)
 }
 
+pub(super) struct Checked {
+    pub findings: Vec<Finding>,
+    pub orphans: Vec<String>,
+}
+
 /// Every reason the files a write changes would fail `ctx sweep` or `ctx cite verify`.
 ///
-/// Reachability is not checked per write: `ctx sweep` reports orphans over the whole tree
-/// instead.
+/// A put may add no orphan: a record that `ctx sweep` reports under ORPHANS in the tree with
+/// the write in it, and did not report in the tree the write starts from. Both sets come from
+/// the sweep's orphan rule over trees loaded from disk. A record and its linking page can go
+/// in one batch. A delete is not checked: it adds no record, and checking it would prevent
+/// removing either of two records that link each other.
 ///
-/// Every check below matches findings by the written paths, so a path the tree does not load
-/// as a record would pass all of them by finding nothing — and be committed and pushed with
-/// no check at all. A put is therefore refused unless each file it writes is in the loaded
-/// tree. A delete removes a record instead of adding one, so it has nothing left to load.
+/// The per-path checks match findings by the written paths, so a path the tree does not load
+/// as a record would pass them by finding nothing. A put is therefore refused unless each
+/// file it writes is in the loaded tree. A delete removes a record instead of adding one, so
+/// it has nothing left to load.
 ///
 /// The tree holds every file of the write, so a link from one record of a batch to another
 /// finds its target, and the sweep runs once for the whole write.
-pub(super) fn check(context: &Context, edits: &[Edit<'_>]) -> Result<Vec<Finding>> {
+pub(super) fn check(
+    context: &Context,
+    edits: &[Edit<'_>],
+    orphaned_before: Option<&HashSet<String>>,
+    added: &[String],
+) -> Result<Checked> {
     let loaded = |path: &str| {
         context
             .tree
@@ -66,12 +80,24 @@ pub(super) fn check(context: &Context, edits: &[Edit<'_>]) -> Result<Vec<Finding
         .map(|edit| unloaded(&edit.path))
         .collect();
     if !unloadable.is_empty() {
-        return Ok(unloadable);
+        return Ok(Checked {
+            findings: unloadable,
+            orphans: Vec::new(),
+        });
     }
     let sweep = sweep::run(&context.tree)?;
     let mut findings = rules_findings(&sweep);
     for edit in edits {
         findings.extend(structural_findings(&sweep, &edit.path));
+    }
+    if let Some(before) = orphaned_before {
+        findings.extend(orphan_findings(
+            &context.tree,
+            &sweep.orphans,
+            before,
+            edits,
+            added,
+        ));
     }
     let written: Vec<&Doc> = context
         .tree
@@ -107,7 +133,70 @@ pub(super) fn check(context: &Context, edits: &[Edit<'_>]) -> Result<Vec<Finding
             detail: format!("{} — {}", unchecked.pointer, unchecked.why),
         });
     }
-    Ok(findings)
+    Ok(Checked {
+        findings,
+        orphans: sweep.orphans,
+    })
+}
+
+fn orphan_findings(
+    tree: &Tree,
+    after: &[String],
+    before: &HashSet<String>,
+    edits: &[Edit<'_>],
+    added: &[String],
+) -> Vec<Finding> {
+    after
+        .iter()
+        .filter(|path| !before.contains(*path))
+        .map(|path| {
+            let collision = tree.docs.iter().find(|doc| doc.rel == Path::new(path)).and_then(|doc| {
+                let stem = path.strip_suffix(".md")?;
+                let Resolution::Ambiguous(positions) = tree.resolve(doc, stem) else {
+                    return None;
+                };
+                let matches: Vec<String> = positions
+                    .iter()
+                    .filter_map(|&position| tree.docs.get(position))
+                    .map(|candidate| candidate.rel.to_string_lossy().into_owned())
+                    .collect();
+                let added_matches: Vec<&str> = matches
+                    .iter()
+                    .filter(|candidate| added.contains(candidate))
+                    .map(String::as_str)
+                    .collect();
+                if added_matches.is_empty() {
+                    return None;
+                }
+                let choice = if added_matches.len() == 1 {
+                    "Give"
+                } else {
+                    "Give one of"
+                };
+                Some(format!(
+                    "no page links to {path} once this write is in, so `ctx sweep` would report it under ORPHANS. The ordinary link to it, `[[{path}]]`, is ambiguous because a folder note shares its stem: it matches {}. {choice} {}, which this write adds, another file name, change every link to it in this call, and write the call again.",
+                    matches.join(", "),
+                    added_matches.join(" and ")
+                ))
+            });
+            let detail = if let Some(collision) = collision {
+                collision
+            } else if edits.iter().any(|edit| edit.path == *path && edit.content.is_some()) {
+                format!(
+                    "no page links to {path} once this write is in, so `ctx sweep` would report it under ORPHANS. Write it in the same call as a page that links it by its full path, `[[{path}]]`: one `ctx record put --batch -` (or one `ctx_record_put` call) that holds {path} and the whole text of that page, with the `sha256` that `ctx record show --json` gave for it."
+                )
+            } else {
+                format!(
+                    "no page links to {path} once this write is in, so `ctx sweep` would report it under ORPHANS. This write does not write {path}: a page of this write took out its link, or a new record of this write took the name a page links it by. Keep that link, choose another file name, or link it by its full path, `[[{path}]]`, from a page of the same call."
+                )
+            };
+            Finding {
+                kind: "orphan".to_owned(),
+                path: path.clone(),
+                detail,
+            }
+        })
+        .collect()
 }
 
 /// The finding for a put to a path this tree does not load as a record.

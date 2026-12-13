@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
@@ -11,9 +12,10 @@ use crate::context::Context;
 use crate::git::{Access, Author, Push, Repo};
 use crate::protocol::{names_a_record_state, sha256_hex, Committed, Finding, RecordChange, ABSENT};
 use crate::redact::one_line;
-use crate::tree::record_path;
+use crate::sweep;
+use crate::tree::{record_path, Tree};
 
-use super::super::identity::Caller;
+use super::super::{identity::Caller, unpoisoned, OrphanCache};
 use super::validation::{
     check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, instruction_file,
     is_rules_page, too_long, unloaded,
@@ -426,6 +428,7 @@ fn settle_edits<'a>(edits: &[Edit<'a>], held: &[Option<Vec<u8>>]) -> Vec<Edit<'a
 /// write found it.
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "one write's whole context; splitting it would hide the order of the steps"
 )]
 fn attempt(
@@ -464,6 +467,10 @@ fn attempt(
         *tree = Context::open(root)?;
         return Ok(Applied::Stale(stale));
     }
+    let orphaned_before = matches!(change, Change::Put(_))
+        .then(|| cached_orphans(&shared.orphan_cache, root, before))
+        .transpose()?;
+    let added = added_paths(edits, &absolutes);
     for (edit, absolute) in edits.iter().zip(&absolutes) {
         apply_to_disk(absolute, edit)?;
     }
@@ -471,16 +478,18 @@ fn attempt(
     let warned_ingest_notes = warn_ingest_notes(&candidate);
     protect_ingest_notes(&candidate, edits)?;
 
-    let findings = check(&candidate, edits)?;
-    if !findings.is_empty() {
+    let checked = check(&candidate, edits, orphaned_before.as_deref(), &added)?;
+    if !checked.findings.is_empty() {
         repo.reset_to(before)?;
         *tree = Context::open(root)?;
-        return Ok(Applied::Refused(findings));
+        return Ok(Applied::Refused(checked.findings));
     }
+    let mut candidate_orphans = checked.orphans;
     // A put that leaves each file as `main` has it — the retry of a write whose answer was
     // lost, or was "unknown" — has nothing to commit: its records are already published, in
     // the commit the clone is on.
     if repo.uncommitted()?.is_empty() {
+        remember_orphans(&shared.orphan_cache, before, candidate_orphans);
         *tree = candidate;
         return Ok(Applied::Committed(Committed {
             commit: before.to_owned(),
@@ -533,19 +542,33 @@ fn attempt(
         if let Some(stale) = guard(tree)? {
             return Ok(stale);
         }
+        let rebased = repo.head()?;
+        let on_upstream = if matches!(change, Change::Put(_)) {
+            let base = repo.run(&["rev-parse", &upstream])?;
+            Some(cached_orphans_at(
+                &shared.orphan_cache,
+                repo,
+                root,
+                &base,
+                &rebased,
+            )?)
+        } else {
+            None
+        };
         candidate = Context::open(root)?;
         if !warned_ingest_notes {
             warn_ingest_notes(&candidate);
         }
         protect_ingest_notes(&candidate, edits)?;
-        let findings = check(&candidate, edits)?;
-        if !findings.is_empty() {
+        let checked = check(&candidate, edits, on_upstream.as_deref(), &added)?;
+        if !checked.findings.is_empty() {
             // The rebase put this write on a tree it no longer fits. Leave `main` as the
             // remote has it and tell the caller what broke.
             repo.reset_to(before)?;
             *tree = Context::open(root)?;
-            return Ok(Applied::Refused(findings));
+            return Ok(Applied::Refused(checked.findings));
         }
+        candidate_orphans = checked.orphans;
         commit = repo.head()?;
         diff = record_diff(repo, "refs/remotes/origin/main")?;
         if let Some(why) = publish(shared, repo, retries)? {
@@ -559,11 +582,69 @@ fn attempt(
     }
     // The candidate is the published commit's tree: the write changed only the files it names,
     // and the clone held nothing else the remote lacks.
+    remember_orphans(&shared.orphan_cache, &commit, candidate_orphans);
     *tree = candidate;
     Ok(Applied::Committed(Committed {
         commit,
         changes: record_content_changes(edits, &diff),
     }))
+}
+
+fn orphan_set(tree: &Tree) -> Result<HashSet<String>> {
+    Ok(sweep::orphans(tree)?.into_iter().collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    static BASE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn cached_orphans(cache: &OrphanCache, root: &Path, commit: &str) -> Result<Arc<HashSet<String>>> {
+    let mut cached = unpoisoned(cache);
+    if let Some((key, orphans)) = cached.as_ref() {
+        if key == commit {
+            return Ok(Arc::clone(orphans));
+        }
+    }
+    let orphans = Arc::new(orphan_set(&Context::open(root)?.tree)?);
+    #[cfg(test)]
+    BASE_LOADS.with(|loads| loads.set(loads.get() + 1));
+    *cached = Some((commit.to_owned(), Arc::clone(&orphans)));
+    Ok(orphans)
+}
+
+fn remember_orphans(cache: &OrphanCache, commit: &str, orphans: Vec<String>) {
+    *unpoisoned(cache) = Some((commit.to_owned(), Arc::new(orphans.into_iter().collect())));
+}
+
+fn added_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Vec<String> {
+    edits
+        .iter()
+        .zip(absolutes)
+        .filter(|(edit, absolute)| {
+            edit.content.is_some() && std::fs::symlink_metadata(absolute).is_err()
+        })
+        .map(|(edit, _)| edit.path.clone())
+        .collect()
+}
+
+fn cached_orphans_at(
+    cache: &OrphanCache,
+    repo: &Repo,
+    root: &Path,
+    base: &str,
+    back_to: &str,
+) -> Result<Arc<HashSet<String>>, ApplyError> {
+    if let Some(orphans) = unpoisoned(cache)
+        .as_ref()
+        .and_then(|(key, orphans)| (key == base).then(|| Arc::clone(orphans)))
+    {
+        return Ok(orphans);
+    }
+    repo.reset_to(base)?;
+    let result = cached_orphans(cache, root, base);
+    repo.reset_to(back_to)?;
+    Ok(result?)
 }
 
 fn record_diff(repo: &Repo, base: &str) -> Result<String> {
@@ -690,4 +771,175 @@ fn apply_to_disk(absolute: &Path, edit: &Edit<'_>) -> Result<(), ApplyError> {
     }
     std::fs::remove_file(absolute).with_context(|| format!("removing {}", absolute.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use anyhow::{Context as _, Result};
+
+    use super::cached_orphans;
+
+    #[test]
+    fn orphan_cache_reuses_only_the_matching_commit() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("ctx-orphan-cache-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("ctx.toml"), "version = 1\nid = \"cache-test\"\n")?;
+        std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+        std::fs::write(root.join("orphan.md"), "# Orphan\n")?;
+        let cache = Mutex::new(None);
+        let initial = cached_orphans(&cache, &root, "first")?;
+        std::fs::remove_dir_all(&root)?;
+        let same = cached_orphans(&cache, &root, "first")?;
+        let changed = cached_orphans(&cache, &root, "second");
+
+        assert!(initial.contains("orphan.md"));
+        assert!(std::sync::Arc::ptr_eq(&initial, &same));
+        assert!(changed.is_err(), "a different commit must reload from disk");
+        Ok(())
+    }
+
+    #[test]
+    fn two_consecutive_puts_load_the_base_only_once() -> Result<()> {
+        const CHILD: &str = "CTX_CACHE_TEST_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            return two_puts_in(std::path::Path::new(&root));
+        }
+        let root = std::env::temp_dir().join(format!("ctx-cache-puts-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "server::write::transaction::tests::two_consecutive_puts_load_the_base_only_once",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("CTX_STATE_DIR", root.join("state"))
+            .env("CTX_DATA_DIR", root.join("data"))
+            .env_remove("CTX_LEASE_BUCKET")
+            .env_remove("K_SERVICE")
+            .output()?;
+        std::fs::remove_dir_all(&root)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "child failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    fn two_puts_in(root: &std::path::Path) -> Result<()> {
+        use super::{apply, Applied, Change, Shared, BASE_LOADS};
+        use crate::protocol::RecordFile;
+        use crate::server::identity::{Caller, Via};
+
+        let git = |directory: &std::path::Path, args: &[&str]| -> Result<()> {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "git failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        git(
+            root,
+            &["init", "--bare", "--initial-branch=main", "remote.git"],
+        )?;
+        git(root, &["clone", "--quiet", "remote.git", "tree"])?;
+        let tree = root.join("tree");
+        std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"cache-test\"\n")?;
+        std::fs::write(
+            tree.join("rules.md"),
+            "---\ntype: rules\n---\n# Rules\n\n[[index]]\n",
+        )?;
+        std::fs::write(
+            tree.join("index.md"),
+            "---\ntype: index\n---\n# Index\n\n[[first]]\n[[second]]\n",
+        )?;
+        git(&tree, &["add", "."])?;
+        git(
+            &tree,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "seed",
+            ],
+        )?;
+        git(&tree, &["push", "--quiet", "-u", "origin", "main"])?;
+        let shared = Shared::new(crate::context::Context::open(&tree)?)?;
+        let caller = Caller {
+            name: "Ada".to_owned(),
+            email: "ada@example.com".to_owned(),
+            via: Via::Local,
+        };
+        BASE_LOADS.with(|loads| loads.set(0));
+        for path in ["first.md", "second.md"] {
+            let change = Change::Put(vec![RecordFile {
+                path: path.to_owned(),
+                content: "---\ntype: index\n---\n# Record\n".to_owned(),
+                expect_sha256: None,
+            }]);
+            let result = apply(
+                &shared,
+                &caller,
+                &change,
+                "cache-test",
+                std::time::Instant::now(),
+            );
+            anyhow::ensure!(
+                matches!(result, Ok(Applied::Committed(_))),
+                "put did not commit"
+            );
+        }
+        let loads = BASE_LOADS.with(std::cell::Cell::get);
+        assert_eq!(loads, 1, "two consecutive puts must load their base once");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a production-size tree named by CTX_TIMING_TREE"]
+    fn orphan_cache_warm_and_cold_load_time() -> Result<()> {
+        let root = std::env::var_os("CTX_TIMING_TREE")
+            .context("CTX_TIMING_TREE must name the tree to measure")?;
+        let root = std::path::Path::new(&root);
+        let records = crate::context::Context::open(root)?.tree.docs.len();
+        assert!(records > 0, "the timing tree loaded no records");
+        let cache = Mutex::new(None);
+        let mut cold = Vec::new();
+        let mut warm = Vec::new();
+        for iteration in 0..5 {
+            let commit = format!("commit-{iteration}");
+            let start = std::time::Instant::now();
+            let loaded = cached_orphans(&cache, root, &commit)?;
+            cold.push(start.elapsed());
+            let start = std::time::Instant::now();
+            let reused = cached_orphans(&cache, root, &commit)?;
+            warm.push(start.elapsed());
+            assert!(std::sync::Arc::ptr_eq(&loaded, &reused));
+        }
+        cold.sort_unstable();
+        warm.sort_unstable();
+        let cold = cold.get(2).context("cold timing median")?;
+        let warm = warm.get(2).context("warm timing median")?;
+        println!(
+            "{records} records; cold base median {:.6} ms; warm base median {:.6} ms",
+            cold.as_secs_f64() * 1000.0,
+            warm.as_secs_f64() * 1000.0
+        );
+        Ok(())
+    }
 }

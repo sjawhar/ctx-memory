@@ -260,9 +260,86 @@ pub fn fixture_tree(label: &str) -> Result<FixtureTree> {
     Ok(tree)
 }
 
+/// Tests that put new records alone need a page linking those paths before the put. Tests of
+/// linking use paths not listed here.
+pub const SEED_LINKS: &[&str] = &[
+    "decisions/same.md",
+    "decisions/a.md",
+    "decisions/signed.md",
+    "decisions/folder.md/inner.md",
+    "decisions/tracked.md",
+    "decisions/gap.md",
+    " decisions/g.md",
+    "\u{2003}decisions/g.md",
+    "decisions/batch-parent.md",
+    "decisions/good.md",
+    "decisions/bad.md",
+    "decisions/g.md",
+    "decisions/h.md",
+    "decisions/new.md",
+    "decisions/b.md",
+    "decisions/first.md",
+    "decisions/second.md",
+    "decisions/local.md",
+    "decisions/alone.md",
+    "decisions/stdin.md",
+    "decisions/session.md",
+    "decisions/private.md",
+    "decisions/cadence.md",
+    "decisions/cadence-two.md",
+    "decisions/cadence-three.md",
+    "decisions/left.md",
+    "decisions/anonymous.md",
+    "decisions/stored.md",
+    "decisions/unpushed.md",
+    "decisions/stale.md",
+    "decisions/zeppelin.md",
+    "decisions/one.md",
+    "decisions/two.md",
+    "decisions/three.md",
+    "decisions/patience.md",
+    "decisions/retried.md",
+    "decisions/deferred.md",
+    "decisions/late.md",
+    "decisions/landed.md",
+    "decisions/raced.md",
+    "decisions/gone.md",
+    "decisions/again.md",
+    "decisions/later.md",
+    "decisions/lost.md",
+    "decisions/after.md",
+    "decisions/contested.md",
+    "decisions/other.md",
+    "decisions/slow.md",
+    "decisions/quote.md",
+    "decisions/web.md",
+    "decisions/absence.md",
+    "decisions/broken.md",
+    "decisions/undeclared.md",
+    "decisions/doubled.md",
+    "decisions/plain.md",
+    "decisions/usable.md",
+    "decisions/under-broken-rules.md",
+];
+
+fn write_seed_links(tree: &Path) -> Result<()> {
+    let mut page = "---\ntype: index\n---\n# Records the tests write\n\n".to_owned();
+    for path in SEED_LINKS {
+        page.push_str("- [[");
+        if path.starts_with(char::is_whitespace) {
+            page.push_str("./");
+        }
+        page.push_str(path.strip_suffix(".md").unwrap_or(path));
+        page.push_str("]]\n");
+    }
+    std::fs::write(tree.join("seed-links.md"), page)?;
+    Ok(())
+}
+
 pub fn write_tree(tree: &Path) -> Result<()> {
     std::fs::write(tree.join("ctx.toml"), "version = 1\nid = \"server-test\"\n")?;
     std::fs::write(tree.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+    write_seed_links(tree)?;
     std::fs::create_dir_all(tree.join("decisions"))?;
     std::fs::write(
         tree.join("decisions/renewal.md"),
@@ -342,6 +419,7 @@ pub fn write_source_tree(tree: &Path) -> Result<()> {
         "version = 1\nid = \"server-write\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n",
     )?;
     std::fs::write(tree.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+    write_seed_links(tree)?;
     std::fs::write(
         tree.join("index.md"),
         "---\ntype: index\n---\n# Index\n\nRecords live under decisions/.\n",

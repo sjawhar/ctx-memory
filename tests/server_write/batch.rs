@@ -73,7 +73,12 @@ fn a_pair_that_links_each_other_is_refused_one_at_a_time_and_lands_as_a_batch() 
 
     for alone in [&alone_first, &alone_second] {
         assert_eq!(alone.status, 422, "unexpected body: {}", alone.body);
-        assert_eq!(finding_kinds(alone), vec!["gap"], "{}", alone.body);
+        assert_eq!(
+            finding_kinds(alone),
+            vec!["gap", "orphan"],
+            "{}",
+            alone.body
+        );
     }
     assert_eq!(after_singles, start, "a refused single write moved main");
     assert_eq!(together.status, 200, "unexpected body: {}", together.body);
@@ -97,8 +102,7 @@ fn a_pair_that_links_each_other_is_refused_one_at_a_time_and_lands_as_a_batch() 
 /// A new record lands in one batch with the page that links it, as the ingest skill tells a
 /// cycle to write it: the new record under `absent`, and the page, which exists already, under
 /// the hash of the text it was read as, now linking the new record. The batch is one commit, and
-/// `ctx sweep` reports no orphan for the new record, while a record written alone, which no page
-/// links, is one.
+/// `ctx sweep` reports no orphan for the new record; a record written alone is refused.
 #[test]
 fn a_new_record_and_its_linking_page_land_as_one_commit_with_no_orphan() -> Result<()> {
     let tree = fixture_clone("write-batch-with-its-linking-page")?;
@@ -143,7 +147,8 @@ fn a_new_record_and_its_linking_page_land_as_one_commit_with_no_orphan() -> Resu
     remove_fixture(&tree)?;
 
     assert_eq!(parent_put.status, 200, "the page: {}", parent_put.body);
-    assert_eq!(lone_put.status, 200, "the lone record: {}", lone_put.body);
+    assert_eq!(lone_put.status, 422, "the lone record: {}", lone_put.body);
+    assert_eq!(finding_kinds(&lone_put), vec!["orphan"]);
     assert_eq!(together.status, 200, "unexpected body: {}", together.body);
     assert_eq!(together.text("commit")?, head);
     assert_eq!(
@@ -164,8 +169,8 @@ fn a_new_record_and_its_linking_page_land_as_one_commit_with_no_orphan() -> Resu
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        orphans.contains(&"decisions/batch-lone.md"),
-        "the record written alone is not an orphan, so the check cannot fail: {orphans:?}"
+        orphans.contains(&"index.md"),
+        "the sweep did not report the unlinked index: {orphans:?}"
     );
     assert!(
         !orphans.contains(&"decisions/batch-child.md"),
