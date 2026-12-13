@@ -46,7 +46,9 @@ pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
             return unchanged();
         };
         if !same_frontmatter(&front, &sent_json) {
-            (front, front_kept) = safe_frontmatter(&front, &sent[..new_front_end], &sent_json);
+            let (safe, kept) = safe_frontmatter(&front, &sent[..new_front_end], &sent_json);
+            front = Cow::Owned(safe);
+            front_kept = kept;
         }
     }
     let (body, body_kept) = keep_lines(stored_body, sent_body, false);
@@ -155,7 +157,10 @@ fn unique_quotes(quotes: &[Value]) -> Vec<&Value> {
     unique
 }
 
-fn keep_lines(stored: &str, sent: &str, front: bool) -> (String, bool) {
+fn keep_lines<'a>(stored: &str, sent: &'a str, front: bool) -> (Cow<'a, str>, bool) {
+    if stored == sent {
+        return (Cow::Borrowed(sent), false);
+    }
     let mut old: HashMap<String, VecDeque<&str>> = HashMap::new();
     for line in stored.split_inclusive('\n') {
         old.entry(normalized_line(line, front))
@@ -173,7 +178,7 @@ fn keep_lines(stored: &str, sent: &str, front: bool) -> (String, bool) {
             text.push_str(line);
         }
     }
-    (text, kept)
+    (Cow::Owned(text), kept)
 }
 
 fn normalized_line(line: &str, front: bool) -> String {
@@ -227,7 +232,27 @@ fn normalized_line(line: &str, front: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::settle;
+    use super::{keep_lines, settle};
+    use std::borrow::Cow;
+
+    #[test]
+    fn identical_lines_are_borrowed_without_normalizing() {
+        for front in [false, true] {
+            let sent = "cafe\u{301}\nnext\n";
+            let (text, kept) = keep_lines(sent, sent, front);
+            assert!(matches!(text, Cow::Borrowed(_)));
+            assert_eq!(text.as_ptr(), sent.as_ptr());
+            assert!(!kept);
+        }
+    }
+
+    #[test]
+    fn changed_lines_still_keep_the_stored_spelling() {
+        let (text, kept) = keep_lines("café\n", "cafe\u{301}\n", false);
+        assert!(matches!(text, Cow::Owned(_)));
+        assert_eq!(text, "café\n");
+        assert!(kept);
+    }
 
     const STORED: &str = "---\nstatus: open\nquotes:\n  - quote: \"aren\\u2019t blocked\"\n    source: echo:x/1\n---\nBody\n";
     const SENT: &str = "---\nstatus: open\nquotes:\n  - quote: \"aren’t blocked\"\n    source: echo:x/1\n---\nBody\n";
