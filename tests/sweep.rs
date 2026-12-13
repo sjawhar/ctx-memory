@@ -105,13 +105,79 @@ fn unique_basename_resolves_and_shared_basename_is_ambiguous() -> Result<()> {
 }
 
 #[test]
+fn orphans_are_the_documents_no_other_document_links_on_every_link_graph_of_four() -> Result<()> {
+    let root = test_root("all-link-graphs")?;
+    let paths = ["rules.md", "a.md", "b.md", "sub/c.md"];
+    let targets = ["rules", "a", "b", "sub/c"];
+    let pairs: Vec<_> = (0..paths.len())
+        .flat_map(|from| {
+            (0..paths.len())
+                .filter(move |&to| from != to)
+                .map(move |to| (from, to))
+        })
+        .collect();
+    let results = (|| -> Result<Vec<_>> {
+        let mut results = Vec::new();
+        for graph in 0_u32..(1 << pairs.len()) {
+            for (from, path) in paths.iter().enumerate() {
+                let mut text = if from == 0 {
+                    "---\ntype: rules\n---\n".to_owned()
+                } else {
+                    String::new()
+                };
+                for (bit, &(source, target)) in pairs.iter().enumerate() {
+                    if source == from && graph & (1 << bit) != 0 {
+                        text.push_str("[[");
+                        text.push_str(targets.get(target).context("graph target")?);
+                        text.push_str("]]\n");
+                    }
+                }
+                write(&root, path, &text)?;
+            }
+            let tree = Tree::load(&root, &TreeConfig::default())?;
+            let oracle: Vec<String> = tree
+                .docs
+                .iter()
+                .filter_map(|doc| {
+                    let target = paths.iter().position(|path| doc.rel == Path::new(path))?;
+                    (target != 0
+                        && !pairs
+                            .iter()
+                            .enumerate()
+                            .any(|(bit, &(_, to))| to == target && graph & (1 << bit) != 0))
+                    .then(|| doc.rel.to_string_lossy().into_owned())
+                })
+                .collect();
+            results.push((
+                graph,
+                tree.docs.len(),
+                oracle,
+                sweep::orphans(&tree)?,
+                sweep::run(&tree)?.orphans,
+            ));
+        }
+        Ok(results)
+    })();
+    remove_test_root(&root)?;
+    for (graph, count, oracle, orphans, reported) in results? {
+        assert_eq!(count, 4, "graph {graph:012b}");
+        assert_eq!(orphans, oracle, "graph {graph:012b}");
+        assert_eq!(reported, oracle, "graph {graph:012b}");
+    }
+    Ok(())
+}
+
+#[test]
 fn self_link_does_not_save_an_orphan() -> Result<()> {
     let root = test_root("self-link")?;
     write(&root, "self.md", "[[self]]\n")?;
-    let result = findings(&root);
+    let result = Tree::load(&root, &TreeConfig::default())
+        .and_then(|tree| Ok((sweep::orphans(&tree)?, sweep::run(&tree)?.orphans)));
     remove_test_root(&root)?;
 
-    assert_eq!(result?.orphans, vec!["self.md"]);
+    let (orphans, reported) = result?;
+    assert_eq!(orphans, vec!["self.md"]);
+    assert_eq!(reported, vec!["self.md"]);
     Ok(())
 }
 
@@ -475,10 +541,13 @@ fn nested_rules_page_is_still_an_orphan() -> Result<()> {
         "sub/rules.md",
         "---\ntype: note\n---\n# Nested rules\n",
     )?;
-    let result = findings(&root);
+    let result = Tree::load(&root, &TreeConfig::default())
+        .and_then(|tree| Ok((sweep::orphans(&tree)?, sweep::run(&tree)?.orphans)));
     remove_test_root(&root)?;
 
-    assert_eq!(result?.orphans, vec!["sub/rules.md"]);
+    let (orphans, reported) = result?;
+    assert_eq!(orphans, vec!["sub/rules.md"]);
+    assert_eq!(reported, vec!["sub/rules.md"]);
     Ok(())
 }
 

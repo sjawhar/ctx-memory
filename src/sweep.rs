@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::{anyhow, Result};
 use chrono::NaiveDate;
@@ -119,11 +120,17 @@ impl Findings {
 
 const RULES_MAX_BYTES: usize = 8_192;
 
-fn negative_claim_re() -> Result<Regex> {
+static NEGATIVE_CLAIM_RE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\bnever\s+(told|informed|notified|received|heard|answered|replied|responded|communicated|paid|invoiced|asked)\b|\b(was|were|has|had)\s+never\s+(been\s+)?(told|informed|notified|paid|invoiced|asked|answered|sent|contacted|given)\b|\bno\s+evidence\s+\w+\s+(was\s+|were\s+)?ever\b|\b(nobody|no\s+one)\s+(ever\s+)?(told|asked|answered|informed)\b",
     )
-    .map_err(Into::into)
+});
+
+fn negative_claim_re() -> Result<&'static Regex> {
+    NEGATIVE_CLAIM_RE
+        .as_ref()
+        .map_err(Clone::clone)
+        .map_err(Into::into)
 }
 
 fn paragraph_re() -> Result<Regex> {
@@ -298,31 +305,16 @@ fn snippet(text: &str, start: usize) -> Result<String> {
         .collect())
 }
 
-/// Runs the structural sweep for a loaded tree.
-///
-/// # Errors
-///
-/// Returns an error when a regex cannot be constructed.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one tree scan gathers interdependent findings"
-)]
-pub fn run(tree: &Tree) -> Result<Findings> {
-    let today = today_utc();
-    let (rules_missing, rules_wrong_type, rules_oversize) = match tree.rules() {
-        Some(rules) => (
-            false,
-            rules.front.kind.as_deref() != Some("rules"),
-            (rules.raw.len() > RULES_MAX_BYTES).then_some(rules.raw.len()),
-        ),
-        None => (true, false, None),
-    };
-    let negative_re = negative_claim_re()?;
-    let paragraph_re = paragraph_re()?;
+struct Links {
+    linked: HashSet<usize>,
+    gaps: Vec<Gap>,
+    ambiguous: Vec<Ambiguous>,
+}
+
+fn links(tree: &Tree) -> Result<Links> {
+    let mut linked = HashSet::new();
     let mut gaps = Vec::new();
     let mut ambiguous = Vec::new();
-    let mut negatives = Vec::new();
-    let mut linked = HashSet::new();
     for (from_position, doc) in tree.docs.iter().enumerate() {
         for link in wikilinks(&doc.raw) {
             match tree.resolve(doc, &link.target) {
@@ -354,7 +346,57 @@ pub fn run(tree: &Tree) -> Result<Findings> {
                 }
             }
         }
-        scan_negatives(doc, &negative_re, &paragraph_re, &mut negatives)?;
+    }
+    Ok(Links {
+        linked,
+        gaps,
+        ambiguous,
+    })
+}
+
+fn orphan_paths(tree: &Tree, linked: &HashSet<usize>) -> Vec<String> {
+    tree.docs
+        .iter()
+        .enumerate()
+        .filter(|(position, doc)| doc.rel != Path::new(RULES_FILE) && !linked.contains(position))
+        .map(|(_, doc)| doc.rel.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Returns the paths reported as orphans by the structural sweep.
+///
+/// # Errors
+///
+/// Returns an error if a link resolves to an invalid document position.
+pub fn orphans(tree: &Tree) -> Result<Vec<String>> {
+    Ok(orphan_paths(tree, &links(tree)?.linked))
+}
+
+/// Runs the structural sweep for a loaded tree.
+///
+/// # Errors
+///
+/// Returns an error when a regex cannot be constructed.
+pub fn run(tree: &Tree) -> Result<Findings> {
+    let today = today_utc();
+    let (rules_missing, rules_wrong_type, rules_oversize) = match tree.rules() {
+        Some(rules) => (
+            false,
+            rules.front.kind.as_deref() != Some("rules"),
+            (rules.raw.len() > RULES_MAX_BYTES).then_some(rules.raw.len()),
+        ),
+        None => (true, false, None),
+    };
+    let negative_re = negative_claim_re()?;
+    let paragraph_re = paragraph_re()?;
+    let Links {
+        linked,
+        gaps,
+        ambiguous,
+    } = links(tree)?;
+    let mut negatives = Vec::new();
+    for doc in &tree.docs {
+        scan_negatives(doc, negative_re, &paragraph_re, &mut negatives)?;
     }
 
     let mut stale = Vec::new();
@@ -389,13 +431,7 @@ pub fn run(tree: &Tree) -> Result<Findings> {
         )
     });
 
-    let orphans = tree
-        .docs
-        .iter()
-        .enumerate()
-        .filter(|(position, doc)| doc.rel != Path::new(RULES_FILE) && !linked.contains(position))
-        .map(|(_, doc)| doc.rel.to_string_lossy().into_owned())
-        .collect();
+    let orphans = orphan_paths(tree, &linked);
     let schema_violations = records_schema::validate(tree)?;
     let frontmatter_invalid = tree
         .docs
