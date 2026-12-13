@@ -357,7 +357,7 @@ scripts/replay-probe --skills skills --out "$(mktemp -d)"
 image. `--runner <dir>` replaces the image's `run-cycle.sh`, `lib/` and `thread-report.sh` with
 those from the directory; without it the released runner stays in place. `--ctx <file>` replaces
 the image's `ctx` with a static Linux binary. Build one from this checkout with
-`scripts/build-static-ctx <out-file>`. The command prints the runner selection and the binary's
+`scripts/build-static-ctx <out-file>`. The command prints the model, runner selection and binary's
 SHA-256, or says it uses the released binary.
 
 `--max-cost <usd>` sets the model-cost limit, defaulting to 60 dollars. The monitor reads

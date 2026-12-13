@@ -88,6 +88,8 @@ if [ -n "$ctx_set" ]; then
 else
     echo 'replay-probe: released ctx'
 fi
+export CTX_MODEL="${CTX_MODEL:-anthropic/claude-opus-5}"
+printf 'replay-probe: model %s\n' "$CTX_MODEL"
 repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 # The claims control reads no skill, but the image is built with one; the repository's serves.
 [ -z "$claims_control" ] || [ -n "$skills" ] || skills="$repo/skills"
@@ -123,7 +125,6 @@ if [ "$entries" != "." ]; then
     echo 'replay-probe: --out must be empty' >&2
     exit 2
 fi
-export CTX_MODEL="${CTX_MODEL:-anthropic/claude-opus-5}"
 private="$(mktemp -d)"
 suffix="${private##*/}"
 image="ctx-replay-probe:$suffix"

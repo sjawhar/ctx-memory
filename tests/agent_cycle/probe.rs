@@ -1078,6 +1078,60 @@ fn replay_probe_still_requires_skills_for_a_trial() -> Result<()> {
 }
 
 #[test]
+fn replay_probe_prints_the_model_it_passes_to_the_container() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("model-bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\nif [ \"$1\" = run ]; then printf '%s\\n' \"$CTX_MODEL\" >> \"$TEST_ROOT/models\"; fi\n",
+    )?;
+    for (name, configured, expected) in [
+        ("default", None, "anthropic/claude-opus-5"),
+        (
+            "explicit",
+            Some("anthropic/example-model"),
+            "anthropic/example-model",
+        ),
+    ] {
+        let mut command = Command::new("sh");
+        command
+            .arg(repo().join("scripts/replay-probe"))
+            .arg("--skills")
+            .arg(repo().join("skills"))
+            .arg("--out")
+            .arg(rig.root.join(name))
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH")?),
+            )
+            .env("TMPDIR", &rig.root)
+            .env("TEST_ROOT", &rig.root)
+            .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+            .env("ANTHROPIC_API_KEY", "not-a-key");
+        if let Some(model) = configured {
+            command.env("CTX_MODEL", model);
+        } else {
+            command.env_remove("CTX_MODEL");
+        }
+        let out = command.output()?;
+        ok(&out)?;
+        let output = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            output
+                .lines()
+                .any(|line| line == format!("replay-probe: model {expected}")),
+            "{output}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(rig.root.join("models"))?,
+        "anthropic/claude-opus-5\nanthropic/example-model\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn trial_five_sibling_thread_contains_only_its_five_records() -> Result<()> {
     let rig = Rig::new()?;
     rig.copy_fixture()?;
