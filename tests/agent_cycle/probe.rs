@@ -707,6 +707,48 @@ fn replay_probe_uses_the_given_runner_directory() -> Result<()> {
     Ok(())
 }
 
+/// The runner reads `policy.yml` and `ctx-record.ts` from `CTX_RUNNER_ROOT`, `/opt/ctx-memory` in
+/// the image, and run-cycle.sh refuses them unless they are root's and closed to others. So the
+/// probe's `with-runner` stage copies both from the given runner, as root's, 0644: without them a
+/// probe of a branch runner runs the released policy and tools, and a branch that adds a tool
+/// fails at omp's start with no model call. The check reads the stage, and its control is the same
+/// check over the stage with those copies taken out.
+#[test]
+fn the_with_runner_stage_copies_the_runners_policy_and_tools() -> Result<()> {
+    let dockerfile = std::fs::read_to_string(repo().join("probes/replay/Dockerfile"))?;
+    let stage = |text: &str| -> String {
+        text.split("FROM released-runner AS with-runner")
+            .nth(1)
+            .and_then(|rest| rest.split("\nFROM ").next())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let copies_both = |stage: &str| {
+        stage.lines().any(|line| {
+            line.starts_with("COPY --from=runner --chown=0:0 --chmod=0644 ")
+                && line.contains("/policy.yml")
+                && line.contains("/ctx-record.ts")
+                && line.trim_end().ends_with(" /opt/ctx-memory/")
+        })
+    };
+    let with_runner = stage(&dockerfile);
+    ensure!(
+        copies_both(&with_runner),
+        "the with-runner stage does not copy the runner's policy.yml and ctx-record.ts into \
+         /opt/ctx-memory/ as root's: {with_runner}"
+    );
+    let without: String = with_runner
+        .lines()
+        .filter(|line| !line.contains("/ctx-record.ts"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ensure!(
+        !copies_both(&without),
+        "control: the check passes with the copy taken out"
+    );
+    Ok(())
+}
+
 #[test]
 fn replay_probe_keeps_the_released_runner_by_default() -> Result<()> {
     let rig = Rig::new()?;

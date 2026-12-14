@@ -21,6 +21,9 @@ FROM released-runner AS with-runner
 RUN rm -rf /usr/local/bin/lib
 COPY --from=runner --chown=0:0 --chmod=0755 /run-cycle.sh /thread-report.sh /usr/local/bin/
 COPY --from=runner --chown=0:0 /lib/ /usr/local/bin/lib/
+# run-cycle.sh reads the session's policy and tools from CTX_RUNNER_ROOT, /opt/ctx-memory here,
+# and refuses them unless they are root's and closed to others.
+COPY --from=runner --chown=0:0 --chmod=0644 /policy.yml /ctx-record.ts /opt/ctx-memory/
 RUN find /usr/local/bin/lib -type d -exec chmod 0755 {} + \
     && find /usr/local/bin/lib -type f -exec chmod 0644 {} +
 
