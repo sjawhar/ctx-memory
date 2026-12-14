@@ -24,6 +24,8 @@ def session_name($execution):
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 
+# The verdicts a worker's record-review line may give; a line with any other judges nothing.
+def worker_review_verdicts: ["closed", "updated", "unchanged", "noted"];
 def review_verdicts: ["confirmed", "changed"];
 def review_reasons($verdict):
 	if $verdict == "confirmed" then ["current", "unsettled", "conflict"]

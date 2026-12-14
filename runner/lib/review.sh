@@ -175,7 +175,8 @@ review_items() {
 		[inputs | fromjson? | select(.type=="message_end" and .message.role=="assistant") |
 		 .message.content[]? | select(.type=="text") | .text | strings | split("\n")[] |
 		 select(startswith("record-review ")) | ltrimstr("record-review ") | fromjson? |
-		 objects | select(.thread | IN($threads[].thread_key)) | select(.record | record_path)] as $verdicts |
+		 objects | select(.verdict | IN(worker_review_verdicts[])) |
+		 select(.thread | IN($threads[].thread_key)) | select(.record | record_path)] as $verdicts |
 		([ $verdicts[] | select(.verdict=="unchanged") | .record ] +
 		 [ $threads[].records[]? | select(. as $path | any($verdicts[]; .record==$path) | not) ])
 		| reduce .[] as $path ([]; if ($path|record_path) and (index($path)==null) then .+[$path] else . end)' <"$1.events.json")" || return 1

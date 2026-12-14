@@ -191,6 +191,44 @@ fn a_noted_closed_or_updated_verdict_is_not_reviewed() -> Result<()> {
     Ok(())
 }
 
+/// A worker line whose verdict is none of the worker's (`closed`, `updated`, `unchanged`, `noted`)
+/// judges nothing: the listed record it names is reviewed, as if the worker had left no line.
+#[test]
+fn a_listed_record_whose_worker_verdict_cannot_be_read_is_reviewed() -> Result<()> {
+    let line = |verdict: Option<&str>| {
+        let mut line = json!({"thread":"A","record":"decisions/x.md","reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
+        if let (Some(verdict), Some(object)) = (verdict, line.as_object_mut()) {
+            object.insert("verdict".to_owned(), json!(verdict));
+        }
+        line
+    };
+    let result = json!({"done":[{"thread":"A","dispositions":[{"reason":"nothing-new","pointers":["A/0"]}]}],"notes":[]});
+    let mut unreviewed = Vec::new();
+    for (label, verdict) in [
+        ("capitalised", Some("Unchanged")),
+        ("joined", Some("unchanged:current")),
+        ("none", None),
+    ] {
+        let h = Harness::new(&format!("review-unread-verdict-{label}"))?;
+        review_assignment(&h, &["decisions/x.md"])?;
+        h.put(
+            "answers",
+            &json!([{"text":format!("record-review {}\nthread-result {result}", line(verdict))}]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !h.calls().contains("start trial-test.r1v1") {
+            unreviewed.push(label);
+        }
+    }
+    assert_eq!(unreviewed, Vec::<&str>::new());
+    Ok(())
+}
+
 /// A worker's capture holds one event a line, as omp writes it, and its verdicts are read from
 /// every line: with two record writes before the answer, the record the worker updated is not
 /// reviewed, and the one it left unchanged is, though its assignment does not list it.
