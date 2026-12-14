@@ -599,20 +599,25 @@ fn start_session_named(
 
 /// `start_session` starts nothing for a name longer than the 128 characters a session id holds,
 /// and says so: ctx would send that session's requests and commits under no session id. The
-/// control starts the same name with the refusal taken out, and its request goes with no id.
+/// control starts the same name with the limit in the refusal raised past it, and its request
+/// goes with no id.
 #[test]
 fn a_session_name_longer_than_a_session_id_starts_nothing() -> Result<()> {
     let function = crate::fixtures::script_function("start_session")?;
-    let refusal = "\tif [ \"${#start_name}\" -gt 128 ]; then\n\t\techo \"run-cycle: the session name $start_name is ${#start_name} characters, more than the 128 a session id holds; it was not started\" >&2\n\t\treturn 1\n\tfi\n";
+    let limit = "[ \"${#start_name}\" -gt 128 ]";
     ensure!(
-        function.contains(refusal),
-        "start_session no longer holds the refusal this test takes out: {function}"
+        function.contains(limit),
+        "start_session no longer holds the limit this test raises: {function}"
     );
     let name = "a".repeat(129);
     let refused_root = crate::fixtures::scratch("session-name-refused")?;
     let refused = start_session_named(&refused_root, &function, &name);
     let started_root = crate::fixtures::scratch("session-name-control")?;
-    let started = start_session_named(&started_root, &function.replace(refusal, ""), &name);
+    let started = start_session_named(
+        &started_root,
+        &function.replace(limit, "[ \"${#start_name}\" -gt 100000 ]"),
+        &name,
+    );
     let refused_dir = refused_root.join("agent-sessions").join(&name).exists();
     crate::fixtures::remove_scratch(&refused_root)?;
     crate::fixtures::remove_scratch(&started_root)?;
@@ -623,13 +628,9 @@ fn a_session_name_longer_than_a_session_id_starts_nothing() -> Result<()> {
         out.status,
         stderr(&out)
     );
-    assert!(
-        stderr(&out).contains(&format!(
-            "the session name {name} is 129 characters, more than the 128 a session id holds; it was not started"
-        )),
-        "{}",
-        stderr(&out)
-    );
+    // The refusal names the session and its length, whatever its wording.
+    let said = stderr(&out);
+    assert!(said.contains(&name) && said.contains("129"), "{said}");
     let (out, ran, said) = started?;
     ensure!(
         out.status.success() && ran,

@@ -428,7 +428,7 @@ EOF
 			if [ "$review_stop" = terminated ]; then
 				review_counts=false
 			elif [ "$review_stop_reason" = error ]; then
-				review_class="$(model_error_fields "$review_dir.events.json" | sed -n 's/^errorClass \([a-z_]*\).*/\1/p')"
+				review_class="$({ last_model_message "$review_dir.events.json" || echo null; } | jq -r "$(error_class_def)"' error_class' || echo other)"
 				case "$review_class" in overloaded | rate_limited | timeout | connection | server_error) review_counts=false ;; esac
 			fi
 			if [ -n "$review_class" ] && [ "$review_counts" = false ]; then
