@@ -19,7 +19,7 @@ use crate::git::Repo;
 use crate::output::Sink;
 use crate::protocol::{self, Captured, CommandRequest, Draft};
 use crate::redact::one_line;
-use crate::remote::{global_flag, Global};
+use crate::remote::{flags_of, global_flag, Global};
 use crate::tree::Doc;
 
 /// The first words of the commands a remote caller may run.
@@ -397,13 +397,6 @@ fn allowed(argv: &[String], parsed: Option<&cli::Cli>) -> Result<(), String> {
             argv.join(" ")
         )),
     }
-}
-
-/// The arguments a flag may be read out of: those before the first `--`. After it clap reads
-/// every word as the command's own, so `search -- --memory=x` searches for that text and names
-/// no tree.
-fn flags_of(argv: &[String]) -> impl Iterator<Item = &String> {
-    argv.iter().take_while(|argument| *argument != "--")
 }
 
 /// The command's first word. A global flag may stand before it — `ctx --json pending` is what

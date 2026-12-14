@@ -140,12 +140,11 @@ pub struct Delta {
     pub omitted_changes: Option<usize>,
 }
 
-/// The most bytes the delta of one remote answer — `ctx pending`, `ctx delta` — takes on the
-/// wire, as [`Delta::answer_len`] counts them.
+/// The most bytes the delta of one remote answer — `ctx delta` — takes on the wire, as
+/// [`Delta::answer_len`] counts them.
 ///
 /// A host may refuse a larger answer outright: Cloud Run refuses an HTTP/1 response over
-/// 32 MiB. This leaves the rest of an answer, the window list of `ctx pending` included, room
-/// under that.
+/// 32 MiB. This leaves the rest of an answer room under that.
 pub const ANSWER_DELTA_BYTES: usize = 24 * 1024 * 1024;
 
 /// What status changes may take of an answer: a quarter, so a tree with very many records

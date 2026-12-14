@@ -58,6 +58,14 @@ pub fn global_flag(argument: &str) -> Option<Global> {
     }
 }
 
+/// The arguments a flag may be read out of: those before the first `--`. After it clap reads
+/// every word as the command's own, so `search -- --memory=x` searches for that text and names
+/// no tree. The client and the server read flags only here, as they read each one with
+/// [`global_flag`].
+pub fn flags_of(argv: &[String]) -> impl Iterator<Item = &String> {
+    argv.iter().take_while(|argument| *argument != "--")
+}
+
 /// The ctx server, as a client sees it.
 pub struct Client {
     base: String,
@@ -755,8 +763,9 @@ fn report_protocol(sink: &mut Sink<'_>, json: bool, server: Option<u32>) -> Resu
 /// The server takes its arguments as text. A path is the one argument that may be any bytes,
 /// and one that is not text is refused here, before anything is sent.
 fn forwarded_argv() -> Result<Vec<String>> {
-    let mut argv = Vec::new();
-    for argument in std::env::args_os().skip(1) {
+    let arguments = std::env::args_os().skip(1);
+    let mut argv = Vec::with_capacity(arguments.len());
+    for argument in arguments {
         let argument = argument.into_string().map_err(|argument| {
             anyhow!(
                 "the argument {} is not text, and a ctx server takes its arguments as text",
@@ -776,30 +785,18 @@ fn forwarded_argv() -> Result<Vec<String>> {
 /// refused by every server with `unexpected argument '--json' found`. Everything after the first
 /// `--` is the command's own word and stays as written. `--memory` does not travel: the server
 /// refuses it, and it stays where the caller wrote it so that refusal still names it.
-#[must_use]
-pub fn forwarded_order(arguments: Vec<String>) -> Vec<String> {
-    let mut argv = Vec::new();
-    let mut globals = Vec::new();
-    let mut rest = Vec::new();
-    let mut separated = false;
-    for argument in arguments {
-        if separated {
-            rest.push(argument);
-            continue;
-        }
-        if argument == "--" {
-            separated = true;
-            rest.push(argument);
-            continue;
-        }
-        match global_flag(&argument) {
-            Some(Global::Json | Global::ContentNet) => globals.push(argument),
-            Some(Global::Memory) | None => argv.push(argument),
-        }
-    }
-    argv.extend(globals);
-    argv.extend(rest);
-    argv
+fn forwarded_order(mut arguments: Vec<String>) -> Vec<String> {
+    let separator = flags_of(&arguments).count();
+    let (flags, _) = arguments.split_at_mut(separator);
+    // A stable sort on whether each argument travels moves the flags that travel behind the
+    // rest, each group in the order written, in place.
+    flags.sort_by_key(|argument| {
+        matches!(
+            global_flag(argument),
+            Some(Global::Json | Global::ContentNet)
+        )
+    });
+    arguments
 }
 
 /// The files on this machine that a `cite verify` names, as drafts the server checks as text.

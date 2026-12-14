@@ -25,13 +25,22 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 /**
  * The most a read tool returns, in bytes: 1.19 times the largest thread and 1.63 times the largest
- * record measured, and about 65,000 tokens. policy.yml's tools.artifactSpillThreshold is above it,
- * so a whole answer is never spilled.
+ * record measured, and about 65,000 tokens.
  */
 const READ_LIMIT_BYTES = 262144;
 
+/** The seven read tools; each runs one read subcommand of `ctx --json`. */
+type ReadTool =
+	| "ctx_rules"
+	| "ctx_record_show"
+	| "ctx_resolve"
+	| "ctx_open"
+	| "ctx_pending"
+	| "ctx_search"
+	| "ctx_dossier";
+
 /** What a read tool's refusal of a too-long answer tells the session to ask instead. */
-function askInstead(tool: string, argv: string[]): string {
+function askInstead(tool: ReadTool, argv: string[]): string {
 	switch (tool) {
 		case "ctx_resolve":
 			return argv.includes("--thread")
@@ -47,7 +56,7 @@ function askInstead(tool: string, argv: string[]): string {
 			return "Ask again with limit 1. If that is refused too, the window's next message is too long to list even alone: write nothing, name this in your report, and end without the result line.";
 		case "ctx_dossier":
 			return "Name the entity more narrowly.";
-		default:
+		case "ctx_rules":
 			return "The rules page and schemas are too long to read: write nothing, name this in your report, and end without the result or completion line.";
 	}
 }
@@ -56,7 +65,7 @@ function askInstead(tool: string, argv: string[]): string {
  * Runs `ctx --json <argv>` for read tool `tool`. A missing record (exit 2) or a pointer that names
  * no message (exit 1) fails with ctx's own JSON answer, which the job log reads as exit-<n>.
  */
-async function readCtx(tool: string, argv: string[], signal: AbortSignal | undefined) {
+async function readCtx(tool: ReadTool, argv: string[], signal: AbortSignal | undefined) {
 	const child = Bun.spawn(["ctx", "--json", ...argv], {
 		stdin: "ignore",
 		stdout: "pipe",
@@ -180,7 +189,7 @@ export default function (pi: ExtensionAPI) {
 		execute: (_id, params, signal) => ctx(["record", "rm", "--", params.path], undefined, signal),
 	});
 	const whole =
-		" It returns ctx's JSON answer whole. An answer over 262144 bytes is refused: the tool returns " +
+		` It returns ctx's JSON answer whole. An answer over ${READ_LIMIT_BYTES} bytes is refused: the tool returns ` +
 		"none of it and says what to ask instead.";
 	pi.registerTool({
 		name: "ctx_rules",

@@ -207,10 +207,11 @@ summarize_events() {
 			| ($text | startswith("stale_record: "))
 				or any($text | envelope | .error | objects | .message | strings; startswith("stale_record: "));
 		def envelope_findings: [envelope | .data | objects | .findings | arrays | .[] | objects];
+		def result_text: [.result.content[]? | select(.type? == "text") | .text | strings] | join("\n");
 		# omp marks a result it cut with a line of its own, "[…]", that says lines were truncated to
 		# a column, that a middle was elided, or where to read the full output
 		# (packages/tui/src/tools/output-meta.ts at the pinned release).
-		def cut: [.result.content[]? | select(.type? == "text") | .text | strings] | join("\n") | split("\n")
+		def cut: result_text | split("\n")
 			| any(.[]; startswith("[") and endswith("]")
 				and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")));
 		def outcome:
@@ -218,7 +219,7 @@ summarize_events() {
 			elif .result.details.tooLong? == true then
 				{result: "too-long", bytes: (.result.details.bytes | if type == "number" then . else null end)}
 			else
-				([.result.content[]? | select(.type? == "text") | .text | strings] | join("\n")) as $text
+				result_text as $text
 				| (.toolName == "ctx_record_put" or .toolName == "ctx_record_rm") as $record_tool
 				| ($text | envelope_findings) as $findings
 				| if $record_tool and ($text | stale_answer) then {result: "stale"}

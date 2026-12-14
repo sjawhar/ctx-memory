@@ -110,6 +110,35 @@ fn the_cycle_holds_only_the_tools_it_needs() -> Result<()> {
     Ok(())
 }
 
+/// omp spills a tool result over `tools.artifactSpillThreshold` KB to an artifact and shows the
+/// model only a cut view of it, so the threshold stays above the most a read tool returns
+/// (`READ_LIMIT_BYTES` in `runner/ctx-record.ts`), whether omp's KB is 1,000 or 1,024 bytes. Its
+/// control: the same check passes no threshold just under the limit.
+#[test]
+fn no_answer_a_read_tool_returns_is_spilled() -> Result<()> {
+    let limit: u64 = runner("ctx-record.ts")?
+        .lines()
+        .find_map(|line| line.strip_prefix("const READ_LIMIT_BYTES = "))
+        .and_then(|rest| rest.trim_end_matches(';').parse().ok())
+        .context("runner/ctx-record.ts sets no READ_LIMIT_BYTES")?;
+    let threshold = policy()?
+        .pointer("/tools/artifactSpillThreshold")
+        .and_then(Value::as_u64)
+        .context("the policy sets no tools.artifactSpillThreshold, so omp spills at its own")?;
+    let above_limit = |kb: u64| kb * 1000 > limit;
+    ensure!(
+        above_limit(threshold),
+        "tools.artifactSpillThreshold is {threshold} KB, not above the read tools' {limit} bytes, \
+         so omp spills an answer a read tool returns whole"
+    );
+    ensure!(
+        !above_limit(limit / 1000),
+        "control: a threshold of {} KB passes the check",
+        limit / 1000
+    );
+    Ok(())
+}
+
 #[test]
 fn the_shell_runs_ctx_and_nothing_else() -> Result<()> {
     let policy = policy()?;

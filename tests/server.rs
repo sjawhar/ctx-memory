@@ -3061,7 +3061,8 @@ fn the_read_door_answers_ctx_thread() -> Result<()> {
 }
 
 /// Each read tool's argv, exactly as `runner/ctx-record.ts` builds it, with the subcommand its
-/// answer names.
+/// answer names, and last a search with `--content-net`, the other flag that travels, which no
+/// read tool passes.
 fn read_tool_argvs() -> [(&'static str, Vec<&'static str>); 10] {
     [
         ("rules", vec!["--json", "rules"]),
