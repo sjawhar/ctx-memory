@@ -5,9 +5,74 @@ use serde::Serialize;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::tree::{parse_front, yaml_options, QuoteEntry};
+use crate::tree::{parse_front, yaml_options, Front, QuoteEntry};
 
 const MAX_LINE_SWAP_ATTEMPTS: usize = 32;
+
+/// The work one settlement did. Tests count it to show that the settlement stays linear in
+/// the record, without timing the machine.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Work {
+    /// Quotes deduplication looked at.
+    keys: usize,
+    /// Lines [`keep_lines`] matched or stored by their normalized form.
+    lines: usize,
+    /// Comparisons of one [`Key`] with another.
+    comparisons: usize,
+    /// Whole frontmatters parsed.
+    parses: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORK: std::cell::Cell<Work> = const {
+        std::cell::Cell::new(Work { keys: 0, lines: 0, comparisons: 0, parses: 0 })
+    };
+}
+
+/// Adds to this thread's [`Work`].
+#[cfg(test)]
+fn tally(add: impl FnOnce(&mut Work)) {
+    WORK.with(|work| {
+        let mut now = work.get();
+        add(&mut now);
+        work.set(now);
+    });
+}
+
+/// What settlement looks up by equality: a quote's serialized form, or a line's normalized form.
+struct Key(String);
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        tally(|work| work.comparisons += 1);
+        self.0 == other.0
+    }
+}
+
+impl Eq for Key {}
+
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+/// Parses a frontmatter as a YAML value.
+fn parse_value(front: &str) -> Option<Value> {
+    #[cfg(test)]
+    tally(|work| work.parses += 1);
+    serde_saphyr::from_str_with_options(front, yaml_options()).ok()
+}
+
+/// Parses a frontmatter as the typed view the tree reads.
+fn parse_typed(front: &str) -> Option<Front> {
+    #[cfg(test)]
+    tally(|work| work.parses += 1);
+    parse_front(front).ok()
+}
 
 pub(super) struct Settled<'a> {
     pub text: Cow<'a, str>,
@@ -27,7 +92,7 @@ pub(super) fn settle<'a>(stored: &str, sent: &'a str) -> Settled<'a> {
     else {
         return unchanged();
     };
-    let Ok(old) = serde_saphyr::from_str_with_options::<Value>(stored_front, yaml_options()) else {
+    let Some(old) = parse_value(stored_front) else {
         return unchanged();
     };
     let Some(new) = parsed_sent_frontmatter(stored_front, sent_front, &old) else {
@@ -84,9 +149,7 @@ fn parsed_sent_frontmatter<'a>(
     if stored_front == sent_front {
         Some(Cow::Borrowed(old))
     } else {
-        serde_saphyr::from_str_with_options(sent_front, yaml_options())
-            .ok()
-            .map(Cow::Owned)
+        parse_value(sent_front).map(Cow::Owned)
     }
 }
 
@@ -122,7 +185,7 @@ fn same_frontmatter(candidate: &str, sent_json: &str) -> bool {
     let Some((front, _)) = parts(candidate) else {
         return false;
     };
-    let Ok(candidate) = serde_saphyr::from_str_with_options::<Value>(front, yaml_options()) else {
+    let Some(candidate) = parse_value(front) else {
         return false;
     };
     let Ok(candidate) = serde_json::to_string(&candidate) else {
@@ -156,7 +219,7 @@ fn has_float(value: &Value) -> bool {
 }
 
 fn equivalent_typed_frontmatter(stored: &str, sent: &str) -> bool {
-    let (Ok(mut stored), Ok(mut sent)) = (parse_front(stored), parse_front(sent)) else {
+    let (Some(mut stored), Some(mut sent)) = (parse_typed(stored), parse_typed(sent)) else {
         return false;
     };
     deduplicate_typed_quotes(&mut stored.quotes);
@@ -201,9 +264,11 @@ fn unique_quotes(quotes: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-fn first_occurrence<T: Serialize + ?Sized>(seen: &mut HashSet<String>, value: &T) -> bool {
+fn first_occurrence<T: Serialize + ?Sized>(seen: &mut HashSet<Key>, value: &T) -> bool {
+    #[cfg(test)]
+    tally(|work| work.keys += 1);
     match serde_json::to_string(value) {
-        Ok(key) => seen.insert(key),
+        Ok(key) => seen.insert(Key(key)),
         Err(_) => true,
     }
 }
@@ -212,17 +277,19 @@ fn keep_lines<'a>(stored: &str, sent: &'a str, front: bool) -> (Cow<'a, str>, bo
     if stored == sent {
         return (Cow::Borrowed(sent), false);
     }
-    let mut old: HashMap<String, VecDeque<&str>> = HashMap::new();
+    let mut old: HashMap<Key, VecDeque<&str>> = HashMap::new();
     for line in stored.split_inclusive('\n') {
-        old.entry(normalized_line(line, front))
+        old.entry(line_key(line, front))
             .or_default()
             .push_back(line);
     }
     let mut text = String::with_capacity(sent.len());
     let mut kept = false;
     for line in sent.split_inclusive('\n') {
-        let normalized = normalized_line(line, front);
-        if let Some(original) = old.get_mut(&normalized).and_then(VecDeque::pop_front) {
+        if let Some(original) = old
+            .get_mut(&line_key(line, front))
+            .and_then(VecDeque::pop_front)
+        {
             text.push_str(original);
             kept |= original != line;
         } else {
@@ -230,6 +297,13 @@ fn keep_lines<'a>(stored: &str, sent: &'a str, front: bool) -> (Cow<'a, str>, bo
         }
     }
     (Cow::Owned(text), kept)
+}
+
+/// The key [`keep_lines`] matches `line` by.
+fn line_key(line: &str, front: bool) -> Key {
+    #[cfg(test)]
+    tally(|work| work.lines += 1);
+    Key(normalized_line(line, front))
 }
 
 fn normalized_line(line: &str, front: bool) -> String {
@@ -283,7 +357,9 @@ fn normalized_line(line: &str, front: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_lines, parsed_sent_frontmatter, settle};
+    use super::{
+        keep_lines, parsed_sent_frontmatter, settle, Settled, Work, MAX_LINE_SWAP_ATTEMPTS, WORK,
+    };
     use serde_json::json;
     use std::borrow::Cow;
 
@@ -373,13 +449,40 @@ mod tests {
         assert_eq!(settle(STORED, &sent).text, STORED);
     }
 
+    /// How many quotes [`many_quote_entries`] writes.
+    const MANY: usize = 20_000;
+
     fn many_quote_entries() -> Result<String, std::fmt::Error> {
         use std::fmt::Write as _;
         let mut quotes = String::new();
-        for index in 0..20_000 {
+        for index in 0..MANY {
             write!(&mut quotes, "  - quote: \"statement with a shared repeated prefix {index:05}\"\n    source: \"echo:x/{index:05}\"\n")?;
         }
         Ok(quotes)
+    }
+
+    /// Settles `stored` against `sent`, with the work this thread counted while it did.
+    fn counted<'a>(stored: &str, sent: &'a str) -> (Settled<'a>, Work) {
+        WORK.with(|work| work.set(Work::default()));
+        let settled = settle(stored, sent);
+        let work = WORK.with(std::cell::Cell::get);
+        eprintln!("settlement work: {work:?}");
+        (settled, work)
+    }
+
+    /// Asserts that the settlement compared each quote key or line key with another only a
+    /// few times. A hash table compares two keys only when they are equal or seven bits of
+    /// their hashes match, about one unequal key in 128, so these tests average under two
+    /// comparisons a key; four leaves a margin random hashes cannot reach. A scan of the keys
+    /// seen so far would compare each with every earlier one: thousands a key here.
+    fn assert_linear(work: Work) {
+        assert!(
+            work.comparisons <= 4 * (work.keys + work.lines),
+            "{} comparisons for {} quote keys and {} line keys: {work:?}",
+            work.comparisons,
+            work.keys,
+            work.lines
+        );
     }
 
     #[test]
@@ -387,20 +490,15 @@ mod tests {
         let quotes = many_quote_entries()?;
         let stored = format!("---\nquotes:\n{quotes}status: open\n---\nBody\n");
         let sent = format!("---\nquotes:\n{quotes}status: closed\n---\nBody\n");
-        let started = std::time::Instant::now();
-        let result = settle(&stored, &sent);
-        let elapsed = started.elapsed();
-        eprintln!("status-change settlement: {elapsed:?}");
-        let limit = if cfg!(debug_assertions) {
-            std::time::Duration::from_secs(10)
-        } else {
-            std::time::Duration::from_secs(1)
-        };
+        let (result, work) = counted(&stored, &sent);
         assert_eq!(result.text, sent);
-        assert!(
-            elapsed < limit,
-            "settlement took {elapsed:?}, limit {limit:?}"
-        );
+        // Each side's quotes are deduplicated, and each side's frontmatter lines (two per
+        // quote, the `---` lines, `quotes:` and `status:`) matched by their normalized form.
+        assert_eq!(work.keys, 2 * MANY, "{work:?}");
+        assert_eq!(work.lines, 2 * (2 * MANY + 4), "{work:?}");
+        assert_linear(work);
+        // Each side's frontmatter is parsed once.
+        assert_eq!(work.parses, 2, "{work:?}");
         Ok(())
     }
 
@@ -409,21 +507,15 @@ mod tests {
         let quotes = many_quote_entries()?;
         let stored = format!("---\nstatus: open\nquotes:\n{quotes}---\nBody\n");
         let sent = format!("---\nquotes:\n{quotes}status: open\n---\nBody\n");
-        let started = std::time::Instant::now();
-        let result = settle(&stored, &sent);
-        let elapsed = started.elapsed();
-        eprintln!("key-reordering settlement: {elapsed:?}");
-        let limit = if cfg!(debug_assertions) {
-            std::time::Duration::from_secs(10)
-        } else {
-            std::time::Duration::from_secs(1)
-        };
+        let (result, work) = counted(&stored, &sent);
         assert_eq!(result.text, stored);
         assert_eq!(result.kept, ["equivalent"]);
-        assert!(
-            elapsed < limit,
-            "settlement took {elapsed:?}, limit {limit:?}"
-        );
+        // Each side's typed quotes are deduplicated.
+        assert_eq!(work.keys, 2 * MANY, "{work:?}");
+        assert_eq!(work.lines, 0, "{work:?}");
+        assert_linear(work);
+        // Each side's frontmatter is parsed once as a value and once as its typed view.
+        assert_eq!(work.parses, 4, "{work:?}");
         Ok(())
     }
 
@@ -467,25 +559,21 @@ mod tests {
     }
 
     #[test]
-    fn a_large_block_scalar_has_bounded_settlement_time() {
+    fn a_large_block_scalar_has_bounded_reparses() {
         let stored = format!(
             "---\nvalue: |\n{}---\nBody\n",
             "  \"\\u2019\"\n".repeat(16_000)
         );
         let sent = format!("---\nvalue: |\n{}---\nBody\n", "  \"’\"\n".repeat(16_000));
-        let started = std::time::Instant::now();
-        let result = settle(&stored, &sent);
-        let elapsed = started.elapsed();
-        let limit = if cfg!(debug_assertions) {
-            std::time::Duration::from_secs(10)
-        } else {
-            std::time::Duration::from_secs(1)
-        };
+        let (result, work) = counted(&stored, &sent);
         assert_eq!(result.text, sent);
-        assert!(
-            elapsed < limit,
-            "settlement took {elapsed:?}, limit {limit:?}"
-        );
+        // Each side's 16,003 frontmatter lines are matched by their normalized form.
+        assert_eq!(work.lines, 2 * 16_003, "{work:?}");
+        assert_eq!(work.keys, 0, "{work:?}");
+        assert_linear(work);
+        // Each side is parsed once, the kept spelling once, and each line swap tried reparses
+        // the whole frontmatter: at most MAX_LINE_SWAP_ATTEMPTS of the 16,000 lines.
+        assert_eq!(work.parses, 3 + MAX_LINE_SWAP_ATTEMPTS, "{work:?}");
     }
 
     #[test]
