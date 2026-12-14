@@ -2083,6 +2083,12 @@ esac
     Ok(())
 }
 
+/// A stop that comes while the probe starts its run, after `docker start` waits to open the
+/// output FIFO and before `tee` opens it, must not leave a child blocked on a FIFO that nobody
+/// will open: the probe ends without anyone releasing it. A probe that did leave one would wait
+/// for its watchdog, so the copy run here gives the watchdog a timer longer than the test waits.
+/// The test waits until the probe has removed its FIFO, however slow the machine; if the FIFO is
+/// still there after 120 s, the probe is stuck, and the test releases it and fails.
 #[test]
 fn interruption_during_fifo_startup_does_not_wait_for_a_missing_reader() -> Result<()> {
     let rig = Rig::new()?;
@@ -2102,6 +2108,12 @@ fn interruption_during_fifo_startup_does_not_wait_for_a_missing_reader() -> Resu
         "            timer=$!\n            sleep 1\n",
         1,
     );
+    let watchdog_timer = "sleep 5 &\n";
+    ensure!(
+        original.matches(watchdog_timer).count() == 1,
+        "watchdog timer"
+    );
+    let original = original.replacen(watchdog_timer, "sleep 300 &\n", 1);
     let anchor = "run_pid=$!\n";
     ensure!(
         original.matches(anchor).count() == 1,
@@ -2109,7 +2121,8 @@ fn interruption_during_fifo_startup_does_not_wait_for_a_missing_reader() -> Resu
     );
     let signal = r#"run_pid=$!
 (
-    sleep 2
+    deadline=$(($(date +%s) + 120))
+    while [ -p "$private/output" ] && [ "$(date +%s)" -lt "$deadline" ]; do sleep 0.1; done
     [ -p "$private/output" ] || exit 0
     : > "$TEST_ROOT/unblock"
     timeout 1 sh -c ': > "$1"' sh "$private/monitor" || :
