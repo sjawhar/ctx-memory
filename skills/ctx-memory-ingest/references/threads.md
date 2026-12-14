@@ -52,16 +52,11 @@
      source states. If the record's question stays open, say only that no cited source
      answers it. A line another reference requires is allowed.
    - **Unchanged:** Give the reason. Use `unsettled` only when the message adds no such
-     fact and does not settle the item. For a record of another thread, `unsettled` also
-     means the message adds only context (step 9).
+     fact and does not settle the item.
    A passed due date or meeting date alone settles nothing; for a meeting it gives only
    `unconfirmed`. Report a status change to `unconfirmed` as `updated`.
-   Apply the thread-citation boundary in step 9 to each judgment. When a message changes a
-   record that does not cite this thread in one of step 9's three ways, emit the step 9 note
-   with the message as `pointer`: `settle` when it settles the item, `update` otherwise.
-   Report that record with verdict `noted` and reason `other-thread`. When the message adds
-   only context to such a record, emit no note, and report the record `unchanged` with
-   reason `unsettled` and the message in `evidence`.
+   Judge a record of another thread by
+   `skill://ctx-memory-ingest/references/other-thread.md`.
 6. Read this thread's context entry and
    `skill://ctx-memory-ingest/references/context.md`, which says what context may change,
    what it never changes, and when a handoff note carries `from_context: true`.

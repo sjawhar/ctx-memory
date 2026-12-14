@@ -31,7 +31,14 @@ changes such a record only in one of three ways:
 Any other fact is context: every field keeps its value, the source is not that event, and
 the three conditions above do not all hold. Context gets no note. Give the record
 `unchanged` with reason `unsettled` and the source in `evidence`. Give the message the
-disposition it would have if that record did not exist.
+disposition it would have if that record did not exist. For a record of another thread,
+`unsettled` also means the message adds only context.
 
-Step 5 and its Close or update text rule are in
+When a message changes a record that does not cite this thread in one of the three ways,
+emit the step 9 note with the message as `pointer`: `settle` when it settles the item,
+`update` otherwise. Report that record with verdict `noted` and reason `other-thread`. When
+the message adds only context to such a record, emit no note, and report the record
+`unchanged` with reason `unsettled` and the message in `evidence`.
+
+Steps 5 and 9 and the Close or update text rule are in
 `skill://ctx-memory-ingest/references/threads.md`.
