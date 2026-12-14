@@ -1897,3 +1897,104 @@ fn a_cross_session_that_never_started_counts_no_failure() -> Result<()> {
     ensure!(state.pointer("/handled/A").is_some(), "{state}");
     Ok(())
 }
+
+/// The first cross session, too, when it never starts (the workers left the run no minute for
+/// it): its threads go back and count no failure.
+#[test]
+fn a_first_cross_session_that_never_started_counts_no_failure() -> Result<()> {
+    let h = Harness::new("thread-cross-first-not-started")?;
+    two_chunk_notes(&h)?;
+    h.put("answers", &json!([{"notes":notes_a_b(&h)?,"elapsed":3100}]))?;
+    let out = h.run("run_started=100; run_thread_round 1 || :")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!h.calls().contains("start trial-test.r1x"), "{stderr}");
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    for key in ["A", "B"] {
+        ensure!(
+            state.pointer(&format!("/failed/{key}")).is_none(),
+            "{key}: {state}\n{stderr}"
+        );
+        ensure!(
+            state.pointer(&format!("/handled/{key}")).is_none(),
+            "{key}: {state}"
+        );
+    }
+    Ok(())
+}
+
+/// The last cross session writes the cycle log, which names every declined and unapplied note,
+/// so its round file's `earlier` lists the earlier chunks' notes with their acknowledgements.
+#[test]
+fn the_last_cross_session_is_given_the_earlier_chunks_acknowledgements() -> Result<()> {
+    let h = Harness::new("thread-cross-chunk-earlier")?;
+    two_chunk_notes(&h)?;
+    let result = json!({
+        "applied":[{"thread":"A","record":"decisions/b.md","pointer":"echo:C0EXAMPLE01/1"}],
+        "declined":[{"thread":"A","record":"decisions/a.md","pointer":"echo:C0EXAMPLE01/1","reason":"nothing-new"}]
+    });
+    h.put(
+        "answers",
+        &json!([
+            {"notes":notes_a_b(&h)?},
+            {"written":["decisions/b.md"],"text":format!("cross-thread-result {result}\ncross-thread step complete")},
+            {}
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1 || :")?;
+    let round = h.get("data/agent-sessions/trial-test.r1x2.round.json")?;
+    let earlier: Vec<(String, String, String)> = round
+        .get("earlier")
+        .and_then(Value::as_array)
+        .with_context(|| {
+            format!(
+                "no earlier list in {round}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })?
+        .iter()
+        .map(|n| {
+            let text = |key: &str| {
+                n.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            (text("record"), text("ack"), text("reason"))
+        })
+        .collect();
+    assert_eq!(
+        earlier,
+        [
+            ("decisions/a.md", "declined", "nothing-new"),
+            ("decisions/b.md", "applied", ""),
+            ("decisions/c.md", "none", ""),
+        ]
+        .map(|(r, a, s)| (r.to_owned(), a.to_owned(), s.to_owned()))
+    );
+    let first = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
+    assert_eq!(first.get("earlier"), Some(&json!([])), "{first}");
+    Ok(())
+}
+
+/// A cite gate that finished is never logged as skipped, even when the round then fails to write
+/// its notes file.
+#[test]
+fn a_finished_gate_is_not_logged_as_skipped() -> Result<()> {
+    let h = Harness::new("thread-gate-not-skipped")?;
+    let mut with_record = thread("A", 1, &["w1"]);
+    with_record
+        .as_object_mut()
+        .context("thread")?
+        .insert("records".into(), json!(["decisions/r.md"]));
+    h.put("pending", &answer(&[("w1", None)], &[with_record]))?;
+    let changed = json!({"record":"decisions/r.md","verdict":"changed","reason":"settled","evidence":["echo:C0EXAMPLE01/9"]});
+    h.put(
+        "answers",
+        &json!([{}, {"text":format!("review-verdict {changed}")}, {}]),
+    )?;
+    let out = h.run("report_note_acks() { return 1; }; run_thread_round 1 || :")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(h.calls().contains("start trial-test.r1g"), "{stderr}");
+    assert!(!stderr.contains("cite gate skipped"), "{stderr}");
+    Ok(())
+}

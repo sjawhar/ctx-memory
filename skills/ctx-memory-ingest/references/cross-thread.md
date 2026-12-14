@@ -70,7 +70,10 @@
    flag is true: read the round file's `changes` and your own successful put answers'
    `data.changes`. Successful puts with only false flags write no entry. Read the cycle-log
    path with `ctx_record_show` and write with that sha (`"absent"` only for a
-   genuinely new path). Include outcomes, changes, declined and unapplied notes, and gaps.
+   genuinely new path). Include outcomes, changes, declined and unapplied notes, and gaps:
+   your own notes, and the round file's `earlier`, which lists the notes the round's earlier
+   cross sessions were given, each with its `ack` (`applied`, `declined` with its `reason`, or
+   `none` for one they left unapplied).
    Replay writes no entry. Do not mint pipeline-bookkeeping records.
 8. Run `ctx sweep` last, after all writes. Fix findings caused by the round's writes using
    guarded writes; sweep again after a fix, and report any other findings.

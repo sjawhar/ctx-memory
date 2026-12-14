@@ -1187,6 +1187,110 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
     Ok(())
 }
 
+/// A handed-on pointer's ledger line names the session that applied the record it names: notes
+/// on four records go to two cross sessions, the first declines its three and the second applies
+/// d.md, so the line for the pointer names `decisions/d.md` and the second session.
+#[test]
+fn a_handoff_ledger_line_names_the_session_that_applied_its_record() -> Result<()> {
+    let h = fixture("ledger-handoff-session")?;
+    let notes: Vec<Value> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| note(&format!("decisions/{name}.md"), true))
+        .collect();
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"handed_on":"decisions/a.md","pointers":[NEW]}),
+                &notes
+            ),
+            cross(
+                vec![],
+                ["a", "b", "c"]
+                    .iter()
+                    .map(|name| ack(&format!("decisions/{name}.md"), Some("nothing-new")))
+                    .collect(),
+                &[]
+            ),
+            cross(
+                vec![ack("decisions/d.md", None)],
+                vec![],
+                &["decisions/d.md"]
+            )
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{stderr}");
+    let ledger = std::fs::read_to_string(h.root.join("data/dispositions/w1.jsonl"))?;
+    let line = ledger
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line.get("pointer") == Some(&json!(NEW)))
+        .with_context(|| format!("no line for {NEW} in {ledger}"))?;
+    assert_eq!(line.get("record"), Some(&json!("decisions/d.md")), "{line}");
+    assert_eq!(
+        line.get("session"),
+        Some(&json!("trial-test.r1x2")),
+        "{line}"
+    );
+    Ok(())
+}
+
+/// A failure the gate never produced is not counted. When a later chunk does not start, a note an
+/// earlier chunk applied without the citation loses its acknowledgement, but its thread counts no
+/// failure, since no gate judged the note. The control in the same test is a round whose gate
+/// started with the note and did not finish (it moved the marker): the note was the gate's, so its
+/// thread counts the failure.
+#[test]
+fn a_note_the_gate_never_judged_counts_no_failure() -> Result<()> {
+    for gate_ran in [false, true] {
+        let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        std::fs::write(h.root.join("after-session"), "#!/bin/sh\n")?;
+        let records: &[&str] = if gate_ran {
+            &["a", "b", "c"]
+        } else {
+            &["a", "b", "c", "e"]
+        };
+        let notes: Vec<Value> = records
+            .iter()
+            .map(|name| proved(&format!("decisions/{name}.md"), PROOF))
+            .collect();
+        let written = json!(["decisions/a.md", "decisions/b.md", "decisions/c.md"]);
+        let answers = if gate_ran {
+            json!([
+                worker(json!({"handed_on":"decisions/a.md","pointers":[NEW]}), &notes),
+                {"written":written},
+                {"moves_marker":true}
+            ])
+        } else {
+            json!([
+                worker(json!({"handed_on":"decisions/a.md","pointers":[NEW]}), &notes),
+                {"elapsed":2850,"written":written},
+                {}
+            ])
+        };
+        h.put("answers", &answers)?;
+        let out = h.run("run_started=100; run_thread_round 1")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            !out.status.success(),
+            "{gate_ran}: the round passed: {stderr}"
+        );
+        assert_eq!(
+            h.calls().contains("start trial-test.r1g"),
+            gate_ran,
+            "{gate_ran}: {stderr}"
+        );
+        assert_eq!(
+            state_count(&h)?,
+            if gate_ran { Some(1) } else { None },
+            "{gate_ran}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn the_cite_gate_reruns_a_declined_positive_note() -> Result<()> {
     let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
