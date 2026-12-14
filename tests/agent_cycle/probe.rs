@@ -1384,14 +1384,17 @@ fn replay_probe_builds_a_static_ctx_into_the_image() -> Result<()> {
     let rig = Rig::new()?;
     // An x86-64 ELF executable header with no program headers, so no dynamic section and no
     // NEEDED entry: what readelf reads in a static binary.
-    let mut elf = vec![0u8; 64];
-    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-    elf[16] = 2;
-    elf[18] = 0x3e;
-    elf[20] = 1;
-    elf[52] = 64;
-    elf[54] = 56;
-    elf[58] = 64;
+    let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    elf.resize(16, 0);
+    elf.extend_from_slice(&2u16.to_le_bytes()); // e_type: executable
+    elf.extend_from_slice(&0x3eu16.to_le_bytes()); // e_machine: x86-64
+    elf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+    elf.resize(52, 0); // e_entry, e_phoff, e_shoff, e_flags
+    elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+    elf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    elf.resize(64, 0); // e_shnum, e_shstrndx
     let ctx = rig.root.join("ctx");
     std::fs::write(&ctx, &elf)?;
     let bin = rig.root.join("bin");
