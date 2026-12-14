@@ -191,6 +191,46 @@ fn a_noted_closed_or_updated_verdict_is_not_reviewed() -> Result<()> {
     Ok(())
 }
 
+/// A worker's capture holds one event a line, as omp writes it, and its verdicts are read from
+/// every line: with two record writes before the answer, the record the worker updated is not
+/// reviewed, and the one it left unchanged is, though its assignment does not list it.
+#[test]
+fn verdicts_are_read_from_every_line_of_a_worker_capture() -> Result<()> {
+    let h = Harness::new("review-capture-lines")?;
+    review_assignment(&h, &["decisions/x.md"])?;
+    let updated = json!({"thread":"A","record":"decisions/x.md","verdict":"updated","reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
+    let unchanged = json!({"thread":"A","record":"decisions/y.md","verdict":"unchanged","reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
+    let result = json!({"done":[{"thread":"A","dispositions":[{"reason":"nothing-new","pointers":["A/0"]}]}],"notes":[]});
+    h.put(
+        "answers",
+        &json!([{
+            "text": format!("record-review {updated}\nrecord-review {unchanged}\nthread-result {result}"),
+            "written": ["decisions/x.md", "decisions/other.md"]
+        }]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The round's end seals the worker's directory, which moves its capture in.
+    let capture = std::fs::read_to_string(
+        h.root
+            .join("data/agent-sessions/trial-test.r1w1/events.jsonl"),
+    )
+    .context("the worker's sealed capture")?;
+    ensure!(
+        capture.lines().count() > 2,
+        "the worker's capture is not one event a line: {capture}"
+    );
+    assert_eq!(
+        h.get("data/agent-sessions/trial-test.r1v1.inputs/review.json")?,
+        json!({"records":["decisions/y.md"]})
+    );
+    Ok(())
+}
+
 #[test]
 fn a_record_in_a_closed_status_is_not_reviewed() -> Result<()> {
     for (kind, status, reviewed) in [

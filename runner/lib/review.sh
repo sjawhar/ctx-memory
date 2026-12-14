@@ -169,7 +169,7 @@ review_items() {
 	[ "$2" -eq 0 ] || { printf '%s\n' '[]'; return; }
 	review_worker="${1##*/}"
 	review_assignment="$1.threads.json"
-	review_candidates="$(jq -Rsn -L "$runner_lib" --slurpfile assignment "$review_assignment" '
+	review_candidates="$(jq -Rn -L "$runner_lib" --slurpfile assignment "$review_assignment" '
 		include "contract";
 		$assignment[0].threads as $threads |
 		[inputs | fromjson? | select(.type=="message_end" and .message.role=="assistant") |

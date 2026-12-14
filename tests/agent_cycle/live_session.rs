@@ -1758,3 +1758,67 @@ fn a_live_session_leaves_no_model_or_tool_text_on_disk() -> Result<()> {
     );
     Ok(())
 }
+
+/// A worker's capture is omp's whole event stream, one JSON event a line, and the runner reads the
+/// worker's verdicts from every line of it: of the two records the live session judged, the one it
+/// updated is not reviewed, and the one it left unchanged is, though the worker's assignment does
+/// not list it. No model is called.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_workers_verdicts_decide_what_is_reviewed() -> Result<()> {
+    let omp = pinned_omp()?;
+    let root = scratch("live-review-items")?;
+    let verdict = |record: &str, verdict: &str| json!({"thread":"A","record":record,"verdict":verdict,"reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
+    let answer = format!(
+        "record-review {}\nrecord-review {}\nthread-result {}",
+        verdict("decisions/x.md", "updated"),
+        verdict("decisions/y.md", "unchanged"),
+        json!({"done":[],"notes":[]})
+    );
+    let model = FakeModel::start(vec![
+        json!({"tool": "bash", "input": {"command": "ctx rules"}}),
+        json!({ "text": answer }),
+    ])?;
+    let queued = run_session(&omp, &root, &model, "Run the scripted probe.", &[], &[])
+        .and_then(|end| review_queue(&root, &end.stdout));
+    remove_scratch(&root)?;
+    assert_eq!(
+        queued?,
+        json!([{"record":"decisions/y.md","worker":"worker","threads":["A"],"attempts":0}])
+    );
+    Ok(())
+}
+
+/// What the runner's `review_items` queues for review from a worker named `worker` whose capture
+/// is `events` and whose assignment lists `decisions/x.md` in thread A, every record being open.
+fn review_queue(root: &Path, events: &str) -> Result<Value> {
+    let lines = events
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    ensure!(
+        lines > 2 && events.contains("record-review "),
+        "the session's stream is not a capture of many events holding the verdicts: {events}"
+    );
+    std::fs::write(root.join("worker.events.json"), events)?;
+    std::fs::write(
+        root.join("worker.threads.json"),
+        json!({"threads":[{"thread_key":"A","records":["decisions/x.md"]}]}).to_string(),
+    )?;
+    let out = Command::new("sh")
+        .args(["-eu", "-c"])
+        .arg(format!(
+            "{}\nround=1\n{}\nctx() {{ printf '%s\\n' '{{\"data\":{{\"frontmatter\":{{\"type\":\"decision\",\"status\":\"open\"}}}}}}'; }}\nreview_items \"$1/worker\" 0",
+            crate::fixtures::runner_lib_setting(),
+            crate::fixtures::script_function("review_items")?
+        ))
+        .arg("sh")
+        .arg(root)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "review_items failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).context("review_items' answer")
+}
