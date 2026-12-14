@@ -538,6 +538,21 @@ if [ -d "$CTX_DATA_DIR/agent-sessions/$session" ]; then
 fi
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f "$CTX_DATA_DIR/agent-sessions/$session.result.json"; fi
 "#;
+
+    /// Stops a trial whose wait failed with `stall`, and says `why` with what the trial wrote to
+    /// its standard error, the file `trial-stderr` under the rig's root.
+    fn stopped(
+        mut child: std::process::Child,
+        rig: &Rig,
+        stall: anyhow::Error,
+        why: &str,
+    ) -> anyhow::Error {
+        let _ = child.kill();
+        let _ = child.wait();
+        let stderr = std::fs::read_to_string(rig.root.join("trial-stderr")).unwrap_or_default();
+        stall.context(format!("{why}; its standard error: {stderr}"))
+    }
+
     /// A stop signal while a run works, such as Cloud Run's at the task timeout, reaches the trial
     /// at once and not after the runner it waits on, and the trial prints what it has: run A's
     /// report and a summary of the runs so far. Run B is held until the test releases it, so a
@@ -554,12 +569,12 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f
                 rig.root.join("trial-stderr"),
             )?))
             .spawn()?;
-        if let Err(stall) = crate::progress::wait_until(&rig.root, "run B to start", || {
-            rig.root.join("b-started").exists()
-        }) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(stall.context("run B never started"));
+        if let Err(stall) =
+            crate::progress::wait_until(&mut child, &rig.root, "run B to start", || {
+                rig.root.join("b-started").exists()
+            })
+        {
+            return Err(stopped(child, &rig, stall, "run B never started"));
         }
         Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
@@ -669,14 +684,21 @@ exec /usr/bin/jq "$@"
         let mut child = rig
             .command(false, false)?
             .stdout(Stdio::from(std::fs::File::create(&stdout)?))
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(
+                rig.root.join("trial-stderr"),
+            )?))
             .spawn()?;
-        if let Err(stall) = crate::progress::wait_until(&rig.root, "the evidence step", || {
-            rig.root.join("evidence-started").exists()
-        }) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(stall.context("the evidence step never started"));
+        if let Err(stall) =
+            crate::progress::wait_until(&mut child, &rig.root, "the evidence step", || {
+                rig.root.join("evidence-started").exists()
+            })
+        {
+            return Err(stopped(
+                child,
+                &rig,
+                stall,
+                "the evidence step never started",
+            ));
         }
         Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
@@ -710,14 +732,21 @@ exec /usr/bin/jq "$@"
         let mut child = rig
             .command(false, false)?
             .stdout(Stdio::from(std::fs::File::create(&stdout)?))
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(
+                rig.root.join("trial-stderr"),
+            )?))
             .spawn()?;
-        if let Err(stall) = crate::progress::wait_until(&rig.root, "the records step", || {
-            rig.root.join("records-started").exists()
-        }) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(stall.context("the records step never started"));
+        if let Err(stall) =
+            crate::progress::wait_until(&mut child, &rig.root, "the records step", || {
+                rig.root.join("records-started").exists()
+            })
+        {
+            return Err(stopped(
+                child,
+                &rig,
+                stall,
+                "the records step never started",
+            ));
         }
         Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
