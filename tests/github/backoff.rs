@@ -133,8 +133,16 @@ fn a_retry_is_not_sent_when_the_refusal_drops_below_the_floor() -> Result<()> {
 fn a_spent_primary_limit_is_not_waited_for() -> Result<()> {
     let (observed, requests) = run(vec![limited(20, 0, None)], 2)?;
     let first = requests.first().context("missing run")?;
-    assert_eq!(first.get(19).context("missing refusal")?.status, 403);
-    first.get(20).context("no later request")?;
+    let refused = first.get(19).context("missing refusal")?;
+    assert_eq!(refused.status, 403);
+    // A wait that bypasses the governor announces nothing, so the gap after the refusal shows
+    // it: one gap, not the whole run.
+    let next = first.get(20).context("no later request")?;
+    let gap = next.at.duration_since(refused.answered);
+    assert!(
+        gap < Duration::from_millis(800),
+        "the run waited {gap:?} after a spent primary limit"
+    );
     assert_eq!(
         announced_waits(&observed),
         0,
