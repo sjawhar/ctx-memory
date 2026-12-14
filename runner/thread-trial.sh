@@ -630,7 +630,7 @@ for run in A B C; do
     # (contract.jq's session_name).
     rm -f "$scratch"/batch-*
     split -l "$((workers * per))" "$scratch/threads" "$scratch/batch-"
-    attempt=0
+    attempt=0 archive_seconds=0
     for batch in "$scratch"/batch-*; do
         # A runner whose review phase checks CTX_REVIEW_CLOSED_PATHS starts no review while
         # ctx-agent can open a path it names; with the trial's output mounted for root alone, an
@@ -640,7 +640,11 @@ for run in A B C; do
             CTX_REVIEW_CLOSED_PATHS="$out" "$runner" replay "$batch" || run_exit=$?
         compress_sessions
         attempt=$((attempt + 1))
+        # The archive copies to the output and reads the copy back, which the ingest does not do,
+        # so its seconds are counted apart and left out of the run's wall time.
+        archive_started="$(date +%s.%N)"
         archive_sessions "$attempt" "$run"
+        archive_seconds="$(jq -n --argjson total "$archive_seconds" --argjson started "$archive_started" --argjson ended "$(date +%s.%N)" '$total + $ended - $started')"
     done
     ended="$(date +%s.%N)"
     head="$(git --git-dir="$scratch/tree.git" rev-parse main)"
@@ -661,14 +665,14 @@ for run in A B C; do
     # A run's cost, its worker sessions' cost and its cross-thread sessions' cost: a cross-thread
     # session runs once a round whatever its threads, so only the workers' cost is a thread's.
     if [ "$results" != '[]' ]; then
-        stats="$(printf '%s' "$results" | jq -c --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" '
+        stats="$(printf '%s' "$results" | jq -c --argjson started "$started" --argjson ended "$ended" --argjson archive "$archive_seconds" --argjson exit "$run_exit" '
             def total: if any(.[];.cost==null) then null else map(.cost)|add//0 end;
             {exit:$exit,threads:([.[].threads[]]|unique|length),done:([.[]|select(.kind!="cross")|.done[].thread]|unique|length),
             cost:total,worker_cost:(map(select(.kind!="cross"))|total),cross_cost:(map(select(.kind=="cross"))|total),
-            wall_seconds:($ended-$started)}')"
+            wall_seconds:($ended-$started-$archive),archive_seconds:$archive}')"
         missing="$(printf '%s' "$results" | jq -r --rawfile keys "$scratch/threads" '[.[].threads[]]|unique as $seen|$keys|split("\n")[]|select(length>0)|select(IN($seen[])|not)')"
     else
-        stats="$(jq -nc --argjson started "$started" --argjson ended "$ended" --argjson exit "$run_exit" '{exit:$exit,threads:0,done:0,cost:null,worker_cost:null,cross_cost:null,wall_seconds:($ended-$started)}')"
+        stats="$(jq -nc --argjson started "$started" --argjson ended "$ended" --argjson archive "$archive_seconds" --argjson exit "$run_exit" '{exit:$exit,threads:0,done:0,cost:null,worker_cost:null,cross_cost:null,wall_seconds:($ended-$started-$archive),archive_seconds:$archive}')"
         missing="$(cat "$scratch/threads")"
     fi
     if [ -n "$missing" ]; then printf 'thread-trial: run %s has no cost result for:\n%s\n' "$run" "$missing" >&2; trial_status=1; fi

@@ -2759,7 +2759,7 @@ exec /usr/bin/jq "$@"
         put_reviews(&rig)?;
         write_executable(
             &rig.root.join("bin/rm"),
-            "#!/bin/sh\ncase \"$*\" in */runner-data/agent-sessions/trial-B.r1w1) /bin/rm -f \"$2/events.jsonl.gz\"; exit 1;; esac\nexec /bin/rm \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in */runner-data/agent-sessions/trial-B.r1w1) eval \"dir=\\${$#}\"; [ -f \"$dir/events.jsonl.gz\" ] && /bin/rm -f \"$dir/events.jsonl.gz\" && : > \"$TEST_ROOT/scratch-events-removed\"; exit 1;; esac\nexec /bin/rm \"$@\"\n",
         )?;
         let out = rig.run(false, false)?;
         ensure!(
@@ -2770,6 +2770,9 @@ exec /usr/bin/jq "$@"
         assert!(String::from_utf8_lossy(&out.stderr).contains(
             "thread-trial: session trial-B.r1w1 archived; its scratch copy could not be removed"
         ));
+        // Without the events removed, the scratch copy reads as well as the archive does, and
+        // this test could not tell which the extraction read.
+        assert!(rig.root.join("scratch-events-removed").is_file());
         let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
         assert!(
             changes.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/example.md\ttrue"),
@@ -2820,6 +2823,68 @@ exec /usr/bin/jq "$@"
         assert_eq!(
             gunzip(&rig.root.join("out/sessions/trial-B.r1w1/events.jsonl.gz"))?,
             std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
+        );
+        Ok(())
+    }
+
+    /// The archive copies each batch's sessions to the output and reads them back, which the
+    /// ingest does not do: its seconds are counted apart, as `archive_seconds`, and a run's
+    /// `wall_seconds`, which the projection's throughput reads, leaves them out.
+    #[test]
+    fn thread_trial_counts_archive_time_apart_from_wall_time() -> Result<()> {
+        const SLOW_SECONDS: f64 = 10.0;
+        let slow = Rig::new()?;
+        let fast = Rig::new()?;
+        write_executable(
+            &slow.root.join("bin/cp"),
+            &format!("#!/bin/sh\ncase \"$3\" in */out/sessions/trial-B.r1w1) sleep {SLOW_SECONDS};; esac\nexec /bin/cp \"$@\"\n"),
+        )?;
+        let (slow_out, fast_out) = std::thread::scope(|scope| {
+            let slow_run = scope.spawn(|| slow.run(false, false));
+            let fast_out = fast.run(false, false);
+            (slow_run.join(), fast_out)
+        });
+        let slow_out =
+            slow_out.map_err(|_| anyhow::anyhow!("the slow trial's thread panicked"))??;
+        let fast_out = fast_out?;
+        for out in [&slow_out, &fast_out] {
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let slow_summary = slow.json("summary.json")?;
+        let fast_summary = fast.json("summary.json")?;
+        let slow_b = slow_summary.pointer("/runs/B").context("slow run B")?;
+        let fast_b = fast_summary.pointer("/runs/B").context("fast run B")?;
+        let number = |run: &Value, field: &str| {
+            run.get(field)
+                .and_then(Value::as_f64)
+                .with_context(|| format!("runs.B.{field} is not a number: {run}"))
+        };
+        assert!(
+            number(slow_b, "archive_seconds")? >= SLOW_SECONDS,
+            "{slow_b}"
+        );
+        assert!(
+            number(fast_b, "archive_seconds")? < SLOW_SECONDS,
+            "{fast_b}"
+        );
+        let grew = number(slow_b, "wall_seconds")? - number(fast_b, "wall_seconds")?;
+        assert!(
+            grew < SLOW_SECONDS / 2.0,
+            "wall_seconds grew by {grew}: slow {slow_b}, fast {fast_b}"
+        );
+        let throughput = slow
+            .json("projection.json")?
+            .get("throughput_threads_per_hour")
+            .and_then(Value::as_f64)
+            .context("projection.json has no throughput")?;
+        let expected = number(slow_b, "done")? / (number(slow_b, "wall_seconds")? / 3600.0);
+        assert!(
+            (throughput - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+            "throughput {throughput}, expected {expected} from {slow_b}"
         );
         Ok(())
     }

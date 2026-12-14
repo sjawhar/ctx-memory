@@ -319,15 +319,19 @@ The output directory contains:
   A commit path without a matching changed put or successful removal makes the trial fail.
 - `summary.json`: base commit, each run's exit/count/time readings and its cost three ways
   (`cost`, `worker_cost` and `cross_cost`: a cross-thread session runs once a round whatever its
-  threads), `cross_cost_per_thread` (run B's `cross_cost` over its threads: B runs with the
-  ingest's settings, so this is what the ingest's cross-thread step adds to each thread), W's
-  cycle/window counts, each run's changed puts, unexplained commits and malformed reviews,
-  `second_run_commits`, and `second_run_writes` with each C commit's session and paths.
+  threads), each run's `archive_seconds` (the time its batch archives took) and `wall_seconds`
+  (its time less `archive_seconds`), `cross_cost_per_thread` (run B's `cross_cost` over its
+  threads: B runs with the ingest's settings, so this is what the ingest's cross-thread step adds
+  to each thread), W's cycle/window counts, each run's changed puts, unexplained commits and
+  malformed reviews, `second_run_commits`, and `second_run_writes` with each C commit's session
+  and paths.
 - `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
   per-day eligible-message and thread counts, backlog thread appearances at that snapshot
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
   daily cost (`cost_per_day`: that cost plus `cross_cost_per_thread`, for each thread of an
-  average day), B's throughput,
+  average day), B's throughput (B's done threads over its `wall_seconds`: the archive copies each
+  batch to the output and reads it back, which the ingest does not do, so its time does not lower
+  the throughput),
   daily inflow and estimated drain hours. Drain is null when throughput does not exceed inflow;
   missing readings remain null. Each window counts on the UTC date of the time its id names
   (`20261127T020000Z-0000` counts on 2026-11-27); a window directory whose name is not a window
