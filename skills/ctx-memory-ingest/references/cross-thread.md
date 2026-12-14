@@ -13,8 +13,6 @@
    evidence. For each note, one record at a time, run `ctx record show <path> --json` and
    keep `data.sha256`. `change: settle` closes or answers; `change: update` can add evidence,
    alter a due date or otherwise update an open item. Resolve and verify every new quote.
-   A `review` note comes from a worker's `unchanged` / `unsettled` judgment on a record
-   found by search. Judge it as an `update` note.
 4. Apply a note's stated change when its resolved source supports it. If it does not, but
    the pointer shows another fact that bears on the record's item and the record lacks,
    apply that fact as an update instead of declining the note. Such a fact need not answer
@@ -28,11 +26,6 @@
    note goes in `applied` with its original identity, even when the applied change differs
    from the stated change.
    For an `update`, a fact that bears on the item suffices even when it does not settle it.
-   For a `review` note, apply a supported fact the record lacks that bears on its item.
-   Close the record only under the Closed rules below. Otherwise write nothing: decline
-   `already-recorded` when the record already says what the source shows, or `unsupported`
-   when the source does not show a fact the record lacks. Use no other decline reason for
-   a `review` note.
    For a metric, follow
    `skill://ctx-memory-ingest/references/metric-series.md`.
    When closing a record, follow the Closed rules in step 5 of
@@ -41,8 +34,6 @@
    newer cited facts.
    When contradictory sources have equal timestamps, or their order cannot be established,
    retain the record unchanged. Decline `conflict` and explain the ambiguity in prose.
-   For a `review` note, decline `unsupported` instead when the source cannot establish a
-   supported new fact.
    When the record already says what the note's source shows, change nothing and decline
    the note as `already-recorded`.
    A note with `from_context: true` keeps the unrelated-context rule: only a settling quote
