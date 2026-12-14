@@ -1,5 +1,5 @@
 //! The retry wait never holds a run for a spent primary limit or a long pause.
-use super::super::collect::{held_after_limit, secondary_wait, Collected, Governor, Reader, Stop};
+use super::super::collect::{held_after_limit, secondary_wait, Collected, Reader, Stop};
 use super::super::events::{Event, Unread, UnreadReason};
 use super::super::facts::{follow_items, FactsBudget, FactsRun};
 use super::super::watch::Watch;
@@ -40,11 +40,7 @@ fn a_fact_retry_spends_the_remaining_fact_budget() -> Result<()> {
         );
         fake.fact_throttles.borrow_mut().push(Throttled {
             status: 403,
-            retry_after: Some(if budget == 1 {
-                Duration::from_secs(3)
-            } else {
-                Duration::ZERO
-            }),
+            retry_after: Some(Duration::from_secs(3)),
             remaining: Some(4000),
             resource: None,
         });
@@ -52,14 +48,19 @@ fn a_fact_retry_spends_the_remaining_fact_budget() -> Result<()> {
         let mut configured = config(vec![1], 600, 2000);
         configured.person_login = Some("example-person".into());
         configured.facts_query_budget = budget;
-        let started = std::time::Instant::now();
         run(&fake, &request, &configured)?;
-        if budget == 1 {
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "exhausted fact budget slept"
-            );
-        }
+        // A second unit pays for the retry, sent after the refusal's wait; with none left the
+        // refusal is not retried, and the governor waits for nothing.
+        let waits: &[Duration] = if budget == 1 {
+            &[]
+        } else {
+            &[Duration::from_secs(3)]
+        };
+        assert_eq!(
+            *fake.slept.borrow(),
+            waits,
+            "budget {budget}: the governor's waits"
+        );
         assert_eq!(fake.fact_queries(), expected_calls, "budget {budget}");
         if budget == 1 {
             let watch: Value =
@@ -118,6 +119,41 @@ fn a_primary_limit_on_the_last_rest_request_is_not_retryable() -> Result<()> {
     assert!(Event::FactsUnread(line.clone())
         .line()
         .contains(r#""reason":"rest-throttled","count":null,"retryable":false"#));
+    assert_eq!(
+        *fake.slept.borrow(),
+        NO_WAIT,
+        "a spent primary limit was waited for"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_secondary_limit_is_waited_out_only_within_the_runs_longest_wait() -> Result<()> {
+    // A retry-after over the 60 s a run waits stops the reads at once; one within it is waited
+    // out once, and its request sent again.
+    for (retry_after, waits) in [(3600, Vec::new()), (30, vec![Duration::from_secs(30)])] {
+        let fake = FakeGithub::default();
+        fake.page(
+            "first",
+            Page {
+                kind: PageKind::Throttled(Throttled {
+                    status: 403,
+                    retry_after: Some(Duration::from_secs(retry_after)),
+                    remaining: Some(4000),
+                    resource: None,
+                }),
+                ..Page::default()
+            },
+        );
+        let mut governor = fake.governor(10, 0);
+        let mut reader = Reader::new(&fake, 1, &mut governor);
+        assert!(matches!(
+            reader.page("first", 0, false)?,
+            Err(Stop::Throttled)
+        ));
+        assert_eq!(*fake.slept.borrow(), waits, "retry-after {retry_after} s");
+        assert_eq!(fake.get_log.borrow().len(), 1 + waits.len());
+    }
     Ok(())
 }
 
@@ -143,16 +179,12 @@ fn a_secondary_limit_with_no_rest_budget_stops_a_later_fact_limit() -> Result<()
             remaining: Some(4000),
             resource: None,
         });
-        let mut governor = Governor::new(1, 0);
+        let mut governor = fake.governor(1, 0);
         let mut reader = Reader::new(&fake, 1, &mut governor);
         assert!(matches!(reader.page("first", 0, false)?, Err(Stop::Budget)));
-        let started = std::time::Instant::now();
         let result =
             reader.graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(1));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "later fact limit waited"
-        );
+        assert_eq!(*fake.slept.borrow(), NO_WAIT, "later fact limit waited");
         assert!(result.is_err());
         assert_eq!(reader.stop_reason(), Some(UnreadReason::RestThrottled));
         assert_eq!(fake.fact_queries(), 1);
@@ -181,24 +213,17 @@ fn a_floor_blocked_refusal_still_stops_the_next_limit() -> Result<()> {
         remaining: Some(4000),
         resource: None,
     });
-    let mut governor = Governor::new(10, 2000);
+    let mut governor = fake.governor(10, 2000);
     let mut reader = Reader::new(&fake, 1, &mut governor);
-    let started = std::time::Instant::now();
     assert!(matches!(
         reader.page("first", 0, false)?,
         Err(Stop::RateLimit)
     ));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "floor-blocked refusal slept"
-    );
+    assert_eq!(*fake.slept.borrow(), NO_WAIT, "floor-blocked refusal slept");
     assert!(reader
         .graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(2))
         .is_err());
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the next limit slept"
-    );
+    assert_eq!(*fake.slept.borrow(), NO_WAIT, "the next limit slept");
     assert_eq!(reader.stop_reason(), Some(UnreadReason::RestThrottled));
     assert_eq!(fake.fact_queries(), 1);
     Ok(())
@@ -222,16 +247,12 @@ fn a_secondary_limit_with_no_fact_budget_stops_a_later_fact_limit() {
                 resource: None,
             },
         ]);
-        let mut governor = Governor::new(10, 0);
+        let mut governor = fake.governor(10, 0);
         let mut reader = Reader::new(&fake, 1, &mut governor);
         let query = json!({"variables":{"o":"example"}});
         assert!(reader.graphql_fact(&query, &mut FactsBudget(1)).is_err());
-        let started = std::time::Instant::now();
         let result = reader.graphql_fact(&query, &mut FactsBudget(1));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "later fact limit waited"
-        );
+        assert_eq!(*fake.slept.borrow(), NO_WAIT, "later fact limit waited");
         assert!(result.is_err());
         assert_eq!(reader.stop_reason(), Some(UnreadReason::RestThrottled));
         assert_eq!(fake.fact_queries(), 2);
@@ -247,13 +268,18 @@ fn a_primary_limit_on_the_last_fact_query_stays_a_throttle() {
         remaining: Some(0),
         resource: None,
     });
-    let mut governor = Governor::new(10, 0);
+    let mut governor = fake.governor(10, 0);
     let mut reader = Reader::new(&fake, 1, &mut governor);
     let error = reader.graphql_fact(&json!({"variables":{"o":"example"}}), &mut FactsBudget(1));
     assert!(
         error.is_err_and(|error| error.downcast_ref::<Throttled>().is_some()
             && !error.to_string().contains("budget")),
         "primary refusal was hidden by the budget"
+    );
+    assert_eq!(
+        *fake.slept.borrow(),
+        NO_WAIT,
+        "a spent primary limit was waited for"
     );
 }
 
@@ -281,7 +307,7 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
         first_unread: None,
         rules: BTreeMap::new(),
     };
-    let mut governor = Governor::new(600, 0);
+    let mut governor = fake.governor(600, 0);
     let mut reader = Reader::new(&fake, 1, &mut governor);
     if stopped {
         fake.fact_throttles

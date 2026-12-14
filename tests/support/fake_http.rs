@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
 
@@ -27,6 +28,8 @@ pub struct Recorded {
     pub target: String,
     pub headers: HashMap<String, String>,
     pub body: String,
+    /// When the whole request had arrived.
+    pub at: Instant,
 }
 
 /// One answer: a status, its headers and the body. The transport adds `Content-Length` unless
@@ -130,6 +133,7 @@ fn read_request(stream: &TcpStream) -> Result<Option<(Recorded, Vec<u8>)>> {
         target,
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
+        at: Instant::now(),
     };
     Ok(Some((request, body)))
 }

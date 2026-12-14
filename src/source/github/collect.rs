@@ -802,6 +802,11 @@ impl<'r, C: GithubApi + ?Sized> Reader<'r, C> {
         }
     }
 
+    /// Sleeps `wait` with the governor's sleep.
+    pub(super) fn sleep(&mut self, wait: Duration) {
+        (self.governor.sleep)(wait);
+    }
+
     /// Discovery is outside the REST budget, but shares the run-wide secondary-limit state.
     fn discovery<T>(
         &mut self,
@@ -1499,15 +1504,29 @@ pub(super) struct Governor {
     floor: u32,
     remaining: BTreeMap<u64, BTreeMap<String, u32>>,
     limited: Limited,
+    /// Sleeps out the run's rate-limit waits and its merge-state pause: `std::thread::sleep` in
+    /// a run. A test's governor records them instead, so the test reads which were taken without
+    /// a clock. The pause before an unanswered read is sent again ([`retry_after`]) is not one.
+    sleep: Box<dyn FnMut(Duration)>,
 }
 
 impl Governor {
-    pub(super) const fn new(budget: u32, floor: u32) -> Self {
+    pub(super) fn new(budget: u32, floor: u32) -> Self {
+        Self::with_sleep(budget, floor, std::thread::sleep)
+    }
+
+    /// A governor that sleeps each wait with `sleep`.
+    pub(super) fn with_sleep(
+        budget: u32,
+        floor: u32,
+        sleep: impl FnMut(Duration) + 'static,
+    ) -> Self {
         Self {
             budget,
             floor,
             remaining: BTreeMap::new(),
             limited: Limited::None,
+            sleep: Box::new(sleep),
         }
     }
 
@@ -1576,7 +1595,7 @@ impl Governor {
                     + chrono::TimeDelta::seconds(i64::try_from(wait.as_secs()).unwrap_or(60));
                 eprintln!("github: GitHub limited the request rate ({}, retry-after {}); the source waits until {}Z and sends the request once more", refusal.status, retry, until.format("%H:%M:%S"));
                 self.set_limit(Limited::Paused);
-                std::thread::sleep(wait);
+                (self.sleep)(wait);
                 return true;
             }
         }
