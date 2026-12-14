@@ -35,6 +35,7 @@ case "$(uname -s):$(uname -m)" in
     *) echo 'build-static-ctx: supported hosts are Linux x86_64 and aarch64' >&2; exit 1 ;;
 esac
 
+mkdir -p "$repo/target"
 build_status=0
 docker run --rm -v "$repo:/src" -w /src \
     -e RUSTUP_TOOLCHAIN="$rust_version" -e CARGO_BUILD_JOBS=4 -e TARGET="$target" \

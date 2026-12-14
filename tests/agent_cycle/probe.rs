@@ -1320,6 +1320,25 @@ fn the_monitor_refuses_a_bad_limit() -> Result<()> {
     Ok(())
 }
 
+/// A limit of more than one line is refused before the probe starts, even when one of its lines
+/// is a positive number: the monitor would compare such a limit as a string, so a cost of $100
+/// would not stop the container.
+#[test]
+fn the_monitor_refuses_a_multi_line_limit() -> Result<()> {
+    for limit in ["60\nx", "x\n60"] {
+        let (out, calls) = monitor_probe(limit, "{\"type\":\"message_end\",\"cost\":100}", false)?;
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!(
+                "replay-probe: --max-cost must be a positive number of dollars: '{limit}'"
+            )),
+            "{out:?}"
+        );
+        assert!(calls.is_empty(), "{calls}");
+    }
+    Ok(())
+}
+
 #[test]
 fn replay_probe_refuses_a_dynamic_ctx() -> Result<()> {
     let rig = Rig::new()?;
@@ -1672,6 +1691,40 @@ fn static_builder_restores_target_ownership_after_a_failed_build() -> Result<()>
     assert_eq!(out.status.code(), Some(7), "{out:?}");
     let calls = std::fs::read_to_string(rig.root.join("sudo-calls"))?;
     assert!(calls.contains("chown -R"), "{calls}");
+    Ok(())
+}
+
+/// A build that fails before cargo makes `target/`, as in a fresh clone, exits with the build's
+/// status, not with an error from the step that restores `target/`'s owner.
+#[test]
+fn static_builder_keeps_a_failed_builds_status_without_a_target_directory() -> Result<()> {
+    let rig = Rig::new()?;
+    let clone = rig.root.join("clone");
+    for file in [
+        "scripts/build-static-ctx",
+        "scripts/rust-version",
+        "rust-toolchain.toml",
+        ".github/workflows/release.yml",
+    ] {
+        let to = clone.join(file);
+        std::fs::create_dir_all(to.parent().context("parent directory")?)?;
+        std::fs::copy(repo().join(file), &to)?;
+    }
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("docker"), "#!/bin/sh\ncase \"$*\" in *'rustc --version'*) printf 'rustc %s (example)\\n' \"$(\"$TEST_REPO/scripts/rust-version\")\" ;; *) exit 7 ;; esac\n")?;
+    // Runs the command as it is, so `chown` meets the clone as the build left it.
+    write_executable(&bin.join("sudo"), "#!/bin/sh\nexec \"$@\"\n")?;
+    let out = Command::new("sh")
+        .arg(clone.join("scripts/build-static-ctx"))
+        .arg(rig.root.join("ctx"))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH")?),
+        )
+        .env("TEST_REPO", &clone)
+        .output()?;
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
     Ok(())
 }
 

@@ -108,7 +108,7 @@ while [ "$#" -gt 0 ]; do
     esac
     shift 2
 done
-if ! printf '%s\n' "$max_cost" | LC_ALL=C awk '/^([0-9]+([.][0-9]*)?|[.][0-9]+)$/ && $0+0>0 {ok=1} END {exit !ok}'; then
+if ! printf '%s\n' "$max_cost" | LC_ALL=C awk '/^([0-9]+([.][0-9]*)?|[.][0-9]+)$/ && $0+0>0 {ok=1} END {exit !(ok && NR == 1)}'; then
     printf "replay-probe: --max-cost must be a positive number of dollars: '%s'\n" "$max_cost" >&2
     exit 2
 fi
@@ -229,7 +229,7 @@ parser_pid=$!
 awk -v limit="$max_cost" -v container="$container" -v result="$private/result" '
     BEGIN { state = "no" }
     { sum += $1; count++
-      if (state == "no" && sum > limit) {
+      if (state == "no" && sum + 0 > limit + 0) {
           state = "yes"
           printf "%.6f %d %s\n", sum, count, state > result; close(result)
           printf "replay-probe: monitor: stopping: observed model cost exceeded $%s; observed cost $%.6f\n", limit, sum > "/dev/stderr"
