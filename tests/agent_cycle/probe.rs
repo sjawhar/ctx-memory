@@ -1922,6 +1922,79 @@ kill -TERM $$
     Ok(())
 }
 
+/// When the watchdog cannot start, the probe still kills only its own children: a client that
+/// hangs is killed, and a recorded process ID the probe has already reaped, which another process
+/// now holds, is not signalled.
+#[test]
+fn a_watchdog_that_cannot_start_signals_only_the_probes_children() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    let scripts = rig.root.join("scripts");
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(&scripts)?;
+    let found = Command::new("sh")
+        .args(["-c", "command -v mkfifo"])
+        .output()?;
+    ensure!(found.status.success(), "no mkfifo on PATH");
+    let mkfifo = String::from_utf8(found.stdout)?.trim().to_owned();
+    write_executable(&bin.join("docker"), "#!/bin/sh\nexit 0\n")?;
+    // The watchdog's FIFO cannot be made, so finish() takes its fallback.
+    write_executable(
+        &bin.join("mkfifo"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *watchdog-ready*) : > \"$TEST_ROOT/watchdog-refused\"; exit 1 ;; esac\nexec {mkfifo} \"$@\"\n"
+        ),
+    )?;
+    // The cost parser hangs, and the monitor waits for it: two clients the fallback must kill.
+    write_executable(&bin.join("jq"), "#!/bin/sh\nexec sleep 30\n")?;
+    let mut stranger = Command::new("sleep").arg("30").spawn()?;
+    std::fs::write(rig.root.join("stranger.pid"), stranger.id().to_string())?;
+    let original = std::fs::read_to_string(repo().join("scripts/replay-probe"))?;
+    let anchor = "wait \"$run_pid\" || status=$?\n";
+    ensure!(
+        original.matches(anchor).count() == 1,
+        "reaped client anchor"
+    );
+    // Once the probe has reaped `docker start`, its recorded ID names a process that is not the
+    // probe's child, as when the system gives a reaped ID to a new process. Then an interrupt.
+    let reused = format!("{anchor}run_pid=\"$(cat \"$TEST_ROOT/stranger.pid\")\"\nkill -TERM $$\n");
+    write_executable(
+        &scripts.join("replay-probe"),
+        &original.replacen(anchor, &reused, 1),
+    )?;
+    let stderr_path = rig.root.join("stderr");
+    let mut child = probe_command_with(&rig, &bin, &scripts.join("replay-probe"))?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path)?)
+        .spawn()?;
+    let status = wait_with_limit(&mut child, Duration::from_secs(20))?;
+    let stranger_left = stranger.try_wait()?.is_none();
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    let stderr = std::fs::read_to_string(&stderr_path)?;
+    assert!(
+        rig.root.join("watchdog-refused").exists(),
+        "the watchdog started: {stderr}"
+    );
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "the probe did not end its hung clients ({status:?}): {stderr}"
+    );
+    assert!(
+        stderr.contains("observed_cost=unknown message_end_events=unknown"),
+        "{stderr}"
+    );
+    assert!(
+        stranger_left,
+        "the probe signalled a process that is not its child: {stderr}"
+    );
+    Ok(())
+}
+
 /// Stands in for the Docker client and daemon. The daemon makes a container half a second after
 /// it is asked, and a running container is a process apart from the client, so it outlives a
 /// killed client as a real container does.

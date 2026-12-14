@@ -8,6 +8,12 @@ running() {
     [ -e "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
 }
 # shellcheck disable=SC2329
+kill_if_child() {
+    case " $(cat "/proc/$1/task/$1/children" 2>/dev/null || :) " in
+    *" $2 "*) kill -KILL "$2" 2>/dev/null || : ;;
+    esac
+}
+# shellcheck disable=SC2329
 finish() {
     exit_status=$?
     trap - EXIT
@@ -29,9 +35,7 @@ finish() {
                 # A client ended here did not finish, so finish() reports its cost as unknown.
                 : >"$private/watchdog-killed"
                 for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
-                    [ -n "$pid" ] || continue
-                    children="$(cat "/proc/$owner_pid/task/$owner_pid/children" 2>/dev/null || :)"
-                    case " $children " in *" $pid "*) kill -KILL "$pid" 2>/dev/null || : ;; esac
+                    [ -z "$pid" ] || kill_if_child "$owner_pid" "$pid"
                 done
             ) &
             watchdog_pid=$!
@@ -45,7 +49,7 @@ finish() {
         if [ -z "${watchdog_pid:-}" ]; then
             : >"$private/watchdog-killed"
             for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
-                [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || :
+                [ -z "$pid" ] || kill_if_child "$owner_pid" "$pid"
             done
         fi
     fi
