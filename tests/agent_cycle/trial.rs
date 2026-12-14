@@ -440,15 +440,18 @@ if [ -f "$TEST_ROOT/live-capture" ]; then
  chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed"
  printf 'unsealed' > "$CTX_DATA_DIR/agent-sessions/unsealed/events.jsonl"
 fi
-# Two directories that hold only compressed events but are no sealed session: one still open to
-# others, one with a capture beside it. Neither may leave the scratch.
+# Directories that are no sealed session with only compressed events: one still open to others,
+# one with a capture beside it, one sealed with an event file the compression kept beside its
+# `.gz`, and one sealed with no event file at all. None may leave the scratch.
 if [ -f "$TEST_ROOT/odd-sessions" ]; then
- for odd in unsealed-gz beside-gz; do
+ for odd in unsealed-gz beside-gz both-gz; do
   mkdir -p "$CTX_DATA_DIR/agent-sessions/$odd"
   printf '{}\n' | gzip -c > "$CTX_DATA_DIR/agent-sessions/$odd/events.jsonl.gz"
  done
  chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed-gz"
  printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/beside-gz.events.json"
+ printf '{}\n' > "$CTX_DATA_DIR/agent-sessions/both-gz/events.jsonl"
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/no-events"
 fi
 # A worker's assignment beside its directory, which a review of its records that still waits reads
 # in a later call to build its inputs (runner/lib/review.sh, review_inputs).
@@ -2741,7 +2744,7 @@ exec /usr/bin/jq "$@"
             String::from_utf8_lossy(&out.stderr)
         );
         let held = held_at_start(&rig, "trial-A.a1")?;
-        for odd in ["unsealed-gz", "beside-gz"] {
+        for odd in ["unsealed-gz", "beside-gz", "both-gz", "no-events"] {
             assert!(held.iter().any(|s| s == odd), "{odd}: {held:?}");
         }
         assert!(!held.iter().any(|s| s == BATCH_ONE), "{held:?}");

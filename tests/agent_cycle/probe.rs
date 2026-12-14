@@ -733,6 +733,25 @@ fn probe_command_closes_its_output_to_other_users() -> Result<()> {
     Ok(())
 }
 
+/// A refused `--out` is someone else's directory: the probe leaves its mode as it found it.
+#[test]
+fn probe_command_keeps_the_mode_of_a_refused_output() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = Rig::new()?;
+    let made = rig.root.join("out");
+    std::fs::create_dir(&made)?;
+    std::fs::write(made.join("previous"), "")?;
+    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755))?;
+    let out = run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("replay-probe: --out must be empty"));
+    assert_eq!(
+        std::fs::metadata(&made)?.permissions().mode() & 0o777,
+        0o755
+    );
+    Ok(())
+}
+
 #[test]
 fn probe_command_accepts_a_minimal_ls_without_q() -> Result<()> {
     let rig = Rig::new()?;
