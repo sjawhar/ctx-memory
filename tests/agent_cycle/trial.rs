@@ -3023,10 +3023,23 @@ exec /usr/bin/jq "$@"
     #[test]
     fn thread_trial_only_counts_whole_text_thread_reads() -> Result<()> {
         let rig = Rig::new()?;
+        // The share contains `ghost`, but the resolver does not return it. Conversely, `live`
+        // is returned by the resolver later, when the settling map runs, but is absent from the
+        // share and from the whole-thread answer captured below.
+        let ghost = json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/ghost",
+            "stream":"C0EXAMPLE01","thread":"echo:C0EXAMPLE01","ts":"2026-11-27T00:00:00.3Z","text":"Dropped"}});
+        let share = rig
+            .root
+            .join("data/windows/20261127T020000Z-0000/records.jsonl");
+        let mut stored = std::fs::read_to_string(&share)?;
+        stored.push_str(&format!("{ghost}\n"));
+        std::fs::write(share, stored)?;
         std::fs::write(
             rig.root.join("settling.txt"),
             "decisions/example.md\techo:C0EXAMPLE01/old\n\
              decisions/example.md\techo:C0EXAMPLE01/999\n\
+             decisions/example.md\techo:C0EXAMPLE01/ghost\n\
+             decisions/example.md\techo:C0EXAMPLE01/live\n\
              decisions/other.md\techo:C0EXAMPLE01/old\n",
         )?;
         let whole = real_answer(&rig, &["resolve", "--thread", "echo:C0EXAMPLE01/old"])?;
@@ -3058,6 +3071,14 @@ exec /usr/bin/jq "$@"
         );
         let answer: Value = serde_json::from_slice(&missing.stdout)?;
         assert_eq!(answer.pointer("/data/results/0/records"), Some(&json!([])));
+        let live = json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/live",
+            "stream":"C0EXAMPLE01","thread":"echo:C0EXAMPLE01","ts":"2026-11-27T00:00:00.4Z","text":"Live"}});
+        let resolved = rig
+            .root
+            .join("resolve-data/windows/20261127T020000Z-0000/records.jsonl");
+        let mut records = std::fs::read_to_string(&resolved)?;
+        records.push_str(&format!("{live}\n"));
+        std::fs::write(resolved, records)?;
         std::fs::write(
             rig.root.join("read-events-trial-A"),
             bash_answer(
@@ -3095,10 +3116,24 @@ exec /usr/bin/jq "$@"
         assert_eq!(eligible.get(5), Some(&"y"), "{settling}");
         assert_eq!(absent.get(2), Some(&"n"), "{settling}");
         assert_eq!(absent.get(5), Some(&"n"), "{settling}");
+        let ghost = table_row(
+            &settling,
+            &["decisions/example.md", "echo:C0EXAMPLE01/ghost"],
+        )?;
+        assert_eq!(ghost.get(2), Some(&"y"), "{settling}");
+        assert_eq!(ghost.get(5), Some(&"n"), "{settling}");
+        let live = table_row(
+            &settling,
+            &["decisions/example.md", "echo:C0EXAMPLE01/live"],
+        )?;
+        assert_eq!(live.get(2), Some(&"n"), "{settling}");
+        assert_eq!(live.get(5), Some(&"y"), "{settling}");
         let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
         let expected = [
             ("A", "echo:C0EXAMPLE01/old", "trial-A.r1w1"),
             ("A", "echo:C0EXAMPLE01/999", "-"),
+            ("A", "echo:C0EXAMPLE01/ghost", "-"),
+            ("A", "echo:C0EXAMPLE01/live", "-"),
             ("B", "echo:C0EXAMPLE01/old", "-"),
             ("C", "echo:C0EXAMPLE01/999", "-"),
         ];

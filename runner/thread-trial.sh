@@ -865,7 +865,7 @@ if [ -f "$scratch/map" ]; then
         def list: unique | if length == 0 then "-" else join(",") end;
         ([$settling | split("\n")[1:][] | select(length > 0) | split("\t") | {key: .[1], value: .[4]}]
             | from_entries) as $keys
-        | [$settling | split("\n")[1:][] | select(length > 0) | split("\t") | select(.[5] == "y") | .[1]] as $whole_thread
+        | [$settling | split("\n")[1:][] | select(length > 0) | split("\t") | select(.[2] == "y" and .[5] == "y") | .[1]] as $whole_thread
         | ["A", "B", "C"][] as $run
         | [$reads[] | select(.run == $run)] as $rows
         | $map | split("\n")[] | select(length > 0) | split("\t") as [$record, $pointer]

@@ -357,9 +357,9 @@ The output directory contains:
   session asked with. Each list is cut at 50 with `(+<n>)`.
 - `c3-reads.tsv`: for each settling pointer of each C3 record and each run, the sessions that
   read the pointer (`read_by`), read its thread as text (`thread_read_by`, only when
-  `settling.tsv` marks that pointer `eligible`), showed the record with a show that ended `ok` or
-  `cut` (`<session>(cut)` when omp cut each show of it the session made), found it by search or
-  open, and gave it a `record-review` line; `-` when none.
+  `settling.tsv` marks that pointer both `stored` and `eligible`), showed the record with a show
+  that ended `ok` or `cut` (`<session>(cut)` when omp cut each show of it the session made), found
+  it by search or open, and gave it a `record-review` line; `-` when none.
 - `summary.json`: base commit, each run's exit/count/time readings and its cost three ways
   (`cost`, `worker_cost` and `cross_cost`: a cross-thread session runs once a round whatever its
   threads), each run's `archive_seconds` (the time its batch archives took) and `wall_seconds`
