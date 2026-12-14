@@ -3,6 +3,7 @@ mod echo_env;
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -15,18 +16,94 @@ use serde_json::Value;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
-fn scratch(label: &str) -> Result<PathBuf> {
+/// A test's scratch directory. It is removed when it goes out of scope, as when a test fails
+/// before its own cleanup: a directory left behind would meet a later run given the same process
+/// id, and fail it with "File exists".
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(label: &str) -> Result<Scratch> {
     let suffix = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
         "ctx-memory-p11-{label}-test-{}-{suffix}",
         std::process::id()
     ));
+    // A directory of this name is a dead run's: no live process shares this process id.
+    let _ = fs::remove_dir_all(&root);
     fs::create_dir(&root).with_context(|| format!("creating {}", root.display()))?;
-    Ok(root)
+    Ok(Scratch(root))
 }
 
 fn remove_scratch(path: &Path) -> Result<()> {
     fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
+}
+
+/// A test that fails before it removes its scratch directory leaves none behind, so a later run
+/// given the same process id cannot meet it there and fail with "File exists".
+#[test]
+fn a_test_that_fails_early_leaves_no_scratch_behind() {
+    let mut made = None;
+    let failed = (|| -> Result<()> {
+        let root = scratch("fails-early")?;
+        made = Some(root.to_path_buf());
+        bail!("the test failed before it removed its scratch")
+    })();
+    assert!(failed.is_err(), "the early failure did not happen");
+    let made = made.as_deref().map(Path::to_path_buf);
+    assert!(made.is_some(), "no scratch was made");
+    assert!(
+        made.as_deref().is_some_and(|made| !made.exists()),
+        "{made:?} was left behind"
+    );
+}
+
+/// A run stopped by a signal runs no destructor, so its scratch directories stay. One with the
+/// name a later run's `scratch` picks, as when that run gets the same process id, must not fail
+/// it with "File exists": the later run starts from an empty directory.
+#[test]
+fn a_leftover_directory_of_the_same_name_does_not_fail_scratch() -> Result<()> {
+    // Other tests take counter values too, so leave a directory at each value the next call can
+    // reach while they run.
+    let next = NEXT_TEST_DIR.load(Ordering::Relaxed);
+    let leftovers: Vec<PathBuf> = (next..next + 1000)
+        .map(|suffix| {
+            std::env::temp_dir().join(format!(
+                "ctx-memory-p11-leftover-test-{}-{suffix}",
+                std::process::id()
+            ))
+        })
+        .collect();
+    for leftover in &leftovers {
+        fs::create_dir(leftover)?;
+        fs::write(leftover.join("a-dead-runs-file"), "")?;
+    }
+    let made = scratch("leftover");
+    let fresh = match &made {
+        Ok(root) => fs::read_dir(&**root)
+            .map(Iterator::count)
+            .map_err(|error| format!("reading {}: {error}", root.display())),
+        Err(error) => Err(format!("{error:#}")),
+    };
+    drop(made);
+    for leftover in &leftovers {
+        let _ = fs::remove_dir_all(leftover);
+    }
+    let entries = fresh.map_err(|error| anyhow!(error))?;
+    assert_eq!(entries, 0, "the scratch held a dead run's files");
+    Ok(())
 }
 
 fn fixture_path() -> Result<PathBuf> {
@@ -3000,10 +3077,40 @@ fn one_source_takes_its_own_time() -> Result<()> {
     Ok(())
 }
 
+/// Each source waits, as it starts, until the other has started too: sources run one after the
+/// other never meet, the first fails once it has waited 120 s, and the fetch fails. The meeting
+/// needs no clock, so a loaded machine cannot fail it.
 #[test]
 fn sources_run_at_the_same_time() -> Result<()> {
-    let seconds = timed_sources(true)?;
-    assert!(seconds < 2.5, "two sources took {seconds} s");
+    let root = scratch("sources-meet")?;
+    let tree = concurrent_sources_tree(&root, true, 0.0, 0.0)?;
+    let meet = root.join("meet");
+    fs::create_dir(&meet)?;
+    let output = command(&tree, &root.join("state"))?
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), fixture_path()?.display()),
+        )
+        .env("ECHO_MEET", &meet)
+        .env("ECHO_MEET_COUNT", "2")
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let started: BTreeSet<String> = fs::read_dir(&meet)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    remove_scratch(&root)?;
+    // ctx does not pass a source's standard error on, so the fetch's exit status is what shows a
+    // source that waited in vain.
+    assert!(
+        output.status.success(),
+        "the sources did not run at the same time: {stderr}"
+    );
+    assert_eq!(
+        started,
+        BTreeSet::from(["echo".to_owned(), "second".to_owned()]),
+        "{stderr}"
+    );
     Ok(())
 }
 

@@ -80,7 +80,12 @@ fn run_client(args: &[&str], input: Option<&str>, environment: &[(&str, &str)]) 
     let output = (|| -> Result<std::process::Output> {
         let mut child = command.spawn().context("running ctx as a remote client")?;
         if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin.write_all(input.as_bytes())?;
+            // A client that refuses its arguments exits without reading its input: the write
+            // then meets a closed pipe, and the client's answer is still what the test reads.
+            match stdin.write_all(input.as_bytes()) {
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                written => written?,
+            }
         }
         child
             .wait_with_output()
@@ -1247,6 +1252,33 @@ fn a_put_that_names_no_hash_form_is_refused_before_anything_is_sent() -> Result<
         batched.stderr
     );
     assert_eq!(asked, 0, "a put whose hash has no form reached the server");
+    Ok(())
+}
+
+/// A client that refuses its arguments exits without reading the input it was handed, so the
+/// test's write of that input meets a closed pipe once the client has gone; what the test checks
+/// is the client's answer. An input larger than a pipe holds makes the write meet the closed pipe
+/// every time, rather than only when the client wins the race.
+#[test]
+fn a_client_that_refuses_before_reading_its_input_is_still_answered() -> Result<()> {
+    let fake = FakeHttp::start()?;
+    let server = fake.url("");
+    let input = "a record ".repeat(1 << 17);
+    let client = run_client(
+        &[
+            "--json",
+            "record",
+            "put",
+            "--expect-sha256",
+            "NOT-A-HASH",
+            "decisions/g.md",
+            "-",
+        ],
+        Some(&input),
+        &[("CTX_SERVER", server.as_str())],
+    )?;
+    assert_eq!(client.exit_code, 2, "{}{}", client.stdout, client.stderr);
+    assert_eq!(fake.requests()?.len(), 0);
     Ok(())
 }
 
