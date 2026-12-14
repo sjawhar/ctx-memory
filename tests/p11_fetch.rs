@@ -41,6 +41,8 @@ fn scratch(label: &str) -> Result<Scratch> {
         "ctx-memory-p11-{label}-test-{}-{suffix}",
         std::process::id()
     ));
+    // A directory of this name is a dead run's: no live process shares this process id.
+    let _ = fs::remove_dir_all(&root);
     fs::create_dir(&root).with_context(|| format!("creating {}", root.display()))?;
     Ok(Scratch(root))
 }
@@ -66,6 +68,42 @@ fn a_test_that_fails_early_leaves_no_scratch_behind() {
         made.as_deref().is_some_and(|made| !made.exists()),
         "{made:?} was left behind"
     );
+}
+
+/// A run stopped by a signal runs no destructor, so its scratch directories stay. One with the
+/// name a later run's `scratch` picks, as when that run gets the same process id, must not fail
+/// it with "File exists": the later run starts from an empty directory.
+#[test]
+fn a_leftover_directory_of_the_same_name_does_not_fail_scratch() -> Result<()> {
+    // Other tests take counter values too, so leave a directory at each value the next call can
+    // reach while they run.
+    let next = NEXT_TEST_DIR.load(Ordering::Relaxed);
+    let leftovers: Vec<PathBuf> = (next..next + 1000)
+        .map(|suffix| {
+            std::env::temp_dir().join(format!(
+                "ctx-memory-p11-leftover-test-{}-{suffix}",
+                std::process::id()
+            ))
+        })
+        .collect();
+    for leftover in &leftovers {
+        fs::create_dir(leftover)?;
+        fs::write(leftover.join("a-dead-runs-file"), "")?;
+    }
+    let made = scratch("leftover");
+    let fresh = match &made {
+        Ok(root) => fs::read_dir(&**root)
+            .map(Iterator::count)
+            .map_err(|error| format!("reading {}: {error}", root.display())),
+        Err(error) => Err(format!("{error:#}")),
+    };
+    drop(made);
+    for leftover in &leftovers {
+        let _ = fs::remove_dir_all(leftover);
+    }
+    let entries = fresh.map_err(|error| anyhow!(error))?;
+    assert_eq!(entries, 0, "the scratch held a dead run's files");
+    Ok(())
 }
 
 fn fixture_path() -> Result<PathBuf> {
