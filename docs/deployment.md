@@ -424,7 +424,11 @@ The output directory contains:
   seconds up to it; and `input_per_minute`, per kind, the median and highest of
   each session's `uncached_per_minute` (`input` + `cacheWrite` over the minutes from its first
   turn to its last, what the provider counts toward its input-tokens-a-minute limit) and, apart,
-  its `cache_read_per_minute`. For `reads_unknown`, every
+  its `cache_read_per_minute`. A session with a result whose events cannot be read (no
+  directory, or no event file in it, as a failed seal leaves it) is listed in `turns_unread`; its
+  kind's `model_turns`, `rate_limited` and `input_per_minute` are null, which means UNKNOWN, not
+  zero; `rate_limit_answers_complete` is false; and the trial prints `thread-trial: run <run>:
+  <session> has no readable events; its turns are UNKNOWN` to standard error. For `reads_unknown`, every
   session is checked for a resolve that did not end `ok` or `partial` (a `cut` one may have been
   read whole through the artifact omp names), an input read that did not end `ok`, a read of any
   command that ended `malformed`, a `cut` record show, a thread read whose key `ctx

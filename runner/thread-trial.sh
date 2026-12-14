@@ -757,6 +757,7 @@ printf 'run\tsession\tthread\trecord\tverdict\treason\tevidence\n' >"$scratch/re
 : >"$scratch/changes.jsonl"
 : >"$scratch/reviews.jsonl"
 : >"$scratch/turns.jsonl"
+: >"$scratch/turns-read"
 # Every session of the runs, in name order: those the scratch still holds and those archived to
 # $out/sessions, read from where each now is.
 {
@@ -883,6 +884,7 @@ for run in A B C; do
                errorStatus:(.errorStatus // null),errorMessage:(.errorMessage // null)}' \
             <"$scratch/events-stream" >>"$scratch/turns.jsonl"
         finish_event_stream
+        printf '%s\t%s\n' "$run" "$session" >>"$scratch/turns-read"
         if [ "$kind" != worker ]; then
             [ "$kind" = - ] || continue
             case "$session" in *.r*w*) ;; *) continue ;; esac
@@ -930,11 +932,24 @@ for run in A B C; do
         '.[$run] += {changed_puts:$puts,commits_unexplained:$unexplained,malformed_reviews:$malformed}')"
     # A session's input a minute is over its own minutes, from its first turn to its last;
     # uncached is `input` + `cacheWrite`, what the provider counts toward its input-tokens-a-minute
-    # limit. A 429's minute is the 60 seconds up to it, over every session of the run.
-    turns="$(jq -sc --arg run "$run" '
+    # limit. A 429's minute is the 60 seconds up to it, over every session of the run. A session
+    # with a result whose events were not read makes its kind's counts null (UNKNOWN) and the
+    # 429 list incomplete, never a lower count.
+    unread='[]'
+    set -- "$scratch/runner-data/agent-sessions"/*.result.json
+    if [ -f "$1" ]; then
+        unread="$(jq -sc -L "$trial_lib" --arg execution "trial-$run" --arg run "$run" --rawfile read "$scratch/turns-read" '
+            include "contract";
+            ([$read | split("\n")[] | select(length > 0) | split("\t") | select(.[0] == $run) | .[1]]) as $seen
+            | [.[] | select(.session | session_name($execution)) | select(.session | IN($seen[]) | not)
+               | {session, kind: (.kind // "-")}] | unique' "$@")"
+    fi
+    printf '%s' "$unread" | jq -r --arg run "$run" '.[] | "thread-trial: run \($run): \(.session) has no readable events; its turns are UNKNOWN"' >&2
+    turns="$(jq -sc --arg run "$run" --argjson unread "$unread" '
         def minute: .time / 60000 | floor;
         def median: sort | if length == 0 then null elif length % 2 == 1 then .[length / 2 | floor]
             else (.[length / 2 - 1] + .[length / 2]) / 2 end;
+        def unknown_kinds: reduce ($unread[].kind) as $kind (.; .[$kind] = null);
         map(select(.run == $run)) as $turns
         | [$turns[] | select(.usage and .time != null)] as $used
         | ([$used | group_by(.session)[]
@@ -942,9 +957,11 @@ for run in A B C; do
                uncached: (map(.uncached) | add), cache_read: (map(.cache_read) | add)}
             | {kind, uncached_per_minute: (.uncached / .minutes | round),
                cache_read_per_minute: (.cache_read / .minutes | round)}]) as $sessions
-        | {model_turns: ($turns | group_by(.kind) | map({key: .[0].kind, value: length}) | from_entries),
+        | {turns_unread: [$unread[].session],
+           model_turns: ($turns | group_by(.kind) | map({key: .[0].kind, value: length}) | from_entries | unknown_kinds),
            rate_limited: ($turns | group_by(.kind)
-               | map({key: .[0].kind, value: (map(select(.rate_limited)) | length)}) | from_entries),
+               | map({key: .[0].kind, value: (map(select(.rate_limited)) | length)}) | from_entries | unknown_kinds),
+           rate_limit_answers_complete: ($unread | length == 0),
            rate_limit_answers: [$turns[] | select(.rate_limited) | .time as $at
                | (if $at == null then null else [$used[] | select(.time > $at - 60000 and .time <= $at)] end) as $minute
                | {session, kind, time: (if $at == null then null else $at / 1000 | floor | todate end),
@@ -955,7 +972,7 @@ for run in A B C; do
                | map({key: .[0].kind, value: {
                    uncached_per_minute: {median: (map(.uncached_per_minute) | median), max: (map(.uncached_per_minute) | max)},
                    cache_read_per_minute: {median: (map(.cache_read_per_minute) | median), max: (map(.cache_read_per_minute) | max)}}})
-               | from_entries)}' "$scratch/turns.jsonl")"
+               | from_entries | unknown_kinds)}' "$scratch/turns.jsonl")"
     runs="$(printf '%s' "$runs" | jq -c --arg run "$run" --argjson turns "$turns" '.[$run] += $turns')"
     if [ "$unexplained" -ne 0 ]; then
         printf 'thread-trial: run %s has %s commit paths that no changed put or removal explains\n' "$run" "$unexplained" >&2

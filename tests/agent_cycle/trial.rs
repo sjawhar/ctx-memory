@@ -548,11 +548,18 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
   verdicts:[{record:"decisions/example.md",verdict:"confirmed",reason:"current",evidence:["echo:C0EXAMPLE01/reply"]},
    {record:"decisions/other.md",verdict:"changed",reason:"settled",evidence:[$other]}],
   missing:[],cost:1.25,started:100,ended:220,status:0,turns:2}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.result.json"
- mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1"
- if [ -f "$TEST_ROOT/review-events" ]; then
-  cp "$TEST_ROOT/review-events" "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1/events.jsonl"
+ # review-unread: the review session's events cannot be read: `missing`, no directory at all;
+ # `beside`, its capture left beside an unsealed directory, as a failed seal leaves it.
+ review_dir="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1" review_events="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1/events.jsonl"
+ unread=; [ ! -f "$TEST_ROOT/review-unread" ] || unread=$(cat "$TEST_ROOT/review-unread")
+ [ "$unread" = missing ] || mkdir -p "$review_dir"
+ if [ "$unread" = beside ]; then chmod 0777 "$review_dir"; review_events="$review_dir.events.json"; fi
+ if [ "$unread" = missing ]; then
+  :
+ elif [ -f "$TEST_ROOT/review-events" ]; then
+  cp "$TEST_ROOT/review-events" "$review_events"
  else
-  echo '{"type":"message_end","message":{"role":"assistant","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1/events.jsonl"
+  echo '{"type":"message_end","message":{"role":"assistant","content":[]}}' > "$review_events"
  fi
  echo '{"demand_records":2,"demand_sessions":1,"waves":1,"sessions_run":1,"wave_minutes":[15],"reviewed":2,"waiting_after":1,"rate_limited":0,"outside_puts":0,"isolation":"passed"}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.review-round.json"
  echo '[{"thread":"echo:C0EXAMPLE01","record":"decisions/example.md","pointer":"echo:C0EXAMPLE01/reply","change":"settle","ack":"applied","session":"trial-B.r1x"},{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE01/reply","for":"echo:C0EXAMPLE01/old","change":"update","ack":"declined","reason":"context-only","session":"trial-B.r1x"}]' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
@@ -567,6 +574,7 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/gate-session" ]; then
  jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:true},{path:"decisions/other.md",changed:true}]}}}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1g/events.jsonl"
 fi
 [ ! -f "$TEST_ROOT/no-results" ] || exit 0
+[ ! -f "$TEST_ROOT/no-result-$run_name" ] || exit 0
 cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
 done_threads="$threads"
@@ -3579,6 +3587,87 @@ exec /usr/bin/jq "$@"
             summary.pointer("/runs/B/rate_limit_answers/0/total_per_minute"),
             Some(&json!(5000))
         );
+        Ok(())
+    }
+
+    /// A session of the run with a result whose events cannot be read, with no directory or with
+    /// its capture left beside an unsealed directory, makes its kind's turn counts UNKNOWN (null)
+    /// and the 429 list incomplete, never a lower count.
+    #[test]
+    fn thread_trial_marks_the_turns_of_an_unread_session_unknown() -> Result<()> {
+        for unread in ["missing", "beside"] {
+            let rig = review_rig(Some(1))?;
+            std::fs::write(rig.root.join("review-events"), RATE_LIMITED_REVIEW_EVENTS)?;
+            std::fs::write(rig.root.join("review-unread"), unread)?;
+            let out = rig.run(false, false)?;
+            succeeded(&out)?;
+            let summary = rig.json("summary.json")?;
+            let run = summary.pointer("/runs/B").context("no run B")?;
+            assert_eq!(
+                run.get("turns_unread"),
+                Some(&json!(["trial-B.r1v1"])),
+                "{unread}"
+            );
+            for field in ["model_turns", "rate_limited", "input_per_minute"] {
+                assert_eq!(
+                    run.pointer(&format!("/{field}/review")),
+                    Some(&Value::Null),
+                    "{unread} {field}: {run}"
+                );
+            }
+            assert_eq!(
+                run.get("rate_limit_answers_complete"),
+                Some(&json!(false)),
+                "{unread}"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(
+                    "thread-trial: run B: trial-B.r1v1 has no readable events; its turns are UNKNOWN"
+                ),
+                "{unread}"
+            );
+            // The sessions that were read keep their counts.
+            assert_eq!(
+                run.pointer("/rate_limited/worker"),
+                Some(&json!(0)),
+                "{unread}"
+            );
+        }
+        // Control: every session read, nothing unknown.
+        let rig = review_rig(Some(1))?;
+        std::fs::write(rig.root.join("review-events"), RATE_LIMITED_REVIEW_EVENTS)?;
+        succeeded(&rig.run(false, false)?)?;
+        let summary = rig.json("summary.json")?;
+        assert_eq!(summary.pointer("/runs/B/turns_unread"), Some(&json!([])));
+        assert_eq!(
+            summary.pointer("/runs/B/rate_limit_answers_complete"),
+            Some(&json!(true))
+        );
+        Ok(())
+    }
+
+    /// One batch writes no worker result while the others do all their threads: the results
+    /// name only the threads they did, so the run is complete only against the trial's threads.
+    #[test]
+    fn thread_trial_marks_a_run_missing_a_batch_result_incomplete() -> Result<()> {
+        let rig = Rig::new()?;
+        three_batches_of_a(&rig)?;
+        std::fs::write(rig.root.join("no-result-trial-A.a1"), "")?;
+        let out = rig.run(false, false)?;
+        let summary = rig.json("summary.json")?;
+        assert_eq!(
+            summary.pointer("/runs/A/done"),
+            Some(&json!(5)),
+            "{summary}"
+        );
+        assert_eq!(summary.pointer("/runs/A/complete"), Some(&json!(false)));
+        assert_eq!(
+            rig.json("projection.json")?.pointer("/cost_complete"),
+            Some(&json!(false))
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains(
+            "thread-trial: run A incomplete: 5 of 9 threads done; its per-thread cost is not a measurement"
+        ));
         Ok(())
     }
 
