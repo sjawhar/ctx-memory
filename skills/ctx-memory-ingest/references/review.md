@@ -1,7 +1,7 @@
 # Review procedure
 
-1. Run `ctx rules`. Read the rules page and the schemas it prints. When the rules page's
-   frontmatter names `ingest_notes`, run `ctx record show <path>` for that path. Both bind
+1. Run `ctx_rules`. Read the rules page and the schemas it returns. When the rules page's
+   frontmatter names `ingest_notes`, read that path with `ctx_record_show`. Both bind
    this procedure; write neither. Follow `skill://ctx-memory-ingest/references/record-rules.md`
    for owners, dates and tiers.
 2. Read `review.json`, `threads.json` and `index.json` in the inputs directory named by the
@@ -9,11 +9,11 @@
    a `cited/` answer. These files are `ctx` answers the runner read for you. Judge each record
    from its sources, without another session's judgment. Read no file outside this inputs
    directory, except the files of the `ctx-memory` and `ctx-memory-ingest` skills.
-3. For each thread in `threads.json`, run `ctx resolve --thread <key> --json`. Add
-   `--newest 200` when `stored_messages` exceeds 200.
-4. For each record in `review.json`, read its `records/` answer through `index.json`. Read
-   the `cited/` answer of every pointer it cites. For a cited pointer absent from the index,
-   run `ctx resolve <pointer> --json`.
+3. For each thread in `threads.json`, run `ctx_resolve` with `pointers: [<key>]` and
+   `thread: true`, adding `newest: 200` when `stored_messages` exceeds 200.
+4. Read each record in `review.json` with `ctx_record_show` and each pointer it cites with
+   `ctx_resolve`. The inputs' `records/` and `cited/` files hold the same answers as the
+   runner read them; `index.json` names them.
 5. Judge each record against its cited sources and every message read in step 3. Compare
    sources in source-time order, oldest first. Answer two questions, in this order, with the
    rules in step 5 of `skill://ctx-memory-ingest/references/threads.md`:
@@ -50,8 +50,8 @@
    record `unsettled`, with that message in `evidence`. For a meeting, follow
    `skill://ctx-memory-ingest/references/meetings.md`. For a metric, follow
    `skill://ctx-memory-ingest/references/metric-series.md`.
-6. Write only records listed in `review.json`. Before each write, run
-   `ctx record show <path> --json` again. Follow step 8 of
+6. Write only records listed in `review.json`. Before each write, read the record again with
+   `ctx_record_show`. Follow step 8 of
    `skill://ctx-memory-ingest/references/threads.md` for which changes to write. Use
    `skill://ctx-memory-ingest/references/thread-writes.md` for guarded writes. Write one
    record per batch, using the last-read `data.sha256` as `expect_sha256`. On `stale_record`,
