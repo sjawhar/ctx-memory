@@ -285,7 +285,8 @@ by a space and compact JSON: {\"done\":[{\"thread\":\"<key>\",\"dispositions\":[
 \"for\":\"<assigned new pointer, when completed by this note>\",\"change\":\"settle|update\"}]}. \
 Name every new pointer of each done thread exactly once. Replay threads give dispositions: [] and \
 notes without for. Prefer a record disposition when an item citing this thread holds part of a new \
-message; still emit every other-record note. Otherwise handed_on names the first target in source \
+message; still emit a note for each record of another thread that the message changes as step 9 of \
+the Thread procedure allows, and none for context. Otherwise handed_on names the first target in source \
 order. Every note must be acknowledged before its origin windows pass; all notes for a handed-on \
 pointer must be acknowledged before its ledger line. A source-backed note with no assigned new pointer omits for. Threads \
 not fully handled must not appear in done."
@@ -616,7 +617,16 @@ run_cite_gate() {
 		| {threads:((flatten+[$pending.data.threads[]|select(.thread_key|IN($notes[].thread))])|unique_by(.thread_key)),replay:true}' >"$gate_dir.threads.json" &&
 		chown 0:0 "$gate_dir.threads.json" && chmod 0644 "$gate_dir.threads.json" || return 1
 	cross_prompt "$gate_file" "$nonce"
-	prompt="$prompt A worker found that this source bears on this record. Add its quote, the exact words that bear on the item. State nothing the quote does not. Change the status only under the Closed rules."
+	prompt="$prompt The cross-thread step did not cite these notes' sources. Judge each note again by \
+step 4 of cross-thread.md, which allows three changes: a field of the record's state; the event the \
+record waits for; or, for an open question or commitment, a source whose timestamp's date, in UTC \
+as ctx gives it, is after a day the record names for its item, by its owner, its raised_by, a person \
+it waits on or the author of a source it cites, about its subject. A line that says no help or \
+nothing is needed is not a withdrawal, so it does not close the record as moot. A record's 'date' \
+counts as such a day only when its title, 'question' or 'what' names that day for the item. When the \
+source makes one of these, write it with the source's quote, the exact words that make it, state \
+nothing the quote does not, and change the status only under the Closed rules; otherwise write \
+nothing and decline the note with that step's reason."
 	[ -z "${run_terminated-}" ] || return 1
 	gate_minutes="$CROSS_MINUTES"
 	if [ -n "${run_started-}" ]; then
