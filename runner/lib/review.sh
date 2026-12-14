@@ -83,7 +83,9 @@ review_isolation_check() {
 		# agent-sessions, written from ctx answers that every session can ask for anyway, are not
 		# searched; a directory of that name anywhere else, or one a session made, is searched.
 		# find runs in the C locale, so that the refusals below read as written whatever the
-		# locale.
+		# locale. A file find listed that is gone when grep opens it is absent, as find counts a
+		# path gone before it reads it: grep's "No such file or directory" for it is no error. Any
+		# other message from grep, a status above 2, or a status of 2 with no message is.
 		review_status=0
 		# shellcheck disable=SC2016
 		review_found="$(as_agent_user env LC_ALL=C find "$review_scan" \
@@ -94,9 +96,15 @@ review_isolation_check() {
 			\( -type d ! -readable -printf 'unlisted %p\n' -prune \) -o \
 			\( -type l -xtype d -executable -printf 'linked %p\n' \) -o \
 			\( \( -type f -o -type l -xtype f \) -readable -exec sh -c '
-				found="$(grep -lE "record-review[[:space:]]*\{" "$@")"; status=$?
-				[ "$status" -le 1 ] || { echo "grep exited $status" >&2; exit 2; }
-				[ -z "$found" ] || printf "%s\n" "$found" | sed "s/^/verdict /"' sh {} + \) \
+				{
+					errors="$(grep -lE "record-review[[:space:]]*\{" "$@" 2>&1 >&3 3>&-)"; status=$?
+					unexpected="$(printf "%s\n" "$errors" | sed "/^\$/d;\|^grep: /.*: No such file or directory\$|d")"
+					if [ "$status" -gt 2 ] || [ -n "$unexpected" ] || { [ "$status" -eq 2 ] && [ -z "$errors" ]; }; then
+						[ -z "$unexpected" ] || printf "%s\n" "$unexpected" >&2
+						echo "grep exited $status" >&2
+						exit 2
+					fi
+				} 3>&1 | sed "s/^/verdict /"' sh {} + \) \
 			2>"$review_errors")" || review_status=$?
 		# find exits 1 when it refused a path; a higher status (a signal) leaves the scan unread.
 		if [ "$review_status" -gt 1 ]; then
@@ -149,9 +157,14 @@ review_isolation_check() {
 			fi
 			# A directory is open to the review user when it can list or enter it, a file when it
 			# can read it; either is open when it is that user's own, which it could open again. A
-			# link is judged by what it links to.
+			# link is judged by what it links to. One gone by the time its owner is read is a closed
+			# path that does not exist, as above.
 			if ! review_owner="$(stat -L -c %U "$review_closed")"; then
-				echo "run-cycle: round $round: cannot read the owner of closed path $review_closed; no review this round" >&2
+				if [ -e "$review_closed" ]; then
+					echo "run-cycle: round $round: cannot read the owner of closed path $review_closed; no review this round" >&2
+				else
+					echo "run-cycle: round $round: closed path $review_closed does not exist; no review this round" >&2
+				fi
 				return 1
 			fi
 			if [ "$review_owner" = "$AGENT_USER" ] ||

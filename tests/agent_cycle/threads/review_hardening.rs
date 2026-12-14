@@ -693,3 +693,161 @@ fn a_verdict_in_omps_run_time_directories_stops_the_review() -> Result<()> {
     assert!(missed.is_empty(), "{missed:#?}");
     Ok(())
 }
+
+/// Stand-ins for the scan's grep and, when `find_says` is set, its find, in `racebin` under the
+/// harness root, first on the round's `PATH`, each running the real program under its own name
+/// (the rest of `PATH`), as the scan runs it. The grep deletes a listed file named
+/// `vanishing.txt` and shuts one named `shut.txt` before it reads them, as another process could
+/// between find listing a file and grep opening it; given `silent.txt` it exits 2 saying nothing,
+/// and given `odd.txt` it exits 3 saying nothing. The find, after the real one, says
+/// `find_says` of a file under the review user's home, as find does when a file it read from a
+/// directory is gone before it looks at it.
+fn racing_scan(h: &Harness, find_says: Option<&str>) -> Result<()> {
+    let bin = h.root.join("racebin");
+    std::fs::create_dir_all(&bin)?;
+    crate::fixtures::write_executable(
+        &bin.join("grep"),
+        "#!/bin/sh\nfor arg do\n  case \"$arg\" in\n  */vanishing.txt) rm -f \"$arg\" ;;\n  */shut.txt) [ ! -e \"$arg\" ] || chmod 000 \"$arg\" ;;\n  */silent.txt) exit 2 ;;\n  */odd.txt) exit 3 ;;\n  esac\ndone\nPATH=\"${PATH#*/racebin:}\"\nexec grep \"$@\"\n",
+    )?;
+    if let Some(says) = find_says {
+        crate::fixtures::write_executable(
+            &bin.join("find"),
+            &format!(
+                "#!/bin/sh\nPATH=\"${{PATH#*/racebin:}}\"\nfind \"$@\"; status=$?\ncase \"$1\" in */home) echo \"find: '$1/notes/gone.txt': {says}\" >&2; [ \"$status\" -ne 0 ] || status=1 ;; esac\nexit \"$status\"\n"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// A file the scan listed that is gone when grep opens it is absent, as find counts a file gone
+/// before it reads it, so the round's review starts. The scan runs the runner's own find and grep
+/// as this test user standing in for `ctx-agent`. Any other error of grep's or find's still stops
+/// the review, and so does a verdict in a file beside the one that went.
+#[test]
+fn a_file_gone_before_the_scan_reads_it_leaves_the_review_running() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (case, files, find_says, reviewed, refusal) in [
+        ("grep-gone", &["vanishing.txt"][..], None, true, ""),
+        (
+            "find-gone",
+            &[][..],
+            Some("No such file or directory"),
+            true,
+            "",
+        ),
+        (
+            "verdict-beside-gone",
+            &["vanishing.txt", "kept.txt"][..],
+            None,
+            false,
+            "kept.txt holds a worker's record-review line",
+        ),
+        (
+            "grep-shut",
+            &["shut.txt"][..],
+            None,
+            false,
+            "shut.txt: Permission denied",
+        ),
+        (
+            "grep-silent",
+            &["silent.txt"][..],
+            None,
+            false,
+            "grep exited 2",
+        ),
+        (
+            "grep-odd-status",
+            &["odd.txt"][..],
+            None,
+            false,
+            "grep exited 3",
+        ),
+        (
+            "find-error",
+            &[][..],
+            Some("Input/output error"),
+            false,
+            "Input/output error",
+        ),
+    ] {
+        let h = Harness::new(&format!("review-scan-race-{case}"))?;
+        h.put("pending", &answer(&[], &[]))?;
+        waiting_reviews(&h, &["decisions/a.md"])?;
+        let notes = h.root.join("home/notes");
+        std::fs::create_dir_all(&notes)?;
+        for file in files {
+            let text = if *file == "kept.txt" {
+                "record-review {\"verdict\":\"unchanged\"}\n"
+            } else {
+                "A note.\n"
+            };
+            std::fs::write(notes.join(file), text)?;
+        }
+        racing_scan(&h, find_says)?;
+        let out = h.run(
+            r#"as_agent_user() {
+    case "${1-} ${2-}" in
+    '/usr/bin/test -w') return 1 ;;
+    *) "$@" ;;
+    esac
+}
+AGENT_USER=$(id -un)
+PATH="$TEST_ROOT/racebin:$PATH"
+run_thread_round 1"#,
+        )?;
+        let log = stderr(&out);
+        let started = h.calls().contains("start trial-test.r1v1");
+        let refused = log.contains("no review this round");
+        if !out.status.success()
+            || started != reviewed
+            || refused == reviewed
+            || (!reviewed && !log.contains(refusal))
+        {
+            wrong.push(format!("{case}: started {started}: {log}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// A closed path that is gone when the scan reads its owner stops the review, as one that is gone
+/// before the scan looks does: the deployment names it, so it must be there and closed. The
+/// control, the same path left in place, lets the review start.
+#[test]
+fn a_closed_path_gone_before_its_owner_is_read_stops_the_review() -> Result<()> {
+    for (goes, reviewed) in [(true, false), (false, true)] {
+        let h = Harness::new("review-closed-gone")?;
+        review_assignment(&h, &["decisions/x.md"])?;
+        let closed = h.root.join("archive");
+        std::fs::create_dir(&closed)?;
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700))?;
+        let vanish = if goes {
+            "stat() { [ \"${4-}\" != \"$TEST_ROOT/archive\" ] || rmdir \"$4\"; command stat \"$@\"; }\n"
+        } else {
+            ""
+        };
+        let out = h.run(&format!(
+            "{vanish}CTX_REVIEW_CLOSED_PATHS=\"$TEST_ROOT/archive\"; run_thread_round 1"
+        ))?;
+        ensure!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            h.calls().contains("start trial-test.r1v1"),
+            reviewed,
+            "goes {goes}: {}",
+            stderr(&out)
+        );
+        if goes {
+            assert!(
+                stderr(&out).contains(&format!(
+                    "closed path {} does not exist; no review this round",
+                    closed.display()
+                )),
+                "{}",
+                stderr(&out)
+            );
+        }
+    }
+    Ok(())
+}
