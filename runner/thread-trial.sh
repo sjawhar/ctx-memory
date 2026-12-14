@@ -934,7 +934,9 @@ for run in A B C; do
     # uncached is `input` + `cacheWrite`, what the provider counts toward its input-tokens-a-minute
     # limit. A 429's minute is the 60 seconds up to it, over every session of the run. A session
     # with a result whose events were not read makes its kind's counts null (UNKNOWN) and the
-    # 429 list incomplete, never a lower count.
+    # 429 list incomplete, never a lower count; a 429's minute sums are null too while such a
+    # session's interval (its result's started and ended, in seconds) overlaps that minute, or
+    # when the session has none.
     unread='[]'
     set -- "$scratch/runner-data/agent-sessions"/*.result.json
     if [ -f "$1" ]; then
@@ -942,7 +944,7 @@ for run in A B C; do
             include "contract";
             ([$read | split("\n")[] | select(length > 0) | split("\t") | select(.[0] == $run) | .[1]]) as $seen
             | [.[] | select(.session | session_name($execution)) | select(.session | IN($seen[]) | not)
-               | {session, kind: (.kind // "-")}] | unique' "$@")"
+               | {session, kind: (.kind // "-"), started, ended}] | unique' "$@")"
     fi
     printf '%s' "$unread" | jq -r --arg run "$run" '.[] | "thread-trial: run \($run): \(.session) has no readable events; its turns are UNKNOWN"' >&2
     turns="$(jq -sc --arg run "$run" --argjson unread "$unread" '
@@ -950,6 +952,8 @@ for run in A B C; do
         def median: sort | if length == 0 then null elif length % 2 == 1 then .[length / 2 | floor]
             else (.[length / 2 - 1] + .[length / 2]) / 2 end;
         def unknown_kinds: reduce ($unread[].kind) as $kind (.; .[$kind] = null);
+        def unread_during($at): any($unread[]; (.started | type) != "number" or (.ended | type) != "number"
+            or (.started * 1000 <= $at and (.ended + 1) * 1000 > $at - 60000));
         map(select(.run == $run)) as $turns
         | [$turns[] | select(.usage and .time != null)] as $used
         | ([$used | group_by(.session)[]
@@ -963,7 +967,8 @@ for run in A B C; do
                | map({key: .[0].kind, value: (map(select(.rate_limited)) | length)}) | from_entries | unknown_kinds),
            rate_limit_answers_complete: ($unread | length == 0),
            rate_limit_answers: [$turns[] | select(.rate_limited) | .time as $at
-               | (if $at == null then null else [$used[] | select(.time > $at - 60000 and .time <= $at)] end) as $minute
+               | (if $at == null or unread_during($at) then null
+                  else [$used[] | select(.time > $at - 60000 and .time <= $at)] end) as $minute
                | {session, kind, time: (if $at == null then null else $at / 1000 | floor | todate end),
                   errorStatus, errorMessage,
                   uncached_per_minute: (if $minute == null then null else ($minute | map(.uncached) | add // 0) end),

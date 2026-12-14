@@ -544,10 +544,12 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
  # With cited-evidence, the changed verdict's evidence is what B's other.md cites at B's head.
  other_evidence=echo:C0EXAMPLE01/reply
  [ ! -f "$TEST_ROOT/cited-evidence" ] || other_evidence=echo:C0EXAMPLE09/x
- jq -nc --arg other "$other_evidence" '{session:"trial-B.r1v1",kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/example.md","decisions/other.md"],
+ # review-interval: a JSON object that replaces the result's started and ended (seconds).
+ interval='{"started":100,"ended":220}'; [ ! -f "$TEST_ROOT/review-interval" ] || interval=$(cat "$TEST_ROOT/review-interval")
+ jq -nc --arg other "$other_evidence" --argjson interval "$interval" '{session:"trial-B.r1v1",kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/example.md","decisions/other.md"],
   verdicts:[{record:"decisions/example.md",verdict:"confirmed",reason:"current",evidence:["echo:C0EXAMPLE01/reply"]},
    {record:"decisions/other.md",verdict:"changed",reason:"settled",evidence:[$other]}],
-  missing:[],cost:1.25,started:100,ended:220,status:0,turns:2}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.result.json"
+  missing:[],cost:1.25,status:0,turns:2} + $interval' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.result.json"
  # review-unread: the review session's events cannot be read: `missing`, no directory at all;
  # `beside`, its capture left beside an unsealed directory, as a failed seal leaves it.
  review_dir="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1" review_events="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1/events.jsonl"
@@ -614,6 +616,7 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
  reviews=''; [ ! -f "$TEST_ROOT/reviews" ] || reviews=$(cat "$TEST_ROOT/reviews")
  jq -nc --arg text "$reviews" '{type:"message_end",message:{role:"assistant",content:[{type:"text",text:$text}]}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  [ ! -f "$TEST_ROOT/read-events-$CTX_EXECUTION" ] || cat "$TEST_ROOT/read-events-$CTX_EXECUTION" >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ [ ! -f "$TEST_ROOT/worker-events-$CTX_EXECUTION" ] || cat "$TEST_ROOT/worker-events-$CTX_EXECUTION" >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/two-attempts" ]; then
   cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.retry.jsonl"
  fi
@@ -3631,6 +3634,53 @@ exec /usr/bin/jq "$@"
                 run.pointer("/rate_limited/worker"),
                 Some(&json!(0)),
                 "{unread}"
+            );
+        }
+        // A 429's run-wide minute sums: null while an unread session's interval overlaps the 60
+        // seconds up to it, or when an unread session has no interval; exact otherwise.
+        let worker_429 = concat!(
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":100000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":1000}}}\n",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":125000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
+        );
+        let review_429 = concat!(
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":120000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":9000}}}\n",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":130000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
+        );
+        for (interval, expected) in [
+            (r#"{"started":100,"ended":220}"#, json!([null, null])),
+            (r#"{"started":1000,"ended":1100}"#, json!([1000, 2000])),
+            (r#"{"started":null,"ended":null}"#, json!([null, null])),
+        ] {
+            let rig = review_rig(Some(1))?;
+            std::fs::write(rig.root.join("worker-events-trial-B"), worker_429)?;
+            std::fs::write(rig.root.join("review-events"), review_429)?;
+            std::fs::write(rig.root.join("review-unread"), "missing")?;
+            std::fs::write(rig.root.join("review-interval"), interval)?;
+            let out = rig.run(false, false)?;
+            if interval.contains("null") {
+                // thread-report.sh refuses a result with no interval, so the trial fails its cost
+                // report and still writes the summary.
+                assert!(String::from_utf8_lossy(&out.stderr)
+                    .contains("thread-trial: run B has an incomplete cost report"));
+            } else {
+                succeeded(&out)?;
+            }
+            let summary = rig.json("summary.json")?;
+            let answers = summary
+                .pointer("/runs/B/rate_limit_answers")
+                .and_then(Value::as_array)
+                .context("no 429 answers")?;
+            let worker = answers
+                .iter()
+                .find(|a| a.get("kind") == Some(&json!("worker")))
+                .context("no worker 429")?;
+            assert_eq!(
+                json!([
+                    worker.get("uncached_per_minute"),
+                    worker.get("total_per_minute")
+                ]),
+                expected,
+                "{interval}: {worker}"
             );
         }
         // Control: every session read, nothing unknown.

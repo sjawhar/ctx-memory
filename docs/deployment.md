@@ -427,8 +427,11 @@ The output directory contains:
   its `cache_read_per_minute`. A session with a result whose events cannot be read (no
   directory, or no event file in it, as a failed seal leaves it) is listed in `turns_unread`; its
   kind's `model_turns`, `rate_limited` and `input_per_minute` are null, which means UNKNOWN, not
-  zero; `rate_limit_answers_complete` is false; and the trial prints `thread-trial: run <run>:
-  <session> has no readable events; its turns are UNKNOWN` to standard error. For `reads_unknown`, every
+  zero; `rate_limit_answers_complete` is false; a listed 429's `uncached_per_minute` and
+  `total_per_minute` are null while such a session's interval (its result's `started` to `ended`)
+  overlaps the 60 seconds up to it, or when the session has no interval; and the trial prints
+  `thread-trial: run <run>: <session> has no readable events; its turns are UNKNOWN` to
+  standard error. For `reads_unknown`, every
   session is checked for a resolve that did not end `ok` or `partial` (a `cut` one may have been
   read whole through the artifact omp names), an input read that did not end `ok`, a read of any
   command that ended `malformed`, a `cut` record show, a thread read whose key `ctx
