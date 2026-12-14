@@ -484,3 +484,26 @@ fn cite_check_failure_after_all_chunks_keeps_note_unacknowledged() -> Result<()>
     assert_eq!(state_count(&h)?, None);
     Ok(())
 }
+
+#[test]
+fn a_failed_cite_check_handles_dropped_notes_larger_than_one_argument() -> Result<()> {
+    let h = fixture("large-dropped-notes")?;
+    let out = h.run(r#"
+        acknowledged_notes="$(jq -cn '[range(0;400) as $i | {thread:"A",record:"decisions/a.md",pointer:("echo:C0EXAMPLE01/"+($i|tostring)+("x"*512)),disposition:"record"}]')"
+        gate_candidates="$(printf '%s' "$acknowledged_notes" | jq -c 'map(del(.disposition))')"
+        cross_chunks='[[]]'
+        cross_chunk=1
+        chunk_started=false
+        cross_dirs=started
+        cite_gate_failures() { return 1; }
+        cross_chunk_failed
+        printf '%s' "$cross_uncounted" | jq length
+    "#)?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "400");
+    Ok(())
+}

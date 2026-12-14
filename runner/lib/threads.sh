@@ -836,9 +836,9 @@ run_cross_steps() {
 				'{key:$pointer,value:(if $time=="" then null else $time end)}'
 		done | jq -sc 'from_entries')" || return 1
 	# A round with no note still runs one session, for its cycle log or the sweep's findings.
-	cross_chunks="$(printf '%s\n' "$round_notes" "$thread_state" | jq -cs -L "$runner_lib" --argjson size "$CROSS_RECORDS_PER_SESSION" --argjson times "$cross_source_times" '
+	cross_chunks="$(printf '%s\n' "$round_notes" "$thread_state" "$cross_source_times" | jq -cs -L "$runner_lib" --argjson size "$CROSS_RECORDS_PER_SESSION" '
 		include "contract";
-		.[1].notes as $saved | .[0]
+		.[2] as $times | .[1].notes as $saved | .[0]
 		| [group_by(.record)[] | . as $notes | {notes:., path:.[0].record,
 			window:([$saved[] | . as $stored
 				| select(any($notes[]; note_identity==($stored|note_identity)))
@@ -912,8 +912,8 @@ cross_chunk_failed() {
 	fi
 	unoffered_from="$cross_chunk"
 	[ "$chunk_started" = false ] || unoffered_from=$((cross_chunk+1))
-	cross_uncounted="$(printf '%s' "$cross_chunks" | jq -c --argjson from "$((unoffered_from-1))" --argjson dropped "$chunk_dropped" \
-		'(.[$from:]|add//[]) + $dropped')" || return 1
+	cross_uncounted="$(printf '%s\n' "$cross_chunks" "$chunk_dropped" | jq -cs --argjson from "$((unoffered_from-1))" \
+		'.[1] as $dropped | (.[0][$from:]|add//[]) + $dropped')" || return 1
 }
 
 # One chunk of the cross-thread step: notes $chunk_notes, cycle log $chunk_log and earlier list
