@@ -832,6 +832,16 @@ report_waiting_reviews() {
 	[ "$waiting_left" -eq 0 ] || echo "run-cycle: $waiting_left review(s) still waiting at the end of the run" >&2
 }
 
+# The reviews a later round of this run may still take: none once the run's reviews have ended
+# (run_threads' review_blocked and drain_ended).
+drainable_reviews() {
+	if [ -n "$review_blocked$drain_ended" ]; then
+		echo 0
+	else
+		printf '%s' "$thread_state" | jq '.reviews|length'
+	fi
+}
+
 run_threads() {
 	load_thread_state
 	lock_readable_sessions || { report_waiting_reviews; return 1; }
@@ -867,8 +877,7 @@ run_threads() {
 		if [ "${replay_mode:-false}" != true ]; then
 			if [ "$round" -gt 1 ] || [ -z "${pending-}" ]; then read_thread_pending || { report_waiting_reviews; return 1; }; fi
 		fi
-		waiting="$(printf '%s' "$thread_state" | jq '.reviews|length')"
-		[ -z "$review_blocked$drain_ended" ] || waiting=0
+		waiting="$(drainable_reviews)"
 		unhandled="$(printf '%s\n' "$pending" "$(done_thread_keys "$pending")" | jq -cs '.[1] as $done | [.[0].data.threads[]?|select(.thread_key|IN($done[])|not)]|length')"
 		round_review_only=false
 		if [ "$unhandled" -eq 0 ] || [ "$worker_minutes" -lt "$MIN_WORKER_MINUTES" ] || [ "$round" -gt "$MAX_ROUNDS" ]; then
@@ -901,8 +910,7 @@ run_threads() {
 				echo "run-cycle: round $round: the review-only round got no verdict; no further review-only round starts" >&2
 			fi
 		fi
-		waiting="$(printf '%s' "$thread_state" | jq '.reviews|length')"
-		[ -z "$review_blocked$drain_ended" ] || waiting=0
+		waiting="$(drainable_reviews)"
 		if [ "$round_assigned" -eq 0 ] && [ -z "${moves-}" ] && [ "$waiting" -eq 0 ]; then break; fi
 		if [ "${replay_mode:-false}" = true ] && [ "$waiting" -eq 0 ] &&
 			[ "$(done_thread_keys "$pending" | jq length)" -eq "$(printf '%s' "$pending" | jq '.data.threads|length')" ]; then break; fi

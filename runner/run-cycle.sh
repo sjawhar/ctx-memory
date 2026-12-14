@@ -190,8 +190,7 @@ case "$CTX_REVIEW_WORKERS" in
 esac
 if [ "${CTX_REVIEW_CLOSED_PATHS+x}" = x ]; then
 	case "$CTX_REVIEW_CLOSED_PATHS" in
-	"" | :* | *: | *::* | [!/]*) refuse "CTX_REVIEW_CLOSED_PATHS must name absolute paths: '$CTX_REVIEW_CLOSED_PATHS'" ;;
-	*:[!/]*) refuse "CTX_REVIEW_CLOSED_PATHS must name absolute paths: '$CTX_REVIEW_CLOSED_PATHS'" ;;
+	"" | [!/]* | *: | *:[!/]*) refuse "CTX_REVIEW_CLOSED_PATHS must name absolute paths: '$CTX_REVIEW_CLOSED_PATHS'" ;;
 	esac
 fi
 # The user the session runs as, the file it reads the model key from, and the models.yml it reads
@@ -538,13 +537,9 @@ if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
 	# none waiting it has nothing to do either. A state that cannot be read is load_thread_state's
 	# to refuse, so it keeps the cycle going.
 	if [ "$windows" -eq 0 ] && [ -z "$release_key" ]; then
-		reviews_wait=false
 		idle_state="$CTX_DATA_DIR/agent-sessions/thread-state.json"
-		if [ "$CTX_INGEST_MODE" = threads ] && [ -e "$idle_state" ] &&
-			! jq -e '(.reviews // []) | length == 0' "$idle_state" >/dev/null 2>&1; then
-			reviews_wait=true
-		fi
-		if [ "$reviews_wait" = false ]; then
+		if [ "$CTX_INGEST_MODE" != threads ] || [ ! -e "$idle_state" ] ||
+			jq -e '(.reviews // []) | length == 0' "$idle_state" >/dev/null 2>&1; then
 			echo "run-cycle: no pending windows; nothing to ingest"
 			exit 0
 		fi

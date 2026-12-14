@@ -39,6 +39,7 @@ const FUNCTIONS: &[&str] = &[
     "drop_missing_records",
     "missing_records",
     "report_waiting_reviews",
+    "drainable_reviews",
     "last_model_message",
     "last_answer_line",
     "load_thread_state",

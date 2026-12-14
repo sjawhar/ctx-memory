@@ -283,8 +283,6 @@ review_minutes_left() {
 	printf '%s\n' "$minutes_left"
 }
 
-# Counts one attempt for each record of review map $1 (`{worker, records}`), whose session gave it
-# no verdict.
 review_count_attempts() {
 	thread_state="$(printf '%s\n' "$thread_state" "$1" | jq -cs '
 		.[1] as $map | .[0] |
@@ -319,7 +317,6 @@ review_phase() {
 	review_isolation=not-checked
 	review_out_of_time=false
 	review_chunk_index=0
-	review_index=1
 	while [ -z "${review_blocked-}" ] && [ "$review_out_of_time" = false ] &&
 		[ "$review_chunk_index" -lt "$review_session_limit" ]; do
 		review_minutes="$(review_minutes_left)"
@@ -335,8 +332,7 @@ review_phase() {
 		review_wave_count=0
 		review_wave_failed='[]'
 		while [ "$review_chunk_index" -lt "$review_session_limit" ] && [ "$review_wave_count" -lt "$CTX_REVIEW_WORKERS" ]; do
-			review_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}v$review_index"
-			review_index=$((review_index+1))
+			review_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}v$((review_chunk_index+1))"
 			review_map="$(printf '%s' "$review_chunks" | jq -c --argjson i "$review_chunk_index" \
 				'.[$i] | {worker:.[0].worker,records:map(.record),threads:.[0].threads}')" || return 1
 			review_chunk_index=$((review_chunk_index+1))
@@ -386,7 +382,7 @@ EOF
 			review_stop="$(printf '%s' "$review_judged" | jq -r '.stop')"
 			review_stop_reason="$(printf '%s' "$review_judged" | jq -r '.stop_reason')"
 			report_refused_session "$review_dir" "$review_status"
-			review_answer="$(review_result "$review_dir" "$review_status")" || return 1
+			review_answer="$(review_result "$review_dir")" || return 1
 			review_fields="$(jq -c --argjson result "$review_answer" '{threads,done:[],worker,records}+ $result' "$review_dir.review.json")" || return 1
 			write_session_result "$review_dir" review "$review_status" "$review_fields" || return 1
 			review_changes="$(record_changes "$review_dir.events.json")" || return 1
@@ -405,7 +401,6 @@ EOF
 			while IFS= read -r review_verdict; do
 				[ -n "$review_verdict" ] || continue
 				review_path="$(printf '%s' "$review_verdict" | jq -r '.record')"
-				review_bad_pointer=
 				if ! printf '%s' "$review_changes" | jq -e --arg p "$review_path" 'any(.[]; .path==$p and .changed)' >/dev/null ||
 					! review_shown="$(ctx --json record show "$review_path" 2>/dev/null)"; then
 					review_bad_pointer="$(printf '%s' "$review_verdict" | jq -r '.evidence[0]')"
