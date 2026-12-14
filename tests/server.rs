@@ -3132,6 +3132,22 @@ fn the_read_tools_argv_reaches_the_server_whole() -> Result<()> {
     )?;
     ensure!(put.exit_code == 0, "{}{}", put.stdout, put.stderr);
 
+    // Control, first, so it runs whatever the client does: the old order the client sent before.
+    // The server reads `--json` after `--` as a word of the command, and clap refuses it.
+    let old_order = server.post(
+        server.local_address()?,
+        "/v1/command",
+        &json!({"argv": ["record", "show", "--", "decisions/local.md", "--json"]}),
+        &[],
+    )?;
+    ensure!(
+        old_order
+            .body
+            .to_string()
+            .contains("unexpected argument '--json' found"),
+        "control: the server took the old order: {}",
+        old_order.body
+    );
     let reads = read_tool_argvs();
     let mut answers = Vec::new();
     for (command, argv) in &reads {
@@ -3154,14 +3170,6 @@ fn the_read_tools_argv_reaches_the_server_whole() -> Result<()> {
         );
         answers.push(answer);
     }
-    // The old order the client sent before: the server reads `--json` after `--` as a word of
-    // the command, and clap refuses it.
-    let old_order = server.post(
-        server.local_address()?,
-        "/v1/command",
-        &json!({"argv": ["record", "show", "--", "decisions/local.md", "--json"]}),
-        &[],
-    )?;
     drop(server);
     support::remove_scratch(&elsewhere)?;
     remove_fixture(&tree)?;
@@ -3195,14 +3203,6 @@ fn the_read_tools_argv_reaches_the_server_whole() -> Result<()> {
             .and_then(|answer| answer.pointer("/data/hits")),
         Some(&json!([])),
         "a search for --memory=x was not a search"
-    );
-    assert!(
-        old_order
-            .body
-            .to_string()
-            .contains("unexpected argument '--json' found"),
-        "control: the server took the old order: {}",
-        old_order.body
     );
     Ok(())
 }
