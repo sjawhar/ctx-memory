@@ -3019,97 +3019,19 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
-    /// A whole text thread read counts; a limited text read and an empty JSON thread do not.
-    #[test]
-    fn thread_trial_only_counts_whole_text_thread_reads() -> Result<()> {
-        let rig = Rig::new()?;
-        // The share contains `ghost`, but the resolver does not return it. Conversely, `live`
-        // is returned by the resolver later, when the settling map runs, but is absent from the
-        // share and from the whole-thread answer captured below.
-        let ghost = json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/ghost",
-            "stream":"C0EXAMPLE01","thread":"echo:C0EXAMPLE01","ts":"2026-11-27T00:00:00.3Z","text":"Dropped"}});
-        let share = rig
-            .root
-            .join("data/windows/20261127T020000Z-0000/records.jsonl");
-        let mut stored = std::fs::read_to_string(&share)?;
-        stored.push_str(&format!("{ghost}\n"));
-        std::fs::write(share, stored)?;
-        std::fs::write(
-            rig.root.join("settling.txt"),
-            "decisions/example.md\techo:C0EXAMPLE01/old\n\
-             decisions/example.md\techo:C0EXAMPLE01/999\n\
-             decisions/example.md\techo:C0EXAMPLE01/ghost\n\
-             decisions/example.md\techo:C0EXAMPLE01/live\n\
-             decisions/other.md\techo:C0EXAMPLE01/old\n",
+    /// Adds one message to a trial window or to the resolver's separate fixture.
+    fn append_thread_message(path: &Path, pointer: &str, ts: &str, text: &str) -> Result<()> {
+        use std::io::Write as _;
+        let record = json!({"source":"echo","record":{"pointer":pointer,
+            "stream":"C0EXAMPLE01","thread":"echo:C0EXAMPLE01","ts":ts,"text":text}});
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(path)?,
+            "{record}"
         )?;
-        let whole = real_answer(&rig, &["resolve", "--thread", "echo:C0EXAMPLE01/old"])?;
-        let newest = real_answer(
-            &rig,
-            &[
-                "resolve",
-                "--thread",
-                "--newest",
-                "1",
-                "echo:C0EXAMPLE01/old",
-            ],
-        )?;
-        let missing = real_answer(
-            &rig,
-            &["--json", "resolve", "--thread", "echo:C0EXAMPLE01/999"],
-        )?;
-        for output in [&whole, &newest, &missing] {
-            ensure!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let newest_text = String::from_utf8_lossy(&newest.stdout);
-        assert!(
-            newest_text.contains("older messages of this thread are not shown"),
-            "{newest_text}"
-        );
-        let answer: Value = serde_json::from_slice(&missing.stdout)?;
-        assert_eq!(answer.pointer("/data/results/0/records"), Some(&json!([])));
-        let live = json!({"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/live",
-            "stream":"C0EXAMPLE01","thread":"echo:C0EXAMPLE01","ts":"2026-11-27T00:00:00.4Z","text":"Live"}});
-        let resolved = rig
-            .root
-            .join("resolve-data/windows/20261127T020000Z-0000/records.jsonl");
-        let mut records = std::fs::read_to_string(&resolved)?;
-        records.push_str(&format!("{live}\n"));
-        std::fs::write(resolved, records)?;
-        std::fs::write(
-            rig.root.join("read-events-trial-A"),
-            bash_answer(
-                "read-1",
-                "ctx resolve --thread echo:C0EXAMPLE01/old",
-                &whole,
-            ),
-        )?;
-        std::fs::write(
-            rig.root.join("read-events-trial-B"),
-            bash_answer(
-                "read-1",
-                "ctx resolve --thread --newest 1 echo:C0EXAMPLE01/old",
-                &newest,
-            ),
-        )?;
-        std::fs::write(
-            rig.root.join("read-events-trial-C"),
-            tool_answer(
-                "read-1",
-                "ctx_resolve",
-                &json!({"pointers":["echo:C0EXAMPLE01/999"], "thread":true}),
-                &missing,
-            ),
-        )?;
-        let out = rig.command_with_control(false, false, false)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        Ok(())
+    }
+
+    fn assert_thread_read_report(rig: &Rig) -> Result<()> {
         let settling = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
         let eligible = table_row(&settling, &["decisions/example.md", "echo:C0EXAMPLE01/old"])?;
         let absent = table_row(&settling, &["decisions/example.md", "echo:C0EXAMPLE01/999"])?;
@@ -3150,6 +3072,98 @@ exec /usr/bin/jq "$@"
             Some(&json!({"A":[], "B":["trial-B.r1w1"], "C":[]}))
         );
         Ok(())
+    }
+
+    /// A whole text thread read counts; a limited text read and an empty JSON thread do not.
+    #[test]
+    fn thread_trial_only_counts_whole_text_thread_reads() -> Result<()> {
+        let rig = Rig::new()?;
+        // The share contains `ghost`, but the resolver does not return it. Conversely, `live`
+        // is returned by the resolver later, when the settling map runs, but is absent from the
+        // share and from the whole-thread answer captured below.
+        append_thread_message(
+            &rig.root
+                .join("data/windows/20261127T020000Z-0000/records.jsonl"),
+            "echo:C0EXAMPLE01/ghost",
+            "2026-11-27T00:00:00.3Z",
+            "Dropped",
+        )?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/old\n\
+             decisions/example.md\techo:C0EXAMPLE01/999\n\
+             decisions/example.md\techo:C0EXAMPLE01/ghost\n\
+             decisions/example.md\techo:C0EXAMPLE01/live\n\
+             decisions/other.md\techo:C0EXAMPLE01/old\n",
+        )?;
+        let whole = real_answer(&rig, &["resolve", "--thread", "echo:C0EXAMPLE01/old"])?;
+        let newest = real_answer(
+            &rig,
+            &[
+                "resolve",
+                "--thread",
+                "--newest",
+                "1",
+                "echo:C0EXAMPLE01/old",
+            ],
+        )?;
+        let missing = real_answer(
+            &rig,
+            &["--json", "resolve", "--thread", "echo:C0EXAMPLE01/999"],
+        )?;
+        for output in [&whole, &newest, &missing] {
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let newest_text = String::from_utf8_lossy(&newest.stdout);
+        assert!(
+            newest_text.contains("older messages of this thread are not shown"),
+            "{newest_text}"
+        );
+        let answer: Value = serde_json::from_slice(&missing.stdout)?;
+        assert_eq!(answer.pointer("/data/results/0/records"), Some(&json!([])));
+        append_thread_message(
+            &rig.root
+                .join("resolve-data/windows/20261127T020000Z-0000/records.jsonl"),
+            "echo:C0EXAMPLE01/live",
+            "2026-11-27T00:00:00.4Z",
+            "Live",
+        )?;
+        std::fs::write(
+            rig.root.join("read-events-trial-A"),
+            bash_answer(
+                "read-1",
+                "ctx resolve --thread echo:C0EXAMPLE01/old",
+                &whole,
+            ),
+        )?;
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            bash_answer(
+                "read-1",
+                "ctx resolve --thread --newest 1 echo:C0EXAMPLE01/old",
+                &newest,
+            ),
+        )?;
+        std::fs::write(
+            rig.root.join("read-events-trial-C"),
+            tool_answer(
+                "read-1",
+                "ctx_resolve",
+                &json!({"pointers":["echo:C0EXAMPLE01/999"], "thread":true}),
+                &missing,
+            ),
+        )?;
+        let out = rig.command_with_control(false, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_thread_read_report(&rig)
     }
 
     /// Nine threads: run A, one thread a session to each of four workers, replays them in three
