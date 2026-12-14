@@ -2299,3 +2299,179 @@ exit 0
     assert!(!calls.contains("run-timed-out"), "{calls}");
     Ok(())
 }
+
+#[test]
+fn a_monitor_killed_mid_write_leaves_no_empty_field() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\n[ \"$1\" != start ] || printf '%s\\n' '{\"type\":\"message_end\",\"cost\":5}'\n",
+    )?;
+    // The monitor has emptied its result file to rewrite it when the watchdog kills it.
+    write_executable(
+        &bin.join("awk"),
+        r#"#!/bin/sh
+case "$*" in
+*'limit='*)
+    for arg do case "$arg" in result=*) result=${arg#result=};; esac; done
+    : > "$result"
+    : > "$TEST_ROOT/monitor-hung"
+    exec sleep 30 ;;
+esac
+exec /usr/bin/awk "$@"
+"#,
+    )?;
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rig.root.join("monitor-hung").exists() {
+        ensure!(Instant::now() < deadline, "the monitor did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    let status = wait_with_limit(&mut child, Duration::from_secs(20))?;
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::io::Read::read_to_string(&mut pipe, &mut stderr)?;
+    }
+    assert!(killed.success());
+    assert!(status.is_some(), "the probe did not exit: {stderr}");
+    assert!(
+        stderr.contains(
+            "replay-probe: monitor: incomplete: it read unknown in unknown events before it was stopped"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("observed_cost=unknown message_end_events=unknown stopped=unknown"),
+        "{stderr}"
+    );
+    for line in stderr
+        .lines()
+        .filter(|l| l.starts_with("replay-probe: monitor:"))
+    {
+        assert!(
+            !line.ends_with('=') && !line.contains("= ") && !line.contains("$ "),
+            "an empty field: {line}"
+        );
+    }
+    Ok(())
+}
+
+/// Stands in for a Docker client whose `create` takes `TEST_CREATE_SECONDS` to make the
+/// container, as a loaded daemon does.
+const SLOW_CREATE_DOCKER: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+state="$TEST_ROOT/container"
+case "$1" in
+create)
+    printf '%s\n' "$$" > "$TEST_ROOT/create.pid"
+    sleep "$TEST_CREATE_SECONDS"
+    : > "$state" ;;
+rm) rm -f "$state" ;;
+esac
+exit 0
+"#;
+
+/// Runs the probe with a create that takes `create_seconds`, interrupts it 0.3 s after its
+/// container line, and returns its exit status, standard error and whether a container is left.
+fn interrupt_slow_create(
+    create_seconds: &str,
+    wait_seconds: &str,
+) -> Result<(Option<std::process::ExitStatus>, String, bool)> {
+    use std::io::BufRead as _;
+
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("docker"), SLOW_CREATE_DOCKER)?;
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .env("TEST_CREATE_SECONDS", create_seconds)
+        .env("CTX_REPLAY_PROBE_CREATE_WAIT", wait_seconds)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().context("probe stdout")?;
+    let (seen, line) = std::sync::mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        let mut told = false;
+        for text in std::io::BufReader::new(stdout).lines() {
+            let Ok(text) = text else { break };
+            if !told && text.starts_with("replay-probe: container ") {
+                told = seen.send(()).is_ok();
+            }
+        }
+    });
+    line.recv_timeout(Duration::from_secs(10))
+        .context("no container line")?;
+    std::thread::sleep(Duration::from_millis(300));
+    let killed = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    ensure!(killed.success(), "kill failed");
+    let status = wait_with_limit(&mut child, Duration::from_secs(20))?;
+    drain.join().ok();
+    // The stand-in create runs in a session of its own; end it and its sleep together.
+    if let Ok(pid) = std::fs::read_to_string(rig.root.join("create.pid")) {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", pid.trim())])
+            .status();
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::io::Read::read_to_string(&mut pipe, &mut stderr)?;
+    }
+    Ok((status, stderr, rig.root.join("container").exists()))
+}
+
+#[test]
+fn an_interrupt_during_a_slow_create_says_it_waits_and_names_a_container_it_cannot_remove(
+) -> Result<()> {
+    let (status, stderr, _) = interrupt_slow_create("8", "2")?;
+    let name = stderr
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("replay-probe: waiting for docker create to finish so container ")
+        })
+        .and_then(|rest| rest.strip_suffix(" can be removed"))
+        .context(format!("no waiting line: {stderr}"))?
+        .to_owned();
+    assert!(name.starts_with("ctx-replay-probe-"), "{name}");
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "{status:?} {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "replay-probe: container {name} may remain; remove it with docker rm -f {name}"
+        )),
+        "{stderr}"
+    );
+    // Control: a create that finishes inside the bound is waited for, and its container removed.
+    let (status, stderr, left) = interrupt_slow_create("1.5", "10")?;
+    assert!(
+        stderr.contains("replay-probe: waiting for docker create to finish so container "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("may remain"), "{stderr}");
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "{status:?} {stderr}"
+    );
+    assert!(!left, "a container is left: {stderr}");
+    Ok(())
+}

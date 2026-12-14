@@ -3,6 +3,10 @@ set -eu
 started="$(date +%s)"
 observed=0.000000 events=0 stopped=no ended='' private='' image='' container=''
 run_pid='' tee_pid='' parser_pid='' monitor_pid='' stop_requested=''
+# Whether process $1 still runs; an ended child the shell has not yet waited for is a zombie.
+running() {
+    [ -e "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
+}
 # shellcheck disable=SC2329
 finish() {
     exit_status=$?
@@ -58,10 +62,16 @@ finish() {
     [ -z "$container" ] || timeout 5 docker rm -f "$container" >/dev/null 2>&1 || :
     if [ -n "$private" ] && [ -f "$private/result" ]; then
         read -r observed events stopped ended <"$private/result" || :
+        # A monitor killed while it rewrote its result left the file empty or cut short.
+        [ -n "$observed" ] || observed=unknown
+        [ -n "$events" ] || events=unknown
+        [ -n "$stopped" ] || stopped=unknown
     fi
     if [ -n "$monitor_pid" ] && { [ "$ended" != end ] || [ -e "$private/watchdog-killed" ]; }; then
-        printf 'replay-probe: monitor: incomplete: it read $%s in %s events before it was stopped\n' \
-            "$observed" "$events" >&2
+        read_cost=unknown
+        [ "$observed" = unknown ] || read_cost="\$$observed"
+        printf 'replay-probe: monitor: incomplete: it read %s in %s events before it was stopped\n' \
+            "$read_cost" "$events" >&2
         observed=unknown events=unknown
     fi
     elapsed=$(($(date +%s) - started))
@@ -190,14 +200,37 @@ else
 fi
 # The container is made before any client attaches to it, so an interrupt that comes now finds
 # it, and the removal in finish() reaches it. The client runs in a session of its own: a Ctrl-C
-# to the terminal's process group then reaches only this shell, whose trap waits for the client
-# and so for the container it makes.
+# to the terminal's process group then reaches only this shell, which waits for the client, and
+# so for the container it makes, up to 15 minutes (a loaded daemon has taken over 500 s; the
+# tests shorten the bound with CTX_REPLAY_PROBE_CREATE_WAIT), and names the container when it
+# cannot remove it.
+trap 'stop_requested=yes' HUP INT TERM
 setsid -w docker create --rm --init --name "$container" --user 0 --network host \
     -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
     -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
-    "$image" "$@" >/dev/null
-trap 'stop_requested=yes' HUP INT TERM
-[ -z "$stop_requested" ] || exit 1
+    "$image" "$@" >/dev/null &
+create_pid=$!
+# A Ctrl-C ends the sleep too, which `|| :` keeps from ending the script under `set -e`.
+while [ -z "$stop_requested" ] && running "$create_pid"; do sleep 0.2 || :; done
+if [ -n "$stop_requested" ]; then
+    if running "$create_pid"; then
+        printf 'replay-probe: waiting for docker create to finish so container %s can be removed\n' \
+            "$container" >&2
+        waited=0
+        while running "$create_pid" && [ "$waited" -lt "${CTX_REPLAY_PROBE_CREATE_WAIT:-900}" ]; do
+            sleep 1 || :
+            waited=$((waited + 1))
+        done
+        if running "$create_pid"; then
+            printf 'replay-probe: container %s may remain; remove it with docker rm -f %s\n' \
+                "$container" "$container" >&2
+        fi
+    fi
+    exit 1
+fi
+create_status=0
+wait "$create_pid" || create_status=$?
+[ "$create_status" -eq 0 ] || exit "$create_status"
 mkfifo "$private/output" "$private/monitor" "$private/costs"
 jq --unbuffered -Rn 'inputs | (fromjson? // null) | select(.type? == "message_end" and (.cost | type) == "number") | .cost' \
     <"$private/monitor" >"$private/costs" &

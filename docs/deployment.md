@@ -367,10 +367,13 @@ SHA-256, or says it uses the released binary.
 `message_end` costs from the container's standard output, including the claims sessions, and stops
 it when their sum exceeds the limit. When `docker stop` fails, the monitor prints its status and
 removes the container. It reports the elapsed time, observed cost, event count and whether it
-stopped the container (`yes`, or `failed` when it had to remove it); a cost stop exits 3. An
-interrupted probe, Ctrl-C included, removes its container, and reports the cost as `unknown`
-when the monitor did not read the container's output to its end or a client had to be killed.
-One run is estimated at $10–$25, but its model cost depends on the sessions.
+stopped the container (`yes`, `failed` when it had to remove it, or `unknown`); a cost stop
+exits 3. An interrupted probe, Ctrl-C included, removes its container, and reports the cost as
+`unknown` when the monitor did not read the container's output to its end or a client had to be
+killed. An interrupt while `docker create` runs makes the probe wait up to 15 minutes for the
+create, so it can remove the container, and it says so; when the create outlasts that, it names
+the container to remove with `docker rm -f` and exits 1. One run is estimated at $10–$25, but its
+model cost depends on the sessions.
 `--out` must name an empty directory; the command refuses a non-empty one rather than reuse old reports.
 The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
