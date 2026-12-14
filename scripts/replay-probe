@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 started="$(date +%s)"
-observed=0.000000 events=0 stopped=no cut=0 ended='' private='' image='' container=''
+observed=0.000000 events=0 stopped=no cut=0 calls=0 ended='' private='' image='' container=''
 run_pid='' tee_pid='' parser_pid='' monitor_pid='' stop_requested=''
 # Whether process $1 still runs; an ended child the shell has not yet waited for is a zombie.
 running() {
@@ -67,11 +67,12 @@ finish() {
             "$container" "$container" >&2
     fi
     if [ -n "$private" ] && [ -f "$private/result" ]; then
-        read -r observed events stopped cut ended <"$private/result" || :
+        read -r observed events stopped cut calls ended <"$private/result" || :
         [ -n "$observed" ] || observed=unknown
         [ -n "$events" ] || events=unknown
         [ -n "$stopped" ] || stopped=unknown
         [ -n "$cut" ] || cut=unknown
+        [ -n "$calls" ] || calls=unknown
     fi
     if [ -n "$monitor_pid" ] && { [ "$ended" != end ] || [ -e "$private/watchdog-killed" ]; }; then
         read_cost=unknown
@@ -83,7 +84,13 @@ finish() {
     elapsed=$(($(date +%s) - started))
     printf 'replay-probe: monitor: elapsed_seconds=%s observed_cost=%s message_end_events=%s stopped=%s\n' \
         "$elapsed" "$observed" "$events" "$stopped" >&2
-    printf 'replay-probe: truncated tool results %s\n' "$cut" >&2
+    # A count of cut results over no tool result at all is no evidence, so it says so: a run whose
+    # sessions never started, or whose capture could not be read, read no tool result.
+    case "$calls" in
+    '' | 0 | *[!0-9]*)
+        printf 'replay-probe: truncated tool results UNKNOWN (read 0 tool results)\n' >&2 ;;
+    *) printf 'replay-probe: truncated tool results %s of %s\n' "$cut" "$calls" >&2 ;;
+    esac
     if [ -n "$image" ] && ! timeout -k 1 5 docker image rm -f "$image" >/dev/null 2>&1; then
         printf 'replay-probe: image %s may remain; remove it with docker image rm %s\n' "$image" "$image" >&2
     fi
@@ -252,10 +259,11 @@ if [ -n "$stop_requested" ]; then
 fi
 wait "$create_pid" || exit $?
 mkfifo "$private/output" "$private/monitor" "$private/costs"
-# A job-log line marks a tool result omp cut (`"truncated": true`): the session read less than
-# the command printed, so the run's cases cannot be judged. The parser passes it on as `cut`.
+# Each job-log tool_call line is one tool result the run read: the parser passes it on as `call`,
+# or as `cut` when it is marked `"truncated": true`, a result omp cut, so the session read less
+# than the command printed and the run's cases cannot be judged.
 jq --unbuffered -Rnr 'inputs | (fromjson? // null)
-    | if .type? == "tool_call" and .truncated? == true then "cut"
+    | if .type? == "tool_call" then (if .truncated? == true then "cut" else "call" end)
       elif .type? == "message_end" then
           (if (.cost | type) == "number" and .cost >= 0 then .cost else "unknown" end)
       else empty end' \
@@ -264,7 +272,7 @@ parser_pid=$!
 awk ${awk_line_option:+"$awk_line_option"} -v limit="$max_cost" -v container="$container" -v result="$private/result" '
     function save(suffix) {
         observed = unknown ? "unknown" : sprintf("%.6f", sum)
-        printf "%s %d %s %d%s\n", observed, count, state, cut, suffix > result
+        printf "%s %d %s %d %d%s\n", observed, count, state, cut, calls, suffix > result
         close(result)
     }
     function remove() {
@@ -274,7 +282,8 @@ awk ${awk_line_option:+"$awk_line_option"} -v limit="$max_cost" -v container="$c
         return 1
     }
     BEGIN { state = "no" }
-    $1 == "cut" { cut++; save(""); next }
+    $1 == "call" { calls++; save(""); next }
+    $1 == "cut" { calls++; cut++; save(""); next }
     { if ($1 == "unknown") unknown++; else sum += $1
       count++
       if (state == "failed" && !removed) remove()
@@ -310,7 +319,7 @@ wait "$run_pid" || status=$?
 wait "$parser_pid" || { [ "$status" -ne 0 ] || status=1; }
 wait "$monitor_pid" || { [ "$status" -ne 0 ] || status=1; }
 if [ -f "$private/result" ]; then
-    read -r observed events stopped cut ended <"$private/result"
+    read -r observed events stopped cut calls ended <"$private/result"
 fi
 [ "$ended" = end ] || [ "$status" -ne 0 ] || status=1
 case "$stopped" in yes | unknown-cost | failed) exit 3 ;; esac

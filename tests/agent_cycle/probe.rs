@@ -1566,40 +1566,71 @@ fn the_monitor_does_not_stop_at_the_limit() -> Result<()> {
     Ok(())
 }
 
+/// The probe's `replay-probe: truncated tool results` line from a run's standard error.
+fn truncated_line(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|line| line.starts_with("replay-probe: truncated tool results "))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A job-log line that marks a tool result omp cut means the session read less than a command
-/// printed, so the run's cases cannot be judged: the probe prints the count and exits 4 when
-/// nothing else decided its status. Its control, a `tool_call` line without the mark, counts 0
-/// and keeps the container's status.
+/// printed, so the run's cases cannot be judged: the probe prints the count with the number of
+/// tool results it read, and exits 4 when nothing else decided its status. Its control, a
+/// `tool_call` line without the mark, counts 0 of 1 and keeps the container's status.
 #[test]
 fn the_monitor_counts_truncated_tool_results() -> Result<()> {
-    let (cut, _) = monitor_probe("60", "{\"type\":\"tool_call\",\"truncated\":true}", false)?;
+    let (cut, _) = monitor_probe(
+        "60",
+        "{\"type\":\"tool_call\",\"truncated\":true}\n{\"type\":\"tool_call\",\"tool\":\"read\"}",
+        false,
+    )?;
     let (whole, _) = monitor_probe(
         "60",
         "{\"type\":\"tool_call\",\"tool\":\"ctx_rules\"}",
         false,
     )?;
-    let counted = |out: &Output| {
-        String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .filter(|line| line.starts_with("replay-probe: truncated tool results "))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
     assert_eq!(
-        (cut.status.code(), counted(&cut)),
+        (cut.status.code(), truncated_line(&cut)),
         (
             Some(4),
-            vec!["replay-probe: truncated tool results 1".to_owned()]
+            vec!["replay-probe: truncated tool results 1 of 2".to_owned()]
         ),
         "{cut:?}"
     );
     assert_eq!(
-        (whole.status.code(), counted(&whole)),
+        (whole.status.code(), truncated_line(&whole)),
         (
             Some(0),
-            vec!["replay-probe: truncated tool results 0".to_owned()]
+            vec!["replay-probe: truncated tool results 0 of 1".to_owned()]
         ),
         "{whole:?}"
+    );
+    Ok(())
+}
+
+/// A count of cut results over no tool result at all reads as a pass and is none: a run whose
+/// sessions never started read nothing. So a run that read no tool result prints UNKNOWN. Its
+/// control, a run with results and no cuts, prints `0 of <n>`.
+#[test]
+fn the_monitor_says_unknown_when_it_read_no_tool_result() -> Result<()> {
+    let (empty, _) = monitor_probe("60", "{\"type\":\"message_end\",\"cost\":0.5}", false)?;
+    assert_eq!(
+        truncated_line(&empty),
+        ["replay-probe: truncated tool results UNKNOWN (read 0 tool results)"],
+        "{empty:?}"
+    );
+    let (read, _) = monitor_probe(
+        "60",
+        "{\"type\":\"tool_call\",\"tool\":\"read\"}\n{\"type\":\"tool_call\",\"tool\":\"ctx_resolve\"}\n\
+         {\"type\":\"message_end\",\"cost\":0.5}",
+        false,
+    )?;
+    assert_eq!(
+        truncated_line(&read),
+        ["replay-probe: truncated tool results 0 of 2"],
+        "control: {read:?}"
     );
     Ok(())
 }

@@ -408,9 +408,11 @@ remain; remove it with docker rm -f <name>` and tries the removal again on each 
 until one succeeds. It reports the elapsed time, observed cost, event count and whether it stopped
 the container (`yes` at the limit, `unknown-cost` at a turn with no cost, `failed` when `docker
 stop` failed, or `unknown`); each of these stops exits 3. The monitor also counts the job-log
-`tool_call` lines marked `"truncated": true` and prints `replay-probe: truncated tool results <n>`
-on every exit: such a run read a tool result omp cut, so its cases cannot be judged, and when
-nothing else decided its status the probe exits 4. An interrupted probe, Ctrl-C included,
+`tool_call` lines, each one tool result the run read, and those marked `"truncated": true`, and
+prints `replay-probe: truncated tool results <cut> of <read>` on every exit, or `replay-probe:
+truncated tool results UNKNOWN (read 0 tool results)` when it read none, since a count over no
+result says nothing. A run that read a tool result omp cut cannot be judged, and when nothing else
+decided its status the probe exits 4. An interrupted probe, Ctrl-C included,
 tries to remove its container and its image, and gives each `docker rm -f` and `docker image rm -f`
 5 seconds, then kills the client a second later. When its last container removal fails, it prints
 the same `may remain` line; when the image removal fails, it prints `replay-probe: image <name> may
