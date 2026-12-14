@@ -3650,6 +3650,10 @@ exec /usr/bin/jq "$@"
             (r#"{"started":100,"ended":220}"#, json!([null, null])),
             (r#"{"started":1000,"ended":1100}"#, json!([1000, 2000])),
             (r#"{"started":null,"ended":null}"#, json!([null, null])),
+            (r#"{"started":125,"ended":200}"#, json!([null, null])),
+            (r#"{"started":10,"ended":65}"#, json!([null, null])),
+            (r#"{"started":126,"ended":200}"#, json!([1000, 2000])),
+            (r#"{"started":10,"ended":64}"#, json!([1000, 2000])),
         ] {
             let rig = review_rig(Some(1))?;
             std::fs::write(rig.root.join("worker-events-trial-B"), worker_429)?;
