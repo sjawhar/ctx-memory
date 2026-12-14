@@ -146,6 +146,8 @@ for dir in "$share"/windows/*; do
 done
 mkdir -p "$out"
 out="$(realpath "$out")"
+[ ! -e "$out/sessions" ] && [ ! -L "$out/sessions" ] ||
+    fail "$out/sessions exists; give each trial an output directory of its own"
 unset CTX_SERVER CTX_SERVER_AUDIENCE CTX_MEMORY CTX_MEMORY_REMOTE CTX_LEASE_BUCKET
 [ -z "$bucket" ] || export CTX_LEASE_BUCKET="$bucket"
 
@@ -521,6 +523,50 @@ compress_sessions() (
     done
 )
 
+# Moves each sealed session directory whose event files are all compressed to $out/sessions, so
+# the scratch holds one batch of sessions beside the share's index. The small files beside each
+# directory stay on the scratch: the reports read them, and a review that still waits builds its
+# inputs from its worker's assignment, <worker>.threads.json. A failure here leaves the session
+# on the scratch and the trial going. $1 is the batch's number in run $2.
+archive_sessions() {
+    archived=0 archived_bytes=0
+    archive_avail_before="$(df -B1 --output=avail "$scratch" | awk 'NR==2 {print $1}')"
+    for session_dir in "$scratch"/runner-data/agent-sessions/*; do
+        [ -d "$session_dir" ] && [ ! -L "$session_dir" ] || continue
+        [ -n "$(find "$session_dir" -maxdepth 0 -type d -user "$(id -u)" ! -perm /022 -print)" ] || continue
+        [ ! -e "$session_dir.events.json" ] || continue
+        [ -z "$(find "$session_dir" -maxdepth 1 -name 'events*.jsonl' -print)" ] || continue
+        [ -n "$(find "$session_dir" -maxdepth 1 -type f -name 'events*.jsonl.gz' -print)" ] || continue
+        session="${session_dir##*/}" archive_reason=
+        if [ -e "$out/sessions/$session" ] || [ -L "$out/sessions/$session" ]; then
+            archive_reason='it exists in out'
+        elif ! mkdir -p "$out/sessions" || ! cp -R "$session_dir" "$out/sessions/$session"; then
+            archive_reason='the copy failed'
+        elif ! (cd "$session_dir" && find . -type f -exec sha256sum -- {} +) >"$scratch/session-source-hashes" ||
+             ! (cd "$out/sessions/$session" && find . -type f -exec sha256sum -- {} +) >"$scratch/session-copy-hashes" ||
+             ! sort "$scratch/session-source-hashes" >"$scratch/session-source-sorted" ||
+             ! sort "$scratch/session-copy-hashes" >"$scratch/session-copy-sorted" ||
+             ! cmp -s "$scratch/session-source-sorted" "$scratch/session-copy-sorted"; then
+            archive_reason='the copy differs'
+        fi
+        if [ -n "$archive_reason" ]; then
+            # The final copy replaces a partial copy this could not remove with the scratch's.
+            if [ "$archive_reason" != 'it exists in out' ] && ! rm -rf "$out/sessions/$session"; then
+                printf '%s\n' "$session" >>"$scratch/partial-copies"
+            fi
+            printf 'thread-trial: session %s not archived: %s; keeping it on the scratch\n' "$session" "$archive_reason" >&2
+            continue
+        fi
+        session_bytes="$(find "$out/sessions/$session" -type f -printf '%s\n' | awk '{n+=$1} END {printf "%.0f", n}')"
+        rm -rf "$session_dir"
+        printf '%s\n' "$session" >>"$scratch/archived-sessions"
+        archived=$((archived + 1)) archived_bytes=$((archived_bytes + session_bytes))
+    done
+    archive_avail_after="$(df -B1 --output=avail "$scratch" | awk 'NR==2 {print $1}')"
+    printf 'thread-trial: batch %s of run %s: %s session(s) archived (%s bytes); %s bytes freed\n' \
+        "$1" "$2" "$archived" "$archived_bytes" "$((archive_avail_after - archive_avail_before))"
+}
+
 # Stream attempts through a FIFO so decompression uses no scratch file. Waiting for the producer
 # separately makes a decompression error fail the trial rather than disappear behind jq's status.
 start_event_stream() {
@@ -545,6 +591,8 @@ finish_event_stream() {
 }
 
 mkdir -p "$scratch/runner-data/windows" "$scratch/runner-data/agent-sessions"
+: >"$scratch/archived-sessions"
+: >"$scratch/partial-copies"
 printf 'run\tcommits\n' >"$out/commits.tsv"
 runs='{}'
 trial_status="$(printf '%s' "$w_summary" | jq 'if (.exit//0)==0 then 0 else 1 end')"
@@ -580,11 +628,15 @@ for run in A B C; do
     split -l "$((workers * per))" "$scratch/threads" "$scratch/batch-"
     attempt=0
     for batch in "$scratch"/batch-*; do
+        # A runner whose review phase checks CTX_REVIEW_CLOSED_PATHS starts no review while
+        # ctx-agent can open a path it names; with the trial's output mounted for root alone, an
+        # archived worker session stays closed to reviewers.
         run_in_background env CLOUD_RUN_TASK_ATTEMPT="$attempt" CTX_INGEST_MODE=threads CTX_THREADS_PER_SESSION="$per" \
             CTX_INGEST_WORKERS="$workers" CTX_DATA_DIR="$scratch/runner-data" CTX_EXECUTION="trial-$run" \
-            "$runner" replay "$batch" || run_exit=$?
+            CTX_REVIEW_CLOSED_PATHS="$out" "$runner" replay "$batch" || run_exit=$?
         compress_sessions
         attempt=$((attempt + 1))
+        archive_sessions "$attempt" "$run"
     done
     ended="$(date +%s.%N)"
     head="$(git --git-dir="$scratch/tree.git" rev-parse main)"
@@ -629,14 +681,23 @@ printf 'run\tcommit\tsession\tpath\n' >"$scratch/commit-log.tsv"
 printf 'run\tsession\tthread\trecord\tverdict\treason\tevidence\n' >"$scratch/reviews.tsv"
 : >"$scratch/changes.jsonl"
 : >"$scratch/reviews.jsonl"
+# Every session of the runs, in name order: those the scratch still holds and those archived to
+# $out/sessions, read from where each now is.
+{
+    for session_dir in "$scratch"/runner-data/agent-sessions/*; do
+        [ -d "$session_dir" ] || continue
+        printf '%s\n' "${session_dir##*/}"
+    done
+    cat "$scratch/archived-sessions"
+} | sort -u >"$scratch/session-names"
 for run in A B C; do
     before="$(cat "$scratch/before-$run")" head="$(cat "$scratch/head-$run")"
     git --git-dir="$scratch/tree.git" log --reverse \
         --format='COMMIT%x09%H%x09%(trailers:key=Session,valueonly,separator=%x2C)' --name-only "$before..$head" |
         awk -F '\t' -v run="$run" 'BEGIN {OFS="\t"} $1=="COMMIT" {commit=$2; session=$3; next} NF && $0!="" {print run,commit,session,$0}' >>"$scratch/commit-log.tsv"
-    for session_dir in "$scratch"/runner-data/agent-sessions/*; do
-        [ -d "$session_dir" ] || continue
-        session="${session_dir##*/}"
+    while IFS= read -r session <&3; do
+        session_dir="$scratch/runner-data/agent-sessions/$session"
+        [ -d "$session_dir" ] || session_dir="$out/sessions/$session"
         jq -ne -L "$script_dir/lib" --arg execution "trial-$run" --arg session "$session" \
             'include "contract"; $session | session_name($execution)' >/dev/null || continue
         result="$scratch/runner-data/agent-sessions/$session.result.json"
@@ -708,7 +769,7 @@ for run in A B C; do
                   else {run:$run,session:$session,valid:false} end' <"$scratch/events-stream" >>"$scratch/reviews.jsonl"
             finish_event_stream
         done
-    done
+    done 3<"$scratch/session-names"
 done
 jq -r '[.run,.session,.kind,.put,.path,(.changed|tostring)]|@tsv' "$scratch/changes.jsonl" >>"$scratch/changes.tsv"
 jq -r 'select(.valid)|[.run,.session,.thread,.record,.verdict,.reason,.evidence]|@tsv' "$scratch/reviews.jsonl" >>"$scratch/reviews.tsv"
@@ -851,7 +912,16 @@ elif [ "$c3_total" -eq 0 ] || [ "$c3_unknown" -ne 0 ]; then c3_verdict=UNKNOWN
 else c3_verdict=PASS; fi
 printf 'thread-trial: C3 mechanical %s: control held %s/%s, treatment candidates %s/%s, second-run commits %s, records with no reachable settling message %s\n' \
     "$c3_verdict" "$c3_held" "$c3_total" "$c3_candidates" "$c3_total" "$c_commits" "$c3_unreachable"
-cp -R "$scratch/runner-data/agent-sessions" "$out/sessions"
+mkdir -p "$out/sessions"
+for entry in "$scratch"/runner-data/agent-sessions/* "$scratch"/runner-data/agent-sessions/.[!.]* "$scratch"/runner-data/agent-sessions/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name="${entry##*/}"
+    if grep -qxF -- "$name" "$scratch/partial-copies"; then
+        cp -R "$entry/." "$out/sessions/$name"
+    elif [ ! -e "$out/sessions/$name" ] && [ ! -L "$out/sessions/$name" ]; then
+        cp -R "$entry" "$out/sessions/"
+    fi
+done
 
 # The windows the projection counts: each dated from --project-from up to --project-to, for the
 # daily inflow, and each after the marker, for the backlog. No other window's delta is read.

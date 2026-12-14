@@ -267,10 +267,25 @@ fetched live; the records' base threads used to select the replay and check the 
 come from server A, before any run. The disk under `TMPDIR` holds one index of the share at a
 time (5.04 GB on 2026-12-05), with the windows control's index of its windows and the tree copies.
 After W, its sessions are copied to the output and verified file by file; only then are W's
-index, served clone and scratch sessions removed. Finished replay sessions' sealed event files
-are compressed after each batch and retained for extraction and output. A server binds its port
-only once its index is built (`ctx serve --index-wait 3600`); the trial waits while the server
-runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
+index, served clone and scratch sessions removed. After each replay batch, the finished sessions'
+sealed event files are compressed, and each sealed session directory that holds only compressed
+event files is copied to `sessions/` in the output, compared file by file, and only then removed
+from the scratch, so the scratch holds one batch of sessions. The small files beside each
+directory (its result, assignment and state) stay on the scratch: the reports read each session
+from wherever it is, and a review that still waits builds its inputs from its worker's
+assignment there. A session that cannot be archived stays on the scratch, and the
+trial prints `thread-trial: session <name> not archived: <reason>; keeping it on the scratch` to
+standard error; the reason is `the copy failed`, `the copy differs` or `it exists in out`. A
+copy that failed or differs is removed, or, when that fails too, overwritten from the scratch at
+the end. After each batch, standard output has `thread-trial: batch <n> of run <run>: <k>
+session(s) archived (<bytes> bytes); <bytes> bytes freed`. An output directory that already
+holds `sessions/` is refused before anything runs, since its session names would be this
+trial's. Every replay call gets the output directory in `CTX_REVIEW_CLOSED_PATHS`, so a runner
+whose review phase checks that `ctx-agent` cannot open those paths starts no review while it
+can. The trial job must therefore mount its output for root alone (`uid=0`, `gid=0`,
+`file-mode=600`, `dir-mode=700`), so an archived worker session stays closed to reviewers. A server
+binds its port only once its index is built (`ctx serve --index-wait 3600`); the trial waits
+while the server runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
 
 The output directory contains:
 
@@ -320,7 +335,9 @@ The output directory contains:
   inclusive, and `--project-to` to `2026-12-04`, exclusive. Only those windows, and the windows
   after the marker, have their deltas read.
 - `tree-A.bundle`, `tree-B.bundle`, `sessions/`: copied trees and replay session evidence;
-  sealed event files in sessions may be gzip-compressed.
+  `sessions/` holds the archived session directories, then everything the scratch still held
+  when the runs ended; a partial copy the trial could not remove is overwritten from the
+  scratch. Sealed event files may be gzip-compressed.
 - `w-sessions/`: W's session directories, copied and verified after W. If the copy cannot be
   verified or the destination exists, the trial prints `thread-trial: W sessions not archived:`
   to standard error and keeps W's state. On success the job log reports the archived session names,
