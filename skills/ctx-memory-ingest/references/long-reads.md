@@ -14,16 +14,28 @@ are not the whole history; do not drain the omitted history automatically.
 
 ## When a read is refused
 
-- A thread: ask again with a smaller `newest`, and count the messages it leaves out as
-  unread. Several pointers: ask for fewer in each call. A search: ask again with
-  `limit: 100` or a more distinctive word, and say in your report that the search was cut.
-  `ctx_open`: add a filter.
-- The rules page or the ingest notes: they bind the procedure. Write nothing, name the
-  refusal in your report, and end without the result line or the completion line.
-- `ctx_pending`: its answer is one page, which ends where its byte budget runs out, so a
-  refused `ctx_pending` means one message too long to list even alone. Write nothing,
-  name the refusal in your report, and end without the result line. The window waits,
-  and the operator's `release` of that message's thread clears it, as below.
+Each read tool's refusal says what to do next. These are its words:
+
+- `ctx_resolve` of a thread: "Ask again with fewer pointers, or a smaller newest, and count the
+  messages left out as unread."
+- `ctx_resolve` of pointers: "Resolve fewer pointers in one call."
+- `ctx_search`: "Ask again with limit 100, or with a more distinctive word, and say in your
+  report that the search was cut."
+- `ctx_open`: "Ask again with an owner or waiting_on filter, or with overdue: true, and say in
+  your report that the list was cut."
+- `ctx_dossier`: "Name the entity more narrowly."
+- `ctx_pending`: "Ask again with limit 1. If that is refused too, the window's next message is
+  too long to list even alone: write nothing, name this in your report, and end without the
+  result line." The window waits, and the operator's `release` of that message's thread
+  clears it, as below.
+- `ctx_rules`: "The rules page and schemas are too long to read: write nothing, name this in
+  your report, and end without the result or completion line." The ingest notes bind the
+  procedure too: when `ctx_record_show` refuses them, do the same.
+- `ctx_record_show`: "This record cannot be read whole here: write nothing to it, and name it
+  in your report as too long to read."
+
+What a refused record or message means in each case:
+
 - The cycle log: write no entry this round and name its path in your report.
 - The page that would link a new record: link the record from another page that
   `ctx_record_show` returns whole, and name the refused page. Another page is a parent page,

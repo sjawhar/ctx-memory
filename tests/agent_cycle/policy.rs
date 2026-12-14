@@ -804,6 +804,54 @@ fn each_prompt_lets_long_reads_end_without_its_last_line() -> Result<()> {
     Ok(())
 }
 
+/// A read tool's refusal says what to do next, and `long-reads.md` says it too, for a session that
+/// reads the procedure before it reads a refusal. So `long-reads.md` repeats each refusal's text
+/// word for word, and the two cannot disagree. Its control, in the same test: the check finds all
+/// eight texts, and fails with one of them taken out of `long-reads.md`.
+#[test]
+fn long_reads_repeats_each_refusal_word_for_word() -> Result<()> {
+    let tools = runner("ctx-record.ts")?;
+    let body = tools
+        .split("function askInstead")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .context("ctx-record.ts holds no askInstead")?;
+    let refusals: Vec<&str> = body
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|text| text.starts_with(|first: char| first.is_ascii_uppercase()))
+        .collect();
+    ensure!(
+        refusals.len() == 8,
+        "control: askInstead holds {} refusal texts, not 8: {refusals:?}",
+        refusals.len()
+    );
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let procedure = words(&std::fs::read_to_string(
+        crate::fixtures::repo().join("skills/ctx-memory-ingest/references/long-reads.md"),
+    )?);
+    let missing: Vec<&&str> = refusals
+        .iter()
+        .filter(|refusal| !procedure.contains(&words(refusal)))
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "long-reads.md does not repeat these refusals word for word: {missing:?}"
+    );
+    let first = words(
+        refusals
+            .first()
+            .context("askInstead holds no refusal text")?,
+    );
+    let without = procedure.replacen(&first, "", 1);
+    ensure!(
+        !without.contains(&first),
+        "control: the check still finds a refusal taken out of long-reads.md"
+    );
+    Ok(())
+}
+
 /// Runs `call` after the `run-cycle.sh` functions it needs to build a cycle's or a maintenance
 /// pass's prompt, with `args` as its positional parameters, and answers what it prints.
 fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {
