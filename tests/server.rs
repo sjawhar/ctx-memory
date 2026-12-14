@@ -3061,9 +3061,9 @@ fn the_read_door_answers_ctx_thread() -> Result<()> {
 }
 
 /// Each read tool's argv, exactly as `runner/ctx-record.ts` builds it, with the subcommand its
-/// answer names, and last a search with `--content-net`, the other flag that travels, which no
-/// read tool passes.
-fn read_tool_argvs() -> [(&'static str, Vec<&'static str>); 10] {
+/// answer names; then a search with `--content-net`, the other flag that travels, which no read
+/// tool passes; and last each flag that travels written twice, which works locally.
+fn read_tool_argvs() -> [(&'static str, Vec<&'static str>); 12] {
     [
         ("rules", vec!["--json", "rules"]),
         (
@@ -3109,6 +3109,25 @@ fn read_tool_argvs() -> [(&'static str, Vec<&'static str>); 10] {
                 "cadence",
             ],
         ),
+        (
+            "search",
+            vec![
+                "--json", "search", "--json", "--limit", "1", "--", "cadence",
+            ],
+        ),
+        (
+            "search",
+            vec![
+                "--content-net",
+                "--json",
+                "search",
+                "--content-net",
+                "--limit",
+                "1",
+                "--",
+                "cadence",
+            ],
+        ),
     ]
 }
 
@@ -3148,6 +3167,22 @@ fn the_read_tools_argv_reaches_the_server_whole() -> Result<()> {
             .contains("unexpected argument '--json' found"),
         "control: the server took the old order: {}",
         old_order.body
+    );
+    // Control: a flag that travels, sent twice after the subcommand, is refused, so the rows that
+    // write one twice pass only because the client sends it once.
+    let doubled = server.post(
+        server.local_address()?,
+        "/v1/command",
+        &json!({"argv": ["search", "--json", "--json", "--", "cadence"]}),
+        &[],
+    )?;
+    ensure!(
+        doubled
+            .body
+            .to_string()
+            .contains("cannot be used multiple times"),
+        "control: the server took a flag sent twice: {}",
+        doubled.body
     );
     let reads = read_tool_argvs();
     let mut answers = Vec::new();
