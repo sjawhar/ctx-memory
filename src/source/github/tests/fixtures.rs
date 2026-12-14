@@ -3,7 +3,9 @@
 pub(super) use std::cell::RefCell;
 pub(super) use std::collections::{BTreeMap, BTreeSet};
 pub(super) use std::path::PathBuf;
+use std::rc::Rc;
 pub(super) use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 pub(super) use anyhow::{anyhow, Context as _, Result};
 pub(super) use chrono::{DateTime, Utc};
@@ -17,6 +19,7 @@ pub(super) use crate::pointer::Schemes;
 pub(super) use super::super::super::{
     FetchRequest, Session, SourceOutcome, SourceRef, StreamStatus,
 };
+use super::super::collect::Governor;
 pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
 pub(super) use super::super::events::Event;
 pub(super) use super::super::records::{
@@ -33,6 +36,8 @@ pub(super) const CURSOR: &str = "2026-10-01T00:00:00Z";
 pub(super) const NO_HEAD: &str = "0000000000000000000000000000000000000000";
 pub(super) const SINCE: &str = "2026-10-01T00:00:00Z";
 pub(super) const LATER_END: &str = "2026-10-27T00:15:00Z";
+/// What [`FakeGithub::slept`] holds when the governor waited for nothing.
+pub(super) const NO_WAIT: [Duration; 0] = [];
 
 pub(super) static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -104,9 +109,18 @@ pub(super) struct FakeGithub {
     /// Answers GitHub gives one URL in turn, as a listing that changes between two reads: each
     /// read takes the next, and the last one repeats. A URL here is not looked up in `pages`.
     pub(super) queued: RefCell<BTreeMap<String, Vec<Page>>>,
+    /// Each rate-limit wait and merge-state pause a governor from [`FakeGithub::governor`] took,
+    /// in order, which it records instead of sleeping.
+    pub(super) slept: Rc<RefCell<Vec<Duration>>>,
 }
 
 impl FakeGithub {
+    /// A governor with `budget` and `floor` that records each wait in `slept` and sleeps none.
+    pub(super) fn governor(&self, budget: u32, floor: u32) -> Governor {
+        let slept = Rc::clone(&self.slept);
+        Governor::with_sleep(budget, floor, move |wait| slept.borrow_mut().push(wait))
+    }
+
     pub(super) fn page(&self, url: &str, page: Page) {
         self.pages.borrow_mut().insert(url.to_owned(), page);
     }
@@ -472,8 +486,7 @@ pub(super) fn run_declaring(
     let schemes = Schemes::new([]).with_github_grammar([request.source.scheme.clone()]);
     let request_enum = Request::Fetch(request.clone());
     let mut session = Session::new(&request_enum, &schemes);
-    let mut governor =
-        super::super::collect::Governor::new(config.request_budget, config.rate_limit_floor);
+    let mut governor = api.governor(config.request_budget, config.rate_limit_floor);
     let run = fetch_with_api(
         request,
         config,

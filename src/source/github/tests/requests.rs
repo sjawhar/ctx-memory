@@ -4,6 +4,7 @@
 use super::fixtures::*;
 use crate::record::Record;
 
+use super::super::facts::MERGE_STATE_PAUSE;
 use super::super::seed_watch;
 
 pub(super) const PERSON: &str = "example-person";
@@ -1427,6 +1428,7 @@ fn a_merge_state_github_has_not_worked_out_is_asked_for_once_more() -> Result<()
         vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
     );
     assert_eq!(merge_state_queries(&answered), 2);
+    assert_eq!(*answered.slept.borrow(), [MERGE_STATE_PAUSE]);
 
     // One that still does not know leaves the facts incomplete.
     let (unknown, outcome) = ruleset_only_with(
@@ -1447,6 +1449,7 @@ fn a_merge_state_github_has_not_worked_out_is_asked_for_once_more() -> Result<()
         )]
     );
     assert_eq!(merge_state_queries(&unknown), 2);
+    assert_eq!(*unknown.slept.borrow(), [MERGE_STATE_PAUSE]);
     Ok(())
 }
 
@@ -1480,6 +1483,12 @@ fn the_second_read_of_an_uncomputed_merge_state_is_paid_from_the_fact_budget() -
         assert_eq!(
             (merge_state_queries(&fake), fake.fact_queries()),
             (merge_reads, merge_reads + 1),
+            "budget {budget}"
+        );
+        // The run pauses only before a second read it can pay for.
+        assert_eq!(
+            *fake.slept.borrow(),
+            vec![MERGE_STATE_PAUSE; merge_reads - 1],
             "budget {budget}"
         );
     }
@@ -1557,9 +1566,7 @@ fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Resu
         .context("the head fixture is an object")?
         .insert("mergeStateStatus".to_owned(), json!("UNKNOWN"));
     knows(&classic, 58, owner_pull(58), Some(head));
-    let started = std::time::Instant::now();
     run(&classic, &first_request()?, &ruled(60))?;
-    let took = started.elapsed();
     assert_eq!(
         whys(&classic)?,
         vec![("github:example-org/tasks#58".to_owned(), "ready".to_owned())]
@@ -1568,7 +1575,7 @@ fn only_an_item_whose_readiness_turns_on_the_merge_state_costs_a_merge() -> Resu
         (merge_state_queries(&classic), classic.fact_queries()),
         (0, 2)
     );
-    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    assert_eq!(*classic.slept.borrow(), NO_WAIT, "the run paused");
     Ok(())
 }
 

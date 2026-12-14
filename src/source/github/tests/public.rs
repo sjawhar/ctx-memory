@@ -342,7 +342,7 @@ fn seeded(fake: &FakeGithub) -> Result<OpenRequests> {
         &Excluded::default(),
         UPSTREAM,
         fake,
-        &mut super::super::collect::Governor::new(600, 2000),
+        &mut fake.governor(600, 2000),
     )
 }
 

@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ENDS: [&str; 2] = ["2026-10-27T00:00:00Z", "2026-10-27T00:15:00Z"];
 fn run(throttles: Vec<Throttle>, count: usize) -> Result<(Observed, Vec<Vec<Arrival>>)> {
@@ -38,6 +38,17 @@ fn record_set(windows: &[super::no_loss::WindowSeen]) -> Result<BTreeSet<String>
         .flat_map(|window| &window.records)
         .map(|record| serde_json::to_string(record).map_err(Into::into))
         .collect()
+}
+/// How many rate-limit waits the runs announced. The source announces each one on standard
+/// error before it sleeps it, so a run that announced none waited for no rate limit, however
+/// long the run took; the source's unit tests record the waits themselves.
+fn announced_waits(observed: &Observed) -> usize {
+    observed
+        .stderr
+        .iter()
+        .flat_map(|s| s.lines())
+        .filter(|line| line.contains("the source waits until"))
+        .count()
 }
 #[test]
 fn a_secondary_limit_pauses_the_reads_and_retries_once() -> Result<()> {
@@ -72,24 +83,23 @@ fn a_secondary_limit_pauses_the_reads_and_retries_once() -> Result<()> {
             .count(),
         1
     );
+    assert_eq!(announced_waits(&observed), 1);
     Ok(())
 }
 
 #[test]
 fn a_retry_is_not_sent_when_the_refusal_drops_below_the_floor() -> Result<()> {
-    let started = Instant::now();
     let (observed, requests) = run(vec![limited(20, 1999, Some(3))], 1)?;
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "rate-floor refusal slept"
+    assert_eq!(
+        announced_waits(&observed),
+        0,
+        "rate-floor refusal announced a wait"
     );
     assert!(
-        !observed
-            .stderr
-            .iter()
-            .flat_map(|s| s.lines())
-            .any(|line| line.contains("waits until")),
-        "rate-floor refusal logged a wait"
+        observed.stderr.iter().flat_map(|s| s.lines()).any(|line|
+            line == "github: GitHub limited the request rate without a retry (403, retry-after 3 s); GitHub's remaining rate limit is low"
+        ),
+        "the rate-floor refusal was not logged"
     );
     let first = requests.first().context("missing run")?;
     let refusal = first.get(19).context("missing refusal")?;
@@ -114,9 +124,13 @@ fn a_retry_is_not_sent_when_the_refusal_drops_below_the_floor() -> Result<()> {
 fn a_spent_primary_limit_is_not_waited_for() -> Result<()> {
     let (observed, requests) = run(vec![limited(20, 0, None)], 2)?;
     let first = requests.first().context("missing run")?;
-    let refused = first.get(19).context("missing refusal")?;
-    let next = first.get(20).context("no later request")?;
-    assert!(next.at.duration_since(refused.answered) < Duration::from_secs(5));
+    assert_eq!(first.get(19).context("missing refusal")?.status, 403);
+    first.get(20).context("no later request")?;
+    assert_eq!(
+        announced_waits(&observed),
+        0,
+        "a spent primary limit was waited for"
+    );
     assert!(observed
         .windows
         .first()
@@ -244,9 +258,12 @@ fn a_graphql_limit_reports_throttling_for_each_held_stream() -> Result<()> {
 }
 #[test]
 fn a_long_retry_after_does_not_hold_the_run() -> Result<()> {
-    let start = Instant::now();
     let (observed, _) = run(vec![limited(20, 4000, Some(3600))], 1)?;
-    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        announced_waits(&observed),
+        0,
+        "a long retry-after was waited for"
+    );
     assert!(observed
         .stderr
         .iter()
@@ -395,7 +412,6 @@ fn a_discovery_stop_keeps_every_existing_github_cursor() -> Result<()> {
 fn a_rest_retry_is_not_sent_without_a_budget_unit() -> Result<()> {
     let mut stand = scenario();
     stand.throttle = vec![limited(3, 4000, Some(3))];
-    let started = Instant::now();
     let (observed, _, _, requests) = run_configured(
         stand,
         ENDS.get(..1).context("missing first end")?,
@@ -403,17 +419,8 @@ fn a_rest_retry_is_not_sent_without_a_budget_unit() -> Result<()> {
         &[],
         false,
     )?;
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "budget exhaustion slept"
-    );
     assert_eq!(
-        observed
-            .stderr
-            .iter()
-            .flat_map(|s| s.lines())
-            .filter(|s| s.contains("the source waits until"))
-            .count(),
+        announced_waits(&observed),
         0,
         "budget exhaustion used the run's pause"
     );

@@ -872,19 +872,25 @@ fn a_seed_limit_makes_a_later_source_limit_stop_without_another_wait() -> Result
         );
         let (api, served) = github.serve()?;
         let root = scratch("seed-then-source-limit")?;
-        let started = std::time::Instant::now();
         let output = ctx_fetch_with(
             api,
             &root,
             &ruled(&format!("public_repositories = [\"{PUBLIC}\"]\n")),
             &["--seed-open-requests", PUBLIC],
         )?;
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+        let log = stderr(&output);
+        // The source announces each rate-limit wait before it sleeps it: the seed's 0 s wait
+        // is the only one.
+        assert_eq!(
+            log.matches("the source waits until").count(),
+            1,
             "the source waited after the seed limit: {}",
             printed(&output)
         );
-        let log = stderr(&output);
+        assert!(
+            log.contains("(403, retry-after 0 s); the source waits until"),
+            "{log}"
+        );
         assert!(
             log.contains("GitHub limited the request rate again"),
             "{log}"

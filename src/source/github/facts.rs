@@ -242,7 +242,7 @@ fn hold_chunk(facts: &mut FactsRun<'_>, stream: &str, chunk: &[u64], exhausted: 
 }
 
 /// How long the run waits before it asks again for a merge state GitHub had not worked out.
-const MERGE_STATE_PAUSE: Duration = Duration::from_secs(3);
+pub(super) const MERGE_STATE_PAUSE: Duration = Duration::from_secs(3);
 
 /// Asks once more for the head of each pull request in `asks_merge` whose merge state GitHub
 /// answered `UNKNOWN`. The question itself starts GitHub working it out, so a moment later it
@@ -265,7 +265,7 @@ fn reread_uncomputed_merge_states<C: GithubApi + ?Sized>(
     if uncomputed.is_empty() || budget.0 == 0 || reader.globally_stopped() {
         return;
     }
-    std::thread::sleep(MERGE_STATE_PAUSE);
+    reader.sleep(MERGE_STATE_PAUSE);
     let numbers: Vec<u64> = uncomputed.iter().copied().collect();
     for (number, head) in read_heads(reader, repo, &numbers, &uncomputed, budget)
         .ok()
