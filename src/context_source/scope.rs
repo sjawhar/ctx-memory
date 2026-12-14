@@ -86,7 +86,7 @@ fn prepare_thread(
         .schemes
         .parse(pointer)
         .ok_or_else(|| Refused::Malformed(format!("invalid or unregistered pointer: {pointer}")))?;
-    let key = thread::key_in(&cited.store, &parsed.to_string(), None)?;
+    let key = thread::key_in_configured(&cited.store, &cited.schemes, &parsed.to_string())?;
     let mut found = Found::default();
     cited.thread(&mut found, &key)?;
     for path in cited.citing.records(&key) {
@@ -186,7 +186,7 @@ impl Cited {
         let prefixes = &self.config.link_prefixes;
         found.scan(&document.raw, self.pattern.as_ref(), prefixes);
         for pointer in cited_pointers(document, &self.schemes) {
-            if let Some(link) = github_link(&pointer) {
+            if let Some(link) = github_link_configured(&pointer, &self.schemes) {
                 if prefixes.iter().any(|prefix| link.starts_with(prefix)) {
                     found.add(&link);
                 }
@@ -217,6 +217,19 @@ pub fn github_link(pointer: &str) -> Option<String> {
         return None;
     }
     Some(format!("https://github.com/{repository}/issues/{number}"))
+}
+
+/// Infers an issue link under the configured GitHub grammar. The caller still checks
+/// URL-prefix admission; literal `github:` keeps the context-free interpretation.
+fn github_link_configured(pointer: &str, schemes: &Schemes) -> Option<String> {
+    if pointer.starts_with("github:") {
+        return github_link(pointer);
+    }
+    let item = schemes.github_item(pointer)?;
+    Some(format!(
+        "https://github.com/{}/issues/{}",
+        item.repository, item.number
+    ))
 }
 
 /// The subjects of one window: what the key pattern matches and the web addresses under a link

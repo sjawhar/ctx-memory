@@ -109,6 +109,7 @@ pub(super) struct Followed {
 /// person, and leaves it otherwise, as an item GitHub no longer has does.
 pub(super) fn follow_items<C: GithubApi + ?Sized>(
     repo: &Repo,
+    scheme: &str,
     numbers: &[u64],
     facts: &mut FactsRun<'_>,
     window_end: DateTime<Utc>,
@@ -202,9 +203,9 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
                 *gaps.entry(reason).or_default() += 1;
             }
             request_lines(&stream, &item, &found, &mut followed.requests);
-            followed
-                .records
-                .extend(item_records(&item, &found, repo, person, window_end));
+            followed.records.extend(item_records(
+                &item, &found, repo, scheme, person, window_end,
+            ));
             if watched(&item, person) {
                 facts.watch.keep(&stream, *number);
             } else {
@@ -727,6 +728,7 @@ fn item_records(
     item: &ItemFacts,
     found: &Kind,
     repo: &Repo,
+    scheme: &str,
     person: &str,
     window_end: DateTime<Utc>,
 ) -> Vec<Record> {
@@ -736,8 +738,10 @@ fn item_records(
         .filter(|event| event.assignee.eq_ignore_ascii_case(person))
         .max_by_key(|event| event.at);
     [
-        Some(review_request_built(item, found, repo, person, window_end)),
-        assignment.map(|event| assigned_built(item, event, repo, person, window_end)),
+        Some(review_request_built(
+            item, found, repo, scheme, person, window_end,
+        )),
+        assignment.map(|event| assigned_built(item, event, repo, scheme, person, window_end)),
     ]
     .into_iter()
     .flatten()
@@ -750,9 +754,14 @@ fn item_records(
 
 /// Puts what GitHub says of each pull request's review into the `raw` of the feed's own record
 /// of it: whether it is a draft, its head, its review decision, and its pending requests.
-pub(super) fn merge_facts(records: &mut [Record], stream: &str, facts: &BTreeMap<u64, ItemFacts>) {
+pub(super) fn merge_facts(
+    records: &mut [Record],
+    repo: &Repo,
+    scheme: &str,
+    facts: &BTreeMap<u64, ItemFacts>,
+) {
     for (number, item) in facts {
-        let pointer = format!("{stream}#{number}");
+        let pointer = format!("{scheme}:{}/{}#{number}", repo.owner, repo.name);
         let Some(fields) = records
             .iter_mut()
             .find(|record| {

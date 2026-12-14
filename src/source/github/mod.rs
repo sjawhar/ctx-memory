@@ -55,6 +55,7 @@ pub(crate) use public::open_requests_in_run;
 pub use public::{open_requests, OpenRequests};
 pub use pulls::Wait;
 use records::stream_id;
+pub(crate) use watch::record_item;
 use watch::Watch;
 pub use watch::{github_item, seed_watch};
 
@@ -600,7 +601,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             (out.log)(Event::FactsUnread(gap));
         }
     }
-    let exclusion = Exclusion::from_parts(&request.exclude, rule.as_ref().map(|_| "github:*@*"))?;
+    let exclusion = rule_exclusion(request, rule.is_some())?;
     let mut facts = facts_run(rule.as_ref(), request, out)?;
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every repository in turn rather than the same ones first on every run. A
@@ -683,6 +684,13 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         facts,
         &request.state_dir,
     )
+}
+
+/// The deployment's exclusions and, under the eligibility rule, every commit under the source's
+/// scheme, which the rule leaves unread.
+fn rule_exclusion(request: &FetchRequest, ruled: bool) -> Result<Exclusion> {
+    let commits = ruled.then(|| format!("{}:*@*", request.source.scheme));
+    Exclusion::from_parts(&request.exclude, commits.as_deref())
 }
 
 fn watched_items(facts: &mut Facts<'_>, stream: &str) -> Vec<u64> {
@@ -790,7 +798,14 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
     }
     .cursor();
     let followed = facts.map_or_else(Followed::default, |facts| {
-        follow_items(repo, &[], facts, request.window_end, reader)
+        follow_items(
+            repo,
+            &request.source.scheme,
+            &[],
+            facts,
+            request.window_end,
+            reader,
+        )
     });
     Collected {
         records: followed.records,

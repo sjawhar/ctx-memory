@@ -1148,3 +1148,150 @@ fn cite_verify_accepts_a_stored_bot_quote_that_thread_resolve_excludes() -> Resu
     );
     remove_scratch(&root)
 }
+
+fn configured_thread_fixture(root: &Path, scheme: &str) -> Result<PathBuf> {
+    let tree = thread_fixture(root, 3, true)?;
+    let config = fs::read_to_string(tree.join("ctx.toml"))?
+        .replace("scheme = \"github\"", &format!("scheme = \"{scheme}\""));
+    fs::write(
+        tree.join("ctx.toml"),
+        format!("{config}\n[[sources]]\nid = 'mirror'\nkind = 'echo'\nscheme = 'mirror'\n"),
+    )?;
+    let document = fs::read_to_string(tree.join("decisions/example.md"))?
+        .replace("github:", &format!("{scheme}:"));
+    fs::write(tree.join("decisions/example.md"), document)?;
+    let path = root.join("data/windows/20261025T120000Z-0000/records.jsonl");
+    let mut records = Vec::new();
+    for line in fs::read_to_string(&path)?.lines() {
+        let mut line: Value = serde_json::from_str(line)?;
+        let pointer = line
+            .pointer_mut("/record/pointer")
+            .context("fixture pointer")?;
+        *pointer = Value::String(pointer.as_str().context("text pointer")?.replacen(
+            "github:",
+            &format!("{scheme}:"),
+            1,
+        ));
+        records.push(line.to_string());
+    }
+    // Literal `github` grouping follows the pointer's repository, while a configured scheme
+    // requires matching stream metadata: a record of the item's stream whose pointer names
+    // another repository joins no thread of the stream's items.
+    for (locator, text) in [
+        ("widgets#42/comment/4", "a second admitted message"),
+        ("widgets#43/comment/1", "another item"),
+        ("widgets@d56570d", "a commit"),
+        ("other#42/comment/99", "a mismatched repository"),
+    ] {
+        records.push(
+            serde_json::json!({
+                "source": "github",
+                "record": {
+                    "pointer": format!("{scheme}:example-org/{locator}"),
+                    "stream": "github:example-org/widgets", "ts": "2026-10-25T00:00:03Z",
+                    "author": "example-person", "text": text, "raw": {"author_type": "User"},
+                },
+            })
+            .to_string(),
+        );
+    }
+    records.push(
+        serde_json::json!({
+            "source": "mirror",
+            "record": {
+                "pointer": "mirror:example-org/widgets#42/comment/1",
+                "stream": "mirror:example-org/widgets", "ts": "2026-10-25T00:00:03Z",
+                "author": "example-person", "text": "not a GitHub source",
+            },
+        })
+        .to_string(),
+    );
+    fs::write(path, format!("{}\n", records.join("\n")))?;
+    Ok(tree)
+}
+
+fn configured_thread_resolve(root: &Path, tree: &Path, pointer: &str) -> Result<Value> {
+    let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .env_clear()
+        .current_dir(root)
+        .arg("--memory")
+        .arg(tree)
+        .args(["--json", "resolve", "--thread", pointer])
+        .env("PATH", "/nonexistent")
+        .env("TMPDIR", std::env::temp_dir())
+        .env("CTX_STATE_DIR", root.join("state"))
+        .env("CTX_DATA_DIR", root.join("data"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "thread records differ: {pointer}; {output:?}"
+    );
+    let data = data(&output)?;
+    Ok(serde_json::json!({
+        "records": data.pointer("/results/0/records"),
+        "text": data.pointer("/results/0/text"),
+        "error": data.pointer("/results/0/error"),
+        "omitted": data.pointer("/results/0/omitted_messages"),
+    }))
+}
+
+fn configured_thread_answer(scheme: &str) -> Value {
+    let first = format!("{scheme}:example-org/widgets#42/comment/1");
+    let second = format!("{scheme}:example-org/widgets#42/comment/4");
+    serde_json::json!({
+        "records": [
+            {"pointer": first, "ts": "2026-10-25T00:00:00.000000000Z"},
+            {"pointer": second, "ts": "2026-10-25T00:00:03.000000000Z"},
+        ],
+        "text": format!(
+            "[2026-10-25T00:00:00+00:00] example-person [top-level]\n{first}\n\
+             a different message with no settling words\n\n\
+             [2026-10-25T00:00:03+00:00] example-person [top-level]\n{second}\n\
+             a second admitted message"
+        ),
+        "error": null, "omitted": null,
+    })
+}
+
+#[test]
+fn configured_github_scheme_resolves_a_thread_without_a_stored_root() -> Result<()> {
+    let mut parity = Vec::new();
+    for scheme in ["github", "gh-alt"] {
+        let root = scratch(&format!("configured-thread-{scheme}"))?;
+        let tree = configured_thread_fixture(&root, scheme)?;
+        let item = format!("{scheme}:example-org/widgets#42");
+        let comment = format!("{item}/comment/1");
+        let data = ctx_memory::config::DataDir::new(root.join("data"));
+        let state = ctx_memory::config::StateDir::new(root.join("state/example"));
+        let store = ctx_memory::store::Store::load(&data, &state)?;
+        assert!(
+            store.get_sourced(&item)?.is_none()
+                && ctx_memory::thread::key_in(&store, &item, None)? == item
+                && store.thread_key_of(&comment)?.as_deref() == Some(item.as_str()),
+            "thread records differ: {scheme}; unstored root={item}, comment key={:?}",
+            store.thread_key_of(&comment)?
+        );
+        drop(store);
+        for input in [
+            item.clone(),
+            comment,
+            format!("{item}/review/999"),
+            format!("{item}/comment/2"),
+        ] {
+            let actual = configured_thread_resolve(&root, &tree, &input)?;
+            assert_eq!(
+                actual,
+                configured_thread_answer(scheme),
+                "thread records differ: {scheme}; input={input}"
+            );
+            parity.push(actual.to_string().replace("gh-alt:", "github:"));
+        }
+        remove_scratch(&root)?;
+    }
+    assert!(
+        parity.windows(2).all(|pair| pair.first() == pair.get(1)),
+        "thread records differ: parity={parity:?}"
+    );
+    Ok(())
+}

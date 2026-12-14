@@ -469,7 +469,7 @@ pub(super) fn run_declaring(
         ids: excluded_repositories(config, None)?,
         list_ids: declared_list_ids(list_ids),
     };
-    let schemes = Schemes::new(["github".to_owned()]);
+    let schemes = Schemes::new([]).with_github_grammar([request.source.scheme.clone()]);
     let request_enum = Request::Fetch(request.clone());
     let mut session = Session::new(&request_enum, &schemes);
     let mut governor =

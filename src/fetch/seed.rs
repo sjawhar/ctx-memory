@@ -11,7 +11,7 @@ use anyhow::{bail, Context as _, Result};
 use crate::config::{DataDir, SourceConfig};
 use crate::context::Context;
 use crate::eligibility::PersonRule;
-use crate::source::github::{github_item, seed_watch, Event, OpenRequests, Unread};
+use crate::source::github::{github_item, record_item, seed_watch, Event, OpenRequests, Unread};
 use crate::source::FetchRun;
 use crate::windows;
 
@@ -110,7 +110,7 @@ fn from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
     let mut items: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     for window in &waiting {
         for sourced in window.records()? {
-            if let Some((stream, number)) = github_item(&sourced.record.pointer) {
+            if let Some((stream, number)) = record_item(&sourced.record) {
                 items.entry(stream).or_default().insert(number);
             }
         }

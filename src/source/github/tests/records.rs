@@ -323,6 +323,7 @@ fn issue_and_comment_records_carry_author_type_state_and_assignees() -> Result<(
             "pull_request": {},
         }),
         &subject,
+        "github",
         end,
     ))?;
     assert_eq!(
@@ -337,6 +338,7 @@ fn issue_and_comment_records_carry_author_type_state_and_assignees() -> Result<(
             "user": {"login": "ada", "type": "User"},
         }),
         &subject,
+        "github",
         7,
         end,
     ))?;
@@ -349,6 +351,7 @@ fn issue_and_comment_records_carry_author_type_state_and_assignees() -> Result<(
             "user": {"login": "example-reviewer[bot]", "type": "Bot"},
         }),
         &subject,
+        "github",
         7,
         end,
     ))?;
@@ -360,6 +363,7 @@ fn issue_and_comment_records_carry_author_type_state_and_assignees() -> Result<(
             "user": {"login": "ada"},
         }),
         &subject,
+        "github",
         7,
         end,
     ))?;

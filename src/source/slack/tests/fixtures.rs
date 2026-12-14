@@ -91,9 +91,16 @@ pub(super) struct FakeSlackApi {
     pub(super) channels: BTreeMap<String, Value>,
     /// Each channel's messages. `history` answers with those inside its inclusive
     /// `oldest..=latest` range, as `conversations.history` does with `inclusive=true`: newest
-    /// first, `history_page` to a page.
+    /// first, in pages of `history_page` unless `planned_pages` is set.
     pub(super) histories: BTreeMap<String, Vec<Value>>,
     pub(super) history_page: PageSize,
+    /// When set, the page sizes of each `history` call by its exact `latest`, first page first,
+    /// the last size repeated; a call with any other `latest` fails, so a test notices a request
+    /// it did not plan. Slack can fill one request's pages short, or answer a page with no
+    /// messages and a next cursor.
+    pub(super) planned_pages: Option<BTreeMap<DateTime<Utc>, Vec<PageSize>>>,
+    /// The `latest` and length of each page delivered under `planned_pages`, in order.
+    pub(super) delivered_pages: RefCell<Vec<(DateTime<Utc>, usize)>>,
     pub(super) replies_by_thread: BTreeMap<(String, String), Vec<Value>>,
     pub(super) users: BTreeMap<String, Option<Value>>,
     /// Users whose `users.info` call fails, with the Slack error it fails with.
@@ -151,22 +158,37 @@ impl SlackApi for FakeSlackApi {
             }
         }
         found.sort_by(|(left, _), (right, _)| right.cmp(left));
-        let PageSize(size) = self.history_page;
-        if size == 0 {
-            bail!("a page of Slack's history holds at least one message");
-        }
-        if found.is_empty() {
-            // Slack answers a range with no messages with one empty page.
-            self.history_pages.set(self.history_pages.get() + 1);
-            let _ = page(Vec::new())?;
-            return Ok(());
-        }
-        for chunk in found.chunks(size) {
+        let schedule: &[PageSize] = match &self.planned_pages {
+            Some(planned) => planned
+                .get(&latest)
+                .with_context(|| format!("an unplanned history request ending at {latest}"))?,
+            None => &[],
+        };
+        let mut rest = found.as_slice();
+        let mut index = 0;
+        // Slack answers a range with no messages with one empty page.
+        loop {
+            let PageSize(size) = schedule
+                .get(index)
+                .or(schedule.last())
+                .copied()
+                .unwrap_or(self.history_page);
+            if size == 0 && index + 1 >= schedule.len() {
+                bail!("the page size Slack repeats holds at least one message");
+            }
+            let (chunk, later) = rest.split_at(size.min(rest.len()));
+            if self.planned_pages.is_some() {
+                self.delivered_pages
+                    .borrow_mut()
+                    .push((latest, chunk.len()));
+            }
             self.history_pages.set(self.history_pages.get() + 1);
             let messages = chunk.iter().map(|(_, message)| message.clone()).collect();
-            if page(messages)?.is_break() {
+            if page(messages)?.is_break() || later.is_empty() {
                 break;
             }
+            rest = later;
+            index += 1;
         }
         Ok(())
     }
@@ -216,6 +238,16 @@ impl SlackApi for FakeSlackApi {
             .cloned()
             .collect())
     }
+}
+
+/// A thread as `conversations.replies` answers it: the parent, then each reply in order.
+pub(super) fn thread<S: AsRef<str>>(parent: &str, replies: &[S]) -> Vec<Value> {
+    let mut messages = Vec::with_capacity(replies.len() + 1);
+    messages.push(json!({"ts": parent, "text": "parent"}));
+    for reply in replies {
+        messages.push(json!({"ts": reply.as_ref(), "thread_ts": parent, "text": "reply"}));
+    }
+    messages
 }
 
 /// Which `conversations.list` type a conversation is, as Slack's `types` filter names them:
@@ -287,7 +319,10 @@ pub(super) fn fetch_request(
 
 /// Runs the fetch logic over explicit streams, the way the discovery step would hand them
 /// in. Discovery itself is covered by `discovers_public_channels_and_listed_private_only`.
-pub(super) fn fetch_messages(request: &FetchRequest, api: &FakeSlackApi) -> Result<Vec<Message>> {
+pub(super) fn fetch_messages<C: SlackApi + ?Sized>(
+    request: &FetchRequest,
+    api: &C,
+) -> Result<Vec<Message>> {
     let config = parse_config(&request.config)?;
     let streams = config.channels.clone();
     let mut messages = vec![Message::Hello {
@@ -322,6 +357,13 @@ pub(super) fn warnings(messages: &[Message]) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+pub(super) fn stream_cursor(messages: &[Message], channel: &str) -> Option<String> {
+    messages.iter().find_map(|message| match message {
+        Message::StreamEnd { stream, cursor, .. } if stream == channel => cursor.clone(),
+        _ => None,
+    })
 }
 
 pub(super) fn write_index(root: &Path, index: &ThreadIndex) -> Result<()> {

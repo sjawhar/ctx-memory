@@ -54,8 +54,10 @@ const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// next run.
 const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Slack's largest `conversations.history` page for an internal app
-/// (docs.slack.dev/reference/methods/conversations.history, "Maximum of 999").
-const HISTORY_PAGE: &str = "999";
+/// (docs.slack.dev/reference/methods/conversations.history, "Maximum of 999"). The Slack source's
+/// read-back examines this many messages for each thread it counts, which reaches as far as a
+/// page-counted read-back only while no page holds more.
+pub(crate) const HISTORY_PAGE: usize = 999;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SlackFailure {
@@ -269,7 +271,7 @@ impl<'a> SlackClient<'a> {
                 ("oldest", slack_timestamp_param(oldest)),
                 ("latest", slack_timestamp_param(latest)),
                 ("inclusive", "true".to_owned()),
-                ("limit", HISTORY_PAGE.to_owned()),
+                ("limit", HISTORY_PAGE.to_string()),
             ];
             if let Some(value) = &cursor {
                 params.push(("cursor", value.clone()));

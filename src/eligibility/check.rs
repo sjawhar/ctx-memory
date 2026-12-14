@@ -2,7 +2,7 @@
 //! rule's own promises and a list of expectations, and prints a report that names no author, no
 //! title and no text, so it may go to a job log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -15,7 +15,7 @@ use super::{AuthorKind, Decision, Eligibility, People, Reason, RequestKind};
 use crate::context::Context;
 use crate::exclude::Exclusion;
 use crate::record::Record;
-use crate::source::github::{RequestLine, RequestTo, RequestVerdict};
+use crate::source::github::{record_item, RequestLine, RequestTo, RequestVerdict};
 
 /// A check the report runs, as the report names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -279,17 +279,12 @@ fn kept_row_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     findings
 }
 
+fn github_row(row: &Row) -> bool {
+    row.report.pointer.starts_with("github:") || row.record.stream.starts_with("github:")
+}
+
 fn commit(row: &Row) -> bool {
-    row.report
-        .pointer
-        .strip_prefix("github:")
-        .is_some_and(|locator| {
-            locator.contains('@')
-                && !locator
-                    .split('@')
-                    .next()
-                    .is_some_and(|repository| repository.contains('#'))
-        })
+    (github_row(row) && super::is_commit(&row.report.pointer))
         || row.record.label.as_deref() == Some("commit")
         || row.report.label.as_deref() == Some("commit")
 }
@@ -300,9 +295,7 @@ fn mention_findings(rows: &[Row], people: &People) -> Vec<Finding> {
     rows.iter()
         .filter(|row| {
             let judged = row.notification_mail
-                || (row.report.pointer.starts_with("github:")
-                    && !commit(row)
-                    && automated(row, people));
+                || (github_row(row) && !commit(row) && automated(row, people));
             judged && names_the_person(row, people) && !is_kept(row)
         })
         .map(|row| Finding {
@@ -331,12 +324,21 @@ fn expectation_findings(
             });
         }
     }
+    if expectations.ready.is_empty() {
+        return findings;
+    }
+    let kept_ready: BTreeSet<String> = rows
+        .iter()
+        .filter(|row| {
+            is_kept(row)
+                && row.report.reason == Reason::ReviewRequestReady
+                && row.report.pointer.contains("/review-request/")
+        })
+        .filter_map(|row| record_item(&row.record))
+        .map(|(stream, number)| format!("{stream}#{number}"))
+        .collect();
     for item in &expectations.ready {
-        let prefix = format!("{item}/review-request/");
-        if !rows.iter().filter(|row| is_kept(row)).any(|row| {
-            row.report.reason == Reason::ReviewRequestReady
-                && row.report.pointer.starts_with(&prefix)
-        }) {
+        if !kept_ready.contains(item) {
             let why = last_person_line.get(item.as_str()).map_or_else(
                 || "no request logged".to_owned(),
                 |line| line.why.to_string(),
@@ -359,6 +361,7 @@ fn request_findings(
 ) -> Vec<Finding> {
     rows.iter()
         .filter(|row| is_kept(row))
+        .filter(|row| row.report.pointer.contains("/review-request/"))
         .filter_map(|row| {
             let facts: ReviewRequestRaw = raw::read(&row.record.raw);
             (facts.kind == Some(RequestKind::Ready)
@@ -366,7 +369,6 @@ fn request_findings(
                 .then_some((row, facts))
         })
         .filter_map(|(row, facts)| {
-            let (item, _) = row.report.pointer.split_once("/review-request/")?;
             if let Some(why) = ready_exclusion(&facts, people.person()) {
                 return Some(Finding {
                     check: Check::RequestsNotStored,
@@ -376,7 +378,9 @@ fn request_findings(
                     ),
                 });
             }
-            let line = last_person_line.get(item).filter(|line| {
+            let (stream, number) = record_item(&row.record)?;
+            let item = format!("{stream}#{number}");
+            let line = last_person_line.get(item.as_str()).filter(|line| {
                 matches!(
                     line.verdict,
                     RequestVerdict::Waiting | RequestVerdict::NotEligible

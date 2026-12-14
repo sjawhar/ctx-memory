@@ -143,6 +143,105 @@ fn a_thread_idle_past_the_horizon_leaves_the_index() -> Result<()> {
     );
     Ok(())
 }
+
+/// Each indexed channel keeps a thread for 30 days after its last reply, counted from its own
+/// cursor, as its thread horizon counts. A channel whose cursor is held behind keeps the threads
+/// its next fetches still follow, whether this run reads it or not, while a thread idle that long
+/// before a current channel's cursor, or before the window end for a channel with no cursor,
+/// still leaves the index. One cutoff for every channel, from the window end or from the oldest
+/// cursor, would drop the held threads or keep the idle ones.
+#[test]
+fn a_current_channel_does_not_prune_a_held_channels_thread() -> Result<()> {
+    let root = scratch("held-channel-retention")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let current = "C0EXAMPLE01";
+    let held = "C0EXAMPLE02";
+    let omitted = "C0EXAMPLE03";
+    let no_cursor = "C0EXAMPLE04";
+    // The idle threads' last reply is 32 days before the window end: past 30 days from the
+    // current cursor and from the window end. The held threads' last replies are past 30 days
+    // from the window end too, but within 30 days of their channels' cursors, 6 and 10 days
+    // back, and the held channel's fetch finds a reply its index did not know yet.
+    let idle = slack_ts(end - Duration::days(40));
+    let idle_reply = slack_ts(end - Duration::days(32));
+    let held_thread = slack_ts(end - Duration::days(37));
+    let held_known = slack_ts(end - Duration::days(35));
+    let held_reply = slack_ts(end - Duration::days(34));
+    let omitted_thread = slack_ts(end - Duration::days(39));
+    let omitted_reply = slack_ts(end - Duration::days(38));
+    let mut index = ThreadIndex::new();
+    for (channel, parent, latest) in [
+        (current, &idle, &idle_reply),
+        (held, &held_thread, &held_known),
+        (omitted, &omitted_thread, &omitted_reply),
+        (no_cursor, &idle, &idle_reply),
+    ] {
+        update_thread_activity(&mut index, channel, parent, latest)?;
+    }
+    write_index(&root, &index)?;
+    let mut api = FakeSlackApi::default();
+    api.replies_by_thread.insert(
+        (held.to_owned(), held_thread.clone()),
+        thread(&held_thread, &[&held_known, &held_reply]),
+    );
+    let channels = vec![current.to_owned(), held.to_owned()];
+    let mut request = fetch_request(&root, end, channels, Vec::new());
+    for (channel, cursor) in [
+        (current, end - Duration::minutes(15)),
+        (held, end - Duration::days(6)),
+        (omitted, end - Duration::days(10)),
+    ] {
+        request.cursors.insert(
+            channel.to_owned(),
+            cursor.to_rfc3339_opts(SecondsFormat::Secs, true),
+        );
+    }
+    let messages = fetch_messages(&request, &api)?;
+    let kept = read_thread_index(&request.state_dir)?;
+    std::fs::remove_dir_all(&root)?;
+
+    for (channel, parent, latest) in [
+        (held, &held_thread, &held_reply),
+        (omitted, &omitted_thread, &omitted_reply),
+    ] {
+        assert_eq!(
+            kept.get(channel).and_then(|threads| threads.get(parent)),
+            Some(latest),
+            "held channel lost its thread {channel}/{parent}"
+        );
+    }
+    assert_eq!(
+        kept,
+        ThreadIndex::from([
+            (
+                held.to_owned(),
+                BTreeMap::from([(held_thread.clone(), held_reply)]),
+            ),
+            (
+                omitted.to_owned(),
+                BTreeMap::from([(omitted_thread, omitted_reply)]),
+            ),
+        ]),
+        "only the held channels' threads stay indexed"
+    );
+    assert_eq!(
+        *api.reply_calls.borrow(),
+        vec![(held.to_owned(), held_thread)]
+    );
+    assert!(records(&messages).is_empty());
+    assert_eq!(
+        warnings(&messages),
+        vec!["1 tracked thread(s) idle over 30 days not polled"]
+    );
+    for channel in [current, held] {
+        assert_eq!(
+            stream_cursor(&messages, channel),
+            Some(end.to_rfc3339_opts(SecondsFormat::Secs, true))
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     let api = FakeSlackApi {
@@ -503,11 +602,11 @@ fn a_thread_index_write_keeps_what_another_fetch_added() -> Result<()> {
     update_thread_activity(&mut concurrent, "C0EXAMPLE01", &theirs, &theirs)?;
     update_thread_activity(&mut concurrent, "C0EXAMPLE01", &mine, &mine)?;
     let horizon = end - Duration::days(30);
-    write_thread_index(&root, &concurrent, horizon)?;
+    write_thread_index(&root, &concurrent, |_| horizon)?;
 
     let mut held = ThreadIndex::new();
     update_thread_activity(&mut held, "C0EXAMPLE01", &mine, &newer)?;
-    write_thread_index(&root, &held, horizon)?;
+    write_thread_index(&root, &held, |_| horizon)?;
     let written = read_thread_index(&root)?;
     std::fs::remove_dir_all(&root)?;
 
@@ -878,13 +977,6 @@ fn a_first_reply_is_looked_for_only_within_the_thread_poll_horizon() -> Result<(
     Ok(())
 }
 
-fn stream_cursor(messages: &[Message], channel: &str) -> Option<String> {
-    messages.iter().find_map(|message| match message {
-        Message::StreamEnd { stream, cursor, .. } if stream == channel => cursor.clone(),
-        _ => None,
-    })
-}
-
 /// A window end carries a fraction of a second. The cursor keeps it, to the microsecond that
 /// Slack's timestamps hold, so the next run does not read again a message the window stored:
 /// one posted in the last fraction of a second before the window end.
@@ -981,13 +1073,14 @@ fn read_back_with(followed: bool) -> Result<ReadBack> {
 
 #[test]
 fn history_is_read_back_48_hours_for_first_replies() -> Result<()> {
-    // A message nobody had answered is read again for 48 hours after it is posted.
+    // The history is read back 48 hours before the cursor, an hour before the window end here,
+    // so a message nobody had answered is shown again with its first reply.
     let end = at("2026-10-25T18:00:00Z")?;
     let (history, stored, read) = read_back_with(false)?;
 
     assert_eq!(
         history,
-        vec![("C0EXAMPLE01".to_owned(), end - Duration::hours(48), end)]
+        vec![("C0EXAMPLE01".to_owned(), end - Duration::hours(49), end)]
     );
     assert_eq!(
         stored,
@@ -999,8 +1092,8 @@ fn history_is_read_back_48_hours_for_first_replies() -> Result<()> {
             ),
         ]
     );
-    // The cost: a first reply more than 48 hours after its message is not read, in a channel
-    // whose history is read no further back.
+    // The cost: a message posted more than 48 hours before the cursor is not shown again, so
+    // its first reply is not read, in a channel whose history is read no further back.
     assert_eq!(
         read,
         vec![("C0EXAMPLE01".to_owned(), slack_ts(end - Duration::days(1)))]
@@ -1010,21 +1103,21 @@ fn history_is_read_back_48_hours_for_first_replies() -> Result<()> {
 
 #[test]
 fn history_is_read_back_to_a_followed_threads_parent() -> Result<()> {
-    // A thread with replies is followed for `thread_poll_days` after its last reply, and the
-    // history is read back to its parent to see whether it has a new one. That read also
-    // shows the `latest_reply` of every message on the way, so a first reply more than 48
-    // hours after its message is read there too.
+    // A thread with replies is followed for `thread_poll_days` after its last reply, counted
+    // from the cursor, and the history is read back to its parent to see whether it has a new
+    // one. That read also shows the `latest_reply` of every message on the way, so a message
+    // posted more than 48 hours before the cursor has its first reply read there too.
     let end = at("2026-10-25T18:00:00Z")?;
     let (history, stored, read) = read_back_with(true)?;
 
     assert_eq!(
         history,
         vec![
-            ("C0EXAMPLE01".to_owned(), end - Duration::hours(48), end),
+            ("C0EXAMPLE01".to_owned(), end - Duration::hours(49), end),
             (
                 "C0EXAMPLE01".to_owned(),
                 end - Duration::days(20),
-                end - Duration::hours(48) - Duration::microseconds(1)
+                end - Duration::hours(49) - Duration::microseconds(1)
             ),
         ]
     );
@@ -1078,7 +1171,7 @@ fn a_long_gap_in_a_channel_is_read_one_slice_at_a_time() -> Result<()> {
     );
     assert_eq!(
         *api.history_calls.borrow(),
-        vec![(channel.clone(), start, slice_end)]
+        vec![(channel.clone(), start - Duration::hours(48), slice_end)]
     );
     Ok(())
 }

@@ -3,7 +3,7 @@
 use super::fixtures::*;
 use super::requests::*;
 
-use super::super::{github_item, seed_watch};
+use super::super::{github_item, record_item, seed_watch};
 
 #[test]
 fn seed_watch_merges_items_and_the_next_run_reads_their_facts() -> Result<()> {
@@ -34,6 +34,56 @@ fn seed_watch_merges_items_and_the_next_run_reads_their_facts() -> Result<()> {
 }
 
 #[test]
+fn a_settled_stream_writes_its_watched_requests_under_the_configured_scheme() -> Result<()> {
+    let fake = fake();
+    feed(&fake, vec![rest_pull(61)]);
+    fake.page(&head_url(&api_base(), &tasks()), page(Vec::new()));
+    fake.changed(&tasks(), UPDATED);
+    let mut first_request = request(BTreeMap::from([(stream_id(&tasks()), CURSOR.to_owned())]))?;
+    first_request.source.scheme = "gh-alt".to_owned();
+    knows(
+        &fake,
+        61,
+        fact_pull(
+            61,
+            "OPEN",
+            vec![to_person(false)],
+            vec![asked(&actor("User", "ada"))],
+        ),
+        None,
+    );
+    let first = run(&fake, &first_request, &ruled(60))?;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert_eq!(watched_numbers(&first_request)?, vec![61]);
+    fake.get_log.borrow_mut().clear();
+    fake.graphql_log.borrow_mut().clear();
+    let next = next_request(&first_request, &first)?;
+    let second = run(&fake, &next, &ruled(60))?;
+
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert!(fake
+        .graphql_log
+        .borrow()
+        .iter()
+        .any(|query| !is_fact_query(query)));
+    assert!(
+        !fake
+            .get_log
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/issues?")),
+        "{:?}",
+        fake.get_log.borrow()
+    );
+    let requests = labelled(&second, "review-request");
+    assert_eq!(requests.len(), 1);
+    assert!(requests.first().is_some_and(|record| record
+        .pointer
+        .starts_with("gh-alt:example-org/tasks#61/review-request/")));
+    Ok(())
+}
+
+#[test]
 fn github_item_names_the_repository_and_number_of_an_item_pointer() {
     assert_eq!(
         github_item("github:example-org/tasks#58/comment/1"),
@@ -45,6 +95,52 @@ fn github_item_names_the_repository_and_number_of_an_item_pointer() {
     );
     assert_eq!(github_item("github:example-org/tasks@d56570d"), None);
     assert_eq!(github_item("slack:C0EXAMPLE01/1"), None);
+}
+
+#[test]
+fn a_record_under_a_configured_scheme_names_its_github_item() -> Result<()> {
+    let expected = Some(("github:example-org/tasks".to_owned(), 58));
+    for (pointer, stream, item) in [
+        (
+            "gh-alt:example-org/tasks#58",
+            "github:example-org/tasks",
+            expected.clone(),
+        ),
+        (
+            "gh-alt:example-org/tasks#58/comment/1",
+            "github:example-org/tasks",
+            expected.clone(),
+        ),
+        (
+            "github:example-org/tasks#58/assigned/1792951800",
+            "github:example-org/tasks",
+            expected.clone(),
+        ),
+        ("github:example-org/tasks#58", "", expected),
+        (
+            "gh-alt:example-org/tasks@d56570d",
+            "github:example-org/tasks",
+            None,
+        ),
+        (
+            "gh-alt:example-org/other#58",
+            "github:example-org/tasks",
+            None,
+        ),
+        (
+            "gh-alt:example-org/tasks#58x",
+            "github:example-org/tasks",
+            None,
+        ),
+        ("slack:C0EXAMPLE01/1", "C0EXAMPLE01", None),
+    ] {
+        let record = serde_json::from_value(json!({
+            "pointer": pointer, "stream": stream,
+            "ts": "2026-10-25T12:00:00Z", "text": "an item",
+        }))?;
+        assert_eq!(record_item(&record), item, "{pointer} in {stream}");
+    }
+    Ok(())
 }
 
 #[test]

@@ -81,20 +81,7 @@ fn fetches_issues_prs_comments_reviews_and_default_branch_commits() -> Result<()
             "updated_at": "2026-10-25T13:30:00Z"
         })]),
     );
-    let merge = json!({
-        "sha": "d56570d1234567",
-        "commit": {
-            "message": "Merge the lease work",
-            "author": {"name": "Ada", "date": "2026-10-25T09:00:00Z"},
-            "committer": {"date": "2026-10-25T09:00:00Z"}
-        },
-        "author": {"login": "ada", "id": 1}
-    });
-    branch_at(&fake, &subject, &merge);
-    fake.page(
-        &commits_url(&base, &subject, "d56570d1234567", SINCE),
-        page(vec![merge.clone()]),
-    );
+    branch_at_a_merge(&fake, &base, &subject);
 
     let request = request(BTreeMap::from([(stream_id(&subject), CURSOR.to_owned())]))?;
     let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
@@ -118,6 +105,23 @@ fn fetches_issues_prs_comments_reviews_and_default_branch_commits() -> Result<()
         Some("feed=2026-10-27T00:00:00Z,head=d56570d1234567@2026-10-27T00:00:00Z")
     );
     Ok(())
+}
+
+fn branch_at_a_merge(fake: &FakeGithub, base: &str, subject: &Repo) {
+    let merge = json!({
+        "sha": "d56570d1234567",
+        "commit": {
+            "message": "Merge the lease work",
+            "author": {"name": "Ada", "date": "2026-10-25T09:00:00Z"},
+            "committer": {"date": "2026-10-25T09:00:00Z"}
+        },
+        "author": {"login": "ada", "id": 1}
+    });
+    branch_at(fake, subject, &merge);
+    fake.page(
+        &commits_url(base, subject, "d56570d1234567", SINCE),
+        page(vec![merge]),
+    );
 }
 
 /// The rule drops every commit, so a source under it reads none: no head, no history and no

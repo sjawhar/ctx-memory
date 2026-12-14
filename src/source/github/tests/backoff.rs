@@ -293,7 +293,14 @@ fn facts_after_stop(stopped: bool, budget: u32) -> Result<FactObservation> {
         assert!(reader.globally_stopped());
     }
     let numbers: Vec<_> = (1..=20).collect();
-    let followed = follow_items(&subject, &numbers, &mut facts, at(WINDOW_END)?, &mut reader);
+    let followed = follow_items(
+        &subject,
+        "github",
+        &numbers,
+        &mut facts,
+        at(WINDOW_END)?,
+        &mut reader,
+    );
     let watched = facts.watch.items(&stream).collect();
     Ok(FactObservation {
         unread: followed.unread,

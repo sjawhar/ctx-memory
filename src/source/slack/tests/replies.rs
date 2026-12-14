@@ -252,11 +252,11 @@ fn many_followed_threads_are_read_back_a_page_at_a_time() -> Result<()> {
     Ok(())
 }
 
-/// A channel busy with other messages can hold a followed thread's parent many pages back. The
-/// read back stops once it has read as many pages as threads remain beyond it, and reads
-/// those threads instead, so it never costs much more than reading them would.
+/// A channel busy with other messages can hold a followed thread's parent many pages back. With
+/// one followed thread a cursor's read-back examines up to 999 messages, however few Slack puts
+/// on a page, so it reaches a parent 201 messages back and need not read its thread.
 #[test]
-fn a_busy_channel_is_read_back_only_while_that_costs_less_than_reading_its_threads() -> Result<()> {
+fn a_busy_channel_is_read_back_to_its_counted_reach() -> Result<()> {
     let root = scratch("read-back-busy")?;
     let end = at("2026-10-25T18:00:00Z")?;
     let mut api = FakeSlackApi {
@@ -283,13 +283,10 @@ fn a_busy_channel_is_read_back_only_while_that_costs_less_than_reading_its_threa
     std::fs::remove_dir_all(&root)?;
 
     assert_eq!(stored(&messages), Vec::<(String, bool)>::new());
-    // One empty page for the last 48 hours and one page back, against the 21 pages that
-    // reach the parent: then the one thread is read.
-    assert_eq!(api.history_pages.get(), 2);
-    assert_eq!(
-        *api.reply_calls.borrow(),
-        vec![(CHANNEL.to_owned(), parent)]
-    );
+    // One empty page for the last 48 hours, then 21 pages of ten messages to the parent, whose
+    // latest reply is before the cursor.
+    assert_eq!(api.history_pages.get(), 22);
+    assert_eq!(*api.reply_calls.borrow(), Vec::<(String, String)>::new());
     Ok(())
 }
 
@@ -320,9 +317,9 @@ impl Draw {
 }
 
 /// One generated thread: its parent's time and its replies' times, oldest first.
-struct Generated {
-    parent: DateTime<Utc>,
-    replies: Vec<DateTime<Utc>>,
+pub(super) struct Generated {
+    pub(super) parent: DateTime<Utc>,
+    pub(super) replies: Vec<DateTime<Utc>>,
 }
 
 /// Writes into `api` a channel of up to 25 threads posted from a minute to 45 days before
@@ -494,9 +491,9 @@ mod v0_4_5 {
 /// For generated channels of threads posted from minutes to 45 days ago, answered before and
 /// after the cursor and after the window end, the fetch stores every record the 0.4.5 fetch
 /// ([`v0_4_5`], its own code run against a copy of the same stub) stored, and reads no thread
-/// that fetch did not read, except a thread whose parent the history is now read back past and
-/// whose first reply came more than 48 hours late; the records it stores beyond the 0.4.5
-/// fetch's are only that thread's.
+/// that fetch did not read, except a thread its horizons, counted from the cursor rather than
+/// the window end, newly reach ([`reached_from_the_cursor`]); the records it stores beyond the
+/// 0.4.5 fetch's are only those threads'.
 #[test]
 fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
     let end = at("2026-10-25T18:00:00Z")?;
@@ -541,10 +538,10 @@ fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
                 "seed {seed}: {record} was lost"
             );
         }
-        let read_back = end - Duration::days(30)..start.min(end - Duration::hours(48));
+        let reached = reached_from_the_cursor(&threads, &index, start, end)?;
         for parent in read_now.difference(&read_before) {
             assert!(
-                read_back.contains(&slack_timestamp(parent)?),
+                reached.contains(parent),
                 "seed {seed}: {parent} was read though the 0.4.5 fetch did not read it"
             );
         }
@@ -575,9 +572,56 @@ fn no_reply_the_fetch_that_read_every_thread_stored_is_lost() -> Result<()> {
     Ok(())
 }
 
+/// The threads of `threads` that a fetch from cursor `start`, which starts from `index`, can
+/// read and the 0.4.5 fetch, which counts its horizons from the window end `end`, cannot:
+/// - a thread the index follows for 30 days after its last reply counted from the cursor, but
+///   not counted from the window end;
+/// - a thread with a reply since the cursor whose parent the 0.4.5 history read, from the
+///   earlier of the cursor and 48 hours before the window end, does not show, but the fetch's
+///   history reads can: its first-reply read, from 48 hours before the cursor, and its read on
+///   back from there to the oldest parent of a followed thread posted since its thread horizon,
+///   30 days before the cursor.
+fn reached_from_the_cursor(
+    threads: &[Generated],
+    index: &ThreadIndex,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<BTreeSet<String>> {
+    let horizon = start - Duration::days(30);
+    let read_from = start - Duration::hours(48);
+    let mut reached = BTreeSet::new();
+    let mut read_back_to = read_from;
+    for (parent, latest) in index.get(CHANNEL).into_iter().flatten() {
+        let latest_at = slack_timestamp(latest)?;
+        if latest_at < horizon {
+            continue;
+        }
+        if latest_at < end - Duration::days(30) {
+            reached.insert(parent.clone());
+        }
+        let posted = slack_timestamp(parent)?;
+        if (horizon..read_from).contains(&posted) {
+            read_back_to = read_back_to.min(posted);
+        }
+    }
+    let shown_before = start.min(end - Duration::hours(48));
+    for thread in threads {
+        if (read_back_to..shown_before).contains(&thread.parent)
+            && thread.replies.last().is_some_and(|newest| *newest > start)
+        {
+            reached.insert(slack_ts(thread.parent));
+        }
+    }
+    Ok(reached)
+}
+
 /// Slack as a read at `seen` shows the generated `threads`: each thread posted by then, with
 /// only the replies posted by then, and `latest_reply` the newest of those.
-fn slack_as_of(threads: &[Generated], seen: DateTime<Utc>, page: PageSize) -> FakeSlackApi {
+pub(super) fn slack_as_of(
+    threads: &[Generated],
+    seen: DateTime<Utc>,
+    page: PageSize,
+) -> FakeSlackApi {
     let mut api = FakeSlackApi {
         history_page: page,
         ..FakeSlackApi::default()

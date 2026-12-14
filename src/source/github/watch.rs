@@ -9,6 +9,8 @@ use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
+use crate::pointer::github_item_in_stream;
+use crate::record::Record;
 
 use super::events::{Unread, UnreadReason};
 
@@ -158,4 +160,14 @@ pub fn github_item(pointer: &str) -> Option<(String, u64)> {
     let digits = rest.split('/').next()?;
     let number = digits.parse().ok()?;
     Some((format!("github:{repository}"), number))
+}
+
+/// The canonical GitHub stream and item a record names.
+pub(crate) fn record_item(record: &Record) -> Option<(String, u64)> {
+    if record.pointer.starts_with("github:") {
+        return github_item(&record.pointer);
+    }
+    let item = github_item_in_stream(&record.pointer, &record.stream)?;
+    let number = item.number.parse().ok()?;
+    Some((record.stream.clone(), number))
 }

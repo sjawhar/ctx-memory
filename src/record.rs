@@ -34,7 +34,7 @@ pub struct Record {
 impl Record {
     #[must_use]
     pub fn thread_key(&self) -> String {
-        crate::thread::key(&self.pointer, self.thread.as_deref())
+        crate::thread::record_key(self)
     }
 }
 
