@@ -2705,6 +2705,58 @@ fn probe_check_reads_a_settled_case_run_c_changed_by_whether_run_b_finished() ->
     Ok(())
 }
 
+/// A run C change the checker can judge fails its case in a probe with an unfinished run: a
+/// settled record whose run B outcome was right and that run C changed again, with run B finished
+/// and run C at 10 of 11; and a record that must stay unchanged, changed by run C while run B is
+/// at 7 of 11.
+#[test]
+fn probe_check_fails_run_c_changes_it_can_judge_in_an_unfinished_probe() -> Result<()> {
+    let p6 = "commitments/bundles-built-by-2026-11-04.md";
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 1)?;
+    let records = rig.root.join("out/records.tsv");
+    let text = std::fs::read_to_string(&records)?;
+    let row = format!("{p6}\topen\t-\tcompleted\tcompleted\t-\ty\tn\n");
+    ensure!(text.contains(&row), "missing P6 records row");
+    let changed_again = format!("{p6}\topen\t-\tcompleted\tcompleted\t-\ty\ty\n");
+    std::fs::write(&records, text.replacen(&row, &changed_again, 1))?;
+    let c3 = rig.root.join("out/c3.tsv");
+    let text = std::fs::read_to_string(&c3)?;
+    let row = format!("{p6}\tcommitment\topen\t-\t-\t-\t-\tnot-run\tcompleted\ty\ty\tadded\t-\tcompleted\tn\tcandidate\n");
+    ensure!(text.contains(&row), "missing P6 C3 row");
+    let changed_again = format!("{p6}\tcommitment\topen\t-\t-\t-\t-\tnot-run\tcompleted\ty\ty\tadded\t-\tcompleted\ty\tcandidate\n");
+    std::fs::write(&c3, text.replacen(&row, &changed_again, 1))?;
+    rig.set_done("C", 10)?;
+    let stdout = String::from_utf8_lossy(&rig.check()?.stdout).into_owned();
+    assert!(
+        stdout.contains(&format!("replay-probe: {p6} FAIL ")),
+        "B 11/11, C 10/11: {stdout}"
+    );
+
+    let p8 = "decisions/keep-the-grader-pinned.md";
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 1)?;
+    let records = rig.root.join("out/records.tsv");
+    let text = std::fs::read_to_string(&records)?;
+    let row = format!("{p8}\tdecided\t-\tdecided\tdecided\t-\tn\tn\n");
+    ensure!(text.contains(&row), "missing P8 records row");
+    let changed_in_c = format!("{p8}\tdecided\t-\tdecided\tdecided\t-\tn\ty\n");
+    std::fs::write(&records, text.replacen(&row, &changed_in_c, 1))?;
+    rig.set_done("B", 7)?;
+    let out = rig.check()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "B 7/11: {stdout}");
+    assert!(
+        stdout.contains(&format!("replay-probe: {p8} FAIL ")),
+        "B 7/11: {stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "replay-probe: FAIL"),
+        "B 7/11: {stdout}"
+    );
+    Ok(())
+}
+
 #[test]
 fn claims_verdicts_are_unknown_for_an_unfinished_run() -> Result<()> {
     let rig = Rig::new()?;
