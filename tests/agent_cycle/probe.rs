@@ -716,6 +716,23 @@ fn probe_command_accepts_empty_output_without_gnu_find() -> Result<()> {
     Ok(())
 }
 
+/// The trial names `--out` as a path the session user must not open before a review starts, so
+/// the probe closes it to everyone but its owner, whatever mode it was made with.
+#[test]
+fn probe_command_closes_its_output_to_other_users() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = Rig::new()?;
+    let made = rig.root.join("out");
+    std::fs::create_dir(&made)?;
+    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755))?;
+    ok(&run_fake_probe(&rig, "#!/bin/sh\nexit 0\n")?)?;
+    assert_eq!(
+        std::fs::metadata(&made)?.permissions().mode() & 0o777,
+        0o700
+    );
+    Ok(())
+}
+
 #[test]
 fn probe_command_accepts_a_minimal_ls_without_q() -> Result<()> {
     let rig = Rig::new()?;

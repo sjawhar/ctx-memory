@@ -538,6 +538,8 @@ archive_sessions() {
         [ -z "$(find "$session_dir" -maxdepth 1 -name 'events*.jsonl' -print)" ] || continue
         [ -n "$(find "$session_dir" -maxdepth 1 -type f -name 'events*.jsonl.gz' -print)" ] || continue
         session="${session_dir##*/}" archive_reason=
+        # A session whose scratch copy could not be removed is archived already.
+        ! grep -qxF -- "$session" "$scratch/archived-sessions" || continue
         if [ -e "$out/sessions/$session" ] || [ -L "$out/sessions/$session" ]; then
             archive_reason='it exists in out'
         elif ! mkdir -p "$out/sessions" || ! cp -R "$session_dir" "$out/sessions/$session"; then
@@ -558,7 +560,9 @@ archive_sessions() {
             continue
         fi
         session_bytes="$(find "$out/sessions/$session" -type f -printf '%s\n' | awk '{n+=$1} END {printf "%.0f", n}')"
-        rm -rf "$session_dir"
+        if ! rm -rf "$session_dir"; then
+            printf 'thread-trial: session %s archived; its scratch copy could not be removed\n' "$session" >&2
+        fi
         printf '%s\n' "$session" >>"$scratch/archived-sessions"
         archived=$((archived + 1)) archived_bytes=$((archived_bytes + session_bytes))
     done
@@ -697,7 +701,7 @@ for run in A B C; do
         awk -F '\t' -v run="$run" 'BEGIN {OFS="\t"} $1=="COMMIT" {commit=$2; session=$3; next} NF && $0!="" {print run,commit,session,$0}' >>"$scratch/commit-log.tsv"
     while IFS= read -r session <&3; do
         session_dir="$scratch/runner-data/agent-sessions/$session"
-        [ -d "$session_dir" ] || session_dir="$out/sessions/$session"
+        if grep -qxF -- "$session" "$scratch/archived-sessions"; then session_dir="$out/sessions/$session"; fi
         jq -ne -L "$script_dir/lib" --arg execution "trial-$run" --arg session "$session" \
             'include "contract"; $session | session_name($execution)' >/dev/null || continue
         result="$scratch/runner-data/agent-sessions/$session.result.json"

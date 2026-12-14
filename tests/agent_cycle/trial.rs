@@ -440,6 +440,16 @@ if [ -f "$TEST_ROOT/live-capture" ]; then
  chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed"
  printf 'unsealed' > "$CTX_DATA_DIR/agent-sessions/unsealed/events.jsonl"
 fi
+# Two directories that hold only compressed events but are no sealed session: one still open to
+# others, one with a capture beside it. Neither may leave the scratch.
+if [ -f "$TEST_ROOT/odd-sessions" ]; then
+ for odd in unsealed-gz beside-gz; do
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/$odd"
+  printf '{}\n' | gzip -c > "$CTX_DATA_DIR/agent-sessions/$odd/events.jsonl.gz"
+ done
+ chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed-gz"
+ printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/beside-gz.events.json"
+fi
 # A worker's assignment beside its directory, which a review of its records that still waits reads
 # in a later call to build its inputs (runner/lib/review.sh, review_inputs).
 if [ -f "$TEST_ROOT/waiting-review" ]; then
@@ -2402,6 +2412,10 @@ exec /usr/bin/jq "$@"
                 "{mode}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            if mode == "failure" {
+                assert!(String::from_utf8_lossy(&out.stdout)
+                    .contains("thread-trial: batch 1 of run B: 0 session(s) archived"));
+            }
             let session = rig.root.join("out/sessions/trial-B.r1w1");
             assert!(session.join("events.jsonl").is_file(), "{mode}");
             assert!(rig
@@ -2712,6 +2726,65 @@ exec /usr/bin/jq "$@"
         );
         assert!(std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?
             .contains("B\ttrial-B.r1w1\t"));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_keeps_unsealed_and_captured_sessions_on_the_scratch() -> Result<()> {
+        let rig = Rig::new()?;
+        three_batches_of_a(&rig)?;
+        std::fs::write(rig.root.join("odd-sessions"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let held = held_at_start(&rig, "trial-A.a1")?;
+        for odd in ["unsealed-gz", "beside-gz"] {
+            assert!(held.iter().any(|s| s == odd), "{odd}: {held:?}");
+        }
+        assert!(!held.iter().any(|s| s == BATCH_ONE), "{held:?}");
+        Ok(())
+    }
+
+    /// Removing a verified scratch copy can fail, here after its events were removed: the trial
+    /// says so and goes on, and reads the session from the archive.
+    #[test]
+    fn thread_trial_goes_on_when_a_verified_scratch_copy_cannot_be_removed() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        write_executable(
+            &rig.root.join("bin/rm"),
+            "#!/bin/sh\ncase \"$*\" in */runner-data/agent-sessions/trial-B.r1w1) /bin/rm -f \"$2/events.jsonl.gz\"; exit 1;; esac\nexec /bin/rm \"$@\"\n",
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains(
+            "thread-trial: session trial-B.r1w1 archived; its scratch copy could not be removed"
+        ));
+        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        assert!(
+            changes.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/example.md\ttrue"),
+            "{changes}"
+        );
+        assert!(
+            changes.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/other.md\ttrue"),
+            "{changes}"
+        );
+        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
+        assert_eq!(
+            reviews
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
+                .count(),
+            2,
+            "{reviews}"
+        );
         Ok(())
     }
 

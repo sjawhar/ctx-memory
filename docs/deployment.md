@@ -404,6 +404,8 @@ may remain: the daemon makes the container even when the create client is killed
 `docker rm -f <name>` only once `docker container inspect <name>` finds it. One run is estimated at
 $10–$25, but its model cost depends on the sessions.
 `--out` must name an empty directory; the command refuses a non-empty one rather than reuse old reports.
+It sets the directory to mode 0700: the trial names it in `CTX_REVIEW_CLOSED_PATHS`, and a review
+phase starts no review while `ctx-agent` can open it.
 The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
 
