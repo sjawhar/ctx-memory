@@ -1432,21 +1432,23 @@ fn the_monitor_refuses_a_multi_line_limit() -> Result<()> {
     Ok(())
 }
 
-/// A turn with no numeric cost leaves the observed cost unknown, and it still counts as a turn.
+/// A turn with no numeric cost leaves the observed cost unknown and still counts as a turn, and it
+/// stops the container, since the cap cannot count it.
 #[test]
 fn the_monitor_reports_turns_without_a_cost_as_unknown_cost() -> Result<()> {
     let turn = "{\"type\":\"message_end\",\"usage\":{\"input\":1,\"output\":1}}";
     let (out, _) = monitor_probe("60", &[turn, turn, turn].join("\n"), false)?;
     let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{log}");
     assert!(
-        log.contains("observed_cost=unknown message_end_events=3 stopped=no"),
+        log.contains("observed_cost=unknown message_end_events=3 stopped=unknown-cost"),
         "{log}"
     );
     Ok(())
 }
 
-/// A negative cost counts as unknown, so it cannot offset the turns after it, and those still
-/// stop the container.
+/// A negative cost counts as unknown, so it cannot offset the turns after it: it stops the
+/// container at once.
 #[test]
 fn the_monitor_counts_a_negative_cost_as_unknown() -> Result<()> {
     let (out, calls) = monitor_probe(
@@ -1457,13 +1459,68 @@ fn the_monitor_counts_a_negative_cost_as_unknown() -> Result<()> {
     let log = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{log}");
     assert!(
-        log.contains("observed_cost=unknown message_end_events=3 stopped=yes"),
+        log.contains("observed_cost=unknown message_end_events=3 stopped=unknown-cost"),
         "{log}"
     );
-    assert!(
-        calls.lines().any(|line| line.starts_with("stop ")),
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("stop "))
+            .count(),
+        1,
         "{calls}"
     );
+    Ok(())
+}
+
+/// The cap cannot count a turn with no numeric cost, so the monitor stops the container at the
+/// first such turn, as it does at the cap, even while the turns after it stay below the cap.
+#[test]
+fn the_monitor_stops_the_container_at_a_turn_without_a_cost() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+case "$1" in
+start)
+    printf '%s\n' '{"type":"message_end","usage":{"input":1,"output":1}}'
+    i=0
+    while [ ! -e "$TEST_ROOT/stopped" ] && [ "$i" -lt 50 ]; do
+        printf '%s\n' '{"type":"message_end","cost":0.01}'
+        i=$((i + 1))
+        sleep 0.1
+    done ;;
+stop) : > "$TEST_ROOT/stopped" ;;
+esac
+exit 0
+"#,
+    )?;
+    let out = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .args(["--max-cost", "60", "--out"])
+        .arg(rig.root.join("out"))
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains(
+            "replay-probe: monitor: stopping: a turn has no numeric cost, so the cost cap cannot count it"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("observed_cost=unknown"), "{stderr}");
+    assert!(stderr.contains("stopped=unknown-cost"), "{stderr}");
+    let events: u32 = stderr
+        .split("message_end_events=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .context("event count")?
+        .parse()?;
+    assert!(events < 50, "the container ran to its own end: {stderr}");
     Ok(())
 }
 
@@ -2218,7 +2275,8 @@ fn an_interrupt_while_removal_hangs_names_the_container() -> Result<()> {
 }
 
 /// A `docker image rm` that gets no answer and ignores TERM does not hold the probe, or the
-/// machine lock, past its bound: 5 s, then a KILL a second later.
+/// machine lock, past its bound: 5 s, then a KILL a second later. The probe names the image it
+/// could not remove.
 #[test]
 fn a_hung_image_removal_does_not_hold_the_probe() -> Result<()> {
     let rig = Rig::new()?;
@@ -2228,20 +2286,35 @@ fn a_hung_image_removal_does_not_hold_the_probe() -> Result<()> {
         &bin.join("docker"),
         "#!/bin/sh\ncase \"$1 ${2-}\" in\n'image rm') trap '' TERM; exec sleep 20 ;;\nesac\n",
     )?;
+    let stdout_path = rig.root.join("stdout");
+    let stderr_path = rig.root.join("stderr");
     let started = Instant::now();
     let mut child = probe_command(&rig, &bin)?
         .arg("--skills")
         .arg(repo().join("skills"))
         .arg("--out")
         .arg(rig.root.join("out"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(std::fs::File::create(&stdout_path)?)
+        .stderr(std::fs::File::create(&stderr_path)?)
         .spawn()?;
     let status = wait_with_limit(&mut child, Duration::from_secs(15))?;
+    let stdout = std::fs::read_to_string(&stdout_path)?;
+    let stderr = std::fs::read_to_string(&stderr_path)?;
     assert!(
         status.is_some_and(|status| status.success()),
-        "the probe waited on the image removal ({status:?}, {:?})",
+        "the probe waited on the image removal ({status:?}, {:?}): {stderr}",
         started.elapsed()
+    );
+    let image = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("replay-probe: container ctx-replay-probe-"))
+        .map(|suffix| format!("ctx-replay-probe:{suffix}"))
+        .context("container line")?;
+    assert!(
+        stderr.contains(&format!(
+            "replay-probe: image {image} may remain; remove it with docker image rm {image}"
+        )),
+        "{stderr}"
     );
     Ok(())
 }
@@ -3144,7 +3217,9 @@ fn an_interrupt_during_a_slow_create_says_it_waits_and_names_a_container_it_cann
     );
     assert!(
         stderr.contains(&format!(
-            "replay-probe: container {name} may remain; remove it with docker rm -f {name}"
+            "replay-probe: container {name} may remain: docker create is still running, and the \
+             daemon makes the container even when its client is killed; once docker container \
+             inspect {name} finds it, remove it with docker rm -f {name}"
         )),
         "{stderr}"
     );

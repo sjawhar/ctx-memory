@@ -82,7 +82,9 @@ finish() {
     elapsed=$(($(date +%s) - started))
     printf 'replay-probe: monitor: elapsed_seconds=%s observed_cost=%s message_end_events=%s stopped=%s\n' \
         "$elapsed" "$observed" "$events" "$stopped" >&2
-    [ -z "$image" ] || timeout -k 1 5 docker image rm "$image" >/dev/null 2>&1 || :
+    if [ -n "$image" ] && ! timeout -k 1 5 docker image rm -f "$image" >/dev/null 2>&1; then
+        printf 'replay-probe: image %s may remain; remove it with docker image rm %s\n' "$image" "$image" >&2
+    fi
     [ -z "$private" ] || rm -rf "$private"
     exit "$exit_status"
 }
@@ -238,8 +240,8 @@ if [ -n "$stop_requested" ]; then
             waited=$((waited + 1))
         done
         if running "$create_pid"; then
-            printf 'replay-probe: container %s may remain; remove it with docker rm -f %s\n' \
-                "$container" "$container" >&2
+            printf 'replay-probe: container %s may remain: docker create is still running, and the daemon makes the container even when its client is killed; once docker container inspect %s finds it, remove it with docker rm -f %s\n' \
+                "$container" "$container" "$container" >&2
         fi
     fi
     exit 1
@@ -266,10 +268,13 @@ awk ${awk_line_option:+"$awk_line_option"} -v limit="$max_cost" -v container="$c
     { if ($1 == "unknown") unknown++; else sum += $1
       count++
       if (state == "failed" && !removed) remove()
-      if (state == "no" && sum + 0 > limit + 0) {
-          state = "yes"
+      if (state == "no" && (unknown || sum + 0 > limit + 0)) {
+          state = unknown ? "unknown-cost" : "yes"
           save("")
-          printf "replay-probe: monitor: stopping: observed model cost exceeded $%s; observed cost $%.6f\n", limit, sum > "/dev/stderr"
+          if (unknown)
+              printf "replay-probe: monitor: stopping: a turn has no numeric cost, so the cost cap cannot count it\n" > "/dev/stderr"
+          else
+              printf "replay-probe: monitor: stopping: observed model cost exceeded $%s; observed cost $%.6f\n", limit, sum > "/dev/stderr"
           code = system("docker stop " container " >/dev/null 2>&1")
           if (code != 0) {
               printf "replay-probe: monitor: docker stop exited %d; removing the container\n", code > "/dev/stderr"
@@ -298,5 +303,5 @@ if [ -f "$private/result" ]; then
     read -r observed events stopped ended <"$private/result"
 fi
 [ "$ended" = end ] || [ "$status" -ne 0 ] || status=1
-case "$stopped" in yes | failed) exit 3 ;; esac
+case "$stopped" in yes | unknown-cost | failed) exit 3 ;; esac
 exit "$status"

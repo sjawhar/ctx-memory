@@ -368,20 +368,24 @@ the model, runner selection and binary's SHA-256, or says it uses the released b
 it when their sum exceeds the limit. It runs in `awk`, which must act on each line of a pipe as the
 line arrives: before the build, the probe checks that, runs the monitor with `-Winteractive` when
 only that makes awk do it (mawk reads a pipe in blocks without it, which takes the check about 5
-seconds), and exits 2 when neither does. A turn with no numeric cost, or a negative one, adds
-nothing to the sum and makes the observed cost `unknown`. When `docker stop` fails, the monitor
-prints its status and runs `docker rm -f`. When that removal fails too, it prints `replay-probe: container
-<name> may remain; remove it with docker rm -f <name>` and tries the removal again on each later
-cost line until one succeeds. It reports the elapsed time, observed cost, event count and whether
-it stopped the container (`yes`, `failed` when `docker stop` failed, or `unknown`); a cost stop
-exits 3. An interrupted probe, Ctrl-C included, tries to remove its container and its image, and
-gives each `docker rm -f` and `docker image rm` 5 seconds, then kills the client a second later.
-When its last container removal fails, it prints the same `may remain` line. It reports the cost
-as `unknown` when the monitor did not read
-the container's output to its end or a client had to be killed. An interrupt while `docker create`
-runs makes the probe wait up to 15 minutes for the create, so it can remove the container, and it
-says so; when the create outlasts that, it names the container to remove with `docker rm -f` and
-exits 1. One run is estimated at $10–$25, but its model cost depends on the sessions.
+seconds), and exits 2 when neither does. A turn with no numeric cost, or a negative one, cannot be
+counted, so the monitor stops the container at the first such turn as it does at the limit, and
+reports the observed cost as `unknown`. When `docker stop` fails, the monitor prints its status and
+runs `docker rm -f`. When that removal fails too, it prints `replay-probe: container <name> may
+remain; remove it with docker rm -f <name>` and tries the removal again on each later cost line
+until one succeeds. It reports the elapsed time, observed cost, event count and whether it stopped
+the container (`yes` at the limit, `unknown-cost` at a turn with no cost, `failed` when `docker
+stop` failed, or `unknown`); each of these stops exits 3. An interrupted probe, Ctrl-C included,
+tries to remove its container and its image, and gives each `docker rm -f` and `docker image rm -f`
+5 seconds, then kills the client a second later. When its last container removal fails, it prints
+the same `may remain` line; when the image removal fails, it prints `replay-probe: image <name> may
+remain; remove it with docker image rm <name>`. It reports the cost as `unknown` when the monitor
+did not read the container's output to its end or a client had to be killed. An interrupt while
+`docker create` runs makes the probe wait up to 15 minutes for the create, so it can remove the
+container, and it says so. When the create outlasts that, the probe exits 1 and says the container
+may remain: the daemon makes the container even when the create client is killed, so remove it with
+`docker rm -f <name>` only once `docker container inspect <name>` finds it. One run is estimated at
+$10–$25, but its model cost depends on the sessions.
 `--out` must name an empty directory; the command refuses a non-empty one rather than reuse old reports.
 The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
