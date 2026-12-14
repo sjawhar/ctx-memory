@@ -1676,6 +1676,32 @@ struct LongRun {
     answers: std::collections::BTreeMap<&'static str, String>,
 }
 
+/// Whether `arguments` start omp with no transcript of its own: `--no-session`, and no
+/// `--session-dir`.
+fn keeps_no_transcript(arguments: &[String]) -> bool {
+    arguments.iter().any(|word| word == "--no-session")
+        && !arguments.iter().any(|word| word == "--session-dir")
+}
+
+/// The runner starts omp with `--no-session` and no `--session-dir`, so these live sessions run
+/// as production's do, with the capture as the only transcript. Its control: the same arguments
+/// with `--no-session` swapped for a `--session-dir` fail the check.
+fn the_runner_keeps_no_transcript() -> Result<()> {
+    let arguments = cycle_omp_arguments(Path::new("/p"), Path::new("/s"), "probe")?;
+    ensure!(
+        keeps_no_transcript(&arguments),
+        "run-cycle.sh starts omp with a transcript of its own: {arguments:?}"
+    );
+    let mut kept = arguments;
+    kept.retain(|word| word != "--no-session");
+    kept.extend(["--session-dir".to_owned(), "/s".to_owned()]);
+    ensure!(
+        !keeps_no_transcript(&kept),
+        "control: the check passes arguments with a --session-dir"
+    );
+    Ok(())
+}
+
 /// Runs `model` in a session under the runner's flags and `policy.yml`, in `root`, with a stand-in
 /// `ctx` first on `PATH` that answers [`LONG_ANSWERS`], `after`, a second record of `big`'s size,
 /// and `ctx sweep` with `big`'s answer. `config`, when given, is a `--config` file's YAML after the
@@ -1890,6 +1916,7 @@ fn a_live_session_reads_through_the_real_ctx_and_a_real_server() -> Result<()> {
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_reads_long_answers_whole_through_the_ctx_read_tools() -> Result<()> {
+    the_runner_keeps_no_transcript()?;
     for (name, _, _, bytes) in LONG_ANSWERS {
         ensure!(
             name == "huge" || bytes > 51_200,
@@ -2171,6 +2198,7 @@ fn a_live_read_of_a_line_over_its_limit_is_marked_truncated() -> Result<()> {
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_long_live_worker_session_compacts_and_finishes_under_no_session() -> Result<()> {
+    the_runner_keeps_no_transcript()?;
     let steps = || {
         vec![
             json!({"tool": "ctx_rules", "input": {}}),

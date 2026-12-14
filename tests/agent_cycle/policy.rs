@@ -782,6 +782,10 @@ fn each_prompt_lets_long_reads_end_without_its_last_line() -> Result<()> {
         "cross_prompt /data/a.round.json \"$1\"; printf %s \"$prompt\"",
         &[nonce],
     )?;
+    let review = run_prompt_function(
+        "review_prompt /data/a.r1v1 \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
     let exception =
         "skill://ctx-memory-ingest/references/long-reads.md tells you to end without it";
     let says_it = |prompt: &str| prompt.contains(exception);
@@ -790,6 +794,7 @@ fn each_prompt_lets_long_reads_end_without_its_last_line() -> Result<()> {
         (&pass, "maintenance pass"),
         (&worker, "worker"),
         (&cross, "cross-thread"),
+        (&review, "review"),
     ] {
         ensure!(
             says_it(prompt),
@@ -858,7 +863,7 @@ fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {
     let output = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "set -eu\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{call}",
+            "set -eu\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{call}",
             runner_lib_setting(),
             script_function("shell_rule")?,
             script_function("pass_complete_line")?,
@@ -866,7 +871,8 @@ fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {
             script_function("cycle_prompt")?,
             script_function("worker_prompt")?,
             script_function("cross_complete_line")?,
-            script_function("cross_prompt")?
+            script_function("cross_prompt")?,
+            script_function("review_prompt")?
         ))
         .arg("sh")
         .args(args)
