@@ -2791,6 +2791,39 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// A session whose verified scratch copy could not be removed is archived already: the next
+    /// batch's archive skips it, rather than report it as one it could not archive.
+    #[test]
+    fn thread_trial_skips_an_archived_session_whose_scratch_copy_remains() -> Result<()> {
+        let rig = Rig::new()?;
+        write_executable(
+            &rig.root.join("bin/rm"),
+            "#!/bin/sh\ncase \"$*\" in */runner-data/agent-sessions/trial-B.r1w1) exit 1;; esac\nexec /bin/rm \"$@\"\n",
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "thread-trial: session trial-B.r1w1 archived; its scratch copy could not be removed"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("thread-trial: session trial-B.r1w1 not archived"),
+            "{stderr}"
+        );
+        assert_eq!(
+            gunzip(&rig.root.join("out/sessions/trial-B.r1w1/events.jsonl.gz"))?,
+            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
+        );
+        Ok(())
+    }
+
     /// A review of batch 1's worker that still waits at batch 2 builds its inputs from the
     /// worker's assignment, `<worker>.threads.json`, as `review_inputs` does: the archive moves
     /// the worker's directory and leaves the assignment on the scratch.
