@@ -17,9 +17,12 @@ The pass reads no window, mints no record and never moves the marker.
 2. For each record it lists:
    1. Read it with `ctx_record_show`: `data.text` is the record, `data.sha256` its hash.
    2. Read each source the record cites, in `source`, `sources` and every `quotes` entry,
-      with `ctx_resolve`, with `thread: true` so you read the message with the replies
-      after it.
-   3. When any source the record cites does not resolve, whether a pointer `ctx_resolve`
+      with one `ctx_resolve` call for all of them. Then read each one's thread with
+      `ctx_resolve`, `thread: true` and `newest: 200`, so you read the replies after it;
+      when that answer is refused as too long, ask again with a smaller `newest`, as the
+      refusal says. Replies it leaves out are unread.
+   3. When any source the record cites does not resolve, or is refused as too long even
+      alone, whether a pointer `ctx_resolve`
       cannot answer, a web address or free text, change nothing for this record and list
       it in your report with the sources you could not read. A source you could not read is
       not a source that names nobody.

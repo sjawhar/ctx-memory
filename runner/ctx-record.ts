@@ -35,14 +35,14 @@ function askInstead(tool: string, argv: string[]): string {
 	switch (tool) {
 		case "ctx_resolve":
 			return argv.includes("--thread")
-				? "Ask again with a smaller newest, and count the messages left out as unread."
+				? "Ask again with fewer pointers, or a smaller newest, and count the messages left out as unread."
 				: "Resolve fewer pointers in one call.";
 		case "ctx_record_show":
 			return "This record cannot be read whole here: write nothing to it, and name it in your report as too long to read.";
 		case "ctx_search":
 			return "Ask again with limit 100, or with a more distinctive word, and say in your report that the search was cut.";
 		case "ctx_open":
-			return "Ask again with an owner or waiting_on filter.";
+			return "Ask again with an owner or waiting_on filter, or with overdue: true, and say in your report that the list was cut.";
 		case "ctx_pending":
 			return "Ask again with a smaller limit.";
 		case "ctx_dossier":

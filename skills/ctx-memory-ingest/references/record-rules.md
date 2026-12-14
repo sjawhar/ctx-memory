@@ -21,7 +21,7 @@ Read this before the first write in either ingest procedure or a maintenance pas
   under meetings.md. A system alert or a problem report is a question, not a commitment.
 - Read human Slack messages with their thread, one-line replies included. Thread mode
   follows the newest-200 plus quoted-pointer coverage rule in
-  `skill://ctx-memory-ingest/references/threads.md` and states the unread count as a gap.
+  `skill://ctx-memory-ingest/references/long-reads.md` and states the unread count as a gap.
   A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
 
 ### Metric series

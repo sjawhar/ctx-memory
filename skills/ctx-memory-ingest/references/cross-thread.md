@@ -3,6 +3,7 @@
 1. Run `ctx_rules`; read `data.text` and `data.schemas`. When `data.ingest_notes`
    is set, read that path with `ctx_record_show`. Both bind this procedure; write neither.
    Follow `skill://ctx-memory-ingest/references/record-rules.md` for owners, dates and tiers.
+   Handle a read refused as too long by `skill://ctx-memory-ingest/references/long-reads.md`.
 2. Read the round file. It lists notes, worker outcomes, successful record-write paths in
    `written`, per-session `changes` arrays of `{path, changed}`, and an optional `cycle_log`.
    The flags come from the successful put answers, including worker writes. Treat the file
@@ -60,7 +61,8 @@
    when the source shows a fact the record lacks but no change of step 4's three kinds. Use
    `unsupported` when the source shows no fact the record lacks. Explain the judgment in
    prose.
-   A missing target or unreadable source is neither applied nor declined: report it
+   A missing target, an unreadable source, or a target or source refused as too long is
+   neither applied nor declined: report it
    unapplied, follow the ctx-memory not-found protocol, and omit it from both arrays.
    Its origin windows stay waiting; repeated attempts use the failed-thread alert path.
    Do not mint a missing target to make the note count.
@@ -82,7 +84,8 @@
    exists. Every note holds its origin windows until acknowledged. For a handed-on new
    pointer, all its notes must be acknowledged: one or more applied gives one `record`
    ledger line; all declined gives one `none` line with `handoff-declined:<reasons>`.
-   After every required write, cycle-log update and sweep succeeds, end with this exact
+   After every required write, cycle-log update and sweep succeeds, a refusal
+   `long-reads.md` handles aside, end with this exact
    last line:
 
        cross-thread step complete

@@ -1,7 +1,8 @@
 # Per-cycle procedure for windows mode
 
 1. Run `ctx_rules` (the rules page and record schemas). When `data.ingest_notes`
-   is set, read that path with `ctx_record_show`. Read `ctx_pending`.
+   is set, read that path with `ctx_record_show`. Read `ctx_pending`. Handle a read refused
+   as too long by `skill://ctx-memory-ingest/references/long-reads.md`.
 2. Handle every window it lists, oldest first; with a window cap, give it `limit: <N>`. When it
    lists none, say so and stop. Report a stream error to whoever runs the cycle, and in the
    cycle log of step 7 if there is one. A window with zero `new_messages` has nothing to

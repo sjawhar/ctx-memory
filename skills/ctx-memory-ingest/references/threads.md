@@ -3,12 +3,9 @@
 1. Run `ctx_rules`; read `data.text` and `data.schemas`. When `data.ingest_notes`
    is set, read that path with `ctx_record_show`. Both bind this procedure; write neither.
 2. Read the assignment file. For each thread, run `ctx_resolve` with `pointers: [<key>]` and
-   `thread: true`, adding `newest: 200` when `stored_messages` exceeds 200. Read every quoted
-   pointer of every listed record with `ctx_resolve`, older ones too. Count the
-   distinct older messages individually read this way. Before the result line, report the
-   numeric unread count: `max(0, omitted_messages - distinct older messages individually
-   read)`. Do not count an unread or duplicated pointer as read. Newest 200 plus quoted
-   pointers is not the whole history; do not drain the omitted history automatically. In a
+   `thread: true`, adding `newest: 200` when `stored_messages` exceeds 200. Then read older
+   and left-out messages, and handle any read refused as too long, by
+   `skill://ctx-memory-ingest/references/long-reads.md`. In a
    replay (`"replay": true`), treat each message you read as new.
 3. Read each listed record with `ctx_record_show`. Keep `data.text` and `data.sha256`.
 4. **Find records.** Read `skill://ctx-memory-ingest/references/record-rules.md` and
