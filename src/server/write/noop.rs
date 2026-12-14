@@ -512,6 +512,7 @@ mod tests {
         assert_eq!(result.kept, ["equivalent"]);
         // Each side's typed quotes are deduplicated.
         assert_eq!(work.keys, 2 * MANY, "{work:?}");
+        assert_eq!(work.lines, 0, "{work:?}");
         assert_linear(work);
         // Each side's frontmatter is parsed once as a value and once as its typed view.
         assert_eq!(work.parses, 4, "{work:?}");
@@ -568,6 +569,7 @@ mod tests {
         assert_eq!(result.text, sent);
         // Each side's 16,003 frontmatter lines are matched by their normalized form.
         assert_eq!(work.lines, 2 * 16_003, "{work:?}");
+        assert_eq!(work.keys, 0, "{work:?}");
         assert_linear(work);
         // Each side is parsed once, the kept spelling once, and each line swap tried reparses
         // the whole frontmatter: at most MAX_LINE_SWAP_ATTEMPTS of the 16,000 lines.
