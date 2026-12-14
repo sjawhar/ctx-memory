@@ -46,8 +46,8 @@
      counts only when its title, question or promise names that day for the item.
 
    Any other fact from such a thread is context, and so is a step toward that event or an
-   event of another item. Context is no change: confirm the record `unsettled`, with that
-   message in `evidence`. For a meeting, follow
+   event of another item, unless the third way holds. Context is no change: confirm the
+   record `unsettled`, with that message in `evidence`. For a meeting, follow
    `skill://ctx-memory-ingest/references/meetings.md`. For a metric, follow
    `skill://ctx-memory-ingest/references/metric-series.md`.
 6. Write only records listed in `review.json`. Before each write, run
