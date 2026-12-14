@@ -337,8 +337,9 @@ The output directory contains:
   command or a call of a ctx read tool (`runner/lib/reads.jq`): the session, its kind, the call,
   the subcommand, its arguments, how it ended (`ok`; `partial` for a resolve that exited non-zero
   with a JSON answer; `unparsed` for a resolve that asked for JSON and got none; `cut` when omp
-  cut its answer, as its details or its own notice lines say; `exit-<n>`, `too-long`, `error` or
-  `unfinished`), the pointers it read, each pointer it asked for that failed with its error
+  cut its answer, as its details or its own notice lines say; `newest` for a text thread read with
+  `--newest`; `not-found` for a text thread answer containing ctx's `  not found` line;
+  `exit-<n>`, `too-long`, `error` or `unfinished`), the pointers it read, each pointer it asked for that failed with its error
   (`failed`), the thread it read and the record paths its answer listed. An argument is kept only
   as a flag of a ctx read command or read tool, a number, a pointer, a record path or a person's
   name after `--owner` or `--waiting-on`; anything else is `(withheld)`, and a search query is
@@ -348,10 +349,11 @@ The output directory contains:
   when any pointer names no message and still answers every pointer, and the session sees that
   whole answer, so its other records are read; a failed pointer is listed under its error (ctx's
   `not found` or `invalid or unregistered pointer`; any other error is `(withheld)`), never as read.
-  A text answer of a resolve of pointers that ended `ok` reads its pointer arguments, and a text
-  answer of a thread reads its thread and no pointer; any other resolve reads nothing. A thread is
-  its thread key, as `ctx thread --json` names it for the pointer the session asked with. Each list
-  is cut at 50 with `(+<n>)`.
+  A text answer of a resolve of pointers that ended `ok` reads its pointer arguments. A text thread
+  answer reads its thread and no pointer only when it has no `--newest` limit and no `  not found`
+  line. A JSON thread answer counts only its returned pointers, never a whole thread. A text thread
+  is its thread key, as `ctx thread --json` names it for the pointer the session asked with. Each
+  list is cut at 50 with `(+<n>)`.
 - `c3-reads.tsv`: for each settling pointer of each C3 record and each run, the sessions that
   read the pointer (`read_by`), read its thread as text (`thread_read_by`), showed the record
   with a show that ended `ok` or `cut` (`<session>(cut)` when omp cut each show of it the session

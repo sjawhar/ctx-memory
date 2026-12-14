@@ -3019,6 +3019,95 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// A whole text thread read counts; a limited text read and an empty JSON thread do not.
+    #[test]
+    fn thread_trial_only_counts_whole_text_thread_reads() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/old\n\
+             decisions/example.md\techo:C0EXAMPLE01/999\n\
+             decisions/other.md\techo:C0EXAMPLE01/old\n",
+        )?;
+        let whole = real_answer(&rig, &["resolve", "--thread", "echo:C0EXAMPLE01/old"])?;
+        let newest = real_answer(
+            &rig,
+            &[
+                "resolve",
+                "--thread",
+                "--newest",
+                "1",
+                "echo:C0EXAMPLE01/old",
+            ],
+        )?;
+        let missing = real_answer(
+            &rig,
+            &["--json", "resolve", "--thread", "echo:C0EXAMPLE01/999"],
+        )?;
+        for output in [&whole, &newest, &missing] {
+            ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let newest_text = String::from_utf8_lossy(&newest.stdout);
+        assert!(
+            newest_text.contains("older messages of this thread are not shown"),
+            "{newest_text}"
+        );
+        let answer: Value = serde_json::from_slice(&missing.stdout)?;
+        assert_eq!(answer.pointer("/data/results/0/records"), Some(&json!([])));
+        std::fs::write(
+            rig.root.join("read-events-trial-A"),
+            bash_answer(
+                "read-1",
+                "ctx resolve --thread echo:C0EXAMPLE01/old",
+                &whole,
+            ),
+        )?;
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            bash_answer(
+                "read-1",
+                "ctx resolve --thread --newest 1 echo:C0EXAMPLE01/old",
+                &newest,
+            ),
+        )?;
+        std::fs::write(
+            rig.root.join("read-events-trial-C"),
+            tool_answer(
+                "read-1",
+                "ctx_resolve",
+                &json!({"pointers":["echo:C0EXAMPLE01/999"], "thread":true}),
+                &missing,
+            ),
+        )?;
+        let out = rig.command_with_control(false, false, false)?.output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+        let expected = [
+            ("A", "echo:C0EXAMPLE01/old", "trial-A.r1w1"),
+            ("B", "echo:C0EXAMPLE01/old", "-"),
+            ("C", "echo:C0EXAMPLE01/999", "-"),
+        ];
+        let mut actual = Vec::new();
+        for (run, pointer, _) in expected {
+            let row = table_row(&reads, &[run, "decisions/example.md", pointer])?;
+            actual.push(row.get(4).copied().unwrap_or(""));
+        }
+        assert_eq!(actual, expected.map(|(_, _, reader)| reader), "{reads}");
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown"),
+            Some(&json!({"A":[], "B":["trial-B.r1w1"], "C":[]}))
+        );
+        Ok(())
+    }
+
     /// Nine threads: run A, one thread a session to each of four workers, replays them in three
     /// calls (`trial-A.r1w1`, `trial-A.a1.r1w1`, `trial-A.a2.r1w1`); B and C in one call each.
     fn three_batches_of_a(rig: &Rig) -> Result<()> {

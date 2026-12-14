@@ -632,7 +632,7 @@ fn the_reads_program_reads_a_ctx_resolve_tool_call() -> Result<()> {
         &thread,
     )?)?)?;
     assert_eq!(row.get("command"), Some(&json!("resolve --thread")));
-    assert_eq!(row.get("thread"), Some(&json!("echo:C0EXAMPLE01/100")));
+    assert_eq!(row.get("thread"), Some(&json!(null)));
     assert_eq!(
         row.get("pointers"),
         Some(&json!(["echo:C0EXAMPLE01/100", "echo:C0EXAMPLE01/101"]))
@@ -694,6 +694,113 @@ fn the_reads_program_reads_a_text_answer_of_pointers_from_its_arguments() -> Res
         &failed,
     )?)?)?;
     assert_eq!(row.get("result"), Some(&json!("exit-1")));
+    assert_eq!(row.get("pointers"), Some(&json!([])));
+    Ok(())
+}
+
+/// A thread read with a limit does not establish that the session saw every message. An empty
+/// JSON thread is not a text-thread read, and ctx's text `not found` answer is not a whole read.
+#[test]
+fn the_reads_program_distinguishes_whole_thread_reads() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let newest = rig.ctx_with_echo_source(&[
+        "resolve",
+        "--thread",
+        "--newest",
+        "1",
+        "echo:C0EXAMPLE01/100",
+    ])?;
+    ok(&newest)?;
+    let text = String::from_utf8_lossy(&newest.stdout);
+    assert!(
+        text.contains("older messages of this thread are not shown"),
+        "{text}"
+    );
+    assert!(text.contains("echo:C0EXAMPLE01/101"), "{text}");
+    let newest_row = one_row(reads(&resolve_events(
+        "ctx resolve --thread --newest 1 echo:C0EXAMPLE01/100",
+        &newest,
+    )?)?)?;
+    let newest_equals =
+        rig.ctx_with_echo_source(&["resolve", "--thread", "--newest=1", "echo:C0EXAMPLE01/100"])?;
+    ok(&newest_equals)?;
+    let equals_row = one_row(reads(&resolve_events(
+        "ctx resolve --thread --newest=1 echo:C0EXAMPLE01/100",
+        &newest_equals,
+    )?)?)?;
+
+    let missing =
+        rig.ctx_with_echo_source(&["--json", "resolve", "--thread", "echo:C0EXAMPLE01/999"])?;
+    ok(&missing)?;
+    let answer: Value = serde_json::from_slice(&missing.stdout)?;
+    assert_eq!(answer.pointer("/data/results/0/records"), Some(&json!([])));
+    let missing_row = one_row(reads(&resolve_tool_events(
+        &json!({"pointers":["echo:C0EXAMPLE01/999"], "thread":true}),
+        &missing,
+    )?)?)?;
+    let missing_text =
+        rig.ctx_with_echo_source(&["resolve", "--thread", "echo:C0EXAMPLE01/999"])?;
+    ok(&missing_text)?;
+    assert!(String::from_utf8_lossy(&missing_text.stdout)
+        .lines()
+        .any(|line| line == "  not found"));
+    let missing_text_row = one_row(reads(&resolve_events(
+        "ctx resolve --thread echo:C0EXAMPLE01/999",
+        &missing_text,
+    )?)?)?;
+    let whole = rig.ctx_with_echo_source(&["resolve", "--thread", "echo:C0EXAMPLE01/100"])?;
+    ok(&whole)?;
+    let whole_row = one_row(reads(&resolve_events(
+        "ctx resolve --thread echo:C0EXAMPLE01/100",
+        &whole,
+    )?)?)?;
+    let rows = [
+        newest_row,
+        equals_row,
+        missing_row,
+        missing_text_row,
+        whole_row,
+    ];
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|row| (row.get("result"), row.get("thread")))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (Some(&json!("newest")), Some(&json!(null))),
+            (Some(&json!("newest")), Some(&json!(null))),
+            (Some(&json!("ok")), Some(&json!(null))),
+            (Some(&json!("not-found")), Some(&json!(null))),
+            (Some(&json!("ok")), Some(&json!("echo:C0EXAMPLE01/100"))),
+        ]
+    );
+    Ok(())
+}
+
+/// A source error may contain credentials; it is never copied into a trial's public report.
+#[test]
+fn the_reads_program_withholds_source_errors() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let output = rig.ctx_with_echo_source(&["--json", "resolve", "echo:C0EXAMPLE01/101"])?;
+    ok(&output)?;
+    let mut events = resolve_events("ctx --json resolve echo:C0EXAMPLE01/101", &output)?;
+    let answer = json!({"data":{"results":[{"input":"echo:C0EXAMPLE01/101",
+        "pointer":"echo:C0EXAMPLE01/101","records":[],
+        "error":"slack: token xoxb-SECRET refused"}]}});
+    let end = events.get_mut(1).context("no end event")?;
+    set(end, "/result/content/0/text", json!(answer.to_string()))?;
+    set(end, "/isError", json!(true))?;
+    set(end, "/result/details/exitCode", json!(1))?;
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(
+        row.get("failed"),
+        Some(&json!([
+            {"pointer":"echo:C0EXAMPLE01/101", "error":"(withheld)"}
+        ]))
+    );
     assert_eq!(row.get("pointers"), Some(&json!([])));
     Ok(())
 }
@@ -891,7 +998,7 @@ fn the_reads_program_reads_a_json_answer_under_the_busy_shell_notice() -> Result
     let row = one_row(reads(&events)?)?;
     assert_eq!(row.get("result"), Some(&json!("ok")));
     assert_eq!(row.get("pointers"), Some(&json!(["echo:C0EXAMPLE01/700"])));
-    assert_eq!(row.get("thread"), Some(&json!("echo:C0EXAMPLE01/700")));
+    assert_eq!(row.get("thread"), Some(&json!(null)));
     // A text answer whose first line is a number is no JSON answer, and ends no stream.
     let mut text = events;
     set(

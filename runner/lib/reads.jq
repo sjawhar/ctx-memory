@@ -115,8 +115,9 @@ def failed_pointers:
 # that whole answer, so such a resolve is `partial`: the records of its results with no error are
 # read, and each failed pointer is listed under its error. An answer to a call that asked for JSON
 # (a read tool, or `--json`) that is no JSON is `unparsed` and reads nothing. A text answer of a
-# resolve of pointers that exited 0 reads its pointer arguments, and one of a thread its thread;
-# any other text answer reads nothing.
+# resolve of pointers that exited 0 reads its pointer arguments. A text thread answer reads the
+# whole thread only without `--newest` and without a `  not found` line; otherwise its result is
+# `newest` or `not-found`, and the session is UNKNOWN. JSON thread reads use their records instead.
 def row($call; $end; $session; $hashes):
   $call.facts as $facts
   | (if $end == null then "unfinished" else ($end | outcome) end) as $outcome
@@ -131,6 +132,8 @@ def row($call; $end; $session; $hashes):
   | (if ($resolve | not) then $outcome
      elif ($outcome | startswith("exit-")) and $results != null then "partial"
      elif $outcome == "ok" and $asked_json and $results == null then "unparsed"
+     elif $outcome == "ok" and $is_thread and ($asked_json | not) and any($facts.words[]; . == "--newest" or startswith("--newest=")) then "newest"
+     elif $outcome == "ok" and $is_thread and ($asked_json | not) and ($answer | split("\n") | index("  not found") != null) then "not-found"
      else $outcome end) as $result
   | ($result | IN("ok", "partial")) as $read
   | {session: $session, call: $call.id, command: $facts.command,
@@ -140,7 +143,7 @@ def row($call; $end; $session; $hashes):
        elif $results != null then ($results | returned_pointers)
        elif $is_thread or $asked_json then [] else $arguments end),
      failed: (if $read and $results != null then $results | failed_pointers else [] end),
-     thread: (if $resolve and $is_thread and $result == "ok" then $arguments[0] // null else null end),
+     thread: (if $resolve and $is_thread and ($asked_json | not) and $result == "ok" then $arguments[0] // null else null end),
      paths: (if ($facts.command == "search" or $facts.command == "open") and ($result | IN("ok", "cut"))
        then [$answer | scan("[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md") | select(record_path)] | unique
        else [] end)};
