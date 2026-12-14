@@ -456,7 +456,11 @@ fn probe_check_fails_when_a_commit_is_unexplained() -> Result<()> {
         rig.root.join("out/summary.json"),
         serde_json::to_vec(&json!({
             "second_run_commits": 0,
-            "runs": {"A": {"commits_unexplained": 0}, "B": {"commits_unexplained": 1}, "C": {"commits_unexplained": 0}}
+            "runs": {
+                "A": {"commits_unexplained": 0},
+                "B": {"commits_unexplained": 1, "threads": 11, "done": 11},
+                "C": {"commits_unexplained": 0, "threads": 11, "done": 11}
+            }
         }))?,
     )?;
     let out = rig.check()?;
@@ -486,7 +490,8 @@ fn probe_check_fails_when_unexplained_counts_are_missing() -> Result<()> {
     std::fs::write(
         rig.root.join("out/summary.json"),
         serde_json::to_vec(&json!({
-            "second_run_commits": 0, "runs": {"A": {}, "B": {}, "C": {}}
+            "second_run_commits": 0,
+            "runs": {"A": {}, "B": {"threads": 11, "done": 11}, "C": {"threads": 11, "done": 11}}
         }))?,
     )?;
     let out = rig.check()?;
@@ -1369,6 +1374,63 @@ fn replay_probe_refuses_an_empty_ctx_path() -> Result<()> {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr)
         .contains("replay-probe: --ctx must be a static Linux binary"));
+    Ok(())
+}
+
+/// A static `--ctx` reaches the image build: the probe builds the `with-ctx` target on the
+/// released runner and passes the file, byte for byte, as the `ctx` build context.
+#[test]
+fn replay_probe_builds_a_static_ctx_into_the_image() -> Result<()> {
+    let rig = Rig::new()?;
+    // An x86-64 ELF executable header with no program headers, so no dynamic section and no
+    // NEEDED entry: what readelf reads in a static binary.
+    let mut elf = vec![0u8; 64];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16] = 2;
+    elf[18] = 0x3e;
+    elf[20] = 1;
+    elf[52] = 64;
+    elf[54] = 56;
+    elf[58] = 64;
+    let ctx = rig.root.join("ctx");
+    std::fs::write(&ctx, &elf)?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+if [ "$1" = build ]; then
+    for arg; do
+        case "$arg" in ctx=*) cp "${arg#ctx=}/ctx" "$TEST_ROOT/built-ctx" ;; esac
+    done
+fi
+"#,
+    )?;
+    let out = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--ctx")
+        .arg(&ctx)
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .output()?;
+    ok(&out)?;
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("replay-probe: ctx "),
+        "{out:?}"
+    );
+    let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+    let build = calls
+        .lines()
+        .find(|line| line.starts_with("build "))
+        .context("docker build")?;
+    assert!(build.contains(" --target with-ctx "), "{calls}");
+    assert!(
+        build.contains(" --build-arg RUNNER_STAGE=released-runner "),
+        "{calls}"
+    );
+    assert_eq!(std::fs::read(rig.root.join("built-ctx"))?, elf);
     Ok(())
 }
 
