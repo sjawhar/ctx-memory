@@ -1101,3 +1101,87 @@ fn a_guarded_write_sent_again_after_a_deferral_keeps_its_result() -> Result<()> 
     );
     Ok(())
 }
+
+/// omp marks a tool result it cut with a notice line of its own, and the job log marks that call's
+/// line `truncated: true`, with nothing of the result. The fixture holds four start/end pairs from
+/// a probe's captures, their text replaced: a worker's `ctx record show --json` cut at 768 bytes
+/// with an artifact to read, a review's bare 768-byte notice, a `read` cut at 768 characters, and
+/// a whole result. The same pairs without their notice lines mark no line.
+#[test]
+fn the_job_log_marks_each_cut_tool_result() -> Result<()> {
+    let path = crate::fixtures::repo().join("tests/fixtures/truncated-tool-results.jsonl");
+    let fixture = std::fs::read_to_string(&path)?;
+    let marks = |events: &str| -> Result<Vec<Option<Value>>> {
+        let log = summarized(events)?;
+        let text = serde_json::to_string(&log)?;
+        ensure!(
+            !text.contains("FIXTURE-TEXT"),
+            "a line holds the result: {text}"
+        );
+        Ok(lines_of(&log, "tool_call")?
+            .iter()
+            .map(|line| line.get("truncated").cloned())
+            .collect())
+    };
+    let mut without = String::new();
+    for line in fixture.lines() {
+        let mut event: Value = serde_json::from_str(line)?;
+        if let Some(texts) = event
+            .pointer_mut("/result/content")
+            .and_then(Value::as_array_mut)
+        {
+            for text in texts.iter_mut().filter_map(|c| c.get_mut("text")) {
+                let kept: Vec<&str> = text
+                    .as_str()
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| !line.starts_with("[Some lines truncated to "))
+                    .collect();
+                *text = json!(kept.join("\n"));
+            }
+        }
+        without.push_str(&event.to_string());
+        without.push('\n');
+    }
+    let cut = Some(json!(true));
+    assert_eq!(
+        (marks(&fixture)?, marks(&without)?),
+        (
+            vec![cut.clone(), cut.clone(), cut, None],
+            vec![None, None, None, None]
+        )
+    );
+    Ok(())
+}
+
+/// A read tool refuses an answer longer than it returns whole, with its size and no part of it.
+/// The job log names the refusal `too-long` with that size, at WARNING, so a query can list each
+/// record no session could read whole.
+#[test]
+fn a_refused_long_answer_is_too_long_with_its_size() -> Result<()> {
+    let events = [
+        start(
+            "r0",
+            "ctx_record_show",
+            &json!({"path": "decisions/big.md"}),
+        ),
+        end(
+            "r0",
+            "ctx_record_show",
+            "answer too long: 300000 bytes, over the 262144-byte limit of ctx_record_show; \
+             nothing of it was returned. SECRET",
+            &json!({"exitCode": 0, "bytes": 300_000, "tooLong": true}),
+            true,
+        ),
+    ];
+    let log = summarized(&stdout_of(&events))?;
+    assert_eq!(
+        lines_of(&log, "tool_call")?,
+        [tool_line(
+            "WARNING",
+            &json!({"tool": "ctx_record_show", "command": "record show",
+                "paths": ["decisions/big.md"], "result": "too-long", "bytes": 300_000}),
+        )]
+    );
+    Ok(())
+}

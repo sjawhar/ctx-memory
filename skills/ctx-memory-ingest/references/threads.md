@@ -1,37 +1,36 @@
 # Thread procedure
 
-1. Run `ctx rules --json`; read `data.text` and `data.schemas`. When `data.ingest_notes`
-   is set, run `ctx record show <path>` for that path. Both bind this procedure; write neither.
-2. Read the assignment file. For each thread, run `ctx resolve --thread <key> --json`,
-   adding `--newest 200` when `stored_messages` exceeds 200. Resolve every quoted pointer
-   of every listed record, including older pointers. Count the distinct older messages
-   individually read this way. Before the result line, report the numeric unread count:
-   `max(0, omitted_messages - distinct older messages individually read)`. Do not count an
-   unread or duplicated pointer as read. Newest 200 plus quoted pointers is not the whole
-   history; do not drain the omitted history automatically. In a replay (`"replay": true`),
-   treat each message you read as new.
-3. Run `ctx record show <path> --json` for each listed record. Keep `data.text` and `data.sha256`.
+1. Run `ctx_rules`; read `data.text` and `data.schemas`. When `data.ingest_notes`
+   is set, read that path with `ctx_record_show`. Both bind this procedure; write neither.
+2. Read the assignment file. For each thread, run `ctx_resolve` with `pointers: [<key>]` and
+   `thread: true`, adding `newest: 200` when `stored_messages` exceeds 200. Read every quoted
+   pointer of every listed record with `ctx_resolve`, older ones too. Count the
+   distinct older messages individually read this way. Before the result line, report the
+   numeric unread count: `max(0, omitted_messages - distinct older messages individually
+   read)`. Do not count an unread or duplicated pointer as read. Newest 200 plus quoted
+   pointers is not the whole history; do not drain the omitted history automatically. In a
+   replay (`"replay": true`), treat each message you read as new.
+3. Read each listed record with `ctx_record_show`. Keep `data.text` and `data.sha256`.
 4. **Find records.** Read `skill://ctx-memory-ingest/references/record-rules.md` and
    `skill://ctx-memory-ingest/references/not-a-record.md`. Match each substantive item to
-   its existing record. Before minting, search with `ctx search <words>` and `ctx open`.
+   its existing record. Before minting, search with `ctx_search` and `ctx_open`.
    A step belongs to the decision, commitment or question it serves. If it serves no open
    item and no such record exists, give `not-a-record`, not a generic pull-request record.
    For every message reporting an outcome, a status, an event that happened, or an earlier
    request or need that is no longer current, search for open records it bears on. Do this
-   even when you mint nothing. Run `ctx search "<words>" --limit 0` with two or three
-   distinctive words as one quoted argument. For each person the message names, run
-   `ctx open --waiting-on <person> --json` or
-   `ctx open --owner <person> --json`. Judge each relevant record in step 5 and give it a
-   `record-review` line.
+   even when you mint nothing. Run `ctx_search` with two or three distinctive words as
+   `query` and `limit: 0`; a too-long refusal says what to ask instead. For each person the
+   message names, run `ctx_open` with `waiting_on: [<person>]` or `owner: [<person>]`. Judge
+   each relevant record in step 5 and give it a `record-review` line.
    A partial-match search answer is not absence. Open each listed record and judge it
    against the message. Before concluding no record is affected, try at least one other
-   query using other key terms, or run those `ctx open` commands for the message's author.
+   query using other key terms, or those `ctx_open` reads for the message's author.
 5. **Judge each record.** Judge every listed record and each relevant record found in step 4.
-   For each record found by search, run `ctx record show <path> --json`. Keep its
-   `data.text` and `data.sha256`. Resolve its cited pointers. Compare the cited sources and
+   Read each record found by search with `ctx_record_show`, keeping `data.text` and
+   `data.sha256`, and its cited pointers with `ctx_resolve`. Compare the cited sources and
    this thread's messages in source-time order, oldest first. An already-cited source is
-   evidence: close a question its cited reply answers or a commitment its cited post says
-   is done, even when no new message arrived.
+   evidence: close a question its cited reply answers or a commitment its cited post says is
+   done, even when no new message arrived.
    - **Closed:** A source shows the item done, answered, withdrawn, cancelled, moot or
      replaced. Use `completed` for a done commitment and `closed` for a withdrawn or
      unwanted commitment. Use `answered` for an answered question and `closed` for a

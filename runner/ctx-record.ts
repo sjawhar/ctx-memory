@@ -1,18 +1,93 @@
 /**
- * The ingest cycle's only way to write: two omp tools that hand records to `ctx record put` on
- * standard input and remove one with `ctx record rm`, so the session needs no tool that writes a
- * file. run-cycle.sh loads this module with --trusted-extension from /opt/ctx-memory, which is
- * root's. That flag makes omp load this module and discover no other extension; it does not stop
- * omp discovering custom tools or MCP servers, which the image closes by keeping every place they
- * are read from root's (docs/deployment.md, checked by run-cycle.sh). No shell runs: the
- * arguments are a fixed argv with the record's path after `--`, so nothing in a path or a record
- * is read as an option or as shell. Several records go together as one JSON list to
- * `ctx record put --batch -`, which the server checks against the tree with all of them in it
- * and commits in one commit, so new records that link each other can be written at all. Every
- * write names the hash of the text it read, so a record another session changed meanwhile is
- * refused as stale and read again, and no session's update is lost to another's.
+ * The ingest cycle's only way to read the graph and to write it: seven omp tools that run one
+ * read subcommand of `ctx --json` each, and two that hand records to `ctx record put` on standard
+ * input and remove one with `ctx record rm`, so the session needs no tool that writes a file.
+ * run-cycle.sh loads this module with --trusted-extension from /opt/ctx-memory, which is root's.
+ * That flag makes omp load this module and discover no other extension; it does not stop omp
+ * discovering custom tools or MCP servers, which the image closes by keeping every place they are
+ * read from root's (docs/deployment.md, checked by run-cycle.sh). No shell runs: the arguments are
+ * a fixed argv with `--` before each free word (a path, a pointer, a query, an entity), so nothing
+ * in one is read as an option or as shell.
+ *
+ * A read returns ctx's JSON answer whole, or refuses one longer than READ_LIMIT_BYTES and returns
+ * none of it. omp's bash tool keeps at most 50 KB of an answer and cuts each line at its column
+ * limit, and a guarded write built on a cut read would drop what the read lost. A refused answer
+ * is never paged: a page of one JSON envelope is not JSON, and two pages can come from two
+ * versions of a record that another session wrote between them.
+ *
+ * Several records go together as one JSON list to `ctx record put --batch -`, which the server
+ * checks against the tree with all of them in it and commits in one commit, so new records that
+ * link each other can be written at all. Every write names the hash of the text it read, so a
+ * record another session changed meanwhile is refused as stale and read again, and no session's
+ * update is lost to another's.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+/**
+ * The most a read tool returns, in bytes: 1.19 times the largest thread and 1.63 times the largest
+ * record measured, and about 65,000 tokens. policy.yml's tools.artifactSpillThreshold is above it,
+ * so a whole answer is never spilled.
+ */
+const READ_LIMIT_BYTES = 262144;
+
+/** What a read tool's refusal of a too-long answer tells the session to ask instead. */
+function askInstead(tool: string, argv: string[]): string {
+	switch (tool) {
+		case "ctx_resolve":
+			return argv.includes("--thread")
+				? "Ask again with a smaller newest, and count the messages left out as unread."
+				: "Resolve fewer pointers in one call.";
+		case "ctx_record_show":
+			return "This record cannot be read whole here: write nothing to it, and name it in your report as too long to read.";
+		case "ctx_search":
+			return "Ask again with limit 100, or with a more distinctive word, and say in your report that the search was cut.";
+		case "ctx_open":
+			return "Ask again with an owner or waiting_on filter.";
+		case "ctx_pending":
+			return "Ask again with a smaller limit.";
+		case "ctx_dossier":
+			return "Name the entity more narrowly.";
+		default:
+			return "The rules page and schemas are too long to read: name this in your report.";
+	}
+}
+
+/**
+ * Runs `ctx --json <argv>` for read tool `tool`. A missing record (exit 2) or a pointer that names
+ * no message (exit 1) fails with ctx's own JSON answer, which the job log reads as exit-<n>.
+ */
+async function readCtx(tool: string, argv: string[], signal: AbortSignal | undefined) {
+	const child = Bun.spawn(["ctx", "--json", ...argv], {
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		signal,
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).arrayBuffer(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	const bytes = stdout.byteLength;
+	const reply = (text: string, isError: boolean, tooLong = false) => ({
+		content: [{ type: "text" as const, text }],
+		details: tooLong ? { exitCode, bytes, tooLong } : { exitCode, bytes },
+		isError,
+	});
+	if (bytes > READ_LIMIT_BYTES) {
+		return reply(
+			`answer too long: ${bytes} bytes, over the ${READ_LIMIT_BYTES}-byte limit of ${tool}; nothing of it was returned. ${askInstead(tool, argv)}`,
+			true,
+			true,
+		);
+	}
+	if (bytes === 0) {
+		const subcommand = argv[0] === "record" ? "record show" : argv[0];
+		return reply(stderr.trim() || `ctx ${subcommand} exited ${exitCode}`, true);
+	}
+	const text = new TextDecoder().decode(stdout);
+	return reply(text.endsWith("\n") ? text.slice(0, -1) : text, exitCode !== 0);
+}
 
 async function ctx(
 	args: string[],
@@ -54,7 +129,7 @@ export default function (pi: ExtensionAPI) {
 			"the server checks together and commits in one commit or not at all. A new record goes in the " +
 			"same call as the parent or index page that links it, and new records that link each other go " +
 			"in one call. " +
-			"Each names the sha256 `ctx record show <path> --json` gave for the text it read, or `absent` " +
+			"Each names the data.sha256 that ctx_record_show returned for the text it read, or `absent` " +
 			"for a new path. A refused write fails with its findings and changes nothing, for every record " +
 			"it holds; one that fails with stale_record changed since it was read: read it again and write " +
 			"it again. The JSON answer reports whether each record's content changed.",
@@ -68,7 +143,7 @@ export default function (pi: ExtensionAPI) {
 							.string()
 							.regex(/^([0-9a-f]{64}|absent)$/)
 							.describe(
-								"data.sha256 of `ctx record show <path> --json` for the text this write starts from, " +
+								"data.sha256 that ctx_record_show returned for the text this write starts from, " +
 									"or absent for a path that holds no record",
 							),
 					}),
@@ -103,5 +178,145 @@ export default function (pi: ExtensionAPI) {
 		approval: "write",
 		loadMode: "essential",
 		execute: (_id, params, signal) => ctx(["record", "rm", "--", params.path], undefined, signal),
+	});
+	const whole =
+		" It returns ctx's JSON answer whole. An answer over 262144 bytes is refused: the tool returns " +
+		"none of it and says what to ask instead.";
+	pi.registerTool({
+		name: "ctx_rules",
+		label: "Rules",
+		description:
+			"Read the tree's rules page and schemas: `ctx --json rules`. data.text is the page, data.schemas " +
+			"the schemas, and data.ingest_notes the path of the ingest notes, when the tree has them." +
+			whole,
+		parameters: z.object({}),
+		approval: "read",
+		loadMode: "essential",
+		execute: (_id, _params, signal) => readCtx("ctx_rules", ["rules"], signal),
+	});
+	pi.registerTool({
+		name: "ctx_record_show",
+		label: "Record show",
+		description:
+			"Read one record: `ctx --json record show -- <path>`. data.text is the record and data.sha256 " +
+			"its hash, which a write of it names as expect_sha256." +
+			whole,
+		parameters: z.object({
+			path: z.string().describe("Tree-relative path of the record, such as decisions/renewal.md"),
+		}),
+		approval: "read",
+		loadMode: "essential",
+		execute: (_id, params, signal) =>
+			readCtx("ctx_record_show", ["record", "show", "--", params.path], signal),
+	});
+	pi.registerTool({
+		name: "ctx_resolve",
+		label: "Resolve",
+		description:
+			"Read the messages that pointers name: `ctx --json resolve [--thread] [--newest <n>] -- " +
+			"<pointer>…`. With thread, each pointer's whole thread; with newest too, only its newest " +
+			"messages, and omitted_messages counts the rest." +
+			whole,
+		parameters: z.object({
+			pointers: z.array(z.string()).min(1).max(50).describe("The pointers to read, such as echo:C0EXAMPLE01/1"),
+			thread: z.boolean().optional().describe("Read each pointer's whole thread"),
+			newest: z
+				.number()
+				.int()
+				.min(1)
+				.max(1000)
+				.optional()
+				.describe("With thread: read only this many of the newest messages of each thread"),
+		}),
+		approval: "read",
+		loadMode: "essential",
+		execute: (_id, params, signal) => {
+			if (params.newest !== undefined && params.thread !== true) throw new Error("newest needs thread");
+			const argv = [
+				"resolve",
+				...(params.thread ? ["--thread"] : []),
+				...(params.newest !== undefined ? ["--newest", String(params.newest)] : []),
+				"--",
+				...params.pointers,
+			];
+			return readCtx("ctx_resolve", argv, signal);
+		},
+	});
+	pi.registerTool({
+		name: "ctx_open",
+		label: "Open",
+		description:
+			"List the open decisions, commitments and questions: `ctx --json open [--owner=<name>]… " +
+			"[--waiting-on=<name>]… [--overdue]`." +
+			whole,
+		parameters: z.object({
+			owner: z.array(z.string()).optional().describe("Keep the items one of these people owns"),
+			waiting_on: z.array(z.string()).optional().describe("Keep the items that wait on one of these people"),
+			overdue: z.boolean().optional().describe("Keep the items whose revisit_by or due date has passed"),
+		}),
+		approval: "read",
+		loadMode: "essential",
+		execute: (_id, params, signal) => {
+			const owners = params.owner ?? [];
+			const waiting = params.waiting_on ?? [];
+			// ctx splits each name at commas, so a name that holds one would become two filters.
+			if ([...owners, ...waiting].some((name) => name.includes(","))) {
+				throw new Error("a name with a comma cannot be passed");
+			}
+			const argv = [
+				"open",
+				...owners.map((name) => `--owner=${name}`),
+				...waiting.map((name) => `--waiting-on=${name}`),
+				...(params.overdue ? ["--overdue"] : []),
+			];
+			return readCtx("ctx_open", argv, signal);
+		},
+	});
+	pi.registerTool({
+		name: "ctx_pending",
+		label: "Pending",
+		description: "List the windows that wait for ingest, oldest first: `ctx --json pending [--limit <n>]`." + whole,
+		parameters: z.object({
+			limit: z.number().int().min(1).optional().describe("List at most this many windows"),
+		}),
+		approval: "read",
+		loadMode: "essential",
+		execute: (_id, params, signal) =>
+			readCtx("ctx_pending", ["pending", ...(params.limit !== undefined ? ["--limit", String(params.limit)] : [])], signal),
+	});
+	pi.registerTool({
+		name: "ctx_search",
+		label: "Search",
+		description:
+			"Search the tree: `ctx --json search [--limit <n>] [--verbatim] -- <query>`. limit 0 lists every hit." +
+			whole,
+		parameters: z.object({
+			query: z.string().describe("The words to search for, as one string"),
+			limit: z.number().int().min(0).optional().describe("List at most this many hits; 0 lists every hit"),
+			verbatim: z.boolean().optional().describe("Keep only direct-source records"),
+		}),
+		approval: "read",
+		loadMode: "essential",
+		execute: (_id, params, signal) => {
+			const argv = [
+				"search",
+				...(params.limit !== undefined ? ["--limit", String(params.limit)] : []),
+				...(params.verbatim ? ["--verbatim"] : []),
+				"--",
+				params.query,
+			];
+			return readCtx("ctx_search", argv, signal);
+		},
+	});
+	pi.registerTool({
+		name: "ctx_dossier",
+		label: "Dossier",
+		description: "Find the records that mention an entity: `ctx --json dossier -- <entity>`." + whole,
+		parameters: z.object({
+			entity: z.string().describe("The person, project or other entity to look for"),
+		}),
+		approval: "read",
+		loadMode: "essential",
+		execute: (_id, params, signal) => readCtx("ctx_dossier", ["dossier", "--", params.entity], signal),
 	});
 }

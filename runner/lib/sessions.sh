@@ -112,9 +112,11 @@ error_class_def() {
 #   - A tool call, when it ends: "type":"tool_call", the tool, the ctx subcommand and the record
 #     paths it names, how it ended ("result": ok, refused with the kinds of the findings that
 #     refused it, stale for a write the record guard refused because a record changed since it
-#     was read, exit-<code>, timeout, denied, error, or unfinished for a call still open when the
-#     stream ends) and how long it took. A stale write changed nothing and the session writes
-#     it again, so it is no failure: its line is INFO, as an ok call's is.
+#     was read, too-long with its "bytes" for an answer a read tool refused as longer than it
+#     returns, exit-<code>, timeout, denied, error, or unfinished for a call still open when the
+#     stream ends), "truncated": true when omp cut its result and said so in one of its own notice
+#     lines, and how long it took. A stale write changed nothing and the session writes it again,
+#     so it is no failure: its line is INFO, as an ok call's is.
 #   - A model turn, when the model's message ends: "type":"message_end", as omp names the event, so
 #     a log query or alert that read omp's own events still matches, with the stop reason, the
 #     error's status and id, the error's class for a turn that ended in an error other than a
@@ -122,15 +124,15 @@ error_class_def() {
 #     among them), the number of tool calls it asked for and its token use.
 # No line holds a record's text, a quote, a search query, an error's or a refusal's prose, or
 # anything a message or a tool's output said. Only fields of a fixed shape are copied: a record path
-# where a command takes one (the record tools' paths, and the arguments of `ctx record show` and
-# `ctx cite verify` when the whole command is that one simple command of plain words; anything
-# more, an operator, a comment, a heredoc or a quoted piece of a word, withholds them all) and only
-# in a record path's shape (contract.jq's record_path, the shape the ledger keeps), a read's path
-# only under CTX_DATA_DIR or skill://, a refused write by the kinds of its findings in the server's
-# own vocabulary (a finding's detail can quote the record; an unknown kind reads "other"), names
-# and numbers. A line lists at most 50 paths and 50 kinds, counting the rest, so it stays under
-# about 17 KB, far under the about 100 KB at which Cloud Logging stops reading a line as JSON. An
-# event the program cannot read is passed over.
+# where a command takes one (the record tools' paths, ctx_record_show's, and the arguments of
+# `ctx record show` and `ctx cite verify` when the whole command is that one simple command of plain
+# words; anything more, an operator, a comment, a heredoc or a quoted piece of a word, withholds
+# them all) and only in a record path's shape (contract.jq's record_path, the shape the ledger
+# keeps), a read's path only under CTX_DATA_DIR or skill://, a refused write by the kinds of its
+# findings in the server's own vocabulary (a finding's detail can quote the record; an unknown kind
+# reads "other"), names, numbers and the boolean of a cut result. A line lists at most 50 paths and
+# 50 kinds, counting the rest, so it stays under about 17 KB, far under the about 100 KB at which
+# Cloud Logging stops reading a line as JSON. An event the program cannot read is passed over.
 summarize_events() {
 	jq -nRc --unbuffered -L "$runner_lib" --arg session "${1-${CTX_SESSION-}}" --arg data "${CTX_DATA_DIR-}" \
 		'include "contract"; '"$(error_class_def)"'
@@ -168,6 +170,9 @@ summarize_events() {
 			if $tool == "bash" then shell_call
 			elif $tool == "ctx_record_put" then {command: "record put"} + ([.records[]? | .path? | shown] | listed("paths"; 50))
 			elif $tool == "ctx_record_rm" then {command: "record rm", paths: [.path? | shown]}
+			elif $tool == "ctx_record_show" then {command: "record show", paths: [.path? | shown]}
+			elif $tool | IN("ctx_rules", "ctx_resolve", "ctx_open", "ctx_pending", "ctx_search", "ctx_dossier") then
+				{command: ($tool | ltrimstr("ctx_"))}
 			elif $tool == "read" or $tool == "grep" or $tool == "glob" then {path: (.path? | read_path)}
 			else {} end;
 		def known_kinds: ["quote", "unchecked", "not-a-record", "credential", "gap", "ambiguous", "schema",
@@ -193,8 +198,16 @@ summarize_events() {
 			| ($text | startswith("stale_record: "))
 				or any($text | envelope | .error | objects | .message | strings; startswith("stale_record: "));
 		def envelope_findings: [envelope | .data | objects | .findings | arrays | .[] | objects];
+		# omp marks a result it cut with a line of its own, "[…]", that says lines were truncated to
+		# a column, that a middle was elided, or where to read the full output
+		# (packages/tui/src/tools/output-meta.ts at the pinned release).
+		def cut: [.result.content[]? | select(.type? == "text") | .text | strings] | join("\n") | split("\n")
+			| any(.[]; startswith("[") and endswith("]")
+				and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")));
 		def outcome:
 			if .isError != true then {result: "ok"}
+			elif .result.details.tooLong? == true then
+				{result: "too-long", bytes: (.result.details.bytes | if type == "number" then . else null end)}
 			else
 				([.result.content[]? | select(.type? == "text") | .text | strings] | join("\n")) as $text
 				| (.toolName == "ctx_record_put" or .toolName == "ctx_record_rm") as $record_tool
@@ -251,7 +264,7 @@ summarize_events() {
 				elif $event.type == "tool_execution_end" then
 					($event.toolCallId | tostring) as $id
 					| (.calls[$id] // {tool: $event.toolName, facts: {}, started: null}) as $call
-					| .lines = [tool_line($call; $event | outcome; $time)]
+					| .lines = [tool_line($call; ($event | outcome) + (if $event | cut then {truncated: true} else {} end); $time)]
 					| del(.calls[$id])
 				elif $event.type == "message_end" and $event.message.role? == "assistant" then
 					.lines = [turn_line($event.message)]
@@ -267,8 +280,10 @@ summarize_events() {
 # runs) is the session's user's, and omp's approval rules cannot keep a write tool to a directory
 # (tools/approval.ts:366-408 at the pinned release), so the session gets no write tool at all.
 # --trusted-extension loads runner/ctx-record.ts from root's CTX_RUNNER_ROOT, and no other
-# extension: its two tools hand records to `ctx record put` on standard input, or a path to
-# `ctx record rm`, with no shell, and they are the cycle's only writes.
+# extension: its two record tools hand records to `ctx record put` on standard input, or a path to
+# `ctx record rm`, with no shell, and they are the cycle's only writes; its seven read tools run
+# one `ctx --json` read each, with no shell, and return the answer whole or refuse it as too long,
+# where bash would keep 50 KB of it.
 # --no-lsp: without it, the first write or edit that checks a file reads a language-server
 # config (lsp.json, .omp/lsp.yml, …) from the session's directory and its home, files the session
 # can write, and starts the program it names, outside every approval rule (lsp/writethrough.ts:435,
@@ -326,7 +341,7 @@ $start_dir"
 		--no-title \
 		--approval-mode write \
 		--config "$runner_root/policy.yml" \
-		--tools bash,read,grep,glob,todo,ctx_record_put,ctx_record_rm \
+		--tools bash,read,grep,glob,todo,ctx_record_put,ctx_record_rm,ctx_rules,ctx_record_show,ctx_resolve,ctx_open,ctx_pending,ctx_search,ctx_dossier \
 		--trusted-extension "$runner_root/ctx-record.ts" \
 		--no-lsp \
 		--model "$CTX_MODEL" \

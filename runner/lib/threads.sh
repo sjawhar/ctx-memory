@@ -499,7 +499,7 @@ cross_complete_line() {
 # reasons it names are contract.jq's decline_reasons, the ones the runner keeps.
 cross_prompt() {
 	decline_reasons="$(jq -nr -L "$runner_lib" 'include "contract"; decline_reasons | (.[:-1] | join(", ")) + " or " + last')"
-	prompt="Run ctx rules --json and read its ingest_notes record when set; both bind this procedure \
+	prompt="Read ctx_rules, and its ingest_notes record with ctx_record_show when set; both bind this procedure \
 and neither may be written. Read skill://ctx-memory-ingest/references/cross-thread.md and apply \
 the notes in $1 one record at a time. Write a cycle_log entry only when the round file names one \
 and a record actually changed in this round. Read per-path changed flags in the round file's \

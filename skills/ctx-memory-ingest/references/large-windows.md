@@ -1,6 +1,6 @@
 # More than one answer holds
 
-Read this when `ctx pending --json` answers with `later_windows` above zero, or lists a window
+Read this when `ctx_pending` answers with `later_windows` above zero, or lists a window
 with a `page`.
 
 When `later_windows` is above zero, more windows wait than the answer lists; handle the ones it
@@ -19,7 +19,7 @@ page: the window's `page.worked` oldest messages are done already, this page end
    procedure. Do not read the next page in this cycle.
 
 Once the session has ended, the runner records the page when each of its messages has a
-disposition, and the next cycle's `ctx pending` lists the next page; after the window's last
+disposition, and the next cycle's `ctx_pending` lists the next page; after the window's last
 page (`page.last` is true) it moves the marker past the window instead. A page one of whose
 messages has no disposition is not recorded, and the next cycle reads that page again and no
 page before it; the records already written for it are updated, not minted twice.
