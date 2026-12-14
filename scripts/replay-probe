@@ -1,13 +1,104 @@
 #!/bin/sh
 set -eu
+started="$(date +%s)"
+observed=0.000000 events=0 stopped=no ended='' private='' image='' container=''
+run_pid='' tee_pid='' parser_pid='' monitor_pid='' stop_requested=''
+# Whether process $1 still runs; an ended child the shell has not yet waited for is a zombie.
+running() {
+    [ -e "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
+}
+# shellcheck disable=SC2329
+kill_if_child() {
+    case " $(cat "/proc/$1/task/$1/children" 2>/dev/null || :) " in
+    *" $2 "*) kill -KILL "$2" 2>/dev/null || : ;;
+    esac
+}
+# shellcheck disable=SC2329
+finish() {
+    exit_status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    # TERM is ignored from here on, and uutils timeout (Ubuntu 26.04's) leaves it ignored in the
+    # command it runs, so each bounded call below sends KILL a second after its TERM.
+    [ -z "$container" ] || timeout -k 1 5 docker rm -f "$container" >/dev/null 2>&1 || :
+    if [ -n "$stop_requested" ] && [ -n "$run_pid$tee_pid$parser_pid$monitor_pid" ]; then
+        owner_pid=$$
+        if mkfifo "$private/watchdog-ready"; then
+            (
+                timer=''
+                cancel=''
+                trap 'cancel=yes' TERM
+                sleep 5 &
+                timer=$!
+                trap 'kill -KILL "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0' TERM
+                [ -z "$cancel" ] || { kill -KILL "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0; }
+                printf 'ready\n' >"$private/watchdog-ready"
+                wait "$timer" || exit 0
+                # A client ended here did not finish, so finish() reports its cost as unknown.
+                : >"$private/watchdog-killed"
+                for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
+                    [ -z "$pid" ] || kill_if_child "$owner_pid" "$pid"
+                done
+            ) &
+            watchdog_pid=$!
+            # shellcheck disable=SC2016
+            if ! timeout -k 1 5 sh -c 'read -r ready <"$1" && [ "$ready" = ready ]' sh "$private/watchdog-ready"; then
+                kill -KILL "$watchdog_pid" 2>/dev/null || :
+                wait "$watchdog_pid" 2>/dev/null || :
+                watchdog_pid=''
+            fi
+        fi
+        if [ -z "${watchdog_pid:-}" ]; then
+            : >"$private/watchdog-killed"
+            for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
+                [ -z "$pid" ] || kill_if_child "$owner_pid" "$pid"
+            done
+        fi
+    fi
+    for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
+        [ -z "$pid" ] || wait "$pid" 2>/dev/null || :
+    done
+    if [ -n "${watchdog_pid:-}" ]; then
+        kill "$watchdog_pid" 2>/dev/null || :
+        wait "$watchdog_pid" 2>/dev/null || :
+    fi
+    if [ -n "$container" ] && ! timeout -k 1 5 docker rm -f "$container" >/dev/null 2>&1; then
+        printf 'replay-probe: container %s may remain; remove it with docker rm -f %s\n' \
+            "$container" "$container" >&2
+    fi
+    if [ -n "$private" ] && [ -f "$private/result" ]; then
+        read -r observed events stopped ended <"$private/result" || :
+        [ -n "$observed" ] || observed=unknown
+        [ -n "$events" ] || events=unknown
+        [ -n "$stopped" ] || stopped=unknown
+    fi
+    if [ -n "$monitor_pid" ] && { [ "$ended" != end ] || [ -e "$private/watchdog-killed" ]; }; then
+        read_cost=unknown
+        [ "$observed" = unknown ] || read_cost="\$$observed"
+        printf 'replay-probe: monitor: incomplete: it read %s in %s events before it was stopped\n' \
+            "$read_cost" "$events" >&2
+        observed=unknown events=unknown
+    fi
+    elapsed=$(($(date +%s) - started))
+    printf 'replay-probe: monitor: elapsed_seconds=%s observed_cost=%s message_end_events=%s stopped=%s\n' \
+        "$elapsed" "$observed" "$events" "$stopped" >&2
+    if [ -n "$image" ] && ! timeout -k 1 5 docker image rm -f "$image" >/dev/null 2>&1; then
+        printf 'replay-probe: image %s may remain; remove it with docker image rm %s\n' "$image" "$image" >&2
+    fi
+    [ -z "$private" ] || rm -rf "$private"
+    exit "$exit_status"
+}
+trap finish EXIT
+trap 'stop_requested=yes; exit 1' HUP INT TERM
 
 usage() {
-    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>]' >&2
+    echo 'usage: replay-probe --skills <dir> --out <dir> [--base-image <ref>] [--runner <dir>] [--ctx <file>] [--max-cost <usd>]' >&2
     echo '       replay-probe --claims-control --out <dir> [--skills <dir>] [--base-image <ref>]' >&2
     exit 2
 }
-skills='' out='' runner='' claims_control=''
-base='ghcr.io/sjawhar/ctx-memory/agent@sha256:cb7dd93f1ff406b46b6d37a7b428210ad73a7e0f114baa37599f8d14ddeeb66d'
+skills='' out='' runner='' claims_control='' ctx='' ctx_set=''
+max_cost=60
+base='ghcr.io/sjawhar/ctx-memory/agent@sha256:7d1bce4918d765626787dcece575cc48d1005e6df776789951ce593b54c5377d'
 while [ "$#" -gt 0 ]; do
     # --claims-control runs the claims reading's controls (probes/replay/claims-control.sh) in the
     # probe's image instead of the trial.
@@ -22,16 +113,68 @@ while [ "$#" -gt 0 ]; do
     --out) out="$2" ;;
     --base-image) base="$2" ;;
     --runner) runner="$2" ;;
+    --ctx) ctx="$2"; ctx_set=1 ;;
+    --max-cost) max_cost="$2" ;;
     *) usage ;;
     esac
     shift 2
 done
+if ! printf '%s\n' "$max_cost" | LC_ALL=C awk '/^([0-9]+([.][0-9]*)?|[.][0-9]+)$/ && $0+0>0 {ok=1} END {exit !(ok && NR == 1)}'; then
+    printf "replay-probe: --max-cost must be a positive number of dollars: '%s'\n" "$max_cost" >&2
+    exit 2
+fi
+# Whether awk, with the options given, acts on a line of a pipe before the pipe ends, as the
+# monitor must for each cost line. mawk reads a pipe in blocks unless it runs with -Winteractive.
+reads_by_line() {
+    { i=0; while [ "$i" -lt 100 ]; do printf 'line\n' || exit 0; sleep 0.1; i=$((i + 1)); done; } 2>/dev/null |
+        timeout -k 1 5 awk "$@" '{ print "seen"; exit }' 2>/dev/null | grep -q seen
+}
+awk_line_option=''
+if ! reads_by_line; then
+    awk_line_option=-Winteractive
+    if ! reads_by_line "$awk_line_option"; then
+        echo 'replay-probe: awk does not act on each line of a pipe, so the cost monitor cannot stop the container in time' >&2
+        exit 2
+    fi
+fi
+if [ -n "$ctx_set" ]; then
+    if [ ! -f "$ctx" ] || ! readelf -h "$ctx" >/dev/null 2>&1 ||
+        ! dynamic="$(readelf -d "$ctx" 2>/dev/null)" || printf '%s\n' "$dynamic" | grep -q NEEDED; then
+        echo 'replay-probe: --ctx must be a static Linux binary' >&2
+        exit 2
+    fi
+    ctx="$(realpath "$ctx")"
+    printf 'replay-probe: ctx %s\n' "$(sha256sum "$ctx" | cut -d ' ' -f 1)"
+else
+    echo 'replay-probe: released ctx'
+fi
+export CTX_MODEL="${CTX_MODEL:-anthropic/claude-opus-5}"
+printf 'replay-probe: model %s\n' "$CTX_MODEL"
 repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 # The claims control reads no skill, but the image is built with one; the repository's serves.
 [ -z "$claims_control" ] || [ -n "$skills" ] || skills="$repo/skills"
 [ -n "$skills" ] && [ -d "$skills" ] && [ -n "$out" ] && [ -n "$base" ] || usage
 [ -n "${CTX_MODEL_BASE_URL:-}" ] || { echo 'replay-probe: CTX_MODEL_BASE_URL is required' >&2; exit 2; }
 [ -n "${ANTHROPIC_API_KEY:-}" ] || { echo 'replay-probe: ANTHROPIC_API_KEY is required' >&2; exit 2; }
+lock="${CTX_REPLAY_PROBE_LOCK:-/tmp/ctx-replay-probe.lock}"
+[ -e "$lock" ] || (umask 0 && : >>"$lock") 2>/dev/null || :
+if [ ! -r "$lock" ]; then
+    printf 'replay-probe: cannot open the lock file %s\n' "$lock" >&2
+    exit 2
+fi
+exec 9<"$lock"
+if ! flock -n 9; then
+    printf 'replay-probe: another replay probe holds %s\n' "$lock" >&2
+    exit 2
+fi
+if ! listeners="$(ss -H -ltn 'sport = :8181')"; then
+    echo 'replay-probe: cannot inspect port 8181' >&2
+    exit 2
+fi
+if [ -n "$listeners" ]; then
+    echo 'replay-probe: port 8181 is already bound' >&2
+    exit 2
+fi
 skills="$(realpath "$skills")"
 if [ -n "$runner" ]; then
     [ -d "$runner" ] || usage
@@ -53,27 +196,112 @@ if [ "$entries" != "." ]; then
     echo 'replay-probe: --out must be empty' >&2
     exit 2
 fi
-export CTX_MODEL="${CTX_MODEL:-anthropic/claude-opus-5}"
 private="$(mktemp -d)"
 suffix="${private##*/}"
 image="ctx-replay-probe:$suffix"
 container="ctx-replay-probe-$suffix"
-cleanup() {
-    docker rm -f "$container" >/dev/null 2>&1 || :
-    docker image rm "$image" >/dev/null 2>&1 || :
-    rm -rf "$private"
-}
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
-docker build --build-arg "BASE=$base" --target "$target" --build-context "runner=$runner" \
-    --build-context "trial=$repo/runner" --build-context "skills=$skills" -t "$image" "$repo/probes/replay"
+if [ -n "$ctx_set" ]; then
+    mkdir "$private/ctx"
+    cp "$ctx" "$private/ctx/ctx"
+    docker build --build-arg "BASE=$base" --build-arg "RUNNER_STAGE=$target" --target with-ctx \
+        --build-context "runner=$runner" --build-context "trial=$repo/runner" \
+        --build-context "skills=$skills" --build-context "ctx=$private/ctx" -t "$image" "$repo/probes/replay"
+else
+    docker build --build-arg "BASE=$base" --target "$target" --build-context "runner=$runner" \
+        --build-context "trial=$repo/runner" --build-context "skills=$skills" -t "$image" "$repo/probes/replay"
+fi
 printf 'replay-probe: container %s\n' "$container"
 if [ -n "$claims_control" ]; then
     set -- /probe/claims-control.sh /out
 else
     set -- /probe/run.sh
 fi
-docker run --rm --init --name "$container" --user 0 --network host \
+# The container is made before any client attaches to it, so an interrupt that comes now finds
+# it, and the removal in finish() reaches it. The client runs in a session of its own: a Ctrl-C
+# to the terminal's process group then reaches only this shell, which waits for the client, and
+# so for the container it makes, up to 15 minutes (a loaded daemon has taken over 500 s; the
+# tests shorten the bound with CTX_REPLAY_PROBE_CREATE_WAIT), and names the container when it
+# cannot remove it.
+trap 'stop_requested=yes' HUP INT TERM
+setsid -w docker create --rm --init --name "$container" --user 0 --network host \
     -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
     -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
-    "$image" "$@"
+    "$image" "$@" >/dev/null &
+create_pid=$!
+# A Ctrl-C ends the sleep too, which `|| :` keeps from ending the script under `set -e`.
+while [ -z "$stop_requested" ] && running "$create_pid"; do sleep 0.2 || :; done
+if [ -n "$stop_requested" ]; then
+    if running "$create_pid"; then
+        printf 'replay-probe: waiting for docker create to finish so container %s can be removed\n' \
+            "$container" >&2
+        waited=0
+        while running "$create_pid" && [ "$waited" -lt "${CTX_REPLAY_PROBE_CREATE_WAIT:-900}" ]; do
+            sleep 1 || :
+            waited=$((waited + 1))
+        done
+        if running "$create_pid"; then
+            printf 'replay-probe: container %s may remain: docker create is still running, and the daemon makes the container even when its client is killed; once docker container inspect %s finds it, remove it with docker rm -f %s\n' \
+                "$container" "$container" "$container" >&2
+        fi
+    fi
+    exit 1
+fi
+wait "$create_pid" || exit $?
+mkfifo "$private/output" "$private/monitor" "$private/costs"
+jq --unbuffered -Rnr 'inputs | (fromjson? // null) | select(.type? == "message_end")
+    | if (.cost | type) == "number" and .cost >= 0 then .cost else "unknown" end' \
+    <"$private/monitor" >"$private/costs" &
+parser_pid=$!
+awk ${awk_line_option:+"$awk_line_option"} -v limit="$max_cost" -v container="$container" -v result="$private/result" '
+    function save(suffix) {
+        observed = unknown ? "unknown" : sprintf("%.6f", sum)
+        printf "%s %d %s%s\n", observed, count, state, suffix > result
+        close(result)
+    }
+    function remove() {
+        if (system("timeout -k 1 5 docker rm -f " container " >/dev/null 2>&1") != 0) return 0
+        removed = 1
+        printf "replay-probe: monitor: removed container %s\n", container > "/dev/stderr"
+        return 1
+    }
+    BEGIN { state = "no" }
+    { if ($1 == "unknown") unknown++; else sum += $1
+      count++
+      if (state == "failed" && !removed) remove()
+      if (state == "no" && (unknown || sum + 0 > limit + 0)) {
+          state = unknown ? "unknown-cost" : "yes"
+          save("")
+          if (unknown)
+              printf "replay-probe: monitor: stopping: a turn has no numeric cost, so the cost cap cannot count it\n" > "/dev/stderr"
+          else
+              printf "replay-probe: monitor: stopping: observed model cost exceeded $%s; observed cost $%.6f\n", limit, sum > "/dev/stderr"
+          code = system("docker stop " container " >/dev/null 2>&1")
+          if (code != 0) {
+              printf "replay-probe: monitor: docker stop exited %d; removing the container\n", code > "/dev/stderr"
+              state = "failed"
+              if (!remove())
+                  printf "replay-probe: container %s may remain; remove it with docker rm -f %s\n", container, container > "/dev/stderr"
+          }
+      }
+      save("")
+    }
+    END { save(" end") }
+' <"$private/costs" &
+monitor_pid=$!
+docker start -a "$container" >"$private/output" &
+run_pid=$!
+tee "$private/monitor" <"$private/output" &
+tee_pid=$!
+trap 'stop_requested=yes; exit 1' HUP INT TERM
+[ -z "$stop_requested" ] || exit 1
+status=0
+wait "$tee_pid" || status=$?
+wait "$run_pid" || status=$?
+wait "$parser_pid" || { [ "$status" -ne 0 ] || status=1; }
+wait "$monitor_pid" || { [ "$status" -ne 0 ] || status=1; }
+if [ -f "$private/result" ]; then
+    read -r observed events stopped ended <"$private/result"
+fi
+[ "$ended" = end ] || [ "$status" -ne 0 ] || status=1
+case "$stopped" in yes | unknown-cost | failed) exit 3 ;; esac
+exit "$status"

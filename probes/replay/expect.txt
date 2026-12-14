@@ -4,3 +4,8 @@ meetings/2026-11-06-walkthrough.md	unconfirmed	-	settled
 metrics/daily-spend-2026-11-11.md	superseded	echo:C0EXAMPLE03/600	settled
 metrics/daily-spend-2026-11-12.md	current	-	unchanged
 decisions/use-one-region.md	decided	-	unchanged
+# regression
+commitments/bundles-built-by-2026-11-04.md	completed	echo:C0EXAMPLE00/1100	settled
+# regression
+questions/which-machine-decides-the-model.md	answered	echo:C0EXAMPLE00/1201	settled
+decisions/keep-the-grader-pinned.md	decided	-	unchanged

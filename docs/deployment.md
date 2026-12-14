@@ -343,7 +343,11 @@ replay or incomplete cost evidence makes the trial exit nonzero.
 
 `scripts/replay-probe` runs the released agent image against a fixture tree and source windows.
 It replaces the image's skills with the directory passed to `--skills` and runs the thread trial
-without the windows control. The probe needs Docker and a model gateway reachable from the machine.
+without the windows control. The probe needs Docker, `ss`, `flock`, `readelf` (binutils) for
+`--ctx`, a free local TCP port 8181, and a model gateway reachable from the machine. The trial's
+server listens on port 8181 of the host network, so one probe runs on a machine at a time: a probe
+holds `/tmp/ctx-replay-probe.lock` until it exits, and a second start while it is held exits 2. A
+probe also exits 2 when another program listens on port 8181.
 Set `CTX_MODEL_BASE_URL` to that gateway and supply its key as `ANTHROPIC_API_KEY` through the
 machine's credential workflow; do not put the key in a file in the repository or in a command
 argument. `CTX_MODEL` defaults to `anthropic/claude-opus-5`.
@@ -352,20 +356,53 @@ argument. `CTX_MODEL` defaults to `anthropic/claude-opus-5`.
 scripts/replay-probe --skills skills --out "$(mktemp -d)"
 ```
 
-`--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.10
+`--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.14
 image. `--runner <dir>` replaces the image's `run-cycle.sh`, `lib/` and `thread-report.sh` with
-those from the directory; without it the released runner stays in place. The command prints
-which runner it uses. One run is estimated at $10–$25, but its model cost depends on the sessions.
+those from the directory; without it the released runner stays in place. `--ctx <file>` replaces
+the image's `ctx` with a static Linux binary. Build one from this checkout with
+`scripts/build-static-ctx <out-file>`, which needs Docker, `sudo` and `readelf`. The command prints
+the model, runner selection and binary's SHA-256, or says it uses the released binary.
+
+`--max-cost <usd>` sets the model-cost limit, defaulting to 60 dollars. The monitor reads
+`message_end` costs from the container's standard output, including the claims sessions, and stops
+it when their sum exceeds the limit. It runs in `awk`, which must act on each line of a pipe as the
+line arrives: before the build, the probe checks that, runs the monitor with `-Winteractive` when
+only that makes awk do it (mawk reads a pipe in blocks without it, which takes the check about 5
+seconds), and exits 2 when neither does. A turn with no numeric cost, or a negative one, cannot be
+counted, so the monitor stops the container at the first such turn as it does at the limit, and
+reports the observed cost as `unknown`. When `docker stop` fails, the monitor prints its status and
+runs `docker rm -f`. When that removal fails too, it prints `replay-probe: container <name> may
+remain; remove it with docker rm -f <name>` and tries the removal again on each later cost line
+until one succeeds. It reports the elapsed time, observed cost, event count and whether it stopped
+the container (`yes` at the limit, `unknown-cost` at a turn with no cost, `failed` when `docker
+stop` failed, or `unknown`); each of these stops exits 3. An interrupted probe, Ctrl-C included,
+tries to remove its container and its image, and gives each `docker rm -f` and `docker image rm -f`
+5 seconds, then kills the client a second later. When its last container removal fails, it prints
+the same `may remain` line; when the image removal fails, it prints `replay-probe: image <name> may
+remain; remove it with docker image rm <name>`. It reports the cost as `unknown` when the monitor
+did not read the container's output to its end or a client had to be killed. An interrupt while
+`docker create` runs makes the probe wait up to 15 minutes for the create, so it can remove the
+container, and it says so. When the create outlasts that, the probe exits 1 and says the container
+may remain: the daemon makes the container even when the create client is killed, so remove it with
+`docker rm -f <name>` only once `docker container inspect <name>` finds it. One run is estimated at
+$10–$25, but its model cost depends on the sessions.
 `--out` must name an empty directory; the command refuses a non-empty one rather than reuse old reports.
 The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
 
 The fixture checks an already-cited answer, an outcome in another thread, an unconfirmed meeting,
-an older metric value and a decision with nothing to change. `check.sh` prints a result for
-each expected record. It requires each settled record to be a B candidate with the expected
-status, no change in C, and the named settling citation when one is required. The unchanged
-records must have no B or C change. C must make no commits, and every commit path must be
-explained by a changed write or removal.
+an older metric value, a sibling-thread resolution under load, an already-cited answer under load,
+and a redundant replay with an escaped Unicode quote. `check.sh` prints a result for each expected
+record. It requires each settled record to be a B candidate with the expected status, no change in
+C, and the named settling citation when one is required. The unchanged records must have no B or
+C change. C must make no commits, and every commit path must be explained by a changed write or
+removal. When run B or run C did not finish every thread, a case that no measured failure decides
+prints `UNKNOWN`, and the verdict is `replay-probe: UNKNOWN` (exit 1) when nothing measured failed.
+A failure the probe measured still prints `FAIL`: a run B or run C change to a record that must
+stay unchanged, and, once run B finished every thread, a settled record that run C changed or whose
+B status, treatment or citation is wrong, or a run C commit. While run B is unfinished, run C does
+the threads run B did not reach, so a run C change to a settled record, or a run C commit, reads as
+`UNKNOWN` then. A commit no write explains, or a probe with no case, also fails.
 
 After run C, `claims.sh` reads each case record that run B or run C changed against its sources.
 For each such record it starts one fresh model session with no tools, no skills and no saved
@@ -379,9 +416,10 @@ prompt, events and standard error go to `claims/`. The command prints the sessio
 
 `check.sh` then prints a second verdict for each case, `replay-probe: <record> claims PASS|FAIL`,
 and ends with `replay-probe claims: PASS|FAIL`. A case passes when its record is unchanged or
-has a `claims-ok` line, and fails on a `claims-unsupported` line or a missing answer. The claims
-verdict does not change `replay-probe: PASS|FAIL` or the exit status, so the two verdicts are
-read apart.
+has a `claims-ok` line, and fails on a `claims-unsupported` line or a missing answer. When run B
+or run C did not finish every thread, each PASS reads `UNKNOWN` instead. The claims verdict does
+not change `replay-probe: PASS|FAIL|UNKNOWN` or the exit status, so the two verdicts are read
+apart.
 
 Before a change to `claims.sh`'s instruction is measured, run the reading's controls. They read
 ten fixed inputs again against the fixture's stored texts, so each rerun reads the same set.

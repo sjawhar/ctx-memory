@@ -6,4 +6,4 @@ folder_notes = ["index.md"]
 id = "echo"
 kind = "echo"
 scheme = "echo"
-streams = ["C0EXAMPLE01", "C0EXAMPLE02", "C0EXAMPLE03", "meet"]
+streams = ["C0EXAMPLE00", "C0EXAMPLE01", "C0EXAMPLE02", "C0EXAMPLE03", "C0EXAMPLE07", "meet"]

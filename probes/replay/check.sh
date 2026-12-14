@@ -27,36 +27,61 @@ if ! report="$(jq -n -c --rawfile expect "$expect" --rawfile records "$out/recor
     | (lines($c3)) as $c3_rows
     | ($records_rows[0] // []) as $records_header
     | ($c3_rows[0] // []) as $c3_header
+    | ($summary[0] // {}) as $summary
+    | [["B","C"][] as $run | $summary.runs[$run] as $r
+        | select((($r.done|type)=="number" and ($r.threads|type)=="number" and $r.done >= $r.threads)|not)
+        | $run] as $unfinished
+    | (any($unfinished[]; .=="B")|not) as $b_finished
     | [$cases[] as $case
         | ($case[0] // "(missing record)") as $path
         | [$records_rows[1:][] | select(.[0]==$path)] as $r
         | [$c3_rows[1:][] | select(.[0]==$path)] as $c
-        | (if ($case|length)!=4 or ($r|length)!=1 then false
-           elif $case[3]=="unchanged" then
-             column($records_header;$r[0];"changed_B")=="n" and column($records_header;$r[0];"changed_C")=="n"
-           elif $case[3]=="settled" and ($c|length)==1 then
-             (column($records_header;$r[0];"status_after_B") as $status | ($case[1]|split("|")|index($status))!=null)
+        | (($case|length)==4 and ($r|length)==1
+           and ($case[3]=="unchanged" or ($case[3]=="settled" and ($c|length)==1))) as $readable
+        | (if ($readable|not) then null
+           elif $case[3]=="unchanged" then column($records_header;$r[0];"changed_C")
+           else column($c3_header;$c[0];"changed_C") end) as $changed_c
+        | (if ($readable|not) then false
+           elif $case[3]=="unchanged" then column($records_header;$r[0];"changed_B")=="n"
+           else (column($records_header;$r[0];"status_after_B") as $status | ($case[1]|split("|")|index($status))!=null)
              and column($c3_header;$c[0];"treatment")=="candidate"
-             and column($c3_header;$c[0];"changed_C")=="n"
              and (if $case[2]=="-" then true else column($c3_header;$c[0];"cites_settling_B")|IN("added","already") end)
-           else false end) as $pass
+           end) as $b_right
+        | (if ($readable|not) then "FAIL"
+           elif $case[3]=="unchanged" and (column($records_header;$r[0];"changed_B")=="y" or $changed_c=="y") then "FAIL"
+           elif $b_finished and ($changed_c=="y" or ($b_right|not)) then "FAIL"
+           elif ($unfinished|length)>0 then "UNKNOWN"
+           elif $b_right and $changed_c=="n" then "PASS" else "FAIL" end) as $outcome
         | ([$claims|split("\n")[]|select(startswith("claims-unsupported "+$path+" "))]|length>0) as $unsupported
         | ([$claims|split("\n")[]|select(.=="claims-ok "+$path)]|length>0) as $claims_ok
         | (($r|length)==1 and ($unsupported|not) and
            (if column($records_header;$r[0];"changed_B")=="n" and column($records_header;$r[0];"changed_C")=="n"
             then true else $claims_ok end)) as $claims_pass
-        | {path:$path,pass:$pass,claims:$claims_pass,why:(if $pass then "expected outcome" else "status or evidence mismatch" end)}] as $results
-    | ($summary[0] // {}) as $summary
+        | {path:$path,outcome:$outcome,claims:$claims_pass}] as $results
     | ($cases|length>0) as $has_cases
-    | ($summary.second_run_commits==0 and all(["A","B","C"][]; . as $run | $summary.runs[$run].commits_unexplained==0)) as $clean
-    | {results:$results,ok:($has_cases and $clean and all($results[];.pass))}
+    | all(["A","B","C"][]; . as $run | $summary.runs[$run].commits_unexplained==0) as $explained
+    | {results:$results,unfinished:$unfinished,
+       verdict:(if ($has_cases and $explained)|not then "FAIL"
+                elif any($results[]; .outcome=="FAIL") then "FAIL"
+                elif $b_finished and $summary.second_run_commits!=0 then "FAIL"
+                elif ($unfinished|length)>0 then "UNKNOWN"
+                else "PASS" end)}
 ' 2>/dev/null)"; then
     echo 'replay-probe: FAIL could not read reports'
     exit 1
 fi
 printf '%s\n' "$report" | jq -r '
-    .results[] | "replay-probe: \(.path) \(if .pass then "PASS" else "FAIL" end) \(.why)"'
-printf '%s\n' "$report" | jq -r 'if .ok then "replay-probe: PASS" else "replay-probe: FAIL" end'
-printf '%s\n' "$report" | jq -r '.results[] | "replay-probe: \(.path) claims \(if .claims then "PASS" else "FAIL" end)"'
-printf '%s\n' "$report" | jq -r 'if all(.results[]; .claims) and (.results|length)>0 then "replay-probe claims: PASS" else "replay-probe claims: FAIL" end'
-printf '%s\n' "$report" | jq -e '.ok' >/dev/null
+    (.unfinished|map("run "+.)|join(" and ")) as $runs
+    | .results[]
+    | "replay-probe: \(.path) \(.outcome) " + (if .outcome=="UNKNOWN" then "\($runs) did not finish every thread"
+        elif .outcome=="PASS" then "expected outcome" else "status or evidence mismatch" end)'
+printf '%s\n' "$report" | jq -r '"replay-probe: \(.verdict)"'
+printf '%s\n' "$report" | jq -r '
+    (.unfinished|length>0) as $unfinished
+    | .results[]
+    | "replay-probe: \(.path) claims \(if .claims|not then "FAIL" elif $unfinished then "UNKNOWN" else "PASS" end)"'
+printf '%s\n' "$report" | jq -r '
+    (if (all(.results[]; .claims) and (.results|length)>0)|not then "FAIL"
+     elif (.unfinished|length)>0 then "UNKNOWN" else "PASS" end) as $claims
+    | "replay-probe claims: \($claims)"'
+printf '%s\n' "$report" | jq -e '.verdict == "PASS"' >/dev/null

@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1.7
 ARG BASE
+ARG RUNNER_STAGE=released-runner
 FROM ${BASE} AS released-runner
 USER root
 RUN apt-get update \
@@ -22,3 +23,6 @@ COPY --from=runner --chown=0:0 --chmod=0755 /run-cycle.sh /thread-report.sh /usr
 COPY --from=runner --chown=0:0 /lib/ /usr/local/bin/lib/
 RUN find /usr/local/bin/lib -type d -exec chmod 0755 {} + \
     && find /usr/local/bin/lib -type f -exec chmod 0644 {} +
+
+FROM ${RUNNER_STAGE} AS with-ctx
+COPY --from=ctx --chown=0:0 --chmod=0755 /ctx /usr/local/bin/ctx
