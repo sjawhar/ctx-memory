@@ -196,6 +196,8 @@ if [ "$entries" != "." ]; then
     echo 'replay-probe: --out must be empty' >&2
     exit 2
 fi
+# The trial names its output as a path the review phase must find closed to the session user.
+chmod 0700 "$out"
 private="$(mktemp -d)"
 suffix="${private##*/}"
 image="ctx-replay-probe:$suffix"

@@ -393,6 +393,7 @@ esac
     const RUNNER: &str = r#"#!/bin/sh
 set -eu
 echo "$CTX_EXECUTION|${CTX_LEASE_BUCKET-}|$HOME|${CTX_RUNNER_ROOT-}|$CTX_DATA_DIR|$*" >> "$TEST_ROOT/runs"
+printf '%s' "${CTX_REVIEW_CLOSED_PATHS-}" > "$TEST_ROOT/closed-$CTX_EXECUTION-${CLOUD_RUN_TASK_ATTEMPT:-0}"
 printf 'trial-runner: %s\n' "$CTX_EXECUTION"
 if [ "$CTX_EXECUTION" = trial-W ]; then
  s=${CTX_DATA_DIR%/w-data}
@@ -427,6 +428,7 @@ if [ "$CTX_EXECUTION" = trial-W ]; then
 fi
 run_name="$CTX_EXECUTION"
 [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ] || run_name="$CTX_EXECUTION.a$CLOUD_RUN_TASK_ATTEMPT"
+find "$CTX_DATA_DIR/agent-sessions" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort > "$TEST_ROOT/held-$run_name"
 if [ "$CTX_EXECUTION" = trial-A ] && [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ]; then
  s=${CTX_DATA_DIR%/runner-data}
  for path in state-W served-W w-data/agent-sessions w-tree.git; do
@@ -438,13 +440,38 @@ if [ -f "$TEST_ROOT/live-capture" ]; then
  chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed"
  printf 'unsealed' > "$CTX_DATA_DIR/agent-sessions/unsealed/events.jsonl"
 fi
+# Directories that are no sealed session with only compressed events: one still open to others,
+# one with a capture beside it, one sealed with an event file the compression kept beside its
+# `.gz`, and one sealed with no event file at all. None may leave the scratch.
+if [ -f "$TEST_ROOT/odd-sessions" ]; then
+ for odd in unsealed-gz beside-gz both-gz; do
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/$odd"
+  printf '{}\n' | gzip -c > "$CTX_DATA_DIR/agent-sessions/$odd/events.jsonl.gz"
+ done
+ chmod 0777 "$CTX_DATA_DIR/agent-sessions/unsealed-gz"
+ printf 'live capture' > "$CTX_DATA_DIR/agent-sessions/beside-gz.events.json"
+ printf '{}\n' > "$CTX_DATA_DIR/agent-sessions/both-gz/events.jsonl"
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/no-events"
+fi
+# A worker's assignment beside its directory, which a review of its records that still waits reads
+# in a later call to build its inputs (runner/lib/review.sh, review_inputs).
+if [ -f "$TEST_ROOT/waiting-review" ]; then
+ printf '%s\n' '{"replay":true,"threads":[{"thread_key":"echo:C0EXAMPLE01","stored_messages":2,"records":["decisions/example.md"]}]}' > "$CTX_DATA_DIR/agent-sessions/trial-A.r1w1.threads.json"
+fi
 fi
 if [ "$CTX_EXECUTION" = trial-A ] && [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 1 ]; then
- if [ -f "$CTX_DATA_DIR/agent-sessions/trial-A.r1w1/events.jsonl.gz" ] &&
-    [ ! -e "$CTX_DATA_DIR/agent-sessions/trial-A.r1w1/events.jsonl" ]; then
+ first="$CTX_DATA_DIR/agent-sessions/trial-A.r1w1"
+ [ -d "$first" ] || first="$TEST_ROOT/out/sessions/trial-A.r1w1"
+ if [ -f "$first/events.jsonl.gz" ] && [ ! -e "$first/events.jsonl" ]; then
   echo compressed > "$TEST_ROOT/batch-observation"
  else
   echo uncompressed > "$TEST_ROOT/batch-observation"
+ fi
+ if [ -f "$TEST_ROOT/waiting-review" ]; then
+  jq -c --argjson threads '["echo:C0EXAMPLE01"]' \
+   '{replay:(.replay//false),threads:[.threads[] | select(.thread_key | IN($threads[])) | {thread_key,stored_messages}]}' \
+   "$CTX_DATA_DIR/agent-sessions/trial-A.r1w1.threads.json" > "$TEST_ROOT/review-inputs" 2>/dev/null ||
+   echo 'no assignment' > "$TEST_ROOT/review-inputs"
  fi
 fi
 echo "$run_name $(tr '\n' ' ' < "$2")" >> "$TEST_ROOT/replays"
@@ -2388,6 +2415,10 @@ exec /usr/bin/jq "$@"
                 "{mode}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            if mode == "failure" {
+                assert!(String::from_utf8_lossy(&out.stdout)
+                    .contains("thread-trial: batch 1 of run B: 0 session(s) archived"));
+            }
             let session = rig.root.join("out/sessions/trial-B.r1w1");
             assert!(session.join("events.jsonl").is_file(), "{mode}");
             assert!(rig
@@ -2409,6 +2440,545 @@ exec /usr/bin/jq "$@"
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Nine threads: run A, one thread a session to each of four workers, replays them in three
+    /// calls (`trial-A.r1w1`, `trial-A.a1.r1w1`, `trial-A.a2.r1w1`); B and C in one call each.
+    fn three_batches_of_a(rig: &Rig) -> Result<()> {
+        let threads = (1..=9)
+            .map(|n| format!("echo:C0EXAMPLE0{n}/reply"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(rig.root.join("threads.txt"), threads + "\n")?;
+        Ok(())
+    }
+
+    /// The session directories the scratch held when call `run_name` started.
+    fn held_at_start(rig: &Rig, run_name: &str) -> Result<Vec<String>> {
+        Ok(
+            std::fs::read_to_string(rig.root.join(format!("held-{run_name}")))?
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    fn gunzip(path: &Path) -> Result<Vec<u8>> {
+        let decoded = Command::new("gzip").arg("-dc").arg(path).output()?;
+        ensure!(
+            decoded.status.success(),
+            "gzip -dc {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        Ok(decoded.stdout)
+    }
+
+    /// Puts a `cp` first on the rig's `PATH` that runs `cases` with `src` and `dest` set to its
+    /// last two arguments, then the real `cp`. Matching on the operands rather than on argument
+    /// positions keeps a planted fault working whatever options come first, `--` among them.
+    fn cp_stand_in(rig: &Rig, cases: &str) -> Result<()> {
+        write_executable(
+            &rig.root.join("bin/cp"),
+            &[
+                "#!/bin/sh\neval \"src=\\${$(($# - 1))} dest=\\${$#}\"\n",
+                cases,
+                "\nexec /bin/cp \"$@\"\n",
+            ]
+            .concat(),
+        )
+    }
+
+    const BATCH_ONE: &str = "trial-A.r1w1";
+    const BATCH_TWO: &str = "trial-A.a1.r1w1";
+    const BATCH_THREE: &str = "trial-A.a2.r1w1";
+
+    #[test]
+    fn thread_trial_archives_each_batchs_sessions_before_the_next_batch() -> Result<()> {
+        let rig = Rig::new()?;
+        three_batches_of_a(&rig)?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let second = held_at_start(&rig, "trial-A.a1")?;
+        assert!(!second.iter().any(|s| s == BATCH_ONE), "{second:?}");
+        let third = held_at_start(&rig, "trial-A.a2")?;
+        assert!(
+            !third.iter().any(|s| s == BATCH_ONE || s == BATCH_TWO),
+            "{third:?}"
+        );
+        let at_b = held_at_start(&rig, "trial-B")?;
+        assert!(
+            !at_b
+                .iter()
+                .any(|s| [BATCH_ONE, BATCH_TWO, BATCH_THREE].contains(&s.as_str())),
+            "{at_b:?}"
+        );
+        for session in [
+            BATCH_ONE,
+            BATCH_TWO,
+            BATCH_THREE,
+            "trial-B.r1w1",
+            "trial-C.r1w1",
+        ] {
+            let archived = rig.root.join("out/sessions").join(session);
+            assert!(!archived.join("events.jsonl").exists(), "{session}");
+            assert_eq!(
+                gunzip(&archived.join("events.jsonl.gz"))?,
+                std::fs::read(rig.root.join("original").join(session).join("events.jsonl"))?,
+                "{session}"
+            );
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for (batch, run) in [(1, "A"), (2, "A"), (3, "A"), (1, "B"), (1, "C")] {
+            let line = format!("thread-trial: batch {batch} of run {run}: 1 session(s) archived (");
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.starts_with(&line) && l.contains(" bytes freed")),
+                "{line}\n{stdout}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_keeps_a_session_whose_copy_differs() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        cp_stand_in(
+            &rig,
+            "case \"$dest\" in */out/sessions/trial-B.r1w1) /bin/cp \"$@\" || exit; printf corrupt >> \"$dest/events.jsonl.gz\"; exit;; esac",
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("thread-trial: session trial-B.r1w1 not archived: the copy differs; keeping it on the scratch"),
+            "{stderr}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("thread-trial: batch 1 of run B: 0 session(s) archived (0 bytes)"),
+            "{stdout}"
+        );
+        assert_eq!(
+            gunzip(&rig.root.join("out/sessions/trial-B.r1w1/events.jsonl.gz"))?,
+            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
+        );
+        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        for run in ["A", "B", "C"] {
+            assert!(
+                changes.contains(&format!("{run}\ttrial-{run}.r1w1\t")),
+                "{changes}"
+            );
+        }
+        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
+        assert!(reviews.contains("B\ttrial-B.r1w1\t"), "{reviews}");
+        Ok(())
+    }
+
+    #[test]
+    fn archived_and_unarchived_sessions_give_the_same_reports() -> Result<()> {
+        let archived = Rig::new()?;
+        let kept = Rig::new()?;
+        for rig in [&archived, &kept] {
+            three_batches_of_a(rig)?;
+            put_reviews(rig)?;
+            std::fs::write(rig.root.join("distinct-attempts"), "")?;
+        }
+        cp_stand_in(&kept, "case \"$dest\" in */out/sessions/?*) exit 1;; esac")?;
+        let archived_out = archived.run(false, false)?;
+        let kept_out = kept.run(false, false)?;
+        for out in [&archived_out, &kept_out] {
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(String::from_utf8_lossy(&kept_out.stderr).contains(
+            "thread-trial: session trial-B.r1w1 not archived: the copy failed; keeping it on the scratch"
+        ));
+        assert!(!held_at_start(&archived, "trial-A.a1")?
+            .iter()
+            .any(|s| s == BATCH_ONE));
+        assert!(held_at_start(&kept, "trial-A.a1")?
+            .iter()
+            .any(|s| s == BATCH_ONE));
+        let mut mismatches = Vec::new();
+        for file in [
+            "changes.tsv",
+            "reviews.tsv",
+            "commit-log.tsv",
+            "report-A.tsv",
+            "report-B.tsv",
+            "report-C.tsv",
+        ] {
+            let read = |rig: &Rig| -> Result<Vec<String>> {
+                Ok(std::fs::read_to_string(rig.root.join("out").join(file))?
+                    .lines()
+                    .map(|line| {
+                        let fields: Vec<_> = line.split('\t').collect();
+                        match fields.as_slice() {
+                            [run, _, session, path]
+                                if file == "commit-log.tsv" && *run != "run" =>
+                            {
+                                format!("{run}\t{session}\t{path}")
+                            }
+                            _ => line.to_owned(),
+                        }
+                    })
+                    .collect())
+            };
+            let rows = read(&archived)?;
+            assert!(rows.len() > 1, "{file} has no rows");
+            if rows != read(&kept)? {
+                mismatches.push(file);
+            }
+        }
+        assert!(mismatches.is_empty(), "different outputs: {mismatches:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_names_its_out_as_a_closed_path_on_every_runner_call() -> Result<()> {
+        let rig = Rig::new()?;
+        three_batches_of_a(&rig)?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let expected = std::fs::canonicalize(rig.root.join("out"))?;
+        let expected = expected.to_str().context("out path is not UTF-8")?;
+        let mut calls = Vec::new();
+        for entry in std::fs::read_dir(&rig.root)? {
+            let name = entry?
+                .file_name()
+                .into_string()
+                .map_err(|name| anyhow::anyhow!("a file name that is not UTF-8: {name:?}"))?;
+            if let Some(call) = name.strip_prefix("closed-") {
+                let value = std::fs::read_to_string(rig.root.join(&name))?;
+                calls.push((call.to_owned(), value));
+            }
+        }
+        calls.sort();
+        let names: Vec<_> = calls.iter().map(|(call, _)| call.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "trial-A-0",
+                "trial-A-1",
+                "trial-A-2",
+                "trial-B-0",
+                "trial-C-0",
+                "trial-W-0"
+            ]
+        );
+        for (call, value) in &calls {
+            if call.starts_with("trial-W-") {
+                assert_eq!(value, "", "{call}");
+            } else {
+                assert_eq!(value, expected, "{call}");
+            }
+        }
+        Ok(())
+    }
+
+    /// An earlier trial's sessions in the output would share this trial's session names, so none
+    /// could be archived and the final copy would keep the old ones: the trial refuses to start.
+    #[test]
+    fn thread_trial_refuses_an_output_that_already_holds_sessions() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::create_dir_all(rig.root.join("out/sessions/trial-A.r1w1"))?;
+        let out = rig.run(false, false)?;
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("sessions exists; give each trial an output directory of its own"),
+            "{stderr}"
+        );
+        assert!(!rig.root.join("runs").exists());
+        Ok(())
+    }
+
+    /// The review phase reads `CTX_REVIEW_CLOSED_PATHS` as a list separated by colons, so an
+    /// output whose real path holds one would be named as two paths that are not the output: the
+    /// trial refuses it before anything runs.
+    #[test]
+    fn thread_trial_refuses_an_output_whose_path_holds_a_colon() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::create_dir(rig.root.join("trial:out"))?;
+        std::os::unix::fs::symlink(rig.root.join("trial:out"), rig.root.join("out"))?;
+        let out = rig.run(false, false)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(
+                "trial:out has a colon, which CTX_REVIEW_CLOSED_PATHS reads as a separator"
+            ),
+            "{stderr}"
+        );
+        assert!(!rig.root.join("runs").exists());
+        Ok(())
+    }
+
+    /// An entry the final copy cannot copy leaves it going, since the scratch and every entry
+    /// still on it are removed when the trial ends: every later entry and `projection.json` still
+    /// reach the output, and the trial says so and fails.
+    #[test]
+    fn thread_trial_copies_every_other_scratch_entry_when_one_cannot_be_copied() -> Result<()> {
+        let rig = Rig::new()?;
+        cp_stand_in(
+            &rig,
+            "case \"$src\" in */agent-sessions/trial-A.r1w1.result.json) echo \"cp: cannot copy $src\" >&2; exit 1;; esac",
+        )?;
+        let out = rig.run(false, false)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        let sessions = std::fs::canonicalize(rig.root.join("out"))?.join("sessions");
+        assert!(
+            stderr.contains(&format!(
+                "thread-trial: could not copy every scratch entry to {}",
+                sessions.display()
+            )),
+            "{stderr}"
+        );
+        assert!(!sessions.join("trial-A.r1w1.result.json").exists());
+        for file in [
+            "sessions/trial-B.r1w1.result.json",
+            "sessions/trial-C.r1w1.result.json",
+            "projection.json",
+        ] {
+            assert!(rig.root.join("out").join(file).is_file(), "{file}");
+        }
+        Ok(())
+    }
+
+    /// A differing copy that the trial cannot remove (the bucket refuses the removal too) leaves
+    /// the trial going; the final copy writes the scratch's session over it.
+    #[test]
+    fn thread_trial_goes_on_when_a_differing_copy_cannot_be_removed() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        cp_stand_in(
+            &rig,
+            "case \"$src\" in */.) exec /bin/cp \"$@\";; esac\ncase \"$dest\" in */out/sessions/trial-B.r1w1) /bin/cp \"$@\" || exit; printf corrupt >> \"$dest/events.jsonl.gz\"; exit;; esac",
+        )?;
+        write_executable(
+            &rig.root.join("bin/rm"),
+            "#!/bin/sh\ncase \"$*\" in */out/sessions/trial-B.r1w1*) exit 1;; esac\nexec /bin/rm \"$@\"\n",
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains(
+            "thread-trial: session trial-B.r1w1 not archived: the copy differs; keeping it on the scratch"
+        ));
+        assert_eq!(
+            gunzip(&rig.root.join("out/sessions/trial-B.r1w1/events.jsonl.gz"))?,
+            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
+        );
+        assert!(std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?
+            .contains("B\ttrial-B.r1w1\t"));
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_keeps_unsealed_and_captured_sessions_on_the_scratch() -> Result<()> {
+        let rig = Rig::new()?;
+        three_batches_of_a(&rig)?;
+        std::fs::write(rig.root.join("odd-sessions"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let held = held_at_start(&rig, "trial-A.a1")?;
+        for odd in ["unsealed-gz", "beside-gz", "both-gz", "no-events"] {
+            assert!(held.iter().any(|s| s == odd), "{odd}: {held:?}");
+        }
+        assert!(!held.iter().any(|s| s == BATCH_ONE), "{held:?}");
+        Ok(())
+    }
+
+    /// Removing a verified scratch copy can fail, here after its events were removed: the trial
+    /// says so and goes on, and reads the session from the archive.
+    #[test]
+    fn thread_trial_goes_on_when_a_verified_scratch_copy_cannot_be_removed() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        write_executable(
+            &rig.root.join("bin/rm"),
+            "#!/bin/sh\ncase \"$*\" in */runner-data/agent-sessions/trial-B.r1w1) eval \"dir=\\${$#}\"; [ -f \"$dir/events.jsonl.gz\" ] && /bin/rm -f \"$dir/events.jsonl.gz\" && : > \"$TEST_ROOT/scratch-events-removed\"; exit 1;; esac\nexec /bin/rm \"$@\"\n",
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains(
+            "thread-trial: session trial-B.r1w1 archived; its scratch copy could not be removed"
+        ));
+        // Without the events removed, the scratch copy reads as well as the archive does, and
+        // this test could not tell which the extraction read.
+        assert!(rig.root.join("scratch-events-removed").is_file());
+        let changes = std::fs::read_to_string(rig.root.join("out/changes.tsv"))?;
+        assert!(
+            changes.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/example.md\ttrue"),
+            "{changes}"
+        );
+        assert!(
+            changes.contains("B\ttrial-B.r1w1\tworker\t1\tdecisions/other.md\ttrue"),
+            "{changes}"
+        );
+        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
+        assert_eq!(
+            reviews
+                .lines()
+                .filter(|line| line.starts_with("B\ttrial-B.r1w1\t"))
+                .count(),
+            2,
+            "{reviews}"
+        );
+        Ok(())
+    }
+
+    /// A session whose verified scratch copy could not be removed is archived already: the next
+    /// batch's archive skips it, rather than report it as one it could not archive.
+    #[test]
+    fn thread_trial_skips_an_archived_session_whose_scratch_copy_remains() -> Result<()> {
+        let rig = Rig::new()?;
+        write_executable(
+            &rig.root.join("bin/rm"),
+            "#!/bin/sh\ncase \"$*\" in */runner-data/agent-sessions/trial-B.r1w1) exit 1;; esac\nexec /bin/rm \"$@\"\n",
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "thread-trial: session trial-B.r1w1 archived; its scratch copy could not be removed"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("thread-trial: session trial-B.r1w1 not archived"),
+            "{stderr}"
+        );
+        assert_eq!(
+            gunzip(&rig.root.join("out/sessions/trial-B.r1w1/events.jsonl.gz"))?,
+            std::fs::read(rig.root.join("original/trial-B.r1w1/events.jsonl"))?
+        );
+        Ok(())
+    }
+
+    /// The archive copies each batch's sessions to the output and reads them back, which the
+    /// ingest does not do: its seconds are counted apart, as `archive_seconds`, and a run's
+    /// `wall_seconds`, which the projection's throughput reads, leaves them out.
+    #[test]
+    fn thread_trial_counts_archive_time_apart_from_wall_time() -> Result<()> {
+        const SLOW_SECONDS: f64 = 10.0;
+        let slow = Rig::new()?;
+        let fast = Rig::new()?;
+        cp_stand_in(
+            &slow,
+            &format!("case \"$dest\" in */out/sessions/trial-B.r1w1) sleep {SLOW_SECONDS};; esac"),
+        )?;
+        let (slow_out, fast_out) = std::thread::scope(|scope| {
+            let slow_run = scope.spawn(|| slow.run(false, false));
+            let fast_out = fast.run(false, false);
+            (slow_run.join(), fast_out)
+        });
+        let slow_out =
+            slow_out.map_err(|_| anyhow::anyhow!("the slow trial's thread panicked"))??;
+        let fast_out = fast_out?;
+        for out in [&slow_out, &fast_out] {
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let slow_summary = slow.json("summary.json")?;
+        let fast_summary = fast.json("summary.json")?;
+        let slow_b = slow_summary.pointer("/runs/B").context("slow run B")?;
+        let fast_b = fast_summary.pointer("/runs/B").context("fast run B")?;
+        let number = |run: &Value, field: &str| {
+            run.get(field)
+                .and_then(Value::as_f64)
+                .with_context(|| format!("runs.B.{field} is not a number: {run}"))
+        };
+        assert!(
+            number(slow_b, "archive_seconds")? >= SLOW_SECONDS,
+            "{slow_b}"
+        );
+        assert!(
+            number(fast_b, "archive_seconds")? < SLOW_SECONDS,
+            "{fast_b}"
+        );
+        let grew = number(slow_b, "wall_seconds")? - number(fast_b, "wall_seconds")?;
+        assert!(
+            grew < SLOW_SECONDS / 2.0,
+            "wall_seconds grew by {grew}: slow {slow_b}, fast {fast_b}"
+        );
+        let throughput = slow
+            .json("projection.json")?
+            .get("throughput_threads_per_hour")
+            .and_then(Value::as_f64)
+            .context("projection.json has no throughput")?;
+        let expected = number(slow_b, "done")? / (number(slow_b, "wall_seconds")? / 3600.0);
+        assert!(
+            (throughput - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+            "throughput {throughput}, expected {expected} from {slow_b}"
+        );
+        Ok(())
+    }
+
+    /// A review of batch 1's worker that still waits at batch 2 builds its inputs from the
+    /// worker's assignment, `<worker>.threads.json`, as `review_inputs` does: the archive moves
+    /// the worker's directory and leaves the assignment on the scratch.
+    #[test]
+    fn thread_trial_keeps_a_workers_assignment_while_its_review_waits() -> Result<()> {
+        let rig = Rig::new()?;
+        three_batches_of_a(&rig)?;
+        std::fs::write(rig.root.join("waiting-review"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!held_at_start(&rig, "trial-A.a1")?
+            .iter()
+            .any(|s| s == BATCH_ONE));
+        assert_eq!(
+            std::fs::read_to_string(rig.root.join("review-inputs"))?,
+            "{\"replay\":true,\"threads\":[{\"thread_key\":\"echo:C0EXAMPLE01\",\"stored_messages\":2}]}\n"
+        );
+        assert!(rig
+            .root
+            .join("out/sessions/trial-A.r1w1.threads.json")
+            .is_file());
         Ok(())
     }
 

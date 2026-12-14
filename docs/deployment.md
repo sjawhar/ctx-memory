@@ -271,10 +271,29 @@ fetched live; the records' base threads used to select the replay and check the 
 come from server A, before any run. The disk under `TMPDIR` holds one index of the share at a
 time (5.04 GB on 2026-12-05), with the windows control's index of its windows and the tree copies.
 After W, its sessions are copied to the output and verified file by file; only then are W's
-index, served clone and scratch sessions removed. Finished replay sessions' sealed event files
-are compressed after each batch and retained for extraction and output. A server binds its port
-only once its index is built (`ctx serve --index-wait 3600`); the trial waits while the server
-runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
+index, served clone and scratch sessions removed. After each replay batch, the finished sessions'
+sealed event files are compressed, and each sealed session directory that holds only compressed
+event files is copied to `sessions/` in the output, compared file by file, and only then removed
+from the scratch, so the scratch holds one batch of sessions. The small files beside each
+directory (its result, assignment and state) stay on the scratch: the reports read each session
+from wherever it is, and a review that still waits builds its inputs from its worker's
+assignment there. A session that cannot be archived stays on the scratch, and the
+trial prints `thread-trial: session <name> not archived: <reason>; keeping it on the scratch` to
+standard error; the reason is `the copy failed`, `the copy differs` or `it exists in out`. A
+copy that failed or differs is removed, or, when that fails too, overwritten from the scratch at
+the end. When a verified copy's scratch directory cannot be removed, the trial prints
+`thread-trial: session <name> archived; its scratch copy could not be removed` to standard error,
+reads that session from the archive, and skips it in later batches. After each batch, standard
+output has `thread-trial: batch <n> of run <run>: <k> session(s) archived (<bytes> bytes);
+<bytes> bytes freed`. An output directory that already holds `sessions/` is refused before
+anything runs, since its session names would be this trial's. Every replay call gets the output
+directory in `CTX_REVIEW_CLOSED_PATHS`, so a runner whose review phase checks that `ctx-agent`
+cannot open those paths starts no review while it can. The trial job must therefore mount its
+output for root alone (`uid=0`, `gid=0`, `file-mode=600`, `dir-mode=700`), so an archived worker
+session stays closed to reviewers. `CTX_REVIEW_CLOSED_PATHS` is a list separated by colons, so
+an output directory whose real path holds a colon is refused before anything runs, too. A server
+binds its port only once its index is built (`ctx serve --index-wait 3600`); the trial waits
+while the server runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
 
 The output directory contains:
 
@@ -308,15 +327,19 @@ The output directory contains:
   A commit path without a matching changed put or successful removal makes the trial fail.
 - `summary.json`: base commit, each run's exit/count/time readings and its cost three ways
   (`cost`, `worker_cost` and `cross_cost`: a cross-thread session runs once a round whatever its
-  threads), `cross_cost_per_thread` (run B's `cross_cost` over its threads: B runs with the
-  ingest's settings, so this is what the ingest's cross-thread step adds to each thread), W's
-  cycle/window counts, each run's changed puts, unexplained commits and malformed reviews,
-  `second_run_commits`, and `second_run_writes` with each C commit's session and paths.
+  threads), each run's `archive_seconds` (the time its batch archives took) and `wall_seconds`
+  (its time less `archive_seconds`), `cross_cost_per_thread` (run B's `cross_cost` over its
+  threads: B runs with the ingest's settings, so this is what the ingest's cross-thread step adds
+  to each thread), W's cycle/window counts, each run's changed puts, unexplained commits and
+  malformed reviews, `second_run_commits`, and `second_run_writes` with each C commit's session
+  and paths.
 - `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
   per-day eligible-message and thread counts, backlog thread appearances at that snapshot
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
   daily cost (`cost_per_day`: that cost plus `cross_cost_per_thread`, for each thread of an
-  average day), B's throughput,
+  average day), B's throughput (B's done threads over its `wall_seconds`: the archive copies each
+  batch to the output and reads it back, which the ingest does not do, so its time does not lower
+  the throughput),
   daily inflow and estimated drain hours. Drain is null when throughput does not exceed inflow;
   missing readings remain null. Each window counts on the UTC date of the time its id names
   (`20261127T020000Z-0000` counts on 2026-11-27); a window directory whose name is not a window
@@ -324,7 +347,11 @@ The output directory contains:
   inclusive, and `--project-to` to `2026-12-04`, exclusive. Only those windows, and the windows
   after the marker, have their deltas read.
 - `tree-A.bundle`, `tree-B.bundle`, `sessions/`: copied trees and replay session evidence;
-  sealed event files in sessions may be gzip-compressed.
+  `sessions/` holds the archived session directories, then everything the scratch still held
+  when the runs ended; a partial copy the trial could not remove is overwritten from the
+  scratch. An entry the final copy cannot copy does not stop it: the trial copies every other
+  entry, writes `projection.json`, prints `thread-trial: could not copy every scratch entry to
+  <out>/sessions` to standard error and exits 1. Sealed event files may be gzip-compressed.
 - `w-sessions/`: W's session directories, copied and verified after W. If the copy cannot be
   verified or the destination exists, the trial prints `thread-trial: W sessions not archived:`
   to standard error and keeps W's state. On success the job log reports the archived session names,
@@ -390,7 +417,10 @@ container, and it says so. When the create outlasts that, the probe exits 1 and 
 may remain: the daemon makes the container even when the create client is killed, so remove it with
 `docker rm -f <name>` only once `docker container inspect <name>` finds it. One run is estimated at
 $10–$25, but its model cost depends on the sessions.
-`--out` must name an empty directory; the command refuses a non-empty one rather than reuse old reports.
+`--out` must name an empty directory; the command refuses a non-empty one rather than reuse old
+reports, and leaves its mode as it was. It sets an accepted directory to mode 0700: the trial
+names it in `CTX_REVIEW_CLOSED_PATHS`, and a review phase starts no review while `ctx-agent` can
+open it.
 The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
 
