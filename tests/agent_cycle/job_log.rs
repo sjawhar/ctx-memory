@@ -1103,10 +1103,12 @@ fn a_guarded_write_sent_again_after_a_deferral_keeps_its_result() -> Result<()> 
 }
 
 /// omp marks a tool result it cut with a notice line of its own, and the job log marks that call's
-/// line `truncated: true`, with nothing of the result. The fixture holds four start/end pairs from
-/// a probe's captures, their text replaced: a worker's `ctx record show --json` cut at 768 bytes
-/// with an artifact to read, a review's bare 768-byte notice, a `read` cut at 768 characters, and
-/// a whole result. The same pairs without their notice lines mark no line.
+/// line `truncated: true`, with nothing of the result. The fixture holds five start/end pairs from
+/// the pinned omp, their text replaced: from a probe's captures, a worker's `ctx record show --json`
+/// cut at 768 bytes with an artifact to read, a review's bare 768-byte notice, a `read` cut at 768
+/// characters and a whole result; and, from a live session under the shipped policy, a `read` of
+/// one 700,000-byte line, which omp cuts at 150 KB with a partial-line notice. The same pairs
+/// without their notice lines mark no line.
 #[test]
 fn the_job_log_marks_each_cut_tool_result() -> Result<()> {
     let path = crate::fixtures::repo().join("tests/fixtures/truncated-tool-results.jsonl");
@@ -1135,7 +1137,7 @@ fn the_job_log_marks_each_cut_tool_result() -> Result<()> {
                     .as_str()
                     .unwrap_or_default()
                     .lines()
-                    .filter(|line| !line.starts_with("[Some lines truncated to "))
+                    .filter(|line| !(line.starts_with('[') && line.ends_with(']')))
                     .collect();
                 *text = json!(kept.join("\n"));
             }
@@ -1147,10 +1149,44 @@ fn the_job_log_marks_each_cut_tool_result() -> Result<()> {
     assert_eq!(
         (marks(&fixture)?, marks(&without)?),
         (
-            vec![cut.clone(), cut.clone(), cut, None],
-            vec![None, None, None, None]
+            vec![cut.clone(), cut.clone(), cut.clone(), None, cut],
+            vec![None, None, None, None, None]
         )
     );
+    Ok(())
+}
+
+/// omp writes other notices when it cuts a result, each in its own words (the templates are in the
+/// pinned omp's `output-meta.ts`): a line over the per-line limit, a middle not saved to the
+/// artifact, and an artifact that failed to save. Each marks the call's line `truncated`. Its
+/// control, in the same test: a page notice, which tells the session how to read on and cuts
+/// nothing, marks no line.
+#[test]
+fn the_job_log_marks_omps_other_cut_notices_and_not_a_page_notice() -> Result<()> {
+    let notices = [
+        "[Line 1 is 683.6KB, exceeds 150.0KB limit. Unable to display a valid UTF-8 snippet.]",
+        "[Showing lines 1-300 of 6000. Read artifact://4 for a head/tail sample of the output; 2.1MB from its middle was not saved]",
+        "[Showing lines 1-300 of 6000. Full output was not saved completely (artifact 4 failed)]",
+        "[Showing lines 1-300 of 6000. Use :301 to continue]",
+    ];
+    let mut events = Vec::new();
+    for (n, notice) in notices.iter().enumerate() {
+        let id = format!("r{n}");
+        events.push(start(&id, "read", &json!({"path": "/data/x"})));
+        events.push(end(
+            &id,
+            "read",
+            &format!("FIXTURE-TEXT\n{notice}"),
+            &json!({}),
+            false,
+        ));
+    }
+    let marks: Vec<Option<Value>> = lines_of(&summarized(&stdout_of(&events))?, "tool_call")?
+        .iter()
+        .map(|line| line.get("truncated").cloned())
+        .collect();
+    let cut = Some(json!(true));
+    assert_eq!(marks, [cut.clone(), cut.clone(), cut, None]);
     Ok(())
 }
 

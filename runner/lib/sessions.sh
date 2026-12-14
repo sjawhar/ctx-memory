@@ -209,11 +209,18 @@ summarize_events() {
 		def envelope_findings: [envelope | .data | objects | .findings | arrays | .[] | objects];
 		def result_text: [.result.content[]? | select(.type? == "text") | .text | strings] | join("\n");
 		# omp marks a result it cut with a line of its own, "[…]", that says lines were truncated to
-		# a column, that a middle was elided, or where to read the full output
-		# (packages/tui/src/tools/output-meta.ts at the pinned release).
+		# a column, that a middle was elided, where to read the full output, that a line was shown
+		# only in part or exceeds its limit, or that some output was not saved
+		# (packages/tui/src/tools/output-meta.ts at the pinned release). A page notice, "[Showing
+		# lines 1-300 of …]", cuts nothing: it says how to read on. runner/lib/reads.jq holds the
+		# second copy of these seven notices, as omp_cut: the two lists must stay word for word
+		# the same. Both ship in the released-runner probe as separate libraries, so neither can
+		# read the other.
 		def cut: result_text | split("\n")
 			| any(.[]; startswith("[") and endswith("]")
-				and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")));
+				and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")
+					or contains("(partial, ") or test("^\\[Line [0-9]+ is .*exceeds .* limit")
+					or contains("from its middle was not saved") or contains("Full output was not saved")));
 		def outcome:
 			if .isError != true then {result: "ok"}
 			elif .result.details.tooLong? == true then

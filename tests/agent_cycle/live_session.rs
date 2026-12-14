@@ -2126,6 +2126,43 @@ fn the_shipped_policy_keeps_50_kb_of_a_bash_read() -> Result<()> {
     Ok(())
 }
 
+/// With no column limit (`outputMaxColumns: 0`), a `read` of one line longer than omp's per-line
+/// limit, as a `records.jsonl` line of one long message is, returns only that line's first 150 KB
+/// and a notice `[Showing line 1 (partial, …)]`. The job log marks that call `truncated`, so a
+/// probe or a log query sees the cut. The whole 98,000-byte read in the long-answer test, which
+/// the job log does not mark, is its control. No model is called.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_read_of_a_line_over_its_limit_is_marked_truncated() -> Result<()> {
+    let root = scratch("live-long-line")?;
+    let file = root.join("records.jsonl");
+    let model = FakeModel::start(vec![
+        json!({"tool": "read", "input": {"path": file.display().to_string()}}),
+        json!({"text": "done"}),
+    ])?;
+    let run = (|| {
+        let mut text = "a".repeat(700_000);
+        text.push_str("\nsecond line\n");
+        std::fs::write(&file, text)?;
+        run_long_answers(&root, &model, None)
+    })();
+    remove_scratch(&root)?;
+    let run = run?;
+    let (_, text) = step_result(&model.tool_result_texts()?, 0)?;
+    ensure!(
+        text.lines()
+            .any(|line| line.starts_with("[Showing line 1 (partial, ") && line.ends_with(']')),
+        "a read of a 700,000-byte line held no partial-line notice: {} bytes, ending {:?}",
+        text.len(),
+        text.chars().rev().take(120).collect::<String>()
+    );
+    ensure!(
+        field_at(&first_line_of(&run.end.stdout, "read")?, "/truncated") == true,
+        "the job log does not mark the read of a line over its limit"
+    );
+    Ok(())
+}
+
 /// A worker session that reads past omp's compaction threshold compacts and goes on: its later
 /// read still arrives whole, and it ends with its final answer. The model is answered by the order
 /// of its requests, since compaction drops tool results from the history it sends. Its control,
