@@ -3108,6 +3108,8 @@ exec /usr/bin/jq "$@"
             actual.push(row.get(4).copied().unwrap_or(""));
         }
         assert_eq!(actual, expected.map(|(_, _, reader)| reader), "{reads}");
+        let other = table_row(&reads, &["A", "decisions/other.md", "echo:C0EXAMPLE01/old"])?;
+        assert_eq!(other.get(4), Some(&"trial-A.r1w1"), "{reads}");
         assert_eq!(
             rig.json("summary.json")?.pointer("/reads_unknown"),
             Some(&json!({"A":[], "B":["trial-B.r1w1"], "C":[]}))
