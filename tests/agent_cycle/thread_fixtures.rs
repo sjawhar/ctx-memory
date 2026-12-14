@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, runner_lib, scratch, script_function};
+use crate::fixtures::{remove_scratch, runner, runner_lib, scratch, script_function};
 
 const FUNCTIONS: &[&str] = &[
     "assign_threads",
@@ -119,9 +119,6 @@ AGENT_USER=ctx-agent
 SESSION_MINUTES=50
 WORKER_MINUTES=25
 CROSS_MINUTES=15
-CROSS_RECORDS_PER_SESSION=3
-MIN_CROSS_MINUTES=5
-MAX_CROSS_CHUNKS=99
 MIN_WORKER_MINUTES=10
 REVIEW_MINUTES=15
 REVIEW_RESERVE_MINUTES=10
@@ -341,10 +338,31 @@ impl Harness {
             .map(|name| script_function(name))
             .collect::<Result<Vec<_>>>()?
             .join("\n");
+        let threads = runner("lib/threads.sh")?;
+        let mut settings = Vec::new();
+        for name in [
+            "CROSS_RECORDS_PER_SESSION",
+            "MIN_CROSS_MINUTES",
+            "MAX_CROSS_CHUNKS",
+        ] {
+            let prefix = format!("{name}=");
+            let mut assignments = threads.lines().filter(|line| line.starts_with(&prefix));
+            let assignment = assignments
+                .next()
+                .with_context(|| format!("threads.sh has no top-level {name} assignment"))?;
+            ensure!(
+                assignments.next().is_none(),
+                "threads.sh has more than one top-level {name} assignment"
+            );
+            settings.push(assignment);
+        }
+        let settings = settings.join("\n");
         let mut command = Command::new("sh");
         command
             .args(["-eu", "-c"])
-            .arg(format!("{functions}\n{THREAD_PRELUDE}\n{body}\n"))
+            .arg(format!(
+                "{functions}\n{settings}\n{THREAD_PRELUDE}\n{body}\n"
+            ))
             .env("TEST_ROOT", &self.root)
             .env("RUNNER_LIB", runner_lib())
             .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"));
