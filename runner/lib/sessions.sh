@@ -110,7 +110,8 @@ error_class_def() {
 # The job log's lines, from omp's event stream on standard input: one line of JSON for each event
 # it reports, written as that event arrives (docs/deployment.md, "What the job log holds").
 #   - A tool call, when it ends: "type":"tool_call", the tool, the ctx subcommand and the record
-#     paths it names, how it ended ("result": ok, refused with the kinds of the findings that
+#     paths or, for ctx_resolve, the pointers it names, how it ended ("result": ok, refused with the
+#     kinds of the findings that
 #     refused it, stale for a write the record guard refused because a record changed since it
 #     was read, too-long with its "bytes" for an answer a read tool refused as longer than it
 #     returns, exit-<code>, timeout, denied, error, or unfinished for a call still open when the
@@ -128,16 +129,23 @@ error_class_def() {
 # `ctx record show` and `ctx cite verify` when the whole command is that one simple command of plain
 # words; anything more, an operator, a comment, a heredoc or a quoted piece of a word, withholds
 # them all) and only in a record path's shape (contract.jq's record_path, the shape the ledger
-# keeps), a read's path only under CTX_DATA_DIR or skill://, a refused write by the kinds of its
+# keeps), a ctx_resolve call's pointers only in a pointer's shape of at most 300 characters, a
+# read's path only under CTX_DATA_DIR or skill://, a refused write by the kinds of its
 # findings in the server's own vocabulary (a finding's detail can quote the record; an unknown kind
-# reads "other"), names, numbers and the boolean of a cut result. A line lists at most 50 paths and
-# 50 kinds, counting the rest, so it stays under about 17 KB, far under the about 100 KB at which
-# Cloud Logging stops reading a line as JSON. An event the program cannot read is passed over.
+# reads "other"), names, numbers and the boolean of a cut result. A line lists at most 50 paths, 50
+# pointers and 50 kinds, counting the rest, so it stays under about 17 KB, far under the about
+# 100 KB at which Cloud Logging stops reading a line as JSON. An event the program cannot read is
+# passed over.
 summarize_events() {
 	jq -nRc --unbuffered -L "$runner_lib" --arg session "${1-${CTX_SESSION-}}" --arg data "${CTX_DATA_DIR-}" \
 		'include "contract"; '"$(error_class_def)"'
 		def name_shaped: type == "string" and test("^[A-Za-z][A-Za-z0-9_-]{0,63}$");
 		def shown: if record_path then . else "(withheld)" end;
+		# The shape of a pointer as `ctx resolve` takes one: a scheme, a colon, and no space, at most
+		# 300 characters, so 50 of them keep a line within the size below. Anything else a session
+		# passed as a pointer is withheld, so no message text reaches the log.
+		def pointer_shown: if type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,300}$")
+			then . else "(withheld)" end;
 		def listed($name; $limit): length as $all
 			| {($name): .[:$limit]} + (if $all > $limit then {($name + "_omitted"): ($all - $limit)} else {} end);
 		def read_path: if . == null then null
@@ -171,7 +179,8 @@ summarize_events() {
 			elif $tool == "ctx_record_put" then {command: "record put"} + ([.records[]? | .path? | shown] | listed("paths"; 50))
 			elif $tool == "ctx_record_rm" then {command: "record rm", paths: [.path? | shown]}
 			elif $tool == "ctx_record_show" then {command: "record show", paths: [.path? | shown]}
-			elif $tool | IN("ctx_rules", "ctx_resolve", "ctx_open", "ctx_pending", "ctx_search", "ctx_dossier") then
+			elif $tool == "ctx_resolve" then {command: "resolve"} + ([.pointers[]? | pointer_shown] | listed("pointers"; 50))
+			elif $tool | IN("ctx_rules", "ctx_open", "ctx_pending", "ctx_search", "ctx_dossier") then
 				{command: ($tool | ltrimstr("ctx_"))}
 			elif $tool == "read" or $tool == "grep" or $tool == "glob" then {path: (.path? | read_path)}
 			else {} end;

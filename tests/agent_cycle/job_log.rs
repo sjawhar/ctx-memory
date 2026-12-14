@@ -1185,3 +1185,61 @@ fn a_refused_long_answer_is_too_long_with_its_size() -> Result<()> {
     );
     Ok(())
 }
+
+/// A refused `ctx_resolve` names the message no session could read, so the operator can release
+/// its thread: the job log keeps the call's pointers, each in a pointer's shape, and withholds
+/// anything else a session passed as one, so no text of a message reaches the log. At most 50
+/// are listed, with the rest counted. Its control, in the same test: a call whose pointer is no
+/// pointer keeps none of it.
+#[test]
+fn a_resolve_call_names_its_pointers_in_a_pointers_shape() -> Result<()> {
+    let mut many = vec![json!("echo:C0EXAMPLE01/1"), json!("Ada wrote: SECRET text")];
+    many.extend((0..60).map(|n| json!(format!("slack:C0EXAMPLE02/{n}"))));
+    let events = [
+        start(
+            "r0",
+            "ctx_resolve",
+            &json!({"pointers": ["echo:C0EXAMPLE01/1"], "thread": true, "newest": 200}),
+        ),
+        end(
+            "r0",
+            "ctx_resolve",
+            "answer too long: 300000 bytes, over the 262144-byte limit of ctx_resolve; \
+             nothing of it was returned. SECRET",
+            &json!({"exitCode": 0, "bytes": 300_000, "tooLong": true}),
+            true,
+        ),
+        start("r1", "ctx_resolve", &json!({"pointers": many})),
+        end(
+            "r1",
+            "ctx_resolve",
+            "{}",
+            &json!({"exitCode": 0, "bytes": 2}),
+            false,
+        ),
+    ];
+    let log = summarized(&stdout_of(&events))?;
+    let lines = lines_of(&log, "tool_call")?;
+    let mut kept = vec![json!("echo:C0EXAMPLE01/1"), json!("(withheld)")];
+    kept.extend((0..48).map(|n| json!(format!("slack:C0EXAMPLE02/{n}"))));
+    assert_eq!(
+        lines,
+        [
+            tool_line(
+                "WARNING",
+                &json!({"tool": "ctx_resolve", "command": "resolve",
+                    "pointers": ["echo:C0EXAMPLE01/1"], "result": "too-long", "bytes": 300_000}),
+            ),
+            tool_line(
+                "INFO",
+                &json!({"tool": "ctx_resolve", "command": "resolve",
+                    "pointers": kept, "pointers_omitted": 12, "result": "ok"}),
+            ),
+        ]
+    );
+    ensure!(
+        !serde_json::to_string(&log)?.contains("SECRET"),
+        "control: a call's text reached the job log"
+    );
+    Ok(())
+}

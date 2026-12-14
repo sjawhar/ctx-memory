@@ -2021,7 +2021,11 @@ fn the_read_tools_passed_their_argv_and_logged_one_line_each(run: &LongRun) -> R
         [
             ok("ctx_rules", "rules"),
             shown("decisions/big.md", "INFO", json!({"result": "ok"})),
-            ok("ctx_resolve", "resolve"),
+            tool_line(
+                "INFO",
+                &json!({"tool": "ctx_resolve", "command": "resolve",
+                    "pointers": ["echo:C0EXAMPLE01/1"], "result": "ok"}),
+            ),
             ok("ctx_open", "open"),
             ok("ctx_pending", "pending"),
             ok("ctx_search", "search"),
