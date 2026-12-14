@@ -1187,6 +1187,49 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
     Ok(())
 }
 
+/// A waiting thread's failure names the session that held a note it counts the failure for, not
+/// one whose notes count none: the first session applies a, b and c without the citation, and the
+/// second (d.md) does not finish, so the dropped acknowledgements of a, b and c count no failure
+/// and the failure is d's. The worker emits d first; the control in the same test emits it last.
+#[test]
+fn a_waiting_threads_failure_names_the_session_of_a_note_it_counts() -> Result<()> {
+    for order in [["d", "a", "b", "c"], ["a", "b", "c", "d"]] {
+        let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        std::fs::write(
+            h.root.join("after-session"),
+            r#"#!/bin/sh
+case "$1" in *.r1x2) ;; *) exit 0 ;; esac
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"bash"}]}}' >> "$1.events.json"
+"#,
+        )?;
+        let notes: Vec<Value> = order
+            .iter()
+            .map(|name| proved(&format!("decisions/{name}.md"), PROOF))
+            .collect();
+        h.put(
+            "answers",
+            &json!([
+                worker(json!({"handed_on":"decisions/a.md","pointers":[NEW]}), &notes),
+                {"written":["decisions/a.md","decisions/b.md","decisions/c.md"]},
+                {}
+            ]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            !out.status.success(),
+            "{order:?}: the round passed: {stderr}"
+        );
+        let state = h.get("data/agent-sessions/thread-state.json")?;
+        assert_eq!(
+            state.pointer(&format!("/failed/{KEY}/sessions")),
+            Some(&json!(["trial-test.r1x2"])),
+            "{order:?}: {state}\n{stderr}"
+        );
+    }
+    Ok(())
+}
+
 /// A handed-on pointer's ledger line names the session that applied the record it names: notes
 /// on four records go to two cross sessions, the first declines its three and the second applies
 /// d.md, so the line for the pointer names `decisions/d.md` and the second session.

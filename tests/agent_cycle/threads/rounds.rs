@@ -1922,6 +1922,33 @@ fn a_first_cross_session_that_never_started_counts_no_failure() -> Result<()> {
     Ok(())
 }
 
+/// A round whose notes name more records than `MAX_CROSS_CHUNKS` sessions hold starts no cross
+/// session and says so; no session was given the notes, so their threads count no failure.
+#[test]
+fn notes_past_the_chunk_limit_count_no_failure() -> Result<()> {
+    let h = Harness::new("thread-cross-chunk-limit")?;
+    two_chunk_notes(&h)?;
+    h.put("answers", &json!([{"notes":notes_a_b(&h)?}]))?;
+    let out = h.run("MAX_CROSS_CHUNKS=1; run_thread_round 1 || :")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "run-cycle: round 1: the notes name more records than 1 cross-thread sessions hold; the step does not finish"
+        ),
+        "{stderr}"
+    );
+    assert!(!h.calls().contains("start trial-test.r1x"), "{stderr}");
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    ensure!(
+        state
+            .get("failed")
+            .and_then(Value::as_object)
+            .is_none_or(serde_json::Map::is_empty),
+        "{state}\n{stderr}"
+    );
+    Ok(())
+}
+
 /// The last cross session writes the cycle log, which names every declined and unapplied note,
 /// so its round file's `earlier` lists the earlier chunks' notes with their acknowledgements.
 #[test]
