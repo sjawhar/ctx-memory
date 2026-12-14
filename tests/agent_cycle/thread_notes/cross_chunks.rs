@@ -458,3 +458,29 @@ run_thread_round 3"#,
     assert!(!h.calls().contains("start trial-test.r2x2"), "{stderr}");
     Ok(())
 }
+
+#[test]
+fn cite_check_failure_after_all_chunks_keeps_note_unacknowledged() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    h.put(
+        "answers",
+        &gate_answers(
+            cross(
+                vec![ack("decisions/x.md", None)],
+                vec![],
+                &["decisions/x.md"],
+            ),
+            gate_applies(),
+        ),
+    )?;
+    let out = h.run("cite_gate_failures() { return 1; }; run_thread_round 1 || :")?;
+    let notes = h.get("data/agent-sessions/trial-test.r1.notes.json")?;
+    assert_eq!(
+        notes[0]["ack"],
+        "none",
+        "{}\n{notes}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(state_count(&h)?, None);
+    Ok(())
+}

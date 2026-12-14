@@ -880,7 +880,11 @@ run_cross_steps() {
 		cross_chunk_failed
 		return 1
 	fi
-	gate_failed="$(cite_gate_failures "$cross_dirs" "$gate_candidates")" || return 1
+	if ! gate_failed="$(cite_gate_failures "$cross_dirs" "$gate_candidates")"; then
+		chunk_started=false
+		cross_chunk_failed
+		return 1
+	fi
 	gate_failed="$(printf '%s\n' "$gate_failed" "${round_gate_items:-[]}" | jq -cs '.[0]+.[1]')"
 	cross_stage=gate
 	run_cite_gate "$gate_failed" || return 1
