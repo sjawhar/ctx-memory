@@ -58,14 +58,22 @@ fn a_secondary_limit_pauses_the_reads_and_retries_once() -> Result<()> {
         .get(19)
         .context("control has fewer than 20 requests")?;
     let next = control.get(20).context("control has no next request")?;
-    assert!(next.at.duration_since(twentieth.answered) < Duration::from_millis(800));
-    let (observed, requests) = run(vec![limited(20, 4000, Some(1))], 1)?;
+    let gap = next.at.duration_since(twentieth.answered);
+    assert!(
+        gap < Duration::from_secs(2),
+        "the control run waited {gap:?} with nothing refused"
+    );
+    let (observed, requests) = run(vec![limited(20, 4000, Some(3))], 1)?;
     let requests = requests.first().context("missing run")?;
     let refusal = requests.get(19).context("missing refusal")?;
     let retry = requests.get(20).context("missing retry")?;
     assert_eq!(refusal.status, 403);
     assert_eq!(retry.target, refusal.target);
-    assert!(retry.at.duration_since(refusal.answered) >= Duration::from_millis(900));
+    let waited = retry.at.duration_since(refusal.answered);
+    assert!(
+        waited >= Duration::from_millis(2500),
+        "the retry came {waited:?} after the refusal, before its 3 s retry-after"
+    );
     let actual = serde_json::to_value(observed.windows.first().context("missing window")?)?;
     assert_eq!(
         actual,
@@ -79,7 +87,9 @@ fn a_secondary_limit_pauses_the_reads_and_retries_once() -> Result<()> {
             .stderr
             .iter()
             .flat_map(|s| s.lines())
-            .filter(|s| s.starts_with("github: GitHub limited the request rate ("))
+            .filter(|s| s.starts_with(
+                "github: GitHub limited the request rate (403, retry-after 3 s); the source waits until "
+            ))
             .count(),
         1
     );
@@ -117,7 +127,7 @@ fn a_retry_is_not_sent_when_the_refusal_drops_below_the_floor() -> Result<()> {
     let next = first.get(20).context("no request after the refusal")?;
     let gap = next.at.duration_since(refusal.answered);
     assert!(
-        gap < Duration::from_millis(800),
+        gap < Duration::from_secs(2),
         "the run waited {gap:?} after the rate-floor refusal"
     );
     assert!(observed
@@ -140,7 +150,7 @@ fn a_spent_primary_limit_is_not_waited_for() -> Result<()> {
     let next = first.get(20).context("no later request")?;
     let gap = next.at.duration_since(refused.answered);
     assert!(
-        gap < Duration::from_millis(800),
+        gap < Duration::from_secs(2),
         "the run waited {gap:?} after a spent primary limit"
     );
     assert_eq!(
