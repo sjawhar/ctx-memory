@@ -52,6 +52,7 @@ printf '%s' "$results" | jq -r '
     def outcome($s;$key):
         ($s.done//[]|map(select(.thread==$key))|first) as $done
         | if $s.kind=="cross" then "cross"
+          elif $s.kind=="review" then "review"
           elif $done==null then "not-done"
           elif any($done.dispositions[]?;has("record")) then "written"
           else "none" end;

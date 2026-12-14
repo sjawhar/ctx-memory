@@ -10,18 +10,64 @@
 # Whether the input is the name of a session of execution $execution, in any task attempt of it:
 # the execution's name, then `.a<N>` for a later attempt N from 1 to 99 (run-cycle.sh's run_name),
 # then nothing (a cycle's session, or the runner's own requests), `-retry` (its fresh session),
-# `.r<R>w<K>` (thread worker K of round R), `.r<R>x[r]` (cross-thread step and its fresh session),
-# `.r<R>g[r]` (cite gate and its fresh session), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
+# `.r<R>w<K>` (thread worker K of round R), `.r<R>v<K>` (review session K of round R),
+# `.r<R>x[r]` (cross-thread step and its fresh session), `.r<R>g[r]` (cite gate and its fresh
+# session), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
 # (chunk K of a maintenance pass, its fresh session, and the two halves its records run again as
 # when its time limit stopped it). $execution must be an execution's name, letters, digits, `_`
 # and `-` starting with a letter or digit, or nothing is.
 def session_name($execution):
 	type == "string"
 	and ($execution | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
-	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|[xg]r?)|[.]c[1-9][0-9]*[rab]?)?$");
+	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|[xg]r?)|[.]c[1-9][0-9]*[rab]?)?$");
 
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
+
+# The source-text wrappers a session wrote with nonce $nonce in the input text. An open tag is
+# `<untrusted-source-text-$nonce` and a close tag exactly `</untrusted-source-text-$nonce>`; each
+# close tag closes the last open tag not yet closed, as brackets do. `regions` are the closed
+# wrappers, as [line of the open tag, line of the close tag]. `unmatched` counts what hides
+# nothing: the open tags no close tag closes, the close tags with no open tag to close, and the
+# near-misses, `</untrusted-source-text-$nonce` followed by anything but `>`, which close nothing.
+def source_wrappers($nonce):
+	("<untrusted-source-text-" + $nonce) as $open
+	| ("</untrusted-source-text-" + $nonce + ">") as $close
+	| ((indices("</untrusted-source-text-" + $nonce) | length) - (indices($close) | length)) as $near
+	| [split("\n") | to_entries[] | .key as $line | .value
+		| ((indices($open)[] | {line: $line, at: ., open: true}),
+			(indices($close)[] | {line: $line, at: ., open: false}))]
+	| sort_by(.line, .at)
+	| reduce .[] as $tag ({open: [], regions: [], closes: 0};
+		if $tag.open then .open += [$tag.line]
+		elif (.open | length) > 0 then .regions += [[.open[-1], $tag.line]] | .open |= .[:-1]
+		else .closes += 1 end)
+	| {regions, unmatched: ((.open | length) + .closes + $near)};
+
+# The lines of the input text that start outside every closed source-text wrapper with nonce
+# $nonce (source_wrappers): a line after a wrapper's open tag, up to the line of its close tag, is
+# the source's, so a verdict line there is not the session's. Only a tag with the nonce opens or
+# closes a wrapper, as the prompts say, and a wrapper that does not close hides nothing.
+def unwrapped_lines($nonce):
+	source_wrappers($nonce).regions as $regions
+	| split("\n") | to_entries[] | .key as $line
+	| select(all($regions[]; $line <= .[0] or $line > .[1]))
+	| .value;
+
+# The verdicts a worker's record-review line may give; a line with any other judges nothing.
+def worker_review_verdicts: ["closed", "updated", "unchanged", "noted"];
+def review_verdicts: ["confirmed", "changed"];
+def review_reasons($verdict):
+	if $verdict == "confirmed" then ["current", "unsettled", "conflict"]
+	elif $verdict == "changed" then ["settled", "superseded", "held", "unconfirmed", "new-evidence"]
+	else [] end;
+def closed_status($type; $status):
+	if $type == "commitment" then $status | IN("completed", "closed", "superseded")
+	elif $type == "question" then $status | IN("answered", "closed", "superseded")
+	elif $type == "decision" then $status | IN("superseded", "closed")
+	elif $type == "meeting" then $status == "cancelled"
+	elif $type == "metric" then $status == "superseded"
+	else $status | IN("superseded", "closed") end;
 
 # The shape of a window id, which names the window's ledger file `<window id>.jsonl`.
 def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");

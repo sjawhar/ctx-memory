@@ -599,6 +599,20 @@ fn run_omp(
     env: &[(&str, &str)],
     extra: &[&str],
 ) -> Result<SessionEnd> {
+    run_omp_with(omp, root, model, prompt, env, |arguments| {
+        arguments.extend(extra.iter().map(|word| (*word).to_owned()));
+    })
+}
+
+/// [`run_omp`], with `edit` given the runner's arguments, the prompt left off, to change.
+fn run_omp_with(
+    omp: &std::ffi::OsStr,
+    root: &Path,
+    model: &FakeModel,
+    prompt: &str,
+    env: &[(&str, &str)],
+    edit: impl FnOnce(&mut Vec<String>),
+) -> Result<SessionEnd> {
     let home = root.join("home");
     let workspace = root.join("workspace");
     let sessions = root.join("sessions");
@@ -638,7 +652,7 @@ fn run_omp(
     let prompt_argument = arguments
         .pop()
         .context("run-cycle.sh passes omp no prompt")?;
-    arguments.extend(extra.iter().map(|word| (*word).to_owned()));
+    edit(&mut arguments);
     arguments.push(prompt_argument);
     let ctx_dir = Path::new(env!("CARGO_BIN_EXE_ctx"))
         .parent()
@@ -1653,4 +1667,159 @@ fn a_live_session_a_gateway_error_ends_gets_one_fresh_session() -> Result<()> {
         verdict.stderr
     );
     Ok(())
+}
+
+/// Every regular file under `dir`, links not followed, that holds `token`, but for `skip`.
+fn files_holding(dir: &Path, token: &[u8], skip: &[&Path]) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let kind = std::fs::symlink_metadata(&path)?.file_type();
+        if kind.is_dir() {
+            found.extend(files_holding(&path, token, skip)?);
+        } else if kind.is_file()
+            && !skip.contains(&path.as_path())
+            && std::fs::read(&path)?
+                .windows(token.len())
+                .any(|window| window == token)
+        {
+            found.push(path.display().to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// Every session runs as one user, and what one session's model said or ran (a worker's verdict
+/// lines among it) must reach no file another session could read. With no transcript, omp keeps
+/// none of it anywhere it writes: HOME, its data, state and cache directories (the image's
+/// XDG directories, which the session's user can write) and scratch. The control runs the same
+/// session with `--session-dir` in place of `--no-session`, and the same search finds the text.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_session_leaves_no_model_or_tool_text_on_disk() -> Result<()> {
+    let omp = pinned_omp()?;
+    let token = format!("ctx-text-probe-{}", std::process::id());
+    let search = |label: &str, keep_transcript: bool| -> Result<Vec<String>> {
+        let root = scratch(label)?;
+        let model = FakeModel::start(vec![
+            json!({"tool": "bash", "input": {"command": format!("ctx search '{token}'")}}),
+            json!({"text": format!("record-review {{\"thread\":\"{token}\"}}")}),
+        ])?;
+        let xdg = root.join("xdg");
+        let data = xdg.join("data").display().to_string();
+        let state = xdg.join("state").display().to_string();
+        let cache = xdg.join("cache").display().to_string();
+        let sessions = root.join("sessions").display().to_string();
+        let end = run_omp_with(
+            &omp,
+            &root,
+            &model,
+            "Run the scripted probe.",
+            &[
+                ("XDG_DATA_HOME", &data),
+                ("XDG_STATE_HOME", &state),
+                ("XDG_CACHE_HOME", &cache),
+            ],
+            |arguments| {
+                if keep_transcript {
+                    arguments.retain(|word| word != "--no-session");
+                    arguments.extend(["--session-dir".to_owned(), sessions.clone()]);
+                }
+            },
+        )?;
+        let stdout = root.join("omp.stdout");
+        let stderr = root.join("omp.stderr");
+        let found = files_holding(&root, token.as_bytes(), &[&stdout, &stderr]);
+        let answered = end
+            .stdout
+            .contains(&format!("record-review {{\\\"thread\\\":\\\"{token}"));
+        let searched = model
+            .tool_results()?
+            .iter()
+            .any(|(id, _, _)| id == "toolu_0");
+        remove_scratch(&root)?;
+        ensure!(
+            end.status.success() && answered && searched,
+            "{label}: the session did not run its tool and answer (exit {}): {}",
+            end.status,
+            end.stderr
+        );
+        found
+    };
+    let closed = search("live-no-transcript", false)?;
+    ensure!(
+        closed.is_empty(),
+        "a session with no transcript left its model's or tool's text in {closed:?}"
+    );
+    let open = search("live-transcript-control", true)?;
+    ensure!(
+        !open.is_empty(),
+        "with --session-dir the search found no transcript, so it proves nothing"
+    );
+    Ok(())
+}
+
+/// A worker's capture is omp's whole event stream, one JSON event a line, and the runner reads the
+/// worker's verdicts from every line of it: of the two records the live session judged, the one it
+/// updated is not reviewed, and the one it left unchanged is, though the worker's assignment does
+/// not list it. No model is called.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_workers_verdicts_decide_what_is_reviewed() -> Result<()> {
+    let omp = pinned_omp()?;
+    let root = scratch("live-review-items")?;
+    let verdict = |record: &str, verdict: &str| json!({"thread":"A","record":record,"verdict":verdict,"reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
+    let answer = format!(
+        "record-review {}\nrecord-review {}\nthread-result {}",
+        verdict("decisions/x.md", "updated"),
+        verdict("decisions/y.md", "unchanged"),
+        json!({"done":[],"notes":[]})
+    );
+    let model = FakeModel::start(vec![
+        json!({"tool": "bash", "input": {"command": "ctx rules"}}),
+        json!({ "text": answer }),
+    ])?;
+    let queued = run_session(&omp, &root, &model, "Run the scripted probe.", &[], &[])
+        .and_then(|end| review_queue(&root, &end.stdout));
+    remove_scratch(&root)?;
+    assert_eq!(
+        queued?,
+        json!([{"record":"decisions/y.md","worker":"worker","threads":["A"],"attempts":0}])
+    );
+    Ok(())
+}
+
+/// What the runner's `review_items` queues for review from a worker named `worker` whose capture
+/// is `events` and whose assignment lists `decisions/x.md` in thread A, every record being open.
+fn review_queue(root: &Path, events: &str) -> Result<Value> {
+    let lines = events
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    ensure!(
+        lines > 2 && events.contains("record-review "),
+        "the session's stream is not a capture of many events holding the verdicts: {events}"
+    );
+    std::fs::write(root.join("worker.events.json"), events)?;
+    std::fs::write(
+        root.join("worker.threads.json"),
+        json!({"threads":[{"thread_key":"A","records":["decisions/x.md"]}]}).to_string(),
+    )?;
+    let out = Command::new("sh")
+        .args(["-eu", "-c"])
+        .arg(format!(
+            "{}\nround=1\nnonce=0123456789abcdef0123456789abcdef\n{}\n{}\nctx() {{ printf '%s\\n' '{{\"data\":{{\"frontmatter\":{{\"type\":\"decision\",\"status\":\"open\"}}}}}}'; }}\nreview_items \"$1/worker\" 0",
+            crate::fixtures::runner_lib_setting(),
+            crate::fixtures::script_function("report_unbalanced_wrappers")?,
+            crate::fixtures::script_function("review_items")?
+        ))
+        .arg("sh")
+        .arg(root)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "review_items failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).context("review_items' answer")
 }

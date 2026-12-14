@@ -96,7 +96,7 @@
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
 #                        as CTX_SESSION, every commit the session makes and every request this
 #                        execution sends the server: letters, digits, '_' and '-', starting with a
-#                        letter or digit, not ending in -retry, at most 118 characters. Unset or
+#                        letter or digit, not ending in -retry, at most 116 characters. Unset or
 #                        empty, the name is CLOUD_RUN_EXECUTION, which Cloud Run gives each
 #                        execution
 #   CLOUD_RUN_TASK_ATTEMPT
@@ -146,17 +146,18 @@ esac
 # be, since a name holds no '.'. So no attempt meets an earlier one's transcript, capture, status,
 # end or termination marker, or result at its own sessions' names. Its sessions are run_name
 # (a cycle's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker),
-# run_name.r<R>x[r] (a cross-thread step), run_name.r<R>g (a cite gate) and
+# run_name.r<R>v<K> (a review), run_name.r<R>x[r] (a cross-thread step), run_name.r<R>g (a cite gate) and
 # run_name.c<K>[r|a|b] (a maintenance pass's chunk, its fresh session and its two halves), the
-# names contract.jq's session_name takes; the longest,
-# "<name>.a99-retry", fits the 128 characters a session id may hold.
+# names contract.jq's session_name takes. A run has at most 99 rounds and a round at most 999
+# review sessions (threads.sh's LAST_ROUND and MAX_ROUND_REVIEWS), so the longest,
+# "<name>.a99.r99v999", fits the 128 characters a session id may hold.
 task_attempt="${CLOUD_RUN_TASK_ATTEMPT:-0}"
 case "$task_attempt" in
 [0-9] | [1-9][0-9]) ;;
 *) refuse "CLOUD_RUN_TASK_ATTEMPT must be a whole number from 0 to 99, written without a leading zero: '$(printf %s "$task_attempt" | tr -c '0-9' '?')'" ;;
 esac
-[ "${#execution}" -le 118 ] ||
-	refuse "CTX_EXECUTION (on Cloud Run, CLOUD_RUN_EXECUTION) must be at most 118 characters, so a later attempt's retry's name fits a session id: '$execution'"
+[ "${#execution}" -le 116 ] ||
+	refuse "CTX_EXECUTION (on Cloud Run, CLOUD_RUN_EXECUTION) must be at most 116 characters, so a later attempt's longest session name fits a session id: '$execution'"
 run_name="$execution"
 [ "$task_attempt" -eq 0 ] || run_name="$execution.a$task_attempt"
 # The window cap is optional, and a positive whole number when it is set: 0, and any leading-zero
@@ -182,6 +183,16 @@ case "$CTX_THREADS_PER_SESSION" in
 *) refuse "CTX_THREADS_PER_SESSION must be a whole number from 1 to 50: '$CTX_THREADS_PER_SESSION'" ;;
 esac
 
+CTX_REVIEW_WORKERS="${CTX_REVIEW_WORKERS:-$((3 * CTX_INGEST_WORKERS))}"
+case "$CTX_REVIEW_WORKERS" in
+[1-9] | 1[0-9] | 2[0-4]) ;;
+*) refuse "CTX_REVIEW_WORKERS must be a whole number from 1 to 24: '$CTX_REVIEW_WORKERS'" ;;
+esac
+if [ "${CTX_REVIEW_CLOSED_PATHS+x}" = x ]; then
+	case "$CTX_REVIEW_CLOSED_PATHS" in
+	"" | [!/]* | *: | *:[!/]*) refuse "CTX_REVIEW_CLOSED_PATHS must name absolute paths: '$CTX_REVIEW_CLOSED_PATHS'" ;;
+	esac
+fi
 # The user the session runs as, the file it reads the model key from, and the models.yml it reads
 # its one model provider from, written from CTX_MODELS_FILE. The user and its HOME are the
 # image's own (docs/deployment.md, "The ingest cycle").
@@ -201,6 +212,7 @@ replay_file=
 release_key=
 release_reason=
 replay_mode=false
+review_only=false
 case "$#:${1:-}" in
 0:) ;;
 2:maintain)
@@ -210,8 +222,9 @@ case "$#:${1:-}" in
 	esac
 	;;
 2:replay) replay_file="$2"; CTX_INGEST_MODE=threads; replay_mode=true ;;
+1:review) review_only=true; CTX_INGEST_MODE=threads ;;
 3:release) release_key="$2"; release_reason="$3"; CTX_INGEST_MODE=threads ;;
-*) refuse "usage: run-cycle.sh [maintain <pass> | replay <absolute pointers file> | release <thread key> <reason>]" ;;
+*) refuse "usage: run-cycle.sh [maintain <pass> | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
 esac
 
 # One run of each role at a time. Cloud Scheduler starts the job on its schedule whether or not
@@ -351,7 +364,7 @@ done
 # followed or not, and neither a file it holds, the directory nor a directory above them may be
 # ctx-agent's or writable by group or others, so no one but root could have put a file or a link
 # there.
-RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh threads.sh"
+RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh threads.sh review.sh"
 case "$0" in
 */*) runner_lib="${0%/*}" ;;
 *) runner_lib=. ;;
@@ -376,6 +389,8 @@ done
 . "$runner_lib/context.sh"
 # shellcheck source=lib/threads.sh
 . "$runner_lib/threads.sh"
+# shellcheck source=lib/review.sh
+. "$runner_lib/review.sh"
 # shellcheck source=lib/passes.sh
 . "$runner_lib/passes.sh"
 
@@ -496,7 +511,7 @@ EOF
 # be too large for the server to answer at all.
 pending=
 windows=0
-if [ -z "$pass" ] && [ -z "$replay_file" ]; then
+if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
 	if [ -n "${CTX_CYCLE_MAX_WINDOWS-}" ]; then
 		set -- --limit "$CTX_CYCLE_MAX_WINDOWS"
 	else
@@ -518,9 +533,16 @@ if [ -z "$pass" ] && [ -z "$replay_file" ]; then
 		exit "$status"
 	fi
 
+	# A thread-mode cycle with no window still drains the reviews earlier runs left waiting; with
+	# none waiting it has nothing to do either. A state that cannot be read is load_thread_state's
+	# to refuse, so it keeps the cycle going.
 	if [ "$windows" -eq 0 ] && [ -z "$release_key" ]; then
-		echo "run-cycle: no pending windows; nothing to ingest"
-		exit 0
+		idle_state="$CTX_DATA_DIR/agent-sessions/thread-state.json"
+		if [ "$CTX_INGEST_MODE" != threads ] || [ ! -e "$idle_state" ] ||
+			jq -e '(.reviews // []) | length == 0' "$idle_state" >/dev/null 2>&1; then
+			echo "run-cycle: no pending windows; nothing to ingest"
+			exit 0
+		fi
 	fi
 fi
 
@@ -544,9 +566,10 @@ if [ -e "$session_dir.events.json" ] && ! seal_session "$session_dir"; then
 fi
 # When this cycle started, in a file of root's that the next cycle reads to judge whether this
 # one can still be running. Written before the directory is handed over, so the session never
-# owns it; the directory's own mtime would not do, because omp makes entries in it long after it
-# starts. A file left by an earlier attempt of this execution is removed first rather than
-# written through, because a link the session left there would send root's write elsewhere.
+# owns it; the directory's own mtime would not do, because the session's user owns the directory
+# while it runs and could change it. A file left by an earlier attempt of this execution is removed
+# first rather than written through, because a link the session left there would send root's
+# write elsewhere.
 rm -f "$session_dir/.started"
 : >"$session_dir/.started"
 chown "$AGENT_USER" "$session_dir"
@@ -568,13 +591,14 @@ printf '%s\n' "$unsealed" | while IFS= read -r dir; do
 	fi
 done
 # A capture that a seal could not move stays beside its directory (seal_session). Once that
-# directory is sealed, root's and closed to writes, no session of it is running, so it is moved
-# in now. A directory still open belongs to a cycle that may still run, or that the loop above
-# just left alone.
+# directory is sealed, root's and closed to writes, and its start stamp is old, no session of it is
+# running, so it is moved in now. A directory still open, or one whose session started recently,
+# belongs to a cycle that may still run, or that the loop above just left alone.
 for capture in "$CTX_DATA_DIR"/agent-sessions/*.events.json; do
 	dir="${capture%.events.json}"
 	[ -f "$capture" ] && [ "$dir" != "$session_dir" ] || continue
 	[ -n "$(find "$dir" -maxdepth 0 -type d -user 0 ! -perm /022 2>/dev/null)" ] || continue
+	! session_is_live "$dir" || continue
 	if seal_session "$dir"; then
 		echo "run-cycle: moved $capture, which a cycle could not move, into $dir"
 	fi
@@ -647,15 +671,16 @@ unreadable_windows() {
 
 # What on the share the session's user can write, one path a line: the share's top level, the
 # windows directory and every completed window in it, every other cycle's transcript directory,
-# which is what a write or a rename on the share would go through, and the disposition ledger and
-# each of its files. A deeper walk would read every cached embedding on each run, and a window
-# still staged is the fetch's until it is published, when it is checked like the rest.
+# which is what a write or a rename on the share would go through, and the disposition ledger's
+# directory, which is root's and closed to that user, so no file in it can be reached. A deeper walk
+# would read every cached embedding on each run, and a window still staged is the fetch's until it
+# is published, when it is checked like the rest.
 share_writable() {
 	set --
 	for window in $(completed_windows); do
 		set -- "$@" "$CTX_DATA_DIR/windows/$window"
 	done
-	writable_paths="$(as_agent_user find "$CTX_DATA_DIR" "$CTX_DATA_DIR/agent-sessions" "$ledger_dir" -maxdepth 1 \
+	writable_paths="$(as_agent_user find "$CTX_DATA_DIR" "$CTX_DATA_DIR/agent-sessions" -maxdepth 1 \
 		-path "$CTX_DATA_DIR/windows" -prune -o -path "$session_dir" -prune -o -writable -print)" || return "$?"
 	printf '%s\n' "$writable_paths" | while IFS= read -r writable_path; do
 		[ -n "$writable_path" ] || continue
@@ -665,7 +690,7 @@ share_writable() {
 		fi
 		printf '%s\n' "$writable_path"
 	done
-	as_agent_user find "$CTX_DATA_DIR/windows" "$@" -maxdepth 0 -writable -print
+	as_agent_user find "$CTX_DATA_DIR/windows" "$ledger_dir" "$@" -maxdepth 0 -writable -print
 }
 
 # Stops the cycle before a session unless the session's user can read every window after window
@@ -718,11 +743,17 @@ if [ -z "$pass" ]; then
 	refuse_unreadable_windows "$marker_window"
 fi
 # The disposition ledger is root's: the runner writes it after each session (write_dispositions),
-# and a session that could write a line in it could pass a window it never read. It is made here
-# the first time, as root, and a ledger the session's user can write starts no session.
+# and a session that could write a line in it could pass a window it never read. A line also says
+# what a worker made of a message, the record it found it in among them, which no review may read,
+# and the runner, as root, is its only reader: the directory is root's 0700, and an older one an
+# earlier release made 0755 is closed to all but its owner here too. It is made here the first
+# time, as root, and a ledger the session's user can write starts no session.
 ledger_dir="$CTX_DATA_DIR/dispositions"
-if [ ! -d "$ledger_dir" ] && ! mkdir -m 0755 "$ledger_dir"; then
+if [ ! -d "$ledger_dir" ] && ! mkdir -m 0700 "$ledger_dir"; then
 	refuse "could not make the disposition ledger $ledger_dir"
+fi
+if ! chmod go-rwx "$ledger_dir"; then
+	refuse "could not close the disposition ledger $ledger_dir"
 fi
 if as_agent_user /usr/bin/test -w "$ledger_dir"; then
 	refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"

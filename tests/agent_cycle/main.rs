@@ -14,6 +14,7 @@ mod passes;
 mod policy;
 mod probe;
 mod repeats;
+mod review_capture;
 mod thread_fixtures;
 mod thread_notes;
 mod threads;

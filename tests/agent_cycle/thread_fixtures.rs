@@ -13,7 +13,22 @@ use crate::fixtures::{remove_scratch, runner_lib, scratch, script_function};
 const FUNCTIONS: &[&str] = &[
     "assign_threads",
     "thread_result",
-    "review_notes",
+    "lock_session",
+    "lock_round_workers",
+    "session_family_is_live",
+    "lock_readable_sessions",
+    "report_unbalanced_wrappers",
+    "review_items",
+    "review_inputs",
+    "review_isolation_check",
+    "review_prompt",
+    "review_minutes_left",
+    "review_count_attempts",
+    "review_result",
+    "review_phase",
+    "seal_session",
+    "session_is_live",
+    "model_error_fields",
     "drop_missing_thread_records",
     "thread_dispositions",
     "ledger_complete",
@@ -24,6 +39,8 @@ const FUNCTIONS: &[&str] = &[
     "write_dispositions",
     "drop_missing_records",
     "missing_records",
+    "report_waiting_reviews",
+    "drainable_reviews",
     "last_model_message",
     "last_answer_line",
     "load_thread_state",
@@ -38,6 +55,7 @@ const FUNCTIONS: &[&str] = &[
     "bound_context",
     "worker_prompt",
     "write_session_result",
+    "run_cross_steps",
     "thread_session_fields",
     "run_thread_round",
     "run_threads",
@@ -97,10 +115,17 @@ SESSION_MINUTES=50
 WORKER_MINUTES=25
 CROSS_MINUTES=15
 MIN_WORKER_MINUTES=10
+REVIEW_MINUTES=15
+REVIEW_RESERVE_MINUTES=10
+MIN_REVIEW_MINUTES=5
+REVIEW_RECORDS_PER_SESSION=8
 RUN_MINUTES=50
 MAX_ROUNDS=9
+LAST_ROUND=99
+MAX_ROUND_REVIEWS=999
 MESSAGES_PER_SESSION=150
 CTX_INGEST_WORKERS=4
+CTX_REVIEW_WORKERS=$((3 * CTX_INGEST_WORKERS))
 CTX_THREADS_PER_SESSION=8
 replay_file=
 replay_mode=false
@@ -116,7 +141,45 @@ passed_unreadable=
 CTX_SESSION="$run_name"
 CTX_INGEST_MODE=threads
 nonce=0123456789abcdef0123456789abcdef
-as_agent_user() { return 1; }
+HOME="$TEST_ROOT/home"
+TMPDIR="$TEST_ROOT/tmp"
+export HOME TMPDIR
+mkdir -p "$HOME" "$TMPDIR"
+XDG_DATA_HOME="$TEST_ROOT/xdg/data"
+XDG_STATE_HOME="$TEST_ROOT/xdg/state"
+XDG_CACHE_HOME="$TEST_ROOT/xdg/cache"
+mkdir -p "$XDG_DATA_HOME/omp" "$XDG_STATE_HOME/omp" "$XDG_CACHE_HOME/omp"
+getent() {
+    if [ "$#" -eq 2 ] && [ "$1" = passwd ] && [ "$2" = "$AGENT_USER" ]; then
+        printf '%s:x:1000:1000::%s:/bin/sh\n' "$AGENT_USER" "$HOME"
+    else
+        command getent "$@"
+    fi
+}
+as_agent_user() {
+    if [ "${1-}" = env ] && [ "${2-}" = LC_ALL=C ]; then shift 2; fi
+    case "${1-} ${2-}" in
+    '/usr/bin/test -w') return 1 ;;
+    '/usr/bin/test -r') [ -n "$(find "$3" -maxdepth 0 -perm -004 -print)" ] ;;
+    '/usr/bin/test -x') [ -n "$(find "$3" -maxdepth 0 -perm -001 -print)" ] ;;
+    # The scan's find, judged by the others' mode bits. A test that does not run as root runs as
+    # one user that owns every file, root's included, and find's -readable and -user judge only
+    # for the user that runs it, so the runner's own find cannot tell here what ctx-agent could
+    # read. This copy covers the round's plumbing; the runner's own find and grep run in
+    # threads::review_hardening::the_runners_own_scan_finds_a_verdict_line and the as-root tests.
+    'find '*)
+        find "$2" \( -type d -name '*.inputs' -prune \) -o \( -type d ! -perm -005 -prune \) -o \
+            \( -type f -perm -004 -exec sh -c '
+                grep -lE "record-review[[:space:]]*\{" "$@" | sed "s/^/verdict /"
+            ' sh {} + \) ;;
+    # `ls -A` lists a directory only when its mode lets others list and enter it; a file it names
+    # whatever the file's mode, as long as the directory above it can be entered.
+    'ls -A')
+        if [ -d "$3" ]; then [ -n "$(find "$3" -maxdepth 0 -perm -005 -print)" ] || return 1; fi
+        "$@" ;;
+    *) "$@" ;;
+    esac
+}
 chown() { :; }
 timeout() { [ "$1" != --foreground ] || shift; shift; "$@"; }
 check_passed_windows() { :; }
@@ -189,9 +252,16 @@ start_session() {
     : > "$session_dir/.started"
     printf '%s\n' "$2" > "$session_dir.minutes"
     printf '%s\n' "start ${session_dir##*/}" >> "$TEST_ROOT/calls"
+    printf '%s\n' "$3" > "$TEST_ROOT/${session_dir##*/}-prompt"
     n=$(cat "$TEST_ROOT/starts" 2>/dev/null || echo 0)
     echo $((n + 1)) > "$TEST_ROOT/starts"
     answer=$(jq -c --argjson n "$n" '.[$n] // {}' "$TEST_ROOT/answers")
+    case "${session_dir##*/}" in *v[0-9]*)
+      answer=$(printf '%s\n' "$answer" | jq -c --slurpfile review "$session_dir.inputs/review.json" '
+        .text //= (([$review[0].records[] | "review-verdict "+({record:.,verdict:"confirmed",reason:"current",evidence:["echo:C0EXAMPLE01/1"]}|tojson)] +
+          ["review-result "+({reviewed:$review[0].records}|tojson)]) | join("\n"))')
+      if [ -f "$TEST_ROOT/on-review-start" ]; then sh "$TEST_ROOT/on-review-start" "$session_dir" "$answer"; fi ;;
+    esac
     case "$session_dir" in *x | *xr | *g | *gr)
       answer=$(printf '%s\n' "$answer" "$round_notes" | jq -cs '
         .[0] as $answer | .[1] as $notes | $answer
@@ -203,13 +273,23 @@ start_session() {
     printf '%s' "$answer" | jq -c '. as $answer | .written[]? | . as $path |
         {type:"tool_execution_start",toolName:"ctx_record_put",toolCallId:$path,args:{records:[{path:$path}]}},
         {type:"tool_execution_end",toolName:"ctx_record_put",toolCallId:$path,isError:($answer.write_error//false),result:{details:{changes:($answer.write_changes//[{path:$path,changed:true}]|map(select(.path==$path)))}}}' > "$session_dir.events.json"
-    printf '%s\n' "$answer" | jq -c --slurpfile assignment "$session_dir.threads.json" '
-      . as $answer
-      | ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
-      | {done:[$selected[] | {thread:.thread_key,dispositions:(if (.new_pointers|length)>0 then [{reason:"nothing-new",pointers:.new_pointers}] else [] end)}],notes:($answer.notes//[])} as $result
-      | {type:"message_end",message:({role:"assistant",stopReason:($answer.stop//"stop"),
-        content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}
-        + (if $answer.refused == true then {stopDetails:{category:"reasoning_extraction",explanation:"blocked",type:"refusal"}} else {} end))}' >> "$session_dir.events.json"
+    case "${session_dir##*/}" in
+    *v[0-9]*)
+      printf '%s\n' "$answer" | jq -c '
+        . as $answer | {type:"message_end",message:({role:"assistant",stopReason:($answer.stop//"stop"),
+          content:[{type:"text",text:$answer.text}],usage:{cost:{total:0.4}}}
+          + (if $answer.refused == true then {stopDetails:{category:"reasoning_extraction",explanation:"blocked",type:"refusal"}} else {} end)
+          + (if $answer | has("errorStatus") then {errorStatus:$answer.errorStatus} else {} end))}' >> "$session_dir.events.json" ;;
+    *)
+      printf '%s\n' "$answer" | jq -c --slurpfile assignment "$session_dir.threads.json" '
+        . as $answer
+        | ($assignment[0].threads | map(select((.thread_key | IN($answer.done[]?)) or (($answer | has("done")) | not)))) as $selected
+        | {done:[$selected[] | {thread:.thread_key,dispositions:(if (.new_pointers|length)>0 then [{reason:"nothing-new",pointers:.new_pointers}] else [] end)}],notes:($answer.notes//[])} as $result
+        | {type:"message_end",message:({role:"assistant",stopReason:($answer.stop//"stop"),
+          content:[{type:"text",text:($answer.text//("thread-result "+($result|tojson)))}],usage:{cost:{total:0.4}}}
+          + (if $answer.refused == true then {stopDetails:{category:"reasoning_extraction",explanation:"blocked",type:"refusal"}} else {} end)
+          + (if $answer | has("errorStatus") then {errorStatus:$answer.errorStatus} else {} end))}' >> "$session_dir.events.json" ;;
+    esac
     printf '%s\n' "$answer" | jq -r '.exit // 0' > "$session_dir.status"
     if [ "$(printf '%s' "$answer" | jq -r '.terminated//false')" = true ]; then
         : > "$session_dir.terminated"

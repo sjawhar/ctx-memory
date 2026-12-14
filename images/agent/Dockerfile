@@ -139,7 +139,8 @@ WORKDIR /workspace
 # The native module it extracts from its own binary goes where PI_NATIVES_DIR names, the
 # directory run-cycle.sh checks and names to the session too: without it the pinned omp would
 # extract to $XDG_CACHE_HOME/omp/natives (packages/natives/native/natives-dir.js,
-# resolveNativesDir). The cycle's sessions go to the share (run-cycle.sh --session-dir).
+# resolveNativesDir). omp keeps no session file (run-cycle.sh --no-session): the runner captures
+# each session's events on the share.
 ENV XDG_DATA_HOME=/var/lib/omp/data XDG_STATE_HOME=/var/lib/omp/state XDG_CACHE_HOME=/var/lib/omp/cache \
     PI_NATIVES_DIR=/var/lib/omp/data/omp/natives
 # The release's two skills, and no others: a cycle's omp session reads

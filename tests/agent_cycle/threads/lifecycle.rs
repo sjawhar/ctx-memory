@@ -51,6 +51,7 @@ while [ "$#" -gt 0 ]; do
     if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
     shift
 done
+[ -n "$dir" ] || dir="${CTX_DATA_DIR:-$TEST_ROOT/data}/agent-sessions/$CTX_SESSION"
 trap 'touch "$dir.exited"; exit 143' TERM INT HUP
 echo "$$" > "$dir.live"
 while [ ! -f "$TEST_ROOT/release" ]; do sleep 0.02; done
@@ -221,13 +222,15 @@ const ANSWER_DONE: &str = r#"result=$(jq -c '{done:[.threads[]|{thread:.thread_k
 jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}]}}'
 "#;
 
-/// The start of a worker's omp in [`live_run`]: it reads its session directory into `dir`.
+/// The start of a worker's omp in [`live_run`]: it reads its session directory into `dir`, from
+/// `--session-dir` when it has one, else from its session name.
 const READ_SESSION_DIR: &str = r#"#!/bin/sh
 dir=
 while [ "$#" -gt 0 ]; do
     if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
     shift
 done
+[ -n "$dir" ] || dir="${CTX_DATA_DIR:-$TEST_ROOT/data}/agent-sessions/$CTX_SESSION"
 "#;
 
 /// Runs threads A and B, one a worker, in the run whose attempt is named `run_name`: A's worker
