@@ -365,9 +365,12 @@ the model, runner selection and binary's SHA-256, or says it uses the released b
 
 `--max-cost <usd>` sets the model-cost limit, defaulting to 60 dollars. The monitor reads
 `message_end` costs from the container's standard output, including the claims sessions, and stops
-it when their sum exceeds the limit. A turn with no numeric cost, or a negative one, adds nothing
-to the sum and makes the observed cost `unknown`. When `docker stop` fails, the monitor prints its
-status and runs `docker rm -f`. When that removal fails too, it prints `replay-probe: container
+it when their sum exceeds the limit. It runs in `awk`, which must act on each line of a pipe as the
+line arrives: before the build, the probe checks that, runs the monitor with `-Winteractive` when
+only that makes awk do it (mawk reads a pipe in blocks without it, which takes the check about 5
+seconds), and exits 2 when neither does. A turn with no numeric cost, or a negative one, adds
+nothing to the sum and makes the observed cost `unknown`. When `docker stop` fails, the monitor
+prints its status and runs `docker rm -f`. When that removal fails too, it prints `replay-probe: container
 <name> may remain; remove it with docker rm -f <name>` and tries the removal again on each later
 cost line until one succeeds. It reports the elapsed time, observed cost, event count and whether
 it stopped the container (`yes`, `failed` when `docker stop` failed, or `unknown`); a cost stop

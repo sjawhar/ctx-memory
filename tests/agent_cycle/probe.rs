@@ -1243,9 +1243,22 @@ fn trial_five_sibling_thread_contains_twenty_linked_records() -> Result<()> {
 }
 
 fn monitor_probe(limit: &str, events: &str, wait_for_stop: bool) -> Result<(Output, String)> {
+    monitor_probe_with_awk(None, limit, events, wait_for_stop)
+}
+
+/// As `monitor_probe`, with `awk`, when given, as the `awk` the probe finds first on `PATH`.
+fn monitor_probe_with_awk(
+    awk: Option<&Path>,
+    limit: &str,
+    events: &str,
+    wait_for_stop: bool,
+) -> Result<(Output, String)> {
     let rig = Rig::new()?;
     let bin = rig.root.join("bin");
     std::fs::create_dir_all(&bin)?;
+    if let Some(awk) = awk {
+        std::os::unix::fs::symlink(awk, bin.join("awk"))?;
+    }
     write_executable(
         &bin.join("docker"),
         &format!(
@@ -1266,9 +1279,10 @@ fn monitor_probe(limit: &str, events: &str, wait_for_stop: bool) -> Result<(Outp
     Ok((out, calls))
 }
 
-#[test]
-fn the_monitor_stops_above_the_limit() -> Result<()> {
-    let (out, calls) = monitor_probe("60", "{\"type\":\"message_end\",\"cost\":20}\n{\"type\":\"message_end\",\"cost\":40}\n{\"type\":\"message_end\",\"cost\":0.01}", true)?;
+/// Runs the monitor on turns of $20, $40 and $0.01 against a $60 limit, and checks that it stops
+/// the container once, at the third turn, while the container still runs.
+fn monitor_stops_above_the_limit(awk: Option<&Path>) -> Result<()> {
+    let (out, calls) = monitor_probe_with_awk(awk, "60", "{\"type\":\"message_end\",\"cost\":20}\n{\"type\":\"message_end\",\"cost\":40}\n{\"type\":\"message_end\",\"cost\":0.01}", true)?;
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains("observed_cost=60.010000"), "{log}");
@@ -1286,6 +1300,80 @@ fn the_monitor_stops_above_the_limit() -> Result<()> {
             < calls.find("run-finished").context("run completion")?,
         "{calls}"
     );
+    Ok(())
+}
+
+#[test]
+fn the_monitor_stops_above_the_limit() -> Result<()> {
+    monitor_stops_above_the_limit(None)
+}
+
+/// mawk's path, or `None` once a SKIP line naming `test` is shown, when mawk is not installed. CI
+/// installs mawk, so there its absence fails the test.
+fn mawk_or_skip(test: &str) -> Result<Option<PathBuf>> {
+    let found = Command::new("sh")
+        .args(["-c", "command -v mawk"])
+        .output()?;
+    if found.status.success() {
+        return Ok(Some(PathBuf::from(String::from_utf8(found.stdout)?.trim())));
+    }
+    ensure!(
+        std::env::var_os("CI").is_none(),
+        "mawk is not installed; CI installs it for {test}"
+    );
+    // Written past the test harness's capture, so the skip shows in the run's output.
+    std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("SKIP probe::{test}: mawk is not installed\n").as_bytes(),
+    )?;
+    Ok(None)
+}
+
+/// mawk, the default `awk` of Debian and Ubuntu machines without gawk, reads a pipe in blocks
+/// unless told otherwise; the monitor must still act on each cost line as it arrives.
+#[test]
+fn the_monitor_stops_above_the_limit_with_mawk() -> Result<()> {
+    match mawk_or_skip("the_monitor_stops_above_the_limit_with_mawk")? {
+        Some(mawk) => monitor_stops_above_the_limit(Some(&mawk)),
+        None => Ok(()),
+    }
+}
+
+/// An `awk` that reads a pipe in blocks whatever it is told would leave the cost cap unenforced,
+/// so the probe refuses to start with it.
+#[test]
+fn the_probe_refuses_an_awk_that_reads_a_pipe_in_blocks() -> Result<()> {
+    let Some(mawk) = mawk_or_skip("the_probe_refuses_an_awk_that_reads_a_pipe_in_blocks")? else {
+        return Ok(());
+    };
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    // mawk with every -W option dropped, so it reads a pipe in blocks.
+    write_executable(
+        &bin.join("awk"),
+        &format!(
+            "#!/bin/sh\nfor arg; do shift; case \"$arg\" in -W*) ;; *) set -- \"$@\" \"$arg\" ;; esac; done\nexec {} \"$@\"\n",
+            mawk.display()
+        ),
+    )?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n",
+    )?;
+    let out = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("replay-probe: awk does not act on each line of a pipe"),
+        "{out:?}"
+    );
+    assert!(!rig.root.join("docker-calls").exists());
     Ok(())
 }
 

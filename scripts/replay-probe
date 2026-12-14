@@ -119,6 +119,20 @@ if ! printf '%s\n' "$max_cost" | LC_ALL=C awk '/^([0-9]+([.][0-9]*)?|[.][0-9]+)$
     printf "replay-probe: --max-cost must be a positive number of dollars: '%s'\n" "$max_cost" >&2
     exit 2
 fi
+# Whether awk, with the options given, acts on a line of a pipe before the pipe ends, as the
+# monitor must for each cost line. mawk reads a pipe in blocks unless it runs with -Winteractive.
+reads_by_line() {
+    { i=0; while [ "$i" -lt 60 ]; do printf 'line\n' || exit 0; sleep 0.1; i=$((i + 1)); done; } 2>/dev/null |
+        timeout 5 awk "$@" '{ print "seen"; exit }' 2>/dev/null | grep -q seen
+}
+awk_line_option=''
+if ! reads_by_line; then
+    awk_line_option=-Winteractive
+    if ! reads_by_line "$awk_line_option"; then
+        echo 'replay-probe: awk does not act on each line of a pipe, so the cost monitor cannot stop the container in time' >&2
+        exit 2
+    fi
+fi
 if [ -n "$ctx_set" ]; then
     if [ ! -f "$ctx" ] || ! readelf -h "$ctx" >/dev/null 2>&1 ||
         ! dynamic="$(readelf -d "$ctx" 2>/dev/null)" || printf '%s\n' "$dynamic" | grep -q NEEDED; then
@@ -234,7 +248,7 @@ jq --unbuffered -Rnr 'inputs | (fromjson? // null) | select(.type? == "message_e
     | if (.cost | type) == "number" and .cost >= 0 then .cost else "unknown" end' \
     <"$private/monitor" >"$private/costs" &
 parser_pid=$!
-awk -v limit="$max_cost" -v container="$container" -v result="$private/result" '
+awk ${awk_line_option:+"$awk_line_option"} -v limit="$max_cost" -v container="$container" -v result="$private/result" '
     function save(suffix) {
         observed = unknown ? "unknown" : sprintf("%.6f", sum)
         printf "%s %d %s%s\n", observed, count, state, suffix > result

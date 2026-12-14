@@ -34,6 +34,9 @@ jobs:
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # The replay probe's monitor test runs once with mawk as awk, because mawk reads a pipe in
+      # blocks unless told otherwise. Under CI that test fails when mawk is missing.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mawk
       - run: cargo test
       - name: fetch report under jaq
         run: |
