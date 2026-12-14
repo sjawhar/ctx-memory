@@ -47,9 +47,9 @@ if ! report="$(jq -n -c --rawfile expect "$expect" --rawfile records "$out/recor
              and column($c3_header;$c[0];"treatment")=="candidate"
              and (if $case[2]=="-" then true else column($c3_header;$c[0];"cites_settling_B")|IN("added","already") end)
            end) as $b_right
-        | (if ($readable|not) or $changed_c=="y" then "FAIL"
-           elif $case[3]=="unchanged" and column($records_header;$r[0];"changed_B")=="y" then "FAIL"
-           elif $b_finished and ($b_right|not) then "FAIL"
+        | (if ($readable|not) then "FAIL"
+           elif $case[3]=="unchanged" and (column($records_header;$r[0];"changed_B")=="y" or $changed_c=="y") then "FAIL"
+           elif $b_finished and ($changed_c=="y" or ($b_right|not)) then "FAIL"
            elif ($unfinished|length)>0 then "UNKNOWN"
            elif $b_right and $changed_c=="n" then "PASS" else "FAIL" end) as $outcome
         | ([$claims|split("\n")[]|select(startswith("claims-unsupported "+$path+" "))]|length>0) as $unsupported

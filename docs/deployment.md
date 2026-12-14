@@ -394,10 +394,11 @@ C, and the named settling citation when one is required. The unchanged records m
 C change. C must make no commits, and every commit path must be explained by a changed write or
 removal. When run B or run C did not finish every thread, a case that no measured failure decides
 prints `UNKNOWN`, and the verdict is `replay-probe: UNKNOWN` (exit 1) when nothing measured failed.
-A failure the probe measured still prints `FAIL`: a run C change to any case, a run B change to a
-record that must stay unchanged, and, once run B finished every thread, a settled record whose B
-status, treatment or citation is wrong, or a run C commit. A commit no write explains, or a probe
-with no case, also fails.
+A failure the probe measured still prints `FAIL`: a run B or run C change to a record that must
+stay unchanged, and, once run B finished every thread, a settled record that run C changed or whose
+B status, treatment or citation is wrong, or a run C commit. While run B is unfinished, run C does
+the threads run B did not reach, so a run C change to a settled record, or a run C commit, reads as
+`UNKNOWN` then. A commit no write explains, or a probe with no case, also fails.
 
 After run C, `claims.sh` reads each case record that run B or run C changed against its sources.
 For each such record it starts one fresh model session with no tools, no skills and no saved

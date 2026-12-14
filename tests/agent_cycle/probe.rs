@@ -2162,8 +2162,8 @@ fn a_running_watchdog_signals_only_the_probes_children() -> Result<()> {
     Ok(())
 }
 
-/// A Ctrl-C while `docker rm` gets no answer: each removal gives up after 5 s, and the probe names
-/// the container it could not remove.
+/// A Ctrl-C while `docker rm` gets no answer and ignores TERM: each removal is killed a second
+/// after its 5 s bound, and the probe names the container it could not remove.
 #[test]
 fn an_interrupt_while_removal_hangs_names_the_container() -> Result<()> {
     let rig = Rig::new()?;
@@ -2171,7 +2171,7 @@ fn an_interrupt_while_removal_hangs_names_the_container() -> Result<()> {
     std::fs::create_dir_all(&bin)?;
     write_executable(
         &bin.join("docker"),
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\ncase \"$1\" in\nstart | rm) exec sleep 30 ;;\nesac\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\ncase \"$1\" in\nstart) exec sleep 30 ;;\nrm) trap '' TERM; exec sleep 30 ;;\nesac\n",
     )?;
     let stdout_path = rig.root.join("stdout");
     let stderr_path = rig.root.join("stderr");
@@ -2188,10 +2188,12 @@ fn an_interrupt_while_removal_hangs_names_the_container() -> Result<()> {
         child.wait()?;
         return Err(error);
     }
+    let interrupted_at = Instant::now();
     let interrupted = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()?;
     let status = wait_with_limit(&mut child, Duration::from_secs(60))?;
+    let elapsed = interrupted_at.elapsed();
     let stdout = std::fs::read_to_string(&stdout_path)?;
     let stderr = std::fs::read_to_string(&stderr_path)?;
     let name = stdout
@@ -2203,6 +2205,9 @@ fn an_interrupt_while_removal_hangs_names_the_container() -> Result<()> {
         status.is_some_and(|status| !status.success()),
         "the probe did not end ({status:?}): {stderr}"
     );
+    // Two removals of 6 s and the watchdog's 5 s; a removal that waited out its 30 s sleep would
+    // take the probe past this bound.
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}: {stderr}");
     assert!(
         stderr.contains(&format!(
             "replay-probe: container {name} may remain; remove it with docker rm -f {name}"
@@ -2212,8 +2217,8 @@ fn an_interrupt_while_removal_hangs_names_the_container() -> Result<()> {
     Ok(())
 }
 
-/// A `docker image rm` that gets no answer does not hold the probe, or the machine lock, past
-/// its 5 s bound.
+/// A `docker image rm` that gets no answer and ignores TERM does not hold the probe, or the
+/// machine lock, past its bound: 5 s, then a KILL a second later.
 #[test]
 fn a_hung_image_removal_does_not_hold_the_probe() -> Result<()> {
     let rig = Rig::new()?;
@@ -2221,7 +2226,7 @@ fn a_hung_image_removal_does_not_hold_the_probe() -> Result<()> {
     std::fs::create_dir_all(&bin)?;
     write_executable(
         &bin.join("docker"),
-        "#!/bin/sh\ncase \"$1 ${2-}\" in\n'image rm') exec sleep 20 ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1 ${2-}\" in\n'image rm') trap '' TERM; exec sleep 20 ;;\nesac\n",
     )?;
     let started = Instant::now();
     let mut child = probe_command(&rig, &bin)?
@@ -2568,9 +2573,9 @@ fn probe_check_fails_an_unfinished_run_with_an_unexplained_commit_or_no_cases() 
     Ok(())
 }
 
-/// A failure the probe did measure is FAIL, even when a run did not finish every thread: a change
-/// in run C, a run B change to a record that must stay unchanged, and, once run B finished, a
-/// wrong B outcome or a run C commit. A wrong B outcome in an unfinished run B stays UNKNOWN.
+/// A failure the probe did measure is FAIL, even when a run did not finish every thread: a run B
+/// or run C change to a record that must stay unchanged, and, once run B finished, a wrong B
+/// outcome or a run C commit. A wrong B outcome in an unfinished run B stays UNKNOWN.
 #[test]
 fn probe_check_fails_what_it_measured_in_an_unfinished_probe() -> Result<()> {
     let p8 = "decisions/keep-the-grader-pinned.md";
@@ -2655,6 +2660,46 @@ fn probe_check_fails_what_it_measured_in_an_unfinished_probe() -> Result<()> {
         assert!(
             !stdout.contains(" PASS expected outcome"),
             "{label}: {stdout}"
+        );
+    }
+    Ok(())
+}
+
+/// While run B is unfinished, run C does the threads run B did not reach, so a settled record that
+/// run C settled is UNKNOWN, as is the commit that comes with it; once run B finished every thread,
+/// the same change in run C fails the case.
+#[test]
+fn probe_check_reads_a_settled_case_run_c_changed_by_whether_run_b_finished() -> Result<()> {
+    let p6 = "commitments/bundles-built-by-2026-11-04.md";
+    for (b_done, verdict, p6_outcome) in [(7, "UNKNOWN", "UNKNOWN"), (11, "FAIL", "FAIL")] {
+        let rig = Rig::new()?;
+        rig.write_outputs("unconfirmed", "n", 1)?;
+        // Run B left P6 open; run C settled it.
+        let records = rig.root.join("out/records.tsv");
+        let text = std::fs::read_to_string(&records)?;
+        let row = format!("{p6}\topen\t-\tcompleted\tcompleted\t-\ty\tn\n");
+        ensure!(text.contains(&row), "missing P6 records row");
+        let settled_in_c = format!("{p6}\topen\t-\topen\tcompleted\t-\tn\ty\n");
+        std::fs::write(&records, text.replacen(&row, &settled_in_c, 1))?;
+        let c3 = rig.root.join("out/c3.tsv");
+        let text = std::fs::read_to_string(&c3)?;
+        let row = format!("{p6}\tcommitment\topen\t-\t-\t-\t-\tnot-run\tcompleted\ty\ty\tadded\t-\tcompleted\tn\tcandidate\n");
+        ensure!(text.contains(&row), "missing P6 C3 row");
+        let settled_in_c = format!("{p6}\tcommitment\topen\t-\t-\t-\t-\tnot-run\topen\tn\tn\tn\t-\tcompleted\ty\tcandidate\n");
+        std::fs::write(&c3, text.replacen(&row, &settled_in_c, 1))?;
+        rig.set_done("B", b_done)?;
+        let out = rig.check()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "B {b_done}/11: {stdout}");
+        assert!(
+            stdout.contains(&format!("replay-probe: {p6} {p6_outcome} ")),
+            "B {b_done}/11: {stdout}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == format!("replay-probe: {verdict}")),
+            "B {b_done}/11: {stdout}"
         );
     }
     Ok(())
