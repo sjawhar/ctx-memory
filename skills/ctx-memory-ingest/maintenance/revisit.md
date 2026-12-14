@@ -57,8 +57,8 @@ that path. Both bind this pass; write neither. Then, for each record of your chu
 5. Duplicates within your chunk. When two or more open records hold one item (one decision,
    commitment or question), keep the one whose first cited source is the oldest, the smallest
    path when two are as old. Set each other one to `status: superseded` and
-   `superseded_by: <kept path>`, with a body line naming the kept record, and keep its quotes
-   and citations. Supersede nothing outside your chunk.
+   `superseded_by: <the kept record's path, with .md>`, with a body line naming the kept
+   record, and keep its quotes and citations. Supersede nothing outside your chunk.
 6. Write each record you changed, a set owner or owner note among them, with
    `ctx_record_put`: the whole text `ctx record show` printed with your change, and its
    `data.sha256` as `expect_sha256`. Write the records of one item, a kept record and those it

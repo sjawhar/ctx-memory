@@ -19,6 +19,7 @@ title: Replay probe
 - [[questions/budget-review]]
 - [[questions/which-machine-decides-the-model]]
 - [[decisions/keep-the-grader-pinned]]
+- [[questions/calibration-demo-for-the-partner]]
 - [[questions/load-budget-01]]
 - [[questions/load-budget-02]]
 - [[questions/load-budget-03]]

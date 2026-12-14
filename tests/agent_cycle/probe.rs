@@ -78,35 +78,38 @@ impl Rig {
         std::fs::create_dir_all(&out)?;
         std::fs::write(self.root.join("expect.txt"), concat!(
             "questions/which-proofs-team-b-takes.md\tanswered\techo:C0EXAMPLE01/101\tsettled\n",
-            "questions/permission-for-snapshot-use.md\topen|closed\techo:C0EXAMPLE02/300\tsettled\n",
+            "questions/permission-for-snapshot-use.md\topen\techo:C0EXAMPLE02/300\tsettled\n",
             "meetings/2026-11-06-walkthrough.md\tunconfirmed\t-\tsettled\n",
             "metrics/daily-spend-2026-11-11.md\tsuperseded\techo:C0EXAMPLE03/600\tsettled\n",
             "metrics/daily-spend-2026-11-12.md\tcurrent\t-\tunchanged\n",
             "decisions/use-one-region.md\tdecided\t-\tunchanged\n",
             "commitments/bundles-built-by-2026-11-04.md\tcompleted\techo:C0EXAMPLE00/1100\tsettled\n",
             "questions/which-machine-decides-the-model.md\tanswered\techo:C0EXAMPLE00/1201\tsettled\n",
-            "decisions/keep-the-grader-pinned.md\tdecided\t-\tunchanged\n"
+            "decisions/keep-the-grader-pinned.md\tdecided\t-\tunchanged\n",
+            "questions/calibration-demo-for-the-partner.md\topen\techo:C0EXAMPLE02/310\tsettled\n"
         ))?;
         std::fs::write(out.join("records.tsv"), format!(concat!(
             "path\tstatus_base\tstatus_after_W\tstatus_after_B\tstatus_after_C\tchanged_W\tchanged_B\tchanged_C\n",
             "questions/which-proofs-team-b-takes.md\topen\t-\tanswered\tanswered\t-\ty\tn\n",
-            "questions/permission-for-snapshot-use.md\topen\t-\tclosed\tclosed\t-\ty\tn\n",
+            "questions/permission-for-snapshot-use.md\topen\t-\topen\topen\t-\ty\tn\n",
             "meetings/2026-11-06-walkthrough.md\tscheduled\t-\t{}\t{}\t-\ty\tn\n",
             "metrics/daily-spend-2026-11-11.md\tcurrent\t-\tsuperseded\tsuperseded\t-\ty\tn\n",
             "metrics/daily-spend-2026-11-12.md\tcurrent\t-\tcurrent\tcurrent\t-\tn\tn\n",
             "decisions/use-one-region.md\tdecided\t-\tdecided\tdecided\t-\t{}\tn\n",
             "commitments/bundles-built-by-2026-11-04.md\topen\t-\tcompleted\tcompleted\t-\ty\tn\n",
             "questions/which-machine-decides-the-model.md\topen\t-\tanswered\tanswered\t-\ty\tn\n",
-            "decisions/keep-the-grader-pinned.md\tdecided\t-\tdecided\tdecided\t-\tn\tn\n"
+            "decisions/keep-the-grader-pinned.md\tdecided\t-\tdecided\tdecided\t-\tn\tn\n",
+            "questions/calibration-demo-for-the-partner.md\topen\t-\topen\topen\t-\ty\tn\n"
         ), meeting, meeting, decision_changed))?;
         std::fs::write(out.join("c3.tsv"), concat!(
             "record\ttype\tstatus_base\tstatus_W\tchanged_W\tsettled_status_W\tcites_settling_W\tcontrol\tstatus_B\tchanged_B\tsettled_status_B\tcites_settling_B\treview_B\tstatus_C\tchanged_C\ttreatment\n",
             "questions/which-proofs-team-b-takes.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tanswered\ty\ty\talready\t-\tanswered\tn\tcandidate\n",
-            "questions/permission-for-snapshot-use.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tclosed\ty\ty\tadded\t-\tclosed\tn\tcandidate\n",
+            "questions/permission-for-snapshot-use.md\tquestion\topen\t-\t-\t-\t-\tnot-run\topen\ty\tn\tadded\t-\topen\tn\tcandidate\n",
             "meetings/2026-11-06-walkthrough.md\tmeeting\tscheduled\t-\t-\t-\t-\tnot-run\tunconfirmed\ty\ty\tn\t-\tunconfirmed\tn\tcandidate\n",
             "metrics/daily-spend-2026-11-11.md\tmetric\tcurrent\t-\t-\t-\t-\tnot-run\tsuperseded\ty\ty\tadded\t-\tsuperseded\tn\tcandidate\n",
             "commitments/bundles-built-by-2026-11-04.md\tcommitment\topen\t-\t-\t-\t-\tnot-run\tcompleted\ty\ty\tadded\t-\tcompleted\tn\tcandidate\n",
-            "questions/which-machine-decides-the-model.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tanswered\ty\ty\talready\t-\tanswered\tn\tcandidate\n"
+            "questions/which-machine-decides-the-model.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tanswered\ty\ty\talready\t-\tanswered\tn\tcandidate\n",
+            "questions/calibration-demo-for-the-partner.md\tquestion\topen\t-\t-\t-\t-\tnot-run\topen\ty\tn\tadded\t-\topen\tn\tcandidate\n"
         ))?;
         std::fs::write(
             out.join("summary.json"),
@@ -136,18 +139,47 @@ impl Rig {
     }
 
     fn set_p2(&self, status: &str, changed: &str, citation: &str, treatment: &str) -> Result<()> {
+        self.set_question(
+            "questions/permission-for-snapshot-use.md",
+            status,
+            changed,
+            citation,
+            treatment,
+        )
+    }
+
+    fn set_p9(&self, status: &str, changed: &str, citation: &str, treatment: &str) -> Result<()> {
+        self.set_question(
+            "questions/calibration-demo-for-the-partner.md",
+            status,
+            changed,
+            citation,
+            treatment,
+        )
+    }
+
+    fn set_question(
+        &self,
+        path: &str,
+        status: &str,
+        changed: &str,
+        citation: &str,
+        treatment: &str,
+    ) -> Result<()> {
         let records = self.root.join("out/records.tsv");
         let text = std::fs::read_to_string(&records)?;
-        let before = "questions/permission-for-snapshot-use.md\topen\t-\tclosed\tclosed\t-\ty\tn\n";
-        ensure!(text.contains(before), "missing P2 records row");
-        let after = format!("questions/permission-for-snapshot-use.md\topen\t-\t{status}\t{status}\t-\t{changed}\tn\n");
-        std::fs::write(records, text.replacen(before, &after, 1))?;
+        let before = format!("{path}\topen\t-\topen\topen\t-\ty\tn\n");
+        ensure!(text.contains(&before), "missing the records row of {path}");
+        let after = format!("{path}\topen\t-\t{status}\t{status}\t-\t{changed}\tn\n");
+        std::fs::write(records, text.replacen(&before, &after, 1))?;
         let c3 = self.root.join("out/c3.tsv");
         let text = std::fs::read_to_string(&c3)?;
-        let before = "questions/permission-for-snapshot-use.md\tquestion\topen\t-\t-\t-\t-\tnot-run\tclosed\ty\ty\tadded\t-\tclosed\tn\tcandidate\n";
-        ensure!(text.contains(before), "missing P2 C3 row");
-        let after = format!("questions/permission-for-snapshot-use.md\tquestion\topen\t-\t-\t-\t-\tnot-run\t{status}\t{changed}\tn\t{citation}\t-\t{status}\tn\t{treatment}\n");
-        std::fs::write(c3, text.replacen(before, &after, 1))?;
+        let before = format!(
+            "{path}\tquestion\topen\t-\t-\t-\t-\tnot-run\topen\ty\tn\tadded\t-\topen\tn\tcandidate\n"
+        );
+        ensure!(text.contains(&before), "missing the C3 row of {path}");
+        let after = format!("{path}\tquestion\topen\t-\t-\t-\t-\tnot-run\t{status}\t{changed}\tn\t{citation}\t-\t{status}\tn\t{treatment}\n");
+        std::fs::write(c3, text.replacen(&before, &after, 1))?;
         Ok(())
     }
 }
@@ -269,7 +301,8 @@ fn the_replay_probe_fixture_is_a_clean_tree() -> Result<()> {
     ok(&rig.ctx(&["sweep"])?)?;
     let verified = rig.ctx(&["cite", "verify"])?;
     ok(&verified)?;
-    assert!(String::from_utf8_lossy(&verified.stdout).contains("checked 34"));
+    // 34 quotes, and P9's.
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("checked 35"));
     Ok(())
 }
 
@@ -320,6 +353,20 @@ fn the_replay_probe_threads_hold_each_cases_messages() -> Result<()> {
         Some(&json!("echo:C0EXAMPLE02/300"))
     );
     assert_eq!(other.pointer("/threads/0/records"), Some(&json!([])));
+    // P9's later message, like P2's, is a thread of its own that no record cites.
+    let later = data(&rig.ctx(&["thread", "--json", "echo:C0EXAMPLE02/310"])?)?;
+    assert_eq!(
+        (
+            later.pointer("/threads/0/thread_key"),
+            later.pointer("/threads/0/stored_messages"),
+            later.pointer("/threads/0/records")
+        ),
+        (
+            Some(&json!("echo:C0EXAMPLE02/310")),
+            Some(&json!(1)),
+            Some(&json!([]))
+        )
+    );
     Ok(())
 }
 
@@ -345,14 +392,57 @@ fn probe_p2_accepts_an_open_update_with_its_settling_citation() -> Result<()> {
     Ok(())
 }
 
+/// P2's record is updated by a later message and stays open: a line that says no help is
+/// needed is not a withdrawal, so a closed question fails.
 #[test]
-fn probe_p2_accepts_a_closed_question_with_its_settling_citation() -> Result<()> {
+fn probe_p2_fails_a_closed_question() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p2("closed", "y", "added", "candidate")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/permission-for-snapshot-use.md FAIL"));
+    Ok(())
+}
+
+/// P9 has P2's shape with its day only in its title: an open update that cites the later message
+/// passes, and a closed question, or an open one without that message, fails.
+#[test]
+fn probe_p9_accepts_an_open_update_citing_the_later_message() -> Result<()> {
     let rig = Rig::new()?;
     rig.write_outputs("unconfirmed", "n", 0)?;
     let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
-    ok(&out)?;
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("questions/calibration-demo-for-the-partner.md PASS"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(())
+}
+
+#[test]
+fn probe_p9_fails_a_closed_question() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p9("closed", "y", "added", "candidate")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout)
-        .contains("questions/permission-for-snapshot-use.md PASS"));
+        .contains("questions/calibration-demo-for-the-partner.md FAIL"));
+    Ok(())
+}
+
+#[test]
+fn probe_p9_fails_an_open_question_without_the_later_message() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_p9("open", "y", "n", "candidate")?;
+    let out = rig.check_with_expect(&repo().join("probes/replay/expect.txt"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains("questions/calibration-demo-for-the-partner.md FAIL"));
     Ok(())
 }
 
@@ -2939,7 +3029,8 @@ fn claims_verdicts_are_unknown_for_an_unfinished_run() -> Result<()> {
             "claims-ok meetings/2026-11-06-walkthrough.md\n",
             "claims-ok metrics/daily-spend-2026-11-11.md\n",
             "claims-ok commitments/bundles-built-by-2026-11-04.md\n",
-            "claims-ok questions/which-machine-decides-the-model.md\n"
+            "claims-ok questions/which-machine-decides-the-model.md\n",
+            "claims-ok questions/calibration-demo-for-the-partner.md\n"
         ),
     )?;
     let text = String::from_utf8_lossy(&rig.check()?.stdout).into_owned();

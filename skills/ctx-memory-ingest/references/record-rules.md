@@ -49,7 +49,7 @@ Before writing or judging a metric, follow
   `owner_note`. Otherwise retain the step in its existing item's record or give `not-a-record`.
 - A later decision updates or closes the record it settles. Search before minting, and
   keep superseded values and their citations, with `superseded_by` when another record
-  replaces the item.
+  replaces the item: that record's path, with `.md`.
 - A GitHub review request (`…#<n>/review-request/<seconds>`, `raw.kind` `by_name` or
   `ready`) or assignment (`…#<n>/assigned/<seconds>`) is one `question` record citing that
   pointer. Its `question` names the pull request or issue and the head; `owner` and

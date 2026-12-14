@@ -12,6 +12,7 @@ commitments/dashboard.md
 questions/budget-review.md
 questions/which-machine-decides-the-model.md
 decisions/keep-the-grader-pinned.md
+questions/calibration-demo-for-the-partner.md
 questions/load-budget-01.md
 questions/load-budget-02.md
 questions/load-budget-03.md

@@ -35,16 +35,16 @@
    - **Closed:** A source shows the item done, answered, withdrawn, cancelled, moot or
      replaced. Use `completed` for a done commitment and `closed` for a withdrawn or
      unwanted commitment. Use `answered` for an answered question and `closed` for a
-     withdrawn or moot question. Use `superseded` and `superseded_by` for a replaced
-     decision. Keep every quote. Add `Closed on <source date>: <one sentence>` to the
-     body.
+     withdrawn or moot question. Use `superseded` and `superseded_by` (a path ending `.md`)
+     for a replaced decision. Keep every quote. Add `Closed on <source date>: <one sentence>`
+     to the body.
      Choose the status the source states: a question the source makes unnecessary without
      answering it is `closed`, not `answered`.
-   - **Updated:** A source shows a fact that bears on the record's item and the record
-     lacks, or supports a field or status change. Such a fact need not answer the item:
-     an event it depends on happened, a need it serves lapsed, or an owner, date or plan
-     changed. Cite the source even when it does not settle the item.
-     Change any affected fields.
+   - **Updated** (a cited thread's message; else other-thread.md): A source shows a fact that
+     bears on the record's item and the record lacks, or supports a field or status change.
+     Such a fact need not answer the item: an event it depends on happened, a need it serves
+     lapsed, or an owner, date or plan changed. Cite the source even when it does not settle
+     the item. Change any affected fields.
    - **Close or update text:** Write the source's quote if the record does not already
      quote it, then at most one sentence that says what the quote says. Do not add a link
      between sources, a cause, a purpose, a remaining gap or a next step that no cited
@@ -54,11 +54,8 @@
      fact and does not settle the item.
    A passed due date or meeting date alone settles nothing; for a meeting it gives only
    `unconfirmed`. Report a status change to `unconfirmed` as `updated`.
-   Apply the thread-citation boundary in step 9 to each judgment. If a message changes a
-   record that does not cite this thread, emit the step 9 note with the message as `pointer`.
-   Use `settle` when it settles the item. Use `update` when it adds facts that bear on the
-   item but does not settle it. Report that record with verdict `noted` and reason
-   `other-thread`.
+   Judge a record of another thread by
+   `skill://ctx-memory-ingest/references/other-thread.md`.
 6. Read this thread's context entry and
    `skill://ctx-memory-ingest/references/context.md`, which says what context may change,
    what it never changes, and when a handoff note carries `from_context: true`.
@@ -74,10 +71,13 @@
    Follow `skill://ctx-memory-ingest/references/thread-writes.md` for guarded batch writes.
 9. You may write a record that cites this thread even when it also cites others; the write
    guard settles races. A record "of another thread" means one that does not cite this
-   thread. Do not write it. For every change a resolved source makes to that record, add
+   thread. Do not write it. A message changes such a record only through a field of its
+   state, as the event it waits for, or as a report by its own people after the day it
+   names for its item. Follow `skill://ctx-memory-ingest/references/other-thread.md`. For
+   each change of the three kinds, add
    `{"thread":"<assigned origin key>","record":"<path>","pointer":"<proving source pointer>","for":"<assigned new pointer>","change":"settle|update"}`.
-   `settle` closes or answers; `update` covers new evidence, a new due date or another
-   non-closing change. `pointer` is the actual source proving the change, including an
+   `settle` closes, answers, withdraws or supersedes the item; `update` is every other change
+   of the three kinds. `pointer` is the actual source proving the change, including an
    individually resolved older or linked source. `for`, when present, names the assigned
    new message whose disposition the note completes. Omit it for a source-backed note
    with no assigned new pointer (a replay, or a linked source read through context).

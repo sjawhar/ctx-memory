@@ -11,13 +11,19 @@
 3. Resolve each note's pointer with `ctx resolve <pointer>` and read its source timestamp.
    Apply notes in source-time order, oldest first: later evidence supersedes earlier
    evidence. For each note, one record at a time, run `ctx record show <path> --json` and
-   keep `data.sha256`. `change: settle` closes or answers; `change: update` can add evidence,
-   alter a due date or otherwise update an open item. Resolve and verify every new quote.
-4. Apply a note's stated change when its resolved source supports it. If it does not, but
-   the pointer shows another fact that bears on the record's item and the record lacks,
-   apply that fact as an update instead of declining the note. Such a fact need not answer
-   the item: an event it depends on happened, a need it serves lapsed, or an owner, date
-   or plan changed. Change fields and status when the source supports those changes.
+   keep `data.sha256`. `change: settle` closes, answers, withdraws or supersedes the item;
+   `change: update` is another change of the three kinds
+   `skill://ctx-memory-ingest/references/other-thread.md` defines. Resolve and verify every new
+   quote.
+4. A note's record does not cite the note's origin thread, so the note's source may change it
+   only in one of the three ways `skill://ctx-memory-ingest/references/other-thread.md`
+   defines: a field of its state, the event it waits for, or a source by the record's own people
+   after a day the record names for its item. A note's `change` is the worker's claim, not
+   proof. Apply the stated change when the resolved source makes it. If it does not, but the
+   source makes another change of those three kinds, apply that change instead of declining
+   the note. Change fields and status when the source supports those changes. If the source
+   makes neither change, write nothing. Decline the note `context-only` when the source shows
+   a fact the record lacks, and `unsupported` when it does not.
    For every update or close you write for a note, add the source's quote if the record
    does not already quote it, then at most one sentence that says what the quote says. Do
    not add a link between sources, a cause, a purpose, a remaining gap or a next step that
@@ -25,7 +31,6 @@
    source answers it. A line another reference requires is allowed. A successfully written
    note goes in `applied` with its original identity, even when the applied change differs
    from the stated change.
-   For an `update`, a fact that bears on the item suffices even when it does not settle it.
    For a metric, follow
    `skill://ctx-memory-ingest/references/metric-series.md`.
    When closing a record, follow the Closed rules in step 5 of
@@ -39,15 +44,22 @@
    A note with `from_context: true` keeps the unrelated-context rule: only a settling quote
    at tier 1 or 2 permits that change. A tier-3 source leaves the record unchanged and is
    reported in prose, never promoted to a stronger tier.
+   A note whose `thread` starts with `review:` is a reviewer's change that the runner found
+   without its write or its citation. The reviewer judged it under
+   `skill://ctx-memory-ingest/references/review.md`. Write the change its source shows, with
+   that source's quote, under the text rules above, and decline it only as `unsupported`,
+   `already-recorded` or `conflict`.
 5. Write each changed record with `ctx_record_put` and its last-read `expect_sha256`.
    A new path uses `"absent"`. On `stale_record`, read again, reconcile and retry at most
    three times. Do not overwrite newer content from an old copy. If a required write still
    fails, report it and do not print the completion line.
 6. A note whose record was successfully written goes in `applied`. A note considered and
    deliberately left unchanged goes in `declined`, with `nothing-new`, `not-a-record`,
-   `already-recorded`, `unsupported` or `conflict` as its reason. Use `unsupported` only
-   when the pointer supports neither the stated change nor another fact the record lacks
-   that bears on its item. Explain the judgment in prose.
+   `already-recorded`, `context-only`, `unsupported` or `conflict` as its reason. Use
+   `already-recorded` when the record already says what the source shows. Use `context-only`
+   when the source shows a fact the record lacks but no change of step 4's three kinds. Use
+   `unsupported` when the source shows no fact the record lacks. Explain the judgment in
+   prose.
    A missing target or unreadable source is neither applied nor declined: report it
    unapplied, follow the ctx-memory not-found protocol, and omit it from both arrays.
    Its origin windows stay waiting; repeated attempts use the failed-thread alert path.
@@ -77,5 +89,5 @@
 
 Run one `ctx` command per shell call, without a pipe, redirection, `;`, `&&` or `||`. A
 shell refusal does not remove shell access: split the commands and run each alone.
-Context-only closure of another thread's record belongs to the separate daily revisit pass,
-never this note protocol.
+Closing another thread's record from the context source alone belongs to the separate daily
+revisit pass, never this note protocol.

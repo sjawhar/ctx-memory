@@ -22,6 +22,12 @@ fn cross(applied: Vec<Value>, declined: Vec<Value>, written: &[&str]) -> Value {
     let result = json!({"applied":Value::Array(applied),"declined":Value::Array(declined)});
     json!({"written":written,"text":format!("cross-thread-result {result}\ncross-thread step complete")})
 }
+/// A cross-thread answer whose result line holds `result` as it is.
+fn cross_line(result: &str) -> Value {
+    json!({"written":[],"text":format!("cross-thread-result {result}\ncross-thread step complete")})
+}
+/// Result lines that are valid JSON but no object of applied and declined lists.
+const NON_OBJECT_RESULTS: [&str; 5] = ["[1]", "5", "\"declined\"", "true", "null"];
 fn ack(record: &str, reason: Option<&str>) -> Value {
     let mut value = json!({"thread":KEY,"record":record,"pointer":PROOF,"for":NEW});
     if let (Some(reason), Some(object)) = (reason, value.as_object_mut()) {
@@ -555,12 +561,41 @@ fn an_unacknowledged_note_holds_the_next_run_even_when_no_worker_repeats_it() ->
     Ok(())
 }
 
+/// A cross-thread result that is valid JSON but not an object acknowledges nothing, as an empty
+/// one does: the round finishes, and the note holds its window.
 #[test]
-fn cross_declines_accept_exactly_the_five_supported_reasons() -> Result<()> {
+fn a_cross_result_that_is_not_an_object_leaves_the_note_unacknowledged() -> Result<()> {
+    for result in NON_OBJECT_RESULTS {
+        let h = fixture("notes-non-object-result")?;
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"record":"decisions/own.md","pointers":[NEW]}),
+                    &[note("decisions/x.md", false)]
+                ),
+                cross_line(result)
+            ]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{result}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!h.calls().contains("marker advance"), "{result}");
+        assert_eq!(state_count(&h)?, Some(1), "{result}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_declines_accept_exactly_the_six_supported_reasons() -> Result<()> {
     for reason in [
         "nothing-new",
         "not-a-record",
         "already-recorded",
+        "context-only",
         "unsupported",
         "conflict",
         "maybe",
@@ -593,6 +628,39 @@ fn cross_declines_accept_exactly_the_five_supported_reasons() -> Result<()> {
             "{reason}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_context_only_decline_writes_a_declined_handoff_ledger_line() -> Result<()> {
+    let h = fixture("notes-context-only")?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true)]
+            ),
+            cross(
+                vec![],
+                vec![ack("decisions/x.md", Some("context-only"))],
+                &[]
+            )
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        ledger(&h, "w1")?.pointer("/0/reason"),
+        Some(&json!("handoff-declined:context-only"))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    assert_eq!(saved_notes(&h)?, [] as [Value; 0]);
+    assert!(!h.calls().contains("start trial-test.r1g"));
     Ok(())
 }
 
@@ -1085,6 +1153,68 @@ fn supported_declines_start_no_gate_session() -> Result<()> {
         assert!(!h.calls().contains("start trial-test.r1g"), "{reason}");
     }
     assert_gate_control()?;
+    Ok(())
+}
+
+/// The cross step declines a covered note `context-only`, so the cite gate judges it again. The
+/// gate's own decline reason is kept when the contract lists it; a gate answer that declines the
+/// note with no entry, or with a reason the contract does not list, leaves it `unsupported`.
+#[test]
+fn a_context_only_decline_of_a_covered_note_goes_to_the_gate_which_keeps_its_own_reason(
+) -> Result<()> {
+    let declined = |reason: Option<&str>| {
+        let entries = reason.map(|r| ack("decisions/x.md", Some(r)));
+        cross(vec![], entries.into_iter().collect(), &[])
+    };
+    let mut reasons = Vec::new();
+    for gate in [Some("context-only"), None, Some("maybe")] {
+        let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        let out = gate_run(&h, declined(Some("context-only")), declined(gate))?;
+        assert!(h.calls().contains("start trial-test.r1g"), "{gate:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("cite gate refused decisions/x.md"),
+            "{gate:?}"
+        );
+        reasons.push(ledger(&h, "w1")?.pointer("/0/reason").cloned());
+    }
+    assert_eq!(
+        reasons,
+        [
+            Some(json!("handoff-declined:context-only")),
+            Some(json!("handoff-declined:unsupported")),
+            Some(json!("handoff-declined:unsupported"))
+        ]
+    );
+    Ok(())
+}
+
+/// A gate result that is valid JSON but not an object, or whose `declined` entries are not
+/// objects, gives no decline reason, so the note the cross step declined `context-only` is
+/// declined `unsupported` and does not hold the marker.
+#[test]
+fn a_gate_result_that_is_not_an_object_declines_the_note_unsupported() -> Result<()> {
+    let entries_not_objects = [r#"{"declined":[1]}"#, r#"{"declined":["x",null]}"#];
+    for result in NON_OBJECT_RESULTS.into_iter().chain(entries_not_objects) {
+        let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        let context_only = cross(
+            vec![],
+            vec![ack("decisions/x.md", Some("context-only"))],
+            &[],
+        );
+        let out = gate_run(&h, context_only, cross_line(result))
+            .with_context(|| format!("gate result {result}"))?;
+        assert!(h.calls().contains("start trial-test.r1g"), "{result}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("cite gate refused decisions/x.md"),
+            "{result}"
+        );
+        assert_eq!(
+            ledger(&h, "w1")?.pointer("/0/reason"),
+            Some(&json!("handoff-declined:unsupported")),
+            "{result}"
+        );
+        assert!(h.calls().contains("marker advance w1"), "{result}");
+    }
     Ok(())
 }
 

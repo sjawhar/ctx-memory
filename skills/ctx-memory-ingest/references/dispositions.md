@@ -21,9 +21,11 @@ A thread assignment lists new messages in `new_pointers`; a window lists them in
 ## Thread handoff
 
 If a record citing this thread holds any part of a new message, use that `record`
-disposition and still emit all other-record notes. Otherwise use `handed_on`. Order the
-target records by where their items first appear in the message, then by record path when
-items appear together or are not named there. Emit their notes in that order. Name the
+disposition and still emit every note step 9 of the Thread procedure calls for, one for each
+change `skill://ctx-memory-ingest/references/other-thread.md` defines. Otherwise
+use `handed_on`. Order the target records by where their items first appear in the message,
+then by record path when items appear together or are not named there. Emit their notes in
+that order. Name the
 first note's record in `handed_on`, with a matching `for` pointer. Acknowledge all notes
 for the pointer before writing its ledger line. Every note, including one without `for`
 or beside an ordinary record disposition, holds its origin windows until acknowledged.
