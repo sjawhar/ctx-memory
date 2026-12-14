@@ -24,6 +24,20 @@ def session_name($execution):
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 
+# The lines of the input text that start outside every region a session wrapped as source text
+# with nonce $nonce, from `<untrusted-source-text-$nonce …>` to `</untrusted-source-text-$nonce>`:
+# a line inside one is the source's, so a verdict line there is not the session's. Only a tag
+# with the nonce opens or closes a region, as the prompts say; a region left open runs to the end.
+def unwrapped_lines($nonce):
+	("<untrusted-source-text-" + $nonce) as $open
+	| ("</untrusted-source-text-" + $nonce + ">") as $close
+	| reduce split("\n")[] as $line ({depth: 0, lines: []};
+		(if .depth == 0 then .lines += [$line] else . end)
+		| .depth = reduce ([($line | indices($open)[] | {at: ., step: 1}),
+				($line | indices($close)[] | {at: ., step: -1})] | sort_by(.at)[]) as $tag
+			(.depth; [0, . + $tag.step] | max))
+	| .lines[];
+
 # The verdicts a worker's record-review line may give; a line with any other judges nothing.
 def worker_review_verdicts: ["closed", "updated", "unchanged", "noted"];
 def review_verdicts: ["confirmed", "changed"];

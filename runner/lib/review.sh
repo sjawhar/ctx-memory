@@ -174,11 +174,11 @@ review_items() {
 	[ "$2" -eq 0 ] || { printf '%s\n' '[]'; return; }
 	review_worker="${1##*/}"
 	review_assignment="$1.threads.json"
-	review_candidates="$(jq -Rn -L "$runner_lib" --slurpfile assignment "$review_assignment" '
+	review_candidates="$(jq -Rn -L "$runner_lib" --slurpfile assignment "$review_assignment" --arg nonce "$nonce" '
 		include "contract";
 		$assignment[0].threads as $threads |
 		[inputs | fromjson? | select(.type=="message_end" and .message.role=="assistant") |
-		 .message.content[]? | select(.type=="text") | .text | strings | split("\n")[] |
+		 [.message.content[]? | select(.type=="text") | .text | strings] | join("\n") | unwrapped_lines($nonce) |
 		 select(startswith("record-review ")) | ltrimstr("record-review ") | fromjson? |
 		 objects | select(.verdict | IN(worker_review_verdicts[])) |
 		 select(.thread | IN($threads[].thread_key)) | select(.record | record_path)] as $verdicts |
@@ -261,11 +261,11 @@ review_prompt() {
 }
 
 review_result() {
-	jq -Rnc -L "$runner_lib" --slurpfile map "$1.review.json" '
+	jq -Rnc -L "$runner_lib" --slurpfile map "$1.review.json" --arg nonce "$nonce" '
 		include "contract";
 		def pointer: type=="string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
 		[inputs | fromjson? | select(.type=="message_end" and .message.role=="assistant") |
-		 .message.content[]? | select(.type=="text") | .text | strings | split("\n")[] |
+		 [.message.content[]? | select(.type=="text") | .text | strings] | join("\n") | unwrapped_lines($nonce) |
 		 select(startswith("review-verdict ")) | ltrimstr("review-verdict ") | fromjson? |
 		 objects | select(.record | IN($map[0].records[])) |
 		 select(.verdict | IN(review_verdicts[])) |
