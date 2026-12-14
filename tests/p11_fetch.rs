@@ -3078,8 +3078,8 @@ fn one_source_takes_its_own_time() -> Result<()> {
 }
 
 /// Each source waits, as it starts, until the other has started too: sources run one after the
-/// other never meet, and the first fails once it has waited 120 s. The meeting needs no clock,
-/// so a loaded machine cannot fail it.
+/// other never meet, the first fails once it has waited 120 s, and the fetch fails. The meeting
+/// needs no clock, so a loaded machine cannot fail it.
 #[test]
 fn sources_run_at_the_same_time() -> Result<()> {
     let root = scratch("sources-meet")?;
@@ -3100,9 +3100,10 @@ fn sources_run_at_the_same_time() -> Result<()> {
         .collect::<Result<_>>()?;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     remove_scratch(&root)?;
-    assert!(output.status.success(), "{stderr}");
+    // ctx does not pass a source's standard error on, so the fetch's exit status is what shows a
+    // source that waited in vain.
     assert!(
-        !stderr.contains("for the other sources to start"),
+        output.status.success(),
         "the sources did not run at the same time: {stderr}"
     );
     assert_eq!(
