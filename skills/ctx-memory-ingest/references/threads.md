@@ -90,7 +90,8 @@
      waits for: the act a commitment promises, by its owner; the answer a question asks for;
      the condition a decision names as its end or its revisit point; the meeting itself.
      Write it even when it settles nothing. A step toward that event is not that event, and
-     neither is an event of another item.
+     neither is an event of another item; either may still change the record by the third
+     way.
    - **Its own people, after its day.** All three hold: the record is an open question or an
      open commitment; a day the record names for its item — its `due` or `revisit_by`, a day
      its title, `question` or `what` names, or a day one of its quotes names, read against
