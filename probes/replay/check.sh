@@ -47,13 +47,11 @@ if ! report="$(jq -n -c --rawfile expect "$expect" --rawfile records "$out/recor
             then true else $claims_ok end)) as $claims_pass
         | {path:$path,pass:$pass,claims:$claims_pass,why:(if $pass then "expected outcome" else "status or evidence mismatch" end)}] as $results
     | ($summary[0] // {}) as $summary
-    # A run that did not finish every thread may not have read a case, so no case of it is judged.
     | [["B","C"][] as $run | $summary.runs[$run] as $r
         | select((($r.done|type)=="number" and ($r.threads|type)=="number" and $r.done >= $r.threads)|not)
         | $run] as $unfinished
     | ($cases|length>0) as $has_cases
     | all(["A","B","C"][]; . as $run | $summary.runs[$run].commits_unexplained==0) as $explained
-    # Run C finishes the threads an unfinished run B left, so its commits do not fail the probe then.
     | {results:$results,unfinished:$unfinished,
        verdict:(if ($has_cases and $explained)|not then "FAIL"
                 elif ($unfinished|length)>0 then "UNKNOWN"
@@ -69,12 +67,12 @@ printf '%s\n' "$report" | jq -r '
     | if $runs != "" then "replay-probe: \(.path) UNKNOWN \($runs) did not finish every thread"
       else "replay-probe: \(.path) \(if .pass then "PASS" else "FAIL" end) \(.why)" end'
 printf '%s\n' "$report" | jq -r '"replay-probe: \(.verdict)"'
-# A claims PASS for a run that did not finish every thread reads too little, so it is UNKNOWN.
 printf '%s\n' "$report" | jq -r '
     (.unfinished|length>0) as $unfinished
     | .results[]
     | "replay-probe: \(.path) claims \(if .claims|not then "FAIL" elif $unfinished then "UNKNOWN" else "PASS" end)"'
 printf '%s\n' "$report" | jq -r '
-    (if all(.results[]; .claims) and (.results|length)>0 then "PASS" else "FAIL" end) as $claims
-    | "replay-probe claims: \(if $claims == "PASS" and (.unfinished|length)>0 then "UNKNOWN" else $claims end)"'
+    (if (all(.results[]; .claims) and (.results|length)>0)|not then "FAIL"
+     elif (.unfinished|length)>0 then "UNKNOWN" else "PASS" end) as $claims
+    | "replay-probe claims: \($claims)"'
 printf '%s\n' "$report" | jq -e '.verdict == "PASS"' >/dev/null

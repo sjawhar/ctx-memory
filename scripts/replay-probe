@@ -49,20 +49,16 @@ finish() {
             done
         fi
     fi
-    [ -z "$run_pid" ] || wait "$run_pid" 2>/dev/null || :
-    [ -z "$tee_pid" ] || wait "$tee_pid" 2>/dev/null || :
-    [ -z "$parser_pid" ] || wait "$parser_pid" 2>/dev/null || :
-    [ -z "$monitor_pid" ] || wait "$monitor_pid" 2>/dev/null || :
+    for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
+        [ -z "$pid" ] || wait "$pid" 2>/dev/null || :
+    done
     if [ -n "${watchdog_pid:-}" ]; then
         kill "$watchdog_pid" 2>/dev/null || :
         wait "$watchdog_pid" 2>/dev/null || :
     fi
-    # A container that still answers once every client of this probe is gone is removed again:
-    # the first removal can come before the daemon has made it, or run out of time.
     [ -z "$container" ] || timeout 5 docker rm -f "$container" >/dev/null 2>&1 || :
     if [ -n "$private" ] && [ -f "$private/result" ]; then
         read -r observed events stopped ended <"$private/result" || :
-        # A monitor killed while it rewrote its result left the file empty or cut short.
         [ -n "$observed" ] || observed=unknown
         [ -n "$events" ] || events=unknown
         [ -n "$stopped" ] || stopped=unknown
@@ -135,9 +131,6 @@ repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 [ -n "$skills" ] && [ -d "$skills" ] && [ -n "$out" ] && [ -n "$base" ] || usage
 [ -n "${CTX_MODEL_BASE_URL:-}" ] || { echo 'replay-probe: CTX_MODEL_BASE_URL is required' >&2; exit 2; }
 [ -n "${ANTHROPIC_API_KEY:-}" ] || { echo 'replay-probe: ANTHROPIC_API_KEY is required' >&2; exit 2; }
-# One probe runs on a machine at a time: the trial's server listens on port 8181 of the host
-# network, so a second probe's sessions would reach the first one's server. The tests give each
-# probe its own lock file through CTX_REPLAY_PROBE_LOCK.
 lock="${CTX_REPLAY_PROBE_LOCK:-/tmp/ctx-replay-probe.lock}"
 [ -e "$lock" ] || (umask 0 && : >>"$lock") 2>/dev/null || :
 if [ ! -r "$lock" ]; then
@@ -228,9 +221,7 @@ if [ -n "$stop_requested" ]; then
     fi
     exit 1
 fi
-create_status=0
-wait "$create_pid" || create_status=$?
-[ "$create_status" -eq 0 ] || exit "$create_status"
+wait "$create_pid" || exit $?
 mkfifo "$private/output" "$private/monitor" "$private/costs"
 jq --unbuffered -Rn 'inputs | (fromjson? // null) | select(.type? == "message_end" and (.cost | type) == "number") | .cost' \
     <"$private/monitor" >"$private/costs" &
