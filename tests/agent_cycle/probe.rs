@@ -1524,6 +1524,44 @@ fn the_monitor_does_not_stop_at_the_limit() -> Result<()> {
     Ok(())
 }
 
+/// A job-log line that marks a tool result omp cut means the session read less than a command
+/// printed, so the run's cases cannot be judged: the probe prints the count and exits 4 when
+/// nothing else decided its status. Its control, a `tool_call` line without the mark, counts 0
+/// and keeps the container's status.
+#[test]
+fn the_monitor_counts_truncated_tool_results() -> Result<()> {
+    let (cut, _) = monitor_probe("60", "{\"type\":\"tool_call\",\"truncated\":true}", false)?;
+    let (whole, _) = monitor_probe(
+        "60",
+        "{\"type\":\"tool_call\",\"tool\":\"ctx_rules\"}",
+        false,
+    )?;
+    let counted = |out: &Output| {
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|line| line.starts_with("replay-probe: truncated tool results "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (cut.status.code(), counted(&cut)),
+        (
+            Some(4),
+            vec!["replay-probe: truncated tool results 1".to_owned()]
+        ),
+        "{cut:?}"
+    );
+    assert_eq!(
+        (whole.status.code(), counted(&whole)),
+        (
+            Some(0),
+            vec!["replay-probe: truncated tool results 0".to_owned()]
+        ),
+        "{whole:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn the_monitor_refuses_a_bad_limit() -> Result<()> {
     for limit in ["0", "x"] {
