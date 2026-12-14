@@ -1,27 +1,26 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
 
-// One test binds the port that every probe command checks.
-static PROBE_PORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 struct Rig {
     root: PathBuf,
-    _port_guard: std::sync::MutexGuard<'static, ()>,
+    /// Stand-ins every probe command finds after its own: an `ss` that sees no listener, so a
+    /// probe another session runs on this machine does not decide a test.
+    stubs: PathBuf,
 }
 
 impl Rig {
     fn new() -> Result<Self> {
-        Ok(Self {
-            _port_guard: PROBE_PORT_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            root: scratch("replay-probe")?,
-        })
+        let root = scratch("replay-probe")?;
+        let stubs = root.join("stub-bin");
+        std::fs::create_dir_all(&stubs)?;
+        write_executable(&stubs.join("ss"), "#!/bin/sh\nexit 0\n")?;
+        Ok(Self { root, stubs })
     }
 
     fn copy_fixture(&self) -> Result<()> {
@@ -113,9 +112,26 @@ impl Rig {
             out.join("summary.json"),
             serde_json::to_vec(&json!({
                 "second_run_commits": commits,
-                "runs": {"A": {"commits_unexplained": 0}, "B": {"commits_unexplained": 0}, "C": {"commits_unexplained": 0}}
+                "runs": {
+                    "A": {"commits_unexplained": 0, "threads": 11, "done": 11},
+                    "B": {"commits_unexplained": 0, "threads": 11, "done": 11},
+                    "C": {"commits_unexplained": 0, "threads": 11, "done": 11}
+                }
             }))?,
         )?;
+        Ok(())
+    }
+
+    /// Records that `run` finished `done` of its 11 threads.
+    fn set_done(&self, run: &str, done: u64) -> Result<()> {
+        let path = self.root.join("out/summary.json");
+        let mut summary: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let fields = summary
+            .pointer_mut(&format!("/runs/{run}"))
+            .and_then(Value::as_object_mut)
+            .context("run in summary")?;
+        fields.insert("done".to_owned(), json!(done));
+        std::fs::write(path, serde_json::to_vec(&summary)?)?;
         Ok(())
     }
 
@@ -156,6 +172,94 @@ fn data(out: &Output) -> Result<Value> {
     ok(out)?;
     let value: Value = serde_json::from_slice(&out.stdout)?;
     value.get("data").cloned().context("command data")
+}
+
+/// A `replay-probe` command: `bin` first on `PATH`, then the rig's stand-ins; the rig as scratch
+/// directory, `TEST_ROOT` and lock file; and a model setting that reaches no model.
+fn probe_command(rig: &Rig, bin: &Path) -> Result<Command> {
+    probe_command_with(rig, bin, &repo().join("scripts/replay-probe"))
+}
+
+fn probe_command_with(rig: &Rig, bin: &Path, script: &Path) -> Result<Command> {
+    std::fs::create_dir_all(bin)?;
+    let mut command = Command::new("sh");
+    command
+        .arg(script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}:{}",
+                bin.display(),
+                rig.stubs.display(),
+                std::env::var("PATH")?
+            ),
+        )
+        .env("TMPDIR", &rig.root)
+        .env("TEST_ROOT", &rig.root)
+        .env("TEST_REPO", repo())
+        .env("CTX_REPLAY_PROBE_LOCK", rig.root.join("probe.lock"))
+        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
+        .env("ANTHROPIC_API_KEY", "not-a-key")
+        .env_remove("CTX_SERVER")
+        .env_remove("CTX_SERVER_AUDIENCE")
+        .env_remove("CTX_IMPERSONATE_SA");
+    Ok(command)
+}
+
+/// Waits up to `limit` for `child`; kills it and returns `None` when it is still running then.
+fn wait_with_limit(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether the process whose id `pid_file` holds is running; a zombie has ended.
+fn running(pid_file: &Path) -> bool {
+    let Ok(pid) = std::fs::read_to_string(pid_file) else {
+        return false;
+    };
+    std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .map(|(_, rest)| !rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
+}
+
+/// Kills the process whose id `pid_file` holds, so a failed test leaves nothing behind.
+fn kill_from(pid_file: &Path) {
+    if let Ok(pid) = std::fs::read_to_string(pid_file) {
+        let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+    }
+}
+
+/// Waits up to 10 s for `path` to hold a line that starts with one of `prefixes`.
+fn wait_for_line(path: &Path, prefixes: &[&str]) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text
+            .lines()
+            .any(|line| prefixes.iter().any(|prefix| line.starts_with(prefix)))
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    anyhow::bail!("no line starting with {prefixes:?} in {}", path.display())
 }
 
 #[test]
@@ -445,18 +549,11 @@ fn probe_command_reports_the_container_it_starts() -> Result<()> {
         &bin.join("docker"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n",
     )?;
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
-    let out = Command::new("sh")
-        .arg(repo().join("scripts/replay-probe"))
+    let out = probe_command(&rig, &bin)?
         .arg("--skills")
         .arg(repo().join("skills"))
         .arg("--out")
         .arg(rig.root.join("probe-output"))
-        .env("PATH", path)
-        .env("TMPDIR", &rig.root)
-        .env("TEST_ROOT", &rig.root)
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key")
         .output()?;
     ok(&out)?;
     let stdout = String::from_utf8(out.stdout)?;
@@ -469,7 +566,11 @@ fn probe_command_reports_the_container_it_starts() -> Result<()> {
     assert!(
         calls
             .lines()
-            .any(|line| line.starts_with("run ") && line.contains(&format!("--name {name} "))),
+            .any(|line| line.starts_with("create ") && line.contains(&format!("--name {name} "))),
+        "{calls}"
+    );
+    assert!(
+        calls.lines().any(|line| line == format!("start -a {name}")),
         "{calls}"
     );
     Ok(())
@@ -482,21 +583,12 @@ fn run_probe_with_runner(rig: &Rig, runner: Option<&Path>) -> Result<Output> {
         &bin.join("docker"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n",
     )?;
-    let mut command = Command::new("sh");
+    let mut command = probe_command(rig, &bin)?;
     command
-        .arg(repo().join("scripts/replay-probe"))
         .arg("--skills")
         .arg(repo().join("skills"))
         .arg("--out")
-        .arg(rig.root.join("out"))
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .env("TMPDIR", &rig.root)
-        .env("TEST_ROOT", &rig.root)
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key");
+        .arg(rig.root.join("out"));
     if let Some(runner) = runner {
         command.arg("--runner").arg(runner);
     }
@@ -531,7 +623,7 @@ fn replay_probe_keeps_the_released_runner_by_default() -> Result<()> {
     assert!(
         calls
             .lines()
-            .any(|line| line.starts_with("run ") && line.ends_with(" /probe/run.sh")),
+            .any(|line| line.starts_with("create ") && line.ends_with(" /probe/run.sh")),
         "{calls}"
     );
     Ok(())
@@ -541,19 +633,11 @@ fn run_fake_probe(rig: &Rig, docker_script: &str) -> Result<Output> {
     let bin = rig.root.join("fake-bin");
     std::fs::create_dir_all(&bin)?;
     write_executable(&bin.join("docker"), docker_script)?;
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
-    Ok(Command::new("sh")
-        .arg(repo().join("scripts/replay-probe"))
+    Ok(probe_command(rig, &bin)?
         .arg("--skills")
         .arg(repo().join("skills"))
         .arg("--out")
         .arg(rig.root.join("out"))
-        .env("PATH", path)
-        .env("TMPDIR", &rig.root)
-        .env("TEST_ROOT", &rig.root)
-        .env("TEST_REPO", repo())
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key")
         .output()?)
 }
 
@@ -565,7 +649,7 @@ fn probe_command_rejects_stale_passing_reports_before_a_failed_trial() -> Result
     let out = run_fake_probe(
         &rig,
         r#"#!/bin/sh
-if [ "$1" = run ]; then
+if [ "$1" = start ]; then
     sh "$TEST_REPO/probes/replay/check.sh" "$TEST_ROOT/out" "$TEST_ROOT/expect.txt"
     exit 1
 fi
@@ -1037,19 +1121,10 @@ fn run_probe_args(rig: &Rig, args: &[&str]) -> Result<Output> {
         &bin.join("docker"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n",
     )?;
-    Ok(Command::new("sh")
-        .arg(repo().join("scripts/replay-probe"))
+    Ok(probe_command(rig, &bin)?
         .args(args)
         .arg("--out")
         .arg(rig.root.join("out"))
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .env("TMPDIR", &rig.root)
-        .env("TEST_ROOT", &rig.root)
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key")
         .output()?)
 }
 
@@ -1059,11 +1134,14 @@ fn replay_probe_runs_the_claims_control_without_skills() -> Result<()> {
     let out = run_probe_args(&rig, &["--claims-control"])?;
     ok(&out)?;
     let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
-    let run = calls
+    let create = calls
         .lines()
-        .find(|line| line.starts_with("run "))
-        .context("docker run")?;
-    assert!(run.ends_with(" /probe/claims-control.sh /out"), "{calls}");
+        .find(|line| line.starts_with("create "))
+        .context("docker create")?;
+    assert!(
+        create.ends_with(" /probe/claims-control.sh /out"),
+        "{calls}"
+    );
     Ok(())
 }
 
@@ -1084,7 +1162,7 @@ fn replay_probe_prints_the_model_it_passes_to_the_container() -> Result<()> {
     std::fs::create_dir_all(&bin)?;
     write_executable(
         &bin.join("docker"),
-        "#!/bin/sh\nif [ \"$1\" = run ]; then printf '%s\\n' \"$CTX_MODEL\" >> \"$TEST_ROOT/models\"; fi\n",
+        "#!/bin/sh\nif [ \"$1\" = create ]; then printf '%s\\n' \"$CTX_MODEL\" >> \"$TEST_ROOT/models\"; fi\n",
     )?;
     for (name, configured, expected) in [
         ("default", None, "anthropic/claude-opus-5"),
@@ -1094,21 +1172,12 @@ fn replay_probe_prints_the_model_it_passes_to_the_container() -> Result<()> {
             "anthropic/example-model",
         ),
     ] {
-        let mut command = Command::new("sh");
+        let mut command = probe_command(&rig, &bin)?;
         command
-            .arg(repo().join("scripts/replay-probe"))
             .arg("--skills")
             .arg(repo().join("skills"))
             .arg("--out")
-            .arg(rig.root.join(name))
-            .env(
-                "PATH",
-                format!("{}:{}", bin.display(), std::env::var("PATH")?),
-            )
-            .env("TMPDIR", &rig.root)
-            .env("TEST_ROOT", &rig.root)
-            .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-            .env("ANTHROPIC_API_KEY", "not-a-key");
+            .arg(rig.root.join(name));
         if let Some(model) = configured {
             command.env("CTX_MODEL", model);
         } else {
@@ -1175,31 +1244,18 @@ fn monitor_probe(limit: &str, events: &str, wait_for_stop: bool) -> Result<(Outp
     write_executable(
         &bin.join("docker"),
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/calls\"\ncase \"$1\" in\n  run) printf '%s\\n' '{events}'; if [ \"$TEST_WAIT_FOR_STOP\" = yes ]; then timeout 15 sh -c 'while [ ! -e \"$1\" ]; do sleep 0.02; done' sh \"$TEST_ROOT/stopped\" || exit 9; fi; printf 'run-finished\\n' >> \"$TEST_ROOT/calls\" ;;\n  stop) : > \"$TEST_ROOT/stopped\" ;;\nesac\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/calls\"\ncase \"$1\" in\n  start) printf '%s\\n' '{events}'; if [ \"$TEST_WAIT_FOR_STOP\" = yes ]; then timeout 15 sh -c 'while [ ! -e \"$1\" ]; do sleep 0.02; done' sh \"$TEST_ROOT/stopped\" || exit 9; fi; printf 'run-finished\\n' >> \"$TEST_ROOT/calls\" ;;\n  stop) : > \"$TEST_ROOT/stopped\" ;;\nesac\n"
         ),
     )?;
-    let out = Command::new("sh")
-        .arg(repo().join("scripts/replay-probe"))
-        .args([
-            "--skills",
-            repo().join("skills").to_str().context("skills")?,
-            "--max-cost",
-            limit,
-            "--out",
-        ])
+    let out = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .args(["--max-cost", limit, "--out"])
         .arg(rig.root.join("out"))
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .env("TMPDIR", &rig.root)
-        .env("TEST_ROOT", &rig.root)
         .env(
             "TEST_WAIT_FOR_STOP",
             if wait_for_stop { "yes" } else { "no" },
         )
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key")
         .output()?;
     let calls = std::fs::read_to_string(rig.root.join("calls")).unwrap_or_default();
     Ok((out, calls))
@@ -1300,19 +1356,35 @@ fn replay_probe_refuses_an_empty_ctx_path() -> Result<()> {
 #[test]
 fn replay_probe_refuses_an_occupied_server_port() -> Result<()> {
     let rig = Rig::new()?;
-    let skills = repo().join("skills");
-    let skills = skills.to_str().context("skills")?;
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 8181))
-        .context("holding trial server port 8181")?;
-    let occupied = run_probe_args(&rig, &["--skills", skills])?;
+    let docker = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n";
+    let occupied_bin = rig.root.join("occupied-bin");
+    std::fs::create_dir_all(&occupied_bin)?;
+    write_executable(&occupied_bin.join("docker"), docker)?;
+    write_executable(
+        &occupied_bin.join("ss"),
+        "#!/bin/sh\nprintf '%s\\n' 'LISTEN 0 128 127.0.0.1:8181 0.0.0.0:*'\n",
+    )?;
+    let occupied = probe_command(&rig, &occupied_bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out-occupied"))
+        .output()?;
     assert_eq!(occupied.status.code(), Some(2), "{occupied:?}");
     assert!(String::from_utf8_lossy(&occupied.stderr)
         .contains("replay-probe: port 8181 is already bound"));
     assert!(!rig.root.join("docker-calls").exists());
-    drop(listener);
-    let free = run_probe_args(&rig, &["--skills", skills])?;
+    let free_bin = rig.root.join("free-bin");
+    std::fs::create_dir_all(&free_bin)?;
+    write_executable(&free_bin.join("docker"), docker)?;
+    let free = probe_command(&rig, &free_bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out-free"))
+        .output()?;
     ok(&free)?;
-    assert!(std::fs::read_to_string(rig.root.join("docker-calls"))?.contains("run "));
+    assert!(rig.root.join("docker-calls").exists());
     Ok(())
 }
 
@@ -1344,7 +1416,11 @@ fn check_trial_five_case(
         rig.root.join("out/summary.json"),
         serde_json::to_vec(&json!({
             "second_run_commits": 0,
-            "runs": {"A":{"commits_unexplained":0},"B":{"commits_unexplained":0},"C":{"commits_unexplained":0}}
+            "runs": {
+                "A": {"commits_unexplained": 0, "threads": 11, "done": 11},
+                "B": {"commits_unexplained": 0, "threads": 11, "done": 11},
+                "C": {"commits_unexplained": 0, "threads": 11, "done": 11}
+            }
         }))?,
     )?;
     rig.check()
@@ -1521,37 +1597,21 @@ fn run_claims_cost_probe(cost: &str) -> Result<(Output, String, String)> {
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
 case "$1" in
-  run) printf '%s\n' "$$" > "$TEST_ROOT/docker-run-pid"; exec sh "$TEST_REPO/probes/replay/claims.sh" "$TEST_ROOT/out" "$TEST_REPO/probes/replay/expect.txt" "$TEST_ROOT/data" ;;
+  start) printf '%s\n' "$$" > "$TEST_ROOT/docker-run-pid"; exec sh "$TEST_REPO/probes/replay/claims.sh" "$TEST_ROOT/out" "$TEST_REPO/probes/replay/expect.txt" "$TEST_ROOT/data" ;;
   stop) if kill -0 "$(cat "$TEST_ROOT/docker-run-pid")" 2>/dev/null; then printf 'stop-live\n' >> "$TEST_ROOT/docker-calls"; kill -TERM "$(cat "$TEST_ROOT/docker-run-pid")"; : > "$TEST_ROOT/claims-stopped"; fi ;;
 esac
 "#,
     )?;
-    let output = Command::new("sh")
-        .arg(repo().join("scripts/replay-probe"))
-        .args([
-            "--skills",
-            repo().join("skills").to_str().context("skills")?,
-            "--max-cost",
-            "60",
-            "--out",
-        ])
+    let output = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .args(["--max-cost", "60", "--out"])
         .arg(rig.root.join("probe-out"))
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .env("TMPDIR", &rig.root)
-        .env("TEST_ROOT", &rig.root)
-        .env("TEST_REPO", repo())
         .env(
             "TEST_WAIT_FOR_STOP",
             if cost == "61" { "yes" } else { "no" },
         )
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key")
-        .env_remove("CTX_SERVER")
-        .env_remove("CTX_SERVER_AUDIENCE")
-        .env_remove("CTX_IMPERSONATE_SA")
+        .env_remove("CTX_MEMORY_REMOTE")
         .output()?;
     let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
     let events = std::fs::read_dir(rig.root.join("out/claims"))?
@@ -1622,7 +1682,7 @@ fn probe_preserves_a_failed_container_status_when_the_monitor_fails() -> Result<
     std::fs::create_dir_all(&bin)?;
     write_executable(
         &bin.join("docker"),
-        "#!/bin/sh\ncase \"$1\" in run) exit 7;; esac\n",
+        "#!/bin/sh\ncase \"$1\" in start) exit 7;; esac\n",
     )?;
     write_executable(
         &bin.join("awk"),
@@ -1637,21 +1697,11 @@ esac
 exec /usr/bin/awk "$@"
 "#,
     )?;
-    let out = Command::new("sh")
-        .arg(repo().join("scripts/replay-probe"))
-        .args([
-            "--skills",
-            repo().join("skills").to_str().context("skills")?,
-            "--out",
-        ])
+    let out = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
         .arg(rig.root.join("out"))
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .env("TMPDIR", &rig.root)
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key")
         .output()?;
     assert_eq!(out.status.code(), Some(7), "{out:?}");
     Ok(())
@@ -1660,7 +1710,6 @@ exec /usr/bin/awk "$@"
 #[test]
 fn the_monitor_reports_observed_cost_when_interrupted() -> Result<()> {
     use std::io::BufRead as _;
-    use std::process::Stdio;
 
     let rig = Rig::new()?;
     let bin = rig.root.join("bin");
@@ -1669,27 +1718,16 @@ fn the_monitor_reports_observed_cost_when_interrupted() -> Result<()> {
         &bin.join("docker"),
         r#"#!/bin/sh
 case "$1" in
-  run) printf '%s\n' "$$" > "$TEST_ROOT/run-pid"; printf '%s\n' '{"type":"message_end","cost":20}'; exec timeout 15 sh -c 'while [ ! -e "$1" ]; do sleep 0.02; done' sh "$TEST_ROOT/interrupted" ;;
+  start) printf '%s\n' "$$" > "$TEST_ROOT/run-pid"; printf '%s\n' '{"type":"message_end","cost":20}'; exec timeout 15 sh -c 'while [ ! -e "$1" ]; do sleep 0.02; done' sh "$TEST_ROOT/interrupted" ;;
   rm) : > "$TEST_ROOT/interrupted"; if [ -f "$TEST_ROOT/run-pid" ]; then kill -TERM "$(cat "$TEST_ROOT/run-pid")" 2>/dev/null || :; fi ;;
 esac
 "#,
     )?;
-    let mut child = Command::new("sh")
-        .arg(repo().join("scripts/replay-probe"))
-        .args([
-            "--skills",
-            repo().join("skills").to_str().context("skills")?,
-            "--out",
-        ])
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
         .arg(rig.root.join("out"))
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .env("TMPDIR", &rig.root)
-        .env("TEST_ROOT", &rig.root)
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -1755,27 +1793,337 @@ kill -TERM $$
         &scripts.join("replay-probe"),
         &original.replacen(anchor, signal, 1),
     )?;
-    let out = Command::new("sh")
-        .arg(scripts.join("replay-probe"))
-        .args([
-            "--skills",
-            repo().join("skills").to_str().context("skills")?,
-            "--out",
-        ])
+    let out = probe_command_with(&rig, &bin, &scripts.join("replay-probe"))?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
         .arg(rig.root.join("out"))
-        .env(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH")?),
-        )
-        .env("TMPDIR", &rig.root)
-        .env("TEST_ROOT", &rig.root)
-        .env("CTX_MODEL_BASE_URL", "http://127.0.0.1:9")
-        .env("ANTHROPIC_API_KEY", "not-a-key")
         .output()?;
     assert!(!out.status.success(), "{out:?}");
     assert!(
         !rig.root.join("unblock").exists(),
         "startup waited for the missing FIFO reader: {out:?}"
     );
+    Ok(())
+}
+
+/// Stands in for the Docker client and daemon. The daemon makes a container half a second after
+/// it is asked, and a running container is a process apart from the client, so it outlives a
+/// killed client as a real container does.
+const DAEMON_DOCKER: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+state="$TEST_ROOT/container"
+start_container() {
+    (setsid sh -c 'printf "%s\n" "$$" > "$1"; while :; do sleep 0.1; done' sh "$state.pid" </dev/null >/dev/null 2>&1 &)
+    while [ ! -s "$state.pid" ]; do sleep 0.01; done
+}
+attach() {
+    while kill -0 "$(cat "$state.pid")" 2>/dev/null; do
+        printf '%s\n' '{"type":"message_end","cost":1}'
+        sleep 0.1
+    done
+}
+case "$1" in
+create) sleep 0.5; : > "$state" ;;
+start) [ -e "$state" ] || exit 1; start_container; attach ;;
+run) sleep 0.5; : > "$state"; start_container; attach ;;
+rm | stop) [ ! -s "$state.pid" ] || kill "$(cat "$state.pid")" 2>/dev/null; rm -f "$state" ;;
+esac
+exit 0
+"#;
+
+#[test]
+fn an_interrupt_while_the_container_is_made_leaves_no_container_running() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("docker"), DAEMON_DOCKER)?;
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    wait_for_line(&rig.root.join("docker-calls"), &["create ", "run "])?;
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    let status = wait_with_limit(&mut child, Duration::from_secs(20))?;
+    std::thread::sleep(Duration::from_secs(1));
+    let container = rig.root.join("container.pid");
+    let left = running(&container);
+    kill_from(&container);
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::io::Read::read_to_string(&mut pipe, &mut stderr)?;
+    }
+    let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+    assert!(killed.success());
+    assert!(status.is_some(), "the probe did not exit: {stderr}");
+    assert!(!left, "the container outlived the probe\n{calls}\n{stderr}");
+    Ok(())
+}
+
+/// Stands in for a Docker client that goes on printing cost events after its container is
+/// removed, and records whether each removal came while that client still ran.
+const HUNG_DOCKER: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+case "$1" in
+run | start)
+    printf '%s\n' "$$" > "$TEST_ROOT/client.pid"
+    while :; do printf '%s\n' '{"type":"message_end","cost":1}'; sleep 0.05; done ;;
+rm)
+    client="$(cat "$TEST_ROOT/client.pid" 2>/dev/null)"
+    if [ -n "$client" ] && [ -e "/proc/$client" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$client/status"; then
+        echo 'while the client runs' >> "$TEST_ROOT/removals"
+    else
+        echo 'after the client is gone' >> "$TEST_ROOT/removals"
+    fi ;;
+esac
+exit 0
+"#;
+
+#[test]
+fn an_interrupt_ends_a_client_that_outlives_its_removal() -> Result<()> {
+    use std::io::BufRead as _;
+
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("docker"), HUNG_DOCKER)?;
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .args(["--max-cost", "1000", "--out"])
+        .arg(rig.root.join("out"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().context("probe stdout")?;
+    let (first, events) = std::sync::mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        let mut told = false;
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if !told && line.contains("message_end") {
+                told = first.send(()).is_ok();
+            }
+        }
+    });
+    events
+        .recv_timeout(Duration::from_secs(10))
+        .context("no cost event reached stdout")?;
+    let interrupted = Instant::now();
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    let status = wait_with_limit(&mut child, Duration::from_secs(20))?;
+    let elapsed = interrupted.elapsed();
+    std::thread::sleep(Duration::from_millis(500));
+    let client = rig.root.join("client.pid");
+    let left = running(&client);
+    kill_from(&client);
+    drain.join().ok();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::io::Read::read_to_string(&mut pipe, &mut stderr)?;
+    }
+    let removals = std::fs::read_to_string(rig.root.join("removals")).unwrap_or_default();
+    assert!(killed.success());
+    assert!(status.is_some(), "the probe did not exit: {stderr}");
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    assert!(!left, "the client outlived the probe");
+    assert!(
+        removals
+            .lines()
+            .any(|line| line == "after the client is gone"),
+        "{removals}"
+    );
+    assert!(
+        stderr.contains("replay-probe: monitor: elapsed_seconds="),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_monitor_reports_its_cost_as_unknown() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\n[ \"$1\" != start ] || printf '%s\\n' '{\"type\":\"message_end\",\"cost\":5}'\n",
+    )?;
+    // The monitor records $5 and then hangs before its end, as a monitor stopped mid-run does.
+    write_executable(
+        &bin.join("awk"),
+        r#"#!/bin/sh
+case "$*" in
+*'limit='*)
+    for arg do case "$arg" in result=*) result=${arg#result=};; esac; done
+    printf '5.000000 1 no\n' > "$result"
+    : > "$TEST_ROOT/monitor-hung"
+    exec sleep 30 ;;
+esac
+exec /usr/bin/awk "$@"
+"#,
+    )?;
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rig.root.join("monitor-hung").exists() {
+        ensure!(Instant::now() < deadline, "the monitor did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    let status = wait_with_limit(&mut child, Duration::from_secs(20))?;
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::io::Read::read_to_string(&mut pipe, &mut stderr)?;
+    }
+    assert!(killed.success());
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "{status:?} {stderr}"
+    );
+    assert!(
+        stderr.contains("observed_cost=unknown message_end_events=unknown"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("replay-probe: monitor: incomplete: it read $5.000000 in 1 events"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_second_probe_start_is_refused_while_the_first_runs() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\n[ \"$1\" != build ] || sleep 3\n",
+    )?;
+    let skills = repo().join("skills");
+    let mut first = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(&skills)
+        .arg("--out")
+        .arg(rig.root.join("out-1"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::sleep(Duration::from_secs(1));
+    let second = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(&skills)
+        .arg("--out")
+        .arg(rig.root.join("out-2"))
+        .output()?;
+    let first_status = wait_with_limit(&mut first, Duration::from_secs(20))?;
+    assert!(
+        first_status.is_some_and(|status| status.success()),
+        "{first_status:?}"
+    );
+    assert_eq!(second.status.code(), Some(2), "{second:?}");
+    assert!(
+        String::from_utf8_lossy(&second.stderr)
+            .contains("replay-probe: another replay probe holds"),
+        "{second:?}"
+    );
+    let third = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(&skills)
+        .arg("--out")
+        .arg(rig.root.join("out-3"))
+        .output()?;
+    ok(&third)?;
+    Ok(())
+}
+
+#[test]
+fn probe_check_reports_unknown_when_a_run_did_not_finish() -> Result<()> {
+    for run in ["B", "C"] {
+        let rig = Rig::new()?;
+        rig.write_outputs("unconfirmed", "n", 0)?;
+        rig.set_done(run, 7)?;
+        let out = rig.check()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "replay-probe: decisions/keep-the-grader-pinned.md UNKNOWN run {run} did not finish every thread"
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.lines().any(|line| line == "replay-probe: UNKNOWN"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains(" PASS expected outcome"), "{stdout}");
+        rig.set_done(run, 11)?;
+        ok(&rig.check()?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_cost_stop_removes_the_container() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+case "$1" in
+run | start)
+    printf '%s\n' '{"type":"message_end","cost":61}'
+    if timeout 15 sh -c 'while [ ! -e "$1" ]; do sleep 0.02; done' sh "$TEST_ROOT/removed"; then
+        echo run-finished >> "$TEST_ROOT/docker-calls"
+    else
+        echo run-timed-out >> "$TEST_ROOT/docker-calls"
+    fi ;;
+stop) exit 1 ;;
+rm) : > "$TEST_ROOT/removed" ;;
+esac
+exit 0
+"#,
+    )?;
+    let out = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .args(["--max-cost", "60", "--out"])
+        .arg(rig.root.join("out"))
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("replay-probe: monitor: docker stop exited 1"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("stopped=failed"), "{stderr}");
+    let stop = calls.find("\nstop ").context("stop call")?;
+    let removal = calls[stop..]
+        .find("\nrm -f ")
+        .context("removal after stop")?
+        + stop;
+    let finished = calls.find("run-finished").context("run finished")?;
+    assert!(removal < finished, "{calls}");
+    assert!(!calls.contains("run-timed-out"), "{calls}");
     Ok(())
 }

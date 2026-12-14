@@ -343,8 +343,11 @@ replay or incomplete cost evidence makes the trial exit nonzero.
 
 `scripts/replay-probe` runs the released agent image against a fixture tree and source windows.
 It replaces the image's skills with the directory passed to `--skills` and runs the thread trial
-without the windows control. The probe needs Docker, `ss`, a free local TCP port 8181, and a model
-gateway reachable from the machine.
+without the windows control. The probe needs Docker, `ss`, `flock`, a free local TCP port 8181,
+and a model gateway reachable from the machine. The trial's server listens on port 8181 of the
+host network, so one probe runs on a machine at a time: a probe holds `/tmp/ctx-replay-probe.lock`
+until it exits, and a second start while it is held exits 2. A probe also exits 2 when another
+program listens on port 8181.
 Set `CTX_MODEL_BASE_URL` to that gateway and supply its key as `ANTHROPIC_API_KEY` through the
 machine's credential workflow; do not put the key in a file in the repository or in a command
 argument. `CTX_MODEL` defaults to `anthropic/claude-opus-5`.
@@ -362,9 +365,12 @@ SHA-256, or says it uses the released binary.
 
 `--max-cost <usd>` sets the model-cost limit, defaulting to 60 dollars. The monitor reads
 `message_end` costs from the container's standard output, including the claims sessions, and stops
-it when their sum exceeds the limit. It reports the elapsed time, observed cost, event count and
-whether it stopped the container; a cost stop exits 3. One run is estimated at $10–$25, but its
-model cost depends on the sessions.
+it when their sum exceeds the limit. When `docker stop` fails, the monitor prints its status and
+removes the container. It reports the elapsed time, observed cost, event count and whether it
+stopped the container (`yes`, or `failed` when it had to remove it); a cost stop exits 3. An
+interrupted probe removes its container, and reports the cost as `unknown` when the monitor did
+not read the container's output to its end. One run is estimated at $10–$25, but its model cost
+depends on the sessions.
 `--out` must name an empty directory; the command refuses a non-empty one rather than reuse old reports.
 The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
@@ -375,7 +381,8 @@ and a redundant replay with an escaped Unicode quote. `check.sh` prints a result
 record. It requires each settled record to be a B candidate with the expected status, no change in
 C, and the named settling citation when one is required. The unchanged records must have no B or
 C change. C must make no commits, and every commit path must be explained by a changed write or
-removal.
+removal. When run B or run C did not finish every thread, it prints each case as `UNKNOWN` and
+the verdict `replay-probe: UNKNOWN`, and exits 1.
 
 After run C, `claims.sh` reads each case record that run B or run C changed against its sources.
 For each such record it starts one fresh model session with no tools, no skills and no saved

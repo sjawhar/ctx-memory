@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 started="$(date +%s)"
-observed=0.000000 events=0 stopped=no private='' image='' container=''
+observed=0.000000 events=0 stopped=no ended='' private='' image='' container=''
 run_pid='' tee_pid='' parser_pid='' monitor_pid='' stop_requested=''
 # shellcheck disable=SC2329
 finish() {
@@ -50,8 +50,16 @@ finish() {
         kill "$watchdog_pid" 2>/dev/null || :
         wait "$watchdog_pid" 2>/dev/null || :
     fi
+    # A container that still answers once every client of this probe is gone is removed again:
+    # the first removal can come before the daemon has made it, or run out of time.
+    [ -z "$container" ] || timeout 5 docker rm -f "$container" >/dev/null 2>&1 || :
     if [ -n "$private" ] && [ -f "$private/result" ]; then
-        read -r observed events stopped <"$private/result" || :
+        read -r observed events stopped ended <"$private/result" || :
+    fi
+    if [ -n "$monitor_pid" ] && [ "$ended" != end ]; then
+        printf 'replay-probe: monitor: incomplete: it read $%s in %s events before it was stopped\n' \
+            "$observed" "$events" >&2
+        observed=unknown events=unknown
     fi
     elapsed=$(($(date +%s) - started))
     printf 'replay-probe: monitor: elapsed_seconds=%s observed_cost=%s message_end_events=%s stopped=%s\n' \
@@ -114,6 +122,20 @@ repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 [ -n "$skills" ] && [ -d "$skills" ] && [ -n "$out" ] && [ -n "$base" ] || usage
 [ -n "${CTX_MODEL_BASE_URL:-}" ] || { echo 'replay-probe: CTX_MODEL_BASE_URL is required' >&2; exit 2; }
 [ -n "${ANTHROPIC_API_KEY:-}" ] || { echo 'replay-probe: ANTHROPIC_API_KEY is required' >&2; exit 2; }
+# One probe runs on a machine at a time: the trial's server listens on port 8181 of the host
+# network, so a second probe's sessions would reach the first one's server. The tests give each
+# probe its own lock file through CTX_REPLAY_PROBE_LOCK.
+lock="${CTX_REPLAY_PROBE_LOCK:-/tmp/ctx-replay-probe.lock}"
+[ -e "$lock" ] || (umask 0 && : >>"$lock") 2>/dev/null || :
+if [ ! -r "$lock" ]; then
+    printf 'replay-probe: cannot open the lock file %s\n' "$lock" >&2
+    exit 2
+fi
+exec 9<"$lock"
+if ! flock -n 9; then
+    printf 'replay-probe: another replay probe holds %s\n' "$lock" >&2
+    exit 2
+fi
 if ! listeners="$(ss -H -ltn 'sport = :8181')"; then
     echo 'replay-probe: cannot inspect port 8181' >&2
     exit 2
@@ -163,29 +185,38 @@ if [ -n "$claims_control" ]; then
 else
     set -- /probe/run.sh
 fi
+# The container is made before any client attaches to it, so an interrupt that comes now finds
+# it, and the removal in finish() reaches it.
+docker create --rm --init --name "$container" --user 0 --network host \
+    -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
+    -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
+    "$image" "$@" >/dev/null
 trap 'stop_requested=yes' HUP INT TERM
+[ -z "$stop_requested" ] || exit 1
 mkfifo "$private/output" "$private/monitor" "$private/costs"
 jq --unbuffered -Rn 'inputs | (fromjson? // null) | select(.type? == "message_end" and (.cost | type) == "number") | .cost' \
     <"$private/monitor" >"$private/costs" &
 parser_pid=$!
 awk -v limit="$max_cost" -v container="$container" -v result="$private/result" '
+    BEGIN { state = "no" }
     { sum += $1; count++
-      if (!stopped && sum > limit) {
-          stopped=1
-          printf "%.6f %d yes\n", sum, count > result; close(result)
+      if (state == "no" && sum > limit) {
+          state = "yes"
+          printf "%.6f %d %s\n", sum, count, state > result; close(result)
           printf "replay-probe: monitor: stopping: observed model cost exceeded $%s; observed cost $%.6f\n", limit, sum > "/dev/stderr"
-          system("docker stop " container " >/dev/null 2>&1")
-      } else {
-          printf "%.6f %d %s\n", sum, count, stopped ? "yes" : "no" > result; close(result)
+          code = system("docker stop " container " >/dev/null 2>&1")
+          if (code != 0) {
+              printf "replay-probe: monitor: docker stop exited %d; removing the container\n", code > "/dev/stderr"
+              system("timeout 5 docker rm -f " container " >/dev/null 2>&1")
+              state = "failed"
+          }
       }
+      printf "%.6f %d %s\n", sum, count, state > result; close(result)
     }
-    END { printf "%.6f %d %s\n", sum, count, stopped ? "yes" : "no" > result }
+    END { printf "%.6f %d %s end\n", sum, count, state > result }
 ' <"$private/costs" &
 monitor_pid=$!
-docker run --rm --init --name "$container" --user 0 --network host \
-    -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
-    -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
-    "$image" "$@" >"$private/output" &
+docker start -a "$container" >"$private/output" &
 run_pid=$!
 tee "$private/monitor" <"$private/output" &
 tee_pid=$!
@@ -197,10 +228,8 @@ wait "$run_pid" || status=$?
 wait "$parser_pid" || { [ "$status" -ne 0 ] || status=1; }
 wait "$monitor_pid" || { [ "$status" -ne 0 ] || status=1; }
 if [ -f "$private/result" ]; then
-    read -r observed events stopped <"$private/result"
-else
-    observed=unknown events=unknown stopped=unknown
-    [ "$status" -ne 0 ] || status=1
+    read -r observed events stopped ended <"$private/result"
 fi
-[ "$stopped" != yes ] || exit 3
+[ "$ended" = end ] || [ "$status" -ne 0 ] || status=1
+case "$stopped" in yes | failed) exit 3 ;; esac
 exit "$status"
