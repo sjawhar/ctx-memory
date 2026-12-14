@@ -1344,6 +1344,41 @@ fn the_monitor_refuses_a_multi_line_limit() -> Result<()> {
     Ok(())
 }
 
+/// A turn with no numeric cost leaves the observed cost unknown, and it still counts as a turn.
+#[test]
+fn the_monitor_reports_turns_without_a_cost_as_unknown_cost() -> Result<()> {
+    let turn = "{\"type\":\"message_end\",\"usage\":{\"input\":1,\"output\":1}}";
+    let (out, _) = monitor_probe("60", &[turn, turn, turn].join("\n"), false)?;
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.contains("observed_cost=unknown message_end_events=3 stopped=no"),
+        "{log}"
+    );
+    Ok(())
+}
+
+/// A negative cost counts as unknown, so it cannot offset the turns after it, and those still
+/// stop the container.
+#[test]
+fn the_monitor_counts_a_negative_cost_as_unknown() -> Result<()> {
+    let (out, calls) = monitor_probe(
+        "60",
+        "{\"type\":\"message_end\",\"cost\":-100}\n{\"type\":\"message_end\",\"cost\":100}\n{\"type\":\"message_end\",\"cost\":50}",
+        false,
+    )?;
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{log}");
+    assert!(
+        log.contains("observed_cost=unknown message_end_events=3 stopped=yes"),
+        "{log}"
+    );
+    assert!(
+        calls.lines().any(|line| line.starts_with("stop ")),
+        "{calls}"
+    );
+    Ok(())
+}
+
 #[test]
 fn replay_probe_refuses_a_dynamic_ctx() -> Result<()> {
     let rig = Rig::new()?;
@@ -1925,30 +1960,38 @@ kill -TERM $$
     Ok(())
 }
 
-/// When the watchdog cannot start, the probe still kills only its own children: a client that
-/// hangs is killed, and a recorded process ID the probe has already reaped, which another process
-/// now holds, is not signalled.
-#[test]
-fn a_watchdog_that_cannot_start_signals_only_the_probes_children() -> Result<()> {
+struct StrangerRun {
+    status: Option<std::process::ExitStatus>,
+    stderr: String,
+    stranger_left: bool,
+    watchdog_refused: bool,
+}
+
+/// Runs a probe whose cost parser hangs, so the parser and the monitor are hung children the probe
+/// must kill. Once the probe has reaped `docker start`, its recorded ID names a process that is
+/// not the probe's child, as when the system gives a reaped ID to a new process; then an
+/// interrupt. With `refuse_watchdog`, the watchdog's FIFO cannot be made, so `finish()` takes its
+/// fallback; without it, the watchdog runs.
+fn stranger_probe(refuse_watchdog: bool) -> Result<StrangerRun> {
     let rig = Rig::new()?;
     let bin = rig.root.join("bin");
     let scripts = rig.root.join("scripts");
     std::fs::create_dir_all(&bin)?;
     std::fs::create_dir_all(&scripts)?;
-    let found = Command::new("sh")
-        .args(["-c", "command -v mkfifo"])
-        .output()?;
-    ensure!(found.status.success(), "no mkfifo on PATH");
-    let mkfifo = String::from_utf8(found.stdout)?.trim().to_owned();
     write_executable(&bin.join("docker"), "#!/bin/sh\nexit 0\n")?;
-    // The watchdog's FIFO cannot be made, so finish() takes its fallback.
-    write_executable(
-        &bin.join("mkfifo"),
-        &format!(
-            "#!/bin/sh\ncase \"$*\" in *watchdog-ready*) : > \"$TEST_ROOT/watchdog-refused\"; exit 1 ;; esac\nexec {mkfifo} \"$@\"\n"
-        ),
-    )?;
-    // The cost parser hangs, and the monitor waits for it: two clients the fallback must kill.
+    if refuse_watchdog {
+        let found = Command::new("sh")
+            .args(["-c", "command -v mkfifo"])
+            .output()?;
+        ensure!(found.status.success(), "no mkfifo on PATH");
+        let mkfifo = String::from_utf8(found.stdout)?.trim().to_owned();
+        write_executable(
+            &bin.join("mkfifo"),
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *watchdog-ready*) : > \"$TEST_ROOT/watchdog-refused\"; exit 1 ;; esac\nexec {mkfifo} \"$@\"\n"
+            ),
+        )?;
+    }
     write_executable(&bin.join("jq"), "#!/bin/sh\nexec sleep 30\n")?;
     let mut stranger = Command::new("sleep").arg("30").spawn()?;
     std::fs::write(rig.root.join("stranger.pid"), stranger.id().to_string())?;
@@ -1958,8 +2001,6 @@ fn a_watchdog_that_cannot_start_signals_only_the_probes_children() -> Result<()>
         original.matches(anchor).count() == 1,
         "reaped client anchor"
     );
-    // Once the probe has reaped `docker start`, its recorded ID names a process that is not the
-    // probe's child, as when the system gives a reaped ID to a new process. Then an interrupt.
     let reused = format!("{anchor}run_pid=\"$(cat \"$TEST_ROOT/stranger.pid\")\"\nkill -TERM $$\n");
     write_executable(
         &scripts.join("replay-probe"),
@@ -1978,22 +2019,136 @@ fn a_watchdog_that_cannot_start_signals_only_the_probes_children() -> Result<()>
     let stranger_left = stranger.try_wait()?.is_none();
     let _ = stranger.kill();
     let _ = stranger.wait();
-    let stderr = std::fs::read_to_string(&stderr_path)?;
+    Ok(StrangerRun {
+        status,
+        stderr: std::fs::read_to_string(&stderr_path)?,
+        stranger_left,
+        watchdog_refused: rig.root.join("watchdog-refused").exists(),
+    })
+}
+
+/// When the watchdog cannot start, the probe still kills only its own children: a client that
+/// hangs is killed, and a recorded process ID the probe has already reaped, which another process
+/// now holds, is not signalled.
+#[test]
+fn a_watchdog_that_cannot_start_signals_only_the_probes_children() -> Result<()> {
+    let run = stranger_probe(true)?;
+    let stderr = &run.stderr;
+    assert!(run.watchdog_refused, "the watchdog started: {stderr}");
     assert!(
-        rig.root.join("watchdog-refused").exists(),
-        "the watchdog started: {stderr}"
-    );
-    assert!(
-        status.is_some_and(|status| !status.success()),
-        "the probe did not end its hung clients ({status:?}): {stderr}"
+        run.status.is_some_and(|status| !status.success()),
+        "the probe did not end its hung clients ({:?}): {stderr}",
+        run.status
     );
     assert!(
         stderr.contains("observed_cost=unknown message_end_events=unknown"),
         "{stderr}"
     );
     assert!(
-        stranger_left,
+        run.stranger_left,
         "the probe signalled a process that is not its child: {stderr}"
+    );
+    Ok(())
+}
+
+/// The watchdog kills the probe's hung clients, and not a recorded process ID the probe has
+/// already reaped, which another process now holds.
+#[test]
+fn a_running_watchdog_signals_only_the_probes_children() -> Result<()> {
+    let run = stranger_probe(false)?;
+    let stderr = &run.stderr;
+    assert!(!run.watchdog_refused, "{stderr}");
+    assert!(
+        run.status.is_some_and(|status| !status.success()),
+        "the watchdog did not end the hung clients ({:?}): {stderr}",
+        run.status
+    );
+    assert!(
+        stderr.contains("observed_cost=unknown message_end_events=unknown"),
+        "{stderr}"
+    );
+    assert!(
+        run.stranger_left,
+        "the watchdog signalled a process that is not the probe's child: {stderr}"
+    );
+    Ok(())
+}
+
+/// A Ctrl-C while `docker rm` gets no answer: each removal gives up after 5 s, and the probe names
+/// the container it could not remove.
+#[test]
+fn an_interrupt_while_removal_hangs_names_the_container() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_ROOT/docker-calls\"\ncase \"$1\" in\nstart | rm) exec sleep 30 ;;\nesac\n",
+    )?;
+    let stdout_path = rig.root.join("stdout");
+    let stderr_path = rig.root.join("stderr");
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .stdout(std::fs::File::create(&stdout_path)?)
+        .stderr(std::fs::File::create(&stderr_path)?)
+        .spawn()?;
+    if let Err(error) = wait_for_line(&rig.root.join("docker-calls"), &["start "]) {
+        child.kill()?;
+        child.wait()?;
+        return Err(error);
+    }
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    let status = wait_with_limit(&mut child, Duration::from_secs(60))?;
+    let stdout = std::fs::read_to_string(&stdout_path)?;
+    let stderr = std::fs::read_to_string(&stderr_path)?;
+    let name = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("replay-probe: container "))
+        .context("container line")?;
+    assert!(interrupted.success());
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "the probe did not end ({status:?}): {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "replay-probe: container {name} may remain; remove it with docker rm -f {name}"
+        )),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// A `docker image rm` that gets no answer does not hold the probe, or the machine lock, past
+/// its 5 s bound.
+#[test]
+fn a_hung_image_removal_does_not_hold_the_probe() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        "#!/bin/sh\ncase \"$1 ${2-}\" in\n'image rm') exec sleep 20 ;;\nesac\n",
+    )?;
+    let started = Instant::now();
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = wait_with_limit(&mut child, Duration::from_secs(15))?;
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the probe waited on the image removal ({status:?}, {:?})",
+        started.elapsed()
     );
     Ok(())
 }
@@ -2325,6 +2480,98 @@ fn probe_check_fails_an_unfinished_run_with_an_unexplained_commit_or_no_cases() 
     Ok(())
 }
 
+/// A failure the probe did measure is FAIL, even when a run did not finish every thread: a change
+/// in run C, a run B change to a record that must stay unchanged, and, once run B finished, a
+/// wrong B outcome or a run C commit. A wrong B outcome in an unfinished run B stays UNKNOWN.
+#[test]
+fn probe_check_fails_what_it_measured_in_an_unfinished_probe() -> Result<()> {
+    let p8 = "decisions/keep-the-grader-pinned.md";
+    let meeting = "meetings/2026-11-06-walkthrough.md";
+    for (label, meeting_status, p8_changed, commits, b_done, c_done, verdict, failed) in [
+        (
+            "P8 changed in C",
+            "unconfirmed",
+            "n\ty",
+            1,
+            11,
+            10,
+            "FAIL",
+            Some(p8),
+        ),
+        (
+            "P8 changed in B",
+            "unconfirmed",
+            "y\tn",
+            0,
+            7,
+            11,
+            "FAIL",
+            Some(p8),
+        ),
+        (
+            "wrong B status",
+            "scheduled",
+            "n\tn",
+            0,
+            11,
+            7,
+            "FAIL",
+            Some(meeting),
+        ),
+        (
+            "run C commit",
+            "unconfirmed",
+            "n\tn",
+            1,
+            11,
+            7,
+            "FAIL",
+            None,
+        ),
+        (
+            "wrong B status, B unfinished",
+            "scheduled",
+            "n\tn",
+            0,
+            7,
+            11,
+            "UNKNOWN",
+            None,
+        ),
+    ] {
+        let rig = Rig::new()?;
+        rig.write_outputs(meeting_status, "n", commits)?;
+        let records = rig.root.join("out/records.tsv");
+        let text = std::fs::read_to_string(&records)?;
+        let row = format!("{p8}\tdecided\t-\tdecided\tdecided\t-\tn\tn\n");
+        ensure!(text.contains(&row), "missing P8 records row");
+        let changed = format!("{p8}\tdecided\t-\tdecided\tdecided\t-\t{p8_changed}\n");
+        std::fs::write(&records, text.replacen(&row, &changed, 1))?;
+        rig.set_done("B", b_done)?;
+        rig.set_done("C", c_done)?;
+        let out = rig.check()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{label}: {stdout}");
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == format!("replay-probe: {verdict}")),
+            "{label}: {stdout}"
+        );
+        if let Some(path) = failed {
+            assert!(
+                stdout.contains(&format!("replay-probe: {path} FAIL ")),
+                "{label}: {stdout}"
+            );
+        }
+        assert!(
+            !stdout.contains(" PASS expected outcome"),
+            "{label}: {stdout}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn claims_verdicts_are_unknown_for_an_unfinished_run() -> Result<()> {
     let rig = Rig::new()?;
@@ -2488,6 +2735,69 @@ exit 0
     let finished = calls.find("run-finished").context("run finished")?;
     assert!(removal < finished, "{calls}");
     assert!(!calls.contains("run-timed-out"), "{calls}");
+    Ok(())
+}
+
+/// A failed `docker stop` and a failed removal leave the container running: the monitor names it
+/// and tries the removal again on each later cost line, until one succeeds.
+#[test]
+fn a_failed_removal_is_named_and_tried_again_on_each_cost_line() -> Result<()> {
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(
+        &bin.join("docker"),
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+case "$1" in
+start)
+    i=0
+    while [ ! -e "$TEST_ROOT/removed" ] && [ "$i" -lt 100 ]; do
+        printf '%s\n' '{"type":"message_end","cost":50}'
+        i=$((i + 1))
+        sleep 0.1
+    done ;;
+stop) exit 1 ;;
+rm)
+    tries=$(($(cat "$TEST_ROOT/rm-tries" 2>/dev/null || echo 0) + 1))
+    echo "$tries" > "$TEST_ROOT/rm-tries"
+    [ "$tries" -ge 3 ] || exit 1
+    : > "$TEST_ROOT/removed" ;;
+esac
+exit 0
+"#,
+    )?;
+    let out = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .args(["--max-cost", "60", "--out"])
+        .arg(rig.root.join("out"))
+        .output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let name = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("replay-probe: container "))
+        .context("container line")?;
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "replay-probe: container {name} may remain; remove it with docker rm -f {name}"
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("replay-probe: monitor: removed container {name}")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("stopped=failed"), "{stderr}");
+    let events: u32 = stderr
+        .split("message_end_events=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .context("event count")?
+        .parse()?;
+    assert!(events < 100, "the container ran to its own end: {stderr}");
     Ok(())
 }
 
