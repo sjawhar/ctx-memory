@@ -12,6 +12,15 @@ use crate::fixtures::{
 };
 use crate::outcome::{answer, listed_pointer, pending_answer, wrote};
 
+/// Removes the fixture even when its setup fails or a test unwinds.
+struct CycleScratch(PathBuf);
+
+impl Drop for CycleScratch {
+    fn drop(&mut self) {
+        let _ = remove_scratch(&self.0);
+    }
+}
+
 /// Stand-ins for what `run-cycle.sh` calls, so the script runs on a machine without the
 /// image: `ctx` reports one pending window and `omp` records that it was started. The model
 /// provider file is the runner's example, in a directory closed to the session's user, as an
@@ -23,11 +32,13 @@ pub(crate) struct CycleRig {
     pub(crate) data: PathBuf,
     models: PathBuf,
     pub(crate) omp_log: PathBuf,
+    _scratch: CycleScratch,
 }
 
 impl CycleRig {
     pub(crate) fn new(label: &str) -> Result<Self> {
         let root = scratch(label)?;
+        let cleanup = CycleScratch(root.clone());
         let bin = root.join("bin");
         let data = root.join("data");
         // The provider file's directories, this one among them, must be closed to group and
@@ -80,6 +91,7 @@ impl CycleRig {
             data,
             models,
             omp_log,
+            _scratch: cleanup,
         })
     }
 
@@ -341,6 +353,29 @@ impl CycleRig {
     pub(crate) fn remove(self) -> Result<()> {
         remove_scratch(&self.root)
     }
+}
+
+#[test]
+fn cycle_rig_removes_read_only_directories_on_return_and_panic() -> Result<()> {
+    for panic in [false, true] {
+        let rig = CycleRig::new("readonly-cleanup")?;
+        let root = rig.root.clone();
+        assert_eq!(
+            std::fs::metadata(root.join("runner"))?.permissions().mode() & 0o777,
+            0o555
+        );
+        let outcome = std::panic::catch_unwind(|| {
+            let _rig = rig;
+            assert!(!panic, "exercise cleanup during unwinding");
+        });
+        assert_eq!(outcome.is_err(), panic);
+        let removed = !root.exists();
+        if !removed {
+            remove_scratch(&root)?;
+        }
+        assert!(removed, "the rig left {} behind", root.display());
+    }
+    Ok(())
 }
 
 /// What a `ctx` stand-in answers `ctx protocol --json` with: the protocol versions this client
