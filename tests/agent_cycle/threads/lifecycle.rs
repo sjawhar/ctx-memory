@@ -100,7 +100,7 @@ touch "$dir.exited"
         .args(["-TERM", &child.id().to_string()])
         .status()?
         .success());
-    let out = child.wait_with_output()?;
+    let out = crate::progress::wait_for_child(child, &h.root)?;
     assert!(
         !out.status.success(),
         "{}",
@@ -132,7 +132,7 @@ touch "$dir.exited"
         Some(&json!({}))
     );
     h.put("release", &json!(true))?;
-    let out = command.output()?;
+    let out = crate::progress::wait_for_child(command.spawn()?, &h.root)?;
     ensure!(
         out.status.success(),
         "{}",
