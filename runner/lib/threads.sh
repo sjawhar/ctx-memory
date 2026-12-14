@@ -594,8 +594,9 @@ cite_gate_failures() {
 	)
 }
 
-# Reconsider failed covered notes in one independent session, then make an unsupported decline
-# final when it still did not add the citation. This session remains the only writer.
+# Reconsider failed covered notes in one independent session, then make a decline final when it
+# still did not add the citation: with the reason the session gave for that note, when the contract
+# lists it, else unsupported. This session remains the only writer.
 run_cite_gate() {
 	gate_failed="$1"
 	[ "$gate_failed" != '[]' ] || return 0
@@ -654,7 +655,11 @@ run_cite_gate() {
 			gate_ack="$(printf '%s' "$gate_note" | jq -c '{thread,record,pointer,disposition:"record"}+(if has("for") then {for} else {} end)')"
 		else
 			echo "run-cycle: round $round: cite gate refused $gate_path $gate_pointer" >&2
-			gate_ack="$(printf '%s' "$gate_note" | jq -c '{thread,record,pointer,reason:"unsupported",disposition:"none"}+(if has("for") then {for} else {} end)')"
+			gate_ack="$(printf '%s\n' "$gate_result" "$gate_note" | jq -cs -L "$runner_lib" '
+				include "contract"; .[1] as $note
+				| ([.[0].declined[]? | objects | select(note_identity==($note|note_identity)) | .reason
+					| select(decline_reason)] | first // "unsupported") as $reason
+				| $note | {thread,record,pointer,reason:$reason,disposition:"none"}+(if has("for") then {for} else {} end)')" || return 1
 		fi
 		acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$gate_ack" | jq -cs -L "$runner_lib" '
 			include "contract"; .[1] as $ack | [.[0][]|select(note_identity!=($ack|note_identity))]+[$ack]')" || return 1

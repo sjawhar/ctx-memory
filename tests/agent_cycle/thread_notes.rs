@@ -556,11 +556,12 @@ fn an_unacknowledged_note_holds_the_next_run_even_when_no_worker_repeats_it() ->
 }
 
 #[test]
-fn cross_declines_accept_exactly_the_five_supported_reasons() -> Result<()> {
+fn cross_declines_accept_exactly_the_six_supported_reasons() -> Result<()> {
     for reason in [
         "nothing-new",
         "not-a-record",
         "already-recorded",
+        "context-only",
         "unsupported",
         "conflict",
         "maybe",
@@ -593,6 +594,39 @@ fn cross_declines_accept_exactly_the_five_supported_reasons() -> Result<()> {
             "{reason}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_context_only_decline_writes_a_declined_handoff_ledger_line() -> Result<()> {
+    let h = fixture("notes-context-only")?;
+    h.put(
+        "answers",
+        &json!([
+            worker(
+                json!({"handed_on":"decisions/x.md","pointers":[NEW]}),
+                &[note("decisions/x.md", true)]
+            ),
+            cross(
+                vec![],
+                vec![ack("decisions/x.md", Some("context-only"))],
+                &[]
+            )
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        ledger(&h, "w1")?.pointer("/0/reason"),
+        Some(&json!("handoff-declined:context-only"))
+    );
+    assert!(h.calls().contains("marker advance w1"));
+    assert_eq!(saved_notes(&h)?, [] as [Value; 0]);
+    assert!(!h.calls().contains("start trial-test.r1g"));
     Ok(())
 }
 
@@ -1085,6 +1119,38 @@ fn supported_declines_start_no_gate_session() -> Result<()> {
         assert!(!h.calls().contains("start trial-test.r1g"), "{reason}");
     }
     assert_gate_control()?;
+    Ok(())
+}
+
+/// The cross step declines a covered note `context-only`, so the cite gate judges it again. The
+/// gate's own decline reason is kept when the contract lists it; a gate answer that declines the
+/// note with no entry, or with a reason the contract does not list, leaves it `unsupported`.
+#[test]
+fn a_context_only_decline_of_a_covered_note_goes_to_the_gate_which_keeps_its_own_reason(
+) -> Result<()> {
+    let declined = |reason: Option<&str>| {
+        let entries = reason.map(|r| ack("decisions/x.md", Some(r)));
+        cross(vec![], entries.into_iter().collect(), &[])
+    };
+    let mut reasons = Vec::new();
+    for gate in [Some("context-only"), None, Some("maybe")] {
+        let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        let out = gate_run(&h, declined(Some("context-only")), declined(gate))?;
+        assert!(h.calls().contains("start trial-test.r1g"), "{gate:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("cite gate refused decisions/x.md"),
+            "{gate:?}"
+        );
+        reasons.push(ledger(&h, "w1")?.pointer("/0/reason").cloned());
+    }
+    assert_eq!(
+        reasons,
+        [
+            Some(json!("handoff-declined:context-only")),
+            Some(json!("handoff-declined:unsupported")),
+            Some(json!("handoff-declined:unsupported"))
+        ]
+    );
     Ok(())
 }
 

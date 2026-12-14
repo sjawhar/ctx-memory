@@ -81,7 +81,7 @@ def worker_reasons: ["nothing-new", "not-a-record", "already-recorded"];
 def worker_reason: type == "string" and IN(worker_reasons[]);
 
 # The reasons the cross-thread step gives for a note it declines.
-def decline_reasons: ["nothing-new", "not-a-record", "already-recorded", "unsupported", "conflict"];
+def decline_reasons: ["nothing-new", "not-a-record", "already-recorded", "context-only", "unsupported", "conflict"];
 def decline_reason: type == "string" and IN(decline_reasons[]);
 
 # The ledger reason of a thread released for worker reason $reason.
