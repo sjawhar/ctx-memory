@@ -12,11 +12,12 @@
    Apply notes in source-time order, oldest first: later evidence supersedes earlier
    evidence. For each note, one record at a time, run `ctx record show <path> --json` and
    keep `data.sha256`. `change: settle` closes, answers, withdraws or supersedes the item;
-   `change: update` is another change of the three kinds step 9 of
-   `skill://ctx-memory-ingest/references/threads.md` names. Resolve and verify every new quote.
+   `change: update` is another change of the three kinds
+   `skill://ctx-memory-ingest/references/other-thread.md` defines. Resolve and verify every new
+   quote.
 4. A note's record does not cite the note's origin thread, so the note's source may change it
-   only in one of the three ways step 9 of `skill://ctx-memory-ingest/references/threads.md`
-   names: a field of its state, the event it waits for, or a source by the record's own people
+   only in one of the three ways `skill://ctx-memory-ingest/references/other-thread.md`
+   defines: a field of its state, the event it waits for, or a source by the record's own people
    after a day the record names for its item. A note's `change` is the worker's claim, not
    proof. Apply the stated change when the resolved source makes it. If it does not, but the
    source makes another change of those three kinds, apply that change instead of declining
