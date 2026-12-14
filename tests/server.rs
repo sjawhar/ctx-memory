@@ -2,7 +2,7 @@
 
 mod support;
 
-use anyhow::{Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use support::{ctx_local, fixture_tree, remove_fixture, Server};
@@ -3058,4 +3058,146 @@ fn the_read_door_answers_ctx_thread() -> Result<()> {
     );
     drop(server);
     remove_fixture(&tree)
+}
+
+/// Each read tool of `runner/ctx-record.ts` builds a fixed argv, with `--` before each free
+/// word, and runs the client against the server the agent job names: the job holds no tree, so
+/// every read of the graph goes this way. The client must hand the server that argv whole, with
+/// `--json` still read as a flag, and the server must read the words after `--` as the command's
+/// own. Its control, in the same test: the old order, with `--json` after `--`, is still refused.
+#[test]
+fn the_read_tools_argv_reaches_the_server_whole() -> Result<()> {
+    let tree = support::fixture_clone("server-read-tools")?;
+    support::fetch_window(&tree)?;
+    let server = Server::start_without_tailnet(&tree, &LOCAL_DOOR, &[])?;
+    let origin = format!("http://{}", server.local_address()?);
+    let environment = [("CTX_SERVER", origin.as_str())];
+    let elsewhere = support::scratch("server-read-tools-cwd")?;
+    let put = support::ctx_remote(
+        &elsewhere,
+        &environment,
+        &["record", "put", "decisions/local.md", "-"],
+        Some(&support::cited_record()),
+    )?;
+    ensure!(put.exit_code == 0, "{}{}", put.stdout, put.stderr);
+
+    // Each argv exactly as ctx-record.ts builds it.
+    let reads: [(&str, Vec<&str>); 10] = [
+        ("rules", vec!["--json", "rules"]),
+        (
+            "record show",
+            vec!["--json", "record", "show", "--", "decisions/local.md"],
+        ),
+        (
+            "resolve",
+            vec!["--json", "resolve", "--", "echo:C0EXAMPLE01/record"],
+        ),
+        (
+            "resolve",
+            vec![
+                "--json",
+                "resolve",
+                "--thread",
+                "--newest",
+                "200",
+                "--",
+                "echo:C0EXAMPLE01/record",
+            ],
+        ),
+        (
+            "search",
+            vec!["--json", "search", "--limit", "0", "--", "cadence"],
+        ),
+        (
+            "search",
+            vec!["--json", "search", "--limit", "0", "--", "--memory=x"],
+        ),
+        ("dossier", vec!["--json", "dossier", "--", "Ada"]),
+        ("open", vec!["--json", "open", "--owner=Ada"]),
+        ("pending", vec!["--json", "pending", "--limit", "5"]),
+        (
+            "search",
+            vec![
+                "--content-net",
+                "--json",
+                "search",
+                "--limit",
+                "1",
+                "--",
+                "cadence",
+            ],
+        ),
+    ];
+    let mut answers = Vec::new();
+    for (command, argv) in &reads {
+        let run = support::ctx_remote(&elsewhere, &environment, argv, None)?;
+        let answer: Value = serde_json::from_str(run.stdout.trim()).with_context(|| {
+            format!(
+                "`ctx {}` answered no JSON: {}{}",
+                argv.join(" "),
+                run.stdout,
+                run.stderr
+            )
+        })?;
+        ensure!(
+            answer.get("command") == Some(&json!(command))
+                && answer.get("error").unwrap_or(&Value::Null).is_null()
+                && run.exit_code == 0,
+            "`ctx {}` did not reach the server whole: exit {}, {answer}",
+            argv.join(" "),
+            run.exit_code
+        );
+        answers.push(answer);
+    }
+    // The old order the client sent before: the server reads `--json` after `--` as a word of
+    // the command, and clap refuses it.
+    let old_order = server.post(
+        server.local_address()?,
+        "/v1/command",
+        &json!({"argv": ["record", "show", "--", "decisions/local.md", "--json"]}),
+        &[],
+    )?;
+    drop(server);
+    support::remove_scratch(&elsewhere)?;
+    remove_fixture(&tree)?;
+
+    let shown = answers.get(1).context("no record show answer")?;
+    assert_eq!(
+        shown.pointer("/data/text"),
+        Some(&json!(support::cited_record()))
+    );
+    for index in [2, 3] {
+        let resolved = answers.get(index).context("no resolve answer")?;
+        assert_eq!(
+            resolved.pointer("/data/results/0/pointer"),
+            Some(&json!("echo:C0EXAMPLE01/record")),
+            "resolve {index}: {resolved}"
+        );
+    }
+    let hits = answers
+        .get(4)
+        .and_then(|answer| answer.pointer("/data/hits"))
+        .and_then(Value::as_array)
+        .context("no search hits")?;
+    assert!(
+        hits.iter()
+            .any(|hit| hit.get("path") == Some(&json!("decisions/local.md"))),
+        "the cadence search did not list the record: {hits:?}"
+    );
+    assert_eq!(
+        answers
+            .get(5)
+            .and_then(|answer| answer.pointer("/data/hits")),
+        Some(&json!([])),
+        "a search for --memory=x was not a search"
+    );
+    assert!(
+        old_order
+            .body
+            .to_string()
+            .contains("unexpected argument '--json' found"),
+        "control: the server took the old order: {}",
+        old_order.body
+    );
+    Ok(())
 }

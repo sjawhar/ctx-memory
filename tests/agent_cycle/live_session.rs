@@ -709,7 +709,8 @@ fn run_omp_with(
     let stdout = std::fs::File::create(&stdout_path)?;
     let stderr_path = root.join("omp.stderr");
     let stderr = std::fs::File::create(&stderr_path)?;
-    let mut child = Command::new(omp)
+    let mut command = Command::new(omp);
+    command
         .args(&arguments)
         .current_dir(&workspace)
         .env_clear()
@@ -717,10 +718,19 @@ fn run_omp_with(
         .env("HOME", &home)
         .env("TMPDIR", root)
         .env("CTX_MEMORY", repo().join("starter"))
-        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(stdout)
-        .stderr(stderr)
+        .stderr(stderr);
+    // An entry with an empty value takes the variable out, which a test with a server needs:
+    // `ctx` refuses a run that names both a tree and a server.
+    for (name, value) in env {
+        if value.is_empty() {
+            command.env_remove(name);
+        } else {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("starting {}", omp.to_string_lossy()))?;
     let deadline = Instant::now() + Duration::from_secs(600);
@@ -1743,6 +1753,121 @@ fn answer<'run>(run: &'run LongRun, name: &str) -> Result<&'run str> {
         .get(name)
         .map(|answer| answer.trim_end_matches('\n'))
         .with_context(|| format!("the stand-in ctx held no {name} answer"))
+}
+
+/// The arguments of a server whose local door is its only one, as `tests/server.rs` starts it.
+const LOCAL_DOOR: [&str; 4] = [
+    "--local-listen",
+    "127.0.0.1:0",
+    "--local-caller",
+    "Local Caller <local@example.com>",
+];
+
+/// An agent job holds no tree: it reads through `CTX_SERVER`, so every read tool runs the real
+/// client against a real server. The client must hand the server each tool's argv whole, with
+/// `--` before each free word, and the server must answer JSON. This runs the shipped
+/// `policy.yml` and `ctx-record.ts` with the real `ctx` on `PATH` and a real `ctx serve`: no
+/// stand-in stands between the tool and the server, so a client that reorders the argv fails
+/// here. No model is called.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_session_reads_through_the_real_ctx_and_a_real_server() -> Result<()> {
+    let omp = pinned_omp()?;
+    let root = scratch("live-real-server")?;
+    let tree = crate::support::fixture_clone("live-real-server-tree")?;
+    let outcome = (|| -> Result<(SessionEnd, Vec<(String, bool, String)>)> {
+        crate::support::fetch_window(&tree)?;
+        let server = crate::support::Server::start_without_tailnet(&tree, &LOCAL_DOOR, &[])?;
+        let origin = format!("http://{}", server.local_address()?);
+        let elsewhere = root.join("cwd");
+        std::fs::create_dir_all(&elsewhere)?;
+        let put = crate::support::ctx_remote(
+            &elsewhere,
+            &[("CTX_SERVER", origin.as_str())],
+            &["record", "put", "decisions/local.md", "-"],
+            Some(&crate::support::cited_record()),
+        )?;
+        ensure!(
+            put.exit_code == 0,
+            "the fixture record did not land: {}{}",
+            put.stdout,
+            put.stderr
+        );
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ctx"), bin.join("ctx"))?;
+        let model = FakeModel::start(vec![
+            json!({"tool": "ctx_record_show", "input": {"path": "decisions/local.md"}}),
+            json!({"tool": "ctx_resolve", "input": {"pointers": ["echo:C0EXAMPLE01/record"]}}),
+            json!({"tool": "ctx_resolve", "input": {"pointers": ["echo:C0EXAMPLE01/record"], "thread": true, "newest": 200}}),
+            json!({"tool": "ctx_search", "input": {"query": "cadence", "limit": 0}}),
+            json!({"text": "done"}),
+        ])?;
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let end = run_session(
+            &omp,
+            &root,
+            &model,
+            "Run the scripted probe.",
+            &[
+                ("PATH", &path),
+                ("CTX_SERVER", &origin),
+                // An agent job holds no tree, and ctx refuses a run that names both.
+                ("CTX_MEMORY", ""),
+            ],
+            &[],
+        )?;
+        let results = model.tool_result_texts()?;
+        drop(server);
+        Ok((end, results))
+    })();
+    remove_scratch(&root)?;
+    crate::support::remove_fixture(&tree)?;
+    let (end, results) = outcome?;
+
+    let mut answers = Vec::new();
+    for (step, command) in ["record show", "resolve", "resolve", "search"]
+        .into_iter()
+        .enumerate()
+    {
+        let (error, text) = step_result(&results, step)?;
+        let answer: Value = serde_json::from_str(&text)
+            .with_context(|| format!("step {step} answered no JSON: {text}"))?;
+        ensure!(
+            !error
+                && answer.get("command") == Some(&json!(command))
+                && answer.get("error").unwrap_or(&Value::Null).is_null(),
+            "step {step} did not reach the server whole: {answer}"
+        );
+        answers.push(answer);
+    }
+    assert_eq!(
+        answers[0].pointer("/data/text"),
+        Some(&json!(crate::support::cited_record()))
+    );
+    for index in [1, 2] {
+        assert_eq!(
+            answers[index].pointer("/data/results/0/pointer"),
+            Some(&json!("echo:C0EXAMPLE01/record")),
+            "resolve {index}: {}",
+            answers[index]
+        );
+    }
+    let log = summarized(&end.stdout)?;
+    let outcomes: Vec<Value> = lines_of(&log, "tool_call")?
+        .into_iter()
+        .filter(|line| {
+            field_at(line, "/tool")
+                .as_str()
+                .is_some_and(|tool| tool.starts_with("ctx_"))
+        })
+        .map(|line| field_at(&line, "/result").clone())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [json!("ok"), json!("ok"), json!("ok"), json!("ok")]
+    );
+    Ok(())
 }
 
 /// Every read a session makes runs through a `ctx_*` tool, which returns ctx's answer whole: an
