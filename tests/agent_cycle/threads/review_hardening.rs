@@ -3,16 +3,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-use crate::thread_fixtures::{answer, field, thread, Harness};
-
-fn review_assignment(h: &Harness, records: &[&str]) -> Result<()> {
-    let mut assigned = thread("A", 1, &["w1"]);
-    assigned
-        .as_object_mut()
-        .context("assigned thread")?
-        .insert("records".into(), json!(records));
-    h.put("pending", &answer(&[("w1", None)], &[assigned]))
-}
+use super::review::review_assignment;
+use crate::thread_fixtures::{answer, field, Harness};
 
 fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
