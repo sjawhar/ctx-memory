@@ -793,18 +793,20 @@ fn forwarded_order(mut arguments: Vec<String>) -> Vec<String> {
     // A stable sort on whether each argument travels moves the flags that travel behind the
     // rest, each group in the order written, in place.
     flags.sort_by_key(|argument| travels(argument));
-    let mut sent: Vec<String> = Vec::new();
+    let mut seen_json = false;
+    let mut seen_content_net = false;
     let mut index = 0;
     arguments.retain(|argument| {
         index += 1;
-        if index > separator || !travels(argument) {
+        if index > separator {
             return true;
         }
-        if sent.contains(argument) {
-            return false;
-        }
-        sent.push(argument.clone());
-        true
+        let seen = match global_flag(argument) {
+            Some(Global::Json) => &mut seen_json,
+            Some(Global::ContentNet) => &mut seen_content_net,
+            Some(Global::Memory) | None => return true,
+        };
+        !std::mem::replace(seen, true)
     });
     arguments
 }
