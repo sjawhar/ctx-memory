@@ -56,6 +56,11 @@ const FUNCTIONS: &[&str] = &[
     "worker_prompt",
     "write_session_result",
     "run_cross_steps",
+    "run_cross_chunk",
+    "report_note_acks",
+    "note_sessions_add",
+    "note_session",
+    "cross_chunk_failed",
     "thread_session_fields",
     "run_thread_round",
     "run_threads",
@@ -114,6 +119,9 @@ AGENT_USER=ctx-agent
 SESSION_MINUTES=50
 WORKER_MINUTES=25
 CROSS_MINUTES=15
+CROSS_RECORDS_PER_SESSION=3
+MIN_CROSS_MINUTES=5
+MAX_CROSS_CHUNKS=99
 MIN_WORKER_MINUTES=10
 REVIEW_MINUTES=15
 REVIEW_RESERVE_MINUTES=10
@@ -262,7 +270,7 @@ start_session() {
           ["review-result "+({reviewed:$review[0].records}|tojson)]) | join("\n"))')
       if [ -f "$TEST_ROOT/on-review-start" ]; then sh "$TEST_ROOT/on-review-start" "$session_dir" "$answer"; fi ;;
     esac
-    case "$session_dir" in *x | *xr | *g | *gr)
+    case "${session_dir##*/}" in *x | *xr | *x[1-9]* | *g | *gr)
       answer=$(printf '%s\n' "$answer" "$round_notes" | jq -cs '
         .[0] as $answer | .[1] as $notes | $answer
         | .text //= ("cross-thread-result "+({applied:[$notes[]|select(.record|IN($answer.written[]?))|{thread,record,pointer}+(if has("for") then {for} else {} end)],declined:[]}|tojson)+"\ncross-thread step complete")') ;;

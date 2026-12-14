@@ -1061,6 +1061,132 @@ fn assert_gate_control() -> Result<()> {
     Ok(())
 }
 
+/// The round's notes on seven records, all of them covered (the records share one cited set,
+/// which the first session's citation extends for every record); each session applies its own
+/// records with a changed put. So the check passes only when it counts the puts of all three
+/// sessions as changed.
+fn three_chunk_gate_run(h: &Harness, script: &str) -> Result<std::process::Output> {
+    let records = ["a", "b", "c", "e", "f", "g", "z"];
+    let notes: Vec<Value> = records
+        .iter()
+        .map(|name| proved(&format!("decisions/{name}.md"), PROOF))
+        .collect();
+    let written = |names: &[&str]| -> Vec<String> {
+        names
+            .iter()
+            .map(|name| format!("decisions/{name}.md"))
+            .collect()
+    };
+    h.put(
+        "answers",
+        &json!([
+            worker(json!({"handed_on":"decisions/a.md","pointers":[NEW]}), &notes),
+            {"written":written(&["a", "b", "c"]),"cite":true},
+            {"written":written(&["e", "f", "g"])},
+            {"written":written(&["z"])},
+            {}
+        ]),
+    )?;
+    let out = h.run(script)?;
+    ensure!(
+        h.calls().contains("start trial-test.r1x3"),
+        "the third cross session did not start: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out)
+}
+
+/// The cite check reads every cross session of the round: a covered note applied in the first,
+/// with a changed put and the citation, needs no gate. The control in the same test gives the
+/// check only the last session's directory; the note then looks unapplied and the gate starts.
+#[test]
+fn the_cite_gate_reads_every_cross_session_of_the_round() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let out = three_chunk_gate_run(&h, "run_thread_round 1")?;
+    assert!(
+        !h.calls().contains("start trial-test.r1g"),
+        "{}\n{}",
+        h.calls(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let control = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let original = crate::fixtures::script_function("cite_gate_failures")?.replacen(
+        "cite_gate_failures() {",
+        "original_cite_gate_failures() {",
+        1,
+    );
+    let script = format!(
+        r#"{original}
+cite_gate_failures() {{ original_cite_gate_failures "$(printf '%s\n' "$1" | sed -n '$p')" "$2"; }}
+run_thread_round 1"#
+    );
+    three_chunk_gate_run(&control, &script)?;
+    assert!(
+        control.calls().contains("start trial-test.r1g"),
+        "the control did not start the gate: {}",
+        control.calls()
+    );
+    Ok(())
+}
+
+/// A later cross session that does not finish leaves the step's cite check undone, so a covered
+/// note an earlier session applied without the citation keeps no acknowledgement: it is logged
+/// unacknowledged and waits in the thread state, to be offered again. The control in the same
+/// test has the first session add the citation; its notes then keep their acknowledgement.
+#[test]
+fn a_failed_later_chunk_keeps_an_uncited_earlier_note_waiting() -> Result<()> {
+    for cite in [false, true] {
+        let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        std::fs::write(
+            h.root.join("after-session"),
+            r#"#!/bin/sh
+if printf '%s' "$2" | jq -e '.cite // false' >/dev/null; then
+    jq --arg p 'echo:C0EXAMPLE09/proof' '.data.cites += [$p]' "$TEST_ROOT/record-cites" > "$TEST_ROOT/new-cites"
+    mv "$TEST_ROOT/new-cites" "$TEST_ROOT/record-cites"
+fi
+case "$1" in *.r1x2) ;; *) exit 0 ;; esac
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"bash"}]}}' >> "$1.events.json"
+"#,
+        )?;
+        let notes: Vec<Value> = ["a", "b", "c", "e"]
+            .iter()
+            .map(|name| proved(&format!("decisions/{name}.md"), PROOF))
+            .collect();
+        h.put(
+            "answers",
+            &json!([
+                worker(json!({"handed_on":"decisions/a.md","pointers":[NEW]}), &notes),
+                {"written":["decisions/a.md","decisions/b.md","decisions/c.md"],"cite":cite},
+                {}
+            ]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(!out.status.success(), "{cite}: the round passed: {stderr}");
+        assert!(
+            h.calls().contains("start trial-test.r1x2"),
+            "{cite}: {stderr}"
+        );
+        let want = if cite { "applied" } else { "unacknowledged" };
+        let line =
+            format!("run-cycle: round 1: note {KEY} decisions/a.md {PROOF} for {NEW}: {want}");
+        assert!(
+            stderr.lines().any(|l| l == line),
+            "{cite}: missing `{line}` in {stderr}"
+        );
+        let state = h.get("data/agent-sessions/thread-state.json")?;
+        let acked = state
+            .get("notes")
+            .and_then(Value::as_array)
+            .context("notes")?
+            .iter()
+            .filter(|n| n.get("record") == Some(&json!("decisions/a.md")))
+            .any(|n| n.get("ack").is_some_and(|a| !a.is_null()));
+        assert_eq!(acked, cite, "{cite}: {state}");
+    }
+    Ok(())
+}
+
 #[test]
 fn the_cite_gate_reruns_a_declined_positive_note() -> Result<()> {
     let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;

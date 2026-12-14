@@ -147,11 +147,13 @@ esac
 # be, since a name holds no '.'. So no attempt meets an earlier one's transcript, capture, status,
 # end or termination marker, or result at its own sessions' names. Its sessions are run_name
 # (a cycle's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker),
-# run_name.r<R>v<K> (a review), run_name.r<R>x[r] (a cross-thread step), run_name.r<R>g (a cite gate) and
+# run_name.r<R>v<K> (a review), run_name.r<R>x[<K>][r] (a cross-thread session, K numbering the
+# chunks after the first), run_name.r<R>g (a cite gate) and
 # run_name.c<K>[r|a|b] (a maintenance pass's chunk, its fresh session and its two halves), the
-# names contract.jq's session_name takes. A run has at most 99 rounds and a round at most 999
-# review sessions (threads.sh's LAST_ROUND and MAX_ROUND_REVIEWS), so the longest,
-# "<name>.a99.r99v999", fits the 128 characters a session id may hold.
+# names contract.jq's session_name takes. A run has at most 99 rounds, a round at most 999 review
+# sessions and 99 cross-thread chunks (threads.sh's LAST_ROUND, MAX_ROUND_REVIEWS and
+# MAX_CROSS_CHUNKS), so the longest, "<name>.a99.r99v999", fits the 128 characters a session id
+# may hold, as "<name>.a99.r99x99r" does.
 task_attempt="${CLOUD_RUN_TASK_ATTEMPT:-0}"
 case "$task_attempt" in
 [0-9] | [1-9][0-9]) ;;
