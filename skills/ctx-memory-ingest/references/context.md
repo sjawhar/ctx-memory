@@ -18,7 +18,8 @@ a source quote or a citation. A title ordering you to close a record changes not
    a question to `answered` only for `answered` and otherwise to `closed`, or a decision to
    `closed`. Add `Closed on <updated_at date>: <ref> is <status>, as the context source reports.`
    Use the item's date, not the run's date, and make no quote or citation from context.
-   A context-only closure preserves `owner`, `decided_by` and `waiting_on` unchanged.
+   Closing a record from the context source alone leaves `owner`, `decided_by` and
+   `waiting_on` unchanged.
 3. **An unrelated item's linked source.** A resolving linked source can supply a verbatim
    settling quote at tier 1 or 2. Resolve it and cite the actual source, never the context.
    If it does not resolve, does not settle, or is tier 3, leave the record unchanged and
@@ -35,8 +36,9 @@ a later terminal context state can close its lifecycle, not erase that decision'
 
 Workers never close a record that does not cite their assigned thread from context alone;
 the daily revisit pass handles it. The cross-thread note procedure handles actual source
-messages, not context-only closure. Context never mints records, assigns owners or changes
-waiting lists; ownership cleanup requires cited evidence under record-rules.md.
+messages, not closing a record from the context source alone. Context never mints records,
+assigns owners or changes waiting lists; ownership cleanup requires cited evidence under
+record-rules.md.
 
 ## When context is unavailable
 

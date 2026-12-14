@@ -89,5 +89,5 @@
 
 Run one `ctx` command per shell call, without a pipe, redirection, `;`, `&&` or `||`. A
 shell refusal does not remove shell access: split the commands and run each alone.
-Closure from the context source alone of another thread's record belongs to the separate
-daily revisit pass, never this note protocol.
+Closing another thread's record from the context source alone belongs to the separate daily
+revisit pass, never this note protocol.
