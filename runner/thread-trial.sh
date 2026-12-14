@@ -92,8 +92,9 @@ print_block() {
 # summary.json from the runs read so far; second_run_commits is null until run C has ended. Run B
 # runs with the ingest's settings, so its cross-thread cost per thread, cross_cost_per_thread, is
 # what the ingest's cross-thread step would add to each thread; null until B has ended.
-# reads_unknown lists, per run, the worker and review sessions with no resolve row: what they read
-# is not known, which is never the same as reading nothing.
+# reads_unknown lists, per run, the worker and review sessions whose reads are not known (no
+# resolve row, a resolve this trial could not read, a cut record show, or a thread read whose key
+# it could not map): what they read is not known, which is never the same as reading nothing.
 write_summary() {
     jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "${c_commits:-null}" \
         --argjson writes "${second_run_writes:-[]}" --argjson reads_unknown "${reads_unknown:-null}" \
@@ -831,15 +832,32 @@ mv "$scratch/reviews.tsv" "$out/reviews.tsv"
 print_block changes.tsv
 print_block commit-log.tsv
 print_block reviews.tsv
-printf 'run\tsession\tkind\tcall\tcommand\targs\tresult\tpointers\tthread\tpaths\n' >"$scratch/reads.tsv"
+# A row's thread is the pointer the session asked with; `ctx thread --json` names its thread's
+# key, as the settling map reads it, so the row can be compared with settling.tsv's thread_key. A
+# thread whose key ctx does not give is left out of the row and makes its session UNKNOWN below.
+jq -r 'select(.thread != null) | .thread' "$scratch/reads.jsonl" | sort -u >"$scratch/read-threads"
+: >"$scratch/read-thread-keys.jsonl"
+while IFS= read -r pointer; do
+    if ctx thread --json "$pointer" >"$scratch/read-thread-answer" 2>/dev/null; then
+        jq -c --arg pointer "$pointer" '.data.threads[0].thread_key | strings | {($pointer): .}' \
+            "$scratch/read-thread-answer" >>"$scratch/read-thread-keys.jsonl" 2>/dev/null || :
+    fi
+done <"$scratch/read-threads"
+jq -c --slurpfile keys "$scratch/read-thread-keys.jsonl" '(($keys | add) // {}) as $key
+    | if .thread == null then . elif $key[.thread] != null then .thread = $key[.thread]
+      else .thread = null | .thread_unmapped = true end' "$scratch/reads.jsonl" >"$scratch/reads-keyed.jsonl"
+mv "$scratch/reads-keyed.jsonl" "$scratch/reads.jsonl"
+printf 'run\tsession\tkind\tcall\tcommand\targs\tresult\tpointers\tfailed\tthread\tpaths\n' >"$scratch/reads.tsv"
 jq -r 'def list: if length == 0 then "-" elif length > 50 then .[:50] + ["(+\(length - 50))"] | join(",") else join(",") end;
-    [.run, .session, .kind, (.call|tostring), .command, (.args|list), .result, (.pointers|list), (.thread // "-"), (.paths|list)]
+    [.run, .session, .kind, (.call|tostring), .command, (.args|list), .result, (.pointers|list),
+     (.failed | map("\(.pointer) (\(.error))") | list), (.thread // "-"), (.paths|list)]
     | @tsv' "$scratch/reads.jsonl" >>"$scratch/reads.tsv"
 mv "$scratch/reads.tsv" "$out/reads.tsv"
 print_block reads.tsv
 # For each settling pointer of each C3 record and each run, from the full rows: who read the
 # pointer (a resolve answer that listed it), who read its thread as text (a thread resolve that
-# listed no pointer), who showed the record, who found it by search or open, and who reviewed it.
+# listed no pointer), who showed the record (`<session>(cut)` when omp cut each show of it the
+# session made), who found it by search or open, and who reviewed it.
 if [ -f "$scratch/map" ]; then
     printf 'run\trecord\tpointer\tread_by\tthread_read_by\tshown_by\tfound_by\treviewed_by\n' >"$scratch/c3-reads.tsv"
     jq -rn --slurpfile reads "$scratch/reads.jsonl" --slurpfile reviews "$scratch/reviews.jsonl" \
@@ -854,20 +872,28 @@ if [ -f "$scratch/map" ]; then
            ([$rows[] | select(any(.pointers[]; . == $pointer)) | .session] | list),
            ([$rows[] | select(.result == "ok" and .thread != null and .thread == $keys[$pointer]
                and (.pointers | length) == 0) | .session] | list),
-           ([$rows[] | select(.command == "record show" and (.result | IN("ok", "cut")) and any(.args[]; . == $record)) | .session] | list),
+           ([$rows[] | select(.command == "record show" and (.result | IN("ok", "cut")) and any(.args[]; . == $record))] as $shows
+            | [$shows[] | select(.result == "ok") | .session] as $whole
+            | [$shows[] | .session | if IN($whole[]) then . else . + "(cut)" end] | list),
            ([$rows[] | select((.command == "search" or .command == "open") and any(.paths[]; . == $record)) | .session] | list),
            ([$reviews[] | select(.run == $run and .valid and .record == $record) | .session] | list)]
         | @tsv' >>"$scratch/c3-reads.tsv"
     mv "$scratch/c3-reads.tsv" "$out/c3-reads.tsv"
     print_block c3-reads.tsv
 fi
-# A worker or review session's reads are UNKNOWN when it has no resolve row, or a resolve whose
-# answer omp cut: it may have read the whole answer through omp's artifact, which no row follows.
+# A worker or review session's reads are UNKNOWN when it has no resolve row; a resolve that did not
+# end `ok` or `partial` (too long, refused, unfinished, cut by omp, which keeps the whole answer in
+# an artifact no row follows, or an answer this trial cannot parse); a record show omp cut; or a
+# thread read whose key ctx did not give.
 jq -nc --slurpfile sessions "$scratch/read-sessions.jsonl" --slurpfile reads "$scratch/reads.jsonl" '
     $sessions[] | .run as $run | .session as $session
-    | [$reads[] | select(.run == $run and .session == $session and (.command | startswith("resolve")))] as $rows
-    | if ($rows | length) == 0 then {run: $run, session: $session, why: "has no resolve row"}
-      elif any($rows[]; .result == "cut") then {run: $run, session: $session, why: "has a cut resolve answer"}
+    | [$reads[] | select(.run == $run and .session == $session)] as $rows
+    | [$rows[] | select(.command | startswith("resolve"))] as $resolves
+    | [$resolves[] | .result | select(IN("ok", "partial") | not)] as $unread
+    | if ($resolves | length) == 0 then {run: $run, session: $session, why: "has no resolve row"}
+      elif ($unread | length) > 0 then {run: $run, session: $session, why: "has a resolve that ended \($unread | unique | join(", "))"}
+      elif any($rows[]; .command == "record show" and .result == "cut") then {run: $run, session: $session, why: "has a cut record show"}
+      elif any($rows[]; .thread_unmapped == true) then {run: $run, session: $session, why: "has a thread read whose key ctx thread did not give"}
       else empty end' | jq -sc 'unique' >"$scratch/reads-unknown.json"
 reads_unknown="$(jq -c '. as $all | reduce ("A", "B", "C") as $run ({}; .[$run] = ([$all[] | select(.run == $run) | .session] | unique))' "$scratch/reads-unknown.json")"
 jq -r '.[] | "thread-trial: reads: \(.session) \(.why); what it read is UNKNOWN"' "$scratch/reads-unknown.json" >&2

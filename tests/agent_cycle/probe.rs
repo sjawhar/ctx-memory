@@ -324,12 +324,17 @@ fn reads(events: &[Value]) -> Result<Vec<Value>> {
 }
 
 fn reads_with_hashes(events: &[Value], hashes: &Value) -> Result<Vec<Value>> {
+    reads_in(&repo().join("runner/lib"), events, hashes)
+}
+
+/// The rows `reads.jq` in library directory `lib` gives for `events`.
+fn reads_in(lib: &Path, events: &[Value], hashes: &Value) -> Result<Vec<Value>> {
     use std::io::Write;
     use std::process::Stdio;
 
     let mut child = Command::new("jq")
         .args(["-nRc", "-L"])
-        .arg(repo().join("runner/lib"))
+        .arg(lib)
         .args([
             "--arg",
             "session",
@@ -355,6 +360,39 @@ fn reads_with_hashes(events: &[Value], hashes: &Value) -> Result<Vec<Value>> {
         .lines()
         .map(|line| Ok(serde_json::from_str(line)?))
         .collect()
+}
+
+/// The plan's control (a): `reads.jq` with the pointers of a resolve taken from every
+/// pointer-shaped token of its answer text, in place of the records its JSON answer returned.
+fn token_reading_reads(events: &[Value]) -> Result<Vec<Value>> {
+    let program = std::fs::read_to_string(repo().join("runner/lib/reads.jq"))?;
+    let rule = "($results | returned_pointers)";
+    ensure!(
+        program.matches(rule).count() == 1,
+        "reads.jq no longer reads a resolve's pointers as {rule}"
+    );
+    let lib = scratch("reads-token-control")?;
+    std::fs::copy(
+        repo().join("runner/lib/contract.jq"),
+        lib.join("contract.jq"),
+    )?;
+    std::fs::write(
+        lib.join("reads.jq"),
+        program.replace(
+            rule,
+            r#"([$answer | scan("[a-z][a-z0-9+.-]*:[^[:space:]\"]{1,2000}")] | unique)"#,
+        ),
+    )?;
+    let rows = reads_in(&lib, events, &json!({}));
+    remove_scratch(&lib)?;
+    rows
+}
+
+/// Whether `row`'s pointers hold `pointer`.
+fn reads_pointer(row: &Value, pointer: &str) -> bool {
+    row.get("pointers")
+        .and_then(Value::as_array)
+        .is_some_and(|pointers| pointers.contains(&json!(pointer)))
 }
 
 /// Sets the value at JSON `pointer` in `value`, adding its last key to the object above it.
@@ -401,19 +439,31 @@ fn resolve_events(command: &str, output: &Output) -> Result<Vec<Value>> {
     Ok(events)
 }
 
+/// ctx exits 1 when any pointer of a resolve names no message, and still answers every pointer:
+/// the session sees that whole answer (a bash call's, or a read tool's with `isError`), so the
+/// records of each result with no error are read, the result is `partial`, and a pointer whose
+/// result failed is listed under its error, never as read.
 #[test]
 fn the_reads_program_tells_a_read_pointer_from_a_missing_one() -> Result<()> {
     let rig = Rig::new()?;
     rig.copy_fixture()?;
     let present = rig.ctx_with_echo_source(&["--json", "resolve", "echo:C0EXAMPLE01/101"])?;
     let missing = rig.ctx_with_echo_source(&["--json", "resolve", "echo:C0EXAMPLE01/999"])?;
+    let both = rig.ctx_with_echo_source(&[
+        "--json",
+        "resolve",
+        "echo:C0EXAMPLE01/101",
+        "echo:C0EXAMPLE01/999",
+    ])?;
     ok(&present)?;
-    assert_eq!(
-        missing.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&missing.stdout)
-    );
+    for output in [&missing, &both] {
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     let answer: Value = serde_json::from_slice(&missing.stdout)?;
     assert_eq!(
         answer.pointer("/data/results/0/input"),
@@ -423,26 +473,50 @@ fn the_reads_program_tells_a_read_pointer_from_a_missing_one() -> Result<()> {
         answer.pointer("/data/results/0/error"),
         Some(&json!("not found"))
     );
+    let answer: Value = serde_json::from_slice(&both.stdout)?;
+    assert_eq!(
+        answer.pointer("/data/results/0/records/0/pointer"),
+        Some(&json!("echo:C0EXAMPLE01/101"))
+    );
+    assert_eq!(
+        answer.pointer("/data/results/1/error"),
+        Some(&json!("not found"))
+    );
+    let not_found = json!([{"pointer": "echo:C0EXAMPLE01/999", "error": "not found"}]);
     let first = resolve_events("ctx --json resolve echo:C0EXAMPLE01/101", &present)?;
     let second = resolve_events("ctx --json resolve echo:C0EXAMPLE01/999", &missing)?;
     let row = one_row(reads(&first)?)?;
     assert_eq!(row.get("result"), Some(&json!("ok")));
     assert_eq!(row.get("pointers"), Some(&json!(["echo:C0EXAMPLE01/101"])));
+    assert_eq!(row.get("failed"), Some(&json!([])));
     let row = one_row(reads(&second)?)?;
-    assert_eq!(row.get("result"), Some(&json!("exit-1")));
+    assert_eq!(row.get("result"), Some(&json!("partial")));
     assert_eq!(row.get("pointers"), Some(&json!([])));
-    // Control (a): every pointer-shaped token of the answer would claim the missing pointer read.
-    let naive: Vec<String> = String::from_utf8_lossy(&missing.stdout)
-        .split(|c: char| c == '"' || c.is_whitespace())
-        .filter(|token| token.starts_with("echo:"))
-        .map(str::to_owned)
-        .collect();
-    assert!(
-        naive.iter().any(|token| token == "echo:C0EXAMPLE01/999"),
-        "{naive:?}"
-    );
+    assert_eq!(row.get("failed"), Some(&not_found));
+    for events in [
+        resolve_events(
+            "ctx --json resolve echo:C0EXAMPLE01/101 echo:C0EXAMPLE01/999",
+            &both,
+        )?,
+        resolve_tool_events(
+            &json!({"pointers": ["echo:C0EXAMPLE01/101", "echo:C0EXAMPLE01/999"]}),
+            &both,
+        )?,
+    ] {
+        let row = one_row(reads(&events)?)?;
+        assert_eq!(row.get("result"), Some(&json!("partial")), "{row}");
+        assert_eq!(
+            row.get("pointers"),
+            Some(&json!(["echo:C0EXAMPLE01/101"])),
+            "{row}"
+        );
+        assert_eq!(row.get("failed"), Some(&not_found), "{row}");
+    }
+    // Control (a): reads.jq taking every pointer-shaped token of the answer claims /999 read.
+    let naive = one_row(token_reading_reads(&second)?)?;
+    assert!(reads_pointer(&naive, "echo:C0EXAMPLE01/999"), "{naive}");
     // Control (b): with the end paired to no start, the answer is read as no answer.
-    let mut unpaired = first;
+    let mut unpaired = first.clone();
     set(
         unpaired.get_mut(1).context("no end event")?,
         "/toolCallId",
@@ -451,6 +525,62 @@ fn the_reads_program_tells_a_read_pointer_from_a_missing_one() -> Result<()> {
     let row = one_row(reads(&unpaired)?)?;
     assert_eq!(row.get("result"), Some(&json!("unfinished")));
     assert_eq!(row.get("pointers"), Some(&json!([])));
+    // An answer to a call that asked for JSON that is no JSON is `unparsed`: what the session read
+    // from it is not known, so no pointer is read.
+    let mut garbled = first;
+    set(
+        garbled.get_mut(1).context("no end event")?,
+        "/result/content/0/text",
+        json!("echo:C0EXAMPLE01/101 not json"),
+    )?;
+    let row = one_row(reads(&garbled)?)?;
+    assert_eq!(row.get("result"), Some(&json!("unparsed")));
+    assert_eq!(row.get("pointers"), Some(&json!([])));
+    Ok(())
+}
+
+/// A thread's resolve echoes the pointer it was asked in `input` and returns the thread's newest
+/// messages in `records`: `--newest 1` of /100's thread returns /101 alone. Only the records are
+/// read, so a program that read every pointer-shaped string of the answer, `input` among them,
+/// fails here.
+#[test]
+fn the_reads_program_reads_the_records_a_resolve_returned_and_not_its_input() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let thread = rig.ctx_with_echo_source(&[
+        "--json",
+        "resolve",
+        "--thread",
+        "--newest",
+        "1",
+        "echo:C0EXAMPLE01/100",
+    ])?;
+    ok(&thread)?;
+    let answer: Value = serde_json::from_slice(&thread.stdout)?;
+    assert_eq!(
+        answer.pointer("/data/results/0/input"),
+        Some(&json!("echo:C0EXAMPLE01/100"))
+    );
+    let records: Vec<&Value> = answer
+        .pointer("/data/results/0/records")
+        .and_then(Value::as_array)
+        .context("no records")?
+        .iter()
+        .filter_map(|record| record.get("pointer"))
+        .collect();
+    assert_eq!(records, [&json!("echo:C0EXAMPLE01/101")]);
+    let events = resolve_events(
+        "ctx --json resolve --thread --newest 1 echo:C0EXAMPLE01/100",
+        &thread,
+    )?;
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(row.get("result"), Some(&json!("ok")));
+    assert_eq!(row.get("pointers"), Some(&json!(["echo:C0EXAMPLE01/101"])));
+    // Control (a): reads.jq taking every pointer-shaped token of the answer text claims /100 read
+    // too, which the expectation above refuses.
+    let naive = one_row(token_reading_reads(&events)?)?;
+    assert!(reads_pointer(&naive, "echo:C0EXAMPLE01/100"), "{naive}");
+    assert_ne!(naive.get("pointers"), row.get("pointers"), "{naive}");
     Ok(())
 }
 
@@ -548,6 +678,109 @@ fn the_reads_program_reads_a_text_answer_of_pointers_from_its_arguments() -> Res
     )?)?)?;
     assert_eq!(row.get("pointers"), Some(&json!([])));
     assert_eq!(row.get("thread"), Some(&json!("echo:C0EXAMPLE01/100")));
+    // A text answer of a resolve that exits 1 holds the read and the failed pointers alike, and
+    // the program does not read text: it reads no pointer, and the trial counts the session
+    // UNKNOWN.
+    let failed =
+        rig.ctx_with_echo_source(&["resolve", "echo:C0EXAMPLE01/101", "echo:C0EXAMPLE01/999"])?;
+    assert_eq!(
+        failed.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&failed.stdout)
+    );
+    let row = one_row(reads(&resolve_events(
+        "ctx resolve echo:C0EXAMPLE01/101 echo:C0EXAMPLE01/999",
+        &failed,
+    )?)?)?;
+    assert_eq!(row.get("result"), Some(&json!("exit-1")));
+    assert_eq!(row.get("pointers"), Some(&json!([])));
+    Ok(())
+}
+
+/// omp cuts a bash answer over its limit out of the middle: it keeps the head and the tail,
+/// writes a `[…N ln elided…]` line and a notice, and records the cut in `details.meta.truncation`
+/// (output-meta.ts at the pinned release). Such an answer is `cut` whether its meta or its notice
+/// lines say so, and reads no pointer. The job log's own test of a cut (`summarize_events`) marks
+/// the call `truncated` from the notice lines; each call it marks, this program marks `cut`.
+#[test]
+fn the_reads_program_marks_an_answer_omp_cut_in_the_middle() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let output = rig.ctx(&["resolve", "echo:C0EXAMPLE01/101"])?;
+    ok(&output)?;
+    let head = "echo:C0EXAMPLE01/101\nFixture head line";
+    let elision = "[…40 ln elided…]";
+    let tail = "Fixture tail line";
+    let notice = "[Showing lines 1-20 and 61-80 of 80; 40 middle lines (2.0KB) elided. Read artifact://0 for full output]";
+    let meta = json!({"truncation": {"direction": "middle", "truncatedBy": "bytes",
+        "totalLines": 80, "totalBytes": 4096, "outputLines": 41, "outputBytes": 2048,
+        "headRange": {"start": 1, "end": 20}, "tailRange": {"start": 61, "end": 80},
+        "elidedLines": 40, "elidedBytes": 2048, "artifactId": "0"}});
+    let mut cases = Vec::new();
+    for (name, text, meta) in [
+        (
+            "as omp writes it",
+            format!("{head}\n{elision}\n{tail}\n\n{notice}"),
+            Some(&meta),
+        ),
+        ("its meta alone", format!("{head}\n{tail}"), Some(&meta)),
+        (
+            "its notice lines alone",
+            format!("{head}\n{elision}\n{tail}\n\n{notice}"),
+            None,
+        ),
+    ] {
+        let mut events = resolve_events(
+            "ctx resolve echo:C0EXAMPLE01/101 echo:C0EXAMPLE01/102",
+            &output,
+        )?;
+        let end = events.get_mut(1).context("no end event")?;
+        set(end, "/result/content/0/text", json!(text))?;
+        if let Some(meta) = meta {
+            set(end, "/result/details/meta", meta.clone())?;
+        }
+        let row = one_row(reads(&events)?)?;
+        assert_eq!(row.get("result"), Some(&json!("cut")), "{name}: {row}");
+        assert_eq!(row.get("pointers"), Some(&json!([])), "{name}: {row}");
+        cases.push((name.to_owned(), events));
+    }
+    // Each start/end pair the job log marks `truncated`, here and in the job log's own fixture of
+    // cut results, reads `cut` here whenever this program gives it a row.
+    let fixture =
+        std::fs::read_to_string(repo().join("tests/fixtures/truncated-tool-results.jsonl"))?;
+    let fixture: Vec<Value> = fixture
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    for (index, pair) in fixture.chunks(2).enumerate() {
+        cases.push((format!("fixture pair {}", index + 1), pair.to_vec()));
+    }
+    let mut cut_reads = 0;
+    for (name, events) in &cases {
+        let mut text = String::new();
+        for event in events {
+            text.push_str(&event.to_string());
+            text.push('\n');
+        }
+        let log = crate::job_log::summarized(&text)?;
+        let line = log
+            .iter()
+            .find(|line| line.get("type") == Some(&json!("tool_call")))
+            .with_context(|| format!("{name}: no tool line in {log:?}"))?;
+        if line.get("truncated") != Some(&json!(true)) {
+            continue;
+        }
+        if let Some(row) = reads(events)?.first() {
+            assert_eq!(row.get("result"), Some(&json!("cut")), "{name}: {row}");
+            cut_reads += 1;
+        }
+    }
+    // The middle cut as omp writes it, its notice lines alone, and the fixture's cut record show.
+    assert_eq!(
+        cut_reads, 3,
+        "the job log marked fewer cut reads than expected"
+    );
     Ok(())
 }
 
@@ -1208,6 +1441,54 @@ fn the_with_runner_stage_copies_the_runners_policy_and_tools() -> Result<()> {
         .join("\n");
     ensure!(
         !copies_both(&without),
+        "control: the check passes with the copy taken out"
+    );
+    Ok(())
+}
+
+/// The trial reads what each session read with `lib/reads.jq`, which travels with
+/// `thread-trial.sh` from the trial context. The `with-runner` stage removes the image's library
+/// and copies the given runner's, which may hold no reads.jq, so it copies the trial's reads.jq
+/// again after them: without it `include "reads"` fails, and the trial stops after its paid runs,
+/// before its reports. The check reads the stage, and its control is the same check over the stage
+/// with that copy taken out.
+#[test]
+fn the_with_runner_stage_keeps_the_trials_reads_program() -> Result<()> {
+    let dockerfile = std::fs::read_to_string(repo().join("probes/replay/Dockerfile"))?;
+    let with_runner = dockerfile
+        .split("FROM released-runner AS with-runner")
+        .nth(1)
+        .and_then(|rest| rest.split("\nFROM ").next())
+        .context("no with-runner stage")?
+        .to_owned();
+    let keeps_reads = |stage: &str| {
+        let lines: Vec<&str> = stage.lines().collect();
+        let last = |found: &dyn Fn(&str) -> bool| lines.iter().rposition(|line| found(line));
+        let removed = last(&|line| line.contains("rm -rf /usr/local/bin/lib"));
+        let runner_library =
+            last(&|line| line.starts_with("COPY --from=runner ") && line.contains(" /lib/ "));
+        let reads = last(&|line| {
+            line.starts_with("COPY --from=trial --chown=0:0 --chmod=0644 ")
+                && line.contains(" /lib/reads.jq ")
+                && line.trim_end().ends_with(" /usr/local/bin/lib/")
+        });
+        match (reads, removed, runner_library) {
+            (Some(reads), Some(removed), Some(library)) => reads > removed && reads > library,
+            _ => false,
+        }
+    };
+    ensure!(
+        keeps_reads(&with_runner),
+        "the with-runner stage does not copy the trial's lib/reads.jq after the runner's library: \
+         {with_runner}"
+    );
+    let without: String = with_runner
+        .lines()
+        .filter(|line| !line.contains("/lib/reads.jq"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ensure!(
+        !keeps_reads(&without),
         "control: the check passes with the copy taken out"
     );
     Ok(())

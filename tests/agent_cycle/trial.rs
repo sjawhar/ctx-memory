@@ -2468,6 +2468,89 @@ exec /usr/bin/jq "$@"
         )
     }
 
+    /// One call's start event and, unless `end` is `None`, its end event, which holds `end`'s
+    /// answer text, details and `isError`.
+    fn read_call(id: &str, tool: &str, args: &Value, end: Option<(&str, Value, bool)>) -> String {
+        let start =
+            json!({"type":"tool_execution_start","toolCallId":id,"toolName":tool,"args":args});
+        match end {
+            None => format!("{start}\n"),
+            Some((text, details, is_error)) => format!(
+                "{start}\n{}\n",
+                json!({"type":"tool_execution_end","toolCallId":id,"toolName":tool,"result":{"content":[{"type":"text","text":text}],"details":details},"isError":is_error})
+            ),
+        }
+    }
+
+    /// A bash call of `command` answered with ctx's `output`, as omp records it: `isError` and
+    /// the exit code when ctx failed.
+    fn bash_answer(id: &str, command: &str, output: &Output) -> String {
+        let code = output.status.code();
+        read_call(
+            id,
+            "bash",
+            &json!({"command": command}),
+            Some((
+                &String::from_utf8_lossy(&output.stdout),
+                json!({"exitCode": code}),
+                code != Some(0),
+            )),
+        )
+    }
+
+    /// A read tool call answered with ctx's `output`, as `runner/ctx-record.ts` reports it: the
+    /// answer less its final newline, `{exitCode, bytes}`, and `isError` when ctx failed.
+    fn tool_answer(id: &str, tool: &str, args: &Value, output: &Output) -> String {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let code = output.status.code();
+        read_call(
+            id,
+            tool,
+            args,
+            Some((
+                text,
+                json!({"exitCode": code, "bytes": text.len()}),
+                code != Some(0),
+            )),
+        )
+    }
+
+    /// The real `ctx`'s answer to `args` over the rig's resolve tree, with the echo source on
+    /// `PATH` answering no resolve: a pointer resolves only from the tree's stored window.
+    fn real_answer(rig: &Rig, args: &[&str]) -> Result<Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(rig.root.join("resolve-tree"))
+            .args(args)
+            .env("CTX_DATA_DIR", rig.root.join("resolve-data"))
+            .env("CTX_STATE_DIR", rig.root.join("answer-state"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    repo().join("tests/fixtures").display(),
+                    std::env::var("PATH")?
+                ),
+            )
+            .env("ECHO_RESOLVE", "empty")
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_SERVER_AUDIENCE")
+            .env_remove("CTX_IMPERSONATE_SA")
+            .env_remove("CTX_MEMORY")
+            .env_remove("CTX_MEMORY_REMOTE")
+            .output()?)
+    }
+
+    /// The fields of the row of tab-separated `table` whose first fields are `key`.
+    fn table_row<'a>(table: &'a str, key: &[&str]) -> Result<Vec<&'a str>> {
+        table
+            .lines()
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .find(|row| row.get(..key.len()) == Some(key))
+            .with_context(|| format!("no row {key:?} in {table}"))
+    }
+
     #[test]
     fn thread_trial_names_who_read_each_settling_pointer() -> Result<()> {
         let rig = Rig::new()?;
@@ -2597,19 +2680,30 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
-    /// omp cuts the long answer of a record show; the session saw the record, and may read it
-    /// whole through the artifact omp names, so a `cut` show counts in `shown_by`.
+    /// omp cuts the long answer of a record show; the session saw part of the record, and may
+    /// read it whole through the artifact omp names. So a `cut` show counts in `shown_by`, marked
+    /// `(cut)`, and its session is UNKNOWN even when its resolves were read whole.
     #[test]
     fn thread_trial_counts_a_cut_record_show() -> Result<()> {
         let rig = Rig::new()?;
         put_reviews(&rig)?;
+        let answer = real_answer(&rig, &["--json", "resolve", "echo:C0EXAMPLE01/reply"])?;
+        ensure!(
+            answer.status.success(),
+            "{}",
+            String::from_utf8_lossy(&answer.stderr)
+        );
         std::fs::write(
             rig.root.join("read-events-trial-B"),
-            format!(
-                "{}\n{}\n",
-                json!({"type":"tool_execution_start","toolCallId":"show-1","toolName":"bash","args":{"command":"ctx record show decisions/example.md --json"}}),
-                json!({"type":"tool_execution_end","toolCallId":"show-1","toolName":"bash","result":{"content":[{"type":"text","text":"{\"version\":1,\"comm…\n\n\n[Some lines truncated to 768 bytes. Use artifact://0:raw:1-1 to read line 1 whole]"}],"details":{"meta":{"limits":{"columnTruncated":{"maxColumn":768}}}}},"isError":false})
-            ),
+            [
+                bash_answer("read-1", "ctx --json resolve echo:C0EXAMPLE01/reply", &answer),
+                format!(
+                    "{}\n{}\n",
+                    json!({"type":"tool_execution_start","toolCallId":"show-1","toolName":"bash","args":{"command":"ctx record show decisions/example.md --json"}}),
+                    json!({"type":"tool_execution_end","toolCallId":"show-1","toolName":"bash","result":{"content":[{"type":"text","text":"{\"version\":1,\"comm…\n\n\n[Some lines truncated to 768 bytes. Use artifact://0:raw:1-1 to read line 1 whole]"}],"details":{"meta":{"limits":{"columnTruncated":{"maxColumn":768}}}}},"isError":false})
+                ),
+            ]
+            .concat(),
         )?;
         let out = rig.run(false, false)?;
         ensure!(
@@ -2618,12 +2712,20 @@ exec /usr/bin/jq "$@"
             String::from_utf8_lossy(&out.stderr)
         );
         let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
-        let row: Vec<&str> = reads
-            .lines()
-            .map(|l| l.split('\t').collect::<Vec<_>>())
-            .find(|r| r.first() == Some(&"B") && r.get(1) == Some(&"decisions/example.md"))
-            .context(reads.clone())?;
-        assert_eq!(row.get(5), Some(&"trial-B.r1w1"), "{reads}");
+        let row = table_row(&reads, &["B", "decisions/example.md"])?;
+        assert_eq!(row.get(3), Some(&"trial-B.r1w1"), "{reads}");
+        assert_eq!(row.get(5), Some(&"trial-B.r1w1(cut)"), "{reads}");
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown/B"),
+            Some(&json!(["trial-B.r1w1"]))
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "thread-trial: reads: trial-B.r1w1 has a cut record show; what it read is UNKNOWN"
+            ),
+            "{stderr}"
+        );
         Ok(())
     }
 
@@ -2650,7 +2752,7 @@ exec /usr/bin/jq "$@"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("thread-trial: reads: trial-B.r1w1 has a cut resolve answer; what it read is UNKNOWN"),
+            stderr.contains("thread-trial: reads: trial-B.r1w1 has a resolve that ended cut; what it read is UNKNOWN"),
             "{stderr}"
         );
         Ok(())
@@ -2669,6 +2771,250 @@ exec /usr/bin/jq "$@"
         assert_eq!(
             rig.json("summary.json")?.pointer("/reads_unknown/B"),
             Some(&json!(["trial-B.r1w1", "trial-B.r2w1"]))
+        );
+        Ok(())
+    }
+
+    /// ctx exits 1 when any pointer of a resolve names no message, and the read tool returns its
+    /// whole answer with `isError`, so the session read what that answer returned. The answer is
+    /// the real ctx's for the settling pointer and a pointer that names no message: the session
+    /// read the first, the second is not read, and the session is not UNKNOWN.
+    #[test]
+    fn thread_trial_counts_what_a_resolve_that_exits_1_returned() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("settling.txt"),
+            "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/example.md\techo:C0EXAMPLE01/999\ndecisions/other.md\techo:C0EXAMPLE01/reply\n",
+        )?;
+        let pointers = ["echo:C0EXAMPLE01/reply", "echo:C0EXAMPLE01/999"];
+        let answer = real_answer(&rig, &["--json", "resolve", pointers[0], pointers[1]])?;
+        assert_eq!(
+            answer.status.code(),
+            Some(1),
+            "{}{}",
+            String::from_utf8_lossy(&answer.stdout),
+            String::from_utf8_lossy(&answer.stderr)
+        );
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            tool_answer(
+                "read-1",
+                "ctx_resolve",
+                &json!({"pointers": pointers}),
+                &answer,
+            ),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+        let read = table_row(&reads, &["B", "decisions/example.md", pointers[0]])?;
+        assert_eq!(read.get(3), Some(&"trial-B.r1w1"), "{reads}");
+        let missing = table_row(&reads, &["B", "decisions/example.md", pointers[1]])?;
+        assert_eq!(missing.get(3), Some(&"-"), "{reads}");
+        let table = std::fs::read_to_string(rig.root.join("out/reads.tsv"))?;
+        let row = table_row(&table, &["B", "trial-B.r1w1"])?;
+        assert_eq!(
+            row.get(4..9),
+            Some(
+                &[
+                    "resolve",
+                    "--pointers,echo:C0EXAMPLE01/reply,--pointers,echo:C0EXAMPLE01/999",
+                    "partial",
+                    "echo:C0EXAMPLE01/reply",
+                    "echo:C0EXAMPLE01/999 (not found)"
+                ][..]
+            ),
+            "{table}"
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown"),
+            Some(&json!({"A":["trial-A.r1w1"],"B":[],"C":["trial-C.r1w1"]}))
+        );
+        Ok(())
+    }
+
+    /// Three resolves this program cannot read, each with the result it ends with: in round 0 one
+    /// the read tool refused as too long, one refused before it ran and one that never ended; in
+    /// round 1 one whose answer omp cut out of the middle, a JSON answer that is no JSON, and the
+    /// real text answer of a resolve that exited 1.
+    fn unreadable_resolves(rig: &Rig, round: u8) -> Result<[(&'static str, String); 3]> {
+        let pointers = json!({"pointers": ["echo:C0EXAMPLE01/reply"]});
+        if round == 0 {
+            return Ok([
+                (
+                    "too-long",
+                    read_call(
+                        "read-1",
+                        "ctx_resolve",
+                        &pointers,
+                        Some((
+                            "answer too long: 300000 bytes",
+                            json!({"exitCode": 0, "bytes": 300_000, "tooLong": true}),
+                            true,
+                        )),
+                    ),
+                ),
+                (
+                    "error",
+                    read_call(
+                        "read-1",
+                        "bash",
+                        &json!({"command": "ctx resolve echo:C0EXAMPLE01/reply"}),
+                        Some(("Tool \"bash\" requires approval", json!({}), true)),
+                    ),
+                ),
+                (
+                    "unfinished",
+                    read_call("read-1", "ctx_resolve", &pointers, None),
+                ),
+            ]);
+        }
+        let text = real_answer(
+            rig,
+            &["resolve", "echo:C0EXAMPLE01/reply", "echo:C0EXAMPLE01/999"],
+        )?;
+        ensure!(
+            text.status.code() == Some(1),
+            "{}",
+            String::from_utf8_lossy(&text.stderr)
+        );
+        let middle = json!({"meta": {"truncation": {"direction": "middle", "truncatedBy": "bytes",
+            "totalLines": 80, "totalBytes": 4096, "outputLines": 41, "outputBytes": 2048,
+            "headRange": {"start": 1, "end": 20}, "tailRange": {"start": 61, "end": 80},
+            "elidedLines": 40, "elidedBytes": 2048, "artifactId": "0"}}});
+        Ok([
+            (
+                "cut",
+                read_call(
+                    "read-1",
+                    "bash",
+                    &json!({"command": "ctx resolve echo:C0EXAMPLE01/reply echo:C0EXAMPLE01/old"}),
+                    Some((
+                        "echo:C0EXAMPLE01/reply\nSettled source\n[…40 ln elided…]\nOld source",
+                        middle,
+                        false,
+                    )),
+                ),
+            ),
+            (
+                "unparsed",
+                read_call(
+                    "read-1",
+                    "bash",
+                    &json!({"command": "ctx --json resolve echo:C0EXAMPLE01/reply"}),
+                    Some((
+                        "echo:C0EXAMPLE01/reply not json",
+                        json!({"exitCode": 0}),
+                        false,
+                    )),
+                ),
+            ),
+            (
+                "exit-1",
+                bash_answer(
+                    "read-1",
+                    "ctx resolve echo:C0EXAMPLE01/reply echo:C0EXAMPLE01/999",
+                    &text,
+                ),
+            ),
+        ])
+    }
+
+    /// A session whose resolve this program cannot read is UNKNOWN, never clean, though it has a
+    /// resolve row (`unreadable_resolves`). Each run's one worker holds one of them.
+    #[test]
+    fn thread_trial_marks_a_session_unknown_for_a_resolve_it_cannot_read() -> Result<()> {
+        for round in 0..2 {
+            let rig = Rig::new()?;
+            let cases = unreadable_resolves(&rig, round)?;
+            for (run, (_, events)) in ["A", "B", "C"].iter().zip(&cases) {
+                std::fs::write(rig.root.join(format!("read-events-trial-{run}")), events)?;
+            }
+            let out = rig.run(false, false)?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                rig.json("summary.json")?.pointer("/reads_unknown"),
+                Some(&json!({"A":["trial-A.r1w1"],"B":["trial-B.r1w1"],"C":["trial-C.r1w1"]})),
+                "round {round}"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            for (run, (result, _)) in ["A", "B", "C"].iter().zip(&cases) {
+                assert!(
+                    stderr.contains(&format!(
+                        "thread-trial: reads: trial-{run}.r1w1 has a resolve that ended {result}; what it read is UNKNOWN"
+                    )),
+                    "{stderr}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A text answer of a thread's resolve reads the thread and no pointer, and the row's `thread`
+    /// is the thread's key, as `ctx thread --json` names it and `settling.tsv` holds it, not the
+    /// pointer the session asked with. A thread whose key `ctx thread` does not give leaves its
+    /// session UNKNOWN.
+    #[test]
+    fn thread_trial_names_who_read_a_thread_as_text() -> Result<()> {
+        let rig = Rig::new()?;
+        let text = real_answer(&rig, &["resolve", "--thread", "echo:C0EXAMPLE01/reply"])?;
+        ensure!(
+            text.status.success(),
+            "{}",
+            String::from_utf8_lossy(&text.stderr)
+        );
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            bash_answer(
+                "read-1",
+                "ctx resolve --thread echo:C0EXAMPLE01/reply",
+                &text,
+            ),
+        )?;
+        // The rig's ctx refuses a thread of a pointer that names `refused`.
+        std::fs::write(
+            rig.root.join("read-events-trial-C"),
+            bash_call(
+                "read-1",
+                "ctx resolve --thread echo:C0EXAMPLE01/refused",
+                "Old source",
+            ),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let settling = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
+        let key = table_row(
+            &settling,
+            &["decisions/example.md", "echo:C0EXAMPLE01/reply"],
+        )?;
+        assert_eq!(key.get(4), Some(&"echo:C0EXAMPLE01"), "{settling}");
+        let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+        let row = table_row(&reads, &["B", "decisions/example.md"])?;
+        assert_eq!(row.get(3), Some(&"-"), "{reads}");
+        assert_eq!(row.get(4), Some(&"trial-B.r1w1"), "{reads}");
+        let table = std::fs::read_to_string(rig.root.join("out/reads.tsv"))?;
+        let row = table_row(&table, &["B", "trial-B.r1w1"])?;
+        assert_eq!(row.get(9), Some(&"echo:C0EXAMPLE01"), "{table}");
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown"),
+            Some(&json!({"A":["trial-A.r1w1"],"B":[],"C":["trial-C.r1w1"]}))
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("thread-trial: reads: trial-C.r1w1 has a thread read whose key ctx thread did not give; what it read is UNKNOWN"),
+            "{stderr}"
         );
         Ok(())
     }

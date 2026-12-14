@@ -23,6 +23,8 @@ FROM released-runner AS with-runner
 RUN rm -rf /usr/local/bin/lib
 COPY --from=runner --chown=0:0 --chmod=0755 /run-cycle.sh /thread-report.sh /usr/local/bin/
 COPY --from=runner --chown=0:0 /lib/ /usr/local/bin/lib/
+# The trial's reads.jq travels with thread-trial.sh, and the given runner's library may lack it.
+COPY --from=trial --chown=0:0 --chmod=0644 /lib/reads.jq /usr/local/bin/lib/
 # run-cycle.sh reads the session's policy and tools from CTX_RUNNER_ROOT, /opt/ctx-memory here,
 # and refuses them unless they are root's and closed to others.
 COPY --from=runner --chown=0:0 --chmod=0644 /policy.yml /ctx-record.ts /opt/ctx-memory/

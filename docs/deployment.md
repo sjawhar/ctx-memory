@@ -335,21 +335,27 @@ The output directory contains:
   A commit path without a matching changed put or successful removal makes the trial fail.
 - `reads.tsv`: one row per ctx read of each session of A, B and C, a bash call of one ctx read
   command or a call of a ctx read tool (`runner/lib/reads.jq`): the session, its kind, the call,
-  the subcommand, its arguments, how it ended (`ok`, `cut` when omp cut a line of its answer,
-  `exit-<n>`, `too-long`, `error` or `unfinished`), the pointers it read, the thread it read and
-  the record paths its answer listed. An argument is kept only as a flag of a ctx read command or
-  read tool, a number, a pointer, a record path or a person's name after `--owner` or
-  `--waiting-on`; anything else is `(withheld)`, and a search query is
+  the subcommand, its arguments, how it ended (`ok`; `partial` for a resolve that exited non-zero
+  with a JSON answer; `unparsed` for a resolve that asked for JSON and got none; `cut` when omp
+  cut its answer, as its details or its own notice lines say; `exit-<n>`, `too-long`, `error` or
+  `unfinished`), the pointers it read, each pointer it asked for that failed with its error
+  (`failed`), the thread it read and the record paths its answer listed. An argument is kept only
+  as a flag of a ctx read command or read tool, a number, a pointer, a record path or a person's
+  name after `--owner` or `--waiting-on`; anything else is `(withheld)`, and a search query is
   `q:sha256:<first 12 hex of its sha256> words:<n>`. A pointer counts as read only when it is in
-  `records[].pointer` of a resolve answer that ended `ok`; the JSON answer is the first line of
-  the answer, since omp may add a notice after it. A text answer of a resolve of pointers reads its
-  pointer arguments, and a text answer of a thread reads its thread and no pointer; an answer to a
-  call that asked for JSON (a read tool, or `--json`) that is not JSON reads nothing, and neither
-  does a `cut` resolve. Each list is cut at 50 with `(+<n>)`.
+  `records[].pointer` of a result with no error of a resolve that ended `ok` or `partial`; the
+  JSON answer is the first line of the answer, since omp may add a notice after it. ctx exits 1
+  when any pointer names no message and still answers every pointer, and the session sees that
+  whole answer, so its other records are read; a failed pointer is listed under its error (ctx's
+  `not found` or `invalid or unregistered pointer`; any other error is `(withheld)`), never as read.
+  A text answer of a resolve of pointers that ended `ok` reads its pointer arguments, and a text
+  answer of a thread reads its thread and no pointer; any other resolve reads nothing. A thread is
+  its thread key, as `ctx thread --json` names it for the pointer the session asked with. Each list
+  is cut at 50 with `(+<n>)`.
 - `c3-reads.tsv`: for each settling pointer of each C3 record and each run, the sessions that
   read the pointer (`read_by`), read its thread as text (`thread_read_by`), showed the record
-  with a show that ended `ok` or `cut`, found it by search or open, and gave it a
-  `record-review` line; `-` when none.
+  with a show that ended `ok` or `cut` (`<session>(cut)` when omp cut each show of it the session
+  made), found it by search or open, and gave it a `record-review` line; `-` when none.
 - `summary.json`: base commit, each run's exit/count/time readings and its cost three ways
   (`cost`, `worker_cost` and `cross_cost`: a cross-thread session runs once a round whatever its
   threads), each run's `archive_seconds` (the time its batch archives took) and `wall_seconds`
@@ -357,11 +363,13 @@ The output directory contains:
   threads: B runs with the ingest's settings, so this is what the ingest's cross-thread step adds
   to each thread), W's cycle/window counts, each run's changed puts, unexplained commits and
   malformed reviews, `second_run_commits`, `second_run_writes` with each C commit's session and
-  paths, and `reads_unknown`: per run, the worker and review sessions with no resolve row, or with
-  a resolve that ended `cut` (the session may have read the whole answer through the artifact omp
-  names). What such a session read is UNKNOWN, never clean, and the trial prints `thread-trial:
-  reads: <session> has no resolve row; what it read is UNKNOWN` (or `has a cut resolve answer`) to
-  standard error.
+  paths, and `reads_unknown`: per run, the worker and review sessions with no resolve row, with a
+  resolve that did not end `ok` or `partial` (a `cut` one may have been read whole through the
+  artifact omp names), with a `cut` record show, or with a thread read whose key `ctx thread` did
+  not give. What such a session read is UNKNOWN, never clean, and the trial prints `thread-trial:
+  reads: <session> <why>; what it read is UNKNOWN` to standard error, where `<why>` is `has no
+  resolve row`, `has a resolve that ended <results>`, `has a cut record show` or `has a thread
+  read whose key ctx thread did not give`.
 - `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
   per-day eligible-message and thread counts, backlog thread appearances at that snapshot
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
@@ -418,7 +426,8 @@ scripts/replay-probe --skills skills --out "$(mktemp -d)"
 
 `--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.14
 image. `--runner <dir>` replaces the image's `run-cycle.sh`, `lib/`, `thread-report.sh`,
-`policy.yml` and `ctx-record.ts` with those from the directory; without it the released runner
+`policy.yml` and `ctx-record.ts` with those from the directory, and keeps this checkout's
+`lib/reads.jq` beside `thread-trial.sh`, which reads it; without it the released runner
 stays in place. `--ctx <file>` replaces
 the image's `ctx` with a static Linux binary. Build one from this checkout with
 `scripts/build-static-ctx <out-file>`, which needs Docker, `sudo` and `readelf`. The command prints

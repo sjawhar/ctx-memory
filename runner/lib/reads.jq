@@ -79,37 +79,66 @@ def tool_call($tool):
            else empty end]}
     end;
 def call_facts: .toolName as $tool | .args | if $tool == "bash" then parse_call else tool_call($tool) end;
-# How a call ended; `cut` when omp cut a line of its answer (the answer stays readable whole
-# through the artifact omp names).
+# Whether omp cut the answer: its details record the cut (`meta.truncation` for a head, tail or
+# middle cut, `meta.limits.columnTruncated` for a line cut at a column; output-meta.ts at the
+# pinned release), or a line of its own says so. The second is the test summarize_events
+# (sessions.sh) marks a job-log line `truncated` by, so each call the job log marks cut is cut here.
+def omp_cut:
+  any(.result?.details?.meta? | objects;
+      .truncation != null or ((.limits | objects | .columnTruncated) // null) != null)
+  or ([.result.content[]? | select(.type? == "text") | .text | strings] | join("\n") | split("\n")
+      | any(.[]; startswith("[") and endswith("]")
+          and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output"))));
+# How a call ended; `cut` when omp cut its answer, whatever ctx's exit (the answer stays readable
+# whole through the artifact omp names).
 def outcome:
   if .result.details.tooLong? == true then "too-long"
+  elif omp_cut then "cut"
   elif .isError == true then
     if (.result.details.exitCode? | type) == "number" then "exit-\(.result.details.exitCode)" else "error" end
-  elif .result.details.meta.limits.columnTruncated? != null then "cut"
   else "ok" end;
 def answer: [.result.content[]? | select(.type == "text") | .text | strings] | join("\n");
-# A resolve's pointers come from records[].pointer of a JSON answer that ended `ok` only. ctx
-# writes its JSON answer on one line, and omp may add a notice after it, so the answer's first
-# line is parsed. A text answer of a resolve of pointers reads its pointer arguments, and a text
-# answer of a thread its thread; an answer to a call that asked for JSON (a read tool, or
-# `--json`) that is not JSON reads neither.
+# The pointers a resolve's JSON results returned: records[].pointer of each result with no error,
+# never `input`, which every result echoes (src/resolve.rs).
+def returned_pointers: [.[] | objects | select(.error == null) | .records[]? | objects | .pointer | select(pointer)] | unique;
+# Each pointer whose result failed, under its error. ctx's own errors are kept; any other, a
+# source's, may quote what the source said, so it is withheld.
+def failed_pointers:
+  [.[] | objects | select(.error != null)
+   | {pointer: ((.pointer // .input) | if pointer then . else "(withheld)" end),
+      error: (.error | if IN("not found", "invalid or unregistered pointer") then . else "(withheld)" end)}];
+# A resolve's pointers come from the JSON results of an answer omp did not cut. ctx writes its JSON
+# answer on one line, and omp may add a notice after it, so the answer's first line is parsed. ctx
+# exits 1 when a pointer names no message and still answers every pointer, and the session sees
+# that whole answer, so such a resolve is `partial`: the records of its results with no error are
+# read, and each failed pointer is listed under its error. An answer to a call that asked for JSON
+# (a read tool, or `--json`) that is no JSON is `unparsed` and reads nothing. A text answer of a
+# resolve of pointers that exited 0 reads its pointer arguments, and one of a thread its thread;
+# any other text answer reads nothing.
 def row($call; $end; $session; $hashes):
   $call.facts as $facts
-  | (if $end == null then "unfinished" else ($end | outcome) end) as $result
+  | (if $end == null then "unfinished" else ($end | outcome) end) as $outcome
   | (if $end == null then "" else ($end | answer) end) as $answer
   | ($facts.words | index("--thread") != null) as $is_thread
   | (($facts.tool // false) or ($facts.words | index("--json") != null)) as $asked_json
   | ([$facts.words[] | select(pointer)] | unique) as $arguments
-  | ([$answer | split("\n")[0] | try fromjson catch null | objects] | first) as $json
   | ($facts.command | startswith("resolve")) as $resolve
+  | (if $resolve and $asked_json
+     then [$answer | split("\n")[0] | try fromjson catch null | objects | .data | objects | .results | arrays] | first
+     else null end) as $results
+  | (if ($resolve | not) then $outcome
+     elif ($outcome | startswith("exit-")) and $results != null then "partial"
+     elif $outcome == "ok" and $asked_json and $results == null then "unparsed"
+     else $outcome end) as $result
+  | ($result | IN("ok", "partial")) as $read
   | {session: $session, call: $call.id, command: $facts.command,
      args: (if $facts.command == "search" then $facts.words | search_args($hashes) else $facts.words | safe_args end),
      result: $result,
-     pointers: (if ($resolve | not) or $result != "ok" then []
-       elif $json != null then [$json.data.results[]? | select(.error == null) | .records[]?.pointer | select(pointer)] | unique
+     pointers: (if ($resolve | not) or ($read | not) then []
+       elif $results != null then ($results | returned_pointers)
        elif $is_thread or $asked_json then [] else $arguments end),
-     thread: (if $resolve and $is_thread and $result == "ok" and ($json != null or ($asked_json | not))
-       then $arguments[0] // null else null end),
+     failed: (if $read and $results != null then $results | failed_pointers else [] end),
+     thread: (if $resolve and $is_thread and $result == "ok" then $arguments[0] // null else null end),
      paths: (if ($facts.command == "search" or $facts.command == "open") and ($result | IN("ok", "cut"))
        then [$answer | scan("[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md") | select(record_path)] | unique
        else [] end)};
