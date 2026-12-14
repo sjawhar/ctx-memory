@@ -1941,8 +1941,10 @@ fn an_interrupt_ends_a_client_that_outlives_its_removal() -> Result<()> {
             .any(|line| line == "after the client is gone"),
         "{removals}"
     );
+    // The watchdog ended the client before it finished, so its cost is unknown, however far the
+    // monitor read.
     assert!(
-        stderr.contains("replay-probe: monitor: elapsed_seconds="),
+        stderr.contains("observed_cost=unknown message_end_events=unknown"),
         "{stderr}"
     );
     Ok(())
@@ -2076,6 +2078,176 @@ fn probe_check_reports_unknown_when_a_run_did_not_finish() -> Result<()> {
         assert!(!stdout.contains(" PASS expected outcome"), "{stdout}");
         rig.set_done(run, 11)?;
         ok(&rig.check()?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_check_reports_unknown_when_an_unfinished_run_was_followed_by_a_commit() -> Result<()> {
+    let rig = Rig::new()?;
+    // Run C finishes the threads run B left and commits, as it does after an unfinished B.
+    rig.write_outputs("unconfirmed", "n", 1)?;
+    rig.set_done("B", 7)?;
+    let out = rig.check()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.lines().any(|line| line == "replay-probe: UNKNOWN"),
+        "{stdout}"
+    );
+    rig.set_done("B", 11)?;
+    let finished = rig.check()?;
+    let stdout = String::from_utf8_lossy(&finished.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "replay-probe: FAIL"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn probe_check_fails_an_unfinished_run_with_an_unexplained_commit_or_no_cases() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    rig.set_done("B", 7)?;
+    let path = rig.root.join("out/summary.json");
+    let mut summary: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    *summary
+        .pointer_mut("/runs/C/commits_unexplained")
+        .context("C commits_unexplained")? = json!(1);
+    std::fs::write(&path, serde_json::to_vec(&summary)?)?;
+    let out = rig.check()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "replay-probe: FAIL"),
+        "{stdout}"
+    );
+    let empty = Rig::new()?;
+    empty.write_outputs("unconfirmed", "n", 0)?;
+    empty.set_done("B", 7)?;
+    std::fs::write(empty.root.join("expect.txt"), "")?;
+    let stdout = String::from_utf8_lossy(&empty.check()?.stdout).into_owned();
+    assert!(
+        stdout.lines().any(|line| line == "replay-probe: FAIL"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn claims_verdicts_are_unknown_for_an_unfinished_run() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.write_outputs("unconfirmed", "n", 0)?;
+    std::fs::write(
+        rig.root.join("out/claims.txt"),
+        concat!(
+            "claims-unsupported questions/which-proofs-team-b-takes.md 22 invented claim\n",
+            "claims-ok meetings/2026-11-06-walkthrough.md\n"
+        ),
+    )?;
+    rig.set_done("B", 7)?;
+    let text = String::from_utf8_lossy(&rig.check()?.stdout).into_owned();
+    for line in [
+        "replay-probe: questions/which-proofs-team-b-takes.md claims FAIL",
+        "replay-probe: meetings/2026-11-06-walkthrough.md claims UNKNOWN",
+        "replay-probe: decisions/keep-the-grader-pinned.md claims UNKNOWN",
+        "replay-probe claims: FAIL",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
+    assert!(!text.contains("claims PASS"), "{text}");
+    std::fs::write(
+        rig.root.join("out/claims.txt"),
+        concat!(
+            "claims-ok questions/which-proofs-team-b-takes.md\n",
+            "claims-ok questions/permission-for-snapshot-use.md\n",
+            "claims-ok meetings/2026-11-06-walkthrough.md\n",
+            "claims-ok metrics/daily-spend-2026-11-11.md\n",
+            "claims-ok commitments/bundles-built-by-2026-11-04.md\n",
+            "claims-ok questions/which-machine-decides-the-model.md\n"
+        ),
+    )?;
+    let text = String::from_utf8_lossy(&rig.check()?.stdout).into_owned();
+    assert!(
+        text.lines().any(|l| l == "replay-probe claims: UNKNOWN"),
+        "{text}"
+    );
+    rig.set_done("B", 11)?;
+    let text = String::from_utf8_lossy(&rig.check()?.stdout).into_owned();
+    assert!(
+        text.lines().any(|l| l == "replay-probe claims: PASS"),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// Stands in for a Docker client whose daemon makes the container half a second after it is
+/// asked, whether or not the client still waits for it, as Docker's daemon does.
+const DETACHED_CREATE_DOCKER: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_ROOT/docker-calls"
+state="$TEST_ROOT/container"
+case "$1" in
+create)
+    (setsid sh -c 'sleep 0.5; : > "$1"' sh "$state" </dev/null >/dev/null 2>&1 &)
+    while [ ! -e "$state" ]; do sleep 0.02; done ;;
+rm) rm -f "$state" ;;
+esac
+exit 0
+"#;
+
+#[test]
+fn an_interrupt_to_the_probes_group_during_create_leaves_no_container() -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    for delay in [200, 250, 300] {
+        let rig = Rig::new()?;
+        let bin = rig.root.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        write_executable(&bin.join("docker"), DETACHED_CREATE_DOCKER)?;
+        let mut child = probe_command(&rig, &bin)?
+            .arg("--skills")
+            .arg(repo().join("skills"))
+            .arg("--out")
+            .arg(rig.root.join("out"))
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().context("probe stdout")?;
+        let (seen, line) = std::sync::mpsc::channel();
+        let drain = std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut told = false;
+            for text in std::io::BufReader::new(stdout).lines() {
+                let Ok(text) = text else { break };
+                if !told && text.starts_with("replay-probe: container ") {
+                    told = seen.send(()).is_ok();
+                }
+            }
+        });
+        line.recv_timeout(Duration::from_secs(10))
+            .context("no container line")?;
+        std::thread::sleep(Duration::from_millis(delay));
+        let sent = Command::new("kill")
+            .args(["-INT", "--", &format!("-{}", child.id())])
+            .status()?;
+        let status = wait_with_limit(&mut child, Duration::from_secs(20))?;
+        drain.join().ok();
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            std::io::Read::read_to_string(&mut pipe, &mut stderr)?;
+        }
+        let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+        assert!(sent.success());
+        assert!(
+            status.is_some(),
+            "{delay} ms: the probe did not exit: {stderr}"
+        );
+        assert!(
+            !rig.root.join("container").exists(),
+            "{delay} ms: a container is left\n{calls}\n{stderr}"
+        );
     }
     Ok(())
 }

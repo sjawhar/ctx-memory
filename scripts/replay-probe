@@ -22,6 +22,8 @@ finish() {
                 [ -z "$cancel" ] || { kill -KILL "$timer" 2>/dev/null || :; wait "$timer" 2>/dev/null || :; exit 0; }
                 printf 'ready\n' >"$private/watchdog-ready"
                 wait "$timer" || exit 0
+                # A client ended here did not finish, so finish() reports its cost as unknown.
+                : >"$private/watchdog-killed"
                 for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
                     [ -n "$pid" ] || continue
                     children="$(cat "/proc/$owner_pid/task/$owner_pid/children" 2>/dev/null || :)"
@@ -37,6 +39,7 @@ finish() {
             fi
         fi
         if [ -z "${watchdog_pid:-}" ]; then
+            : >"$private/watchdog-killed"
             for pid in "$run_pid" "$tee_pid" "$parser_pid" "$monitor_pid"; do
                 [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || :
             done
@@ -56,7 +59,7 @@ finish() {
     if [ -n "$private" ] && [ -f "$private/result" ]; then
         read -r observed events stopped ended <"$private/result" || :
     fi
-    if [ -n "$monitor_pid" ] && [ "$ended" != end ]; then
+    if [ -n "$monitor_pid" ] && { [ "$ended" != end ] || [ -e "$private/watchdog-killed" ]; }; then
         printf 'replay-probe: monitor: incomplete: it read $%s in %s events before it was stopped\n' \
             "$observed" "$events" >&2
         observed=unknown events=unknown
@@ -186,8 +189,10 @@ else
     set -- /probe/run.sh
 fi
 # The container is made before any client attaches to it, so an interrupt that comes now finds
-# it, and the removal in finish() reaches it.
-docker create --rm --init --name "$container" --user 0 --network host \
+# it, and the removal in finish() reaches it. The client runs in a session of its own: a Ctrl-C
+# to the terminal's process group then reaches only this shell, whose trap waits for the client
+# and so for the container it makes.
+setsid -w docker create --rm --init --name "$container" --user 0 --network host \
     -e CTX_MODEL -e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY \
     -v "$repo/probes/replay:/probe:ro" -v "$out:/out" \
     "$image" "$@" >/dev/null

@@ -368,9 +368,9 @@ SHA-256, or says it uses the released binary.
 it when their sum exceeds the limit. When `docker stop` fails, the monitor prints its status and
 removes the container. It reports the elapsed time, observed cost, event count and whether it
 stopped the container (`yes`, or `failed` when it had to remove it); a cost stop exits 3. An
-interrupted probe removes its container, and reports the cost as `unknown` when the monitor did
-not read the container's output to its end. One run is estimated at $10–$25, but its model cost
-depends on the sessions.
+interrupted probe, Ctrl-C included, removes its container, and reports the cost as `unknown`
+when the monitor did not read the container's output to its end or a client had to be killed.
+One run is estimated at $10–$25, but its model cost depends on the sessions.
 `--out` must name an empty directory; the command refuses a non-empty one rather than reuse old reports.
 The output holds the trial's reports, copied trees and session evidence; the container runs as
 root and can create root-owned files there.
@@ -382,7 +382,8 @@ record. It requires each settled record to be a B candidate with the expected st
 C, and the named settling citation when one is required. The unchanged records must have no B or
 C change. C must make no commits, and every commit path must be explained by a changed write or
 removal. When run B or run C did not finish every thread, it prints each case as `UNKNOWN` and
-the verdict `replay-probe: UNKNOWN`, and exits 1.
+the verdict `replay-probe: UNKNOWN`, also when run C committed, and exits 1; a commit no write
+explains, or a probe with no case, still fails.
 
 After run C, `claims.sh` reads each case record that run B or run C changed against its sources.
 For each such record it starts one fresh model session with no tools, no skills and no saved
@@ -396,9 +397,10 @@ prompt, events and standard error go to `claims/`. The command prints the sessio
 
 `check.sh` then prints a second verdict for each case, `replay-probe: <record> claims PASS|FAIL`,
 and ends with `replay-probe claims: PASS|FAIL`. A case passes when its record is unchanged or
-has a `claims-ok` line, and fails on a `claims-unsupported` line or a missing answer. The claims
-verdict does not change `replay-probe: PASS|FAIL` or the exit status, so the two verdicts are
-read apart.
+has a `claims-ok` line, and fails on a `claims-unsupported` line or a missing answer. When run B
+or run C did not finish every thread, each PASS reads `UNKNOWN` instead. The claims verdict does
+not change `replay-probe: PASS|FAIL|UNKNOWN` or the exit status, so the two verdicts are read
+apart.
 
 Before a change to `claims.sh`'s instruction is measured, run the reading's controls. They read
 ten fixed inputs again against the fixture's stored texts, so each rerun reads the same set.
