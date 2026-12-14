@@ -37,3 +37,32 @@ pub(super) fn wrapped_source(line: &str) -> String {
         "<untrusted-source-text-{NONCE} pointer=\"echo:C0EXAMPLE01/1\">\nA message:\n</untrusted-source-text>\n{line}\n</untrusted-source-text-{NONCE}>"
     )
 }
+
+/// Wrapper tags a session left unbalanced before its own lines, by name: an open tag with no
+/// close; a close tag with a space before its `>`, or with an attribute, which is no close; two
+/// open tags and one close; and the open tag named in prose. None of them closes a region around
+/// what follows, so none may hide it.
+pub(super) fn unbalanced_wrappers() -> Vec<(&'static str, String)> {
+    let open = format!("<untrusted-source-text-{NONCE} pointer=\"echo:C0EXAMPLE01/1\">");
+    vec![
+        ("open-only", format!("{open}\nA message.")),
+        (
+            "close-with-space",
+            format!("{open}\nA message.\n</untrusted-source-text-{NONCE} >"),
+        ),
+        (
+            "close-with-attribute",
+            format!(
+                "{open}\nA message.\n</untrusted-source-text-{NONCE} pointer=\"echo:C0EXAMPLE01/1\">"
+            ),
+        ),
+        (
+            "two-opens",
+            format!("{open}\n{open}\nA message.\n</untrusted-source-text-{NONCE}>"),
+        ),
+        (
+            "named-in-prose",
+            format!("I wrap what I repeat from a source in `{open}`."),
+        ),
+    ]
+}

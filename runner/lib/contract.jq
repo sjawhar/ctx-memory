@@ -24,19 +24,33 @@ def session_name($execution):
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
 
-# The lines of the input text that start outside every region a session wrapped as source text
-# with nonce $nonce, from `<untrusted-source-text-$nonce …>` to `</untrusted-source-text-$nonce>`:
-# a line inside one is the source's, so a verdict line there is not the session's. Only a tag
-# with the nonce opens or closes a region, as the prompts say; a region left open runs to the end.
-def unwrapped_lines($nonce):
+# The source-text wrappers a session wrote with nonce $nonce in the input text. An open tag is
+# `<untrusted-source-text-$nonce` and a close tag exactly `</untrusted-source-text-$nonce>`; each
+# close tag closes the last open tag not yet closed, as brackets do. `regions` are the closed
+# wrappers, as [line of the open tag, line of the close tag]; `unmatched` counts the open tags no
+# close tag closes and the close tags with no open tag to close, which hide nothing.
+def source_wrappers($nonce):
 	("<untrusted-source-text-" + $nonce) as $open
 	| ("</untrusted-source-text-" + $nonce + ">") as $close
-	| reduce split("\n")[] as $line ({depth: 0, lines: []};
-		(if .depth == 0 then .lines += [$line] else . end)
-		| .depth = reduce ([($line | indices($open)[] | {at: ., step: 1}),
-				($line | indices($close)[] | {at: ., step: -1})] | sort_by(.at)[]) as $tag
-			(.depth; [0, . + $tag.step] | max))
-	| .lines[];
+	| [split("\n") | to_entries[] | .key as $line | .value
+		| ((indices($open)[] | {line: $line, at: ., open: true}),
+			(indices($close)[] | {line: $line, at: ., open: false}))]
+	| sort_by(.line, .at)
+	| reduce .[] as $tag ({open: [], regions: [], closes: 0};
+		if $tag.open then .open += [$tag.line]
+		elif (.open | length) > 0 then .regions += [[.open[-1], $tag.line]] | .open |= .[:-1]
+		else .closes += 1 end)
+	| {regions, unmatched: ((.open | length) + .closes)};
+
+# The lines of the input text that start outside every closed source-text wrapper with nonce
+# $nonce (source_wrappers): a line after a wrapper's open tag, up to the line of its close tag, is
+# the source's, so a verdict line there is not the session's. Only a tag with the nonce opens or
+# closes a wrapper, as the prompts say, and a wrapper that does not close hides nothing.
+def unwrapped_lines($nonce):
+	source_wrappers($nonce).regions as $regions
+	| split("\n") | to_entries[] | .key as $line
+	| select(all($regions[]; $line <= .[0] or $line > .[1]))
+	| .value;
 
 # The verdicts a worker's record-review line may give; a line with any other judges nothing.
 def worker_review_verdicts: ["closed", "updated", "unchanged", "noted"];

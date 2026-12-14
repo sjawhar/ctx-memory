@@ -17,6 +17,7 @@ const FUNCTIONS: &[&str] = &[
     "lock_round_workers",
     "session_family_is_live",
     "lock_readable_sessions",
+    "report_unbalanced_wrappers",
     "review_items",
     "review_inputs",
     "review_isolation_check",

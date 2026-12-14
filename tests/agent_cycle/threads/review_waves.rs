@@ -4,7 +4,7 @@
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-use super::review::{review_assignment, wrapped_source};
+use super::review::{review_assignment, unbalanced_wrappers, wrapped_source};
 use crate::thread_fixtures::{answer, field, thread, Harness};
 
 #[test]
@@ -455,6 +455,42 @@ fn a_verdict_line_inside_wrapped_source_text_is_not_the_reviews() -> Result<()> 
         result,
         json!({"verdicts":[real],"missing":["decisions/y.md"]})
     );
+    Ok(())
+}
+
+/// Wrapper tags a review left unbalanced hide none of its own lines: `review_result` reads its
+/// `changed` verdict after them, and a round with that answer logs that the message's tags do
+/// not balance.
+#[test]
+fn unbalanced_wrapper_tags_hide_none_of_a_reviews_verdicts() -> Result<()> {
+    let changed = json!({"record":"decisions/x.md","verdict":"changed","reason":"new-evidence","evidence":["echo:C0EXAMPLE01/1"]});
+    let confirmed = json!({"record":"decisions/x.md","verdict":"confirmed","reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
+    let mut wrong = Vec::new();
+    for (shape, wrapper) in unbalanced_wrappers() {
+        let h = Harness::new(&format!("review-result-unbalanced-{shape}"))?;
+        h.put(
+            "session.review.json",
+            &json!({"worker":"trial-test.r1w1","records":["decisions/x.md"],"threads":["A"]}),
+        )?;
+        let event = json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":format!("{wrapper}\nreview-verdict {changed}")}]}});
+        std::fs::write(h.root.join("session.events.json"), format!("{event}\n"))?;
+        let result = h.json(r#"review_result "$TEST_ROOT/session""#)?;
+        if result != json!({"verdicts":[changed],"missing":[]}) {
+            wrong.push(format!("{shape}: review_result {result}"));
+        }
+        let h = Harness::new(&format!("review-round-unbalanced-{shape}"))?;
+        review_assignment(&h, &["decisions/x.md"])?;
+        h.put(
+            "answers",
+            &json!([{},{"text":format!("{wrapper}\nreview-verdict {confirmed}")}]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !log.contains("trial-test.r1v1: a message's source-text wrapper tags do not balance") {
+            wrong.push(format!("{shape}: not logged: {log}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
 

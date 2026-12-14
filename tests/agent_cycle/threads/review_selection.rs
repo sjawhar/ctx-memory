@@ -3,7 +3,7 @@
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-use super::review::{review_assignment, worker_with_review, wrapped_source};
+use super::review::{review_assignment, unbalanced_wrappers, worker_with_review, wrapped_source};
 use crate::thread_fixtures::{answer, field, thread, Harness};
 
 #[test]
@@ -355,6 +355,46 @@ fn a_worker_line_inside_wrapped_source_text_judges_nothing() -> Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(h.calls().contains("start trial-test.r1v1"), "{}", h.calls());
+    // Its tags balance, so nothing is logged about them.
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("do not balance"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// Wrapper tags a worker left unbalanced hide none of its own lines: its verdicts after them are
+/// read, so the record it updated is not reviewed and the one it left unchanged is, though its
+/// assignment does not list it; and the round logs that the message's tags do not balance.
+#[test]
+fn unbalanced_wrapper_tags_hide_none_of_a_workers_verdicts() -> Result<()> {
+    let updated = json!({"thread":"A","record":"decisions/x.md","verdict":"updated","reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
+    let unchanged = json!({"thread":"A","record":"decisions/y.md","verdict":"unchanged","reason":"unsettled","evidence":["echo:C0EXAMPLE01/1"]});
+    let result = json!({"done":[{"thread":"A","dispositions":[{"reason":"nothing-new","pointers":["A/0"]}]}],"notes":[]});
+    let mut wrong = Vec::new();
+    for (shape, wrapper) in unbalanced_wrappers() {
+        let h = Harness::new(&format!("review-worker-unbalanced-{shape}"))?;
+        review_assignment(&h, &["decisions/x.md"])?;
+        h.put(
+            "answers",
+            &json!([{"text":format!(
+                "{wrapper}\nrecord-review {updated}\nrecord-review {unchanged}\nthread-result {result}"
+            )}]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        let queued = h
+            .get("data/agent-sessions/trial-test.r1v1.inputs/review.json")
+            .ok();
+        let logged =
+            log.contains("trial-test.r1w1: a message's source-text wrapper tags do not balance");
+        if !out.status.success() || queued != Some(json!({"records":["decisions/y.md"]})) || !logged
+        {
+            wrong.push(format!("{shape}: queued {queued:?}, logged {logged}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }
 

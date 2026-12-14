@@ -169,6 +169,21 @@ review_isolation_check() {
 	fi
 }
 
+# Logs one line for each model message in the capture of session $1 whose source-text wrappers
+# with the run's nonce do not balance (contract.jq's source_wrappers): the verdict parsers read
+# every line such a message has outside a closed wrapper, so a session that broke its wrapper
+# shows here, not as a verdict hidden or read.
+report_unbalanced_wrappers() {
+	jq -Rnr -L "$runner_lib" --arg nonce "$nonce" '
+		include "contract";
+		inputs | fromjson? | select(.type=="message_end" and .message.role=="assistant") |
+		[.message.content[]? | select(.type=="text") | .text | strings] | join("\n") |
+		source_wrappers($nonce).unmatched | select(. > 0)' "$1.events.json" |
+		while IFS= read -r unbalanced_tags; do
+			echo "run-cycle: round $round: ${1##*/}: a message's source-text wrapper tags do not balance ($unbalanced_tags tag(s) unmatched); only a closed wrapper hides its lines" >&2
+		done
+}
+
 review_items() {
 	(
 	[ "$2" -eq 0 ] || { printf '%s\n' '[]'; return; }
@@ -185,6 +200,7 @@ review_items() {
 		([ $verdicts[] | select(.verdict=="unchanged") | .record ] +
 		 [ $threads[].records[]? | select(. as $path | any($verdicts[]; .record==$path) | not) ])
 		| reduce .[] as $path ([]; if ($path|record_path) and (index($path)==null) then .+[$path] else . end)' <"$1.events.json")" || return 1
+	report_unbalanced_wrappers "$1"
 	review_threads="$(jq -c '[.threads[].thread_key]' "$review_assignment")" || return 1
 	printf '%s' "$review_candidates" | jq -r '.[]' | while IFS= read -r review_record; do
 		if review_shown="$(ctx --json record show "$review_record" 2>/dev/null)"; then
@@ -389,6 +405,7 @@ EOF
 			review_stop_reason="$(printf '%s' "$review_judged" | jq -r '.stop_reason')"
 			report_refused_session "$review_dir" "$review_status"
 			review_answer="$(review_result "$review_dir")" || return 1
+			report_unbalanced_wrappers "$review_dir"
 			review_fields="$(jq -c --argjson result "$review_answer" '{threads,done:[],worker,records}+ $result' "$review_dir.review.json")" || return 1
 			write_session_result "$review_dir" review "$review_status" "$review_fields" || return 1
 			review_changes="$(record_changes "$review_dir.events.json")" || return 1
