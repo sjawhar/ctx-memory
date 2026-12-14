@@ -111,6 +111,15 @@ fn a_retry_is_not_sent_when_the_refusal_drops_below_the_floor() -> Result<()> {
             .any(|request| request.target == refusal.target),
         "a retry crossed the rate floor: {first:?}"
     );
+    // A sleep that bypasses the governor announces nothing, so the gap after the refusal shows
+    // it: one gap, not the whole run, which the machine's load can stretch. Without a wait the
+    // next request follows within milliseconds; a wait adds the refusal's 3 s retry-after.
+    let next = first.get(20).context("no request after the refusal")?;
+    let gap = next.at.duration_since(refusal.answered);
+    assert!(
+        gap < Duration::from_millis(800),
+        "the run waited {gap:?} after the rate-floor refusal"
+    );
     assert!(observed
         .windows
         .first()
