@@ -993,3 +993,92 @@ fn an_exclusion_added_mid_page_moves_the_page_end_nowhere() -> Result<()> {
     );
     Ok(())
 }
+
+/// The most bytes an agent's `ctx_pending` read tool returns (`runner/ctx-record.ts`); it refuses
+/// a longer answer whole.
+fn read_tool_limit() -> Result<usize> {
+    let tools =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("runner/ctx-record.ts"))?;
+    tools
+        .lines()
+        .find_map(|line| line.strip_prefix("const READ_LIMIT_BYTES = "))
+        .and_then(|rest| rest.trim_end_matches(';').parse().ok())
+        .context("runner/ctx-record.ts sets no READ_LIMIT_BYTES")
+}
+
+/// One window of 500 messages, each a 160-character excerpt in a three-byte script, takes more
+/// than the read tool's 262,144 bytes as one `ctx pending` answer, and an agent's tool would
+/// refuse every request for it, `limit: 1` too. So a `ctx pending` answer ends where its byte
+/// budget runs out, as well as at its page: the window is listed a page at a time, and the
+/// runner's own read (no window cap) and the tool's (`--limit 1`) list the same page. Its
+/// control, in the same test: the window's whole delta, which no pending budget holds, is over
+/// the tool's limit.
+#[test]
+fn a_pending_answer_stays_within_the_read_tools_limit() -> Result<()> {
+    let limit = read_tool_limit()?;
+    let root = scratch("pending-budget")?;
+    let tree = tree(&root)?;
+    let state = root.join("state");
+    let text = "検".repeat(200);
+    let bulk = [("ECHO_BULK", "500"), ("ECHO_BULK_TEXT", text.as_str())];
+    let outcome = (|| -> Result<(String, Output, Output, Output)> {
+        let output = command(&tree, &state)?
+            .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+            .envs(bulk)
+            .output()?;
+        let fetched: Value = serde_json::from_slice(&output.stdout)?;
+        let window = fetched
+            .pointer("/data/window")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .context("fetch output includes its completed window")?;
+        let whole = run(&tree, &state, &["delta", "--window", &window])?;
+        let runner = run(&tree, &state, &["pending"])?;
+        let tool = run(&tree, &state, &["pending", "--limit", "1"])?;
+        Ok((window, whole, runner, tool))
+    })();
+    remove_scratch(&root)?;
+    let (window, whole, runner, tool) = outcome?;
+
+    assert!(
+        whole.stdout.len() > limit,
+        "control: the window's whole delta is {} bytes, within the tool's {limit}, so this test \
+         cannot tell a pending budget",
+        whole.stdout.len()
+    );
+    let listed = |output: &Output| -> Result<(usize, Vec<Value>, Value)> {
+        let data = data(output)?;
+        let pointers = data
+            .pointer("/windows/0/listed_pointers")
+            .and_then(Value::as_array)
+            .cloned()
+            .context("the answer lists the window")?;
+        let page = data
+            .pointer("/windows/0/page")
+            .cloned()
+            .unwrap_or(Value::Null);
+        Ok((output.stdout.len(), pointers, page))
+    };
+    let (runner_bytes, runner_pointers, runner_page) = listed(&runner)?;
+    let (tool_bytes, tool_pointers, tool_page) = listed(&tool)?;
+    assert!(
+        runner_bytes <= limit && tool_bytes <= limit,
+        "a pending answer is over the read tool's {limit} bytes: {runner_bytes} and {tool_bytes}"
+    );
+    assert!(
+        !runner_pointers.is_empty() && runner_pointers.len() < 501,
+        "the window of 501 messages was not listed a page at a time: {}",
+        runner_pointers.len()
+    );
+    assert_eq!(
+        runner_page.get("last"),
+        Some(&Value::Bool(false)),
+        "{window}: {runner_page}"
+    );
+    assert_eq!(
+        (runner_pointers, runner_page),
+        (tool_pointers, tool_page),
+        "the runner's read and the tool's list different pages"
+    );
+    Ok(())
+}

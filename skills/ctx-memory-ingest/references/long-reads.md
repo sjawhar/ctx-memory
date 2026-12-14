@@ -20,6 +20,10 @@ are not the whole history; do not drain the omitted history automatically.
   `ctx_open`: add a filter.
 - The rules page or the ingest notes: they bind the procedure. Write nothing, name the
   refusal in your report, and end without the result line or the completion line.
+- `ctx_pending`: its answer is one page, which ends where its byte budget runs out, so a
+  refused `ctx_pending` means one message too long to list even alone. Write nothing,
+  name the refusal in your report, and end without the result line. The window waits,
+  and the operator's `release` of that message's thread clears it, as below.
 - The cycle log: write no entry this round and name its path in your report.
 - The page that would link a new record: link the record from another page that
   `ctx_record_show` returns whole, and name the refused page. Another page is a parent page,

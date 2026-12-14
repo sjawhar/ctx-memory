@@ -44,7 +44,7 @@ function askInstead(tool: string, argv: string[]): string {
 		case "ctx_open":
 			return "Ask again with an owner or waiting_on filter, or with overdue: true, and say in your report that the list was cut.";
 		case "ctx_pending":
-			return "Ask again with a smaller limit.";
+			return "Ask again with limit 1. If that is refused too, the window's next message is too long to list even alone: write nothing, name this in your report, and end without the result line.";
 		case "ctx_dossier":
 			return "Name the entity more narrowly.";
 		default:
