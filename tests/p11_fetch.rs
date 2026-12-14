@@ -16,18 +16,56 @@ use serde_json::Value;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
-fn scratch(label: &str) -> Result<PathBuf> {
+/// A test's scratch directory. It is removed when it goes out of scope, as when a test fails
+/// before its own cleanup: a directory left behind would meet a later run given the same process
+/// id, and fail it with "File exists".
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(label: &str) -> Result<Scratch> {
     let suffix = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
         "ctx-memory-p11-{label}-test-{}-{suffix}",
         std::process::id()
     ));
     fs::create_dir(&root).with_context(|| format!("creating {}", root.display()))?;
-    Ok(root)
+    Ok(Scratch(root))
 }
 
 fn remove_scratch(path: &Path) -> Result<()> {
     fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
+}
+
+/// A test that fails before it removes its scratch directory leaves none behind, so a later run
+/// given the same process id cannot meet it there and fail with "File exists".
+#[test]
+fn a_test_that_fails_early_leaves_no_scratch_behind() {
+    let mut made = None;
+    let failed = (|| -> Result<()> {
+        let root = scratch("fails-early")?;
+        made = Some(root.to_path_buf());
+        bail!("the test failed before it removed its scratch")
+    })();
+    assert!(failed.is_err(), "the early failure did not happen");
+    let made = made.as_deref().map(Path::to_path_buf);
+    assert!(made.is_some(), "no scratch was made");
+    assert!(
+        made.as_deref().is_some_and(|made| !made.exists()),
+        "{made:?} was left behind"
+    );
 }
 
 fn fixture_path() -> Result<PathBuf> {
