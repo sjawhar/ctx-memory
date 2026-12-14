@@ -448,8 +448,7 @@ cross_result() {
 note_session() {
 	printf '%s\n' "$1" "${note_sessions:-[]}" "${started_sessions:-[]}" | jq -rs -L "$runner_lib" --arg fallback "${cross_dir##*/}" '
 		include "contract";
-		.[0] as $note | .[2] as $started
-		| ([.[1][] | select(note_identity==($note|note_identity) and (.session|IN($started[]))) | .session] | last) // $fallback'
+		.[1] as $sessions | .[2] as $started | ([.[0] | held_by($sessions; $started)] | last) // $fallback'
 }
 
 finalize_handoffs() {
@@ -490,23 +489,23 @@ EOF
 	handoff_waiting="$(printf '%s' "$thread_state" | jq -c '[.notes[]|select(.ack==null)|.thread]|unique')"
 	# A waiting thread's failure names the started session that last held one of the waiting notes
 	# that count the failure. Notes no session was given, and notes whose acknowledgement the undone
-	# cite check dropped (cross_unoffered), count none. A thread whose waiting notes are all of those
+	# cite check dropped (cross_uncounted), count none. A thread whose waiting notes are all of those
 	# gets back its state from before the round and counts no failure.
 	thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" "$handoff_waiting" "$round_notes" \
-		"${note_sessions:-[]}" "${started_sessions:-[]}" "${cross_unoffered:-[]}" |
+		"${note_sessions:-[]}" "${started_sessions:-[]}" "${cross_uncounted:-[]}" |
 		jq -cs -L "$runner_lib" --arg session "${cross_dir##*/}" --arg at "$handoff_at" '
 		include "contract";
 		.[1] as $before | .[2] as $waiting | .[3] as $considered | .[4] as $sessions | .[5] as $started
-		| .[6] as $unoffered | .[0]
+		| .[6] as $uncounted | .[0]
 		| ([.notes[]|select(.ack==null)]) as $open
 		|
 		reduce ($considered|map(.thread)|unique[]) as $key (.;
 			if $key|IN($waiting[]) then
 				([$open[]|select(.thread==$key)]) as $key_open
-				| ([$key_open[] | . as $note | select(any($unoffered[]; note_identity==($note|note_identity))|not)
-					| $sessions[] | select(note_identity==($note|note_identity) and (.session|IN($started[]))) | .session]|last) as $held
+				| ([$key_open[] | . as $note | select(any($uncounted[]; note_identity==($note|note_identity))|not)]) as $counting
+				| ([$counting[] | held_by($sessions; $started)]|last) as $held
 				| (if $before.handled|has($key) then .handled[$key]=$before.handled[$key] else del(.handled[$key]) end)
-				| if ($key_open|length)>0 and all($key_open[]; . as $note | any($unoffered[]; note_identity==($note|note_identity))) then .
+				| if ($key_open|length)>0 and ($counting|length)==0 then .
 				else
 				.failed[$key]={count:(($before.failed[$key].count//0)+1),window:($before.failed[$key].window//([.notes[]|select(.thread==$key)|.windows[]]|first)//""),
 					since:($before.failed[$key].since//$at),sessions:(($before.failed[$key].sessions//[])+[$held//$session])}
@@ -551,11 +550,6 @@ unread source. Equal or unknown contradictory source order is conflict: retain t
 why. A required write that fails forbids the completion line, and so does the case where \
 skill://ctx-memory-ingest/references/long-reads.md tells you to end without it. \
 Otherwise end with: $(cross_complete_line)"
-}
-
-record_writes() {
-	[ "${1-}" != --paths ] || shift
-	record_changes "$1" | jq -c '[.[].path]'
 }
 
 record_changes() {
@@ -741,7 +735,8 @@ sweep_findings() {
 # then the lock of each session they started, a fresh retry's first session too, whether the step
 # finished or not and whether the report could be written. cross_stage says which step was running
 # when it ended: `gate` once the cite gate started (after a cross step that finished, or when no
-# cross session was needed), else `cross`.
+# cross session was needed), `report` when the step and the gate finished and the round's note
+# acknowledgements could not be written, else `cross`.
 run_cross_thread() {
 	cross_steps_status=0
 	cross_chunk_count=0
@@ -751,9 +746,8 @@ run_cross_thread() {
 	cross_lock_chunk=1
 	set -- g
 	while [ "$cross_lock_chunk" -le "$cross_chunk_count" ]; do
-		cross_lock_name=x
-		[ "$cross_lock_chunk" -eq 1 ] || cross_lock_name="x$cross_lock_chunk"
-		set -- "$@" "$cross_lock_name" "${cross_lock_name}r"
+		cross_chunk_name "$cross_lock_chunk"
+		set -- "$@" "$cross_name" "${cross_name}r"
 		cross_lock_chunk=$((cross_lock_chunk+1))
 	done
 	for cross_session in "$@"; do
@@ -780,12 +774,8 @@ report_note_acks() {
 	note_acks="$(printf '%s\n' "$round_notes" "${round_gate_items:-[]}" "${acknowledged_notes:-[]}" "${note_sessions:-[]}" | jq -cs -L "$runner_lib" '
 		include "contract";
 		.[2] as $acks | .[3] as $sessions
-		| (.[0]+.[1]) | map(. as $note
-			| ([$acks[]|select(note_identity==($note|note_identity))]|first) as $ack
-			| ([$sessions[]|select(note_identity==($note|note_identity))]|last) as $session
-			| {thread,record,pointer}+(if has("for") then {for} else {} end)+{change}
-			+ (if $ack==null then {ack:"none"} elif $ack.disposition=="record" then {ack:"applied"} else {ack:"declined",reason:$ack.reason} end)
-			+ {session:($session.session//null)})')" || return 1
+		| (.[0]+.[1]) | map(. as $note | note_ack($acks)
+			+ {session:(([$sessions[]|select(note_identity==($note|note_identity))]|last).session//null)})')" || return 1
 	(umask 077 && printf '%s\n' "$note_acks" >"$notes_file") || return 1
 	chown 0:0 "$notes_file" && chmod 0600 "$notes_file" || return 1
 	printf '%s' "$note_acks" | jq -r --arg round "$round" '.[]
@@ -793,10 +783,17 @@ report_note_acks() {
 			+ (if .ack=="applied" then "applied" elif .ack=="declined" then "declined \(.reason)" else "unacknowledged" end)' >&2
 }
 
-# Records that the notes of JSON list $1 were handed to session $2, for report_note_acks.
+# Records in note_sessions that the notes of JSON list $1 were handed to session $2.
 note_sessions_add() {
 	note_sessions="$(printf '%s\n' "${note_sessions:-[]}" "$1" | jq -cs --arg session "$2" \
 		'.[0]+[.[1][]|{thread,record,pointer,for,session:$session}]')"
+}
+
+# Sets cross_name to the name suffix of the round's cross-thread session for chunk $1: x for the
+# first, x<K> for chunk K after it.
+cross_chunk_name() {
+	cross_name=x
+	[ "$1" -eq 1 ] || cross_name="x$1"
 }
 
 # The cross-thread step: the round's notes cut into chunks of at most CROSS_RECORDS_PER_SESSION
@@ -807,7 +804,7 @@ run_cross_steps() {
 	cross_stage=cross
 	acknowledged_notes='[]'
 	cross_dirs=
-	cross_unoffered='[]'
+	cross_uncounted='[]'
 	started_sessions='[]'
 	note_sessions="$(printf '%s' "${round_gate_items:-[]}" | jq -c 'map({thread,record,pointer,for,session:(.thread|ltrimstr("review:"))})')" || return 1
 	cross_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}x"
@@ -828,26 +825,24 @@ run_cross_steps() {
 	gate_candidates="$(cite_gate_candidates)" || return 1
 	# A round with no note still runs one session, for its cycle log or the sweep's findings.
 	cross_chunks="$(printf '%s' "$round_notes" | jq -c --argjson size "$CROSS_RECORDS_PER_SESSION" '
-		[group_by(.record)[]] as $records
+		group_by(.record) as $records
 		| if ($records|length)==0 then [[]] else [range(0; $records|length; $size) as $i | $records[$i:$i+$size] | add] end')" || return 1
 	cross_chunk_count="$(printf '%s' "$cross_chunks" | jq length)"
 	if [ "$cross_chunk_count" -gt "$MAX_CROSS_CHUNKS" ]; then
 		echo "run-cycle: round $round: the notes name more records than $MAX_CROSS_CHUNKS cross-thread sessions hold; the step does not finish" >&2
 		cross_chunk_count=0
-		cross_unoffered="$round_notes"
+		cross_uncounted="$round_notes"
 		return 1
 	fi
 	cross_chunk=1
 	while [ "$cross_chunk" -le "$cross_chunk_count" ]; do
-		cross_name=x
-		[ "$cross_chunk" -eq 1 ] || cross_name="x$cross_chunk"
+		cross_chunk_name "$cross_chunk"
 		note_sessions_add "$(printf '%s' "$cross_chunks" | jq -c --argjson i "$((cross_chunk-1))" '.[$i]')" "$run_name.r${round}$cross_name"
 		cross_chunk=$((cross_chunk+1))
 	done
 	cross_chunk=1
 	while [ "$cross_chunk" -le "$cross_chunk_count" ]; do
-		cross_name=x
-		[ "$cross_chunk" -eq 1 ] || cross_name="x$cross_chunk"
+		cross_chunk_name "$cross_chunk"
 		cross_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}$cross_name"
 		chunk_notes="$(printf '%s' "$cross_chunks" | jq -c --argjson i "$((cross_chunk-1))" '.[$i]')"
 		chunk_log=null
@@ -858,14 +853,11 @@ run_cross_steps() {
 			# earlier chunks' notes, each with what its session made of it.
 			chunk_earlier="$(printf '%s\n' "$cross_chunks" "$acknowledged_notes" | jq -cs -L "$runner_lib" --argjson n "$((cross_chunk-1))" '
 				include "contract";
-				.[1] as $acks | (.[0][:$n]|add//[]) | map(. as $note
-					| ([$acks[]|select(note_identity==($note|note_identity))]|first) as $ack
-					| {thread,record,pointer}+(if has("for") then {for} else {} end)+{change}
-					+ (if $ack==null then {ack:"none"} elif $ack.disposition=="record" then {ack:"applied"} else {ack:"declined",reason:$ack.reason} end))')" || return 1
+				.[1] as $acks | (.[0][:$n]|add//[]) | map(note_ack($acks))')" || return 1
 		fi
 		chunk_started=false
 		if ! run_cross_chunk; then
-			cross_chunk_failed || return 1
+			cross_chunk_failed
 			return 1
 		fi
 		cross_chunk=$((cross_chunk+1))
@@ -881,7 +873,7 @@ run_cross_steps() {
 # chunk's acknowledgement of a covered note that did not establish a changed put and the citation
 # is dropped, as run_cite_gate drops a failed one; no gate judged that note, so it counts no
 # failure. Nor do the notes of the chunks no session was given (from this chunk when it never
-# started, else from the next), the first chunk's included. Both are cross_unoffered.
+# started, else from the next), the first chunk's included. Both are cross_uncounted.
 cross_chunk_failed() {
 	chunk_dropped='[]'
 	if [ -n "$cross_dirs" ]; then
@@ -891,22 +883,19 @@ cross_chunk_failed() {
 			include "contract";
 			.[1] as $failed | [.[0][] | . as $ack
 				| select(any($failed[]; note_identity==($ack|note_identity)))]')" || return 1
-		acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$chunk_failed" | jq -cs -L "$runner_lib" '
-			include "contract";
-			.[1] as $failed | [.[0][] | . as $ack
-				| select(any($failed[]; note_identity==($ack|note_identity))|not)]')" || return 1
+		acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$chunk_dropped" | jq -cs '.[0]-.[1]')" || return 1
 	fi
 	unoffered_from="$cross_chunk"
 	[ "$chunk_started" = false ] || unoffered_from=$((cross_chunk+1))
-	cross_unoffered="$(printf '%s' "$cross_chunks" | jq -c --argjson from "$((unoffered_from-1))" --argjson dropped "$chunk_dropped" \
+	cross_uncounted="$(printf '%s' "$cross_chunks" | jq -c --argjson from "$((unoffered_from-1))" --argjson dropped "$chunk_dropped" \
 		'(.[$from:]|add//[]) + $dropped')" || return 1
 }
 
-# One chunk of the cross-thread step: notes $chunk_notes, cycle log $chunk_log, in session
-# $cross_dir, with one fresh session after a model error or refusal. Its acknowledgements join
-# acknowledged_notes, and its puts join round_changes and round_written under its session's name,
-# so a later chunk's round file shows them; a chunk that does not finish, or does not start, ends
-# the step unfinished.
+# One chunk of the cross-thread step: notes $chunk_notes, cycle log $chunk_log and earlier list
+# $chunk_earlier, in session $cross_dir, with one fresh session after a model error or refusal. Its
+# acknowledgements join acknowledged_notes, and its puts join round_changes and round_written under
+# its session's name, so a later chunk's round file shows them; a chunk that does not finish, or
+# does not start, ends the step unfinished.
 run_cross_chunk() {
 	round_file="$cross_dir.round.json"
 	printf '%s\n' "$chunk_notes" "$round_outcomes" "$round_written" "$chunk_log" "$round_changes" "$chunk_earlier" | jq -cs \
@@ -949,9 +938,9 @@ run_cross_chunk() {
 		check_session_marker "after the cross-thread step"
 		[ -z "$marker_moved" ] || return 1
 		if [ "$cross_status" -eq 0 ]; then
-			chunk_acks="$(printf '%s\n' "$(cross_result "$cross_dir")" "$chunk_notes" "$(record_writes --paths "$cross_dir.events.json")" | jq -cs -L "$runner_lib" '
+			chunk_acks="$(printf '%s\n' "$(cross_result "$cross_dir")" "$chunk_notes" "$chunk_changes" | jq -cs -L "$runner_lib" '
 				include "contract";
-				.[1] as $notes | .[2] as $paths | .[0]
+				.[1] as $notes | (.[2]|map(.path)) as $paths | .[0]
 				| def named: . as $entry | any($notes[]; note_identity==($entry|note_identity));
 				([.applied[]?|objects|select(named)|select(.record|IN($paths[]))|{thread,record,pointer,disposition:"record"}+(if has("for") then {for} else {} end)]
 				+[.declined[]?|objects|select(named)|select(.reason|decline_reason)|{thread,record,pointer,reason,disposition:"none"}+(if has("for") then {for} else {} end)])

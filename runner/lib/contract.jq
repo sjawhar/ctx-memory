@@ -77,6 +77,26 @@ def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
 # change, and the assigned new pointer it completes, null for a note without one.
 def note_identity: [.thread, .record, .pointer, .for];
 
+# The input note with what the cross-thread step made of it by acknowledgement list $acks, as the
+# round's notes file and the last cross-thread session's `earlier` list give it: `ack` is
+# `applied`, `declined` with the decline's `reason`, or `none` for a note no session acknowledged.
+def note_ack($acks):
+	. as $note
+	| ([$acks[] | select(note_identity == ($note | note_identity))] | first) as $ack
+	| {thread, record, pointer} + (if has("for") then {for} else {} end) + {change}
+	+ (if $ack == null then {ack: "none"}
+		elif $ack.disposition == "record" then {ack: "applied"}
+		else {ack: "declined", reason: $ack.reason} end);
+
+# The sessions of list $sessions, entries {thread, record, pointer, for, session} in the order the
+# runner handed the notes on, that were handed the input note and are in list $started, the
+# sessions that started: a handed-on pointer's ledger line and a waiting thread's failure name the
+# last of them.
+def held_by($sessions; $started):
+	. as $note
+	| $sessions[] | select(note_identity == ($note | note_identity) and (.session | IN($started[])))
+	| .session;
+
 # The reasons a session gives for a message no record holds.
 def worker_reasons: ["nothing-new", "not-a-record", "already-recorded"];
 def worker_reason: type == "string" and IN(worker_reasons[]);
