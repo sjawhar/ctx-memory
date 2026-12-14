@@ -61,6 +61,31 @@ impl Rig {
             .output()?)
     }
 
+    /// `ctx` with the echo source fixture on `PATH`, answering no resolve (`ECHO_RESOLVE=empty`):
+    /// a pointer resolves only from the fixture's stored windows.
+    fn ctx_with_echo_source(&self, args: &[&str]) -> Result<Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(self.root.join("tree"))
+            .args(args)
+            .env("CTX_DATA_DIR", self.root.join("data"))
+            .env("CTX_STATE_DIR", self.root.join("state"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    repo().join("tests/fixtures").display(),
+                    std::env::var("PATH")?
+                ),
+            )
+            .env("ECHO_RESOLVE", "empty")
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_SERVER_AUDIENCE")
+            .env_remove("CTX_IMPERSONATE_SA")
+            .env_remove("CTX_MEMORY_REMOTE")
+            .output()?)
+    }
+
     fn check(&self) -> Result<Output> {
         self.check_with_expect(&self.root.join("expect.txt"))
     }
@@ -294,6 +319,415 @@ fn wait_for_line(path: &Path, prefixes: &[&str]) -> Result<()> {
     anyhow::bail!("no line starting with {prefixes:?} in {}", path.display())
 }
 
+fn reads(events: &[Value]) -> Result<Vec<Value>> {
+    reads_with_hashes(events, &json!({}))
+}
+
+fn reads_with_hashes(events: &[Value], hashes: &Value) -> Result<Vec<Value>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new("jq")
+        .args(["-nRc", "-L"])
+        .arg(repo().join("runner/lib"))
+        .args([
+            "--arg",
+            "session",
+            "trial-B.r1w1",
+            "--argjson",
+            "query_hashes",
+        ])
+        .arg(hashes.to_string())
+        .arg("include \"reads\"; reads($session; $query_hashes)")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let input = child.stdin.as_mut().context("jq stdin")?;
+        for event in events {
+            writeln!(input, "{event}")?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    ok(&output)?;
+    String::from_utf8(output.stdout)?
+        .lines()
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+/// Sets the value at JSON `pointer` in `value`, adding its last key to the object above it.
+fn set(value: &mut Value, pointer: &str, new: Value) -> Result<()> {
+    let (parent, key) = pointer
+        .rsplit_once('/')
+        .context("a pointer without a key")?;
+    value
+        .pointer_mut(parent)
+        .and_then(Value::as_object_mut)
+        .with_context(|| format!("{parent} is no object"))?
+        .insert(key.to_owned(), new);
+    Ok(())
+}
+
+/// The one row `rows` holds.
+fn one_row(rows: Vec<Value>) -> Result<Value> {
+    let mut rows = rows.into_iter();
+    let row = rows.next().context("no row")?;
+    ensure!(rows.next().is_none(), "more than one row");
+    Ok(row)
+}
+
+/// The fixture's bash call of `command`, answered with `output` as omp records it.
+fn resolve_events(command: &str, output: &Output) -> Result<Vec<Value>> {
+    let fixture = std::fs::read_to_string(repo().join("tests/fixtures/omp-bash-events.jsonl"))?;
+    let mut events: Vec<Value> = fixture
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    set(
+        events.get_mut(0).context("no start event")?,
+        "/args/command",
+        json!(command),
+    )?;
+    let end = events.get_mut(1).context("no end event")?;
+    set(
+        end,
+        "/result/content/0/text",
+        json!(String::from_utf8_lossy(&output.stdout).as_ref()),
+    )?;
+    set(end, "/isError", json!(!output.status.success()))?;
+    set(end, "/result/details/exitCode", json!(output.status.code()))?;
+    Ok(events)
+}
+
+#[test]
+fn the_reads_program_tells_a_read_pointer_from_a_missing_one() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let present = rig.ctx_with_echo_source(&["--json", "resolve", "echo:C0EXAMPLE01/101"])?;
+    let missing = rig.ctx_with_echo_source(&["--json", "resolve", "echo:C0EXAMPLE01/999"])?;
+    ok(&present)?;
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&missing.stdout)
+    );
+    let answer: Value = serde_json::from_slice(&missing.stdout)?;
+    assert_eq!(
+        answer.pointer("/data/results/0/input"),
+        Some(&json!("echo:C0EXAMPLE01/999"))
+    );
+    assert_eq!(
+        answer.pointer("/data/results/0/error"),
+        Some(&json!("not found"))
+    );
+    let first = resolve_events("ctx --json resolve echo:C0EXAMPLE01/101", &present)?;
+    let second = resolve_events("ctx --json resolve echo:C0EXAMPLE01/999", &missing)?;
+    let row = one_row(reads(&first)?)?;
+    assert_eq!(row.get("result"), Some(&json!("ok")));
+    assert_eq!(row.get("pointers"), Some(&json!(["echo:C0EXAMPLE01/101"])));
+    let row = one_row(reads(&second)?)?;
+    assert_eq!(row.get("result"), Some(&json!("exit-1")));
+    assert_eq!(row.get("pointers"), Some(&json!([])));
+    // Control (a): every pointer-shaped token of the answer would claim the missing pointer read.
+    let naive: Vec<String> = String::from_utf8_lossy(&missing.stdout)
+        .split(|c: char| c == '"' || c.is_whitespace())
+        .filter(|token| token.starts_with("echo:"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        naive.iter().any(|token| token == "echo:C0EXAMPLE01/999"),
+        "{naive:?}"
+    );
+    // Control (b): with the end paired to no start, the answer is read as no answer.
+    let mut unpaired = first;
+    set(
+        unpaired.get_mut(1).context("no end event")?,
+        "/toolCallId",
+        json!("different-call"),
+    )?;
+    let row = one_row(reads(&unpaired)?)?;
+    assert_eq!(row.get("result"), Some(&json!("unfinished")));
+    assert_eq!(row.get("pointers"), Some(&json!([])));
+    Ok(())
+}
+
+/// A `ctx_resolve` tool call's start and end events around `output`, as the read tool reports
+/// ctx's JSON answer: its text less the final newline, and details `{exitCode, bytes}`.
+fn resolve_tool_events(args: &Value, output: &Output) -> Result<Vec<Value>> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let code = output.status.code().context("ctx ended by a signal")?;
+    Ok(vec![
+        json!({"type": "tool_execution_start", "toolCallId": "example-tool-call",
+               "toolName": "ctx_resolve", "args": args}),
+        json!({"type": "tool_execution_end", "toolCallId": "example-tool-call",
+               "toolName": "ctx_resolve",
+               "result": {"content": [{"type": "text", "text": text}],
+                          "details": {"exitCode": code, "bytes": text.len()}},
+               "isError": code != 0}),
+    ])
+}
+
+#[test]
+fn the_reads_program_reads_a_ctx_resolve_tool_call() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let present = rig.ctx_with_echo_source(&["--json", "resolve", "echo:C0EXAMPLE01/101"])?;
+    ok(&present)?;
+    let row = one_row(reads(&resolve_tool_events(
+        &json!({"pointers": ["echo:C0EXAMPLE01/101"]}),
+        &present,
+    )?)?)?;
+    assert_eq!(row.get("command"), Some(&json!("resolve")));
+    assert_eq!(
+        row.get("args"),
+        Some(&json!(["--pointers", "echo:C0EXAMPLE01/101"]))
+    );
+    assert_eq!(row.get("result"), Some(&json!("ok")));
+    assert_eq!(row.get("pointers"), Some(&json!(["echo:C0EXAMPLE01/101"])));
+    let thread = rig.ctx_with_echo_source(&[
+        "--json",
+        "resolve",
+        "--thread",
+        "--newest",
+        "200",
+        "echo:C0EXAMPLE01/100",
+    ])?;
+    ok(&thread)?;
+    let row = one_row(reads(&resolve_tool_events(
+        &json!({"pointers": ["echo:C0EXAMPLE01/100"], "thread": true, "newest": 200}),
+        &thread,
+    )?)?)?;
+    assert_eq!(row.get("command"), Some(&json!("resolve --thread")));
+    assert_eq!(row.get("thread"), Some(&json!("echo:C0EXAMPLE01/100")));
+    assert_eq!(
+        row.get("pointers"),
+        Some(&json!(["echo:C0EXAMPLE01/100", "echo:C0EXAMPLE01/101"]))
+    );
+    let mut refused = resolve_tool_events(
+        &json!({"pointers": ["echo:C0EXAMPLE01/100"], "thread": true}),
+        &thread,
+    )?;
+    let end = refused.get_mut(1).context("no end event")?;
+    set(end, "/isError", json!(true))?;
+    set(
+        end,
+        "/result/details",
+        json!({"exitCode": 0, "bytes": 300_000, "tooLong": true}),
+    )?;
+    set(
+        end,
+        "/result/content/0/text",
+        json!("answer too long: 300000 bytes"),
+    )?;
+    let row = one_row(reads(&refused)?)?;
+    assert_eq!(row.get("result"), Some(&json!("too-long")));
+    assert_eq!(row.get("pointers"), Some(&json!([])));
+    Ok(())
+}
+
+#[test]
+fn the_reads_program_reads_a_text_answer_of_pointers_from_its_arguments() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let pointer = rig.ctx(&["resolve", "echo:C0EXAMPLE01/101"])?;
+    ok(&pointer)?;
+    let row = one_row(reads(&resolve_events(
+        "ctx resolve echo:C0EXAMPLE01/101",
+        &pointer,
+    )?)?)?;
+    assert_eq!(row.get("pointers"), Some(&json!(["echo:C0EXAMPLE01/101"])));
+    let thread = rig.ctx(&["resolve", "--thread", "echo:C0EXAMPLE01/100"])?;
+    ok(&thread)?;
+    let row = one_row(reads(&resolve_events(
+        "ctx resolve --thread echo:C0EXAMPLE01/100",
+        &thread,
+    )?)?)?;
+    assert_eq!(row.get("pointers"), Some(&json!([])));
+    assert_eq!(row.get("thread"), Some(&json!("echo:C0EXAMPLE01/100")));
+    Ok(())
+}
+
+/// omp can cut a long bash answer, which then is no JSON. Such an end is `cut`, marked in
+/// `details.meta.limits.columnTruncated` as omp marks it: the session may read the whole answer
+/// through the artifact the notice names, so a `cut` resolve reads no pointer and no thread here,
+/// and the trial counts its session as UNKNOWN.
+#[test]
+fn the_reads_program_marks_a_cut_answer() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let output = rig.ctx(&["--json", "resolve", "echo:C0EXAMPLE01/101"])?;
+    ok(&output)?;
+    let cut = "{\"version\":1,\"command\":\"resolve\",\"data\":{\"res…\n\n\n[Some lines truncated to 768 bytes. Use artifact://0:raw:1-1 to read line 1 whole]";
+    for command in [
+        "ctx resolve echo:C0EXAMPLE01/101 --json",
+        "ctx resolve --thread echo:C0EXAMPLE01/100 --json",
+    ] {
+        let mut events = resolve_events(command, &output)?;
+        let end = events.get_mut(1).context("no end event")?;
+        set(end, "/result/content/0/text", json!(cut))?;
+        set(
+            end,
+            "/result/details/meta",
+            json!({"limits": {"columnTruncated": {"maxColumn": 768, "unit": "bytes", "artifactId": "0", "lines": {"first": 1, "last": 1}}}}),
+        )?;
+        let row = one_row(reads(&events)?)?;
+        assert_eq!(row.get("result"), Some(&json!("cut")), "{command}");
+        assert_eq!(row.get("pointers"), Some(&json!([])), "{command}");
+        assert_eq!(row.get("thread"), Some(&json!(null)), "{command}");
+    }
+    // A cut search answer still lists the record paths the session saw.
+    let mut events = resolve_events("ctx search 'example words'", &output)?;
+    let end = events.get_mut(1).context("no end event")?;
+    set(
+        end,
+        "/result/content/0/text",
+        json!("decisions/use-one-region.md  Use one region\n[Some lines truncated to 768 bytes]"),
+    )?;
+    set(
+        end,
+        "/result/details/meta",
+        json!({"limits": {"columnTruncated": {"maxColumn": 768}}}),
+    )?;
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(row.get("result"), Some(&json!("cut")));
+    assert_eq!(
+        row.get("paths"),
+        Some(&json!(["decisions/use-one-region.md"]))
+    );
+    Ok(())
+}
+
+/// When two bash calls overlap, omp adds a notice after the answer; ctx's JSON answer is its first
+/// line. The events are a real call of a replay session, its shell trace left out.
+#[test]
+fn the_reads_program_reads_a_json_answer_under_the_busy_shell_notice() -> Result<()> {
+    let events: Vec<Value> =
+        std::fs::read_to_string(repo().join("tests/fixtures/omp-busy-notice-events.jsonl"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+    let answer = events
+        .get(1)
+        .and_then(|end| end.pointer("/result/content/0/text"))
+        .and_then(Value::as_str)
+        .context("no answer")?;
+    assert!(
+        answer.ends_with("Ran in a copy of the busy session shell; changes here won't persist.")
+    );
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(row.get("result"), Some(&json!("ok")));
+    assert_eq!(row.get("pointers"), Some(&json!(["echo:C0EXAMPLE01/700"])));
+    assert_eq!(row.get("thread"), Some(&json!("echo:C0EXAMPLE01/700")));
+    // A text answer whose first line is a number is no JSON answer, and ends no stream.
+    let mut text = events;
+    set(
+        text.get_mut(0).context("no start event")?,
+        "/args/command",
+        json!("ctx resolve echo:C0EXAMPLE01/700"),
+    )?;
+    set(
+        text.get_mut(1).context("no end event")?,
+        "/result/content/0/text",
+        json!("3\nmore text"),
+    )?;
+    let row = one_row(reads(&text)?)?;
+    assert_eq!(row.get("pointers"), Some(&json!(["echo:C0EXAMPLE01/700"])));
+    Ok(())
+}
+
+#[test]
+fn the_reads_program_ignores_a_compound_bash_command() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let output = rig.ctx(&["resolve", "echo:C0EXAMPLE01/101"])?;
+    ok(&output)?;
+    let events = resolve_events("ctx resolve echo:C0EXAMPLE01/101; printf other", &output)?;
+    assert_eq!(reads(&events)?, Vec::<Value>::new());
+    Ok(())
+}
+
+#[test]
+fn the_reads_program_withholds_free_text() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    let output = rig.ctx(&["resolve", "echo:C0EXAMPLE01/101"])?;
+    ok(&output)?;
+    let events = resolve_events("ctx search 'token-example secret-value'", &output)?;
+    let row = one_row(reads_with_hashes(
+        &events,
+        &json!({"token-example secret-value": "e69d85f980c814e9bdca40ac9e388a162c0d194ae7c7f0c9a6478ed57d22e0bb"}),
+    )?)?;
+    assert_eq!(
+        row.get("args"),
+        Some(&json!(["q:sha256:e69d85f980c8 words:2"]))
+    );
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(row.get("args"), Some(&json!(["q:(withheld) words:2"])));
+    let events = resolve_events(
+        "ctx open --owner 'Ada Lovelace' --waiting-on '$(id)'",
+        &output,
+    )?;
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(
+        row.get("args"),
+        Some(&json!([
+            "--owner",
+            "Ada Lovelace",
+            "--waiting-on",
+            "(withheld)"
+        ]))
+    );
+    // A query that looks like a flag is a query: the tool's `query` value, or a word after `--`.
+    let tool = vec![
+        json!({"type": "tool_execution_start", "toolCallId": "q", "toolName": "ctx_search",
+               "args": {"query": "-secretword"}}),
+        json!({"type": "tool_execution_end", "toolCallId": "q", "toolName": "ctx_search",
+               "result": {"content": [{"type": "text", "text": "{}"}], "details": {"exitCode": 0, "bytes": 2}},
+               "isError": false}),
+    ];
+    let row = one_row(reads(&tool)?)?;
+    assert_eq!(
+        row.get("args"),
+        Some(&json!(["--query", "q:(withheld) words:1"]))
+    );
+    let events = resolve_events("ctx search -- -secretword", &output)?;
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(
+        row.get("args"),
+        Some(&json!(["--", "q:(withheld) words:1"]))
+    );
+    // Only known flags are kept: a parameter's value or a word shaped like a flag is withheld.
+    for (tool, args, expected) in [
+        (
+            "ctx_dossier",
+            json!({"entity": "-secretword"}),
+            json!(["--entity", "(withheld)"]),
+        ),
+        (
+            "ctx_record_show",
+            json!({"path": "-secretword"}),
+            json!(["--path", "(withheld)"]),
+        ),
+    ] {
+        let events = vec![
+            json!({"type": "tool_execution_start", "toolCallId": "f", "toolName": tool, "args": args}),
+            json!({"type": "tool_execution_end", "toolCallId": "f", "toolName": tool,
+                   "result": {"content": [{"type": "text", "text": "{}"}], "details": {"exitCode": 0, "bytes": 2}},
+                   "isError": false}),
+        ];
+        let row = one_row(reads(&events)?)?;
+        assert_eq!(row.get("args"), Some(&expected), "{tool}");
+    }
+    let events = resolve_events("ctx search -secretword", &output)?;
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(row.get("args"), Some(&json!(["(withheld)"])));
+    Ok(())
+}
+
 #[test]
 fn the_replay_probe_fixture_is_a_clean_tree() -> Result<()> {
     let rig = Rig::new()?;
@@ -377,6 +811,36 @@ fn probe_check_passes_the_expected_outcomes() -> Result<()> {
     let out = rig.check()?;
     ok(&out)?;
     assert!(String::from_utf8_lossy(&out.stdout).contains("replay-probe: PASS"));
+    Ok(())
+}
+
+/// The reads control reads PASS only when a run-B session read P1's cited answer; a run-A reader,
+/// an unread row or no table reads UNKNOWN, and neither changes the verdict.
+#[test]
+fn probe_check_prints_the_reads_control() -> Result<()> {
+    let header = "run\trecord\tpointer\tread_by\tthread_read_by\tshown_by\tfound_by\treviewed_by\n";
+    for (table, expected) in [
+        (
+            Some("B\tquestions/which-proofs-team-b-takes.md\techo:C0EXAMPLE01/101\ttrial-B.r1w1\t-\t-\t-\t-\n"),
+            "replay-probe: reads control PASS",
+        ),
+        (
+            Some("B\tquestions/which-proofs-team-b-takes.md\techo:C0EXAMPLE01/101\t-\t-\t-\t-\t-\nA\tquestions/which-proofs-team-b-takes.md\techo:C0EXAMPLE01/101\ttrial-A.r1w1\t-\t-\t-\t-\n"),
+            "replay-probe: reads control UNKNOWN",
+        ),
+        (None, "replay-probe: reads control UNKNOWN"),
+    ] {
+        let rig = Rig::new()?;
+        rig.write_outputs("unconfirmed", "n", 0)?;
+        if let Some(rows) = table {
+            std::fs::write(rig.root.join("out/c3-reads.tsv"), format!("{header}{rows}"))?;
+        }
+        let out = rig.check()?;
+        ok(&out)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(expected), "{stdout}");
+        assert!(stdout.contains("replay-probe: PASS"), "{stdout}");
+    }
     Ok(())
 }
 

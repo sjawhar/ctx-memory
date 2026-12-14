@@ -84,4 +84,13 @@ printf '%s\n' "$report" | jq -r '
     (if (all(.results[]; .claims) and (.results|length)>0)|not then "FAIL"
      elif (.unfinished|length)>0 then "UNKNOWN" else "PASS" end) as $claims
     | "replay-probe claims: \($claims)"'
+# The reads control: whether a run-B session read P1's cited answer, by a resolve answer that
+# listed it (c3-reads.tsv's read_by). A missing table or row reads UNKNOWN; neither changes the
+# probe's verdict.
+if [ -f "$out/c3-reads.tsv" ] &&
+    awk -F '\t' '$1 == "B" && $3 == "echo:C0EXAMPLE01/101" && $4 != "-" {found = 1} END {exit !found}' "$out/c3-reads.tsv"; then
+    echo 'replay-probe: reads control PASS'
+else
+    echo 'replay-probe: reads control UNKNOWN'
+fi
 printf '%s\n' "$report" | jq -e '.verdict == "PASS"' >/dev/null

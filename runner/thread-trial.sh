@@ -92,12 +92,22 @@ print_block() {
 # summary.json from the runs read so far; second_run_commits is null until run C has ended. Run B
 # runs with the ingest's settings, so its cross-thread cost per thread, cross_cost_per_thread, is
 # what the ingest's cross-thread step would add to each thread; null until B has ended.
+# reads_unknown lists, per run, the worker and review sessions with no resolve row: what they read
+# is not known, which is never the same as reading nothing.
 write_summary() {
     jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "${c_commits:-null}" \
-        --argjson writes "${second_run_writes:-[]}" \
+        --argjson writes "${second_run_writes:-[]}" --argjson reads_unknown "${reads_unknown:-null}" \
         '{base:$base,runs:($runs+{W:$w}),
         cross_cost_per_thread:(if ($runs.B.threads//0)>0 and $runs.B.cross_cost!=null then $runs.B.cross_cost/$runs.B.threads else null end),
-        second_run_commits:$commits,second_run_writes:$writes}' >"$out/summary.json"
+        second_run_commits:$commits,second_run_writes:$writes,reads_unknown:$reads_unknown}' >"$out/summary.json"
+}
+# {"<query>": "<sha256 hex>"} for the queries file $1 holds, one JSON string a line, as reads.jq's
+# reads takes it: jq has no hash function.
+hash_queries() {
+    while IFS= read -r query_json; do
+        query_hash="$(printf '%s\n' "$query_json" | jq -j . | sha256sum | cut -c1-64)"
+        printf '%s\n' "$query_json" | jq -c --arg hash "$query_hash" '{(.): $hash}'
+    done <"$1" | jq -sc 'add // {}'
 }
 # Every runner call runs in the background while the trial waits for it, so a stop signal (the
 # job's task timeout, say, which Cloud Run follows with SIGKILL ten seconds later) runs the trap
@@ -118,7 +128,7 @@ stopped() {
     [ -z "$runner_pid" ] || kill -TERM "$runner_pid" 2>/dev/null || :
     echo 'thread-trial: stopped by a signal; printing the results it has' >&2
     if [ -n "${runs-}" ]; then write_summary || :; fi
-    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv changes.tsv commit-log.tsv reviews.tsv summary.json records.tsv record-diffs.txt c3.tsv projection.json; do
+    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv changes.tsv commit-log.tsv reviews.tsv reads.tsv c3-reads.tsv summary.json records.tsv record-diffs.txt c3.tsv projection.json; do
         print_block "$file"
     done
     exit 1
@@ -698,6 +708,10 @@ printf 'run\tsession\tthread\trecord\tverdict\treason\tevidence\n' >"$scratch/re
     done
     cat "$scratch/archived-sessions"
 } | sort -u >"$scratch/session-names"
+: >"$scratch/reads.jsonl"
+: >"$scratch/read-sessions.jsonl"
+# The sessions' search queries are free text: they stay in a directory only root can read.
+mkdir -m 0700 "$scratch/queries"
 for run in A B C; do
     before="$(cat "$scratch/before-$run")" head="$(cat "$scratch/head-$run")"
     git --git-dir="$scratch/tree.git" log --reverse \
@@ -728,6 +742,10 @@ for run in A B C; do
             set -- "$session_dir/events.jsonl.gz"
         fi
         while IFS= read -r events; do set -- "$@" "$events"; done <"$scratch/attempt-files"
+        case "$kind:$session" in
+        worker:* | review:* | -:*.r*w*)
+            jq -nc --arg run "$run" --arg session "$session" '{run:$run,session:$session}' >>"$scratch/read-sessions.jsonl" ;;
+        esac
         [ "$#" -gt 0 ] || continue
         start_event_stream "$@"
         jq -Rnc --arg run "$run" --arg session "$session" --arg kind "$kind" '
@@ -748,6 +766,18 @@ for run in A B C; do
                       else . end
                 else . end)
             | .rows[]' <"$scratch/events-stream" >>"$scratch/changes.jsonl"
+        finish_event_stream
+        # What the session read (runner/lib/reads.jq), each search query reduced to its sha256
+        # prefix, which jq cannot compute.
+        start_event_stream "$@"
+        jq -nRc -L "$script_dir/lib" 'include "reads"; queries' \
+            <"$scratch/events-stream" >"$scratch/queries/$session"
+        finish_event_stream
+        hashes="$(hash_queries "$scratch/queries/$session")"
+        start_event_stream "$@"
+        jq -nRc -L "$script_dir/lib" --arg session "$session" --argjson query_hashes "$hashes" \
+            'include "reads"; reads($session; $query_hashes)' <"$scratch/events-stream" |
+            jq -c --arg run "$run" --arg kind "$kind" '. + {run:$run,kind:$kind}' >>"$scratch/reads.jsonl"
         finish_event_stream
         if [ "$kind" != worker ]; then
             [ "$kind" = - ] || continue
@@ -801,6 +831,46 @@ mv "$scratch/reviews.tsv" "$out/reviews.tsv"
 print_block changes.tsv
 print_block commit-log.tsv
 print_block reviews.tsv
+printf 'run\tsession\tkind\tcall\tcommand\targs\tresult\tpointers\tthread\tpaths\n' >"$scratch/reads.tsv"
+jq -r 'def list: if length == 0 then "-" elif length > 50 then .[:50] + ["(+\(length - 50))"] | join(",") else join(",") end;
+    [.run, .session, .kind, (.call|tostring), .command, (.args|list), .result, (.pointers|list), (.thread // "-"), (.paths|list)]
+    | @tsv' "$scratch/reads.jsonl" >>"$scratch/reads.tsv"
+mv "$scratch/reads.tsv" "$out/reads.tsv"
+print_block reads.tsv
+# For each settling pointer of each C3 record and each run, from the full rows: who read the
+# pointer (a resolve answer that listed it), who read its thread as text (a thread resolve that
+# listed no pointer), who showed the record, who found it by search or open, and who reviewed it.
+if [ -f "$scratch/map" ]; then
+    printf 'run\trecord\tpointer\tread_by\tthread_read_by\tshown_by\tfound_by\treviewed_by\n' >"$scratch/c3-reads.tsv"
+    jq -rn --slurpfile reads "$scratch/reads.jsonl" --slurpfile reviews "$scratch/reviews.jsonl" \
+        --rawfile map "$scratch/map" --rawfile settling "$out/settling.tsv" '
+        def list: unique | if length == 0 then "-" else join(",") end;
+        ([$settling | split("\n")[1:][] | select(length > 0) | split("\t") | {key: .[1], value: .[4]}]
+            | from_entries) as $keys
+        | ["A", "B", "C"][] as $run
+        | [$reads[] | select(.run == $run)] as $rows
+        | $map | split("\n")[] | select(length > 0) | split("\t") as [$record, $pointer]
+        | [$run, $record, $pointer,
+           ([$rows[] | select(any(.pointers[]; . == $pointer)) | .session] | list),
+           ([$rows[] | select(.result == "ok" and .thread != null and .thread == $keys[$pointer]
+               and (.pointers | length) == 0) | .session] | list),
+           ([$rows[] | select(.command == "record show" and (.result | IN("ok", "cut")) and any(.args[]; . == $record)) | .session] | list),
+           ([$rows[] | select((.command == "search" or .command == "open") and any(.paths[]; . == $record)) | .session] | list),
+           ([$reviews[] | select(.run == $run and .valid and .record == $record) | .session] | list)]
+        | @tsv' >>"$scratch/c3-reads.tsv"
+    mv "$scratch/c3-reads.tsv" "$out/c3-reads.tsv"
+    print_block c3-reads.tsv
+fi
+# A worker or review session's reads are UNKNOWN when it has no resolve row, or a resolve whose
+# answer omp cut: it may have read the whole answer through omp's artifact, which no row follows.
+jq -nc --slurpfile sessions "$scratch/read-sessions.jsonl" --slurpfile reads "$scratch/reads.jsonl" '
+    $sessions[] | .run as $run | .session as $session
+    | [$reads[] | select(.run == $run and .session == $session and (.command | startswith("resolve")))] as $rows
+    | if ($rows | length) == 0 then {run: $run, session: $session, why: "has no resolve row"}
+      elif any($rows[]; .result == "cut") then {run: $run, session: $session, why: "has a cut resolve answer"}
+      else empty end' | jq -sc 'unique' >"$scratch/reads-unknown.json"
+reads_unknown="$(jq -c '. as $all | reduce ("A", "B", "C") as $run ({}; .[$run] = ([$all[] | select(.run == $run) | .session] | unique))' "$scratch/reads-unknown.json")"
+jq -r '.[] | "thread-trial: reads: \(.session) \(.why); what it read is UNKNOWN"' "$scratch/reads-unknown.json" >&2
 write_summary
 print_block summary.json
 # Complete the record table before publishing it.

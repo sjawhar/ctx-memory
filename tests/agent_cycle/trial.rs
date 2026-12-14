@@ -519,6 +519,11 @@ cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
 jq -nc --argjson cost "$cost" --argjson threads "$threads" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
 session="$run_name.r1w1"
+# A worker whose directory holds no events: its capture could not be sealed into it.
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/eventless-worker" ]; then
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r2w1"
+ jq -nc --argjson threads "$threads" '{session:"trial-B.r2w1",kind:"worker",threads:$threads,done:[],cost:0,started:100,ended:200,turns:0}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r2w1.result.json"
+fi
 if [ -f "$TEST_ROOT/collision" ]; then
  mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
  printf 'existing gzip' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl.gz"
@@ -544,6 +549,7 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
  fi
  reviews=''; [ ! -f "$TEST_ROOT/reviews" ] || reviews=$(cat "$TEST_ROOT/reviews")
  jq -nc --arg text "$reviews" '{type:"message_end",message:{role:"assistant",content:[{type:"text",text:$text}]}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ [ ! -f "$TEST_ROOT/read-events-$CTX_EXECUTION" ] || cat "$TEST_ROOT/read-events-$CTX_EXECUTION" >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/two-attempts" ]; then
   cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.retry.jsonl"
  fi
@@ -2450,6 +2456,220 @@ exec /usr/bin/jq "$@"
                 );
             }
         }
+        Ok(())
+    }
+
+    /// One bash call's start and end events: `command`, answered with `answer`.
+    fn bash_call(id: &str, command: &str, answer: &str) -> String {
+        format!(
+            "{}\n{}\n",
+            json!({"type":"tool_execution_start","toolCallId":id,"toolName":"bash","args":{"command":command}}),
+            json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash","result":{"content":[{"type":"text","text":answer}],"details":{}},"isError":false})
+        )
+    }
+
+    #[test]
+    fn thread_trial_names_who_read_each_settling_pointer() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        let resolved = json!({"version":1,"command":"resolve","data":{"results":[{"input":"echo:C0EXAMPLE01/reply","pointer":"echo:C0EXAMPLE01/reply","text":"Settled source","records":[{"pointer":"echo:C0EXAMPLE01/reply","ts":"2026-11-27T02:00:00.000000000Z"}],"error":null}]}});
+        let events = [
+            bash_call(
+                "read-1",
+                "ctx resolve echo:C0EXAMPLE01/reply --json",
+                &resolved.to_string(),
+            ),
+            bash_call(
+                "read-2",
+                "ctx search 'token-example secret-value'",
+                "decisions/example.md  Record",
+            ),
+            bash_call(
+                "read-3",
+                "ctx record show decisions/example.md --json",
+                "{}",
+            ),
+            // A show that failed showed nothing.
+            format!(
+                "{}\n{}\n",
+                json!({"type":"tool_execution_start","toolCallId":"read-4","toolName":"bash","args":{"command":"ctx record show decisions/other.md --json"}}),
+                json!({"type":"tool_execution_end","toolCallId":"read-4","toolName":"bash","result":{"content":[{"type":"text","text":"{}"}],"details":{"exitCode":2}},"isError":true})
+            ),
+        ]
+        .concat();
+        std::fs::write(rig.root.join("read-events-trial-B"), events)?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+        let rows: Vec<Vec<&str>> = reads.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(
+            rows.first().cloned().unwrap_or_default(),
+            [
+                "run",
+                "record",
+                "pointer",
+                "read_by",
+                "thread_read_by",
+                "shown_by",
+                "found_by",
+                "reviewed_by"
+            ]
+        );
+        let b_example = rows
+            .iter()
+            .find(|r| r.first() == Some(&"B") && r.get(1) == Some(&"decisions/example.md"))
+            .context(reads.clone())?;
+        assert_eq!(
+            b_example.as_slice(),
+            [
+                "B",
+                "decisions/example.md",
+                "echo:C0EXAMPLE01/reply",
+                "trial-B.r1w1",
+                "-",
+                "trial-B.r1w1",
+                "trial-B.r1w1",
+                "trial-B.r1w1"
+            ]
+        );
+        let a_example = rows
+            .iter()
+            .find(|r| r.first() == Some(&"A") && r.get(1) == Some(&"decisions/example.md"))
+            .context(reads.clone())?;
+        assert_eq!(a_example.get(3), Some(&"-"), "{reads}");
+        let b_other = rows
+            .iter()
+            .find(|r| r.first() == Some(&"B") && r.get(1) == Some(&"decisions/other.md"))
+            .context(reads.clone())?;
+        assert_eq!(b_other.get(5), Some(&"-"), "{reads}");
+        let table = std::fs::read_to_string(rig.root.join("out/reads.tsv"))?;
+        assert!(
+            table.contains("\tsearch\tq:sha256:e69d85f980c8 words:2\tok\t"),
+            "{table}"
+        );
+        assert!(!table.contains("token-example"), "{table}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("thread-trial: begin reads.tsv"), "{stdout}");
+        assert!(
+            stdout.contains("thread-trial: begin c3-reads.tsv"),
+            "{stdout}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_marks_a_session_with_no_resolve_row_unknown() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            bash_call(
+                "read-1",
+                "ctx resolve echo:C0EXAMPLE01/reply",
+                "Settled source",
+            ),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let unknown = rig.json("summary.json")?;
+        assert_eq!(
+            unknown.pointer("/reads_unknown"),
+            Some(&json!({"A":["trial-A.r1w1"],"B":[],"C":["trial-C.r1w1"]}))
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "thread-trial: reads: trial-A.r1w1 has no resolve row; what it read is UNKNOWN"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("trial-B.r1w1 has no resolve row"),
+            "{stderr}"
+        );
+        Ok(())
+    }
+
+    /// omp cuts the long answer of a record show; the session saw the record, and may read it
+    /// whole through the artifact omp names, so a `cut` show counts in `shown_by`.
+    #[test]
+    fn thread_trial_counts_a_cut_record_show() -> Result<()> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"tool_execution_start","toolCallId":"show-1","toolName":"bash","args":{"command":"ctx record show decisions/example.md --json"}}),
+                json!({"type":"tool_execution_end","toolCallId":"show-1","toolName":"bash","result":{"content":[{"type":"text","text":"{\"version\":1,\"comm…\n\n\n[Some lines truncated to 768 bytes. Use artifact://0:raw:1-1 to read line 1 whole]"}],"details":{"meta":{"limits":{"columnTruncated":{"maxColumn":768}}}}},"isError":false})
+            ),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+        let row: Vec<&str> = reads
+            .lines()
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .find(|r| r.first() == Some(&"B") && r.get(1) == Some(&"decisions/example.md"))
+            .context(reads.clone())?;
+        assert_eq!(row.get(5), Some(&"trial-B.r1w1"), "{reads}");
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_marks_a_session_whose_resolve_was_cut_unknown() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"tool_execution_start","toolCallId":"cut-1","toolName":"bash","args":{"command":"ctx resolve --thread echo:C0EXAMPLE01/reply --json"}}),
+                json!({"type":"tool_execution_end","toolCallId":"cut-1","toolName":"bash","result":{"content":[{"type":"text","text":"{\"version\":1,\"comm…\n\n\n[Some lines truncated to 768 bytes. Use artifact://0:raw:1-1 to read line 1 whole]"}],"details":{"meta":{"limits":{"columnTruncated":{"maxColumn":768}}}}},"isError":false})
+            ),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown/B"),
+            Some(&json!(["trial-B.r1w1"]))
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("thread-trial: reads: trial-B.r1w1 has a cut resolve answer; what it read is UNKNOWN"),
+            "{stderr}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_trial_marks_a_worker_with_no_events_unknown() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::write(rig.root.join("eventless-worker"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown/B"),
+            Some(&json!(["trial-B.r1w1", "trial-B.r2w1"]))
+        );
         Ok(())
     }
 
