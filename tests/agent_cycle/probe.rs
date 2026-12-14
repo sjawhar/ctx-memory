@@ -2377,7 +2377,8 @@ case "$1" in
 create)
     printf '%s\n' "$$" > "$TEST_ROOT/create.pid"
     sleep "$TEST_CREATE_SECONDS"
-    : > "$state" ;;
+    : > "$state"
+    echo create-done >> "$TEST_ROOT/docker-calls" ;;
 rm) rm -f "$state" ;;
 esac
 exit 0
@@ -2473,5 +2474,86 @@ fn an_interrupt_during_a_slow_create_says_it_waits_and_names_a_container_it_cann
         "{status:?} {stderr}"
     );
     assert!(!left, "a container is left: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn a_second_interrupt_during_a_slow_create_still_waits_for_it() -> Result<()> {
+    use std::io::BufRead as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let rig = Rig::new()?;
+    let bin = rig.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("docker"), SLOW_CREATE_DOCKER)?;
+    let mut child = probe_command(&rig, &bin)?
+        .arg("--skills")
+        .arg(repo().join("skills"))
+        .arg("--out")
+        .arg(rig.root.join("out"))
+        .env("TEST_CREATE_SECONDS", "3")
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().context("probe stdout")?;
+    let (seen, line) = std::sync::mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        let mut told = false;
+        for text in std::io::BufReader::new(stdout).lines() {
+            let Ok(text) = text else { break };
+            if !told && text.starts_with("replay-probe: container ") {
+                told = seen.send(()).is_ok();
+            }
+        }
+    });
+    line.recv_timeout(Duration::from_secs(10))
+        .context("no container line")?;
+    // Two Ctrl-Cs to the terminal's process group: the second lands while the probe waits.
+    let group = format!("-{}", child.id());
+    std::thread::sleep(Duration::from_millis(200));
+    let first = Command::new("kill").args(["-INT", "--", &group]).status()?;
+    std::thread::sleep(Duration::from_millis(800));
+    let second = Command::new("kill").args(["-INT", "--", &group]).status()?;
+    let status = wait_with_limit(&mut child, Duration::from_secs(20))?;
+    let create = rig.root.join("create.pid");
+    let client_left = running(&create);
+    // Let a create the probe did not wait for finish, so the container it makes is seen.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running(&create) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let container_left = rig.root.join("container").exists();
+    if let Ok(pid) = std::fs::read_to_string(&create) {
+        // The create has usually ended by now; then this kill finds no process, which is fine.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", pid.trim())])
+            .stderr(Stdio::null())
+            .status();
+    }
+    drain.join().ok();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        std::io::Read::read_to_string(&mut pipe, &mut stderr)?;
+    }
+    let calls = std::fs::read_to_string(rig.root.join("docker-calls"))?;
+    assert!(first.success() && second.success());
+    assert!(status.is_some(), "the probe did not exit: {stderr}");
+    assert!(
+        stderr.contains("replay-probe: waiting for docker create to finish so container "),
+        "{stderr}"
+    );
+    assert!(
+        !client_left,
+        "the create client outlived the probe\n{calls}\n{stderr}"
+    );
+    let done = calls
+        .find("create-done")
+        .context(format!("the create did not finish\n{calls}"))?;
+    assert!(
+        calls[done..].lines().any(|l| l.starts_with("rm -f ")),
+        "no removal after the create finished\n{calls}"
+    );
+    assert!(!container_left, "a container is left\n{calls}\n{stderr}");
     Ok(())
 }
