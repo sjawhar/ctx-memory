@@ -293,6 +293,14 @@ start_session() {
 	start_dir="$1"
 	start_minutes="$2"
 	start_prompt="$3"
+	# The name goes to ctx as CTX_SESSION, which ctx sends as the session's id only when it is at
+	# most 128 characters (src/session_id.rs). The runner's names fit (run-cycle.sh); one that does
+	# not starts nothing, rather than a session whose requests and commits name no session.
+	start_name="${start_dir##*/}"
+	if [ "${#start_name}" -gt 128 ]; then
+		echo "run-cycle: the session name $start_name is ${#start_name} characters, more than the 128 a session id holds; it was not started" >&2
+		return 1
+	fi
 	mkdir -p "$start_dir"
 	if [ -e "$start_dir.events.json" ]; then
 		seal_session "$start_dir" || return 1

@@ -1373,9 +1373,9 @@ fn the_cycle_takes_its_execution_name_from_ctx_execution_else_cloud_run() -> Res
             }
             Ok((output, named))
         };
-    // The longest name a session id still fits with a later attempt's `.a99` and `-retry`, and one
-    // of every kind of character a name may hold, are taken as they are.
-    let longest = "a".repeat(118);
+    // The longest name whose later attempt's longest session name, `<name>.a99.r99v999`, still
+    // fits a session id, and one of every kind of character a name may hold, are taken as they are.
+    let longest = "a".repeat(116);
     let cases = [
         (Some("cycle-own"), Some("cycle-cloud-run"), "cycle-own"),
         (None, Some("cycle-fallback"), "cycle-fallback"),
@@ -1431,7 +1431,7 @@ fn each_task_attempt_names_its_sessions_apart() -> Result<()> {
     rig.pretend_root()?;
     let calls = rig.record_sessions()?;
     let sessions = rig.data.join("agent-sessions");
-    let longest = "a".repeat(118);
+    let longest = "a".repeat(116);
     let longest_later = format!("{longest}.a99");
     let mut result = Ok(());
     for (name, attempt, expected) in [
@@ -1488,17 +1488,18 @@ fn each_task_attempt_names_its_sessions_apart() -> Result<()> {
 
 /// The execution's name is a directory root makes and gives away on the share, and the session
 /// every request names, so it is one plain name: letters, digits, `_` and `-`, starting with a
-/// letter or digit, short enough that a later attempt's `.a99` and its retry's `-retry` still fit
-/// the 128 characters a session id may hold. The runner keeps `<name>.events.json` and
-/// `<name>.context.json` beside that directory and gives a retry `<name>-retry`, so a name holds
-/// no `.` and does not end in `-retry`: it would be another execution's file or retry. Anything
-/// else is refused before anything is touched, in one line, whatever the name holds.
+/// letter or digit, short enough that a later attempt's longest session name, `.a99.r99v999`
+/// after it, still fits the 128 characters a session id may hold. The runner keeps
+/// `<name>.events.json` and `<name>.context.json` beside that directory and gives a retry
+/// `<name>-retry`, so a name holds no `.` and does not end in `-retry`: it would be another
+/// execution's file or retry. Anything else is refused before anything is touched, in one line,
+/// whatever the name holds.
 #[test]
 fn the_cycle_refuses_an_execution_name_that_is_not_one_plain_name() -> Result<()> {
     let rig = CycleRig::new("execution-name-bad")?;
     rig.pretend_root()?;
     let calls = rig.nothing_pending()?;
-    let long = "a".repeat(119);
+    let long = "a".repeat(117);
     let mut result = Ok(());
     for name in [
         "../escape",

@@ -418,3 +418,222 @@ fn a_review_only_round_with_no_verdict_ends_the_drain() -> Result<()> {
     );
     Ok(())
 }
+
+/// A state with `records` waiting for review, all from one earlier worker whose assignment holds
+/// thread A.
+fn waiting_reviews(h: &Harness, records: &[&str]) -> Result<()> {
+    let reviews: Vec<_> = records
+        .iter()
+        .map(|record| json!({"record":record,"worker":"prior.r1w1","threads":["A"],"attempts":0}))
+        .collect();
+    h.put(
+        "data/agent-sessions/thread-state.json",
+        &json!({"version":1,"handled":{},"failed":{},"notes":[],"review_waiting":[],"reviews":reviews}),
+    )?;
+    h.put(
+        "data/agent-sessions/prior.r1w1.threads.json",
+        &json!({"replay":true,"threads":[{"thread_key":"A","stored_messages":1}]}),
+    )
+}
+
+/// The leading whole number of the line of runner file `file` that begins with `prefix`.
+fn runner_number(file: &str, prefix: &str) -> Result<usize> {
+    let text = crate::fixtures::runner(file)?;
+    let rest = text
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(prefix))
+        .with_context(|| format!("runner/{file} has no line beginning {prefix:?}"))?;
+    rest.chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .with_context(|| format!("runner/{file}: no number after {prefix:?}"))
+}
+
+/// What `ctx` says on standard error when it sends a request as session `name`, to a server that
+/// is not there.
+fn ctx_request_as(name: &str) -> Result<String> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .args(["record", "rm", "--", "decisions/x.md"])
+        .env_remove("CTX_MEMORY")
+        .env("CTX_SERVER", "http://127.0.0.1:9")
+        .env("CTX_SESSION", name)
+        .output()?;
+    Ok(stderr(&out))
+}
+
+/// The longest name the runner gives a session, an execution name of the most characters
+/// `run-cycle.sh` takes, at attempt 99, in round `LAST_ROUND` and review session
+/// `MAX_ROUND_REVIEWS`, is one `ctx` sends as the session's id. One character more is not.
+#[test]
+fn the_longest_session_name_fits_a_session_id() -> Result<()> {
+    let execution = "a".repeat(runner_number("run-cycle.sh", "[ \"${#execution}\" -le ")?);
+    let last_round = runner_number("lib/threads.sh", "LAST_ROUND=")?;
+    let last_review = runner_number("lib/threads.sh", "MAX_ROUND_REVIEWS=")?;
+    let longest = format!("{execution}.a99.r{last_round}v{last_review}");
+    assert_eq!(
+        crate::fixtures::contract_value(&format!(
+            "{} | session_name({})",
+            json!(longest),
+            json!(execution)
+        ))?,
+        "true"
+    );
+    let sent = ctx_request_as(&longest)?;
+    ensure!(
+        !sent.contains("is not sent to the server as this session's id"),
+        "{} characters: {sent}",
+        longest.len()
+    );
+    let unsent = ctx_request_as(&format!("{longest}0"))?;
+    ensure!(
+        unsent.contains("CTX_SESSION is not sent to the server as this session's id"),
+        "the control, one character longer, was sent as the session's id: {unsent}"
+    );
+    Ok(())
+}
+
+/// A round starts review sessions up to `MAX_ROUND_REVIEWS`, so that each one's name fits a
+/// session id; the records past them wait for a later round with no attempt counted, and the log
+/// says so.
+#[test]
+fn reviews_past_a_rounds_last_session_number_wait() -> Result<()> {
+    let h = Harness::new("review-session-number-limit")?;
+    h.put("pending", &answer(&[], &[]))?;
+    waiting_reviews(&h, &["decisions/a.md", "decisions/b.md", "decisions/c.md"])?;
+    let out = h.run("MAX_ROUND_REVIEWS=2; REVIEW_RECORDS_PER_SESSION=1; run_thread_round 1")?;
+    ensure!(out.status.success(), "{}", stderr(&out));
+    let calls = h.calls();
+    assert!(calls.contains("start trial-test.r1v1"), "{calls}");
+    assert!(calls.contains("start trial-test.r1v2"), "{calls}");
+    assert!(!calls.contains("start trial-test.r1v3"), "{calls}");
+    assert!(
+        stderr(&out).contains(
+            "round 1: 1 review session(s) past v2 would not fit a session id; their records wait for a later round"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        field(&h.get("data/agent-sessions/thread-state.json")?, "/reviews")?,
+        &json!([{"record":"decisions/c.md","worker":"prior.r1w1","threads":["A"],"attempts":0}])
+    );
+    Ok(())
+}
+
+/// A run starts no round after `LAST_ROUND`, so that each session's name fits a session id,
+/// though reviews still wait: they are for the next run.
+#[test]
+fn a_run_starts_no_round_after_its_last() -> Result<()> {
+    let h = Harness::new("review-last-round")?;
+    waiting_reviews(&h, &["decisions/a.md", "decisions/b.md"])?;
+    let out = h.run(
+        "LAST_ROUND=1; MAX_ROUND_REVIEWS=1; REVIEW_RECORDS_PER_SESSION=1; replay_mode=true; run_threads",
+    )?;
+    ensure!(out.status.success(), "{}", stderr(&out));
+    let calls = h.calls();
+    assert!(calls.contains("start trial-test.r1v1"), "{calls}");
+    assert!(!calls.contains("start trial-test.r2"), "{calls}");
+    let log = stderr(&out);
+    assert!(
+        log.contains("round 1 is the last a run's session names leave room for; no new round"),
+        "{log}"
+    );
+    assert!(
+        log.contains("1 review(s) still waiting at the end of the run"),
+        "{log}"
+    );
+    Ok(())
+}
+
+/// What starting a session named `name` with `start_session` (the runner's function, or `function`
+/// in its place) leaves: the start's output, whether the session's program ran, and what `ctx`
+/// said on standard error when that program sent a request as the session.
+fn start_session_named(
+    root: &std::path::Path,
+    function: &str,
+    name: &str,
+) -> Result<(std::process::Output, bool, String)> {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(root.join("agent-sessions"))?;
+    // The session's program in setpriv's place: it notes that it ran and sends one request as
+    // the session, to a server that is not there.
+    crate::fixtures::write_executable(
+        &bin.join("setpriv"),
+        "#!/bin/sh\n: > \"$STUB_ROOT/ran\"\n\
+         env -u CTX_MEMORY CTX_SERVER=http://127.0.0.1:9 \"$TEST_CTX_BIN\" record rm -- decisions/x.md 2> \"$STUB_ROOT/ctx-stderr\" || :\n",
+    )?;
+    let script = format!(
+        "{function}\n{}\n{}\nsummarize_events() {{ cat >/dev/null; }}\nterminate_sessions() {{ :; }}\nseal_opened_sessions() {{ :; }}\nseal_session() {{ :; }}\n\
+         AGENT_USER=$(id -un)\nagent_group=$(id -g)\nrunner_root=/nonexistent\nCTX_MODEL=example/model\n\
+         start_session \"$STUB_ROOT/agent-sessions/$1\" 1 prompt && wait_sessions\n",
+        crate::fixtures::script_function("wait_session_process")?,
+        crate::fixtures::script_function("wait_sessions")?,
+    );
+    let out = std::process::Command::new("sh")
+        .args(["-eu", "-c"])
+        .arg(&script)
+        .args(["sh", name])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("STUB_ROOT", root)
+        .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"))
+        .output()?;
+    let ran = root.join("ran").exists();
+    let said = std::fs::read_to_string(root.join("ctx-stderr")).unwrap_or_default();
+    Ok((out, ran, said))
+}
+
+/// `start_session` starts nothing for a name longer than the 128 characters a session id holds,
+/// and says so: ctx would send that session's requests and commits under no session id. The
+/// control starts the same name with the refusal taken out, and its request goes with no id.
+#[test]
+fn a_session_name_longer_than_a_session_id_starts_nothing() -> Result<()> {
+    let function = crate::fixtures::script_function("start_session")?;
+    let refusal = "\tif [ \"${#start_name}\" -gt 128 ]; then\n\t\techo \"run-cycle: the session name $start_name is ${#start_name} characters, more than the 128 a session id holds; it was not started\" >&2\n\t\treturn 1\n\tfi\n";
+    ensure!(
+        function.contains(refusal),
+        "start_session no longer holds the refusal this test takes out: {function}"
+    );
+    let name = "a".repeat(129);
+    let refused_root = crate::fixtures::scratch("session-name-refused")?;
+    let refused = start_session_named(&refused_root, &function, &name);
+    let started_root = crate::fixtures::scratch("session-name-control")?;
+    let started = start_session_named(&started_root, &function.replace(refusal, ""), &name);
+    let refused_dir = refused_root.join("agent-sessions").join(&name).exists();
+    crate::fixtures::remove_scratch(&refused_root)?;
+    crate::fixtures::remove_scratch(&started_root)?;
+    let (out, ran, _) = refused?;
+    ensure!(
+        !out.status.success() && !ran && !refused_dir,
+        "a 129-character name started a session (exit {}, ran {ran}, directory {refused_dir}): {}",
+        out.status,
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains(&format!(
+            "the session name {name} is 129 characters, more than the 128 a session id holds; it was not started"
+        )),
+        "{}",
+        stderr(&out)
+    );
+    let (out, ran, said) = started?;
+    ensure!(
+        out.status.success() && ran,
+        "the control did not start its session (exit {}): {}",
+        out.status,
+        stderr(&out)
+    );
+    ensure!(
+        said.contains("CTX_SESSION is not sent to the server as this session's id"),
+        "the control's session sent its request with an id: {said}"
+    );
+    Ok(())
+}

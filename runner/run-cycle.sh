@@ -96,7 +96,7 @@
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
 #                        as CTX_SESSION, every commit the session makes and every request this
 #                        execution sends the server: letters, digits, '_' and '-', starting with a
-#                        letter or digit, not ending in -retry, at most 118 characters. Unset or
+#                        letter or digit, not ending in -retry, at most 116 characters. Unset or
 #                        empty, the name is CLOUD_RUN_EXECUTION, which Cloud Run gives each
 #                        execution
 #   CLOUD_RUN_TASK_ATTEMPT
@@ -148,15 +148,16 @@ esac
 # (a cycle's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker),
 # run_name.r<R>v<K> (a review), run_name.r<R>x[r] (a cross-thread step), run_name.r<R>g (a cite gate) and
 # run_name.c<K>[r|a|b] (a maintenance pass's chunk, its fresh session and its two halves), the
-# names contract.jq's session_name takes; the longest,
-# "<name>.a99-retry", fits the 128 characters a session id may hold.
+# names contract.jq's session_name takes. A run has at most 99 rounds and a round at most 999
+# review sessions (threads.sh's LAST_ROUND and MAX_ROUND_REVIEWS), so the longest,
+# "<name>.a99.r99v999", fits the 128 characters a session id may hold.
 task_attempt="${CLOUD_RUN_TASK_ATTEMPT:-0}"
 case "$task_attempt" in
 [0-9] | [1-9][0-9]) ;;
 *) refuse "CLOUD_RUN_TASK_ATTEMPT must be a whole number from 0 to 99, written without a leading zero: '$(printf %s "$task_attempt" | tr -c '0-9' '?')'" ;;
 esac
-[ "${#execution}" -le 118 ] ||
-	refuse "CTX_EXECUTION (on Cloud Run, CLOUD_RUN_EXECUTION) must be at most 118 characters, so a later attempt's retry's name fits a session id: '$execution'"
+[ "${#execution}" -le 116 ] ||
+	refuse "CTX_EXECUTION (on Cloud Run, CLOUD_RUN_EXECUTION) must be at most 116 characters, so a later attempt's longest session name fits a session id: '$execution'"
 run_name="$execution"
 [ "$task_attempt" -eq 0 ] || run_name="$execution.a$task_attempt"
 # The window cap is optional, and a positive whole number when it is set: 0, and any leading-zero

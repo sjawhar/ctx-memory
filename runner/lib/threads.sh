@@ -12,8 +12,12 @@
 # and run_name.r<R>g.
 
 # A thread run's limits, in minutes unless named otherwise: the whole run, a worker session at
-# most, the time kept back for the cross-thread step, the least a new round's workers need, the
-# rounds a run holds at most, and the new messages a shared worker session is handed at most.
+# most, the time kept back for the cross-thread step, a review session at most, the time the
+# workers keep back for review, the least a review session starts with, the records of one review
+# session at most, the least a new round's workers need, the worker rounds a run holds at most, and
+# the new messages a shared worker session is handed at most. LAST_ROUND and MAX_ROUND_REVIEWS
+# bound the round and review numbers in a session's name, run_name.r<R>v<K>, so that the longest
+# name fits a session id (run-cycle.sh).
 RUN_MINUTES=50
 WORKER_MINUTES=25
 CROSS_MINUTES=15
@@ -25,6 +29,9 @@ MIN_REVIEW_MINUTES=5
 REVIEW_RECORDS_PER_SESSION=8
 MIN_WORKER_MINUTES=10
 MAX_ROUNDS=9
+LAST_ROUND=99
+# shellcheck disable=SC2034
+MAX_ROUND_REVIEWS=999
 MESSAGES_PER_SESSION=150
 
 assign_threads() {
@@ -850,6 +857,10 @@ run_threads() {
 	drain_ended=
 	while :; do
 		[ -z "${run_terminated-}" ] || { report_waiting_reviews; return 1; }
+		if [ "$round" -gt "$LAST_ROUND" ]; then
+			echo "run-cycle: round $LAST_ROUND is the last a run's session names leave room for; no new round" >&2
+			break
+		fi
 		left=$((RUN_MINUTES*60-($(date +%s)-run_started)))
 		worker_minutes=$((left/60-CROSS_MINUTES-REVIEW_RESERVE_MINUTES))
 		[ "$worker_minutes" -le "$WORKER_MINUTES" ] || worker_minutes="$WORKER_MINUTES"

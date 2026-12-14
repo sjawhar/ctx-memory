@@ -299,6 +299,13 @@ review_phase() {
 			if $i==null then .+=[[$item]] else .[$i]+=[$item] end)')" || return 1
 	review_demand="$(printf '%s' "$thread_state" | jq '.reviews|length')"
 	review_demand_sessions="$(printf '%s' "$review_chunks" | jq length)"
+	# A review session's name holds its number in the round, v<K>, and K stops at MAX_ROUND_REVIEWS
+	# so that the name fits a session id (run-cycle.sh): the records past it wait for a later round.
+	review_session_limit="$review_demand_sessions"
+	if [ "$review_demand_sessions" -gt "$MAX_ROUND_REVIEWS" ]; then
+		review_session_limit="$MAX_ROUND_REVIEWS"
+		echo "run-cycle: round $round: $((review_demand_sessions-MAX_ROUND_REVIEWS)) review session(s) past v$MAX_ROUND_REVIEWS would not fit a session id; their records wait for a later round" >&2
+	fi
 	review_waves=0
 	review_sessions=0
 	review_reviewed=0
@@ -314,7 +321,7 @@ review_phase() {
 	review_chunk_index=0
 	review_index=1
 	while [ -z "${review_blocked-}" ] && [ "$review_out_of_time" = false ] &&
-		[ "$review_chunk_index" -lt "$review_demand_sessions" ]; do
+		[ "$review_chunk_index" -lt "$review_session_limit" ]; do
 		review_minutes="$(review_minutes_left)"
 		[ "$review_minutes" -ge "$MIN_REVIEW_MINUTES" ] || break
 		if [ "$review_isolation" = not-checked ]; then
@@ -327,7 +334,7 @@ review_phase() {
 		review_wave_dirs=
 		review_wave_count=0
 		review_wave_failed='[]'
-		while [ "$review_chunk_index" -lt "$review_demand_sessions" ] && [ "$review_wave_count" -lt "$CTX_REVIEW_WORKERS" ]; do
+		while [ "$review_chunk_index" -lt "$review_session_limit" ] && [ "$review_wave_count" -lt "$CTX_REVIEW_WORKERS" ]; do
 			review_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}v$review_index"
 			review_index=$((review_index+1))
 			review_map="$(printf '%s' "$review_chunks" | jq -c --argjson i "$review_chunk_index" \
