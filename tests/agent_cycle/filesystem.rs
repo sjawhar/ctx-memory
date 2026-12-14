@@ -257,6 +257,7 @@ impl CycleRig {
         write_executable(
             &self.bin.join("setpriv"),
             "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\n\
+             if [ \"$1\" = env ]; then shift; while [ \"${1#*=}\" != \"$1\" ]; do shift; done; fi\n\
              case \"$1\" in\n\
              /usr/bin/test) if [ \"$2\" = -w ]; then case \"$3\" in */agent-sessions/ctx-agent-test-1) exit 0 ;; *) exit 1 ;; esac; fi ;;\n\
              find) exit 0 ;;\n\
@@ -3567,6 +3568,57 @@ fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_writ
         "3s and 1s children ended {difference}s apart: {first}, {second}"
     );
     remove_scratch(&root)
+}
+
+/// A thread-mode cycle with no pending window and no review waiting has nothing to do, and ends
+/// as a windows-mode one does, before any session or check. With a review waiting it goes on, to
+/// drain it.
+#[test]
+fn an_idle_thread_mode_cycle_ends_unless_a_review_waits() -> Result<()> {
+    for waiting in [false, true] {
+        let rig = CycleRig::new("idle-thread-cycle")?;
+        rig.pretend_root()?;
+        let ctx = "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[]}}'\n";
+        if waiting {
+            let sessions = rig.data.join("agent-sessions");
+            std::fs::create_dir_all(&sessions)?;
+            std::fs::write(
+                sessions.join("thread-state.json"),
+                serde_json::json!({
+                    "version":1, "handled":{}, "failed":{}, "notes":[], "review_waiting":[],
+                    "reviews":[{"record":"decisions/x.md","worker":"earlier.r1w1","threads":["A"],"attempts":0}]
+                })
+                .to_string(),
+            )?;
+        }
+        let out = rig
+            .stand_ins_command(
+                ctx,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                    rig.omp_log.display()
+                ),
+                &[("CTX_INGEST_MODE", "threads")],
+            )?
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let idle = stdout.contains("run-cycle: no pending windows; nothing to ingest");
+        let started = rig.omp_started();
+        rig.remove()?;
+        if waiting {
+            ensure!(
+                !idle,
+                "a waiting review did not keep the cycle going: {stdout}"
+            );
+        } else {
+            ensure!(
+                out.status.success() && idle && !started,
+                "an idle thread-mode cycle did not end at once (started {started}): {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

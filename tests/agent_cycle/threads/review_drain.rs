@@ -47,8 +47,8 @@ replay_mode=true; run_threads
     Ok(())
 }
 
-/// A failed isolation check stops reviews for the run, never the workers: a thread still waiting
-/// after round 1 gets its round-2 worker.
+/// A failed isolation check stops that round's reviews only: the thread still waiting after round
+/// 1 gets its round-2 worker, and round 2 checks again and, its check passing, starts its review.
 #[test]
 fn an_isolation_failure_leaves_later_worker_rounds_running() -> Result<()> {
     let h = Harness::new("review-isolation-workers")?;
@@ -64,8 +64,17 @@ fn an_isolation_failure_leaves_later_worker_rounds_running() -> Result<()> {
         "reviews":[{"record":"decisions/y.md","worker":"prior.r1w1","threads":["B"],"attempts":0}],
         "review_waiting":[]
     }))?;
+    h.put(
+        "data/agent-sessions/prior.r1w1.threads.json",
+        &json!({"replay":true,"threads":[{"thread_key":"B","stored_messages":1}]}),
+    )?;
     let out = h.run(
-        "review_isolation_check() { echo 'test isolation failure' >&2; return 1; }; replay_mode=true; run_threads || :",
+        r#"review_isolation_check() {
+    n=$(cat "$TEST_ROOT/checks" 2>/dev/null || echo 0)
+    echo $((n+1)) > "$TEST_ROOT/checks"
+    [ "$n" -ge 1 ] || { echo 'test isolation failure' >&2; return 1; }
+}
+replay_mode=true; run_threads || :"#,
     )?;
     ensure!(
         out.status.success(),
@@ -75,7 +84,8 @@ fn an_isolation_failure_leaves_later_worker_rounds_running() -> Result<()> {
     let calls = h.calls();
     assert!(calls.contains("start trial-test.r2w1"), "{calls}");
     assert!(!calls.contains("start trial-test.r1v1"), "{calls}");
-    assert!(!calls.contains("start trial-test.r2v1"), "{calls}");
+    assert!(calls.contains("start trial-test.r2v1"), "{calls}");
+    assert_eq!(std::fs::read_to_string(h.root.join("checks"))?.trim(), "2");
     Ok(())
 }
 
@@ -174,6 +184,186 @@ fn a_live_chunks_records_file_stays_readable() -> Result<()> {
             .mode()
             & 0o777,
         0o644
+    );
+    Ok(())
+}
+
+/// The lock closes only what can hold a transcript or a verdict: a session's directory and its
+/// capture, result, round, notes and review map. Inputs that hold none stay as they are, whether
+/// their session ended or not: a maintenance chunk's records and context (its retry and halves
+/// read them again after it ends), a worker's assignment, a review's inputs. A cross step's round
+/// file stays open while the retry that reads it runs. Each verdict file of an ended session is
+/// the control, which the same call locks.
+#[test]
+fn the_lock_closes_only_what_can_hold_a_verdict() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new("review-lock-scope")?;
+    let sessions = h.root.join("data/agent-sessions");
+    for dir in [
+        "pass.c1",
+        "pass.c1r",
+        "pass.c1a",
+        "pass.c3",
+        "trial-old.r1x",
+        "trial-old.r1xr",
+        "trial-old.r1w1",
+        "trial-old.r1v1.inputs",
+    ] {
+        std::fs::create_dir(sessions.join(dir))?;
+        std::fs::set_permissions(sessions.join(dir), std::fs::Permissions::from_mode(0o755))?;
+    }
+    for ended in [
+        "pass.c1.ended",
+        "pass.c3.ended",
+        "trial-old.r1x.ended",
+        "trial-old.r1w1.ended",
+    ] {
+        std::fs::write(sessions.join(ended), "100\n")?;
+    }
+    let kept = [
+        "pass.c1.records.json",
+        "pass.c1.context.json",
+        "pass.c2.records.json",
+        "pass.c2.context.json",
+        "pass.c3.records.json",
+        "pass.c3.context.json",
+        "trial-old.r1w1.threads.json",
+        "trial-old.r1x.round.json",
+    ];
+    let locked = [
+        "trial-old.r1w1.events.json",
+        "trial-old.r1w1.result.json",
+        "trial-old.r1v1.review.json",
+        "trial-old.r1w1.notes.json",
+        "pass.c3.events.json",
+    ];
+    for name in kept.iter().chain(locked.iter()) {
+        std::fs::write(sessions.join(name), "{}\n")?;
+        std::fs::set_permissions(sessions.join(name), std::fs::Permissions::from_mode(0o644))?;
+    }
+    let out = h.run(
+        r#"session_is_live() { case "${1##*/}" in pass.c1r | pass.c1a | trial-old.r1xr) return 0 ;; esac; return 1; }
+lock_readable_sessions"#,
+    )?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = |name: &str| -> Result<u32> {
+        Ok(std::fs::metadata(sessions.join(name))?.permissions().mode() & 0o777)
+    };
+    for name in kept {
+        assert_eq!(mode(name)?, 0o644, "{name}");
+    }
+    assert_eq!(mode("trial-old.r1v1.inputs")?, 0o755);
+    for name in locked {
+        assert_eq!(mode(name)?, 0o600, "{name}");
+    }
+    for dir in ["trial-old.r1w1", "pass.c3"] {
+        assert_eq!(mode(dir)?, 0o700, "{dir}");
+    }
+    for live in ["pass.c1r", "pass.c1a", "trial-old.r1xr"] {
+        assert_eq!(mode(live)?, 0o755, "{live}");
+    }
+    Ok(())
+}
+
+/// A run whose lock of earlier sessions fails still says how many reviews it leaves waiting.
+#[test]
+fn a_run_whose_lock_fails_still_logs_the_reviews_left() -> Result<()> {
+    let h = Harness::new("review-lock-fails-waiting")?;
+    h.put("pending", &answer(&[], &[]))?;
+    h.put(
+        "data/agent-sessions/thread-state.json",
+        &json!({
+            "version":1,"handled":{},"failed":{},"notes":[],"review_waiting":[],
+            "reviews":[{"record":"decisions/x.md","worker":"prior.r1w1","threads":["A"],"attempts":0}]
+        }),
+    )?;
+    let out =
+        h.run("lock_readable_sessions() { return 1; }; replay_mode=true; run_threads || :")?;
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("1 review(s) still waiting at the end of the run"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// A scan that `find` ends abnormally, with no error line (killed by a signal), has not read what
+/// it was to read: no review starts.
+#[test]
+fn a_scan_that_find_ends_abnormally_stops_the_review() -> Result<()> {
+    let h = Harness::new("review-scan-killed")?;
+    let mut assigned = thread("A", 1, &["w1"]);
+    assigned
+        .as_object_mut()
+        .context("thread object")?
+        .insert("records".into(), json!(["decisions/x.md"]));
+    h.put("pending", &answer(&[("w1", None)], &[assigned]))?;
+    let out = h.run(
+        r#"as_agent_user() {
+    case "$*" in
+    '/usr/bin/test -w'*) return 1 ;;
+    '/usr/bin/test '*) return 0 ;;
+    *find*) return 137 ;;
+    *) "$@" ;;
+    esac
+}
+run_thread_round 1"#,
+    )?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !h.calls().contains("start trial-test.r1v1"),
+        "{}",
+        h.calls()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot scan"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// find quotes a path it refuses in its locale's quotes: under a UTF-8 locale, ‘…’. The scan reads
+/// find's refusals in the C locale, so a refusal passes whatever the locale is.
+#[test]
+fn finds_refusals_pass_the_scan_in_any_locale() -> Result<()> {
+    let h = Harness::new("review-scan-locale")?;
+    let mut assigned = thread("A", 1, &["w1"]);
+    assigned
+        .as_object_mut()
+        .context("thread object")?
+        .insert("records".into(), json!(["decisions/x.md"]));
+    h.put("pending", &answer(&[("w1", None)], &[assigned]))?;
+    let out = h.run(
+        r#"as_agent_user() {
+    case "$*" in
+    '/usr/bin/test -w'*) return 1 ;;
+    '/usr/bin/test '*) return 0 ;;
+    'env LC_ALL=C find '*) printf "find: '%s/closed': Permission denied\n" "$4" >&2; return 1 ;;
+    *find*) printf "find: ‘%s/closed’: Permission denied\n" "$2" >&2; return 1 ;;
+    *) "$@" ;;
+    esac
+}
+run_thread_round 1"#,
+    )?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        h.calls().contains("start trial-test.r1v1"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
     Ok(())
 }
@@ -472,5 +662,111 @@ review_isolation_check
         stderr.contains("left.jsonl holds a worker's record-review line"),
         "{stderr}"
     );
+    Ok(())
+}
+
+/// What only looks closed to the review user stops the scan: a directory or a file of its own
+/// that it shut (it can open it again, being its owner), and a directory named like a review's
+/// inputs that is not one, nested inside a session's directory. The control is a directory of
+/// root's that the review user can neither list nor enter, which the same scan passes.
+#[test]
+#[ignore = "creates ctx-agent; run only as root on a throwaway machine"]
+fn paths_that_only_look_closed_to_a_review_stop_the_scan_as_root() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let _user = crate::filesystem::AgentUser::make()?;
+    let id = |flag: &str| -> Result<u32> {
+        let out = Command::new("id").args([flag, "ctx-agent"]).output()?;
+        Ok(String::from_utf8(out.stdout)?.trim().parse()?)
+    };
+    let (uid, gid) = (id("-u")?, id("-g")?);
+    let real_as_agent = crate::fixtures::script_function("as_agent_user")?;
+    let body = format!(
+        r#"
+{real_as_agent}
+getent() {{ command getent "$@"; }}
+agent_group=$(id -g ctx-agent)
+round=1
+review_isolation_check
+"#
+    );
+    let verdict = "record-review {\"verdict\":\"unchanged\"}\n";
+    for (case, stops) in [
+        ("own-dir", true),
+        ("own-file", true),
+        ("nested-inputs", true),
+        ("root-dir", false),
+    ] {
+        let h = Harness::new(&format!("review-scan-looks-closed-{case}"))?;
+        let mode = |path: &std::path::Path, bits: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits))
+        };
+        let home = h.root.join("agent-home");
+        let tmp = h.root.join("tmp");
+        let sessions = h.root.join("data/agent-sessions");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&tmp)?;
+        std::fs::create_dir_all(&sessions)?;
+        for dir in [
+            h.root.clone(),
+            home.clone(),
+            tmp.clone(),
+            h.root.join("data"),
+            sessions.clone(),
+        ] {
+            mode(&dir, 0o755)?;
+        }
+        let planted = match case {
+            "own-dir" => {
+                let dir = tmp.join("shut");
+                std::fs::create_dir(&dir)?;
+                std::fs::write(dir.join("verdicts.txt"), verdict)?;
+                std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+                std::os::unix::fs::chown(dir.join("verdicts.txt"), Some(uid), Some(gid))?;
+                mode(&dir, 0o000)?;
+                dir
+            }
+            "own-file" => {
+                let file = tmp.join("verdicts.txt");
+                std::fs::write(&file, verdict)?;
+                std::os::unix::fs::chown(&file, Some(uid), Some(gid))?;
+                mode(&file, 0o000)?;
+                file
+            }
+            "nested-inputs" => {
+                let dir = sessions.join("pass.c1/scratch.inputs");
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("v.jsonl"), verdict)?;
+                for path in [sessions.join("pass.c1"), dir.clone()] {
+                    mode(&path, 0o755)?;
+                }
+                mode(&dir.join("v.jsonl"), 0o644)?;
+                dir.join("v.jsonl")
+            }
+            _ => {
+                let dir = tmp.join("closed");
+                std::fs::create_dir(&dir)?;
+                std::fs::write(dir.join("verdicts.txt"), verdict)?;
+                mode(&dir, 0o700)?;
+                dir
+            }
+        };
+        ensure!(Command::new("usermod")
+            .arg("-d")
+            .arg(&home)
+            .arg("ctx-agent")
+            .status()?
+            .success());
+        let out = h.run(&body)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(!out.status.success(), stops, "{case}: {stderr}");
+        if stops {
+            assert!(
+                stderr.contains(&planted.display().to_string())
+                    && stderr.contains("no review this round"),
+                "{case}: {stderr}"
+            );
+        }
+    }
     Ok(())
 }

@@ -260,3 +260,161 @@ fn a_retried_cross_step_locks_both_cross_sessions() -> Result<()> {
     }
     Ok(())
 }
+
+/// An overloaded API, like a rate limit, ends the run's reviews: retrying them at once would meet
+/// the same failure, so no review session starts in a later round, and the records wait.
+#[test]
+fn an_overloaded_review_ends_the_runs_review_rounds() -> Result<()> {
+    let h = Harness::new("review-overloaded-ends")?;
+    let paths: Vec<String> = (0..25).map(|n| format!("decisions/{n:02}.md")).collect();
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    review_assignment(&h, &refs)?;
+    h.put(
+        "answers",
+        &json!([{}, {}, {"stop":"error","errorStatus":529,"text":""}]),
+    )?;
+    let out = h.run("replay_mode=true; CTX_REVIEW_WORKERS=2; run_threads")?;
+    ensure!(out.status.success(), "{}", stderr(&out));
+    let calls = h.calls();
+    assert!(calls.contains("start trial-test.r1v2"), "{calls}");
+    assert!(!calls.contains("start trial-test.r2v"), "{calls}");
+    assert!(
+        stderr(&out).contains("(errorClass overloaded); no further review starts in this run"),
+        "{}",
+        stderr(&out)
+    );
+    Ok(())
+}
+
+/// A gate that fails after a cross step that finished is named as the gate, and no line says the
+/// cross step did not finish or that the gate was skipped.
+#[test]
+fn a_cite_gate_that_fails_after_a_finished_cross_step_says_so() -> Result<()> {
+    let h = Harness::new("review-gate-after-cross")?;
+    review_assignment(&h, &["decisions/x.md"])?;
+    let changed = json!({"record":"decisions/x.md","verdict":"changed","reason":"settled","evidence":["echo:C0EXAMPLE01/1"]});
+    h.put(
+        "answers",
+        &json!([
+            {"notes":[{"thread":"A","record":"decisions/other.md","pointer":"echo:C0EXAMPLE01/1","change":"update"}]},
+            {"text":format!("review-verdict {changed}")},
+            {},
+            {"moves_marker":true}
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    assert!(!out.status.success(), "{}", stderr(&out));
+    let calls = h.calls();
+    assert!(
+        calls.contains("start trial-test.r1x") && calls.contains("start trial-test.r1g"),
+        "{calls}"
+    );
+    assert!(
+        stderr(&out).contains("the cite gate of round 1 did not finish"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("the cross-thread step of round 1 did not finish"));
+    assert!(!stderr(&out).contains("cite gate skipped"));
+    Ok(())
+}
+
+/// A closed path may be a file: it is closed when the review user cannot read it, whatever the
+/// directory above it lets that user list.
+#[test]
+fn a_closed_path_that_is_a_file_is_closed_unless_the_review_user_can_read_it() -> Result<()> {
+    for (file_mode, reviewed) in [(0o600, true), (0o644, false)] {
+        let h = Harness::new("review-closed-file")?;
+        review_assignment(&h, &["decisions/x.md"])?;
+        let closed = h.root.join("archive.tar");
+        std::fs::write(&closed, "archive\n")?;
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(file_mode))?;
+        let out =
+            h.run("CTX_REVIEW_CLOSED_PATHS=\"$TEST_ROOT/archive.tar\"; run_thread_round 1")?;
+        ensure!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            h.calls().contains("start trial-test.r1v1"),
+            reviewed,
+            "{file_mode:o}: {}",
+            stderr(&out)
+        );
+    }
+    Ok(())
+}
+
+/// A ledger line says what a worker made of a message, the record it found it in among them: a
+/// verdict, which no session may read. The runner, as root, is the ledger's only reader, so each
+/// file is written closed.
+#[test]
+fn the_disposition_ledger_is_written_closed_to_the_session_user() -> Result<()> {
+    let h = Harness::new("review-ledger-closed")?;
+    review_assignment(&h, &["decisions/x.md"])?;
+    let out = h.run("run_thread_round 1")?;
+    ensure!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(mode(&h, "data/dispositions/w1.jsonl")?, 0o600);
+    Ok(())
+}
+
+/// The run a failing gateway gives: a worker, then every review answered 529 (overloaded). One
+/// review session starts, then no other in the run, and the record waits for the next run.
+#[test]
+fn an_api_that_stays_overloaded_gets_one_review_session_a_run() -> Result<()> {
+    let h = Harness::new("review-overloaded-run")?;
+    review_assignment(&h, &["decisions/x.md"])?;
+    let mut answers = vec![json!({})];
+    answers.extend((0..12).map(|_| json!({"stop":"error","errorStatus":529,"text":""})));
+    h.put("answers", &json!(answers))?;
+    let out = h.run("replay_mode=true; run_threads")?;
+    ensure!(out.status.success(), "{}", stderr(&out));
+    let calls = h.calls();
+    let reviews = calls
+        .lines()
+        .filter(|line| line.starts_with("start trial-test.r") && line.contains('v'))
+        .count();
+    assert_eq!(reviews, 1, "{calls}");
+    assert!(
+        stderr(&out).contains("1 review(s) still waiting at the end of the run"),
+        "{}",
+        stderr(&out)
+    );
+    Ok(())
+}
+
+/// A review-only round whose sessions gave no verdict ends the drain: no further round runs only
+/// to review, and the record waits for the next run with its attempt counted.
+#[test]
+fn a_review_only_round_with_no_verdict_ends_the_drain() -> Result<()> {
+    let h = Harness::new("review-drain-no-verdict")?;
+    h.put("pending", &answer(&[], &[]))?;
+    h.put(
+        "data/agent-sessions/thread-state.json",
+        &json!({
+            "version":1,"handled":{},"failed":{},"notes":[],"review_waiting":[],
+            "reviews":[{"record":"decisions/x.md","worker":"prior.r1w1","threads":["A"],"attempts":0}]
+        }),
+    )?;
+    h.put(
+        "data/agent-sessions/prior.r1w1.threads.json",
+        &json!({"replay":true,"threads":[{"thread_key":"A","stored_messages":1}]}),
+    )?;
+    h.put("answers", &json!([{"text":"no verdict"}]))?;
+    let out = h.run("replay_mode=true; run_threads")?;
+    ensure!(out.status.success(), "{}", stderr(&out));
+    let calls = h.calls();
+    assert!(calls.contains("start trial-test.r1v1"), "{calls}");
+    assert!(!calls.contains("start trial-test.r2v1"), "{calls}");
+    assert!(
+        stderr(&out)
+            .contains("the review-only round got no verdict; no further review-only round starts"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/thread-state.json")?,
+            "/reviews/0/attempts"
+        )?,
+        &json!(1)
+    );
+    Ok(())
+}

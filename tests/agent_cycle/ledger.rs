@@ -678,6 +678,46 @@ fn a_ledger_directory_the_session_could_write_starts_no_session() -> Result<()> 
     Ok(())
 }
 
+/// A ledger line names the record a worker found a message in, a verdict no session may read, and
+/// the runner, as root, is the ledger's only reader. So its directory is root's 0700, one that an
+/// earlier release made 0755 too.
+#[test]
+fn the_ledger_directory_is_closed_to_the_session_user() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = CycleRig::new("ledger-dir-closed")?;
+    rig.pretend_root()?;
+    let ledger = rig.data.join("dispositions");
+    std::fs::create_dir_all(&ledger)?;
+    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o755))?;
+    write_executable(
+        &rig.bin.join("setpriv"),
+        "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\n\
+         case \"$1\" in\n\
+         /usr/bin/test) if [ \"$2\" = -w ]; then case \"$3\" in \
+         */agent-sessions/ctx-agent-test-1) exit 0 ;; *) exit 1 ;; esac; fi ;;\n\
+         find) exit 0 ;;\n\
+         esac\nexec \"$@\"\n",
+    )?;
+    let output = rig.run_with_stand_ins(
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *pending*) printf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}' ;;\n\
+         *) printf '%s\\n' '{\"ok\":true}' ;;\nesac\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            rig.omp_log.display()
+        ),
+    )?;
+    let started = rig.omp_started();
+    let mode = std::fs::metadata(&ledger)?.permissions().mode() & 0o777;
+    rig.remove()?;
+    ensure!(
+        started && mode == 0o700,
+        "ledger mode {mode:o}, session started {started}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 #[test]
 fn a_pending_window_without_a_pointer_array_starts_no_session() -> Result<()> {
     let window = "20261102T080000Z-0001";

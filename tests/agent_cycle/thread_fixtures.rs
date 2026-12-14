@@ -15,6 +15,7 @@ const FUNCTIONS: &[&str] = &[
     "thread_result",
     "lock_session",
     "lock_round_workers",
+    "session_family_is_live",
     "lock_readable_sessions",
     "review_items",
     "review_inputs",
@@ -148,16 +149,20 @@ getent() {
     fi
 }
 as_agent_user() {
+    if [ "${1-}" = env ] && [ "${2-}" = LC_ALL=C ]; then shift 2; fi
     case "${1-} ${2-}" in
     '/usr/bin/test -w') return 1 ;;
+    '/usr/bin/test -r') [ -n "$(find "$3" -maxdepth 0 -perm -004 -print)" ] ;;
     '/usr/bin/test -x') [ -n "$(find "$3" -maxdepth 0 -perm -001 -print)" ] ;;
     'find '*)
         find "$2" \( -type d -name '*.inputs' -prune \) -o \( -type d ! -perm -005 -prune \) -o \
             \( -type f -perm -004 -exec sh -c '
                 grep -lF "record-review {" "$@" | sed "s/^/verdict /"
             ' sh {} + \) ;;
+    # `ls -A` lists a directory only when its mode lets others list and enter it; a file it names
+    # whatever the file's mode, as long as the directory above it can be entered.
     'ls -A')
-        [ -n "$(find "$3" -maxdepth 0 -type d -perm -005 -print)" ] || return 1
+        if [ -d "$3" ]; then [ -n "$(find "$3" -maxdepth 0 -perm -005 -print)" ] || return 1; fi
         "$@" ;;
     *) "$@" ;;
     esac

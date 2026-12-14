@@ -18,16 +18,35 @@ ${round_session_dirs-}
 EOF
 }
 
+# Whether a session of base name $1 still runs: the session itself, its retry ($1r) or one of its
+# halves ($1a, $1b), any of which reads what root wrote for $1.
+session_family_is_live() {
+	for family_dir in "$1" "$1r" "$1a" "$1b"; do
+		# A session is live while its omp runs: a recent start stamp and no end stamp yet.
+		if [ -d "$family_dir" ] && [ ! -e "$family_dir.ended" ] && session_is_live "$family_dir"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Closes, before a run's first review, what earlier runs left readable that can hold a transcript
+# or a verdict: a session's directory, its capture, result, round and notes files, and a review's
+# map. Inputs that hold neither stay as they are, read by sessions that may still run: a
+# maintenance chunk's records and context, a worker's assignment, a review's inputs.
 lock_readable_sessions() {
 	locked=0
 	for lock_entry in "$CTX_DATA_DIR"/agent-sessions/*; do
 		[ -e "$lock_entry" ] || continue
-		lock_base="$lock_entry"
-		for lock_suffix in .events.json .threads.json .context.json .records.json .round.json .inputs .review.json .notes.json .result.json .status .started .ended .minutes .terminated; do
-			case "$lock_base" in *"$lock_suffix") lock_base="${lock_base%"$lock_suffix"}"; break ;; esac
-		done
-		# A session is live while its omp runs: a recent start stamp and no end stamp yet.
-		if [ -d "$lock_base" ] && [ ! -e "$lock_base.ended" ] && session_is_live "$lock_base"; then continue; fi
+		case "$lock_entry" in
+		*.inputs) continue ;;
+		*.events.json | *.result.json | *.round.json | *.notes.json | *.review.json) lock_base="${lock_entry%.*.json}" ;;
+		*)
+			[ -d "$lock_entry" ] || continue
+			lock_base="$lock_entry"
+			;;
+		esac
+		if session_family_is_live "$lock_base"; then continue; fi
 		lock_visible="$(find "$lock_entry" -maxdepth 0 \( -perm /044 -o \( -type d -perm /011 \) \) -print)" || return 1
 		if [ -n "$lock_visible" ]; then
 			chown -R 0:0 "$lock_entry" && chmod -R go-rwx "$lock_entry" || return 1
@@ -52,21 +71,41 @@ review_isolation_check() {
 			return 1
 		fi
 		# What the review user can reach: a file or a link to one it can read is searched for a
-		# verdict line, `record-review {`. A directory it can neither enter nor list, and a file it
-		# cannot read, are closed to a review too. A directory it can enter but not list, or a link to
-		# a directory it can enter, could hide a file a review opens by name, so either stops the
-		# review. A review's inputs, root's directories under agent-sessions written from ctx answers
-		# that every session can ask for anyway, are not searched; a directory of that name a session
-		# made is its own, not root's, and is searched.
+		# verdict line, `record-review {`. A directory of root's or another user's that it can
+		# neither enter nor list, and such a file it cannot read, are closed to a review. A
+		# directory it can enter but not list, or a link to a directory it can enter, could hide a
+		# file a review opens by name, and a directory or file of its own that it shut it could
+		# open again, as their owner; each of those stops the review. A review's inputs, root's
+		# directories `<session>.inputs` right under agent-sessions, written from ctx answers that
+		# every session can ask for anyway, are not searched; a directory of that name anywhere
+		# else, or one a session made, is searched. find runs in the C locale, so that the refusals
+		# below read as written whatever the locale.
+		review_status=0
 		# shellcheck disable=SC2016
-		review_found="$(as_agent_user find "$review_scan" \
-			\( -type d -path "$CTX_DATA_DIR/agent-sessions/*.inputs" -user 0 -prune \) -o \
+		review_found="$(as_agent_user env LC_ALL=C find "$review_scan" \
+			\( -type d -path "$CTX_DATA_DIR/agent-sessions/*.inputs" ! -path "$CTX_DATA_DIR/agent-sessions/*/*" -user 0 -prune \) -o \
+			\( -user "$AGENT_USER" \( \( -type d \( ! -readable -o ! -executable \) \) -o \( -type f ! -readable \) \) \
+				-printf 'owned %p\n' -prune \) -o \
 			\( -type d ! -executable -prune \) -o \
 			\( -type d ! -readable -printf 'unlisted %p\n' -prune \) -o \
 			\( -type l -xtype d -executable -printf 'linked %p\n' \) -o \
-			\( \( -type f -o -type l -xtype f \) -readable \
-				-exec sh -c 'grep -lF "record-review {" "$@" | sed "s/^/verdict /"' sh {} + \) \
-			2>"$review_errors")" || :
+			\( \( -type f -o -type l -xtype f \) -readable -exec sh -c '
+				found="$(grep -lF "record-review {" "$@")"; status=$?
+				[ "$status" -le 1 ] || { echo "grep exited $status" >&2; exit 2; }
+				[ -z "$found" ] || printf "%s\n" "$found" | sed "s/^/verdict /"' sh {} + \) \
+			2>"$review_errors")" || review_status=$?
+		# find exits 1 when it refused a path; a higher status (a signal) leaves the scan unread.
+		if [ "$review_status" -gt 1 ]; then
+			echo "run-cycle: round $round: cannot scan $review_scan: find exited $review_status; no review this round" >&2
+			rm -f "$review_errors"
+			return 1
+		fi
+		review_owned="$(printf '%s\n' "$review_found" | sed -n 's/^owned //p')"
+		if [ -n "$review_owned" ]; then
+			echo "run-cycle: round $round: $(printf '%s\n' "$review_owned" | tr '\n' ' ')is $AGENT_USER's own but closed to it, and a review session could open it again; no review this round" >&2
+			rm -f "$review_errors"
+			return 1
+		fi
 		review_blind="$(printf '%s\n' "$review_found" | sed -n 's/^unlisted //p;s/^linked //p')"
 		if [ -n "$review_blind" ]; then
 			echo "run-cycle: round $round: cannot scan $(printf '%s\n' "$review_blind" | tr '\n' ' ')as $AGENT_USER: it can open files there by name that it cannot list; no review this round" >&2
@@ -104,8 +143,19 @@ review_isolation_check() {
 				echo "run-cycle: round $round: closed path $review_closed does not exist; no review this round" >&2
 				return 1
 			fi
-			if as_agent_user ls -A "$review_closed" >/dev/null 2>&1 ||
-				{ [ -d "$review_closed" ] && as_agent_user /usr/bin/test -x "$review_closed"; }; then
+			# A directory is open to the review user when it can list or enter it, a file when it
+			# can read it; either is open when it is that user's own, which it could open again.
+			if ! review_owner="$(stat -c %U "$review_closed")"; then
+				echo "run-cycle: round $round: cannot read the owner of closed path $review_closed; no review this round" >&2
+				return 1
+			fi
+			if [ "$review_owner" = "$AGENT_USER" ] ||
+				if [ -d "$review_closed" ]; then
+					as_agent_user ls -A "$review_closed" >/dev/null 2>&1 ||
+						as_agent_user /usr/bin/test -x "$review_closed"
+				else
+					as_agent_user /usr/bin/test -r "$review_closed"
+				fi; then
 				echo "run-cycle: round $round: closed path $review_closed is readable by $AGENT_USER; no review this round" >&2
 				return 1
 			fi
@@ -253,11 +303,13 @@ review_phase() {
 	review_sessions=0
 	review_reviewed=0
 	review_rate_limited=0
+	# The first transient model error class that stopped a review this round, or empty.
+	review_model_stop=
 	review_outside_puts=0
 	review_wave_minutes='[]'
-	# passed or failed once a wave's check ran; not-checked when no wave could start.
+	# passed or failed once this round's check ran; not-checked when no wave could start. Each
+	# round checks again: a failure stops this round's reviews only.
 	review_isolation=not-checked
-	[ "${review_blocked-}" != isolation ] || review_isolation=failed
 	review_out_of_time=false
 	review_chunk_index=0
 	review_index=1
@@ -371,9 +423,14 @@ EOF
 				review_class="$(model_error_fields "$review_dir.events.json" | sed -n 's/^errorClass \([a-z_]*\).*/\1/p')"
 				case "$review_class" in overloaded | rate_limited | timeout | connection | server_error) review_counts=false ;; esac
 			fi
-			if [ "$review_class" = rate_limited ]; then
-				review_rate_limited=$((review_rate_limited+1))
-				echo "run-cycle: round $round: review $review_name stopped by a rate limit; its $(printf '%s' "$review_answer" | jq '.missing|length') record(s) wait" >&2
+			if [ -n "$review_class" ] && [ "$review_counts" = false ]; then
+				[ -n "$review_model_stop" ] || review_model_stop="$review_class"
+				if [ "$review_class" = rate_limited ]; then
+					review_rate_limited=$((review_rate_limited+1))
+					echo "run-cycle: round $round: review $review_name stopped by a rate limit; its $(printf '%s' "$review_answer" | jq '.missing|length') record(s) wait" >&2
+				else
+					echo "run-cycle: round $round: review $review_name stopped by a model error (errorClass $review_class); its $(printf '%s' "$review_answer" | jq '.missing|length') record(s) wait" >&2
+				fi
 			fi
 			review_worker="$(jq -r '.worker' "$review_dir.review.json")"
 			thread_state="$(printf '%s\n' "$thread_state" "$review_answer" | jq -cs --arg worker "$review_worker" --argjson counts "$review_counts" '
@@ -395,7 +452,8 @@ $(printf '%s' "$thread_state" | jq -c '.reviews[]|select(.attempts>=2)')
 EOF
 		thread_state="$(printf '%s' "$thread_state" | jq -c '.reviews |= map(select(.attempts<2))')"
 		save_thread_state || return 1
-		[ "$review_rate_limited" -eq 0 ] || break
+		# A transient model error would meet the next wave as well: the run's reviews end here.
+		[ -z "$review_model_stop" ] || break
 	done
 	review_waiting="$(printf '%s' "$thread_state" | jq '.reviews|length')"
 	thread_state="$(printf '%s' "$thread_state" | jq -c --argjson n "$review_waiting" '.review_waiting = ((.review_waiting + [$n])[-4:])')"

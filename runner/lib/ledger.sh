@@ -184,7 +184,7 @@ write_dispositions() {
 					else {disposition: "none", reason: $disposition.reason} end)
 				+ {mode: $mode, session: $session}')" || return 1
 		[ -n "$lines" ] || continue
-		(umask 022 && printf '%s\n' "$lines" >>"$ledger_dir/$window.jsonl") || return 1
+		(umask 077 && printf '%s\n' "$lines" >>"$ledger_dir/$window.jsonl") || return 1
 	done
 }
 

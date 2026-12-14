@@ -672,7 +672,8 @@ sweep_findings() {
 
 # The round's cross-thread step and cite gate, and then the lock of each session they started, the
 # first cross session after a retry too, whether the step finished or not. cross_stage says which
-# step was running when it ended: `gate` when no cross session was needed, else `cross`.
+# step was running when it ended: `gate` once the cite gate started (after a cross step that
+# finished, or when no cross session was needed), else `cross`.
 run_cross_thread() {
 	cross_steps_status=0
 	run_cross_steps || cross_steps_status=$?
@@ -748,6 +749,7 @@ run_cross_steps() {
 				.[1] as $missing | .[0] | map(select(.record | IN($missing[]) | not))')" || return 1
 			gate_failed="$(cite_gate_failures "$cross_dir" "$gate_candidates")" || return 1
 			gate_failed="$(printf '%s\n' "$gate_failed" "${round_gate_items:-[]}" | jq -cs '.[0]+.[1]')"
+			cross_stage=gate
 			run_cite_gate "$gate_failed" || return 1
 			return 0
 		fi
@@ -825,7 +827,7 @@ report_waiting_reviews() {
 
 run_threads() {
 	load_thread_state
-	lock_readable_sessions || return 1
+	lock_readable_sessions || { report_waiting_reviews; return 1; }
 	run_failed=0
 	reported_blocked='[]'
 	replay_base_failed='{}'
@@ -839,9 +841,13 @@ run_threads() {
 	fi
 	run_started="$(date +%s)"
 	round=1
-	# A failed isolation check, or a review a rate limit stopped, ends the run's reviews: they wait
-	# for the next run, and worker rounds go on.
+	# A review a transient model error stopped, a rate limit among them, ends the run's reviews
+	# (review_blocked): the next wave would meet the same failure. A failed isolation check stops
+	# only that round's reviews, and a later worker round checks again; but after it, and after a
+	# review-only round that got no verdict, no further round runs only to review (drain_ended).
+	# Records still waiting are for the next run.
 	review_blocked=
+	drain_ended=
 	while :; do
 		[ -z "${run_terminated-}" ] || { report_waiting_reviews; return 1; }
 		left=$((RUN_MINUTES*60-($(date +%s)-run_started)))
@@ -851,7 +857,7 @@ run_threads() {
 			if [ "$round" -gt 1 ] || [ -z "${pending-}" ]; then read_thread_pending || { report_waiting_reviews; return 1; }; fi
 		fi
 		waiting="$(printf '%s' "$thread_state" | jq '.reviews|length')"
-		[ -z "$review_blocked" ] || waiting=0
+		[ -z "$review_blocked$drain_ended" ] || waiting=0
 		unhandled="$(printf '%s\n' "$pending" "$(done_thread_keys "$pending")" | jq -cs '.[1] as $done | [.[0].data.threads[]?|select(.thread_key|IN($done[])|not)]|length')"
 		round_review_only=false
 		if [ "$unhandled" -eq 0 ] || [ "$worker_minutes" -lt "$MIN_WORKER_MINUTES" ] || [ "$round" -gt "$MAX_ROUNDS" ]; then
@@ -868,15 +874,24 @@ run_threads() {
 		fi
 		run_thread_round "$round" || { report_waiting_reviews; return 1; }
 		if [ -z "$review_blocked" ]; then
-			if [ "${review_isolation-}" = failed ]; then
-				review_blocked=isolation
-			elif [ "${review_rate_limited:-0}" -gt 0 ]; then
+			if [ "${review_rate_limited:-0}" -gt 0 ]; then
 				review_blocked=rate-limit
 				echo "run-cycle: round $round: a review was rate limited; no further review starts in this run" >&2
+			elif [ -n "${review_model_stop-}" ]; then
+				review_blocked=model-error
+				echo "run-cycle: round $round: a review was stopped by a model error (errorClass $review_model_stop); no further review starts in this run" >&2
+			fi
+		fi
+		if [ -z "$review_blocked$drain_ended" ]; then
+			if [ "${review_isolation-}" = failed ]; then
+				drain_ended=isolation
+			elif [ "$round_review_only" = true ] && [ "${review_demand:-0}" -gt 0 ] && [ "${review_reviewed:-0}" -eq 0 ]; then
+				drain_ended=no-verdict
+				echo "run-cycle: round $round: the review-only round got no verdict; no further review-only round starts" >&2
 			fi
 		fi
 		waiting="$(printf '%s' "$thread_state" | jq '.reviews|length')"
-		[ -z "$review_blocked" ] || waiting=0
+		[ -z "$review_blocked$drain_ended" ] || waiting=0
 		if [ "$round_assigned" -eq 0 ] && [ -z "${moves-}" ] && [ "$waiting" -eq 0 ]; then break; fi
 		if [ "${replay_mode:-false}" = true ] && [ "$waiting" -eq 0 ] &&
 			[ "$(done_thread_keys "$pending" | jq length)" -eq "$(printf '%s' "$pending" | jq '.data.threads|length')" ]; then break; fi
