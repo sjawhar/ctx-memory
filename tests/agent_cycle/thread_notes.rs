@@ -22,6 +22,12 @@ fn cross(applied: Vec<Value>, declined: Vec<Value>, written: &[&str]) -> Value {
     let result = json!({"applied":Value::Array(applied),"declined":Value::Array(declined)});
     json!({"written":written,"text":format!("cross-thread-result {result}\ncross-thread step complete")})
 }
+/// A cross-thread answer whose result line holds `result` as it is.
+fn cross_line(result: &str) -> Value {
+    json!({"written":[],"text":format!("cross-thread-result {result}\ncross-thread step complete")})
+}
+/// Result lines that are valid JSON but no object of applied and declined lists.
+const NON_OBJECT_RESULTS: [&str; 5] = ["[1]", "5", "\"declined\"", "true", "null"];
 fn ack(record: &str, reason: Option<&str>) -> Value {
     let mut value = json!({"thread":KEY,"record":record,"pointer":PROOF,"for":NEW});
     if let (Some(reason), Some(object)) = (reason, value.as_object_mut()) {
@@ -552,6 +558,34 @@ fn an_unacknowledged_note_holds_the_next_run_even_when_no_worker_repeats_it() ->
     assert_eq!(state_count(&h)?, Some(2));
     let notes = h.get("data/agent-sessions/thread-state.json")?;
     assert_eq!(notes.pointer("/notes/0/windows"), Some(&json!(["w1"])));
+    Ok(())
+}
+
+/// A cross-thread result that is valid JSON but not an object acknowledges nothing, as an empty
+/// one does: the round finishes, and the note holds its window.
+#[test]
+fn a_cross_result_that_is_not_an_object_leaves_the_note_unacknowledged() -> Result<()> {
+    for result in NON_OBJECT_RESULTS {
+        let h = fixture("notes-non-object-result")?;
+        h.put(
+            "answers",
+            &json!([
+                worker(
+                    json!({"record":"decisions/own.md","pointers":[NEW]}),
+                    &[note("decisions/x.md", false)]
+                ),
+                cross_line(result)
+            ]),
+        )?;
+        let out = h.run("run_thread_round 1")?;
+        ensure!(
+            out.status.success(),
+            "{result}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!h.calls().contains("marker advance"), "{result}");
+        assert_eq!(state_count(&h)?, Some(1), "{result}");
+    }
     Ok(())
 }
 
@@ -1151,6 +1185,34 @@ fn a_context_only_decline_of_a_covered_note_goes_to_the_gate_which_keeps_its_own
             Some(json!("handoff-declined:unsupported"))
         ]
     );
+    Ok(())
+}
+
+/// A gate result that is valid JSON but not an object gives no decline reason, so the note the
+/// cross step declined `context-only` is declined `unsupported` and does not hold the marker.
+#[test]
+fn a_gate_result_that_is_not_an_object_declines_the_note_unsupported() -> Result<()> {
+    for result in NON_OBJECT_RESULTS {
+        let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+        let context_only = cross(
+            vec![],
+            vec![ack("decisions/x.md", Some("context-only"))],
+            &[],
+        );
+        let out = gate_run(&h, context_only, cross_line(result))
+            .with_context(|| format!("gate result {result}"))?;
+        assert!(h.calls().contains("start trial-test.r1g"), "{result}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("cite gate refused decisions/x.md"),
+            "{result}"
+        );
+        assert_eq!(
+            ledger(&h, "w1")?.pointer("/0/reason"),
+            Some(&json!("handoff-declined:unsupported")),
+            "{result}"
+        );
+        assert!(h.calls().contains("marker advance w1"), "{result}");
+    }
     Ok(())
 }
 

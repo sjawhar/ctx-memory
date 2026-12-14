@@ -428,7 +428,8 @@ cross_result() {
 	last_model_message "$1.events.json" | jq -c '
 		[.content[]?|select(.type=="text")|.text]|join("\n")|split("\n")
 		| map(select(startswith("cross-thread-result ")))
-		| if length==1 then .[0]|ltrimstr("cross-thread-result ")|fromjson else {} end' 2>/dev/null ||
+		| if length==1 then .[0]|ltrimstr("cross-thread-result ")|fromjson else {} end
+		| if type=="object" then . else {} end' 2>/dev/null ||
 		printf '%s\n' '{}'
 }
 
