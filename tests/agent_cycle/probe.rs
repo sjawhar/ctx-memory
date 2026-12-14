@@ -158,8 +158,6 @@ impl Rig {
         )
     }
 
-    /// Rewrites the `records.tsv` and `c3.tsv` rows `write_outputs` gives the open question at
-    /// `path`, each matched by its exact text.
     fn set_question(
         &self,
         path: &str,

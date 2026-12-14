@@ -155,14 +155,11 @@ fn every_file_the_ingest_skill_names_ships_with_it() -> Result<()> {
     Ok(())
 }
 
-/// Whether the value a skill gives after `superseded_by:` names a record as `ctx record show`
-/// takes it, with `.md`: a path ending `.md`, or a `<placeholder>` that says so.
 fn superseded_by_names_a_record_path(value: &str) -> bool {
     let value = value.trim();
-    let extension = Path::new(value)
+    Path::new(value)
         .extension()
-        .and_then(std::ffi::OsStr::to_str);
-    extension == Some("md")
+        .is_some_and(|extension| extension == "md")
         || (value.starts_with('<') && value.ends_with('>') && value.contains(".md"))
 }
 

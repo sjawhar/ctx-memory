@@ -596,9 +596,6 @@ cite_gate_failures() {
 	)
 }
 
-# Reconsider failed covered notes in one independent session, then make a decline final when it
-# still did not add the citation: with the reason the session gave for that note, when the contract
-# lists it, else unsupported. This session remains the only writer.
 run_cite_gate() {
 	gate_failed="$1"
 	[ "$gate_failed" != '[]' ] || return 0
