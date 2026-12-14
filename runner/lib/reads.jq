@@ -81,14 +81,16 @@ def tool_call($tool):
 def call_facts: .toolName as $tool | .args | if $tool == "bash" then parse_call else tool_call($tool) end;
 # Whether omp cut the answer: its details record the cut (`meta.truncation` for a head, tail or
 # middle cut, `meta.limits.columnTruncated` for a line cut at a column; output-meta.ts at the
-# pinned release), or a line of its own says so. The second is the test summarize_events
-# (sessions.sh) marks a job-log line `truncated` by, so each call the job log marks cut is cut here.
+# pinned release), or a line of its own says so. Keep the notice test in sync with `cut` in
+# `summarize_events` (runner/lib/sessions.sh), which marks a job-log line `truncated`.
 def omp_cut:
   any(.result?.details?.meta? | objects;
       .truncation != null or ((.limits | objects | .columnTruncated) // null) != null)
   or ([.result.content[]? | select(.type? == "text") | .text | strings] | join("\n") | split("\n")
       | any(.[]; startswith("[") and endswith("]")
-          and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output"))));
+          and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")
+            or contains("(partial, ") or contains("from its middle was not saved")
+            or contains("Full output was not saved") or test("^\\[Line [0-9]+ is .*exceeds .* limit"))));
 # How a call ended; `cut` when omp cut its answer, whatever ctx's exit (the answer stays readable
 # whole through the artifact omp names).
 def outcome:

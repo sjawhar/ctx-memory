@@ -698,6 +698,43 @@ fn the_reads_program_reads_a_text_answer_of_pointers_from_its_arguments() -> Res
     Ok(())
 }
 
+/// A notice can report an incomplete answer without truncation metadata. A page continuation
+/// alone is not a cut: it says where to continue, not that omp removed output.
+#[test]
+fn the_reads_program_distinguishes_cut_notices_from_page_continuations() -> Result<()> {
+    let mut mismatches = Vec::new();
+    for (notice, expected) in [
+        ("[Showing line 1 (partial, 4KB of 10KB) of 1]", "cut"),
+        (
+            "[Read artifact://0 for a head/tail sample; 1MB from its middle was not saved]",
+            "cut",
+        ),
+        (
+            "[Full output was not saved completely (artifact write failed)]",
+            "cut",
+        ),
+        ("[Line 42 is 100KB and exceeds the 50KB limit]", "cut"),
+        ("[Showing lines 1-300 of 6000. Use :301 to continue]", "ok"),
+    ] {
+        let events = vec![
+            json!({"type":"tool_execution_start", "toolCallId":"notice", "toolName":"bash",
+                   "args":{"command":"ctx resolve echo:C0EXAMPLE01/101"}}),
+            json!({"type":"tool_execution_end", "toolCallId":"notice", "toolName":"bash",
+                   "result":{"content":[{"type":"text","text":format!("answer\n{notice}")}],
+                             "details":{}}, "isError":false}),
+        ];
+        let row = one_row(reads(&events)?)?;
+        if row.get("result") != Some(&json!(expected)) {
+            mismatches.push(format!("{notice}: expected {expected}, got {row}"));
+        }
+        if expected == "cut" && row.get("pointers") != Some(&json!([])) {
+            mismatches.push(format!("{notice}: cut answer counted pointers: {row}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
+
 /// omp cuts a bash answer over its limit out of the middle: it keeps the head and the tail,
 /// writes a `[…N ln elided…]` line and a notice, and records the cut in `details.meta.truncation`
 /// (output-meta.ts at the pinned release). Such an answer is `cut` whether its meta or its notice
