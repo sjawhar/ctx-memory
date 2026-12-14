@@ -2475,6 +2475,21 @@ exec /usr/bin/jq "$@"
         Ok(decoded.stdout)
     }
 
+    /// Puts a `cp` first on the rig's `PATH` that runs `cases` with `src` and `dest` set to its
+    /// last two arguments, then the real `cp`. Matching on the operands rather than on argument
+    /// positions keeps a planted fault working whatever options come first, `--` among them.
+    fn cp_stand_in(rig: &Rig, cases: &str) -> Result<()> {
+        write_executable(
+            &rig.root.join("bin/cp"),
+            &[
+                "#!/bin/sh\neval \"src=\\${$(($# - 1))} dest=\\${$#}\"\n",
+                cases,
+                "\nexec /bin/cp \"$@\"\n",
+            ]
+            .concat(),
+        )
+    }
+
     const BATCH_ONE: &str = "trial-A.r1w1";
     const BATCH_TWO: &str = "trial-A.a1.r1w1";
     const BATCH_THREE: &str = "trial-A.a2.r1w1";
@@ -2535,9 +2550,9 @@ exec /usr/bin/jq "$@"
     fn thread_trial_keeps_a_session_whose_copy_differs() -> Result<()> {
         let rig = Rig::new()?;
         put_reviews(&rig)?;
-        write_executable(
-            &rig.root.join("bin/cp"),
-            "#!/bin/sh\ncase \"$3\" in */out/sessions/trial-B.r1w1) /bin/cp \"$@\" || exit; printf corrupt >> \"$3/events.jsonl.gz\"; exit;; esac\nexec /bin/cp \"$@\"\n",
+        cp_stand_in(
+            &rig,
+            "case \"$dest\" in */out/sessions/trial-B.r1w1) /bin/cp \"$@\" || exit; printf corrupt >> \"$dest/events.jsonl.gz\"; exit;; esac",
         )?;
         let out = rig.run(false, false)?;
         ensure!(
@@ -2580,10 +2595,7 @@ exec /usr/bin/jq "$@"
             put_reviews(rig)?;
             std::fs::write(rig.root.join("distinct-attempts"), "")?;
         }
-        write_executable(
-            &kept.root.join("bin/cp"),
-            "#!/bin/sh\ncase \"$3\" in */out/sessions/?*) exit 1;; esac\nexec /bin/cp \"$@\"\n",
-        )?;
+        cp_stand_in(&kept, "case \"$dest\" in */out/sessions/?*) exit 1;; esac")?;
         let archived_out = archived.run(false, false)?;
         let kept_out = kept.run(false, false)?;
         for out in [&archived_out, &kept_out] {
@@ -2700,15 +2712,68 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// The review phase reads `CTX_REVIEW_CLOSED_PATHS` as a list separated by colons, so an
+    /// output whose real path holds one would be named as two paths that are not the output: the
+    /// trial refuses it before anything runs.
+    #[test]
+    fn thread_trial_refuses_an_output_whose_path_holds_a_colon() -> Result<()> {
+        let rig = Rig::new()?;
+        std::fs::create_dir(rig.root.join("trial:out"))?;
+        std::os::unix::fs::symlink(rig.root.join("trial:out"), rig.root.join("out"))?;
+        let out = rig.run(false, false)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(
+                "trial:out has a colon, which CTX_REVIEW_CLOSED_PATHS reads as a separator"
+            ),
+            "{stderr}"
+        );
+        assert!(!rig.root.join("runs").exists());
+        Ok(())
+    }
+
+    /// An entry the final copy cannot copy leaves it going, since the scratch and every entry
+    /// still on it are removed when the trial ends: every later entry and `projection.json` still
+    /// reach the output, and the trial says so and fails.
+    #[test]
+    fn thread_trial_copies_every_other_scratch_entry_when_one_cannot_be_copied() -> Result<()> {
+        let rig = Rig::new()?;
+        cp_stand_in(
+            &rig,
+            "case \"$src\" in */agent-sessions/trial-A.r1w1.result.json) echo \"cp: cannot copy $src\" >&2; exit 1;; esac",
+        )?;
+        let out = rig.run(false, false)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        let sessions = std::fs::canonicalize(rig.root.join("out"))?.join("sessions");
+        assert!(
+            stderr.contains(&format!(
+                "thread-trial: could not copy every scratch entry to {}",
+                sessions.display()
+            )),
+            "{stderr}"
+        );
+        assert!(!sessions.join("trial-A.r1w1.result.json").exists());
+        for file in [
+            "sessions/trial-B.r1w1.result.json",
+            "sessions/trial-C.r1w1.result.json",
+            "projection.json",
+        ] {
+            assert!(rig.root.join("out").join(file).is_file(), "{file}");
+        }
+        Ok(())
+    }
+
     /// A differing copy that the trial cannot remove (the bucket refuses the removal too) leaves
     /// the trial going; the final copy writes the scratch's session over it.
     #[test]
     fn thread_trial_goes_on_when_a_differing_copy_cannot_be_removed() -> Result<()> {
         let rig = Rig::new()?;
         put_reviews(&rig)?;
-        write_executable(
-            &rig.root.join("bin/cp"),
-            "#!/bin/sh\ncase \"$2\" in */.) exec /bin/cp \"$@\";; esac\ncase \"$3\" in */out/sessions/trial-B.r1w1) /bin/cp \"$@\" || exit; printf corrupt >> \"$3/events.jsonl.gz\"; exit;; esac\nexec /bin/cp \"$@\"\n",
+        cp_stand_in(
+            &rig,
+            "case \"$src\" in */.) exec /bin/cp \"$@\";; esac\ncase \"$dest\" in */out/sessions/trial-B.r1w1) /bin/cp \"$@\" || exit; printf corrupt >> \"$dest/events.jsonl.gz\"; exit;; esac",
         )?;
         write_executable(
             &rig.root.join("bin/rm"),
@@ -2835,9 +2900,9 @@ exec /usr/bin/jq "$@"
         const SLOW_SECONDS: f64 = 10.0;
         let slow = Rig::new()?;
         let fast = Rig::new()?;
-        write_executable(
-            &slow.root.join("bin/cp"),
-            &format!("#!/bin/sh\ncase \"$3\" in */out/sessions/trial-B.r1w1) sleep {SLOW_SECONDS};; esac\nexec /bin/cp \"$@\"\n"),
+        cp_stand_in(
+            &slow,
+            &format!("case \"$dest\" in */out/sessions/trial-B.r1w1) sleep {SLOW_SECONDS};; esac"),
         )?;
         let (slow_out, fast_out) = std::thread::scope(|scope| {
             let slow_run = scope.spawn(|| slow.run(false, false));

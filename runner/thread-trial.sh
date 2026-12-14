@@ -146,6 +146,8 @@ for dir in "$share"/windows/*; do
 done
 mkdir -p "$out"
 out="$(realpath "$out")"
+# The review phase reads CTX_REVIEW_CLOSED_PATHS, which names $out, as a list separated by colons.
+case "$out" in *:*) fail "$out has a colon, which CTX_REVIEW_CLOSED_PATHS reads as a separator; give the trial an output path without one" ;; esac
 [ ! -e "$out/sessions" ] && [ ! -L "$out/sessions" ] ||
     fail "$out/sessions exists; give each trial an output directory of its own"
 unset CTX_SERVER CTX_SERVER_AUDIENCE CTX_MEMORY CTX_MEMORY_REMOTE CTX_LEASE_BUCKET
@@ -919,15 +921,22 @@ else c3_verdict=PASS; fi
 printf 'thread-trial: C3 mechanical %s: control held %s/%s, treatment candidates %s/%s, second-run commits %s, records with no reachable settling message %s\n' \
     "$c3_verdict" "$c3_held" "$c3_total" "$c3_candidates" "$c3_total" "$c_commits" "$c3_unreachable"
 mkdir -p "$out/sessions"
+# A copy that fails leaves the rest going: the scratch, with every entry still on it, is removed
+# when the trial ends.
+copy_failed=
 for entry in "$scratch"/runner-data/agent-sessions/* "$scratch"/runner-data/agent-sessions/.[!.]* "$scratch"/runner-data/agent-sessions/..?*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="${entry##*/}"
     if grep -qxF -- "$name" "$scratch/partial-copies"; then
-        cp -R "$entry/." "$out/sessions/$name"
+        cp -R "$entry/." "$out/sessions/$name" || copy_failed=1
     elif [ ! -e "$out/sessions/$name" ] && [ ! -L "$out/sessions/$name" ]; then
-        cp -R "$entry" "$out/sessions/"
+        cp -R "$entry" "$out/sessions/" || copy_failed=1
     fi
 done
+if [ -n "$copy_failed" ]; then
+    echo "thread-trial: could not copy every scratch entry to $out/sessions" >&2
+    trial_status=1
+fi
 
 # The windows the projection counts: each dated from --project-from up to --project-to, for the
 # daily inflow, and each after the marker, for the backlog. No other window's delta is read.

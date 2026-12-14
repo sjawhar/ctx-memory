@@ -277,13 +277,17 @@ assignment there. A session that cannot be archived stays on the scratch, and th
 trial prints `thread-trial: session <name> not archived: <reason>; keeping it on the scratch` to
 standard error; the reason is `the copy failed`, `the copy differs` or `it exists in out`. A
 copy that failed or differs is removed, or, when that fails too, overwritten from the scratch at
-the end. After each batch, standard output has `thread-trial: batch <n> of run <run>: <k>
-session(s) archived (<bytes> bytes); <bytes> bytes freed`. An output directory that already
-holds `sessions/` is refused before anything runs, since its session names would be this
-trial's. Every replay call gets the output directory in `CTX_REVIEW_CLOSED_PATHS`, so a runner
-whose review phase checks that `ctx-agent` cannot open those paths starts no review while it
-can. The trial job must therefore mount its output for root alone (`uid=0`, `gid=0`,
-`file-mode=600`, `dir-mode=700`), so an archived worker session stays closed to reviewers. A server
+the end. When a verified copy's scratch directory cannot be removed, the trial prints
+`thread-trial: session <name> archived; its scratch copy could not be removed` to standard error,
+reads that session from the archive, and skips it in later batches. After each batch, standard
+output has `thread-trial: batch <n> of run <run>: <k> session(s) archived (<bytes> bytes);
+<bytes> bytes freed`. An output directory that already holds `sessions/` is refused before
+anything runs, since its session names would be this trial's. Every replay call gets the output
+directory in `CTX_REVIEW_CLOSED_PATHS`, so a runner whose review phase checks that `ctx-agent`
+cannot open those paths starts no review while it can. The trial job must therefore mount its
+output for root alone (`uid=0`, `gid=0`, `file-mode=600`, `dir-mode=700`), so an archived worker
+session stays closed to reviewers. `CTX_REVIEW_CLOSED_PATHS` is a list separated by colons, so
+an output directory whose real path holds a colon is refused before anything runs, too. A server
 binds its port only once its index is built (`ctx serve --index-wait 3600`); the trial waits
 while the server runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
 
@@ -341,7 +345,9 @@ The output directory contains:
 - `tree-A.bundle`, `tree-B.bundle`, `sessions/`: copied trees and replay session evidence;
   `sessions/` holds the archived session directories, then everything the scratch still held
   when the runs ended; a partial copy the trial could not remove is overwritten from the
-  scratch. Sealed event files may be gzip-compressed.
+  scratch. An entry the final copy cannot copy does not stop it: the trial copies every other
+  entry, writes `projection.json`, prints `thread-trial: could not copy every scratch entry to
+  <out>/sessions` to standard error and exits 1. Sealed event files may be gzip-compressed.
 - `w-sessions/`: W's session directories, copied and verified after W. If the copy cannot be
   verified or the destination exists, the trial prints `thread-trial: W sessions not archived:`
   to standard error and keeps W's state. On success the job log reports the archived session names,
