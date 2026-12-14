@@ -643,3 +643,60 @@ fn a_session_name_longer_than_a_session_id_starts_nothing() -> Result<()> {
     );
     Ok(())
 }
+
+/// The runner's own scan, its find and grep, run as this test user standing in for `ctx-agent`
+/// over a tree that is all that user's and readable: a verdict line is found whatever space comes
+/// before its `{`, as the parser reads it then too, and prose that names verdict lines is not.
+#[test]
+fn the_runners_own_scan_finds_a_verdict_line() -> Result<()> {
+    let mut wrong = Vec::new();
+    for (label, text, found) in [
+        (
+            "one-space",
+            "record-review {\"verdict\":\"unchanged\"}\n",
+            true,
+        ),
+        (
+            "two-spaces",
+            "record-review  {\"verdict\":\"unchanged\"}\n",
+            true,
+        ),
+        ("tab", "record-review \t{\"verdict\":\"unchanged\"}\n", true),
+        ("prose", "A worker prints record-review lines.\n", false),
+    ] {
+        let h = Harness::new(&format!("review-own-scan-{label}"))?;
+        std::fs::create_dir_all(h.root.join("home/notes"))?;
+        std::fs::write(h.root.join("home/notes/kept.txt"), text)?;
+        let out = h.run(
+            "as_agent_user() { \"$@\"; }\nAGENT_USER=$(id -un)\nround=1\nreview_isolation_check",
+        )?;
+        let log = stderr(&out);
+        let stopped = !out.status.success()
+            && log.contains("kept.txt")
+            && log.contains("holds a worker's record-review line");
+        if stopped != found || (!found && !out.status.success()) {
+            wrong.push(format!("{label}: {log}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// omp keeps its database and logs in the run-time directories under `XDG_DATA_HOME`,
+/// `XDG_STATE_HOME` and `XDG_CACHE_HOME`, which sessions can write, so the scan reads them too.
+#[test]
+fn a_verdict_in_omps_run_time_directories_stops_the_review() -> Result<()> {
+    let mut missed = Vec::new();
+    for variable in ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+        let h = Harness::new(&format!("review-scan-{}", variable.to_lowercase()))?;
+        let out = h.run(&format!(
+            "mkdir -p \"${variable}/omp/logs\"\nprintf '%s\\n' 'record-review {{}}' > \"${variable}/omp/logs/session.log\"\nround=1\nreview_isolation_check"
+        ))?;
+        let log = stderr(&out);
+        if out.status.success() || !log.contains("omp/logs/session.log") {
+            missed.push(format!("{variable}: {log}"));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+    Ok(())
+}

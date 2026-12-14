@@ -776,3 +776,78 @@ review_isolation_check
     }
     Ok(())
 }
+
+/// A closed path that is a symbolic link is judged by what it links to: a link of root's to a
+/// directory of `ctx-agent`'s own that it shut stops the review, since `ctx-agent` could open the
+/// directory again. The control links to a directory of root's that `ctx-agent` can neither list
+/// nor enter, which passes.
+#[test]
+#[ignore = "creates ctx-agent; run only as root on a throwaway machine"]
+fn a_closed_path_linked_to_a_directory_of_the_review_users_stops_the_review_as_root() -> Result<()>
+{
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let _user = crate::filesystem::AgentUser::make()?;
+    let real_as_agent = crate::fixtures::script_function("as_agent_user")?;
+    for (case, agents) in [("agent-dir", true), ("root-dir", false)] {
+        let h = Harness::new(&format!("review-closed-link-{case}"))?;
+        let mode = |path: &std::path::Path, bits: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits))
+        };
+        let home = h.root.join("agent-home");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(h.root.join("data/agent-sessions"))?;
+        for dir in [
+            h.root.clone(),
+            home.clone(),
+            h.root.join("data"),
+            h.root.join("data/agent-sessions"),
+        ] {
+            mode(&dir, 0o755)?;
+        }
+        let target = h.root.join("archive-target");
+        std::fs::create_dir(&target)?;
+        if agents {
+            ensure!(Command::new("chown")
+                .arg("ctx-agent:ctx-agent")
+                .arg(&target)
+                .status()?
+                .success());
+            mode(&target, 0o000)?;
+        } else {
+            mode(&target, 0o700)?;
+        }
+        let link = h.root.join("archive");
+        std::os::unix::fs::symlink(&target, &link)?;
+        ensure!(Command::new("usermod")
+            .arg("-d")
+            .arg(&home)
+            .arg("ctx-agent")
+            .status()?
+            .success());
+        let body = format!(
+            r#"
+{real_as_agent}
+getent() {{ command getent "$@"; }}
+agent_group=$(id -g ctx-agent)
+round=1
+CTX_REVIEW_CLOSED_PATHS='{}'
+review_isolation_check
+"#,
+            link.display()
+        );
+        let out = h.run(&body)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(!out.status.success(), agents, "{case}: {stderr}");
+        if agents {
+            assert!(
+                stderr.contains(&format!(
+                    "closed path {} is readable by ctx-agent",
+                    link.display()
+                )),
+                "{case}: {stderr}"
+            );
+        }
+    }
+    Ok(())
+}

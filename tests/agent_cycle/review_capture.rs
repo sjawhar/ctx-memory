@@ -239,7 +239,18 @@ while [ ! -f "$REVIEW_TEST_ROOT/signals/scan-done" ] && [ "$attempt" -lt 500 ]; 
 
 fn scan_beside_another_run(label: &str, worker_keeps_a_transcript: bool) -> Result<String> {
     let root = session_root(label, OTHER_RUN_OMP)?;
-    for dir in ["home", "tmp"] {
+    // The scan's roots: ctx-agent's HOME, TMPDIR, and omp's run-time directories.
+    for dir in [
+        "home",
+        "tmp",
+        "xdg",
+        "xdg/data",
+        "xdg/data/omp",
+        "xdg/state",
+        "xdg/state/omp",
+        "xdg/cache",
+        "xdg/cache/omp",
+    ] {
         std::fs::create_dir(root.join(dir))?;
         std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(0o755))?;
     }
@@ -281,6 +292,9 @@ AGENT_USER=ctx-agent
 agent_group=$(id -g ctx-agent)
 CTX_DATA_DIR="$REVIEW_TEST_ROOT/data"
 TMPDIR="$REVIEW_TEST_ROOT/tmp"
+XDG_DATA_HOME="$REVIEW_TEST_ROOT/xdg/data"
+XDG_STATE_HOME="$REVIEW_TEST_ROOT/xdg/state"
+XDG_CACHE_HOME="$REVIEW_TEST_ROOT/xdg/cache"
 round=1
 start_session "$CTX_DATA_DIR/agent-sessions/other.r1w1" 1 prompt
 start_session "$CTX_DATA_DIR/agent-sessions/maintain.c1" 1 prompt

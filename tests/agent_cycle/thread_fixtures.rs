@@ -144,6 +144,10 @@ HOME="$TEST_ROOT/home"
 TMPDIR="$TEST_ROOT/tmp"
 export HOME TMPDIR
 mkdir -p "$HOME" "$TMPDIR"
+XDG_DATA_HOME="$TEST_ROOT/xdg/data"
+XDG_STATE_HOME="$TEST_ROOT/xdg/state"
+XDG_CACHE_HOME="$TEST_ROOT/xdg/cache"
+mkdir -p "$XDG_DATA_HOME/omp" "$XDG_STATE_HOME/omp" "$XDG_CACHE_HOME/omp"
 getent() {
     if [ "$#" -eq 2 ] && [ "$1" = passwd ] && [ "$2" = "$AGENT_USER" ]; then
         printf '%s:x:1000:1000::%s:/bin/sh\n' "$AGENT_USER" "$HOME"
@@ -157,10 +161,15 @@ as_agent_user() {
     '/usr/bin/test -w') return 1 ;;
     '/usr/bin/test -r') [ -n "$(find "$3" -maxdepth 0 -perm -004 -print)" ] ;;
     '/usr/bin/test -x') [ -n "$(find "$3" -maxdepth 0 -perm -001 -print)" ] ;;
+    # The scan's find, judged by the others' mode bits. A test that does not run as root runs as
+    # one user that owns every file, root's included, and find's -readable and -user judge only
+    # for the user that runs it, so the runner's own find cannot tell here what ctx-agent could
+    # read. This copy covers the round's plumbing; the runner's own find and grep run in
+    # threads::review_hardening::the_runners_own_scan_finds_a_verdict_line and the as-root tests.
     'find '*)
         find "$2" \( -type d -name '*.inputs' -prune \) -o \( -type d ! -perm -005 -prune \) -o \
             \( -type f -perm -004 -exec sh -c '
-                grep -lF "record-review {" "$@" | sed "s/^/verdict /"
+                grep -lE "record-review[[:space:]]*\{" "$@" | sed "s/^/verdict /"
             ' sh {} + \) ;;
     # `ls -A` lists a directory only when its mode lets others list and enter it; a file it names
     # whatever the file's mode, as long as the directory above it can be entered.

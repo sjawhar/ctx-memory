@@ -63,7 +63,10 @@ review_isolation_check() {
 		return 1
 	}
 	review_errors="$(mktemp)" || return 1
-	for review_scan in "$CTX_DATA_DIR/agent-sessions" "$review_home" "${TMPDIR:-/tmp}"; do
+	# The scan's roots: the share's sessions, the review user's HOME and TMPDIR, and omp's
+	# run-time directories, where sessions can write omp's database and logs (run-cycle.sh).
+	for review_scan in "$CTX_DATA_DIR/agent-sessions" "$review_home" "${TMPDIR:-/tmp}" \
+		"$XDG_DATA_HOME/omp" "$XDG_STATE_HOME/omp" "$XDG_CACHE_HOME/omp"; do
 		if [ ! -d "$review_scan" ] || ! as_agent_user /usr/bin/test -r "$review_scan" ||
 			! as_agent_user /usr/bin/test -x "$review_scan"; then
 			echo "run-cycle: round $round: cannot scan $review_scan; no review this round" >&2
@@ -71,15 +74,16 @@ review_isolation_check() {
 			return 1
 		fi
 		# What the review user can reach: a file or a link to one it can read is searched for a
-		# verdict line, `record-review {`. A directory of root's or another user's that it can
-		# neither enter nor list, and such a file it cannot read, are closed to a review. A
-		# directory it can enter but not list, or a link to a directory it can enter, could hide a
-		# file a review opens by name, and a directory or file of its own that it shut it could
-		# open again, as their owner; each of those stops the review. A review's inputs, root's
-		# directories `<session>.inputs` right under agent-sessions, written from ctx answers that
-		# every session can ask for anyway, are not searched; a directory of that name anywhere
-		# else, or one a session made, is searched. find runs in the C locale, so that the refusals
-		# below read as written whatever the locale.
+		# verdict line, `record-review` and then `{` after any space, as the parser reads one. A
+		# directory of root's or another user's that it can neither enter nor list, and such a file
+		# it cannot read, are closed to a review. A directory it can enter but not list, or a link
+		# to a directory it can enter, could hide a file a review opens by name, and a directory or
+		# file of its own that it shut it could open again, as their owner; each of those stops the
+		# review. A review's inputs, root's directories `<session>.inputs` right under
+		# agent-sessions, written from ctx answers that every session can ask for anyway, are not
+		# searched; a directory of that name anywhere else, or one a session made, is searched.
+		# find runs in the C locale, so that the refusals below read as written whatever the
+		# locale.
 		review_status=0
 		# shellcheck disable=SC2016
 		review_found="$(as_agent_user env LC_ALL=C find "$review_scan" \
@@ -90,7 +94,7 @@ review_isolation_check() {
 			\( -type d ! -readable -printf 'unlisted %p\n' -prune \) -o \
 			\( -type l -xtype d -executable -printf 'linked %p\n' \) -o \
 			\( \( -type f -o -type l -xtype f \) -readable -exec sh -c '
-				found="$(grep -lF "record-review {" "$@")"; status=$?
+				found="$(grep -lE "record-review[[:space:]]*\{" "$@")"; status=$?
 				[ "$status" -le 1 ] || { echo "grep exited $status" >&2; exit 2; }
 				[ -z "$found" ] || printf "%s\n" "$found" | sed "s/^/verdict /"' sh {} + \) \
 			2>"$review_errors")" || review_status=$?
@@ -144,8 +148,9 @@ review_isolation_check() {
 				return 1
 			fi
 			# A directory is open to the review user when it can list or enter it, a file when it
-			# can read it; either is open when it is that user's own, which it could open again.
-			if ! review_owner="$(stat -c %U "$review_closed")"; then
+			# can read it; either is open when it is that user's own, which it could open again. A
+			# link is judged by what it links to.
+			if ! review_owner="$(stat -L -c %U "$review_closed")"; then
 				echo "run-cycle: round $round: cannot read the owner of closed path $review_closed; no review this round" >&2
 				return 1
 			fi
