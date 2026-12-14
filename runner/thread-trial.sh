@@ -44,9 +44,14 @@ window_date() {
 }
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+# The trial's own copy of the runner library files it reads (contract.jq, sessions.sh): in the
+# probe image /usr/local/lib/ctx-trial, beside a released runner whose own library may be older;
+# in a checkout, runner/lib.
+trial_lib="$script_dir/lib"
+[ ! -d "$script_dir/../lib/ctx-trial" ] || trial_lib="$(CDPATH='' cd -- "$script_dir/../lib/ctx-trial" && pwd)"
 # The runner's error classes (error_class_def), so a rate limit counts here as the runner counts it.
 # shellcheck source=lib/sessions.sh
-. "$script_dir/lib/sessions.sh"
+. "$trial_lib/sessions.sh"
 runner="$(command -v run-cycle.sh || printf '%s/run-cycle.sh' "$script_dir")"
 # Every runner takes its data directory from inside the scratch and checks, as ctx-agent, that it
 # can read it (run-cycle.sh). mktemp makes the scratch root's and 0700; it is opened for reading
@@ -67,7 +72,7 @@ if [ -n "$settling" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
         line_no=$((line_no+1))
         [ -n "$line" ] || continue
-        if ! printf '%s\n' "$line" | jq -Rer -L "$script_dir/lib" 'include "contract";
+        if ! printf '%s\n' "$line" | jq -Rer -L "$trial_lib" 'include "contract";
             split("\t") | length == 2 and (.[0] | record_path)
             and (.[1] | test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$"))' >/dev/null; then
             fail "c3-settling line $line_no is not \"<record path><TAB><pointer>\""
@@ -708,7 +713,7 @@ for run in A B C; do
     results='[]'
     set -- "$scratch/runner-data/agent-sessions"/*.result.json
     if [ -f "$1" ]; then
-        results="$(jq -sc -L "$script_dir/lib" --arg execution "trial-$run" 'include "contract";
+        results="$(jq -sc -L "$trial_lib" --arg execution "trial-$run" 'include "contract";
             map(select(.session | session_name($execution)))' "$@")"
     fi
     # A run's cost, its worker sessions' cost and its cross-thread and review sessions' cost: a
@@ -773,7 +778,7 @@ for run in A B C; do
         --format='COMMIT%x09%H%x09%(trailers:key=Session,valueonly,separator=%x2C)' --name-only "$before..$head" |
         awk -F '\t' -v run="$run" 'BEGIN {OFS="\t"} $1=="COMMIT" {commit=$2; session=$3; next} NF && $0!="" {print run,commit,session,$0}' >>"$scratch/commit-log.tsv"
     while IFS= read -r session <&3; do
-        jq -ne -L "$script_dir/lib" --arg execution "trial-$run" --arg session "$session" \
+        jq -ne -L "$trial_lib" --arg execution "trial-$run" --arg session "$session" \
             'include "contract"; $session | session_name($execution)' >/dev/null || continue
         session_dir="$scratch/runner-data/agent-sessions/$session"
         if grep -qxF -- "$session" "$scratch/archived-sessions"; then session_dir="$out/sessions/$session"; fi
@@ -884,7 +889,7 @@ for run in A B C; do
         fi
         for events do
             start_event_stream "$events"
-            jq -Rnc -L "$script_dir/lib" --arg run "$run" --arg session "$session" '
+            jq -Rnc -L "$trial_lib" --arg run "$run" --arg session "$session" '
                 include "contract";
                 def pointer: type=="string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
                 def valid_review:
@@ -968,7 +973,7 @@ printf 'run\tsession\tworker\trecord\tworker_verdict\tverdict\treason\tevidence\
 set -- "$scratch/runner-data/agent-sessions"/*.result.json
 if [ -f "$1" ]; then
     for run in A B C; do
-        jq -c -L "$script_dir/lib" --arg execution "trial-$run" --arg run "$run" --slurpfile reviews "$scratch/reviews.jsonl" '
+        jq -c -L "$trial_lib" --arg execution "trial-$run" --arg run "$run" --slurpfile reviews "$scratch/reviews.jsonl" '
             include "contract";
             select(.kind == "review" and (.session | session_name($execution))) | . as $result
             | ([$result.verdicts[]? | {record, verdict, reason, evidence: [.evidence[]? | strings]}]

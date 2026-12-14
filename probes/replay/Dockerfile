@@ -17,6 +17,10 @@ ENV CTX_MODELS_FILE=/etc/ctx-memory/replay-models.yml
 # which it sources, so the three travel together.
 COPY --from=trial --chown=0:0 --chmod=0755 /thread-trial.sh /usr/local/bin/
 COPY --from=trial --chown=0:0 --chmod=0644 /lib/reads.jq /lib/trial-reads.sh /usr/local/bin/lib/
+# The trial reads the checkout's contract.jq and sessions.sh from a library of its own, so a
+# released runner's older /usr/local/bin/lib, which that runner keeps reading, does not decide
+# how the trial reads its reports.
+COPY --from=trial --chown=0:0 --chmod=0644 /lib/contract.jq /lib/sessions.sh /usr/local/lib/ctx-trial/
 RUN rm -rf /opt/ctx-memory/skills
 COPY --from=skills --chown=0:0 / /opt/ctx-memory/skills/
 RUN find /opt/ctx-memory/skills -type d -exec chmod 0755 {} + \
