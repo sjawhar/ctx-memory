@@ -24,17 +24,26 @@
      cite that source, even though it does not settle the item. Write either change under
      that step's Close or update text rule.
 
-   A message of a thread the record does not cite changes the record only in one of two ways:
+   A message of a thread the record does not cite changes the record only in one of three
+   ways, which step 9 of `skill://ctx-memory-ingest/references/threads.md` defines:
+
    - **Its state.** A field of the record must take another value: its `status`,
      `superseded_by`, `owner`, `waiting_on`, `due` or `revisit_by`, the statement, question or
      promise it records, a metric's value, a meeting's date or attendees, or the outcome of a
      meeting row.
    - **The event it waits for.** The message reports, or may be, the very event the record
-     waits for or asks about: the act a commitment promises, by its owner; the answer a
-     question asks for; the condition a decision names as its end or revisit point; the
-     meeting itself. It also counts when the message reports that an occasion or deadline
-     the record names has taken place or passed, whether or not the item was done then. An
-     occasion that has only started has not taken place.
+     waits for: the act a commitment promises, by its owner; the answer a question asks for;
+     the condition a decision names as its end or revisit point; the meeting itself.
+   - **Its own people, after its day.** All three hold: the record is an open question or an
+     open commitment; a day the record names for its item (its `due` or `revisit_by`, a day
+     its title, question or promise names, or a day one of its quotes names, read against
+     that quote's source date) is earlier than the date of the message's timestamp, in UTC,
+     as ctx gives it; and the message's author is the record's `owner`, `raised_by`, a person
+     in its `waiting_on` or the author of a source it cites, writing about the record's
+     subject. Then update the record under step 5's Close or update text rule, citing the
+     message, or close it if the message settles it. A line that says no help or nothing is
+     needed is not a withdrawal, so it does not close the record as moot. A record's `date`
+     counts only when its title, question or promise names that day for the item.
 
    Any other fact from such a thread is context, and so is a step toward that event or an
    event of another item. Context is no change: confirm the record `unsettled`, with that
@@ -48,7 +57,7 @@
    record per batch, using the last-read `data.sha256` as `expect_sha256`. On `stale_record`,
    read again, reconcile and retry as that reference says. Unlike a thread worker, this
    reviewer may write a listed record when the proving message belongs to another thread in
-   `threads.json`, if that message changes the record in one of the two ways step 5 names.
+   `threads.json`, if that message changes the record in one of the three ways step 5 names.
    Do not emit thread-worker handoff notes or `record-review` lines.
 7. Immediately after each record is judged and any required write succeeds, print one line:
 
