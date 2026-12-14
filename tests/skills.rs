@@ -155,6 +155,52 @@ fn every_file_the_ingest_skill_names_ships_with_it() -> Result<()> {
     Ok(())
 }
 
+/// Whether the value a skill gives after `superseded_by:` names a record as `ctx record show`
+/// takes it, with `.md`: a path ending `.md`, or a `<placeholder>` that says so.
+fn superseded_by_names_a_record_path(value: &str) -> bool {
+    let value = value.trim();
+    let extension = Path::new(value)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str);
+    extension == Some("md")
+        || (value.starts_with('<') && value.ends_with('>') && value.contains(".md"))
+}
+
+/// A record's `superseded_by` names the replacing record by its path with `.md`, as the reader
+/// follows it with `ctx record show`; a bare path names no record. Each `superseded_by:` example
+/// the skills give says that form.
+#[test]
+fn every_superseded_by_example_names_a_record_path_with_md() -> Result<()> {
+    assert!(superseded_by_names_a_record_path(" metrics/a.md"));
+    assert!(!superseded_by_names_a_record_path(" <kept path>"));
+    let mut examples = Vec::new();
+    for skill in ["ctx-memory", "ctx-memory-ingest"] {
+        let text = markdown_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("skills")
+                .join(skill),
+        )?;
+        for line in text.lines() {
+            for rest in line.split("superseded_by:").skip(1) {
+                examples.push(rest.split('`').next().unwrap_or_default().to_owned());
+            }
+        }
+    }
+    assert!(
+        !examples.is_empty(),
+        "the skills give no superseded_by example, so this check reads nothing"
+    );
+    let bare: Vec<&String> = examples
+        .iter()
+        .filter(|value| !superseded_by_names_a_record_path(value))
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "a superseded_by example gives no record path with .md: {bare:?}"
+    );
+    Ok(())
+}
+
 /// An agent's skill list shows each skill by its description, and Oh My Pi cuts a description
 /// longer than 100 characters short while it has no compressed copy of it. The reading skill's
 /// description, read from its front matter, stays whole at that width.

@@ -60,7 +60,7 @@ Do not convert an incomplete search into a negative claim.
 ## Write the tree
 
 - Give every durable claim a distinctive verbatim quote of at most about 20 words, its source pointer or location, and an authority tier. Each fragment of the quote (the parts between `...` or `…`) needs at least 3 words or 12 letters and digits; a shorter one matches almost any text, so it is not counted as checked and cannot carry a tier 1 or 2 record. A record that makes several claims lists them under `quotes`, one entry per claim with its own `quote`, `source` and `tier`; `ctx cite verify` checks each entry against the source it names.
-- Keep superseded values. Mark the old value as superseded and link it to the record that replaced it.
+- Keep superseded values. Mark the old value as superseded and set `superseded_by` to the path, with `.md`, of the record that replaced it.
 - Give open decisions, commitments, and questions a `revisit_by` or `due` date.
 - Preserve raw sources and keep citations resolvable.
 - Run `ctx sweep` after writing. Structural findings must be fixed; stale records are a review queue.

@@ -35,16 +35,16 @@
    - **Closed:** A source shows the item done, answered, withdrawn, cancelled, moot or
      replaced. Use `completed` for a done commitment and `closed` for a withdrawn or
      unwanted commitment. Use `answered` for an answered question and `closed` for a
-     withdrawn or moot question. Use `superseded` and `superseded_by` for a replaced
-     decision. Keep every quote. Add `Closed on <source date>: <one sentence>` to the
-     body.
+     withdrawn or moot question. Use `superseded` and `superseded_by` (a path ending `.md`)
+     for a replaced decision. Keep every quote. Add `Closed on <source date>: <one sentence>`
+     to the body.
      Choose the status the source states: a question the source makes unnecessary without
      answering it is `closed`, not `answered`.
-   - **Updated** (a cited thread's message; other-thread.md rules another thread's record):
-     A source shows a fact that bears on the record's item and the record lacks, or supports
-     a field or status change. Such a fact need not answer the item: an event it depends on
-     happened, a need it serves lapsed, or an owner, date or plan changed. Cite the source
-     even when it does not settle the item. Change any affected fields.
+   - **Updated** (a cited thread's message; else other-thread.md): A source shows a fact that
+     bears on the record's item and the record lacks, or supports a field or status change.
+     Such a fact need not answer the item: an event it depends on happened, a need it serves
+     lapsed, or an owner, date or plan changed. Cite the source even when it does not settle
+     the item. Change any affected fields.
    - **Close or update text:** Write the source's quote if the record does not already
      quote it, then at most one sentence that says what the quote says. Do not add a link
      between sources, a cause, a purpose, a remaining gap or a next step that no cited
