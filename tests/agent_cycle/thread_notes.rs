@@ -1188,11 +1188,13 @@ fn a_context_only_decline_of_a_covered_note_goes_to_the_gate_which_keeps_its_own
     Ok(())
 }
 
-/// A gate result that is valid JSON but not an object gives no decline reason, so the note the
-/// cross step declined `context-only` is declined `unsupported` and does not hold the marker.
+/// A gate result that is valid JSON but not an object, or whose `declined` entries are not
+/// objects, gives no decline reason, so the note the cross step declined `context-only` is
+/// declined `unsupported` and does not hold the marker.
 #[test]
 fn a_gate_result_that_is_not_an_object_declines_the_note_unsupported() -> Result<()> {
-    for result in NON_OBJECT_RESULTS {
+    let entries_not_objects = [r#"{"declined":[1]}"#, r#"{"declined":["x",null]}"#];
+    for result in NON_OBJECT_RESULTS.into_iter().chain(entries_not_objects) {
         let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
         let context_only = cross(
             vec![],

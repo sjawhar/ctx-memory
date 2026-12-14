@@ -624,7 +624,8 @@ nothing is needed is not a withdrawal, so it does not close the record as moot. 
 counts as such a day only when its title, 'question' or 'what' names that day for the item. When the \
 source makes one of these, write it with the source's quote, the exact words that make it, state \
 nothing the quote does not, and change the status only under the Closed rules; otherwise write \
-nothing and decline the note with that step's reason."
+nothing and decline the note with that step's reason. A note whose thread starts with review: follows \
+the last paragraph of that step instead."
 	[ -z "${run_terminated-}" ] || return 1
 	gate_minutes="$CROSS_MINUTES"
 	if [ -n "${run_started-}" ]; then
