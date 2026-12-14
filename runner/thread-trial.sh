@@ -559,7 +559,7 @@ archive_sessions() {
             printf 'thread-trial: session %s not archived: %s; keeping it on the scratch\n' "$session" "$archive_reason" >&2
             continue
         fi
-        session_bytes="$(find "$out/sessions/$session" -type f -printf '%s\n' | awk '{n+=$1} END {printf "%.0f", n}')"
+        session_bytes="$(find "$session_dir" -type f -printf '%s\n' | awk '{n+=$1} END {printf "%.0f", n}')"
         if ! rm -rf "$session_dir"; then
             printf 'thread-trial: session %s archived; its scratch copy could not be removed\n' "$session" >&2
         fi
@@ -685,8 +685,6 @@ printf 'run\tcommit\tsession\tpath\n' >"$scratch/commit-log.tsv"
 printf 'run\tsession\tthread\trecord\tverdict\treason\tevidence\n' >"$scratch/reviews.tsv"
 : >"$scratch/changes.jsonl"
 : >"$scratch/reviews.jsonl"
-# Every session of the runs, in name order: those the scratch still holds and those archived to
-# $out/sessions, read from where each now is.
 {
     for session_dir in "$scratch"/runner-data/agent-sessions/*; do
         [ -d "$session_dir" ] || continue
@@ -700,10 +698,10 @@ for run in A B C; do
         --format='COMMIT%x09%H%x09%(trailers:key=Session,valueonly,separator=%x2C)' --name-only "$before..$head" |
         awk -F '\t' -v run="$run" 'BEGIN {OFS="\t"} $1=="COMMIT" {commit=$2; session=$3; next} NF && $0!="" {print run,commit,session,$0}' >>"$scratch/commit-log.tsv"
     while IFS= read -r session <&3; do
-        session_dir="$scratch/runner-data/agent-sessions/$session"
-        if grep -qxF -- "$session" "$scratch/archived-sessions"; then session_dir="$out/sessions/$session"; fi
         jq -ne -L "$script_dir/lib" --arg execution "trial-$run" --arg session "$session" \
             'include "contract"; $session | session_name($execution)' >/dev/null || continue
+        session_dir="$scratch/runner-data/agent-sessions/$session"
+        if grep -qxF -- "$session" "$scratch/archived-sessions"; then session_dir="$out/sessions/$session"; fi
         result="$scratch/runner-data/agent-sessions/$session.result.json"
         kind=-
         [ ! -f "$result" ] || kind="$(jq -r '.kind // "-"' "$result")"
