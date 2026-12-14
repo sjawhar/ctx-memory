@@ -375,8 +375,9 @@ prints its status and runs `docker rm -f`. When that removal fails too, it print
 cost line until one succeeds. It reports the elapsed time, observed cost, event count and whether
 it stopped the container (`yes`, `failed` when `docker stop` failed, or `unknown`); a cost stop
 exits 3. An interrupted probe, Ctrl-C included, tries to remove its container and its image, and
-gives each `docker rm -f` and `docker image rm` 5 seconds. When its last container removal fails, it
-prints the same `may remain` line. It reports the cost as `unknown` when the monitor did not read
+gives each `docker rm -f` and `docker image rm` 5 seconds, then kills the client a second later.
+When its last container removal fails, it prints the same `may remain` line. It reports the cost
+as `unknown` when the monitor did not read
 the container's output to its end or a client had to be killed. An interrupt while `docker create`
 runs makes the probe wait up to 15 minutes for the create, so it can remove the container, and it
 says so; when the create outlasts that, it names the container to remove with `docker rm -f` and

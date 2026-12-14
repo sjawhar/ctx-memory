@@ -18,7 +18,9 @@ finish() {
     exit_status=$?
     trap - EXIT
     trap '' HUP INT TERM
-    [ -z "$container" ] || timeout 5 docker rm -f "$container" >/dev/null 2>&1 || :
+    # TERM is ignored from here on, and uutils timeout (Ubuntu 26.04's) leaves it ignored in the
+    # command it runs, so each bounded call below sends KILL a second after its TERM.
+    [ -z "$container" ] || timeout -k 1 5 docker rm -f "$container" >/dev/null 2>&1 || :
     if [ -n "$stop_requested" ] && [ -n "$run_pid$tee_pid$parser_pid$monitor_pid" ]; then
         owner_pid=$$
         if mkfifo "$private/watchdog-ready"; then
@@ -40,7 +42,7 @@ finish() {
             ) &
             watchdog_pid=$!
             # shellcheck disable=SC2016
-            if ! timeout 5 sh -c 'read -r ready <"$1" && [ "$ready" = ready ]' sh "$private/watchdog-ready"; then
+            if ! timeout -k 1 5 sh -c 'read -r ready <"$1" && [ "$ready" = ready ]' sh "$private/watchdog-ready"; then
                 kill -KILL "$watchdog_pid" 2>/dev/null || :
                 wait "$watchdog_pid" 2>/dev/null || :
                 watchdog_pid=''
@@ -60,7 +62,7 @@ finish() {
         kill "$watchdog_pid" 2>/dev/null || :
         wait "$watchdog_pid" 2>/dev/null || :
     fi
-    if [ -n "$container" ] && ! timeout 5 docker rm -f "$container" >/dev/null 2>&1; then
+    if [ -n "$container" ] && ! timeout -k 1 5 docker rm -f "$container" >/dev/null 2>&1; then
         printf 'replay-probe: container %s may remain; remove it with docker rm -f %s\n' \
             "$container" "$container" >&2
     fi
@@ -80,7 +82,7 @@ finish() {
     elapsed=$(($(date +%s) - started))
     printf 'replay-probe: monitor: elapsed_seconds=%s observed_cost=%s message_end_events=%s stopped=%s\n' \
         "$elapsed" "$observed" "$events" "$stopped" >&2
-    [ -z "$image" ] || timeout 5 docker image rm "$image" >/dev/null 2>&1 || :
+    [ -z "$image" ] || timeout -k 1 5 docker image rm "$image" >/dev/null 2>&1 || :
     [ -z "$private" ] || rm -rf "$private"
     exit "$exit_status"
 }
@@ -122,8 +124,8 @@ fi
 # Whether awk, with the options given, acts on a line of a pipe before the pipe ends, as the
 # monitor must for each cost line. mawk reads a pipe in blocks unless it runs with -Winteractive.
 reads_by_line() {
-    { i=0; while [ "$i" -lt 60 ]; do printf 'line\n' || exit 0; sleep 0.1; i=$((i + 1)); done; } 2>/dev/null |
-        timeout 5 awk "$@" '{ print "seen"; exit }' 2>/dev/null | grep -q seen
+    { i=0; while [ "$i" -lt 100 ]; do printf 'line\n' || exit 0; sleep 0.1; i=$((i + 1)); done; } 2>/dev/null |
+        timeout -k 1 5 awk "$@" '{ print "seen"; exit }' 2>/dev/null | grep -q seen
 }
 awk_line_option=''
 if ! reads_by_line; then
@@ -255,7 +257,7 @@ awk ${awk_line_option:+"$awk_line_option"} -v limit="$max_cost" -v container="$c
         close(result)
     }
     function remove() {
-        if (system("timeout 5 docker rm -f " container " >/dev/null 2>&1") != 0) return 0
+        if (system("timeout -k 1 5 docker rm -f " container " >/dev/null 2>&1") != 0) return 0
         removed = 1
         printf "replay-probe: monitor: removed container %s\n", container > "/dev/stderr"
         return 1
