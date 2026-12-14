@@ -1,6 +1,6 @@
 use std::process::Command;
 
-pub const ECHO_ENV_NAMES: [&str; 22] = [
+pub const ECHO_ENV_NAMES: [&str; 24] = [
     "ECHO_REQUEST_OUT",
     "ECHO_SLEEP",
     "ECHO_PID_OUT",
