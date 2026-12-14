@@ -121,7 +121,7 @@ while IFS="$tab" read -r path _ || [ -n "$path" ]; do
     mkfifo "$session/events"
     tee "$out/claims/$name.events.jsonl" <"$session/events" |
         jq --unbuffered -Rc 'fromjson? | select(.type? == "message_end" and .message.role? == "assistant")
-            | .message.usage.cost.total? | numbers | {type:"message_end",cost:.}' &
+            | {type:"message_end",cost:(.message.usage.cost.total? // null)}' &
     events_pid=$!
     env HOME="$session/home" XDG_DATA_HOME="$session/data" XDG_STATE_HOME="$session/state" \
         XDG_CACHE_HOME="$session/cache" XDG_CONFIG_HOME="$session/config" \

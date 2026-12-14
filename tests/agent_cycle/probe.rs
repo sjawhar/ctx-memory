@@ -1833,6 +1833,8 @@ fn p6_p7_and_the_sibling_thread_share_one_run_b_session() -> Result<()> {
     Ok(())
 }
 
+/// Runs a probe whose container runs `claims.sh` with a stand-in model whose one turn costs `cost`,
+/// or carries usage with no cost when `cost` is `none`.
 fn run_claims_cost_probe(cost: &str) -> Result<(Output, String, String)> {
     let rig = Rig::new()?;
     let made = Command::new("sh")
@@ -1849,11 +1851,22 @@ fn run_claims_cost_probe(cost: &str) -> Result<(Output, String, String)> {
     let bin = rig.root.join("bin");
     std::fs::create_dir_all(&bin)?;
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ctx"), bin.join("ctx"))?;
+    let model = if cost == "none" {
+        FAKE_CLAIMS_MODEL.replace(
+            "\"usage\":{\"cost\":{\"total\":0.25}}",
+            "\"usage\":{\"input\":1,\"output\":1}",
+        )
+    } else {
+        FAKE_CLAIMS_MODEL.replace("total\":0.25", &format!("total\":{cost}"))
+    };
+    ensure!(
+        model != FAKE_CLAIMS_MODEL || cost == "0.25",
+        "cost not set in the stand-in"
+    );
     write_executable(
         &bin.join("omp"),
         &format!(
-            "{}\nif [ \"$TEST_WAIT_FOR_STOP\" = yes ]; then timeout 15 sh -c 'while [ ! -e \"$1\" ]; do sleep 0.02; done' sh \"$TEST_ROOT/claims-stopped\" || exit 9; fi\n",
-            FAKE_CLAIMS_MODEL.replace("total\":0.25", &format!("total\":{cost}"))
+            "{model}\nif [ \"$TEST_WAIT_FOR_STOP\" = yes ]; then timeout 15 sh -c 'while [ ! -e \"$1\" ]; do sleep 0.02; done' sh \"$TEST_ROOT/claims-stopped\" || exit 9; fi\n"
         ),
     )?;
     write_executable(
@@ -1873,7 +1886,7 @@ esac
         .arg(rig.root.join("probe-out"))
         .env(
             "TEST_WAIT_FOR_STOP",
-            if cost == "61" { "yes" } else { "no" },
+            if cost == "0.25" { "no" } else { "yes" },
         )
         .env_remove("CTX_MEMORY_REMOTE")
         .output()?;
@@ -1910,6 +1923,23 @@ fn the_monitor_stops_when_claims_cost_alone_exceeds_the_limit() -> Result<()> {
         "{calls}"
     );
     assert!(events.contains("\"total\":0.25"), "{events}");
+    Ok(())
+}
+
+/// A claims turn with no cost reaches the monitor, which stops the container at it, as it does
+/// at a trial turn with no cost.
+#[test]
+fn the_monitor_stops_at_a_claims_turn_without_a_cost() -> Result<()> {
+    let (out, calls, events) = run_claims_cost_probe("none")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("observed_cost=unknown"), "{stderr}");
+    assert!(stderr.contains("stopped=unknown-cost"), "{stderr}");
+    assert!(calls.lines().any(|line| line == "stop-live"), "{calls}");
+    assert!(
+        events.contains("\"usage\":{\"input\":1,\"output\":1}"),
+        "{events}"
+    );
     Ok(())
 }
 
