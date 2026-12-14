@@ -146,7 +146,7 @@ esac
 # be, since a name holds no '.'. So no attempt meets an earlier one's transcript, capture, status,
 # end or termination marker, or result at its own sessions' names. Its sessions are run_name
 # (a cycle's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker),
-# run_name.r<R>x[r] (a cross-thread step), run_name.r<R>g (a cite gate) and
+# run_name.r<R>v<K> (a review), run_name.r<R>x[r] (a cross-thread step), run_name.r<R>g (a cite gate) and
 # run_name.c<K>[r|a|b] (a maintenance pass's chunk, its fresh session and its two halves), the
 # names contract.jq's session_name takes; the longest,
 # "<name>.a99-retry", fits the 128 characters a session id may hold.
@@ -182,6 +182,17 @@ case "$CTX_THREADS_PER_SESSION" in
 *) refuse "CTX_THREADS_PER_SESSION must be a whole number from 1 to 50: '$CTX_THREADS_PER_SESSION'" ;;
 esac
 
+CTX_REVIEW_WORKERS="${CTX_REVIEW_WORKERS:-$((3 * CTX_INGEST_WORKERS))}"
+case "$CTX_REVIEW_WORKERS" in
+[1-9] | 1[0-9] | 2[0-4]) ;;
+*) refuse "CTX_REVIEW_WORKERS must be a whole number from 1 to 24: '$CTX_REVIEW_WORKERS'" ;;
+esac
+if [ "${CTX_REVIEW_CLOSED_PATHS+x}" = x ]; then
+	case "$CTX_REVIEW_CLOSED_PATHS" in
+	"" | :* | *: | *::* | [!/]*) refuse "CTX_REVIEW_CLOSED_PATHS must name absolute paths: '$CTX_REVIEW_CLOSED_PATHS'" ;;
+	*:[!/]*) refuse "CTX_REVIEW_CLOSED_PATHS must name absolute paths: '$CTX_REVIEW_CLOSED_PATHS'" ;;
+	esac
+fi
 # The user the session runs as, the file it reads the model key from, and the models.yml it reads
 # its one model provider from, written from CTX_MODELS_FILE. The user and its HOME are the
 # image's own (docs/deployment.md, "The ingest cycle").
@@ -201,6 +212,7 @@ replay_file=
 release_key=
 release_reason=
 replay_mode=false
+review_only=false
 case "$#:${1:-}" in
 0:) ;;
 2:maintain)
@@ -210,8 +222,9 @@ case "$#:${1:-}" in
 	esac
 	;;
 2:replay) replay_file="$2"; CTX_INGEST_MODE=threads; replay_mode=true ;;
+1:review) review_only=true; CTX_INGEST_MODE=threads ;;
 3:release) release_key="$2"; release_reason="$3"; CTX_INGEST_MODE=threads ;;
-*) refuse "usage: run-cycle.sh [maintain <pass> | replay <absolute pointers file> | release <thread key> <reason>]" ;;
+*) refuse "usage: run-cycle.sh [maintain <pass> | replay <absolute pointers file> | review | release <thread key> <reason>]" ;;
 esac
 
 # One run of each role at a time. Cloud Scheduler starts the job on its schedule whether or not
@@ -351,7 +364,7 @@ done
 # followed or not, and neither a file it holds, the directory nor a directory above them may be
 # ctx-agent's or writable by group or others, so no one but root could have put a file or a link
 # there.
-RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh threads.sh"
+RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh threads.sh review.sh"
 case "$0" in
 */*) runner_lib="${0%/*}" ;;
 *) runner_lib=. ;;
@@ -376,6 +389,8 @@ done
 . "$runner_lib/context.sh"
 # shellcheck source=lib/threads.sh
 . "$runner_lib/threads.sh"
+# shellcheck source=lib/review.sh
+. "$runner_lib/review.sh"
 # shellcheck source=lib/passes.sh
 . "$runner_lib/passes.sh"
 
@@ -496,7 +511,7 @@ EOF
 # be too large for the server to answer at all.
 pending=
 windows=0
-if [ -z "$pass" ] && [ -z "$replay_file" ]; then
+if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
 	if [ -n "${CTX_CYCLE_MAX_WINDOWS-}" ]; then
 		set -- --limit "$CTX_CYCLE_MAX_WINDOWS"
 	else
@@ -518,7 +533,7 @@ if [ -z "$pass" ] && [ -z "$replay_file" ]; then
 		exit "$status"
 	fi
 
-	if [ "$windows" -eq 0 ] && [ -z "$release_key" ]; then
+	if [ "$windows" -eq 0 ] && [ -z "$release_key" ] && [ "$CTX_INGEST_MODE" != threads ]; then
 		echo "run-cycle: no pending windows; nothing to ingest"
 		exit 0
 	fi
@@ -568,13 +583,14 @@ printf '%s\n' "$unsealed" | while IFS= read -r dir; do
 	fi
 done
 # A capture that a seal could not move stays beside its directory (seal_session). Once that
-# directory is sealed, root's and closed to writes, no session of it is running, so it is moved
-# in now. A directory still open belongs to a cycle that may still run, or that the loop above
-# just left alone.
+# directory is sealed, root's and closed to writes, and its start stamp is old, no session of it is
+# running, so it is moved in now. A directory still open, or one whose session started recently,
+# belongs to a cycle that may still run, or that the loop above just left alone.
 for capture in "$CTX_DATA_DIR"/agent-sessions/*.events.json; do
 	dir="${capture%.events.json}"
 	[ -f "$capture" ] && [ "$dir" != "$session_dir" ] || continue
 	[ -n "$(find "$dir" -maxdepth 0 -type d -user 0 ! -perm /022 2>/dev/null)" ] || continue
+	! session_is_live "$dir" || continue
 	if seal_session "$dir"; then
 		echo "run-cycle: moved $capture, which a cycle could not move, into $dir"
 	fi

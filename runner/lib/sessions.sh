@@ -301,11 +301,15 @@ start_session() {
 	rm -f "$start_dir/.started"
 	: >"$start_dir/.started"
 	chmod 0644 "$start_dir/.started"
+	# Every session runs as the same user, those of other runs and passes too, and a session's
+	# transcript holds its verdicts. So omp keeps none (--no-session): the capture, root's 0600 from
+	# creation, is the session's only transcript, and only root reads it. The directory stays the
+	# session's, empty, so a live session's directory never looks sealed.
 	chown "$AGENT_USER" "$start_dir"
 	opened_sessions="${opened_sessions-}
 $start_dir"
 	event_log="$start_dir.events.json"
-	: >"$event_log"
+	(umask 077 && : >"$event_log") || return 1
 	printf '%s\n' "$start_minutes" >"$start_dir.minutes"
 	chmod 0644 "$start_dir.minutes"
 	set -- setpriv --reuid="$AGENT_USER" --regid="$agent_group" --init-groups --no-new-privs \
@@ -318,8 +322,8 @@ $start_dir"
 		--trusted-extension "$runner_root/ctx-record.ts" \
 		--no-lsp \
 		--model "$CTX_MODEL" \
-		--session-dir "$start_dir" \
 		--max-time "${start_minutes}m" \
+		--no-session \
 		"$start_prompt"
 
 	(
@@ -538,21 +542,27 @@ model_error_fields() {
 }
 
 # Writes $1.result.json, the result of session $1 that thread-report.sh reads: its name, kind $2
-# (worker, cross or chunk), its start and end times, status $3 (judge_session's), its cost and its
-# model turns, and the fields of JSON object $4, which the mode that ran it builds from its own
-# assignment and result: `threads` and `done` for each kind (threads.sh's thread_session_fields),
-# and `records` for a pass's chunk (passes.sh).
+# (worker, review, cross or chunk), its start and end times, status $3 (judge_session's), its cost
+# and its model turns, and the fields of JSON object $4, which the mode that ran it builds from its
+# own assignment and result: `threads` and `done` for each kind (threads.sh's thread_session_fields),
+# and `records` for a pass's chunk (passes.sh). A review's result names its verdicts and the worker
+# it reviewed, so it is root's 0600 from creation; root reads every result.
 write_session_result() {
 	result_end="$(cat "$1.ended")"
 	result_start="$(stat -c %Y "$1/.started")"
-	{ printf '%s\n' "$4"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "$2" \
-		--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$3" '
-		(input|fromjson) as $fields
-		| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
-		| {session:$session,kind:$kind} + $fields
-		+ {started:$started,ended:$ended,status:$status,
-			cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
-				then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
+	result_mode=0644
+	[ "$2" != review ] || result_mode=0600
+	(
+		[ "$2" != review ] || umask 077
+		{ printf '%s\n' "$4"; cat "$1.events.json"; } | jq -Rnc --arg session "${1##*/}" --arg kind "$2" \
+			--argjson started "$result_start" --argjson ended "$result_end" --argjson status "$3" '
+			(input|fromjson) as $fields
+			| [inputs|fromjson?|select(.type=="message_end" and .message.role=="assistant")|.message] as $turns
+			| {session:$session,kind:$kind} + $fields
+			+ {started:$started,ended:$ended,status:$status,
+				cost:(if ($turns|length)>0 and all($turns[]; (.usage.cost.total|type)=="number")
+					then [$turns[].usage.cost.total]|add else null end),turns:($turns|length)}' >"$1.result.json"
+	)
 	chown 0:0 "$1.result.json"
-	chmod 0644 "$1.result.json"
+	chmod "$result_mode" "$1.result.json"
 }

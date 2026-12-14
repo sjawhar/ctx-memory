@@ -2864,6 +2864,217 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+fn no_file_a_review_session_can_read_holds_a_worker_verdict_as_root() -> Result<()> {
+    let _user = AgentUser::make()?;
+    for (label, open) in [
+        ("review-isolation-closed", false),
+        ("review-isolation-open", true),
+    ] {
+        review_isolation_mode(label, open)?;
+    }
+    Ok(())
+}
+
+/// One control mode of [`no_file_a_review_session_can_read_holds_a_worker_verdict_as_root`]:
+/// `open` renders `CTX_REVIEW_CLOSED_PATHS` the way Cloud Storage FUSE would (0755/0644), which
+/// the isolation check must refuse; closed (0700/0600) lets the review start.
+fn review_isolation_mode(label: &str, open: bool) -> Result<()> {
+    use crate::thread_fixtures::{answer, thread};
+    use serde_json::json;
+
+    // Keep the fixtures for inspection, including on failure.
+    let h = std::mem::ManuallyDrop::new(crate::thread_fixtures::Harness::new(label)?);
+    prepare_review_isolation_fixture(&h)?;
+    let mut assigned = thread("A", 1, &["w1"]);
+    assigned
+        .as_object_mut()
+        .context("thread fixture is not a JSON object")?
+        .insert("records".into(), json!(["decisions/x.md"]));
+    h.put("pending", &answer(&[("w1", None)], &[assigned]))?;
+    h.put(
+        "answers",
+        &json!([{"text": concat!(
+            "record-review {\"thread\":\"A\",\"record\":\"decisions/x.md\",",
+            "\"verdict\":\"unchanged\",\"reason\":\"current\",\"evidence\":[]}\n",
+            "thread-result {\"done\":[{\"thread\":\"A\",\"dispositions\":",
+            "[{\"reason\":\"nothing-new\",\"pointers\":[\"A/0\"]}]}],\"notes\":[]}"
+        )}]),
+    )?;
+
+    write_review_isolation_scripts(&h)?;
+
+    let locking = script_function("lock_round_workers")?.replacen(
+        "lock_round_workers() {",
+        "original_lock_round_workers() {",
+        1,
+    );
+    let script = format!(
+        r#"
+umask 022
+{as_agent}
+{seal}
+{locking}
+chown() {{ command chown "$@"; }}
+getent() {{ command getent "$@"; }}
+lock_round_workers() {{
+    "$TEST_ROOT/scan" > "$TEST_ROOT/before-lock-scan"
+    original_lock_round_workers "$@"
+}}
+agent_group=$(id -g ctx-agent)
+export CTX_DATA_DIR
+CTX_REVIEW_CLOSED_PATHS="$TEST_ROOT/out"
+CTX_REVIEW_WORKERS=1
+TMPDIR="$TEST_ROOT/tmp"
+export TMPDIR
+round_gate_items='[]'
+run_thread_round 1
+"#,
+        as_agent = script_function("as_agent_user")?,
+        seal = script_function("seal_session")?,
+    );
+    let output = h
+        .command(&script)?
+        .env("OUT_DIR_MODE", if open { "0755" } else { "0700" })
+        .env("OUT_FILE_MODE", if open { "0644" } else { "0600" })
+        .output()?;
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(output.status.success(), "{label}: {log}");
+    check_review_isolation_outcome(&h, label, open, &log)
+}
+
+/// Opens [`Harness`](crate::thread_fixtures::Harness)'s tree to the session's user as the mount
+/// would render it, and makes `ctx-agent` a fixture home it owns so the verdict scan has a HOME
+/// to search.
+fn prepare_review_isolation_fixture(h: &crate::thread_fixtures::Harness) -> Result<()> {
+    std::fs::set_permissions(&h.root, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::create_dir_all(h.root.join("tmp"))?;
+    for dir in ["data", "data/agent-sessions", "data/dispositions", "tmp"] {
+        std::fs::set_permissions(h.root.join(dir), std::fs::Permissions::from_mode(0o755))?;
+    }
+    let home = h.root.join("agent-home");
+    std::fs::create_dir(&home)?;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    ensure!(
+        Command::new("chown")
+            .arg("ctx-agent")
+            .arg(&home)
+            .status()?
+            .success(),
+        "giving ctx-agent its fixture home"
+    );
+    ensure!(
+        Command::new("usermod")
+            .arg("-d")
+            .arg(&home)
+            .arg("ctx-agent")
+            .status()?
+            .success(),
+        "setting ctx-agent's fixture home"
+    );
+    Ok(())
+}
+
+/// The stand-ins the isolation round runs: `scan` greps for a worker verdict as `ctx-agent`,
+/// `after-session` leaves the worker's capture and session file and a copy of its directory in
+/// `out` rendered as `OUT_DIR_MODE`/`OUT_FILE_MODE`, and `on-review-start` records that a review
+/// session began and the scan it then sees.
+fn write_review_isolation_scripts(h: &crate::thread_fixtures::Harness) -> Result<()> {
+    write_executable(
+        &h.root.join("scan"),
+        r#"#!/bin/sh
+home=$(getent passwd ctx-agent | cut -d: -f6)
+setpriv --reuid=ctx-agent --regid="$(id -g ctx-agent)" --init-groups \
+    grep -rlsF -e 'record-review ' -e '"verdict":"unchanged"' \
+    "$CTX_DATA_DIR" "$home" "$TMPDIR" || :
+"#,
+    )?;
+    write_executable(
+        &h.root.join("after-session"),
+        r#"#!/bin/sh
+case "$1" in
+*.r1w1)
+    chown ctx-agent "$1"
+    setpriv --reuid=ctx-agent --regid="$(id -g ctx-agent)" --init-groups \
+        sh -c 'printf "%s\n" "$2" > "$1/session.jsonl"' sh "$1" \
+        'record-review {"thread":"A","record":"decisions/x.md","verdict":"unchanged","reason":"current","evidence":[]}'
+    mkdir "$TEST_ROOT/out"
+    cp -R "$1" "$TEST_ROOT/out/"
+    chown -R 0:0 "$TEST_ROOT/out"
+    find "$TEST_ROOT/out" -type d -exec chmod "$OUT_DIR_MODE" {} +
+    find "$TEST_ROOT/out" -type f -exec chmod "$OUT_FILE_MODE" {} +
+    ;;
+esac
+"#,
+    )?;
+    write_executable(
+        &h.root.join("on-review-start"),
+        r#"#!/bin/sh
+"$TEST_ROOT/scan" > "$TEST_ROOT/review-scan"
+: > "$TEST_ROOT/review-started"
+"#,
+    )?;
+    Ok(())
+}
+
+/// The round's control and outcome: before the lock a review session could read both worker
+/// verdicts; after it, an open closed path refuses the review and a closed one lets it start
+/// with nothing a reviewer can read.
+fn check_review_isolation_outcome(
+    h: &crate::thread_fixtures::Harness,
+    label: &str,
+    open: bool,
+    log: &str,
+) -> Result<()> {
+    use crate::thread_fixtures::field;
+
+    let before = std::fs::read_to_string(h.root.join("before-lock-scan"))?;
+    let capture = h
+        .root
+        .join("data/agent-sessions/trial-test.r1w1.events.json");
+    let session_file = h
+        .root
+        .join("data/agent-sessions/trial-test.r1w1/session.jsonl");
+    ensure!(
+        before.lines().any(|line| line == capture.to_string_lossy())
+            && before
+                .lines()
+                .any(|line| line == session_file.to_string_lossy()),
+        "{label}: pre-lock scan missed the readable worker verdicts: {before}"
+    );
+    let review = h.get("data/agent-sessions/trial-test.r1.review-round.json")?;
+    if open {
+        let refused = format!(
+            "closed path {} is readable by ctx-agent; no review this round",
+            h.root.join("out").display()
+        );
+        ensure!(
+            !h.root.join("review-started").exists()
+                && log.contains(&refused)
+                && field(&review, "/isolation")? == "failed",
+            "{label}: open closed-path control did not stop review: {log}\n{review}"
+        );
+    } else {
+        ensure!(
+            h.root.join("review-started").exists()
+                && !log.contains("closed path")
+                && field(&review, "/isolation")? == "passed",
+            "{label}: review did not start with isolation passed: {log}\n{review}"
+        );
+        let readable = std::fs::read_to_string(h.root.join("review-scan"))?;
+        ensure!(
+            readable.is_empty(),
+            "{label}: reviewer can read worker verdicts: {readable}"
+        );
+    }
+    Ok(())
+}
+
 fn parallel_session_fixture(
     long: bool,
 ) -> Result<(PathBuf, std::process::Output, std::time::Duration)> {
@@ -3099,6 +3310,7 @@ while [ "$#" -gt 0 ]; do
     if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
     shift
 done
+[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
 result=$(jq -c '{done:[.threads[]|{thread:.thread_key,dispositions:[{reason:"nothing-new",pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
 jq -nc --arg text "thread-result $result" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
 "#;
@@ -3146,6 +3358,7 @@ while [ "$#" -gt 0 ]; do
     if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
     shift
 done
+[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
 case "$dir" in
 *x)
     if [ "$TEST_ACK" = yes ]; then
@@ -3218,6 +3431,7 @@ while [ "$#" -gt 0 ]; do
     if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
     shift
 done
+[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
 stale='{"version":1,"command":"record put","error":{"message":"stale_record: decisions/renewal.md changed since the writer read it; read it again with ctx record show and write it again"}}'
 landed='{"exitCode":0,"changes":[{"path":"decisions/renewal.md","changed":true}]}'
 put() {
@@ -3353,4 +3567,78 @@ fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_writ
         "3s and 1s children ended {difference}s apart: {first}, {second}"
     );
     remove_scratch(&root)
+}
+
+#[test]
+fn run_cycle_review_runs_review_only_rounds_and_moves_no_marker() -> Result<()> {
+    let rig = CycleRig::new("review-verb")?;
+    rig.pretend_root()?;
+    let sessions = rig.data.join("agent-sessions");
+    std::fs::create_dir_all(&sessions)?;
+    std::fs::write(sessions.join("thread-state.json"), serde_json::json!({
+        "version":1, "handled":{}, "failed":{}, "notes":[],
+        "reviews":[{"record":"decisions/x.md","worker":"earlier.r1w1","threads":["A"],"attempts":0}],
+        "review_waiting":[]
+    }).to_string())?;
+    std::fs::write(
+        sessions.join("earlier.r1w1.threads.json"),
+        serde_json::json!({
+            "replay":true,"threads":[{"thread_key":"A","stored_messages":1}]
+        })
+        .to_string(),
+    )?;
+    write_executable(&rig.bin.join("getent"), &format!(
+        "#!/bin/sh\nif [ \"$1 $2\" = 'passwd ctx-agent' ]; then printf 'ctx-agent:x:1000:1000::{}:/bin/sh\\n'; else exec /usr/bin/getent \"$@\"; fi\n",
+        rig.home().display()
+    ))?;
+    let calls = rig.root.join("review-ctx-calls");
+    let ctx = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *'marker show'*) printf '%s\n' '{{"data":{{"marker":null}}}}' ;;
+  *'record show'*) printf '%s\n' '{{"data":{{"frontmatter":{{"type":"decision","status":"open"}},"cites":[]}}}}' ;;
+  *'rules'*) printf '%s\n' '{{"data":{{"cycle_log":null}}}}' ;;
+  *) printf '%s\n' '{{"data":{{}}}}' ;;
+esac
+"#,
+        calls.display()
+    );
+    // A session has no directory argument, so the stand-in finds its inputs by its session name.
+    let omp = r#"#!/bin/sh
+review="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION.inputs/review.json"
+text=$(jq -r '[.records[] | "review-verdict "+({record:.,verdict:"confirmed",reason:"current",evidence:["echo:C0EXAMPLE01/1"]}|tojson)] + ["review-result "+({reviewed:.records}|tojson)] | join("\n")' "$review")
+jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
+"#;
+    let out = rig
+        .session_command(&ctx, omp, &[])?
+        .arg("review")
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = std::fs::read_to_string(calls)?;
+    assert!(
+        !calls.lines().any(|line| line.contains("pending")),
+        "{calls}"
+    );
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.contains("marker advance") || line.contains("marker page")),
+        "{calls}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("1 record(s): 1 confirmed"), "{stderr}");
+    assert!(!stderr.contains("abandoned"), "{stderr}");
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(sessions.join("thread-state.json"))?)?;
+    assert_eq!(
+        crate::thread_fixtures::field(&state, "/reviews")?,
+        &serde_json::json!([])
+    );
+    rig.remove()
 }

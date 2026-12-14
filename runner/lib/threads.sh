@@ -1,13 +1,15 @@
 # shellcheck shell=sh disable=SC2154
 # The ingest runner's thread mode, which run-cycle.sh sources from the directory lib beside it
 # after its checks: each round assigns the pending threads to parallel worker sessions, reads
-# their results into the disposition ledger and the thread state, settles the notes they hand on
-# in one cross-thread session, and moves the marker past the windows whose every thread is done;
-# replay and release run the same state and ledger rules. It starts and judges sessions with
-# sessions.sh and writes the ledger and moves the marker with ledger.sh. The settings and state it
-# reads beyond its own (runner_lib, run_name, nonce, pending) are the entrypoint's, set before it
-# calls these functions, which a check of this file alone cannot see; so it leaves SC2154 out.
-# Its sessions are named after the run: run_name.r<R>w<K> and run_name.r<R>x[r].
+# their results into the disposition ledger and the thread state, has review sessions judge the
+# records the workers left unchanged (review.sh), settles the notes the workers hand on in one
+# cross-thread session, and moves the marker past the windows whose every thread is done; replay
+# and release run the same state and ledger rules. It starts and judges sessions with sessions.sh
+# and writes the ledger and moves the marker with ledger.sh. The settings and state it reads
+# beyond its own (runner_lib, run_name, nonce, pending) are the entrypoint's, set before it calls
+# these functions, which a check of this file alone cannot see; so it leaves SC2154 out.
+# Its sessions are named after the run: run_name.r<R>w<K>, run_name.r<R>v<K>, run_name.r<R>x[r]
+# and run_name.r<R>g.
 
 # A thread run's limits, in minutes unless named otherwise: the whole run, a worker session at
 # most, the time kept back for the cross-thread step, the least a new round's workers need, the
@@ -15,6 +17,12 @@
 RUN_MINUTES=50
 WORKER_MINUTES=25
 CROSS_MINUTES=15
+# shellcheck disable=SC2034
+REVIEW_MINUTES=15
+REVIEW_RESERVE_MINUTES=10
+MIN_REVIEW_MINUTES=5
+# shellcheck disable=SC2034
+REVIEW_RECORDS_PER_SESSION=8
 MIN_WORKER_MINUTES=10
 MAX_ROUNDS=9
 MESSAGES_PER_SESSION=150
@@ -78,50 +86,6 @@ thread_result() {
 		printf '%s\n' '{"done":[],"notes":[]}'
 }
 
-# Convert unsettled reviews outside the evidence pointer's listed thread into cross-thread notes.
-# Citations are read after all workers finish, before the cross-thread session starts.
-review_notes() {
-	(
-	[ "$3" -eq 0 ] || { printf '%s\n' '[]'; return; }
-	candidates="$(last_model_message "$1.events.json" | jq -c -L "$runner_lib" --slurpfile assignment "$2" '
-		include "contract";
-		def pointer: type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
-		[.content[]? | select(.type=="text") | .text] | join("") | split("\n")
-		| [ .[] | select(startswith("record-review ")) | ltrimstr("record-review ") | fromjson?
-			| objects | select(.verdict=="unchanged" and .reason=="unsettled")
-			| select(.record|record_path) | select((.evidence|type)=="array") | select(.evidence[0]|pointer)
-			| . as $review
-			| select(any($assignment[0].threads[]; .thread_key==$review.thread))
-			| {thread,record,pointer:.evidence[0],change:"review"} ]
-		| unique_by(note_identity)')"
-	printf '%s\n' "$candidates" | jq -c '.[]' | while IFS= read -r candidate; do
-		path="$(printf '%s' "$candidate" | jq -r '.record')"
-		pointer="$(printf '%s' "$candidate" | jq -r '.pointer')"
-		if evidence_answer="$(ctx thread --json "$pointer" 2>/dev/null)" &&
-			evidence_key="$(printf '%s' "$evidence_answer" | jq -er '.data.threads[0].thread_key | strings | select(length>0)' 2>/dev/null)"; then
-			if jq -e --arg key "$evidence_key" --arg path "$path" \
-				'any(.threads[]; .thread_key==$key and any(.records[]?; .==$path))' "$2" >/dev/null; then
-				continue
-			fi
-		else
-			echo "run-cycle: could not determine the thread of $pointer; sending review note" >&2
-		fi
-		if shown="$(ctx record show "$path" --json)"; then
-			if printf '%s' "$shown" | jq -e --arg pointer "$pointer" '.data.cites | arrays | index($pointer) != null' >/dev/null; then
-				continue
-			fi
-		else
-			if printf '%s' "$shown" | jq -e --arg path "$path" \
-				'.version==1 and .command=="record show" and .error.message==($path+" names no record of this tree")' >/dev/null 2>&1; then
-				echo "run-cycle: round $round: $path names no record; no review note" >&2
-				continue
-			fi
-			echo "run-cycle: could not read citations for $path; sending review note" >&2
-		fi
-		printf '%s\n' "$candidate"
-	done | jq -sc '.'
-	)
-}
 
 # The fields a worker's or the cross-thread step's result adds (write_session_result): the thread
 # keys of assignment file $1, and the done entries of result $2, a thread_result answer.
@@ -156,9 +120,9 @@ load_thread_state() {
 	if as_agent_user /usr/bin/test -w "$thread_state_file"; then
 		refuse "$AGENT_USER can rewrite $thread_state_file"
 	fi
-	thread_state='{"version":1,"handled":{},"failed":{},"notes":[]}'
+	thread_state='{"version":1,"handled":{},"failed":{},"notes":[],"reviews":[],"review_waiting":[]}'
 	if [ -f "$thread_state_file" ]; then
-		thread_state="$(jq -ce 'select(.version==1 and (.handled|type)=="object" and (.failed|type)=="object") | .notes //= [] | select(.notes|type=="array")' "$thread_state_file")" ||
+		thread_state="$(jq -ce 'select(.version==1 and (.handled|type)=="object" and (.failed|type)=="object") | .notes //= [] | .reviews //= [] | .review_waiting //= [] | select((.notes|type)=="array" and (.reviews|type)=="array" and (.review_waiting|type)=="array")' "$thread_state_file")" ||
 			refuse "could not read $thread_state_file"
 	fi
 }
@@ -166,7 +130,7 @@ load_thread_state() {
 save_thread_state() {
 	state_tmp="$(mktemp "$thread_state_file.XXXXXX")" || return 1
 	if ! { printf '%s\n' "$thread_state" >"$state_tmp" && chown 0:0 "$state_tmp" &&
-		chmod 0644 "$state_tmp" && mv -f "$state_tmp" "$thread_state_file"; }; then
+		chmod 0600 "$state_tmp" && mv -f "$state_tmp" "$thread_state_file"; }; then
 		rm -f "$state_tmp"
 		return 1
 	fi
@@ -337,6 +301,7 @@ run_thread_round() {
 		.[1] as $base | .[0].failed | with_entries(.value.count = ([0, (.value.count - ($base[.key].count//0))]|max))')"
 	round_done="$(done_thread_keys "$pending")"
 	round_threads="$(printf '%s\n' "$pending" "$round_done" | jq -cs '.[1] as $completed | [.[0].data.threads[]?|select(.thread_key|IN($completed[])|not)]')"
+	[ "${round_review_only:-false}" != true ] || round_threads='[]'
 	assignments="$(assign_threads "$round_threads" "$CTX_INGEST_WORKERS" "$CTX_THREADS_PER_SESSION" "$MESSAGES_PER_SESSION" "$assignment_failures")"
 	round_assigned="$(printf '%s' "$assignments" | jq '[.[]|length]|add//0')"
 	echo "run-cycle: round $round: $round_assigned thread(s) to $(printf '%s' "$assignments" | jq length) session(s)" >&2
@@ -352,7 +317,7 @@ run_thread_round() {
 		worker_prompt "$worker_dir.threads.json" "$worker_dir.context.json" "$nonce"
 		session_worker_minutes="$worker_minutes"
 		if [ -n "${run_started-}" ]; then
-			session_left=$(((RUN_MINUTES*60-($(date +%s)-run_started))/60-CROSS_MINUTES))
+			session_left=$(((RUN_MINUTES*60-($(date +%s)-run_started))/60-CROSS_MINUTES-REVIEW_RESERVE_MINUTES))
 			[ "$session_left" -ge "$session_worker_minutes" ] || session_worker_minutes="$session_left"
 		fi
 		[ "$session_worker_minutes" -gt 0 ] || break
@@ -373,7 +338,7 @@ run_thread_round() {
 		return 1
 	fi
 	round_completed=0
-	round_review_count=0
+	round_gate_items='[]'
 	while IFS= read -r worker_dir; do
 		[ -n "$worker_dir" ] || continue
 		worker_verdict="$(judge_session "$worker_dir" "")"
@@ -382,12 +347,14 @@ run_thread_round() {
 		report_refused_session "$worker_dir" "$worker_status"
 		worker_result="$(thread_result "$worker_dir" "$worker_dir.threads.json" "$worker_status")"
 		worker_result="$(drop_missing_thread_records "$worker_result")"
-		worker_reviews="$(review_notes "$worker_dir" "$worker_dir.threads.json" "$worker_status")" || return 1
-		round_review_count=$((round_review_count+$(printf '%s' "$worker_reviews" | jq 'length')))
-		worker_result="$(printf '%s\n' "$worker_result" "$worker_reviews" | jq -cs '.[1] as $reviews | .[0] | .notes += $reviews')"
+		worker_reviews="$(review_items "$worker_dir" "$worker_status")" || return 1
 		write_dispositions threads "${worker_dir##*/}" "$(thread_dispositions "$pending" "$worker_result")" || return 1
 		update_thread_state "${worker_dir##*/}" "$worker_dir.threads.json" "$worker_result" "$last_stop" || return 1
 		merge_thread_notes "$worker_dir.threads.json" "$worker_result" || return 1
+		thread_state="$(printf '%s\n' "$thread_state" "$worker_reviews" | jq -cs '
+			.[1] as $new | .[0] | reduce $new[] as $item (.;
+				if any(.reviews[]; .record==$item.record and .worker==$item.worker) then .
+				else .reviews += [$item] end)')" || return 1
 		write_session_result "$worker_dir" worker "$worker_status" \
 			"$(thread_session_fields "$worker_dir.threads.json" "$worker_result")" || return 1
 		save_thread_state || return 1
@@ -400,13 +367,17 @@ run_thread_round() {
 	done <<EOF
 $round_session_dirs
 EOF
-	echo "run-cycle: round $round: $round_review_count unchanged verdict(s) sent for cross-review" >&2
+	lock_round_workers || return 1
+	review_phase || return 1
 	round_notes="$(printf '%s\n' "$thread_state" "$pending" "$assignment_failures" | jq -cs '
 		.[1] as $threads | .[2] as $failed | .[0]
 		| [.notes[] | select(.ack==null) | select(.thread|IN($threads.data.threads[].thread_key))
 			| select(($failed[.thread].count//0)<2) | del(.windows,.ack,.delivered)]')"
 	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
 	if ! run_cross_thread; then
+		if [ "${cross_stage-}" != gate ] && [ "${round_gate_items:-[]}" != '[]' ]; then
+			echo "run-cycle: round $round: cite gate skipped for $(printf '%s' "$round_gate_items" | jq length) review item(s): the cross-thread step did not finish" >&2
+		fi
 		# Keep a thread's handled state only when all its notes were applied. A decline or a
 		# missing acknowledgement restores its state from before the round.
 		thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" "$round_notes" "${acknowledged_notes:-[]}" | jq -cs -L "$runner_lib" '
@@ -423,7 +394,11 @@ EOF
 		fi
 		save_thread_state
 		report_blocked_threads
-		echo "run-cycle: the cross-thread step of round $round did not finish; no window of this round is passed" >&2
+		if [ "${cross_stage-}" = gate ]; then
+			echo "run-cycle: the cite gate of round $round did not finish; no window of this round is passed" >&2
+		else
+			echo "run-cycle: the cross-thread step of round $round did not finish; no window of this round is passed" >&2
+		fi
 		return 1
 	fi
 	finalize_handoffs || return 1
@@ -498,7 +473,7 @@ EOF
 		[ -n "$handoff_dir" ] || continue
 		printf '%s\n' "$handoff_waiting" | jq -c --slurpfile result "$handoff_dir.result.json" '
 			. as $waiting | $result[0] | .done|=map(select(.thread|IN($waiting[])|not))' >"$handoff_dir.result.json.final" &&
-			chown 0:0 "$handoff_dir.result.json.final" && chmod 0644 "$handoff_dir.result.json.final" &&
+			chown 0:0 "$handoff_dir.result.json.final" && chmod 0600 "$handoff_dir.result.json.final" &&
 			mv -f "$handoff_dir.result.json.final" "$handoff_dir.result.json" || return 1
 	done <<EOF
 $round_session_dirs
@@ -615,7 +590,7 @@ cite_gate_failures() {
 # Reconsider failed covered notes in one independent session, then make an unsupported decline
 # final when it still did not add the citation. This session remains the only writer.
 run_cite_gate() {
-	gate_failed="$(cite_gate_failures "$cross_dir" "$gate_candidates")" || return 1
+	gate_failed="$1"
 	[ "$gate_failed" != '[]' ] || return 0
 	# A failed cite check invalidates the cross-session acknowledgement until the gate judges it.
 	acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$gate_failed" | jq -cs -L "$runner_lib" '
@@ -628,19 +603,22 @@ run_cite_gate() {
 		'{notes:.[0],threads:.[1],written:.[2],cycle_log:null,changes:.[3]}' >"$gate_file" &&
 		chown 0:0 "$gate_file" && chmod 0644 "$gate_file" || return 1
 	if as_agent_user /usr/bin/test -w "$gate_file"; then refuse "$AGENT_USER can rewrite $gate_file"; fi
-	cp "$cross_dir.threads.json" "$gate_dir.threads.json" &&
+	printf '%s\n' "$assignments" "$pending" "$round_notes" | jq -cs '
+		.[1] as $pending | .[2] as $notes | .[0]
+		| {threads:((flatten+[$pending.data.threads[]|select(.thread_key|IN($notes[].thread))])|unique_by(.thread_key)),replay:true}' >"$gate_dir.threads.json" &&
 		chown 0:0 "$gate_dir.threads.json" && chmod 0644 "$gate_dir.threads.json" || return 1
 	cross_prompt "$gate_file" "$nonce"
 	prompt="$prompt A worker found that this source bears on this record. Add its quote, the exact words that bear on the item. State nothing the quote does not. Change the status only under the Closed rules."
 	[ -z "${run_terminated-}" ] || return 1
+	gate_minutes="$CROSS_MINUTES"
 	if [ -n "${run_started-}" ]; then
 		gate_left=$(((RUN_MINUTES*60-($(date +%s)-run_started))/60))
-		[ "$gate_left" -ge "$cross_minutes" ] || cross_minutes="$gate_left"
+		[ "$gate_left" -ge "$gate_minutes" ] || gate_minutes="$gate_left"
 	fi
 	gate_changes='[]'
 	gate_result='{}'
-	if [ "$cross_minutes" -gt 0 ]; then
-		start_session "$gate_dir" "$cross_minutes" "$prompt" || return 1
+	if [ "$gate_minutes" -gt 0 ]; then
+		start_session "$gate_dir" "$gate_minutes" "$prompt" || return 1
 		wait_sessions || return 1
 		gate_verdict="$(judge_session "$gate_dir" "$(cross_complete_line)")"
 		gate_status="$(printf '%s' "$gate_verdict" | jq '.status')"
@@ -692,7 +670,25 @@ sweep_findings() {
 		echo "no finding the runner could read"
 }
 
+# The round's cross-thread step and cite gate, and then the lock of each session they started, the
+# first cross session after a retry too, whether the step finished or not. cross_stage says which
+# step was running when it ended: `gate` when no cross session was needed, else `cross`.
 run_cross_thread() {
+	cross_steps_status=0
+	run_cross_steps || cross_steps_status=$?
+	for cross_session in x xr g; do
+		cross_locked="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}$cross_session"
+		[ -e "$cross_locked" ] || [ -e "$cross_locked.round.json" ] || [ -e "$cross_locked.threads.json" ] || continue
+		if ! lock_session "$cross_locked"; then
+			echo "run-cycle: round $round: could not lock ${cross_locked##*/}" >&2
+			return 1
+		fi
+	done
+	return "$cross_steps_status"
+}
+
+run_cross_steps() {
+	cross_stage=cross
 	acknowledged_notes='[]'
 	cross_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}x"
 	cross_rules="$(ctx rules --json)" || return 1
@@ -702,7 +698,11 @@ run_cross_thread() {
 		cycle_log=null
 	fi
 	if [ "$round_notes" = '[]' ] && [ "$cycle_log" = null ]; then
-		if round_sweep="$(ctx sweep --json)"; then return 0; fi
+		if round_sweep="$(ctx sweep --json)"; then
+			cross_stage=gate
+			run_cite_gate "${round_gate_items:-[]}"
+			return $?
+		fi
 		echo "run-cycle: round sweep found problems ($(sweep_findings "$round_sweep")); starting the cross-thread step" >&2
 	fi
 	gate_candidates="$(cite_gate_candidates)" || return 1
@@ -746,7 +746,9 @@ run_cross_thread() {
 			ack_missing="$(missing_records "$(printf '%s' "$acknowledged_notes" | jq -c 'map(.record)')")" || return 1
 			acknowledged_notes="$(printf '%s\n' "$acknowledged_notes" "$ack_missing" | jq -cs '
 				.[1] as $missing | .[0] | map(select(.record | IN($missing[]) | not))')" || return 1
-			run_cite_gate || return 1
+			gate_failed="$(cite_gate_failures "$cross_dir" "$gate_candidates")" || return 1
+			gate_failed="$(printf '%s\n' "$gate_failed" "${round_gate_items:-[]}" | jq -cs '.[0]+.[1]')"
+			run_cite_gate "$gate_failed" || return 1
 			return 0
 		fi
 		if [ "$cross_attempt" -ne 0 ] || [ "$last_stop" != model ]; then return 1; fi
@@ -815,36 +817,73 @@ release_thread() {
 	echo "run-cycle: released thread $1 as $2; the next cycle may pass its window"
 }
 
+# Every thread-mode run ends by saying how many reviews it leaves waiting, a failed run too.
+report_waiting_reviews() {
+	waiting_left="$(printf '%s' "$thread_state" | jq '.reviews|length')" || return 0
+	[ "$waiting_left" -eq 0 ] || echo "run-cycle: $waiting_left review(s) still waiting at the end of the run" >&2
+}
+
 run_threads() {
 	load_thread_state
+	lock_readable_sessions || return 1
 	run_failed=0
 	reported_blocked='[]'
 	replay_base_failed='{}'
+	if [ "${review_only:-false}" = true ]; then
+		pending='{"data":{"windows":[],"threads":[]}}'
+		replay_mode=true
+	fi
 	if [ "${replay_mode:-false}" = true ]; then
 		replay_base_failed="$(printf '%s' "$thread_state" | jq -c .failed)"
 		thread_state="$(printf '%s\n' "$thread_state" "$pending" | jq -cs '.[1] as $input | .[0] | reduce $input.data.threads[].thread_key as $key (.;del(.handled[$key]))')"
 	fi
 	run_started="$(date +%s)"
 	round=1
-	while [ "$round" -le "$MAX_ROUNDS" ]; do
-		[ -z "${run_terminated-}" ] || return 1
+	# A failed isolation check, or a review a rate limit stopped, ends the run's reviews: they wait
+	# for the next run, and worker rounds go on.
+	review_blocked=
+	while :; do
+		[ -z "${run_terminated-}" ] || { report_waiting_reviews; return 1; }
 		left=$((RUN_MINUTES*60-($(date +%s)-run_started)))
-		worker_minutes=$((left/60-CROSS_MINUTES))
+		worker_minutes=$((left/60-CROSS_MINUTES-REVIEW_RESERVE_MINUTES))
 		[ "$worker_minutes" -le "$WORKER_MINUTES" ] || worker_minutes="$WORKER_MINUTES"
-		if [ "$worker_minutes" -lt "$MIN_WORKER_MINUTES" ]; then
-			echo "run-cycle: fewer than $MIN_WORKER_MINUTES worker minutes remain; no new round" >&2
-			break
-		fi
 		if [ "${replay_mode:-false}" != true ]; then
-			if [ "$round" -gt 1 ] || [ -z "${pending-}" ]; then read_thread_pending || return 1; fi
-			[ "$(printf '%s' "$pending" | jq '.data.windows|length')" -gt 0 ] || break
+			if [ "$round" -gt 1 ] || [ -z "${pending-}" ]; then read_thread_pending || { report_waiting_reviews; return 1; }; fi
 		fi
-		run_thread_round "$round" || return 1
-		[ "$round_assigned" -ne 0 ] || [ -n "$moves" ] || break
-		if [ "${replay_mode:-false}" = true ] &&
+		waiting="$(printf '%s' "$thread_state" | jq '.reviews|length')"
+		[ -z "$review_blocked" ] || waiting=0
+		unhandled="$(printf '%s\n' "$pending" "$(done_thread_keys "$pending")" | jq -cs '.[1] as $done | [.[0].data.threads[]?|select(.thread_key|IN($done[])|not)]|length')"
+		round_review_only=false
+		if [ "$unhandled" -eq 0 ] || [ "$worker_minutes" -lt "$MIN_WORKER_MINUTES" ] || [ "$round" -gt "$MAX_ROUNDS" ]; then
+			round_review_only=true
+			if [ "$worker_minutes" -lt "$MIN_WORKER_MINUTES" ]; then
+				echo "run-cycle: fewer than $MIN_WORKER_MINUTES worker minutes remain; no new round" >&2
+			fi
+			if [ "$waiting" -gt 0 ]; then
+				[ "$((left/60-CROSS_MINUTES))" -ge "$MIN_REVIEW_MINUTES" ] || break
+			elif [ "${replay_mode:-false}" = true ] || [ "$worker_minutes" -lt "$MIN_WORKER_MINUTES" ] ||
+				[ "$round" -gt "$MAX_ROUNDS" ] || [ "$(printf '%s' "$pending" | jq '.data.windows|length')" -eq 0 ]; then
+				break
+			fi
+		fi
+		run_thread_round "$round" || { report_waiting_reviews; return 1; }
+		if [ -z "$review_blocked" ]; then
+			if [ "${review_isolation-}" = failed ]; then
+				review_blocked=isolation
+			elif [ "${review_rate_limited:-0}" -gt 0 ]; then
+				review_blocked=rate-limit
+				echo "run-cycle: round $round: a review was rate limited; no further review starts in this run" >&2
+			fi
+		fi
+		waiting="$(printf '%s' "$thread_state" | jq '.reviews|length')"
+		[ -z "$review_blocked" ] || waiting=0
+		if [ "$round_assigned" -eq 0 ] && [ -z "${moves-}" ] && [ "$waiting" -eq 0 ]; then break; fi
+		if [ "${replay_mode:-false}" = true ] && [ "$waiting" -eq 0 ] &&
 			[ "$(done_thread_keys "$pending" | jq length)" -eq "$(printf '%s' "$pending" | jq '.data.threads|length')" ]; then break; fi
 		round=$((round+1))
 	done
+	report_waiting_reviews
+	if [ "${review_only:-false}" = true ]; then return 0; fi
 	if [ "${replay_mode:-false}" = true ]; then
 		[ "$(done_thread_keys "$pending" | jq length)" -eq "$(printf '%s' "$pending" | jq '.data.threads|length')" ] || return 1
 		return 0
