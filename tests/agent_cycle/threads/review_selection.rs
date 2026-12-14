@@ -3,7 +3,10 @@
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-use super::review::{review_assignment, unbalanced_wrappers, worker_with_review, wrapped_source};
+use super::review::{
+    review_assignment, unbalanced_wrappers, worker_with_review, wrapped_source,
+    wrapper_closed_only_in_prose,
+};
 use crate::thread_fixtures::{answer, field, thread, Harness};
 
 #[test]
@@ -395,6 +398,33 @@ fn unbalanced_wrapper_tags_hide_none_of_a_workers_verdicts() -> Result<()> {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// A close tag for the run's nonce that is malformed is no close tag, so a later one, here a close
+/// tag the worker names in prose, closes the wrapper and the tags balance. The malformed tag still
+/// counts as unmatched, so the round logs the message.
+#[test]
+fn a_malformed_close_tag_is_logged_though_a_later_one_balances_the_tags() -> Result<()> {
+    let h = Harness::new("review-worker-near-miss-close")?;
+    review_assignment(&h, &["decisions/x.md"])?;
+    let result = json!({"done":[{"thread":"A","dispositions":[{"reason":"nothing-new","pointers":["A/0"]}]}],"notes":[]});
+    h.put(
+        "answers",
+        &json!([{"text":format!(
+            "{}\nthread-result {result}",
+            wrapper_closed_only_in_prose("A line the worker meant as its own.")
+        )}]),
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    ensure!(out.status.success(), "{log}");
+    assert!(
+        log.contains(
+            "trial-test.r1w1: a message's source-text wrapper tags do not balance (1 tag(s) unmatched)"
+        ),
+        "{log}"
+    );
     Ok(())
 }
 

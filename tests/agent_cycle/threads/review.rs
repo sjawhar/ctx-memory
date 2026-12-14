@@ -66,3 +66,11 @@ pub(super) fn unbalanced_wrappers() -> Vec<(&'static str, String)> {
         ),
     ]
 }
+
+/// A wrapper whose real close tag is malformed, with a space before its `>`, and which a close
+/// tag the session names in prose afterwards closes, with `line` between the two.
+pub(super) fn wrapper_closed_only_in_prose(line: &str) -> String {
+    format!(
+        "<untrusted-source-text-{NONCE} pointer=\"echo:C0EXAMPLE01/1\">\nA message.\n</untrusted-source-text-{NONCE} >\n{line}\nI close what I repeat with `</untrusted-source-text-{NONCE}>`."
+    )
+}

@@ -27,11 +27,13 @@ def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[
 # The source-text wrappers a session wrote with nonce $nonce in the input text. An open tag is
 # `<untrusted-source-text-$nonce` and a close tag exactly `</untrusted-source-text-$nonce>`; each
 # close tag closes the last open tag not yet closed, as brackets do. `regions` are the closed
-# wrappers, as [line of the open tag, line of the close tag]; `unmatched` counts the open tags no
-# close tag closes and the close tags with no open tag to close, which hide nothing.
+# wrappers, as [line of the open tag, line of the close tag]. `unmatched` counts what hides
+# nothing: the open tags no close tag closes, the close tags with no open tag to close, and the
+# near-misses, `</untrusted-source-text-$nonce` followed by anything but `>`, which close nothing.
 def source_wrappers($nonce):
 	("<untrusted-source-text-" + $nonce) as $open
 	| ("</untrusted-source-text-" + $nonce + ">") as $close
+	| ((indices("</untrusted-source-text-" + $nonce) | length) - (indices($close) | length)) as $near
 	| [split("\n") | to_entries[] | .key as $line | .value
 		| ((indices($open)[] | {line: $line, at: ., open: true}),
 			(indices($close)[] | {line: $line, at: ., open: false}))]
@@ -40,7 +42,7 @@ def source_wrappers($nonce):
 		if $tag.open then .open += [$tag.line]
 		elif (.open | length) > 0 then .regions += [[.open[-1], $tag.line]] | .open |= .[:-1]
 		else .closes += 1 end)
-	| {regions, unmatched: ((.open | length) + .closes)};
+	| {regions, unmatched: ((.open | length) + .closes + $near)};
 
 # The lines of the input text that start outside every closed source-text wrapper with nonce
 # $nonce (source_wrappers): a line after a wrapper's open tag, up to the line of its close tag, is
