@@ -74,9 +74,8 @@
    guard settles races. A record "of another thread" means one that does not cite this
    thread. Do not write it. A message changes such a record only through a field of its
    state, as the event it waits for, or as a report by its own people after the day it
-   names for its item. Follow `skill://ctx-memory-ingest/references/other-thread.md`, which
-   defines the three ways and what counts as context. For each change of the three kinds,
-   add
+   names for its item. Follow `skill://ctx-memory-ingest/references/other-thread.md`. For
+   each change of the three kinds, add
    `{"thread":"<assigned origin key>","record":"<path>","pointer":"<proving source pointer>","for":"<assigned new pointer>","change":"settle|update"}`.
    `settle` closes, answers, withdraws or supersedes the item; `update` is every other change
    of the three kinds. `pointer` is the actual source proving the change, including an
