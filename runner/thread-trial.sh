@@ -865,13 +865,14 @@ if [ -f "$scratch/map" ]; then
         def list: unique | if length == 0 then "-" else join(",") end;
         ([$settling | split("\n")[1:][] | select(length > 0) | split("\t") | {key: .[1], value: .[4]}]
             | from_entries) as $keys
+        | [$settling | split("\n")[1:][] | select(length > 0) | split("\t") | select(.[5] == "y") | .[1]] as $whole_thread
         | ["A", "B", "C"][] as $run
         | [$reads[] | select(.run == $run)] as $rows
         | $map | split("\n")[] | select(length > 0) | split("\t") as [$record, $pointer]
         | [$run, $record, $pointer,
            ([$rows[] | select(any(.pointers[]; . == $pointer)) | .session] | list),
            ([$rows[] | select(.result == "ok" and .thread != null and .thread == $keys[$pointer]
-               and (.pointers | length) == 0) | .session] | list),
+               and (.pointers | length) == 0 and any($whole_thread[]; . == $pointer)) | .session] | list),
            ([$rows[] | select(.command == "record show" and (.result | IN("ok", "cut")) and any(.args[]; . == $record))] as $shows
             | [$shows[] | select(.result == "ok") | .session] as $whole
             | [$shows[] | .session | if IN($whole[]) then . else . + "(cut)" end] | list),

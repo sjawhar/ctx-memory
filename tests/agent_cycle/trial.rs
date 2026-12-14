@@ -3089,9 +3089,16 @@ exec /usr/bin/jq "$@"
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let settling = std::fs::read_to_string(rig.root.join("out/settling.tsv"))?;
+        let eligible = table_row(&settling, &["decisions/example.md", "echo:C0EXAMPLE01/old"])?;
+        let absent = table_row(&settling, &["decisions/example.md", "echo:C0EXAMPLE01/999"])?;
+        assert_eq!(eligible.get(5), Some(&"y"), "{settling}");
+        assert_eq!(absent.get(2), Some(&"n"), "{settling}");
+        assert_eq!(absent.get(5), Some(&"n"), "{settling}");
         let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
         let expected = [
             ("A", "echo:C0EXAMPLE01/old", "trial-A.r1w1"),
+            ("A", "echo:C0EXAMPLE01/999", "-"),
             ("B", "echo:C0EXAMPLE01/old", "-"),
             ("C", "echo:C0EXAMPLE01/999", "-"),
         ];

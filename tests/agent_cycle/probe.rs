@@ -779,6 +779,29 @@ fn the_reads_program_distinguishes_whole_thread_reads() -> Result<()> {
     Ok(())
 }
 
+/// One text resolve can ask for multiple threads; recording just one would hide the others.
+#[test]
+fn the_reads_program_marks_a_text_read_of_multiple_threads_unknown() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.copy_fixture()?;
+    for first in ["echo:C0EXAMPLE02/200", "echo:C0EXAMPLE02/1"] {
+        let output =
+            rig.ctx_with_echo_source(&["resolve", "--thread", first, "echo:C0EXAMPLE01/100"])?;
+        ok(&output)?;
+        if first.ends_with("/200") {
+            assert!(!String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "  not found"));
+        }
+        let command = format!("ctx resolve --thread {first} echo:C0EXAMPLE01/100");
+        let row = one_row(reads(&resolve_events(&command, &output)?)?)?;
+        assert_eq!(row.get("result"), Some(&json!("threads")), "{row}");
+        assert_eq!(row.get("thread"), Some(&json!(null)), "{row}");
+        assert_eq!(row.get("pointers"), Some(&json!([])), "{row}");
+    }
+    Ok(())
+}
+
 /// A source error may contain credentials; it is never copied into a trial's public report.
 #[test]
 fn the_reads_program_withholds_source_errors() -> Result<()> {

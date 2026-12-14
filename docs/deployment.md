@@ -334,13 +334,14 @@ The output directory contains:
   `reviews.tsv` lists valid `record-review` lines from each sealed worker-session attempt.
   A commit path without a matching changed put or successful removal makes the trial fail.
 - `reads.tsv`: one row per ctx read of each session of A, B and C, a bash call of one ctx read
-  command or a call of a ctx read tool (`runner/lib/reads.jq`): the session, its kind, the call,
-  the subcommand, its arguments, how it ended (`ok`; `partial` for a resolve that exited non-zero
-  with a JSON answer; `unparsed` for a resolve that asked for JSON and got none; `cut` when omp
-  cut its answer, as its details or its own notice lines say; `newest` for a text thread read with
-  `--newest`; `not-found` for a text thread answer containing ctx's `  not found` line;
-  `exit-<n>`, `too-long`, `error` or `unfinished`), the pointers it read, each pointer it asked for that failed with its error
-  (`failed`), the thread it read and the record paths its answer listed. An argument is kept only
+  command or a call of a ctx read tool (`runner/lib/reads.jq`). Its columns are `run`, `session`,
+  `kind`, `call`, `command`, `args`, `result`, `pointers`, `failed`, `thread` and `paths`.
+  The result is `ok`; `partial` for a resolve that exited non-zero with a JSON answer; `unparsed`
+  for a resolve that asked for JSON and got none; `cut` when omp cut its answer, as its details
+  or its own notice lines say; `threads` for a text read of more than one thread; `newest` for a
+  text thread read with `--newest`; `not-found` for a text thread answer containing ctx's
+  `  not found` line; `exit-<n>`, `too-long`, `error` or `unfinished`. The `failed` column lists
+  each pointer that failed with its error. An argument is kept only
   as a flag of a ctx read command or read tool, a number, a pointer, a record path or a person's
   name after `--owner` or `--waiting-on`; anything else is `(withheld)`, and a search query is
   `q:sha256:<first 12 hex of its sha256> words:<n>`. A pointer counts as read only when it is in
@@ -350,14 +351,15 @@ The output directory contains:
   whole answer, so its other records are read; a failed pointer is listed under its error (ctx's
   `not found` or `invalid or unregistered pointer`; any other error is `(withheld)`), never as read.
   A text answer of a resolve of pointers that ended `ok` reads its pointer arguments. A text thread
-  answer reads its thread and no pointer only when it has no `--newest` limit and no `  not found`
-  line. A JSON thread answer counts only its returned pointers, never a whole thread. A text thread
-  is its thread key, as `ctx thread --json` names it for the pointer the session asked with. Each
-  list is cut at 50 with `(+<n>)`.
+  answer reads its thread and no pointer only when it names one pointer, has no `--newest` limit
+  and no `  not found` line. A JSON thread answer counts only its returned pointers, never a whole
+  thread. A text thread is its thread key, as `ctx thread --json` names it for the pointer the
+  session asked with. Each list is cut at 50 with `(+<n>)`.
 - `c3-reads.tsv`: for each settling pointer of each C3 record and each run, the sessions that
-  read the pointer (`read_by`), read its thread as text (`thread_read_by`), showed the record
-  with a show that ended `ok` or `cut` (`<session>(cut)` when omp cut each show of it the session
-  made), found it by search or open, and gave it a `record-review` line; `-` when none.
+  read the pointer (`read_by`), read its thread as text (`thread_read_by`, only when
+  `settling.tsv` marks that pointer `eligible`), showed the record with a show that ended `ok` or
+  `cut` (`<session>(cut)` when omp cut each show of it the session made), found it by search or
+  open, and gave it a `record-review` line; `-` when none.
 - `summary.json`: base commit, each run's exit/count/time readings and its cost three ways
   (`cost`, `worker_cost` and `cross_cost`: a cross-thread session runs once a round whatever its
   threads), each run's `archive_seconds` (the time its batch archives took) and `wall_seconds`
