@@ -1,12 +1,14 @@
 # Review procedure
 
-1. Run `ctx rules --json`. Read `data.text` and `data.schemas`. When `data.ingest_notes`
-   is set, run `ctx record show <path>` for that path. Both bind this procedure; write neither.
+1. Run `ctx rules`. Read the rules page and the schemas it prints. When the rules page's
+   frontmatter names `ingest_notes`, run `ctx record show <path>` for that path. Both bind
+   this procedure; write neither. Follow `skill://ctx-memory-ingest/references/record-rules.md`
+   for owners, dates and tiers.
 2. Read `review.json`, `threads.json` and `index.json` in the inputs directory named by the
    prompt. The index maps each record path to a `records/` answer and each cited pointer to
    a `cited/` answer. These files are `ctx` answers the runner read for you. Judge each record
    from its sources, without another session's judgment. Read no file outside this inputs
-   directory, except the skill references this procedure names.
+   directory, except the files of the `ctx-memory` and `ctx-memory-ingest` skills.
 3. For each thread in `threads.json`, run `ctx resolve --thread <key> --json`. Add
    `--newest 200` when `stored_messages` exceeds 200.
 4. For each record in `review.json`, read its `records/` answer through `index.json`. Read
@@ -19,7 +21,8 @@
      that rule. An already-cited source counts: close a question its cited reply answers.
    - If no source settles it, does a source show a fact that bears on the item and that the
      record lacks, as the Updated rule defines? Then update the record under that rule and
-     cite that source, even though it does not settle the item.
+     cite that source, even though it does not settle the item. Write either change under
+     that step's Close or update text rule.
 
    A message of a thread the record does not cite changes the record only in one of two ways:
    - **Its state.** A field of the record must take another value: its `status`,
