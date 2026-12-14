@@ -48,7 +48,7 @@ function askInstead(tool: string, argv: string[]): string {
 		case "ctx_dossier":
 			return "Name the entity more narrowly.";
 		default:
-			return "The rules page and schemas are too long to read: name this in your report.";
+			return "The rules page and schemas are too long to read: write nothing, name this in your report, and end without the result or completion line.";
 	}
 }
 

@@ -1763,6 +1763,9 @@ const LOCAL_DOOR: [&str; 4] = [
     "Local Caller <local@example.com>",
 ];
 
+/// How a session against a real server ended, and the text of each tool result it sent back.
+type ServerRun = (SessionEnd, Vec<(String, bool, String)>);
+
 /// An agent job holds no tree: it reads through `CTX_SERVER`, so every read tool runs the real
 /// client against a real server. The client must hand the server each tool's argv whole, with
 /// `--` before each free word, and the server must answer JSON. This runs the shipped
@@ -1775,7 +1778,7 @@ fn a_live_session_reads_through_the_real_ctx_and_a_real_server() -> Result<()> {
     let omp = pinned_omp()?;
     let root = scratch("live-real-server")?;
     let tree = crate::support::fixture_clone("live-real-server-tree")?;
-    let outcome = (|| -> Result<(SessionEnd, Vec<(String, bool, String)>)> {
+    let outcome = (|| -> Result<ServerRun> {
         crate::support::fetch_window(&tree)?;
         let server = crate::support::Server::start_without_tailnet(&tree, &LOCAL_DOOR, &[])?;
         let origin = format!("http://{}", server.local_address()?);
@@ -1841,16 +1844,21 @@ fn a_live_session_reads_through_the_real_ctx_and_a_real_server() -> Result<()> {
         );
         answers.push(answer);
     }
+    let answer = |index: usize| -> Result<&Value> {
+        answers
+            .get(index)
+            .with_context(|| format!("the session gave no answer {index}"))
+    };
     assert_eq!(
-        answers[0].pointer("/data/text"),
+        answer(0)?.pointer("/data/text"),
         Some(&json!(crate::support::cited_record()))
     );
     for index in [1, 2] {
+        let resolved = answer(index)?;
         assert_eq!(
-            answers[index].pointer("/data/results/0/pointer"),
+            resolved.pointer("/data/results/0/pointer"),
             Some(&json!("echo:C0EXAMPLE01/record")),
-            "resolve {index}: {}",
-            answers[index]
+            "resolve {index}: {resolved}"
         );
     }
     let log = summarized(&end.stdout)?;

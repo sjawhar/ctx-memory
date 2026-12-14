@@ -3060,29 +3060,10 @@ fn the_read_door_answers_ctx_thread() -> Result<()> {
     remove_fixture(&tree)
 }
 
-/// Each read tool of `runner/ctx-record.ts` builds a fixed argv, with `--` before each free
-/// word, and runs the client against the server the agent job names: the job holds no tree, so
-/// every read of the graph goes this way. The client must hand the server that argv whole, with
-/// `--json` still read as a flag, and the server must read the words after `--` as the command's
-/// own. Its control, in the same test: the old order, with `--json` after `--`, is still refused.
-#[test]
-fn the_read_tools_argv_reaches_the_server_whole() -> Result<()> {
-    let tree = support::fixture_clone("server-read-tools")?;
-    support::fetch_window(&tree)?;
-    let server = Server::start_without_tailnet(&tree, &LOCAL_DOOR, &[])?;
-    let origin = format!("http://{}", server.local_address()?);
-    let environment = [("CTX_SERVER", origin.as_str())];
-    let elsewhere = support::scratch("server-read-tools-cwd")?;
-    let put = support::ctx_remote(
-        &elsewhere,
-        &environment,
-        &["record", "put", "decisions/local.md", "-"],
-        Some(&support::cited_record()),
-    )?;
-    ensure!(put.exit_code == 0, "{}{}", put.stdout, put.stderr);
-
-    // Each argv exactly as ctx-record.ts builds it.
-    let reads: [(&str, Vec<&str>); 10] = [
+/// Each read tool's argv, exactly as `runner/ctx-record.ts` builds it, with the subcommand its
+/// answer names.
+fn read_tool_argvs() -> [(&'static str, Vec<&'static str>); 10] {
+    [
         ("rules", vec!["--json", "rules"]),
         (
             "record show",
@@ -3127,7 +3108,31 @@ fn the_read_tools_argv_reaches_the_server_whole() -> Result<()> {
                 "cadence",
             ],
         ),
-    ];
+    ]
+}
+
+/// Each read tool of `runner/ctx-record.ts` builds a fixed argv, with `--` before each free
+/// word, and runs the client against the server the agent job names: the job holds no tree, so
+/// every read of the graph goes this way. The client must hand the server that argv whole, with
+/// `--json` still read as a flag, and the server must read the words after `--` as the command's
+/// own. Its control, in the same test: the old order, with `--json` after `--`, is still refused.
+#[test]
+fn the_read_tools_argv_reaches_the_server_whole() -> Result<()> {
+    let tree = support::fixture_clone("server-read-tools")?;
+    support::fetch_window(&tree)?;
+    let server = Server::start_without_tailnet(&tree, &LOCAL_DOOR, &[])?;
+    let origin = format!("http://{}", server.local_address()?);
+    let environment = [("CTX_SERVER", origin.as_str())];
+    let elsewhere = support::scratch("server-read-tools-cwd")?;
+    let put = support::ctx_remote(
+        &elsewhere,
+        &environment,
+        &["record", "put", "decisions/local.md", "-"],
+        Some(&support::cited_record()),
+    )?;
+    ensure!(put.exit_code == 0, "{}{}", put.stdout, put.stderr);
+
+    let reads = read_tool_argvs();
     let mut answers = Vec::new();
     for (command, argv) in &reads {
         let run = support::ctx_remote(&elsewhere, &environment, argv, None)?;

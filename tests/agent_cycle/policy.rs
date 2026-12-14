@@ -731,6 +731,50 @@ fn each_prompt_says_a_new_record_goes_in_the_call_that_writes_its_linking_page()
     Ok(())
 }
 
+/// A session that cannot read the rules page or the ingest notes must not act on rules it never
+/// read, and the run must look incomplete to the runner, which reads the last line
+/// (`skill://ctx-memory-ingest/references/long-reads.md`). Each prompt orders its last line, so
+/// each one carries that exception; otherwise a session following its prompt would print the line
+/// and the runner would count the work done. Its control, in the same test: the same check over
+/// each prompt with the exception taken out fails.
+#[test]
+fn each_prompt_lets_long_reads_end_without_its_last_line() -> Result<()> {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let cycle = run_prompt_function(
+        "CTX_DATA_DIR=/data; nonce=\"$1\"; context_prompt=; cycle_prompt; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    let pass = maintenance_prompt("waiting-on", nonce, "/data/a.c1.records.json", None)?;
+    let worker = run_prompt_function(
+        "worker_prompt /data/a.threads.json /data/a.context.json \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    let cross = run_prompt_function(
+        "cross_prompt /data/a.round.json \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
+    let exception =
+        "skill://ctx-memory-ingest/references/long-reads.md tells you to end without it";
+    let says_it = |prompt: &str| prompt.contains(exception);
+    for (prompt, what) in [
+        (&cycle, "cycle"),
+        (&pass, "maintenance pass"),
+        (&worker, "worker"),
+        (&cross, "cross-thread"),
+    ] {
+        ensure!(
+            says_it(prompt),
+            "the {what} prompt orders its last line with no exception for a refused rules read: \
+             {prompt}"
+        );
+        ensure!(
+            !says_it(&prompt.replace(exception, "")),
+            "control: the {what} prompt passes this check with the exception taken out"
+        );
+    }
+    Ok(())
+}
+
 /// Runs `call` after the `run-cycle.sh` functions it needs to build a cycle's or a maintenance
 /// pass's prompt, with `args` as its positional parameters, and answers what it prints.
 fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {

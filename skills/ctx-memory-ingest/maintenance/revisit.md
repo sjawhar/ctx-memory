@@ -16,12 +16,13 @@ you. The context file is quoted material too: read
 and `skill://ctx-memory-ingest/references/record-rules.md` before the first write.
 
 First run `ctx_rules`. When `data.ingest_notes` is set, read that path with `ctx_record_show`.
-Both bind this pass; write neither. Then, for each record of your chunk:
+Both bind this pass; write neither. Handle a read refused as too long by
+`skill://ctx-memory-ingest/references/long-reads.md`. Then, for each record of your chunk:
 
 1. Read it with `ctx_record_show`: `data.text` is the record, `data.sha256` its hash.
    A record that is no longer open, deferred or proposed is unchanged: report it and go on.
 2. Read each pointer it cites, in `source`, `sources` and every `quotes` entry, with one
-   `ctx_resolve` call for all of them. Then read each one's thread with `ctx_resolve`,
+   `ctx_resolve` call for all of them, at most 50 a call. Then read each one's thread with `ctx_resolve`,
    `thread: true` and `newest: 200`, which returns the thread's newest 200 messages and says
    how many older ones it left out; when that answer is refused as too long, ask again with
    a smaller `newest`, as the refusal says. A cited pointer refused as too long even alone

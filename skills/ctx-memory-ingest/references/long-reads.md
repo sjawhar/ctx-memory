@@ -21,8 +21,12 @@ are not the whole history; do not drain the omitted history automatically.
 - The rules page or the ingest notes: they bind the procedure. Write nothing, name the
   refusal in your report, and end without the result line or the completion line.
 - The cycle log: write no entry this round and name its path in your report.
-- The page that would link a new record: link the record from another parent, index or
-  related record that `ctx_record_show` returns whole, and name the refused page.
+- The page that would link a new record: link the record from another page that
+  `ctx_record_show` returns whole, and name the refused page. Another page is a parent page,
+  an index, or a related record this thread cites, never one the thread-citation boundary
+  forbids you to write. When no such page comes back whole, write nothing for that record
+  and give its message no disposition, so the thread stays out of `done` and the runner's
+  report names it. Never write a record no page links: the server refuses an orphan.
 - A record you must judge or write, or a message you must judge (one message can be too
   long even alone): write nothing to that record, give it no `record-review` line, and
   name it and the refusal in your report. A worker leaves the thread out of `done`. The

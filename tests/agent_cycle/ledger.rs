@@ -58,6 +58,53 @@ fn waiting_line(window: &str, missing: usize, listed: usize) -> String {
     )
 }
 
+/// A session that ends on a final answer that holds no `window-result` line, as a session whose
+/// `ctx_rules` read was refused as too long ends
+/// (`skill://ctx-memory-ingest/references/long-reads.md`).
+fn reported_nothing(text: &str) -> String {
+    events(&[prompt(), answer(text)])
+}
+
+/// A session that could not read the rules page ends without its result line, so the runner
+/// writes no ledger line, passes no window and moves no marker: a run that read no rules looks
+/// incomplete, and the backlog is the operator's signal. Control, in the same test: the same
+/// session, ending with the result line its prompt otherwise orders, passes the window.
+#[test]
+fn a_session_that_read_no_rules_ends_without_its_result_line_and_passes_no_window() -> Result<()> {
+    let pending = pending_answer(&[(W1, 1)]);
+    let pendings = [pending.as_str()];
+    let report = "ctx_rules refused the rules page as too long: 300000 bytes, over the \
+                  262144-byte limit. I wrote nothing and read no rules.";
+    let around = Around {
+        pending: &pendings,
+        records: &["decisions/a.md"],
+        ..Around::default()
+    };
+    let silent = after_one_session(&reported_nothing(report), &around)?;
+    ensure!(
+        silent.moves.is_empty()
+            && silent.ledger.is_empty()
+            && silent.stderr.contains(&waiting_line(W1, 1, 1)),
+        "a session that ended without its result line passed a window: {:?} {:?} {}",
+        silent.moves,
+        silent.ledger,
+        silent.stderr
+    );
+
+    let result = json!({"windows": [{"window": W1, "dispositions": [
+        {"record": "decisions/a.md", "pointers": [listed_pointer(W1, 1)]}
+    ]}]});
+    let spoken = after_one_session(&reported(&result), &around)?;
+    ensure!(
+        spoken.moves == [format!("marker advance {W1} (ledger 1)")],
+        "control: the same session with its result line passed no window, so the check above \
+         proves nothing: {:?} {}",
+        spoken.moves,
+        spoken.stderr
+    );
+    Ok(())
+}
+
 #[test]
 fn the_runner_writes_one_ledger_line_per_listed_pointer_before_it_moves_the_marker() -> Result<()> {
     let pending = pending_answer(&[(W1, 2), (W2, 1)]);
