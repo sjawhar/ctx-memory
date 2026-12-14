@@ -31,8 +31,9 @@
      meeting row.
    - **The event it waits for.** The message reports, or may be, the very event the record
      waits for or asks about: the act a commitment promises, by its owner; the answer a
-     question asks for, or the occasion it asks about; the condition a decision names as its
-     end or revisit point; the meeting itself.
+     question asks for; the condition a decision names as its end or revisit point; the
+     meeting itself. It also counts when the message reports that an occasion or deadline
+     the record names has taken place or passed, whether or not the item was done then.
 
    Any other fact from such a thread is context, and so is a step toward that event or an
    event of another item. Context is no change: confirm the record `unsettled`, with that
