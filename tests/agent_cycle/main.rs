@@ -13,6 +13,8 @@ mod pass_fixtures;
 mod passes;
 mod policy;
 mod probe;
+#[path = "../support/progress.rs"]
+mod progress;
 mod repeats;
 mod thread_fixtures;
 mod thread_notes;

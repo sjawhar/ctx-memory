@@ -17,6 +17,22 @@ if [ -n "$sleep_seconds" ]; then
     sleep "$sleep_seconds"
 fi
 
+# With ECHO_MEET the source notes its scheme in that directory and goes on only once
+# ECHO_MEET_COUNT sources have, so a test sees sources run at the same time however slow the
+# machine is. A source left waiting 120 s fails: the others did not start beside it.
+if [ -n "${ECHO_MEET-}" ]; then
+    : > "$ECHO_MEET/$scheme"
+    waits=0
+    while [ "$(ls "$ECHO_MEET" | wc -l)" -lt "${ECHO_MEET_COUNT:-2}" ]; do
+        if [ "$waits" -ge 1200 ]; then
+            echo "echo source $scheme waited 120 s for the other sources to start" >&2
+            exit 1
+        fi
+        waits=$((waits + 1))
+        sleep 0.1
+    done
+fi
+
 if [ -n "${ECHO_SLEEP-}" ]; then
     sleep "$ECHO_SLEEP" &
     sleeper=$!

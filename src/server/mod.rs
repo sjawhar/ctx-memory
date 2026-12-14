@@ -1416,7 +1416,10 @@ mod tests {
         )?;
         std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
         window(&data, "20260102T000000Z-0000", "C0EXAMPLE01")?;
-        let shared = Arc::new(Shared::new(Context::open(&root)?)?);
+        let shared = Arc::new(Shared::new(Context::open_isolated(
+            &root,
+            &root.join("state"),
+        )?)?);
         let (share, index) = dirs_of(&*shared.tree()?)?;
         let state = index.root().to_path_buf();
         if state.exists() {
@@ -1447,14 +1450,22 @@ mod tests {
             }
             Ok(false)
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // The wait goes on while the pass makes progress: what it does first in the state
+        // directory is make the staging file, so a pass slowed by a loaded machine is waited
+        // for, and one that stalls fails the test.
+        let mut progress = crate::progress::Progress::new(&state);
         let mut indexing = false;
-        while std::time::Instant::now() < deadline {
+        let mut stalled = None;
+        loop {
             if replaying(&state)? {
                 indexing = true;
                 break;
             }
             if pass.is_finished() {
+                break;
+            }
+            if let Err(stall) = progress.check(0) {
+                stalled = Some(stall);
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1474,12 +1485,20 @@ mod tests {
                 })
             });
         std::fs::remove_dir_all(&root)?;
-        std::fs::remove_dir_all(&state)?;
 
-        assert!(
-            indexing,
-            "the pass never reached its indexing step, so this test proves nothing"
-        );
+        if let Some(stall) = stalled {
+            anyhow::bail!("the pass did not reach its indexing step: {stall:#}");
+        }
+        if !indexing {
+            let ended = match &passed {
+                Ok(Ok(())) => "it succeeded".to_owned(),
+                Ok(Err(error)) => format!("{error:#}"),
+                Err(_) => "it panicked".to_owned(),
+            };
+            anyhow::bail!(
+                "the pass ended before its indexing step, so this test proves nothing: {ended}"
+            );
+        }
         assert!(free, "the pass held the tree while it indexed the share");
         match passed {
             Ok(outcome) => outcome?,
@@ -1510,7 +1529,7 @@ mod tests {
         )?;
         std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
         window(&data, "20260102T000000Z-0000", "C0EXAMPLE01")?;
-        let shared = Shared::new(Context::open(&root)?)?;
+        let shared = Shared::new(Context::open_isolated(&root, &root.join("state"))?)?;
         let (share, index) = dirs_of(&*shared.tree()?)?;
         let state = index.root().to_path_buf();
         if state.exists() {
@@ -1532,9 +1551,6 @@ mod tests {
             .and_then(|()| follow_once(&shared))
             .and_then(|()| as_left("C0EXAMPLE02"));
         std::fs::remove_dir_all(&root)?;
-        if state.exists() {
-            std::fs::remove_dir_all(&state)?;
-        }
 
         assert_eq!(
             built?.as_deref(),
@@ -1564,15 +1580,11 @@ mod tests {
             format!("version = 1\nid = \"{id}\"\n"),
         )?;
         std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
-        let shared = Shared::new(Context::open(&root)?)?;
-        let state = dirs_of(&*shared.tree()?)?.1.root().to_path_buf();
+        let shared = Shared::new(Context::open_isolated(&root, &root.join("state"))?)?;
         shared.index_done();
         let waited =
             tokio::time::timeout(std::time::Duration::from_secs(5), shared.index_ready()).await;
         std::fs::remove_dir_all(&root)?;
-        if state.exists() {
-            std::fs::remove_dir_all(&state)?;
-        }
 
         assert!(
             waited.is_ok(),

@@ -3,6 +3,7 @@ mod echo_env;
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -3000,10 +3001,39 @@ fn one_source_takes_its_own_time() -> Result<()> {
     Ok(())
 }
 
+/// Each source waits, as it starts, until the other has started too: sources run one after the
+/// other never meet, and the first fails once it has waited 120 s. The meeting needs no clock,
+/// so a loaded machine cannot fail it.
 #[test]
 fn sources_run_at_the_same_time() -> Result<()> {
-    let seconds = timed_sources(true)?;
-    assert!(seconds < 2.5, "two sources took {seconds} s");
+    let root = scratch("sources-meet")?;
+    let tree = concurrent_sources_tree(&root, true, 0.0, 0.0)?;
+    let meet = root.join("meet");
+    fs::create_dir(&meet)?;
+    let output = command(&tree, &root.join("state"))?
+        .env(
+            "PATH",
+            format!("{}:{}", root.display(), fixture_path()?.display()),
+        )
+        .env("ECHO_MEET", &meet)
+        .env("ECHO_MEET_COUNT", "2")
+        .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
+        .output()?;
+    let started: BTreeSet<String> = fs::read_dir(&meet)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    remove_scratch(&root)?;
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("for the other sources to start"),
+        "the sources did not run at the same time: {stderr}"
+    );
+    assert_eq!(
+        started,
+        BTreeSet::from(["echo".to_owned(), "second".to_owned()]),
+        "{stderr}"
+    );
     Ok(())
 }
 

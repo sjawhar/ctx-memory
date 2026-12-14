@@ -87,7 +87,6 @@ mod driver {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
-    use std::time::{Duration, Instant};
 
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
@@ -449,7 +448,7 @@ if [ "$CTX_EXECUTION" = trial-A ] && [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 1 ]; the
 fi
 echo "$run_name $(tr '\n' ' ' < "$2")" >> "$TEST_ROOT/replays"
 [ ! -e "$CTX_DATA_DIR/agent-sessions/thread-state.json" ] || echo "$run_name" >> "$TEST_ROOT/inherited-state"
-if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/hold-b" ]; then : > "$TEST_ROOT/b-started"; sleep 60 > /dev/null 2>&1; fi
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/hold-b" ]; then : > "$TEST_ROOT/b-started"; { held=0; while [ ! -e "$TEST_ROOT/release-b" ] && [ "$held" -lt 6000 ]; do sleep 0.1; held=$((held + 1)); done; } > /dev/null 2>&1; : > "$TEST_ROOT/b-ended"; fi
 remote=$(cat "$TEST_ROOT/server-8181")
 clone="$TEST_ROOT/work-$run_name"
 git clone -q "$remote" "$clone"
@@ -541,7 +540,8 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f
 "#;
     /// A stop signal while a run works, such as Cloud Run's at the task timeout, reaches the trial
     /// at once and not after the runner it waits on, and the trial prints what it has: run A's
-    /// report and a summary of the runs so far.
+    /// report and a summary of the runs so far. Run B is held until the test releases it, so a
+    /// trial that waited for its runner would stall, and fail the wait.
     #[test]
     fn thread_trial_prints_its_results_so_far_when_it_is_stopped() -> Result<()> {
         let rig = Rig::new()?;
@@ -554,33 +554,28 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f
                 rig.root.join("trial-stderr"),
             )?))
             .spawn()?;
-        let started = Instant::now();
-        while !rig.root.join("b-started").exists() {
-            if started.elapsed() > Duration::from_secs(60) {
-                let _ = child.kill();
-                anyhow::bail!("run B never started");
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        if let Err(stall) = crate::progress::wait_until(&rig.root, "run B to start", || {
+            rig.root.join("b-started").exists()
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(stall.context("run B never started"));
         }
-        let signalled = Instant::now();
         Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
             .status()?;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break Some(status);
-            }
-            if signalled.elapsed() > Duration::from_secs(20) {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        let stopped = crate::progress::wait_for_child(child, &rig.root);
+        let b_ended = rig.root.join("b-ended").exists();
+        std::fs::write(rig.root.join("release-b"), "")?;
+        let status = stopped?.status;
         let printed = std::fs::read_to_string(&stdout)?;
         ensure!(
-            status.is_some_and(|status| !status.success()),
-            "the trial did not stop within 20 seconds of the signal ({status:?}): {printed}"
+            !status.success(),
+            "the trial did not fail when stopped ({status:?}): {printed}"
+        );
+        ensure!(
+            !b_ended,
+            "the trial ended only after the run it waited on: {printed}"
         );
         for name in ["report-A.tsv", "summary.json"] {
             ensure!(
@@ -676,14 +671,12 @@ exec /usr/bin/jq "$@"
             .stdout(Stdio::from(std::fs::File::create(&stdout)?))
             .stderr(Stdio::null())
             .spawn()?;
-        let started = Instant::now();
-        while !rig.root.join("evidence-started").exists() {
-            if started.elapsed() > Duration::from_secs(60) {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!("the evidence step never started");
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if let Err(stall) = crate::progress::wait_until(&rig.root, "the evidence step", || {
+            rig.root.join("evidence-started").exists()
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(stall.context("the evidence step never started"));
         }
         Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
@@ -719,33 +712,21 @@ exec /usr/bin/jq "$@"
             .stdout(Stdio::from(std::fs::File::create(&stdout)?))
             .stderr(Stdio::null())
             .spawn()?;
-        let started = Instant::now();
-        while !rig.root.join("records-started").exists() {
-            if started.elapsed() > Duration::from_secs(60) {
-                let _ = child.kill();
-                anyhow::bail!("the records step never started");
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if let Err(stall) = crate::progress::wait_until(&rig.root, "the records step", || {
+            rig.root.join("records-started").exists()
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(stall.context("the records step never started"));
         }
         Command::new("kill")
             .args(["-TERM", &child.id().to_string()])
             .status()?;
-        let signalled = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break Some(status);
-            }
-            if signalled.elapsed() > Duration::from_secs(20) {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        let status = crate::progress::wait_for_child(child, &rig.root)?.status;
         let printed = std::fs::read_to_string(&stdout)?;
         ensure!(
-            status.is_some_and(|status| !status.success()),
-            "the trial did not stop within 20 seconds of the signal ({status:?}): {printed}"
+            !status.success(),
+            "the trial did not fail when stopped ({status:?}): {printed}"
         );
         ensure!(
             printed.contains("thread-trial: end summary.json\n"),

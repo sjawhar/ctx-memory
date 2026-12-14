@@ -48,6 +48,21 @@ impl Context {
         Self::load_at(root, false, user, None)
     }
 
+    /// Loads a tree from `root` with its state under `state_base` and the default user
+    /// configuration, so a test reads and writes neither the user's state nor their configuration.
+    #[cfg(test)]
+    pub(crate) fn open_isolated(
+        root: &std::path::Path,
+        state_base: &std::path::Path,
+    ) -> Result<Self> {
+        Self::load_at(
+            root,
+            false,
+            UserConfig::default(),
+            Some(state_base.to_path_buf()),
+        )
+    }
+
     fn load_at(
         root: &std::path::Path,
         json: bool,

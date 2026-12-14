@@ -45,5 +45,9 @@ pub mod tree;
 pub mod windows;
 
 #[cfg(test)]
+#[path = "../tests/support/progress.rs"]
+mod progress;
+
+#[cfg(test)]
 #[path = "../tests/support/test_environment.rs"]
 mod test_environment;

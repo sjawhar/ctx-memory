@@ -82,18 +82,14 @@ touch "$dir.exited"
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = command.spawn()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !(1..=2).all(|n| {
-        h.root
-            .join(format!("data/agent-sessions/trial-test.r1w{n}.live"))
-            .exists()
-    }) {
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "workers did not rendezvous"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    crate::progress::wait_until(&h.root, "the two workers to start", || {
+        (1..=2).all(|n| {
+            h.root
+                .join(format!("data/agent-sessions/trial-test.r1w{n}.live"))
+                .exists()
+        })
+    })
+    .context("workers did not rendezvous")?;
     ensure!(Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status()?
@@ -144,7 +140,7 @@ touch "$dir.exited"
 /// `start_session`, `wait_sessions`, termination trap and seal, where each worker's omp is the
 /// script `omp` (handed omp's arguments; `setpriv` runs it as it is) and `run_name` is the name the
 /// entrypoint gives the run's attempt. Its output is piped, and it leads a process group of its
-/// own, so [`wait_for_run`] can stop every process it started.
+/// own, so [`crate::progress::wait_for_child`] can stop every process it started.
 fn live_run(h: &Harness, omp: &str, run_name: &str) -> Result<Command> {
     use crate::fixtures::write_executable;
     use std::os::unix::process::CommandExt as _;
@@ -182,37 +178,11 @@ fn live_run(h: &Harness, omp: &str, run_name: &str) -> Result<Command> {
     Ok(command)
 }
 
-/// Waits for `child`, a run [`live_run`] started, to end. A run still going after `seconds` is
-/// stopped, with every process it started, and the wait fails: a session the runner failed to
+/// Waits for `child`, a run [`live_run`] started in `h`, to end. A run that stops making progress
+/// is stopped, with every process it started, and the wait fails: a session the runner failed to
 /// stop would otherwise hold the test forever.
-fn wait_for_run(child: std::process::Child, seconds: u64) -> Result<Output> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    let group = format!("-{}", child.id());
-    let ended = Arc::new(AtomicBool::new(false));
-    let watch = {
-        let ended = Arc::clone(&ended);
-        std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
-            while std::time::Instant::now() < deadline {
-                if ended.load(Ordering::SeqCst) {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
-            true
-        })
-    };
-    let out = child.wait_with_output()?;
-    ended.store(true, Ordering::SeqCst);
-    let stopped = watch.join().unwrap_or(true);
-    ensure!(
-        !stopped,
-        "the run did not end within {seconds} s: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(out)
+fn wait_for_run(h: &Harness, child: std::process::Child) -> Result<Output> {
+    crate::progress::wait_for_child(child, &h.root)
 }
 
 /// The end of a worker's omp in [`live_run`]: it reports every thread of its assignment done with
@@ -252,27 +222,26 @@ fi
     );
     let child = live_run(h, &omp, run_name)?.spawn()?;
     let sessions = h.root.join("data/agent-sessions");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !(sessions.join(format!("{run_name}.r1w1.ended")).exists()
-        && sessions.join(format!("{run_name}.r1w2.live")).exists())
-    {
-        if std::time::Instant::now() >= deadline {
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .status();
-            let out = child.wait_with_output()?;
-            anyhow::bail!(
-                "{run_name}: the first worker did not end while the second ran: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    let started =
+        crate::progress::wait_until(&h.root, "one worker to end while the other runs", || {
+            sessions.join(format!("{run_name}.r1w1.ended")).exists()
+                && sessions.join(format!("{run_name}.r1w2.live")).exists()
+        });
+    if let Err(stall) = started {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .status();
+        let out = child.wait_with_output()?;
+        anyhow::bail!(
+            "{run_name}: the first worker did not end while the second ran: {stall:#}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     ensure!(Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status()?
         .success());
-    let out = wait_for_run(child, 20)?;
+    let out = wait_for_run(h, child)?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
     assert!(
@@ -710,7 +679,7 @@ fn the_runner_names_the_execution_and_each_session_its_own_name() -> Result<()> 
     let omp = format!(
         "{READ_SESSION_DIR}printf '%s %s\\n' \"${{dir##*/}}\" \"${{CTX_SESSION-}}\" >> \"$TEST_ROOT/omp-sessions\"\n{ANSWER_DONE}"
     );
-    let out = wait_for_run(live_run(&h, &omp, "trial-test")?.spawn()?, 20)?;
+    let out = wait_for_run(&h, live_run(&h, &omp, "trial-test")?.spawn()?)?;
     ensure!(
         out.status.success(),
         "{}",
@@ -753,7 +722,7 @@ fn a_worker_stopped_at_its_time_limit_names_its_own_limit() -> Result<()> {
     let omp = format!(
         "{READ_SESSION_DIR}printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}}}}'\n"
     );
-    let out = wait_for_run(live_run(&h, &omp, "trial-test")?.spawn()?, 20)?;
+    let out = wait_for_run(&h, live_run(&h, &omp, "trial-test")?.spawn()?)?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     let lines: Vec<&str> = stderr
         .lines()
