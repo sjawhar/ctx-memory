@@ -435,10 +435,10 @@ fn oldest_window_with_unreadable_source_precedes_continuous_newer_load() -> Resu
         ),
     )?;
     let old = note_on("A", "decisions/z.md", "echo:C0EXAMPLE09/unreadable");
-    let a = note_on("B", "decisions/a.md", "echo:C0EXAMPLE09/a");
-    let b = note_on("B", "decisions/b.md", "echo:C0EXAMPLE09/b");
-    let c = note_on("B", "decisions/c.md", "echo:C0EXAMPLE09/c");
-    let d = note_on("B", "decisions/d.md", "echo:C0EXAMPLE09/d");
+    let note_a = note_on("B", "decisions/a.md", "echo:C0EXAMPLE09/a");
+    let note_b = note_on("B", "decisions/b.md", "echo:C0EXAMPLE09/b");
+    let note_c = note_on("B", "decisions/c.md", "echo:C0EXAMPLE09/c");
+    let note_d = note_on("B", "decisions/d.md", "echo:C0EXAMPLE09/d");
     let response = json!({"data":{"results":[{"error":null,"records":[{"ts":"2026-11-20T00:00:00.000000000Z"}]}]}});
     h.put(
         "source-times",
@@ -452,9 +452,9 @@ fn oldest_window_with_unreadable_source_precedes_continuous_newer_load() -> Resu
     h.put(
         "answers",
         &json!([
-            {"notes":[old, a, b]}, {"written":["decisions/z.md"]},
-            {"notes":[a, b, c]}, {"written":["decisions/a.md"]},
-            {"notes":[a, b, c, d]}, {"written":["decisions/b.md"]}
+            {"notes":[old, note_a, note_b]}, {"written":["decisions/z.md"]},
+            {"notes":[note_a, note_b, note_c]}, {"written":["decisions/a.md"]},
+            {"notes":[note_a, note_b, note_c, note_d]}, {"written":["decisions/b.md"]}
         ]),
     )?;
     let out = h.run(
@@ -526,8 +526,9 @@ fn capped_cross_sessions_offer_the_oldest_record_first() -> Result<()> {
     );
     let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
     assert_eq!(
-        round["notes"]
-            .as_array()
+        round
+            .get("notes")
+            .and_then(Value::as_array)
             .context("notes")?
             .iter()
             .filter(|note| note["record"] == "decisions/z.md")
@@ -570,7 +571,7 @@ fn notes_past_the_chunk_limit_count_no_failure() -> Result<()> {
     assert!(h.calls().contains("start trial-test.r1x"), "{stderr}");
     assert!(!h.calls().contains("start trial-test.r1x2"), "{stderr}");
     let round = h.get("data/agent-sessions/trial-test.r1x.round.json")?;
-    assert!(round["cycle_log"].is_null(), "{round}");
+    assert_eq!(round.get("cycle_log"), Some(&Value::Null), "{round}");
     let notes = h.get("data/agent-sessions/trial-test.r1.notes.json")?;
     let unoffered = notes
         .as_array()

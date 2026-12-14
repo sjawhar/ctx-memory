@@ -287,8 +287,12 @@ run_thread_round 1 || :"#,
     assert!(!h.calls().contains("start trial-test.r1g"), "{stderr}");
     assert_eq!(state_count(&h)?, None, "{stderr}");
     let notes = h.get("data/agent-sessions/trial-test.r1.notes.json")?;
-    assert_eq!(notes[0]["ack"], "none", "{notes}");
-    assert_eq!(notes[0]["session"], "trial-test.r1x", "{notes}");
+    assert_eq!(notes.pointer("/0/ack"), Some(&json!("none")), "{notes}");
+    assert_eq!(
+        notes.pointer("/0/session"),
+        Some(&json!("trial-test.r1x")),
+        "{notes}"
+    );
     assert!(!h.calls().contains("marker advance"), "{stderr}");
     Ok(())
 }
@@ -310,7 +314,11 @@ fn a_gate_whose_input_cannot_be_written_counts_no_failure() -> Result<()> {
         );
         assert_eq!(state_count(&h)?, None, "{suffix}: {stderr}");
         let notes = h.get("data/agent-sessions/trial-test.r1.notes.json")?;
-        assert_eq!(notes[0]["session"], "trial-test.r1x", "{suffix}: {notes}");
+        assert_eq!(
+            notes.pointer("/0/session"),
+            Some(&json!("trial-test.r1x")),
+            "{suffix}: {notes}"
+        );
     }
     Ok(())
 }
@@ -329,7 +337,11 @@ run_thread_round 1 || :"#,
     assert!(!h.calls().contains("start trial-test.r1g"), "{stderr}");
     assert_eq!(state_count(&h)?, None, "{stderr}");
     let notes = h.get("data/agent-sessions/trial-test.r1.notes.json")?;
-    assert_eq!(notes[0]["session"], "trial-test.r1x", "{notes}");
+    assert_eq!(
+        notes.pointer("/0/session"),
+        Some(&json!("trial-test.r1x")),
+        "{notes}"
+    );
     Ok(())
 }
 
@@ -476,8 +488,8 @@ fn cite_check_failure_after_all_chunks_keeps_note_unacknowledged() -> Result<()>
     let out = h.run("cite_gate_failures() { return 1; }; run_thread_round 1 || :")?;
     let notes = h.get("data/agent-sessions/trial-test.r1.notes.json")?;
     assert_eq!(
-        notes[0]["ack"],
-        "none",
+        notes.pointer("/0/ack"),
+        Some(&json!("none")),
         "{}\n{notes}",
         String::from_utf8_lossy(&out.stderr)
     );
