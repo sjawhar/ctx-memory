@@ -77,6 +77,12 @@ fn a_terminated_or_overloaded_review_counts_no_attempt() -> Result<()> {
         review_assignment(&h, &["decisions/x.md"])?;
         h.put("answers", &json!([{}, review]))?;
         let out = h.run("run_thread_round 1 || :")?;
+        // The state below is what it was before the review, so the review must have run.
+        assert!(
+            h.calls().contains("start trial-test.r1v1"),
+            "{label}: {}",
+            h.calls()
+        );
         let state = h.get("data/agent-sessions/thread-state.json")?;
         assert_eq!(
             field(&state, "/reviews")?,

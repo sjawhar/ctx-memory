@@ -446,6 +446,12 @@ review_isolation_check
         "scan passed an unlistable searchable directory"
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot scan"));
+    // The refusal names the unlistable directory, not some other root the scan could not read.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("cannot scan {} as ctx-agent", hidden.display())),
+        "{stderr}"
+    );
     Ok(())
 }
 

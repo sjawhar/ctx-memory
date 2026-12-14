@@ -300,6 +300,11 @@ fn review_inputs_hold_only_records_threads_and_cited_sources() -> Result<()> {
         "source-times",
         &json!({"echo:C0EXAMPLE01/1":{"data":{"pointer":"echo:C0EXAMPLE01/1","text":"source"}}}),
     )?;
+    // The worker leaves a verdict, so the inputs have one they could leak.
+    h.put(
+        "answers",
+        &json!([worker_with_review("unchanged", "current")]),
+    )?;
     let out = h.run("run_thread_round 1")?;
     ensure!(
         out.status.success(),
@@ -710,6 +715,21 @@ fn the_worker_budget_keeps_back_the_review_reserve() -> Result<()> {
         "25"
     );
 
+    // Fifteen minutes into the run, 35 remain: the cross step's 15 and the review reserve's 10
+    // leave a worker 10, where without the reserve it would get 20.
+    let h = Harness::new("review-worker-budget-late")?;
+    review_assignment(&h, &["decisions/x.md"])?;
+    let out = h.run("echo 1000 > \"$TEST_ROOT/clock\"; run_started=100; run_thread_round 1")?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("data/agent-sessions/trial-test.r1w1.minutes"))?.trim(),
+        "10"
+    );
+
     let h = Harness::new("review-worker-budget-low")?;
     review_assignment(&h, &["decisions/x.md"])?;
     h.put("answers", &json!([{"elapsed":960,"stop":"error"}]))?;
@@ -736,6 +756,9 @@ fn review_prompt_names_only_its_inputs_not_the_worker_verdict() -> Result<()> {
         "answers",
         &json!([worker_with_review("unchanged", "current")]),
     )?;
+    // A sweep that finds a problem makes the round run its cross step, so the review's place
+    // before it is checked too.
+    std::fs::write(h.root.join("sweep-fails"), "true")?;
     let out = h.run("run_thread_round 1")?;
     ensure!(
         out.status.success(),
@@ -750,9 +773,8 @@ fn review_prompt_names_only_its_inputs_not_the_worker_verdict() -> Result<()> {
         .find("start trial-test.r1v1")
         .context("reviewer start")?;
     assert!(worker < reviewer, "{calls}");
-    if let Some(cross) = calls.find("start trial-test.r1x") {
-        assert!(reviewer < cross, "{calls}");
-    }
+    let cross = calls.find("start trial-test.r1x").context("cross start")?;
+    assert!(reviewer < cross, "{calls}");
     let prompt = std::fs::read_to_string(h.root.join("trial-test.r1v1-prompt"))?;
     assert!(prompt.contains("references/review.md"), "{prompt}");
     assert!(prompt.contains("trial-test.r1v1.inputs"), "{prompt}");

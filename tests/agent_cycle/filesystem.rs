@@ -3571,23 +3571,31 @@ fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_writ
     remove_scratch(&root)
 }
 
-/// A thread-mode cycle with no pending window and no review waiting has nothing to do, and ends
-/// as a windows-mode one does, before any session or check. With a review waiting it goes on, to
-/// drain it.
+/// A thread-mode cycle with no pending window and no review waiting, with no thread state yet or
+/// with one whose reviews are all done, has nothing to do, and ends as a windows-mode one does,
+/// before any session or check. With a review waiting it goes on, to drain it.
 #[test]
 fn an_idle_thread_mode_cycle_ends_unless_a_review_waits() -> Result<()> {
-    for waiting in [false, true] {
+    let one_review = serde_json::json!([{"record":"decisions/x.md","worker":"earlier.r1w1","threads":["A"],"attempts":0}]);
+    for (reviews, waiting) in [
+        (None, false),
+        (Some(serde_json::json!([])), false),
+        (Some(one_review), true),
+    ] {
+        let state = reviews
+            .as_ref()
+            .map_or_else(|| "no thread state".to_owned(), |r| format!("reviews {r}"));
         let rig = CycleRig::new("idle-thread-cycle")?;
         rig.pretend_root()?;
         let ctx = "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[]}}'\n";
-        if waiting {
+        if let Some(reviews) = reviews {
             let sessions = rig.data.join("agent-sessions");
             std::fs::create_dir_all(&sessions)?;
             std::fs::write(
                 sessions.join("thread-state.json"),
                 serde_json::json!({
                     "version":1, "handled":{}, "failed":{}, "notes":[], "review_waiting":[],
-                    "reviews":[{"record":"decisions/x.md","worker":"earlier.r1w1","threads":["A"],"attempts":0}]
+                    "reviews":reviews
                 })
                 .to_string(),
             )?;
@@ -3614,7 +3622,7 @@ fn an_idle_thread_mode_cycle_ends_unless_a_review_waits() -> Result<()> {
         } else {
             ensure!(
                 out.status.success() && idle && !started,
-                "an idle thread-mode cycle did not end at once (started {started}): {stdout}\n{}",
+                "an idle thread-mode cycle with {state} did not end at once (started {started}): {stdout}\n{}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
