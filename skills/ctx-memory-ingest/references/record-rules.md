@@ -5,7 +5,7 @@ Read this before the first write in either ingest procedure or a maintenance pas
 ## Citations and tiers
 
 - Only configured sources are citable.
-- A citation points to committed tree content or to a pointer `ctx resolve` answers, copied
+- A citation points to committed tree content or to a pointer `ctx_resolve` answers, copied
   from a window, an assignment, resolve output or a linked source resolved through context.
   A web address a message holds is text of that message:
   never a record's source, nor a `tracked_by` entry but as
@@ -21,7 +21,7 @@ Read this before the first write in either ingest procedure or a maintenance pas
   under meetings.md. A system alert or a problem report is a question, not a commitment.
 - Read human Slack messages with their thread, one-line replies included. Thread mode
   follows the newest-200 plus quoted-pointer coverage rule in
-  `skill://ctx-memory-ingest/references/threads.md` and states the unread count as a gap.
+  `skill://ctx-memory-ingest/references/long-reads.md` and states the unread count as a gap.
   A direct unanswered question is open; a person's own "I will" or "I'll" is their commitment.
 
 ### Metric series
@@ -82,7 +82,7 @@ Before writing or judging a metric, follow
     sources name nobody. Never set or keep a name by inference.
 - A new signal updates the record or open item it belongs to before a new record is
   created. An update, also of the index or parent page that links a new record, starts
-  with `ctx record show <path> --json`, and the write puts back the whole record
+  with `ctx_record_show`, and the write puts back the whole record
   (`data.text`) with the new evidence added, naming its `data.sha256` as `expect_sha256`
   (`"absent"` for a new path): `ctx_record_put` replaces the file, so text left out is lost,
   and the server refuses the write as `stale_record` when the record changed since that read.

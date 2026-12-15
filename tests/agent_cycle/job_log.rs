@@ -1101,3 +1101,181 @@ fn a_guarded_write_sent_again_after_a_deferral_keeps_its_result() -> Result<()> 
     );
     Ok(())
 }
+
+/// omp marks a tool result it cut with a notice line of its own, and the job log marks that call's
+/// line `truncated: true`, with nothing of the result. The fixture holds five start/end pairs from
+/// the pinned omp, their text replaced: from a probe's captures, a worker's `ctx record show --json`
+/// cut at 768 bytes with an artifact to read, a review's bare 768-byte notice, a `read` cut at 768
+/// characters and a whole result; and, from a live session under the shipped policy, a `read` of
+/// one 700,000-byte line, which omp cuts at 150 KB with a partial-line notice. The same pairs
+/// without their notice lines mark no line.
+#[test]
+fn the_job_log_marks_each_cut_tool_result() -> Result<()> {
+    let path = crate::fixtures::repo().join("tests/fixtures/truncated-tool-results.jsonl");
+    let fixture = std::fs::read_to_string(&path)?;
+    let marks = |events: &str| -> Result<Vec<Option<Value>>> {
+        let log = summarized(events)?;
+        let text = serde_json::to_string(&log)?;
+        ensure!(
+            !text.contains("FIXTURE-TEXT"),
+            "a line holds the result: {text}"
+        );
+        Ok(lines_of(&log, "tool_call")?
+            .iter()
+            .map(|line| line.get("truncated").cloned())
+            .collect())
+    };
+    let mut without = String::new();
+    for line in fixture.lines() {
+        let mut event: Value = serde_json::from_str(line)?;
+        if let Some(texts) = event
+            .pointer_mut("/result/content")
+            .and_then(Value::as_array_mut)
+        {
+            for text in texts.iter_mut().filter_map(|c| c.get_mut("text")) {
+                let kept: Vec<&str> = text
+                    .as_str()
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| !(line.starts_with('[') && line.ends_with(']')))
+                    .collect();
+                *text = json!(kept.join("\n"));
+            }
+        }
+        without.push_str(&event.to_string());
+        without.push('\n');
+    }
+    let cut = Some(json!(true));
+    assert_eq!(
+        (marks(&fixture)?, marks(&without)?),
+        (
+            vec![cut.clone(), cut.clone(), cut.clone(), None, cut],
+            vec![None, None, None, None, None]
+        )
+    );
+    Ok(())
+}
+
+/// omp writes other notices when it cuts a result, each in its own words (the templates are in the
+/// pinned omp's `output-meta.ts`): a line over the per-line limit, a middle not saved to the
+/// artifact, and an artifact that failed to save. Each marks the call's line `truncated`. Its
+/// control, in the same test: a page notice, which tells the session how to read on and cuts
+/// nothing, marks no line.
+#[test]
+fn the_job_log_marks_omps_other_cut_notices_and_not_a_page_notice() -> Result<()> {
+    let notices = [
+        "[Line 1 is 683.6KB, exceeds 150.0KB limit. Unable to display a valid UTF-8 snippet.]",
+        "[Showing lines 1-300 of 6000. Read artifact://4 for a head/tail sample of the output; 2.1MB from its middle was not saved]",
+        "[Showing lines 1-300 of 6000. Full output was not saved completely (artifact 4 failed)]",
+        "[Showing lines 1-300 of 6000. Use :301 to continue]",
+    ];
+    let mut events = Vec::new();
+    for (n, notice) in notices.iter().enumerate() {
+        let id = format!("r{n}");
+        events.push(start(&id, "read", &json!({"path": "/data/x"})));
+        events.push(end(
+            &id,
+            "read",
+            &format!("FIXTURE-TEXT\n{notice}"),
+            &json!({}),
+            false,
+        ));
+    }
+    let marks: Vec<Option<Value>> = lines_of(&summarized(&stdout_of(&events))?, "tool_call")?
+        .iter()
+        .map(|line| line.get("truncated").cloned())
+        .collect();
+    let cut = Some(json!(true));
+    assert_eq!(marks, [cut.clone(), cut.clone(), cut, None]);
+    Ok(())
+}
+
+/// A read tool refuses an answer longer than it returns whole, with its size and no part of it.
+/// The job log names the refusal `too-long` with that size, at WARNING, so a query can list each
+/// record no session could read whole.
+#[test]
+fn a_refused_long_answer_is_too_long_with_its_size() -> Result<()> {
+    let events = [
+        start(
+            "r0",
+            "ctx_record_show",
+            &json!({"path": "decisions/big.md"}),
+        ),
+        end(
+            "r0",
+            "ctx_record_show",
+            "answer too long: 300000 bytes, over the 262144-byte limit of ctx_record_show; \
+             nothing of it was returned. SECRET",
+            &json!({"exitCode": 0, "bytes": 300_000, "tooLong": true}),
+            true,
+        ),
+    ];
+    let log = summarized(&stdout_of(&events))?;
+    assert_eq!(
+        lines_of(&log, "tool_call")?,
+        [tool_line(
+            "WARNING",
+            &json!({"tool": "ctx_record_show", "command": "record show",
+                "paths": ["decisions/big.md"], "result": "too-long", "bytes": 300_000}),
+        )]
+    );
+    Ok(())
+}
+
+/// A refused `ctx_resolve` names the message no session could read, so the operator can release
+/// its thread: the job log keeps the call's pointers, each in a pointer's shape, and withholds
+/// anything else a session passed as one, so no text of a message reaches the log. At most 50
+/// are listed, with the rest counted. Its control, in the same test: a call whose pointer is no
+/// pointer keeps none of it.
+#[test]
+fn a_resolve_call_names_its_pointers_in_a_pointers_shape() -> Result<()> {
+    let mut many = vec![json!("echo:C0EXAMPLE01/1"), json!("Ada wrote: SECRET text")];
+    many.extend((0..60).map(|n| json!(format!("slack:C0EXAMPLE02/{n}"))));
+    let events = [
+        start(
+            "r0",
+            "ctx_resolve",
+            &json!({"pointers": ["echo:C0EXAMPLE01/1"], "thread": true, "newest": 200}),
+        ),
+        end(
+            "r0",
+            "ctx_resolve",
+            "answer too long: 300000 bytes, over the 262144-byte limit of ctx_resolve; \
+             nothing of it was returned. SECRET",
+            &json!({"exitCode": 0, "bytes": 300_000, "tooLong": true}),
+            true,
+        ),
+        start("r1", "ctx_resolve", &json!({"pointers": many})),
+        end(
+            "r1",
+            "ctx_resolve",
+            "{}",
+            &json!({"exitCode": 0, "bytes": 2}),
+            false,
+        ),
+    ];
+    let log = summarized(&stdout_of(&events))?;
+    let lines = lines_of(&log, "tool_call")?;
+    let mut kept = vec![json!("echo:C0EXAMPLE01/1"), json!("(withheld)")];
+    kept.extend((0..48).map(|n| json!(format!("slack:C0EXAMPLE02/{n}"))));
+    assert_eq!(
+        lines,
+        [
+            tool_line(
+                "WARNING",
+                &json!({"tool": "ctx_resolve", "command": "resolve",
+                    "pointers": ["echo:C0EXAMPLE01/1"], "result": "too-long", "bytes": 300_000}),
+            ),
+            tool_line(
+                "INFO",
+                &json!({"tool": "ctx_resolve", "command": "resolve",
+                    "pointers": kept, "pointers_omitted": 12, "result": "ok"}),
+            ),
+        ]
+    );
+    ensure!(
+        !serde_json::to_string(&log)?.contains("SECRET"),
+        "control: a call's text reached the job log"
+    );
+    Ok(())
+}

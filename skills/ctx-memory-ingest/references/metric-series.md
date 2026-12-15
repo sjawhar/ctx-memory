@@ -1,7 +1,8 @@
 # Metric series
 
 A metric record holds one value of the series `name` as of `as_of`. Before writing or
-judging one, find the series' other records with `ctx search "<name>" --limit 0`.
+judging one, find the series' other records with `ctx_search` with `query` `<name>` and
+`limit: 0`; a too-long refusal says what to ask instead.
 
 For each older `as_of` of the same `name`, set `status: superseded` and
 `superseded_by: <the newest record's path, with .md>`. Add the newer value's quote and pointer

@@ -1,8 +1,9 @@
 # Per-cycle procedure for windows mode
 
-1. Run `ctx rules --json` (the rules page and record schemas). When `data.ingest_notes`
-   is set, read that path with `ctx record show <path>`. Run `ctx pending --json`.
-2. Handle every window it lists, oldest first; with a window cap, add `--limit <N>`. When it
+1. Run `ctx_rules` (the rules page and record schemas). When `data.ingest_notes`
+   is set, read that path with `ctx_record_show`. Read `ctx_pending`. Handle a read refused
+   as too long by `skill://ctx-memory-ingest/references/long-reads.md`.
+2. Handle every window it lists, oldest first; with a window cap, give it `limit: <N>`. When it
    lists none, say so and stop. Report a stream error to whoever runs the cycle, and in the
    cycle log of step 7 if there is one. A window with zero `new_messages` has nothing to
    record and nothing to report: the runner passes it. When every window this cycle holds is
@@ -10,8 +11,11 @@
 3. Read each window's `dir`: `manifest.json`, `records.jsonl` (one message per line, with
    its `pointer`, `thread`, `ts`, `author` and `text`), `rendered.md` and `delta.md` (the
    records each new message touches; update, supersede or close those instead of minting).
-   Work only from the messages `ctx pending` lists, and read `records.jsonl` by their
-   pointers, a few at a time, never whole.
+   Work only from the messages `ctx_pending` lists, and read `records.jsonl` by their
+   pointers, a few at a time, never whole. When a `read` or `grep` shows a cut line
+   (`(partial, …)`, `Some lines truncated to`, or `[Line … exceeds … limit]`), read that
+   message whole with `ctx_resolve` using its pointer. If `ctx_resolve` refuses it as too
+   long, follow the message case in `long-reads.md`.
 4. When a window holds a meeting (notes, transcript or calendar event), read
    `skill://ctx-memory-ingest/references/meetings.md` before you write its records.
 5. Cite each message by the `pointer` of its line in `records.jsonl`, copied exactly (a
@@ -22,17 +26,17 @@
    pointer and a tier. Before you write the first record, read
    `skill://ctx-memory-ingest/references/record-rules.md`, and before you mint one, check it
    against `skill://ctx-memory-ingest/references/not-a-record.md`. Search for the entity,
-   event or open item first (`ctx search`, `ctx dossier`, `ctx open`) and update it when it
+   event or open item first (`ctx_search`, `ctx_dossier`, `ctx_open`) and update it when it
    exists. Link every new record from a parent or index.
 7. Record the cycle in the cycle log the rules page names in its `cycle_log` field, if any,
    as data only: the window id, the counts, and what was minted, updated and closed, as
    wikilinks. Do not narrate your reasoning. With no cycle log named, write no record about
    the cycle.
-8. Verify each new quote against its source with `ctx resolve <pointer>`, adding `--thread`
-   for a thread pointer.
+8. Verify each new quote against its source with `ctx_resolve`, with `thread: true` for a
+   thread pointer.
 9. Write with the `ctx_record_put` tool: its `records` list holds each record's tree path,
    the whole record, frontmatter and body, as `content`, and as `expect_sha256` the
-   `data.sha256` that `ctx record show <path> --json` gave for the text you started from, or
+   `data.sha256` that `ctx_record_show` returned for the text you started from, or
    `absent` for a new path, where it finds no record. Every write starts with that read, the
    cycle log entry and the parent or index page a new record is linked from included.
    `ctx_record_rm` may remove only a record this session created, never an existing record
@@ -40,7 +44,7 @@
    no shell. A refused write fails with its findings and changes nothing: fix them and call
    again. A write that fails with `stale_record` changes nothing either: a record it names
    changed since you read it, so read that record again with
-   `ctx record show <path> --json`, make your change to the text it holds now, and write
+   `ctx_record_show`, make your change to the text it holds now, and write
    again with its new `sha256`. A record whose write you could not land does not hold what
    you meant to write: name it in no disposition of the `window-result` line, so those
    messages' window waits for the next cycle. Write each new record in the same
@@ -59,7 +63,7 @@
     finding you can with another write, and report the rest to whoever runs the cycle.
 11. End your last message with the `window-result` line in
     `skill://ctx-memory-ingest/references/dispositions.md`, which gives
-    every message `ctx pending` listed a disposition. You never move the marker: never run
+    every message `ctx_pending` listed a disposition. You never move the marker: never run
     ctx marker advance or ctx marker page. Once the session has ended, the runner moves the
     marker past each window, or records the page, whose listed messages all have a
     disposition. Work a window with a `page` as large-windows.md says.

@@ -289,7 +289,8 @@ message; still emit a note for each record of another thread that the message ch
 the Thread procedure allows, and none for context. Otherwise handed_on names the first target in source \
 order. Every note must be acknowledged before its origin windows pass; all notes for a handed-on \
 pointer must be acknowledged before its ledger line. A source-backed note with no assigned new pointer omits for. Threads \
-not fully handled must not appear in done."
+not fully handled must not appear in done. End without the thread-result line only when \
+skill://ctx-memory-ingest/references/long-reads.md tells you to end without it."
 }
 
 run_thread_round() {
@@ -499,7 +500,7 @@ cross_complete_line() {
 # reasons it names are contract.jq's decline_reasons, the ones the runner keeps.
 cross_prompt() {
 	decline_reasons="$(jq -nr -L "$runner_lib" 'include "contract"; decline_reasons | (.[:-1] | join(", ")) + " or " + last')"
-	prompt="Run ctx rules --json and read its ingest_notes record when set; both bind this procedure \
+	prompt="Read ctx_rules, and its ingest_notes record with ctx_record_show when set; both bind this procedure \
 and neither may be written. Read skill://ctx-memory-ingest/references/cross-thread.md and apply \
 the notes in $1 one record at a time. Write a cycle_log entry only when the round file names one \
 and a record actually changed in this round. Read per-path changed flags in the round file's \
@@ -514,7 +515,9 @@ cross-thread-result followed by compact JSON with applied [{thread,record,pointe
 $decline_reasons. The pointer proves the change; \
 for, when present, is the assigned new pointer it completes. Never acknowledge a missing target or \
 unread source. Equal or unknown contradictory source order is conflict: retain the record and report \
-why. A required write that fails forbids the completion line. Otherwise end with: $(cross_complete_line)"
+why. A required write that fails forbids the completion line, and so does the case where \
+skill://ctx-memory-ingest/references/long-reads.md tells you to end without it. \
+Otherwise end with: $(cross_complete_line)"
 }
 
 record_writes() {

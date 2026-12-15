@@ -33,13 +33,30 @@ fn markdown_tree(root: &Path) -> Result<String> {
     Ok(text)
 }
 
-/// Every `ctx …` command a skill writes in a code span, with each `<placeholder>` filled in.
+/// Every `ctx …` command a skill writes in a code span, with each `<placeholder>` filled in, and
+/// the command each `ctx_*` read tool it names runs, with `1` for the tool's path, pointer, query
+/// or entity.
 fn ctx_commands(text: &str) -> Vec<(String, Vec<String>)> {
+    let tools: [(&str, &[&str]); 7] = [
+        ("ctx_rules", &["rules"]),
+        ("ctx_record_show", &["record", "show", "1"]),
+        ("ctx_resolve", &["resolve", "1"]),
+        ("ctx_open", &["open"]),
+        ("ctx_pending", &["pending"]),
+        ("ctx_search", &["search", "1"]),
+        ("ctx_dossier", &["dossier", "1"]),
+    ];
     text.split('`')
         .skip(1)
         .step_by(2)
-        .filter_map(|span| span.strip_prefix("ctx "))
-        .map(|command| {
+        .filter_map(|span| {
+            if let Some((tool, argv)) = tools.iter().find(|(tool, _)| span == *tool) {
+                return Some((
+                    (*tool).to_owned(),
+                    argv.iter().map(|word| (*word).to_owned()).collect(),
+                ));
+            }
+            let command = span.strip_prefix("ctx ")?;
             let mut filled = String::new();
             let mut rest = command;
             while let Some((before, after)) = rest.split_once('<') {
@@ -53,7 +70,7 @@ fn ctx_commands(text: &str) -> Vec<(String, Vec<String>)> {
                 .split_whitespace()
                 .map(|word| word.trim_matches('"').to_owned())
                 .collect();
-            (format!("ctx {command}"), argv)
+            Some((format!("ctx {command}"), argv))
         })
         .collect()
 }

@@ -38,6 +38,8 @@ pub enum Global {
     Memory,
     /// `--json`: emit the output envelope instead of prose.
     Json,
+    /// `--content-net`: apply the deployment's content exclusions.
+    ContentNet,
 }
 
 /// The global flag this one argument is.
@@ -51,8 +53,17 @@ pub fn global_flag(argument: &str) -> Option<Global> {
     match argument.split_once('=').map_or(argument, |(name, _)| name) {
         "--memory" => Some(Global::Memory),
         "--json" if argument == "--json" => Some(Global::Json),
+        "--content-net" if argument == "--content-net" => Some(Global::ContentNet),
         _ => None,
     }
+}
+
+/// The arguments a flag may be read out of: those before the first `--`. After it clap reads
+/// every word as the command's own, so `search -- --memory=x` searches for that text and names
+/// no tree. The client and the server read flags only here, as they read each one with
+/// [`global_flag`].
+pub fn flags_of(argv: &[String]) -> impl Iterator<Item = &String> {
+    argv.iter().take_while(|argument| *argument != "--")
 }
 
 /// The ctx server, as a client sees it.
@@ -752,22 +763,60 @@ fn report_protocol(sink: &mut Sink<'_>, json: bool, server: Option<u32>) -> Resu
 /// The server takes its arguments as text. A path is the one argument that may be any bytes,
 /// and one that is not text is refused here, before anything is sent.
 fn forwarded_argv() -> Result<Vec<String>> {
-    let mut argv = Vec::new();
-    let mut globals = Vec::new();
-    for argument in std::env::args_os().skip(1) {
+    let arguments = std::env::args_os().skip(1);
+    let mut argv = Vec::with_capacity(arguments.len());
+    for argument in arguments {
         let argument = argument.into_string().map_err(|argument| {
             anyhow!(
                 "the argument {} is not text, and a ctx server takes its arguments as text",
                 argument.display()
             )
         })?;
-        match global_flag(&argument) {
-            Some(Global::Json) => globals.push(argument),
-            Some(Global::Memory) | None => argv.push(argument),
-        }
+        argv.push(argument);
     }
-    argv.extend(globals);
-    Ok(argv)
+    Ok(forwarded_order(argv))
+}
+
+/// `arguments` in the order the server reads them.
+///
+/// The flags that travel go back just before the first `--`, never after it: after `--` clap
+/// reads a flag as a positional, and a read tool of `runner/ctx-record.ts` puts `--` before each
+/// free word, so `ctx --json record show -- <path>` sent as `record show -- <path> --json` was
+/// refused by every server with `unexpected argument '--json' found`. Each goes once: clap takes
+/// a flag written before the subcommand and again after it, and refuses it twice after one.
+/// Everything after the first `--` is the command's own word and stays as written. `--memory`
+/// does not travel: the server refuses it, and it stays where the caller wrote it so that
+/// refusal still names it.
+fn forwarded_order(mut arguments: Vec<String>) -> Vec<String> {
+    let separator = flags_of(&arguments).count();
+    let (flags, _) = arguments.split_at_mut(separator);
+    // A stable sort on whether each argument travels moves the flags that travel behind the
+    // rest, each group in the order written, in place.
+    flags.sort_by_key(|argument| travels(argument));
+    let mut seen_json = false;
+    let mut seen_content_net = false;
+    let mut index = 0;
+    arguments.retain(|argument| {
+        index += 1;
+        if index > separator {
+            return true;
+        }
+        let seen = match global_flag(argument) {
+            Some(Global::Json) => &mut seen_json,
+            Some(Global::ContentNet) => &mut seen_content_net,
+            Some(Global::Memory) | None => return true,
+        };
+        !std::mem::replace(seen, true)
+    });
+    arguments
+}
+
+/// Whether `argument` is a flag the client sends on to the server.
+fn travels(argument: &str) -> bool {
+    matches!(
+        global_flag(argument),
+        Some(Global::Json | Global::ContentNet)
+    )
 }
 
 /// The files on this machine that a `cite verify` names, as drafts the server checks as text.
@@ -1094,8 +1143,57 @@ fn iam_credentials_base() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_text, origin, server_url};
+    use super::{error_text, forwarded_order, origin, server_url};
     use crate::config::UserConfig;
+
+    /// The flags that travel are re-applied after the command name, where clap takes them; but
+    /// after a `--` clap reads a flag as a positional, and a read tool puts `--` before each free
+    /// word. So `--json` goes back just before the first `--`, every argument after it stays as
+    /// written, and `--memory`, which the server refuses, stays where the caller wrote it. A flag
+    /// that travels goes once, however often it is written: clap takes it once locally and
+    /// refuses it twice after a subcommand.
+    #[test]
+    fn forwarded_order_puts_globals_before_the_separator() {
+        let order = |arguments: &[&str]| {
+            forwarded_order(arguments.iter().map(|word| (*word).to_owned()).collect())
+        };
+        for (written, forwarded) in [
+            (
+                vec!["--json", "record", "show", "--", "a.md"],
+                vec!["record", "show", "--json", "--", "a.md"],
+            ),
+            (vec!["--json", "pending"], vec!["pending", "--json"]),
+            (
+                vec!["--json", "search", "--", "--json"],
+                vec!["search", "--json", "--", "--json"],
+            ),
+            (
+                vec!["--content-net", "--json", "search", "--", "x"],
+                vec!["search", "--content-net", "--json", "--", "x"],
+            ),
+            (
+                vec!["--memory", "/t", "rules"],
+                vec!["--memory", "/t", "rules"],
+            ),
+            (
+                vec!["--json", "search", "--json", "--", "--json"],
+                vec!["search", "--json", "--", "--json"],
+            ),
+            (
+                vec![
+                    "--content-net",
+                    "--json",
+                    "search",
+                    "--content-net",
+                    "--",
+                    "x",
+                ],
+                vec!["search", "--content-net", "--json", "--", "x"],
+            ),
+        ] {
+            assert_eq!(order(&written), forwarded, "{written:?}");
+        }
+    }
 
     /// The server is sent records and the caller's token: HTTPS anywhere, plain HTTP only to
     /// this machine or over the tailnet, and nothing else.

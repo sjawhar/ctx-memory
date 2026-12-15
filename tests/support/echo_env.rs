@@ -1,6 +1,6 @@
 use std::process::Command;
 
-pub const ECHO_ENV_NAMES: [&str; 22] = [
+pub const ECHO_ENV_NAMES: [&str; 24] = [
     "ECHO_REQUEST_OUT",
     "ECHO_SLEEP",
     "ECHO_PID_OUT",
@@ -23,6 +23,8 @@ pub const ECHO_ENV_NAMES: [&str; 22] = [
     "ECHO_NO_END",
     "ECHO_DUPLICATE_END",
     "ECHO_AFTER_END",
+    "ECHO_BULK",
+    "ECHO_BULK_TEXT",
 ];
 
 pub fn clear_echo_environment(command: &mut Command) {

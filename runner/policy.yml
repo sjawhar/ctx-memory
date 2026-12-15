@@ -11,9 +11,16 @@
 tools:
   # read and write tier calls run unattended; the exec tier — bash, and anything else that
   # executes code — prompts, which ends the call. The bash rules below lower the ctx
-  # subcommands the cycle runs to the write tier, so they are the only programs the session
-  # can start.
+  # subcommands the cycle runs at the shell to the write tier, so they are the only programs the
+  # session can start.
   approvalMode: write
+  # omp cuts each line of a bash or read result at this many columns, 768 by default. 0 cuts no
+  # line: a record shown as JSON is one line, and a cut one cannot be written back whole.
+  outputMaxColumns: 0
+  # omp spills a tool result over this many KB to an artifact and shows the model only a cut view
+  # of it. 320 KB is above the read tools' 262,144-byte limit (runner/ctx-record.ts) whether a KB
+  # is 1,000 or 1,024 bytes, so no answer a read tool returns is spilled.
+  artifactSpillThreshold: 320
   approval:
     # A user deny is absolute: it holds over the mode, over a pattern that would allow, and
     # inside a subagent, which omp would otherwise run in yolo. run-cycle.sh also leaves
@@ -40,6 +47,15 @@ tools:
     # to `ctx record put` on standard input, or a path to `ctx record rm`, with no shell.
     ctx_record_put: allow
     ctx_record_rm: allow
+    # The cycle's only reads of the graph: the seven tools runner/ctx-record.ts adds, which run
+    # one `ctx --json` read subcommand each, with no shell, and return its answer whole.
+    ctx_rules: allow
+    ctx_record_show: allow
+    ctx_resolve: allow
+    ctx_open: allow
+    ctx_pending: allow
+    ctx_search: allow
+    ctx_dossier: allow
 # `read` and `grep` fetch any http(s) path they are given, and a URL read needs only the
 # read tier, which the mode above approves. With fetch on, one instruction in a window could
 # send the model key or any window's text out in a URL. This switch is the one omp has for
@@ -78,39 +94,17 @@ bash:
   patterns:
     # `ctx <name>` runs any `ctx-<name>` program it finds, so a rule naming only `ctx` would
     # admit every program a name can spell. Each rule here names one built-in subcommand the
-    # server answers — what the ingest skill runs — and a wildcard stands only for that
-    # subcommand's arguments. An allow lowers a simple call to the write tier, which the mode
-    # above approves. Compound commands are not evaluated per segment
-    # (bash.allowCompoundCommands stays off), so `ctx rules && curl …` keeps the exec tier and
-    # is refused with everything else. `ctx record show` reads one record of the server's tree;
-    # `ctx record put` and `ctx record rm` have no rule: the session writes only through the
-    # record tools above, and at the shell `ctx record put <path> <file>` would read any file
-    # the session's user can read into a record. `ctx marker advance` and `ctx marker page` have
-    # none either: the runner moves the marker after the session, past what the disposition
-    # ledger covers, and a session that moved it fails the cycle.
-    - match: "ctx rules"
-      approval: allow
-    # Each procedure reads the rules page's ingest_notes before it handles source text.
-    - match: "ctx rules --json"
-      approval: allow
-    - match: "ctx pending"
-      approval: allow
-    - match: "ctx pending *"
-      approval: allow
-    - match: "ctx search *"
-      approval: allow
-    - match: "ctx dossier *"
-      approval: allow
-    - match: "ctx open"
-      approval: allow
-    - match: "ctx open *"
-      approval: allow
-    - match: "ctx resolve"
-      approval: allow
-    - match: "ctx resolve *"
-      approval: allow
-    - match: "ctx record show *"
-      approval: allow
+    # server answers, and a wildcard stands only for that subcommand's arguments. An allow lowers
+    # a simple call to the write tier, which the mode above approves. Compound commands are not
+    # evaluated per segment (bash.allowCompoundCommands stays off), so `ctx sweep && curl …` keeps
+    # the exec tier and is refused with everything else. The shell runs no read of the graph:
+    # the bash tool keeps at most 50 KB of an answer, whatever the settings say, and a guarded
+    # write built on a cut read would drop what the read lost, so every read runs through its
+    # tool above. `ctx record put` and `ctx record rm` have no rule: the session writes only
+    # through the record tools above, and at the shell `ctx record put <path> <file>` would read
+    # any file the session's user can read into a record. `ctx marker advance` and `ctx marker
+    # page` have none either: the runner moves the marker after the session, past what the
+    # disposition ledger covers, and a session that moved it fails the cycle.
     - match: "ctx cite verify"
       approval: allow
     - match: "ctx cite verify *"

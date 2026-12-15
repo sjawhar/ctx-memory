@@ -2,7 +2,8 @@
 //! worked the window after it when that window holds more than one page.
 //!
 //! One `ctx pending` answer lists at most one page of new messages: what fits in one answer's
-//! bytes, and at most the tree's `[ingest] page_messages` (500 unless it sets another). A window
+//! bytes ([`PENDING_ANSWER_BYTES`], so an agent's read tool can return it whole), and at most the
+//! tree's `[ingest] page_messages` (500 unless it sets another). A window
 //! with more is worked a page at a time, across cycles: the answer lists its next page,
 //! `ctx marker page` records that page once its records are written, and the marker passes the
 //! window only once an answer has listed the window's last page. A cycle that stops partway
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::write_replace;
 use crate::config::DataDir;
 use crate::context::Context;
-use crate::delta::{self, Delta, NewMessage, ANSWER_DELTA_BYTES};
+use crate::delta::{self, Delta, NewMessage};
 use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::output::printable;
@@ -217,12 +218,24 @@ fn refused(why: String) -> anyhow::Error {
     })
 }
 
+/// The most bytes one `ctx pending` answer's windows and delta take, as [`Delta::answer_len`]
+/// counts them: 240 KiB.
+///
+/// An agent reads the answer through a read tool that returns at most 262,144 bytes and refuses
+/// a longer answer whole (`READ_LIMIT_BYTES` in `runner/ctx-record.ts`), so one page must fit it,
+/// or the window could never be read. The count escapes each `"` and `\` a second time, so it is
+/// never below the bytes printed; what it leaves out is the answer's envelope, its marker and the
+/// separators between windows, which this leaves 16 KiB for. Every reader of a page holds it to
+/// this: the runner's own read, an agent's, `ctx marker page` and `ctx marker advance` alike, so
+/// they agree on where a page ends.
+pub const PENDING_ANSWER_BYTES: usize = 240 * 1024;
+
 /// What one answer is held to, and the names it serves Slack mentions with.
 struct Serving<'a> {
     exclusion: &'a Exclusion,
     /// The eligibility rule, which leaves out what it refuses in windows already fetched.
     eligibility: &'a Eligibility,
-    /// The most bytes its delta and its window list take ([`ANSWER_DELTA_BYTES`]).
+    /// The most bytes its delta and its window list take ([`PENDING_ANSWER_BYTES`]).
     budget: usize,
     /// The most new messages it lists: the tree's `[ingest] page_messages`.
     page_messages: usize,
@@ -245,7 +258,7 @@ fn serving<T>(
             &Serving {
                 exclusion: &exclusion,
                 eligibility: &eligibility,
-                budget: ANSWER_DELTA_BYTES,
+                budget: PENDING_ANSWER_BYTES,
                 page_messages,
                 mentions: None,
             },
@@ -258,7 +271,7 @@ fn serving<T>(
         &Serving {
             exclusion: &exclusion,
             eligibility: &eligibility,
-            budget: ANSWER_DELTA_BYTES,
+            budget: PENDING_ANSWER_BYTES,
             page_messages,
             mentions: Some(&mentions),
         },
@@ -481,7 +494,7 @@ fn page_in(
 /// windows the answer holds.
 ///
 /// The answer leaves out every message the deployment excludes, and lists at most one page:
-/// it stays within one answer's size ([`ANSWER_DELTA_BYTES`]) and within the tree's
+/// it stays within one answer's size ([`PENDING_ANSWER_BYTES`]) and within the tree's
 /// `[ingest] page_messages`. It takes windows oldest first while they fit, and counts the rest,
 /// and those past `limit`, in `later_windows`. A window that does not fit is taken anyway when
 /// the windows before it hold no message, so empty windows never hold a large one back; its

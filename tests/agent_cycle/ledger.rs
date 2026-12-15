@@ -5,6 +5,10 @@
 //! Most run `run-cycle.sh`'s post-session code on `outcome.rs`'s harness, whose `ctx` notes each
 //! marker move with how many ledger lines were written by then; those that use a `CycleRig` run
 //! the whole runner on `filesystem.rs`'s rig.
+//!
+//! The cases where a read was refused are in `refusals`.
+
+mod refusals;
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};

@@ -19,7 +19,7 @@ use crate::git::Repo;
 use crate::output::Sink;
 use crate::protocol::{self, Captured, CommandRequest, Draft};
 use crate::redact::one_line;
-use crate::remote::{global_flag, Global};
+use crate::remote::{flags_of, global_flag, Global};
 use crate::tree::Doc;
 
 /// The first words of the commands a remote caller may run.
@@ -359,10 +359,7 @@ fn allowed(argv: &[String], parsed: Option<&cli::Cli>) -> Result<(), String> {
     if argv.is_empty() {
         return Err("argv is empty".to_owned());
     }
-    if argv
-        .iter()
-        .any(|argument| global_flag(argument) == Some(Global::Memory))
-    {
+    if flags_of(argv).any(|argument| global_flag(argument) == Some(Global::Memory)) {
         return Err("--memory names the server's own tree and cannot be set remotely".to_owned());
     }
     let first = command_name(argv).ok_or_else(|| "argv names no command".to_owned())?;
@@ -405,7 +402,7 @@ fn allowed(argv: &[String], parsed: Option<&cli::Cli>) -> Result<(), String> {
 /// The command's first word. A global flag may stand before it — `ctx --json pending` is what
 /// a caller writes — so it is the first argument that is not one.
 fn command_name(argv: &[String]) -> Option<&str> {
-    argv.iter()
+    flags_of(argv)
         .find(|argument| global_flag(argument).is_none())
         .map(String::as_str)
 }
@@ -415,4 +412,32 @@ fn command_name(argv: &[String]) -> Option<&str> {
 /// error leaves the server, so it is the one place they are taken out.
 pub(super) fn error_response(shared: &Shared, status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": shared.hide_paths(message) }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allowed, command_name};
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// A word after `--` is the command's own, never a flag: a search for `--memory=x` is a
+    /// search, not a caller naming the server's tree. Before `--`, `--memory` is still refused,
+    /// and the command's name is still the first word that is no global flag.
+    #[test]
+    fn the_words_after_the_separator_are_not_read_as_flags() {
+        assert_eq!(
+            allowed(&argv(&["search", "--json", "--", "--memory=x"]), None),
+            Ok(())
+        );
+        assert_eq!(
+            allowed(&argv(&["--memory=x", "search"]), None),
+            Err("--memory names the server's own tree and cannot be set remotely".to_owned())
+        );
+        assert_eq!(
+            command_name(&argv(&["--content-net", "search"])),
+            Some("search")
+        );
+    }
 }
