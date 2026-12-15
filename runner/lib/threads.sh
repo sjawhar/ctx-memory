@@ -388,7 +388,9 @@ EOF
 	lock_round_workers || return 1
 	if ! review_phase; then
 		# An earlier wave's save already wrote its reviews that wait for their gate items, which no
-		# gate was given: they wait again, at no attempt.
+		# gate was given: they wait again, at no attempt. Only what a save wrote is settled; a wave
+		# the failure cut short is reviewed again as it was before that wave.
+		load_thread_state
 		requeue_unjudged_reviews '[]' no-attempt || :
 		return 1
 	fi

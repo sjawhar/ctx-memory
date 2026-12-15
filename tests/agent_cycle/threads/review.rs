@@ -431,6 +431,55 @@ fn a_wave_two_failure_keeps_wave_ones_flagged_entry() -> Result<()> {
     Ok(())
 }
 
+/// The review phase fails partway through a wave, while it records the wave's third session.
+/// The first two sessions' updates and attempts are only in memory: y, which had 1 attempt, got
+/// no verdict and reached 2, which the wave's end would have dropped. Nothing of that wave is
+/// saved: the state keeps what the last save wrote, y at 1 attempt, so y is not reviewed a third
+/// time, and x, whose `changed` verdict no gate was given, waits unmarked at no attempt.
+#[test]
+fn a_review_phase_that_fails_inside_a_wave_saves_nothing_of_that_wave() -> Result<()> {
+    let h = Harness::new("review-requeue-half-wave")?;
+    review_assignment(&h, &["decisions/x.md", "decisions/y.md", "decisions/z.md"])?;
+    h.put(
+        "data/agent-sessions/thread-state.json",
+        &json!({"version":1,"handled":{},"failed":{},"notes":[],
+            "reviews":[{"record":"decisions/y.md","worker":"trial-test.r1w1","threads":["A"],"attempts":1}],
+            "review_waiting":[]}),
+    )?;
+    h.put(
+        "answers",
+        &json!([
+            {},
+            {"text":"review-result {\"reviewed\":[]}"},
+            {"text":review_verdict("changed","settled")},
+            {}
+        ]),
+    )?;
+    let original = script_function("write_session_result")?.replacen(
+        "write_session_result() {",
+        "original_write_session_result() {",
+        1,
+    );
+    let out = h.run(&format!(
+        "{original}\nwrite_session_result() {{\n    case \"$1\" in *.r1v3) return 1 ;; esac\n    \
+         original_write_session_result \"$@\"\n}}\n\
+         REVIEW_RECORDS_PER_SESSION=1; CTX_REVIEW_WORKERS=3; run_thread_round 1"
+    ))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(!out.status.success(), "the round passed: {stderr}");
+    assert!(h.calls().contains("start trial-test.r1v3"), "{stderr}");
+    assert_eq!(
+        reviews(&h)?,
+        json!([
+            {"record":"decisions/y.md","worker":"trial-test.r1w1","threads":["A"],"attempts":1},
+            review_of_x("trial-test.r1w1", &["A"], 0),
+            {"record":"decisions/z.md","worker":"trial-test.r1w1","threads":["A"],"attempts":0}
+        ]),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// The run exits after the gate session, before the requeue step: the marker check that follows
 /// the gate cannot read the marker. The saved state still lists the review, waiting for its gate
 /// item at its attempts.
