@@ -44,9 +44,9 @@ window_date() {
 }
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-# The trial's own copy of the runner library files it reads (contract.jq, sessions.sh,
-# trial-reviews.sh): in the probe image /usr/local/lib/ctx-trial, beside a released runner whose
-# own library may be older; in a checkout, runner/lib.
+# The trial's own copy of the runner library files it reads (contract.jq, sessions.sh, reads.jq,
+# trial-reads.sh, trial-reviews.sh): in the probe image /usr/local/lib/ctx-trial, beside a
+# released runner whose own library may be older or lack them; in a checkout, runner/lib.
 trial_lib="$script_dir/lib"
 [ ! -d "$script_dir/../lib/ctx-trial" ] || trial_lib="$(CDPATH='' cd -- "$script_dir/../lib/ctx-trial" && pwd)"
 # The runner's error classes (error_class_def), so a rate limit counts here as the runner counts it.
@@ -123,10 +123,10 @@ write_summary() {
         review_isolation_failed:$isolation_failed,
         second_run_commits:$commits,second_run_writes:$writes,reads_unknown:$reads_unknown}' >"$out/summary.json"
 }
-# The read reports travel with this script: hash_queries, read_session_resolves and
+# The read reports, from the trial's library: hash_queries, read_session_resolves and
 # write_read_reports read the rows reads.jq gives.
 # shellcheck source-path=SCRIPTDIR source=lib/trial-reads.sh
-. "$script_dir/lib/trial-reads.sh"
+. "$trial_lib/trial-reads.sh"
 # Every runner call runs in the background while the trial waits for it, so a stop signal (the
 # job's task timeout, say, which Cloud Run follows with SIGKILL ten seconds later) runs the trap
 # below at once, and not after the call: the runner is told to stop, and the trial prints what it
@@ -851,7 +851,7 @@ for run in A B C; do
             | .rows[]' <"$scratch/events-stream" >>"$scratch/changes.jsonl"
         finish_event_stream
         start_event_stream "$@"
-        jq -nRc -L "$script_dir/lib" 'include "reads"; queries' \
+        jq -nRc -L "$trial_lib" 'include "reads"; queries' \
             <"$scratch/events-stream" >"$scratch/queries/$session"
         finish_event_stream
         hash_queries "$scratch/queries/$session" "$scratch/queries/$session.hashes"
@@ -869,7 +869,7 @@ for run in A B C; do
         # The stream is drained whatever the program does, so a failure of the program below ends
         # this session's rows and not the trial: its producer never writes to a closed pipe.
         {
-            jq -nRc -L "$script_dir/lib" --arg session "$session" --arg inputs_dir "$inputs_dir" \
+            jq -nRc -L "$trial_lib" --arg session "$session" --arg inputs_dir "$inputs_dir" \
                 --slurpfile query_hashes "$scratch/queries/$session.hashes" \
                 --slurpfile inputs_index "$inputs_index" \
                 'include "reads"; reads($session; ($query_hashes[0] // {});

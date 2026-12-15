@@ -6,7 +6,7 @@
 use super::{
     put_reviews, review_rig, rule_github, succeeded, table, three_batches_of_a, Rig, COMMIT,
 };
-use anyhow::{Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
 /// The `c3.tsv` value of column `name` for `record`.
@@ -430,6 +430,41 @@ fn thread_trial_marks_a_record_whose_settling_note_still_waits_unjudged() -> Res
             "chunk status {chunk_status}"
         );
     }
+    Ok(())
+}
+
+/// A cite gate that did not finish (its time limit, a refusal or a model error) judged none of
+/// its notes: the runner leaves each unacknowledged and counts no failure for it
+/// (`runner/lib/cross.sh`). The record whose settling note it held is unjudged in B, and the gate
+/// did not leave the note as a finished session would. A gate that did not start leaves its notes
+/// as never offered, the first case above.
+#[test]
+fn thread_trial_marks_a_record_whose_cite_gate_did_not_finish_unjudged() -> Result<()> {
+    let rig = Rig::new()?;
+    put_reviews(&rig)?;
+    std::fs::write(
+        rig.root.join("thread-state-B"),
+        b_thread_state(&json!([settling_note(&json!(null))]), &json!({})),
+    )?;
+    std::fs::write(
+        rig.root.join("notes-B"),
+        json!([handed(&settling_note(&json!("none")), "trial-B.r1g")?]).to_string(),
+    )?;
+    std::fs::write(rig.root.join("gate-status-B"), "1")?;
+    succeeded(&rig.run(false, false)?)?;
+    let notes = table(&rig, "notes.tsv")?;
+    ensure!(
+        notes
+            .iter()
+            .any(|row| row.get(7).map(String::as_str) == Some("none")
+                && row.get(9).map(String::as_str) == Some("trial-B.r1g")),
+        "no unacknowledged note handed to the gate: {notes:?}"
+    );
+    assert_eq!(c3_value(&rig, "decisions/example.md", "unjudged_B")?, "y");
+    assert_eq!(
+        c3_value(&rig, "decisions/example.md", "settling_note_left_B")?,
+        "-"
+    );
     Ok(())
 }
 

@@ -518,12 +518,11 @@ scripts/replay-probe --skills skills --out "$(mktemp -d)"
 
 `--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.14
 image. `--runner <dir>` replaces the image's `run-cycle.sh`, `lib/`, `thread-report.sh`,
-`policy.yml` and `ctx-record.ts` with those from the directory, and keeps this checkout's
-`lib/reads.jq` and `lib/trial-reads.sh` beside `thread-trial.sh`, which reads and sources them;
-without it the released runner
+`policy.yml` and `ctx-record.ts` with those from the directory; without it the released runner
 stays in place. Either way the trial is this checkout's `runner/thread-trial.sh`, and it reads its
-reports with this checkout's `contract.jq`, `sessions.sh` and `trial-reviews.sh`, which the image
-holds in `/usr/local/lib/ctx-trial` apart from the runner's `lib/`. `--ctx <file>` replaces
+reports with this checkout's `contract.jq`, `sessions.sh`, `reads.jq`, `trial-reads.sh` and
+`trial-reviews.sh`, which the image holds in `/usr/local/lib/ctx-trial` apart from the runner's
+`lib/`, so a runner whose library lacks them still runs the trial. `--ctx <file>` replaces
 the image's `ctx` with a static Linux binary. Build one from this checkout with
 `scripts/build-static-ctx <out-file>`, which needs Docker, `sudo` and `readelf`. The command prints
 the model, runner selection and binary's SHA-256, or says it uses the released binary.

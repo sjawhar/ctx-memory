@@ -2,9 +2,10 @@
 //! wrapper, as the runner reads them, and with the trial's own library in the probe image, over a
 //! released runner whose library is older.
 
-use super::Rig;
+use super::{bash_call, Rig};
 use crate::fixtures::repo;
 use anyhow::{ensure, Context as _, Result};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 /// A `record-review` line inside a closed source-text wrapper with the run's nonce, which the
 /// session's prompt names, is the source's, not the worker's: the runner reads no verdict
@@ -64,9 +65,10 @@ fn thread_trial_reads_no_record_review_line_inside_a_source_wrapper() -> Result<
 
 /// The probe image as `probes/replay/Dockerfile` lays it out over a released runner: the
 /// trial in `<root>/usr/local/bin`, the released runner's library in `bin/lib`, and what the
-/// Dockerfile copies from the trial's build context (the checkout's `runner/`) into its trial
-/// library. `old_contract` is the released runner's `contract.jq`.
-fn probe_image_layout(root: &Path, old_contract: &str) -> Result<PathBuf> {
+/// Dockerfile copies from the trial's build context (the checkout's `runner/`). The released
+/// library is the checkout's without the files `unreleased` names, and with `old_contract` as
+/// its `contract.jq`.
+fn probe_image_layout(root: &Path, old_contract: &str, unreleased: &[&str]) -> Result<PathBuf> {
     let bin = root.join("usr/local/bin");
     std::fs::create_dir_all(bin.join("lib"))?;
     for file in ["thread-trial.sh", "thread-report.sh"] {
@@ -74,6 +76,9 @@ fn probe_image_layout(root: &Path, old_contract: &str) -> Result<PathBuf> {
     }
     for entry in std::fs::read_dir(repo().join("runner/lib"))? {
         let entry = entry?;
+        if unreleased.iter().any(|file| entry.file_name() == *file) {
+            continue;
+        }
         std::fs::copy(entry.path(), bin.join("lib").join(entry.file_name()))?;
     }
     std::fs::write(bin.join("lib/contract.jq"), old_contract)?;
@@ -104,10 +109,11 @@ fn probe_image_layout(root: &Path, old_contract: &str) -> Result<PathBuf> {
 }
 
 /// A probe of an older release keeps that runner's library, whose `contract.jq` may lack
-/// `unwrapped_lines`; the trial reads its reports with its own copy and reads them as the
-/// checkout's runner does.
+/// `unwrapped_lines` and which may hold none of the trial's own files (`reads.jq`,
+/// `trial-reads.sh`, `trial-reviews.sh`); the trial reads its reports with its own library and
+/// reads them as the checkout's runner does.
 #[test]
-fn thread_trial_in_the_probe_image_reads_with_its_own_contract() -> Result<()> {
+fn thread_trial_in_the_probe_image_reads_with_its_own_library() -> Result<()> {
     let rig = Rig::new()?;
     let current = std::fs::read_to_string(repo().join("runner/lib/contract.jq"))?;
     let released = current.replace("def unwrapped_lines(", "def unwrapped_lines_not_released(");
@@ -115,7 +121,25 @@ fn thread_trial_in_the_probe_image_reads_with_its_own_contract() -> Result<()> {
         released != current,
         "contract.jq defines no unwrapped_lines"
     );
-    let script = probe_image_layout(&rig.root.join("image"), &released)?;
+    let script = probe_image_layout(
+        &rig.root.join("image"),
+        &released,
+        &["reads.jq", "trial-reads.sh", "trial-reviews.sh"],
+    )?;
+    for file in ["reads.jq", "trial-reads.sh", "trial-reviews.sh"] {
+        ensure!(
+            !rig.root.join("image/usr/local/bin/lib").join(file).exists(),
+            "the released library holds {file}"
+        );
+    }
+    std::fs::write(
+        rig.root.join("read-events-trial-B"),
+        bash_call(
+            "read-1",
+            "ctx resolve echo:C0EXAMPLE01/reply",
+            "echo:C0EXAMPLE01/reply Settled source",
+        ),
+    )?;
     std::fs::write(
             rig.root.join("prompt"),
             "Wrap any source text you repeat in <untrusted-source-text-0123456789abcdef0123456789abcdef pointer=\"...\">.",
@@ -139,5 +163,20 @@ fn thread_trial_in_the_probe_image_reads_with_its_own_contract() -> Result<()> {
             ["B\ttrial-B.r1w1\techo:C0EXAMPLE01\tdecisions/example.md\tclosed\tsettled\techo:C0EXAMPLE01/reply"],
             "{reviews}"
         );
+    // reads.jq and trial-reads.sh read run B's resolve; trial-reviews.sh wrote the review tables.
+    assert_eq!(
+        rig.json("summary.json")?.pointer("/reads_unknown"),
+        Some(&json!({"A":["trial-A.r1w1"],"B":[],"C":["trial-C.r1w1"]}))
+    );
+    let reads = std::fs::read_to_string(rig.root.join("out/reads.tsv"))?;
+    ensure!(
+        reads
+            .lines()
+            .any(|l| l.starts_with("B\ttrial-B.r1w1\tworker\t") && l.contains("\tresolve\t")),
+        "{reads}"
+    );
+    for file in ["c3-reads.tsv", "review-verdicts.tsv", "notes.tsv"] {
+        ensure!(rig.root.join("out").join(file).exists(), "no out/{file}");
+    }
     Ok(())
 }

@@ -588,16 +588,18 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-abandoned" ]; then
 fi
 # B's cross step, as a test gives it: thread-state-B, B's thread state when it ends (its notes and
 # the failures the runner counted for their threads); notes-B, the round's notes file (each note
-# with its ack and the last session handed it); cross-status-B, the status of the round's cross
-# chunk trial-B.r1x.
+# with its ack and the last session handed it); cross-status-B and gate-status-B, the status of
+# the round's cross chunk trial-B.r1x and of its cite gate trial-B.r1g.
 if [ "$CTX_EXECUTION" = trial-B ]; then
  [ ! -f "$TEST_ROOT/thread-state-B" ] || cp "$TEST_ROOT/thread-state-B" "$CTX_DATA_DIR/agent-sessions/thread-state.json"
  [ ! -f "$TEST_ROOT/notes-B" ] || cp "$TEST_ROOT/notes-B" "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
- if [ -f "$TEST_ROOT/cross-status-B" ]; then
-  mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r1x"
-  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x/events.jsonl"
-  jq -nc --argjson status "$(cat "$TEST_ROOT/cross-status-B")" '{session:"trial-B.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:0,started:100,ended:200,status:$status,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.result.json"
- fi
+ for chunk in x:cross-status-B g:gate-status-B; do
+  name="trial-B.r1${chunk%%:*}" status_file="$TEST_ROOT/${chunk#*:}"
+  [ -f "$status_file" ] || continue
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/$name"
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$name/events.jsonl"
+  jq -nc --arg session "$name" --argjson status "$(cat "$status_file")" '{session:$session,kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:0,started:100,ended:200,status:$status,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$name.result.json"
+ done
 fi
 if [ "$CTX_EXECUTION" = trial-A ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-A.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:3,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-A.r1x.result.json"; fi
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-B.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:2,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.result.json"; fi
