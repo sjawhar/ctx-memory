@@ -1,5 +1,6 @@
 //! Unit tests for the Slack source.
 
+mod archived;
 mod auth;
 mod bounds;
 mod content;

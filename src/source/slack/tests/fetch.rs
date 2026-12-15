@@ -259,7 +259,7 @@ fn discovers_public_channels_and_listed_private_only() -> Result<()> {
         "channels": ["G0PRIVLIST0", "G0GROUPDM01", "D0DIRECT001"],
     }))?;
 
-    let (streams, warnings) = discover_streams(&api, &config, false)?;
+    let (streams, warnings) = discover_streams(&api, &config, &mut |_| false)?;
 
     assert_eq!(
         streams,
@@ -298,11 +298,11 @@ fn discovers_direct_and_group_messages_only_when_configured() -> Result<()> {
     };
 
     let listed = parse_config(&json!({"workspace": "acme"}))?;
-    let (streams, _warnings) = discover_streams(&api, &listed, false)?;
+    let (streams, _warnings) = discover_streams(&api, &listed, &mut |_| false)?;
     assert_eq!(streams, vec!["C0PUBLIC01".to_owned()]);
 
     let direct = parse_config(&json!({"workspace": "acme", "direct_messages": true}))?;
-    let (streams, _warnings) = discover_streams(&api, &direct, false)?;
+    let (streams, _warnings) = discover_streams(&api, &direct, &mut |_| false)?;
     assert_eq!(
         streams,
         vec![
@@ -330,7 +330,7 @@ fn discovers_every_private_channel_the_user_is_in_with_private_channels_member()
     };
     let config = parse_config(&json!({"workspace": "acme", "private_channels": "member"}))?;
 
-    let (streams, warnings) = discover_streams(&api, &config, false)?;
+    let (streams, warnings) = discover_streams(&api, &config, &mut |_| false)?;
 
     assert_eq!(
         streams,
@@ -417,12 +417,19 @@ fn a_direct_message_is_read_and_resolved_when_direct_messages_are_configured() -
     with_direct_messages(&mut request)?;
     let config = parse_config(&request.config)?;
 
-    let (streams, _warnings) = discover_streams(&api, &config, false)?;
+    let (streams, _warnings) = discover_streams(&api, &config, &mut |_| false)?;
     let mut messages = Vec::new();
-    fetch_with_api(&request, &config, &streams, &api, &mut |message| {
-        messages.push(message);
-        Ok(())
-    })?;
+    fetch_with_api(
+        &request,
+        &config,
+        &streams,
+        &BTreeSet::new(),
+        &api,
+        &mut |message| {
+            messages.push(message);
+            Ok(())
+        },
+    )?;
 
     let fetched = records(&messages);
     assert_eq!(
@@ -510,7 +517,7 @@ fn a_missing_scope_answer_names_the_scopes_and_the_login() -> Result<()> {
     };
     let config = parse_config(&json!({"workspace": "acme", "direct_messages": true}))?;
 
-    let error = discover_streams(&api, &config, false)
+    let error = discover_streams(&api, &config, &mut |_| false)
         .err()
         .context("a refusal for lack of a scope must fail the fetch")?;
 
@@ -538,7 +545,7 @@ fn an_unrelated_slack_error_is_not_reported_as_a_missing_scope() -> Result<()> {
         ..Default::default()
     };
     let config = parse_config(&json!({"workspace": "example-org", "direct_messages": true}))?;
-    let error = discover_streams(&api, &config, false)
+    let error = discover_streams(&api, &config, &mut |_| false)
         .err()
         .context("a listing error must fail discovery")?;
     let error = format!("{error:#}");
@@ -845,10 +852,17 @@ fn a_thread_index_that_cannot_be_saved_ends_no_stream_ok() -> Result<()> {
     let request = fetch_request(&root, end, channels.clone(), Vec::new());
     let config = parse_config(&request.config)?;
     let mut messages = Vec::new();
-    let result = fetch_with_api(&request, &config, &channels, &api, &mut |message| {
-        messages.push(message);
-        Ok(())
-    });
+    let result = fetch_with_api(
+        &request,
+        &config,
+        &channels,
+        &BTreeSet::new(),
+        &api,
+        &mut |message| {
+            messages.push(message);
+            Ok(())
+        },
+    );
     std::fs::remove_dir_all(&root)?;
 
     let error = result
@@ -1343,7 +1357,7 @@ impl SlackApi for EveryType {
         self.0.user_info(user)
     }
 
-    fn list_conversations(&self, _types: &str, _exclude_archived: bool) -> Result<Vec<Value>> {
+    fn list_conversations(&self, _types: &str) -> Result<Vec<Value>> {
         Ok(self.0.conversations.clone())
     }
 }
@@ -1355,7 +1369,7 @@ fn a_configured_group_message_is_read_only_with_direct_messages_whatever_slack_l
     let api = EveryType(scoped_api(timestamp));
     let config = json!({"workspace": "acme", "channels": ["G0GROUPDM01"]});
 
-    let (streams, warnings) = discover_streams(&api, &parse_config(&config)?, false)?;
+    let (streams, warnings) = discover_streams(&api, &parse_config(&config)?, &mut |_| false)?;
     assert!(
         !streams.iter().any(|stream| stream == "G0GROUPDM01"),
         "{streams:?}"
@@ -1384,7 +1398,7 @@ fn a_configured_group_message_is_read_only_with_direct_messages_whatever_slack_l
 
     // Control: with direct messages on, the same listing brings the group message in.
     let direct = json!({"workspace": "acme", "channels": ["G0GROUPDM01"], "direct_messages": true});
-    let (streams, _warnings) = discover_streams(&api, &parse_config(&direct)?, false)?;
+    let (streams, _warnings) = discover_streams(&api, &parse_config(&direct)?, &mut |_| false)?;
     assert!(
         streams.iter().any(|stream| stream == "G0GROUPDM01"),
         "{streams:?}"
@@ -1823,7 +1837,7 @@ fn an_unlisted_configured_group_message_explains_how_to_enable_direct_messages()
         let config = parse_config(&json!({
             "workspace": "example-org", "channels": ["G0GROUPDM01"], "direct_messages": enabled
         }))?;
-        let (streams, warnings) = discover_streams(&api, &config, false)?;
+        let (streams, warnings) = discover_streams(&api, &config, &mut |_| false)?;
         if enabled {
             assert_eq!(streams, ["G0GROUPDM01"]);
             assert!(warnings.is_empty(), "{warnings:?}");

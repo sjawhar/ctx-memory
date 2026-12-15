@@ -333,20 +333,17 @@ impl<'a> SlackClient<'a> {
             .ok_or_else(|| anyhow!("slack conversations.info: missing 'channel' in response"))
     }
 
-    /// Every conversation of the given `types`, following the cursor.
+    /// Every conversation of the given `types`, archived ones included, following the cursor.
     ///
     /// # Errors
     ///
     /// Returns an error when a request fails, Slack reports an error, or a cursor repeats.
-    pub fn list_conversations(&self, types: &str, exclude_archived: bool) -> Result<Vec<Value>> {
+    pub fn list_conversations(&self, types: &str) -> Result<Vec<Value>> {
         let mut channels = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
         loop {
             let mut params = vec![("types", types.to_owned()), ("limit", "1000".to_owned())];
-            if exclude_archived {
-                params.push(("exclude_archived", "true".to_owned()));
-            }
             if let Some(value) = &cursor {
                 params.push(("cursor", value.clone()));
             }

@@ -4,7 +4,7 @@
 pub(super) mod http;
 
 pub(super) use std::cell::{Cell, RefCell};
-pub(super) use std::collections::BTreeMap;
+pub(super) use std::collections::{BTreeMap, BTreeSet};
 pub(super) use std::io::{BufRead as _, BufReader, Write as _};
 pub(super) use std::net::TcpListener;
 pub(super) use std::path::Path;
@@ -22,9 +22,9 @@ pub(super) use super::super::super::{
 };
 pub(super) use super::super::auth::Authenticator;
 pub(super) use super::super::fetch::{
-    discover_streams, fetch_with_api, flag, is_conversation_id, read_thread_index,
-    resolve_with_api, update_thread_activity, write_thread_index, HistoryPage, SlackApi,
-    ThreadIndex, THREAD_INDEX_FILE,
+    discover_streams, fetch_pipeline, fetch_with_api, flag, is_conversation_id, read_archive_index,
+    read_thread_index, resolve_with_api, update_thread_activity, write_thread_index, HistoryPage,
+    SlackApi, ThreadIndex, THREAD_INDEX_FILE,
 };
 pub(super) use super::super::records::{
     message_timestamp, record_from_message, served_text, slack_timestamp,
@@ -224,7 +224,7 @@ impl SlackApi for FakeSlackApi {
         Ok(self.users.get(user).cloned().flatten())
     }
 
-    fn list_conversations(&self, types: &str, exclude_archived: bool) -> Result<Vec<Value>> {
+    fn list_conversations(&self, types: &str) -> Result<Vec<Value>> {
         self.list_types.borrow_mut().push(types.to_owned());
         if let Some(error) = &self.list_error {
             return Err(SlackFailure::new("conversations.list", error).into());
@@ -234,7 +234,6 @@ impl SlackApi for FakeSlackApi {
             .conversations
             .iter()
             .filter(|conversation| wanted.contains(&conversation_type(conversation)))
-            .filter(|conversation| !(exclude_archived && flag(conversation, "is_archived")))
             .cloned()
             .collect())
     }
@@ -389,11 +388,43 @@ pub(super) fn fetch_messages<C: SlackApi + ?Sized>(
         verbatim: true,
         streams: streams.clone(),
     }];
-    fetch_with_api(request, &config, &streams, api, &mut |message| {
+    fetch_with_api(
+        request,
+        &config,
+        &streams,
+        &BTreeSet::new(),
+        api,
+        &mut |message| {
+            messages.push(message);
+            Ok(())
+        },
+    )?;
+    Ok(messages)
+}
+
+/// Runs a whole fetch: discovery, then the fetch of what it found.
+pub(super) fn fetch_discovered<C: SlackApi + ?Sized>(
+    request: &FetchRequest,
+    api: &C,
+) -> Result<Vec<Message>> {
+    let config = parse_config(&request.config)?;
+    let mut messages = Vec::new();
+    fetch_pipeline(request, &config, api, &mut |message| {
         messages.push(message);
         Ok(())
     })?;
     Ok(messages)
+}
+
+/// The streams a fetch's hello named.
+pub(super) fn hello_streams(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Hello { streams, .. } => Some(streams.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 pub(super) fn records(messages: &[Message]) -> Vec<&Record> {
@@ -505,12 +536,19 @@ pub(super) fn fetch_request_excluding(
 pub(super) fn fetch_net(request: &FetchRequest, api: &FakeSlackApi) -> Result<Vec<Message>> {
     let mut config = parse_config(&request.config)?;
     config.net = ContentNet::build(&config.exclusions.net_lists(), &|_| Ok(None))?;
-    let (streams, _warnings) = discover_streams(api, &config, false)?;
+    let (streams, _warnings) = discover_streams(api, &config, &mut |_| false)?;
     let mut messages = Vec::new();
-    fetch_with_api(request, &config, &streams, api, &mut |message| {
-        messages.push(message);
-        Ok(())
-    })?;
+    fetch_with_api(
+        request,
+        &config,
+        &streams,
+        &BTreeSet::new(),
+        api,
+        &mut |message| {
+            messages.push(message);
+            Ok(())
+        },
+    )?;
     Ok(messages)
 }
 

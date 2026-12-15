@@ -32,6 +32,7 @@ use super::{PrivateChannels, SlackConfig, DEFAULT_THREAD_POLL_DAYS};
 /// back past it for a followed thread (`read_back`).
 const FIRST_REPLY_HOURS: i64 = 48;
 pub(super) const THREAD_INDEX_FILE: &str = "threads.json";
+pub(super) const ARCHIVE_INDEX_FILE: &str = "archives.json";
 
 /// One page of a channel's history, newest message first, as a [`SlackApi::history`] read
 /// hands it over; the reader says whether to read the next.
@@ -51,8 +52,9 @@ pub(super) trait SlackApi {
     fn thread_messages(&self, channel: &str, thread_ts: &str) -> Result<Vec<Value>>;
     fn channel_info(&self, channel: &str) -> Result<Value>;
     fn user_info(&self, user: &str) -> Result<Option<Value>>;
-    /// Every conversation of `types` (`conversations.list`), used to discover membership.
-    fn list_conversations(&self, types: &str, exclude_archived: bool) -> Result<Vec<Value>>;
+    /// Every conversation of `types` (`conversations.list`), archived ones included, used to
+    /// discover membership.
+    fn list_conversations(&self, types: &str) -> Result<Vec<Value>>;
 }
 
 impl SlackApi for SlackClient<'_> {
@@ -86,8 +88,8 @@ impl SlackApi for SlackClient<'_> {
         }
     }
 
-    fn list_conversations(&self, types: &str, exclude_archived: bool) -> Result<Vec<Value>> {
-        Self::list_conversations(self, types, exclude_archived)
+    fn list_conversations(&self, types: &str) -> Result<Vec<Value>> {
+        Self::list_conversations(self, types)
     }
 }
 
@@ -161,20 +163,34 @@ fn log_calls(source: &str, calls: &BTreeMap<String, MethodCalls>, behind: Option
     let line = format!(
         "ctx fetch: source {source}: calls {methods}; threads with a reply newer than latest_reply {behind}"
     );
+    log(&line);
+}
+
+/// Writes one log line to standard error, as the fetch's other lines go.
+fn log(line: &str) {
     eprintln!("{line}");
     #[cfg(test)]
-    crate::source::content_net::tests::LOGGED.with(|logged| logged.borrow_mut().push(line));
+    crate::source::content_net::tests::LOGGED
+        .with(|logged| logged.borrow_mut().push(line.to_owned()));
 }
 
 /// Discovers the streams and fetches them; answers how many threads it read had a reply newer
 /// than the `latest_reply` the history showed.
-fn fetch_pipeline<C: SlackApi + ?Sized>(
+pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
     request: &FetchRequest,
     config: &SlackConfig,
     client: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<usize> {
-    let (streams, warnings) = discover_streams(client, config, false)?;
+    let archives = read_archive_index(&request.state_dir)?;
+    let mut kept_archived = BTreeSet::new();
+    let (streams, warnings) = discover_streams(client, config, &mut |channel| {
+        let keep = archive_unread(&request.cursors, &archives, channel);
+        if keep {
+            kept_archived.insert(channel.to_owned());
+        }
+        keep
+    })?;
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
@@ -188,7 +204,7 @@ fn fetch_pipeline<C: SlackApi + ?Sized>(
             message: warning,
         })?;
     }
-    fetch_with_api(request, config, &streams, client, sink)
+    fetch_with_api(request, config, &streams, &kept_archived, client, sink)
 }
 
 pub(super) fn emit_resolve_hello(
@@ -204,14 +220,17 @@ pub(super) fn emit_resolve_hello(
     })
 }
 
-/// A fetch leaves out archived channels, which take no new messages; a resolve keeps them
-/// (`include_archived`), since what a fetch read there before is still in scope.
+/// A fetch and a resolve discover the same conversations, apart from archived channels, which
+/// take no new messages. A resolve keeps every one, since what a fetch read there before is
+/// still in scope; a fetch keeps one only while `keep_archived` says it can still hold messages
+/// no fetch read ([`archive_unread`]). A configured channel that a fetch leaves out for that
+/// reason gets a warning of its own.
 pub(super) fn discover_streams<C: SlackApi + ?Sized>(
     api: &C,
     config: &SlackConfig,
-    include_archived: bool,
+    keep_archived: &mut dyn FnMut(&str) -> bool,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let listing = match api.list_conversations(conversation_types(config), !include_archived) {
+    let listing = match api.list_conversations(conversation_types(config)) {
         Ok(listing) => listing,
         Err(error) if is_missing_scope(&error) => bail!(
             "Slack refused conversations.list for lack of a scope; direct_messages needs im:read and mpim:read, and private_channels = \"member\" needs groups:read: update the app to the manifest ctx slack manifest prints and run ctx slack login: {error:#}"
@@ -219,6 +238,7 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
         Err(error) => return Err(error).context("listing Slack conversations"),
     };
     let mut listed = BTreeMap::new();
+    let mut archived = BTreeSet::new();
     let mut streams = BTreeSet::new();
     let mut warnings = Vec::new();
     for conversation in &listing {
@@ -228,6 +248,10 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
         if is_direct(conversation)
             && conversation.get("user").and_then(Value::as_str) == Some("USLACKBOT")
         {
+            continue;
+        }
+        if flag(conversation, "is_archived") && !keep_archived(id) {
+            archived.insert(id);
             continue;
         }
         listed.insert(id, conversation);
@@ -245,6 +269,10 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
             ));
         } else if conversation.is_some() {
             streams.insert(channel.clone());
+        } else if archived.contains(channel.as_str()) {
+            warnings.push(format!(
+                "configured Slack channel {channel:?} is archived; skipping"
+            ));
         } else {
             let hint = if config.direct_messages {
                 ""
@@ -257,6 +285,27 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
         }
     }
     Ok((streams.into_iter().collect(), warnings))
+}
+
+/// Whether a fetch still reads the archived `channel`: it has a cursor, so a fetch read it
+/// before, and that cursor has not passed the archive this source read it through. Until then
+/// the channel can hold messages posted between its last read and its archive. A cursor or an
+/// archive time that does not parse reads the channel again rather than lose them.
+fn archive_unread(
+    cursors: &BTreeMap<String, String>,
+    archives: &ArchiveIndex,
+    channel: &str,
+) -> bool {
+    let Some(cursor) = cursors.get(channel) else {
+        return false;
+    };
+    let Some(archived_at) = archives.get(channel) else {
+        return true;
+    };
+    match (archive_time(cursor), archive_time(archived_at)) {
+        (Ok(cursor), Ok(archived_at)) => cursor < archived_at,
+        _ => true,
+    }
 }
 
 fn discovered(conversation: &Value, config: &SlackConfig) -> bool {
@@ -312,12 +361,14 @@ fn horizon_base(request: &FetchRequest, channel: &str) -> Result<DateTime<Utc>> 
     )
 }
 
-/// Fetches `streams` and saves the thread index; answers how many threads it read had a reply
-/// newer than the `latest_reply` the history showed.
+/// Fetches `streams` and saves the thread index and the archive index; answers how many threads
+/// it read had a reply newer than the `latest_reply` the history showed. `archived` holds the
+/// streams discovery found archived.
 pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     request: &FetchRequest,
     config: &SlackConfig,
     streams: &[String],
+    archived: &BTreeSet<String>,
     api: &C,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<usize> {
@@ -328,44 +379,24 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     // A stream that ends Ok moves its cursor past this window, and the threads found in it are
     // polled again only through the index. So no stream ends until the index is saved: a save
     // that fails fails the run, and `Session::finish` ends every stream as an error, its cursor
-    // unmoved.
+    // unmoved. The archive index is saved the same way.
     let mut ends = Vec::with_capacity(streams.len());
+    // Each stream read through this window: the archive event its read found, and its end.
+    let mut archive_reads = Vec::with_capacity(streams.len());
 
     for channel in streams {
-        let result = horizon_base(request, channel).and_then(|base| {
-            let has_cursor = request.cursors.contains_key(channel);
-            let start = if has_cursor {
-                base
-            } else {
-                window_start(None, request.window_end, request.backfill_hours)?
-            };
-            let span = Span {
-                start,
-                end: slice_end(start, request.window_end),
-                window_end: request.window_end,
-                base,
-                has_cursor,
-            };
-            fetch_channel(
-                api,
-                channel,
-                span,
-                config,
-                &request.source.scheme,
-                &mut thread_index,
-                &mut names,
-            )
-            .map(|read| (read, span))
-        });
+        let result = read_stream(request, config, api, channel, &mut thread_index, &mut names);
         match result {
             Ok((read, span)) => {
                 let ChannelRead {
                     records,
                     idle_threads,
                     behind,
+                    archive_event,
                 } = read;
                 skipped_threads += idle_threads;
                 behind_latest_reply += behind;
+                archive_reads.push((channel.clone(), archive_event, span.end));
                 let end = channel_cursor(span.end);
                 if span.end < span.window_end {
                     sink(Message::Warning {
@@ -394,6 +425,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                         "{channel}: channel_not_found; skipping discovered conversation"
                     ),
                 })?;
+                archive_reads.push((channel.clone(), None, request.window_end));
                 ends.push(successful_channel_end(channel, end));
             }
             Err(error) => {
@@ -423,10 +455,93 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
         })?;
     }
     save_thread_index(request, config, &thread_index)?;
+    record_archives(request, archived, archive_reads)?;
     for end in ends {
         sink(end)?;
     }
     Ok(behind_latest_reply)
+}
+
+/// Reads one stream from its cursor, or from the backfill start without one, through the end
+/// of this run's slice.
+fn read_stream<C: SlackApi + ?Sized>(
+    request: &FetchRequest,
+    config: &SlackConfig,
+    api: &C,
+    channel: &str,
+    thread_index: &mut ThreadIndex,
+    names: &mut Names<'_>,
+) -> Result<(ChannelRead, Span)> {
+    let base = horizon_base(request, channel)?;
+    let has_cursor = request.cursors.contains_key(channel);
+    let start = if has_cursor {
+        base
+    } else {
+        window_start(None, request.window_end, request.backfill_hours)?
+    };
+    let span = Span {
+        start,
+        end: slice_end(start, request.window_end),
+        window_end: request.window_end,
+        base,
+        has_cursor,
+    };
+    let read = fetch_channel(
+        api,
+        channel,
+        span,
+        config,
+        &request.source.scheme,
+        thread_index,
+        names,
+    )?;
+    Ok((read, span))
+}
+
+/// Saves what each stream's read, through `end` with the archive `event` it found, tells the
+/// archive index (`archived` holds the streams discovery found archived), and logs each channel
+/// it records as read through its archive.
+///
+/// A read through the window end of an archived channel whose history shows no archive event
+/// stands for one, so that a fetch stops reading such a channel too. Slack lists a channel as
+/// archived only after its archive; were it archived in the seconds between the window end and
+/// the listing, what was posted in those seconds would not be read.
+fn record_archives(
+    request: &FetchRequest,
+    archived: &BTreeSet<String>,
+    reads: Vec<(String, Option<ArchiveEvent>, DateTime<Utc>)>,
+) -> Result<()> {
+    let reads = reads
+        .into_iter()
+        .map(|(channel, event, end)| {
+            let read = if !archived.contains(&channel) {
+                ArchiveRead::Live
+            } else if let Some(event) = event {
+                ArchiveRead::Through(event)
+            } else if end == request.window_end {
+                ArchiveRead::Through(ArchiveEvent {
+                    at: end,
+                    shown: false,
+                })
+            } else {
+                ArchiveRead::Short
+            };
+            (channel, read)
+        })
+        .collect();
+    for (channel, event) in save_archive_index(&request.state_dir, reads)? {
+        let through = if event.shown {
+            "its archive event"
+        } else {
+            "the window end, as its history shows no archive event"
+        };
+        log(&format!(
+            "ctx fetch: source {}: Slack channel {channel} is archived, and this fetch read it through {through} ({}); later fetches leave it out",
+            request.source.id,
+            channel_cursor(event.at)
+        ));
+    }
+    Ok(())
 }
 
 /// The cursor a channel read through `at` moves to: `at` to the microsecond a Slack timestamp
@@ -496,6 +611,45 @@ struct ChannelRead {
     idle_threads: usize,
     /// Threads read whose newest reply was newer than the `latest_reply` the history showed.
     behind: usize,
+    /// The newest archive event in the history this read went through, the part before the
+    /// cursor included.
+    archive_event: Option<ArchiveEvent>,
+}
+
+/// The time a channel was archived, as a fetch read it.
+struct ArchiveEvent {
+    at: DateTime<Utc>,
+    /// Whether the channel's history showed it: Slack writes a `channel_archive` message there,
+    /// or `group_archive` for a private channel it still keeps as a group. Without one, a read
+    /// through the window end stands for it ([`fetch_with_api`]).
+    shown: bool,
+}
+
+impl ArchiveEvent {
+    /// Keeps in `newest` the archive event `message` is, when it is one newer than `newest`.
+    fn keep_newest(newest: &mut Option<Self>, message: &Value) -> Result<()> {
+        if !matches!(
+            message.get("subtype").and_then(Value::as_str),
+            Some("channel_archive" | "group_archive")
+        ) {
+            return Ok(());
+        }
+        let at = slack_timestamp(message_timestamp(message)?)?;
+        if newest.as_ref().is_none_or(|kept| kept.at < at) {
+            *newest = Some(Self { at, shown: true });
+        }
+        Ok(())
+    }
+}
+
+/// What one stream's read tells the archive index.
+enum ArchiveRead {
+    /// The channel is not archived, so the index holds nothing for it.
+    Live,
+    /// The channel is archived, and the read ended before its archive.
+    Short,
+    /// The channel is archived, and the read went through its archive.
+    Through(ArchiveEvent),
 }
 
 fn fetch_channel<C: SlackApi + ?Sized>(
@@ -524,10 +678,12 @@ fn fetch_channel<C: SlackApi + ?Sized>(
     let mut shown = BTreeMap::new();
     let mut messages = Vec::new();
     let mut emitted = BTreeSet::new();
+    let mut archive_event: Option<ArchiveEvent> = None;
     api.history(channel, read_from, end, &mut |page| {
         for message in page {
             let timestamp = message_timestamp(&message)?;
             note_thread(&message, timestamp, &mut shown);
+            ArchiveEvent::keep_newest(&mut archive_event, &message)?;
             if inside_window(&message, start, end)? && emitted.insert(timestamp.to_owned()) {
                 messages.push(message);
             }
@@ -625,6 +781,7 @@ fn fetch_channel<C: SlackApi + ?Sized>(
         records,
         idle_threads: skipped_threads,
         behind,
+        archive_event,
     })
 }
 
@@ -831,7 +988,7 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
     // A resolve is reachable from any caller the server admits, so it reads only what a fetch
     // reads: the fetch's own discovery decides, before any message is read, rather than the
     // token's wider scopes.
-    let (readable, _warnings) = discover_streams(api, config, true)?;
+    let (readable, _warnings) = discover_streams(api, config, &mut |_| true)?;
     let mut names = Names::new(&readable);
     let mut found: Vec<(String, String, Value)> = Vec::new();
     for (channel, timestamp) in pointers {
@@ -1240,6 +1397,66 @@ pub(super) fn write_thread_index(
     let text = serde_json::to_string(&followed)
         .with_context(|| format!("serializing {}", path.display()))?;
     write_replace(&path, text.as_bytes())
+}
+
+/// Each archived channel a fetch read through its archive, with the archive's time as a cursor
+/// is written. A fetch reads an archived channel until its cursor passes this time
+/// ([`archive_unread`]).
+pub(super) type ArchiveIndex = BTreeMap<String, String>;
+
+pub(super) fn read_archive_index(state_dir: &Path) -> Result<ArchiveIndex> {
+    let path = state_dir.join(ARCHIVE_INDEX_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(ArchiveIndex::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn archive_time(value: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|at| at.with_timezone(&Utc))
+        .with_context(|| format!("parsing the archive time {value}"))
+}
+
+/// Applies each stream's read to the index as the file holds it now, and writes the file when
+/// that changed it. Answers each channel this save records as read through its archive.
+///
+/// Like the thread index, the file can have changed since this run read it. A read only moves
+/// an archived channel's time forward, and removes the time of a channel that is live again,
+/// whose next archive the fetch reads as it did the first; so merging what is on disk hides
+/// nothing.
+fn save_archive_index(
+    state_dir: &Path,
+    reads: Vec<(String, ArchiveRead)>,
+) -> Result<Vec<(String, ArchiveEvent)>> {
+    let path = state_dir.join(ARCHIVE_INDEX_FILE);
+    let before = read_archive_index(state_dir)?;
+    let mut index = before.clone();
+    let mut recorded = Vec::new();
+    for (channel, read) in reads {
+        match read {
+            ArchiveRead::Live => {
+                index.remove(&channel);
+            }
+            ArchiveRead::Short => {}
+            ArchiveRead::Through(event) => {
+                let held = index.get(&channel).map(|at| archive_time(at)).transpose()?;
+                if held.is_none_or(|held| held < event.at) {
+                    index.insert(channel.clone(), channel_cursor(event.at));
+                    recorded.push((channel, event));
+                }
+            }
+        }
+    }
+    if index != before {
+        let text = serde_json::to_string(&index)
+            .with_context(|| format!("serializing {}", path.display()))?;
+        write_replace(&path, text.as_bytes())?;
+    }
+    Ok(recorded)
 }
 
 #[cfg(test)]
