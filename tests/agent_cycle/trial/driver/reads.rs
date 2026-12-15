@@ -455,6 +455,59 @@ fn thread_trial_marks_a_session_unknown_when_the_reads_program_fails() -> Result
     Ok(())
 }
 
+/// An answer whose shape this program cannot read says nothing about what the session read, so
+/// its row credits no pointer and its session is UNKNOWN. Each run's one worker holds one shape.
+#[test]
+fn thread_trial_marks_a_session_unknown_for_a_malformed_answer() -> Result<()> {
+    let rig = Rig::new()?;
+    let call = json!({"type":"tool_execution_start","toolCallId":"read-1","toolName":"bash",
+                      "args":{"command":"ctx resolve echo:C0EXAMPLE01/reply"}});
+    for (run, result, is_error) in [
+        (
+            "A",
+            json!({"content":["Settled source"],"details":{}}),
+            json!(false),
+        ),
+        ("B", json!("Settled source"), json!(false)),
+        (
+            "C",
+            json!({"content":[{"type":"text","text":"Settled source"}],"details":"none"}),
+            json!(false),
+        ),
+    ] {
+        let end = json!({"type":"tool_execution_end","toolCallId":"read-1","toolName":"bash",
+                         "result":result,"isError":is_error});
+        std::fs::write(
+            rig.root.join(format!("read-events-trial-{run}")),
+            format!("{call}\n{end}\n"),
+        )?;
+    }
+    let out = rig.run(false, false)?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        rig.json("summary.json")?.pointer("/reads_unknown"),
+        Some(&json!({"A":["trial-A.r1w1"],"B":["trial-B.r1w1"],"C":["trial-C.r1w1"]}))
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for run in ["A", "B", "C"] {
+        assert!(
+            stderr.contains(&format!(
+                "thread-trial: reads: trial-{run}.r1w1 has a resolve that ended malformed; \
+                 what it read is UNKNOWN"
+            )),
+            "{stderr}"
+        );
+    }
+    let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+    let row = table_row(&reads, &["B", "decisions/example.md"])?;
+    assert_eq!(row.get(3), Some(&"-"), "{reads}");
+    Ok(())
+}
+
 /// ctx exits 1 when any pointer of a resolve names no message, and the read tool returns its
 /// whole answer with `isError`, so the session read what that answer returned. The answer is
 /// the real ctx's for the settling pointer and a pointer that names no message: the session

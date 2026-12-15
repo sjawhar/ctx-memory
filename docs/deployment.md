@@ -340,7 +340,10 @@ The output directory contains:
   for a resolve that asked for JSON and got none; `cut` when omp cut its answer, as its details
   or its own notice lines say; `threads` for a text read of more than one thread; `newest` for a
   text thread read with `--newest`; `not-found` for a text thread answer containing ctx's
-  `  not found` line; `exit-<n>`, `too-long`, `error` or `unfinished`. The `failed` column lists
+  `  not found` line; `malformed` for an end event this program cannot read (a result, a content
+  item, a details field, `tooLong`, `exitCode` or `isError` of an unexpected type, or a resolve
+  answer with no text at all), which says nothing about what the session read; `exit-<n>`,
+  `too-long`, `error` or `unfinished`. The `failed` column lists
   each pointer that failed with its error. An argument is kept only
   as a flag of a ctx read command or read tool, a number, a pointer, a record path or a person's
   name after `--owner` or `--waiting-on`; anything else is `(withheld)`, and a search query is

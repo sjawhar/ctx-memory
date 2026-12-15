@@ -756,55 +756,123 @@ fn the_reads_program_ignores_a_compound_bash_command() -> Result<()> {
     Ok(())
 }
 
-/// An event of a shape the reader does not expect must not stop it: every row after the odd
-/// event would be lost. The three shapes are a text item that is a string, a result that is a
-/// string, and a start event with no tool name.
+/// An event of a shape the reader does not expect must not stop it, and must not read as an
+/// answer either: an answer this program cannot read credits no pointer, and its result is
+/// `malformed`, so the trial counts the session UNKNOWN. The shapes are a text item that is a
+/// string, a result that is a string, a details field that is a string, a `tooLong` that is no
+/// boolean, an `isError` that is no boolean, a resolve answer with no text of any kind, and a
+/// start event with no tool name, which gives no row at all.
 #[test]
-fn the_reads_program_passes_over_an_event_of_an_unexpected_shape() -> Result<()> {
+fn the_reads_program_reads_no_answer_from_an_event_of_an_unexpected_shape() -> Result<()> {
     let start = |id: &str, pointer: &str| {
         json!({"type":"tool_execution_start","toolCallId":id,"toolName":"bash",
                "args":{"command":format!("ctx resolve {pointer}")}})
     };
-    let end = |id: &str, result: Value| {
+    let end = |id: &str, result: Value, is_error: Value| {
         json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
-               "result":result,"isError":false})
+               "result":result,"isError":is_error})
     };
     let text =
         json!({"content":[{"type":"text","text":"Fixture answer"}],"details":{"exitCode":0}});
-    for (shape, odd) in [
+    for (shape, odd, expected) in [
         (
             "a text item that is a string",
             vec![
                 start("odd", "echo:C0EXAMPLE01/102"),
-                end("odd", json!({"content":["Fixture answer"],"details":{}})),
+                end(
+                    "odd",
+                    json!({"content":["Fixture answer"],"details":{}}),
+                    json!(false),
+                ),
             ],
+            Some("malformed"),
         ),
         (
             "a result that is a string",
             vec![
                 start("odd", "echo:C0EXAMPLE01/102"),
-                end("odd", json!("Fixture answer")),
+                end("odd", json!("Fixture answer"), json!(false)),
             ],
+            Some("malformed"),
+        ),
+        (
+            "a details field that is a string",
+            vec![
+                start("odd", "echo:C0EXAMPLE01/102"),
+                end(
+                    "odd",
+                    json!({"content":[{"type":"text","text":"Fixture answer"}],"details":"none"}),
+                    json!(false),
+                ),
+            ],
+            Some("malformed"),
+        ),
+        (
+            "an isError that is no boolean",
+            vec![
+                start("odd", "echo:C0EXAMPLE01/102"),
+                end("odd", text.clone(), json!("false")),
+            ],
+            Some("malformed"),
+        ),
+        (
+            "a tooLong that is no boolean",
+            vec![
+                start("odd", "echo:C0EXAMPLE01/102"),
+                end(
+                    "odd",
+                    json!({"content":[{"type":"text","text":"answer too long"}],
+                           "details":{"exitCode":0,"tooLong":"yes"}}),
+                    json!(false),
+                ),
+            ],
+            Some("malformed"),
+        ),
+        (
+            "a resolve answer with no text",
+            vec![
+                start("odd", "echo:C0EXAMPLE01/102"),
+                end(
+                    "odd",
+                    json!({"content":[{"type":"image","data":"…"}],"details":{"exitCode":0}}),
+                    json!(false),
+                ),
+            ],
+            Some("malformed"),
         ),
         (
             "a start event with no tool name",
             vec![json!({"type":"tool_execution_start","toolCallId":"odd",
                        "args":{"command":"ctx resolve echo:C0EXAMPLE01/102"}})],
+            None,
         ),
     ] {
         let mut events = vec![
             start("first", "echo:C0EXAMPLE01/101"),
-            end("first", text.clone()),
+            end("first", text.clone(), json!(false)),
         ];
         events.extend(odd);
         events.push(start("last", "echo:C0EXAMPLE01/103"));
-        events.push(end("last", text.clone()));
+        events.push(end("last", text.clone(), json!(false)));
         let rows = reads(&events)?;
         let calls: Vec<Option<&Value>> = rows.iter().map(|row| row.get("call")).collect();
         assert!(
             calls.contains(&Some(&json!("first"))) && calls.contains(&Some(&json!("last"))),
             "{shape}: {rows:?}"
         );
+        let odd_row = rows
+            .iter()
+            .find(|row| row.get("call") == Some(&json!("odd")));
+        match (expected, odd_row) {
+            (None, row) => assert!(row.is_none(), "{shape}: {rows:?}"),
+            (Some(result), Some(row)) => {
+                assert_eq!(row.get("result"), Some(&json!(result)), "{shape}: {row}");
+                assert_eq!(row.get("pointers"), Some(&json!([])), "{shape}: {row}");
+                assert_eq!(row.get("thread"), Some(&json!(null)), "{shape}: {row}");
+                assert_eq!(row.get("paths"), Some(&json!([])), "{shape}: {row}");
+            }
+            (Some(_), None) => anyhow::bail!("{shape}: no row for the odd call in {rows:?}"),
+        }
     }
     Ok(())
 }
