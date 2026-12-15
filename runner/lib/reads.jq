@@ -219,10 +219,11 @@ def command_row($call; $end; $session; $hashes):
        else [] end)};
 # A read of an input file (`input_read`): a whole read of the session's own cited answer reads
 # the records of its results with no error, as a whole resolve answer does, and a whole read of
-# its own record answer shows the record the runner's index maps it to. A read omp cut is `cut`,
-# a part of a file `selected`, another session's file `foreign`, a file the index does not name
-# `unmapped`, a cited answer that is no JSON `unparsed`, and a search of the inputs `searched`:
-# none reads anything, and each makes the session UNKNOWN.
+# its own record answer shows the record the runner's index maps it to. How the answer ended comes
+# first, as for any read, so an answer omp cut is `cut` whatever it read, as the job log marks it;
+# otherwise a search of the inputs is `searched`, another session's file `foreign`, a part of a
+# file `selected`, a file the index does not name `unmapped`, and a cited answer that is no JSON
+# `unparsed`: none reads anything, and each makes the session UNKNOWN.
 def input_row($call; $end; $session; $input_files):
   $call.facts as $facts
   | ($facts.input | startswith("cited/")) as $cited
@@ -235,9 +236,9 @@ def input_row($call; $end; $session; $input_files):
   | (if $cited and $outcome == "ok"
      then [$end | answer | split("\n")[0] | try fromjson catch null | objects | .data | objects | .results | arrays] | first
      else null end) as $results
-  | (if $facts.searched == true then "searched"
+  | (if $outcome != "ok" then $outcome
+     elif $facts.searched == true then "searched"
      elif $facts.foreign then "foreign"
-     elif $outcome != "ok" then $outcome
      elif ($facts.whole | not) then "selected"
      elif $key == null then "unmapped"
      elif $cited and $results == null then "unparsed"

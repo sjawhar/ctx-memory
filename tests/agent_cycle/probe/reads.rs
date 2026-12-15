@@ -757,10 +757,11 @@ fn the_reads_program_marks_an_answer_omp_cut_in_the_middle() -> Result<()> {
             cut_reads += 1;
         }
     }
-    // The middle cut as omp writes it, its notice lines alone, and the fixture's cut record show.
+    // The middle cut as omp writes it, its notice lines alone, the fixture's cut record show, and
+    // the fixture's cut read of a review session's input file.
     assert_eq!(
-        cut_reads, 3,
-        "the job log marked fewer cut reads than expected"
+        cut_reads, 4,
+        "the job log marked a different number of cut reads than expected"
     );
     Ok(())
 }
