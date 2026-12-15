@@ -449,6 +449,12 @@ fi
 run_name="$CTX_EXECUTION"
 [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ] || run_name="$CTX_EXECUTION.a$CLOUD_RUN_TASK_ATTEMPT"
 find "$CTX_DATA_DIR/agent-sessions" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort > "$TEST_ROOT/held-$run_name"
+# The runner's own directory for this call, as run-cycle.sh makes it before any session: a start
+# stamp and nothing else.
+if [ -f "$TEST_ROOT/call-directories" ]; then
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/$run_name"
+ : > "$CTX_DATA_DIR/agent-sessions/$run_name/.started"
+fi
 # The review verb, which the trial calls after a run's last batch while reviews wait: it notes the
 # call, and empties the waiting reviews from the call that drain-empties-at names on.
 if [ "${1-}" = review ]; then

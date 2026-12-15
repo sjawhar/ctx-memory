@@ -376,7 +376,11 @@ The output directory contains:
 - `notes.tsv`: each note of every `<run>.r<R>.notes.json`, with its acknowledgement (`applied`,
   `declined` and its reason, or `none`) and the session it was handed to.
 - `reads.tsv`: one row per ctx read of each session of A, B and C, a bash call of one ctx read
-  command or a call of a ctx read tool (`runner/lib/reads.jq`). Its columns are `run`, `session`,
+  command or a call of a ctx read tool (`runner/lib/reads.jq`). A session here is a round's
+  worker, review, cross-thread chunk or cite gate (`.r<R>w<N>`, `.r<R>v<N>`, `.r<R>x…`,
+  `.r<R>g`), in any task attempt; the runner's own directory for each call (`trial-B`,
+  `trial-A.a1`) holds only its start stamp and is no session, so it is neither here nor in
+  `reads_unknown`. Its columns are `run`, `session`,
   `kind`, `call`, `command`, `args`, `result`, `pointers`, `failed`, `thread` and `paths`.
   The result is `ok`; `partial` for a resolve that exited non-zero with a JSON answer; `unparsed`
   for a resolve that asked for JSON and got none; `cut` when omp cut its answer, as its details

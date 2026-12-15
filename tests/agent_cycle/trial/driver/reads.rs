@@ -499,6 +499,9 @@ fn thread_trial_marks_a_session_with_no_events_unknown() -> Result<()> {
     Ok(())
 }
 
+/// Which of a run's directories the trial reads as sessions: their own suite.
+mod sessions;
+
 /// An answer whose shape this program cannot read says nothing about what the session read, so
 /// its row credits no pointer and its session is UNKNOWN. Each run's one worker holds one shape.
 #[test]
