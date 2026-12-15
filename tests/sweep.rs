@@ -1011,3 +1011,34 @@ fn piped_sweep_output_carries_none_of_the_tree_s_controls() -> Result<()> {
     assert_eq!(controls, Vec::<char>::new(), "{stdout:?}");
     Ok(())
 }
+#[test]
+#[ignore = "requires a production-size tree named by CTX_TIMING_TREE"]
+fn orphan_set_load_time_on_the_tree_ctx_timing_tree_names() -> Result<()> {
+    let root = std::env::var_os("CTX_TIMING_TREE")
+        .context("CTX_TIMING_TREE must name the tree to measure")?;
+    let root = Path::new(&root);
+    let mut orphan_times = Vec::new();
+    let mut sweep_times = Vec::new();
+    let mut count = 0;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let context = ctx_memory::context::Context::open(root)?;
+        count = context.tree.docs.len();
+        let _orphans = sweep::orphans(&context.tree)?;
+        orphan_times.push(start.elapsed());
+        let start = std::time::Instant::now();
+        let context = ctx_memory::context::Context::open(root)?;
+        let _findings = sweep::run(&context.tree)?;
+        sweep_times.push(start.elapsed());
+    }
+    orphan_times.sort_unstable();
+    sweep_times.sort_unstable();
+    let orphan_median = orphan_times.get(2).context("orphan timing median")?;
+    let sweep_median = sweep_times.get(2).context("sweep timing median")?;
+    println!(
+        "{count} records; load and orphans median {:.3} ms; load and sweep median {:.3} ms",
+        orphan_median.as_secs_f64() * 1000.0,
+        sweep_median.as_secs_f64() * 1000.0
+    );
+    Ok(())
+}

@@ -17,6 +17,7 @@ mod group_cleanup;
 mod guard;
 mod lease_and_shutdown;
 mod logging;
+mod orphans;
 mod remote_failure;
 mod requests;
 mod review_writers;

@@ -10,6 +10,7 @@ pub mod identity;
 pub mod request_log;
 pub mod write;
 
+use std::collections::HashSet;
 use std::future::IntoFuture as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -113,12 +114,18 @@ pub struct ServeArgs {
     pub handover: u64,
 }
 
-/// Everything the request handlers share: one loaded tree behind one lock, the write lease
-/// this copy holds, the last health check, which a probe answers from while the tree is
-/// busy, how the follow loop is doing, whether the disk holds what a failed rollback left,
-/// and the server's own directories, which no answer names.
+// A full commit hash fixes the tree and ctx.toml for a clean clone. Tree::load also reads
+// ignore rules outside the commit, such as parent .gitignore files, the global gitignore and
+// .git/info/exclude; changing those between writes can make the cached set differ from a load.
+type OrphanCache = Mutex<Option<(String, Arc<HashSet<String>>)>>;
+
+/// Everything the request handlers share: one loaded tree behind one lock, the orphan set cached
+/// by commit, the write lease this copy holds, the last health check, which a probe answers from
+/// while the tree is busy, how the follow loop is doing, whether the disk holds what a failed
+/// rollback left, and the server's own directories, which no answer names.
 pub struct Shared {
     context: Mutex<Context>,
+    orphan_cache: OrphanCache,
     lease: Mutex<WriteLease>,
     health: Mutex<command::Health>,
     following: Mutex<Following>,
@@ -262,6 +269,7 @@ impl Shared {
         let places = Places::of(&context);
         Ok(Self {
             context: Mutex::new(context),
+            orphan_cache: Mutex::new(None),
             lease: Mutex::new(WriteLease {
                 held: None,
                 taken: false,
