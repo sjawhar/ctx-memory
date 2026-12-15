@@ -592,29 +592,7 @@ fn thread_trial_marks_a_record_whose_review_gate_item_was_never_judged_unjudged(
         ),
     ];
     for (case, notes_files, reviews, verdicts, unjudged) in cases {
-        let rig = Rig::new()?;
-        put_reviews(&rig)?;
-        std::fs::write(rig.root.join("review-session"), "")?;
-        std::fs::write(
-            rig.root.join("thread-state-B"),
-            b_thread_state(&json!([]), &json!({})),
-        )?;
-        for (round, notes) in notes_files {
-            std::fs::write(
-                rig.root.join(format!("notes-at-{round}")),
-                notes.to_string(),
-            )?;
-        }
-        for (session, review) in reviews {
-            std::fs::write(
-                rig.root.join(format!("review-at-{session}")),
-                review.to_string(),
-            )?;
-        }
-        if case == "judged" {
-            std::fs::write(rig.root.join("gate-status-B"), "0")?;
-        }
-        succeeded(&rig.run(false, false)?)?;
+        let rig = review_gate_rig(&notes_files, &reviews, case == "judged")?;
         assert_eq!(
             c3_value(&rig, "decisions/other.md", "review_verdicts_B")?,
             verdicts,
@@ -632,6 +610,40 @@ fn thread_trial_marks_a_record_whose_review_gate_item_was_never_judged_unjudged(
         );
     }
     Ok(())
+}
+
+/// A rig with the review session trial-B.r1v1, an empty final thread state, the round notes files
+/// `notes_files` and the review sessions `reviews` of B, run to the end; `gate_finished` adds round
+/// 1's cite gate, finished.
+fn review_gate_rig(
+    notes_files: &[(&str, serde_json::Value)],
+    reviews: &[(&str, serde_json::Value)],
+    gate_finished: bool,
+) -> Result<Rig> {
+    let rig = Rig::new()?;
+    put_reviews(&rig)?;
+    std::fs::write(rig.root.join("review-session"), "")?;
+    std::fs::write(
+        rig.root.join("thread-state-B"),
+        b_thread_state(&json!([]), &json!({})),
+    )?;
+    for (round, notes) in notes_files {
+        std::fs::write(
+            rig.root.join(format!("notes-at-{round}")),
+            notes.to_string(),
+        )?;
+    }
+    for (session, review) in reviews {
+        std::fs::write(
+            rig.root.join(format!("review-at-{session}")),
+            review.to_string(),
+        )?;
+    }
+    if gate_finished {
+        std::fs::write(rig.root.join("gate-status-B"), "0")?;
+    }
+    succeeded(&rig.run(false, false)?)?;
+    Ok(rig)
 }
 
 /// `settling_note_left_B` counts a failure session only when a round's notes file shows it was
