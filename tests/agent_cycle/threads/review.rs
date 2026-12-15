@@ -434,8 +434,10 @@ fn a_wave_two_failure_keeps_wave_ones_flagged_entry() -> Result<()> {
 /// The review phase fails partway through a wave, while it records the wave's third session.
 /// The first two sessions' updates and attempts are only in memory: y, which had 1 attempt, got
 /// no verdict and reached 2, which the wave's end would have dropped. Nothing of that wave is
-/// saved: the state keeps what the last save wrote, y at 1 attempt, so y is not reviewed a third
-/// time, and x, whose `changed` verdict no gate was given, waits unmarked at no attempt.
+/// saved: the state keeps what the last save wrote. y stays at 1 attempt and is not dropped, so a
+/// later run reviews it again, its third session; x, whose `changed` verdict no gate was given,
+/// waits unmarked at no attempt; and z, whose session the phase failed to record, waits at no
+/// attempt.
 #[test]
 fn a_review_phase_that_fails_inside_a_wave_saves_nothing_of_that_wave() -> Result<()> {
     let h = Harness::new("review-requeue-half-wave")?;

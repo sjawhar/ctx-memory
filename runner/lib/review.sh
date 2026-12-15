@@ -370,8 +370,7 @@ review_phase() {
 	# step: no gate judged the item, so the record is reviewed again, at no attempt.
 	printf '%s' "$thread_state" | jq -r --arg round "$round" '.reviews[] | select(.gate_item != null)
 		| "run-cycle: round \($round): review item \(.record) \(.gate_item.pointer) was not judged; the record waits for review again (attempt \(.attempts))"' >&2
-	review_unflagged="$(printf '%s' "$thread_state" | jq -c '.reviews |= map(del(.gate_item))')" || return 1
-	thread_state="$review_unflagged"
+	thread_state="$(printf '%s' "$thread_state" | jq -c '.reviews |= map(del(.gate_item))')" || return 1
 	review_chunks="$(printf '%s' "$thread_state" | jq -c --argjson cap "$REVIEW_RECORDS_PER_SESSION" '
 		reduce .reviews[] as $item ([];
 			. as $chunks |
@@ -481,8 +480,6 @@ EOF
 			done <<EOF
 $(printf '%s' "$review_changes" | jq -r '.[]|select(.changed)|.path')
 EOF
-			review_worker="$(jq -r '.worker' "$review_dir.review.json")"
-			review_gate_flags='[]'
 			while IFS= read -r review_verdict; do
 				[ -n "$review_verdict" ] || continue
 				review_path="$(printf '%s' "$review_verdict" | jq -r '.record')"
@@ -496,10 +493,6 @@ EOF
 					review_reason="$(printf '%s' "$review_verdict" | jq -r '.reason')"
 					case "$review_reason" in settled | superseded) review_change=settle ;; *) review_change=update ;; esac
 					round_gate_items="$(printf '%s' "$round_gate_items" | jq -c --arg thread "review:$review_name" --arg record "$review_path" --arg pointer "$review_bad_pointer" --arg change "$review_change" '.+[{thread:$thread,record:$record,pointer:$pointer,change:$change}]')"
-					# The review stays in .reviews below, waiting for this item, until the round's
-					# requeue_unjudged_reviews reads whether a gate judged it.
-					review_gate_flags="$(printf '%s' "$review_gate_flags" | jq -c --arg thread "review:$review_name" --arg record "$review_path" --arg pointer "$review_bad_pointer" \
-						'.+[{record:$record,gate_item:{thread:$thread,pointer:$pointer}}]')"
 				fi
 			done <<EOF
 $(printf '%s' "$review_answer" | jq -c '.verdicts[]|select(.verdict=="changed")')
@@ -523,14 +516,15 @@ EOF
 					echo "run-cycle: round $round: review $review_name stopped by a model error (errorClass $review_class); its $(printf '%s' "$review_answer" | jq '.missing|length') record(s) wait" >&2
 				fi
 			fi
+			review_worker="$(jq -r '.worker' "$review_dir.review.json")"
 			# A verdict ends the review, except a `changed` one that sent the cite gate an item: that
 			# review waits for the item (`gate_item`), so that no exit before the gate judges it
 			# loses the reviewer's change.
-			thread_state="$(printf '%s\n' "$thread_state" "$review_answer" "$review_gate_flags" | jq -cs --arg worker "$review_worker" --argjson counts "$review_counts" '
-				.[1] as $answer | .[2] as $flags | .[0] |
+			thread_state="$(printf '%s\n' "$thread_state" "$review_answer" "$round_gate_items" | jq -cs --arg worker "$review_worker" --arg thread "review:$review_name" --argjson counts "$review_counts" '
+				.[1] as $answer | .[2] as $items | .[0] |
 				.reviews |= [ .[] | . as $review
-					| ([$flags[] | select($review.worker==$worker and .record==$review.record)] | first) as $flag
-					| if $flag != null then $review + {gate_item:$flag.gate_item}
+					| ([$items[] | select(.thread==$thread and $review.worker==$worker and .record==$review.record)] | first) as $item
+					| if $item != null then $review + {gate_item:($item|{thread,pointer})}
 					elif $review.worker==$worker and any($answer.verdicts[]; .record==$review.record) then empty
 					elif $review.worker==$worker and ($answer.missing|index($review.record)!=null) and $counts
 					then .attempts+=1 else . end ]')"
