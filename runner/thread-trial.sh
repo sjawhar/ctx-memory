@@ -111,9 +111,10 @@ write_summary() {
     jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "${c_commits:-null}" \
         --argjson writes "${second_run_writes:-[]}" --argjson isolation_failed "${isolation_failed:-[]}" \
         --argjson reads_unknown "${reads_unknown:-null}" \
-        '{base:$base,runs:($runs+{W:$w}),
-        cross_cost_per_thread:(if ($runs.B.threads//0)>0 and $runs.B.cross_cost!=null then $runs.B.cross_cost/$runs.B.threads else null end),
-        review_cost_per_thread:(if ($runs.B.threads//0)>0 and $runs.B.review_cost!=null then $runs.B.review_cost/$runs.B.threads else null end),
+        'def per_b_thread(f): $runs.B | if (.threads//0)>0 and f!=null then f/.threads else null end;
+        {base:$base,runs:($runs+{W:$w}),
+        cross_cost_per_thread:per_b_thread(.cross_cost),
+        review_cost_per_thread:per_b_thread(.review_cost),
         review_isolation_failed:$isolation_failed,
         second_run_commits:$commits,second_run_writes:$writes,reads_unknown:$reads_unknown}' >"$out/summary.json"
 }
@@ -283,8 +284,9 @@ awk -F '\t' '$1 == "drop" { print $2 }' "$scratch/thread-answers" | sort -u | co
 # and before any model run.
 workers=4
 REVIEW_DRAINS=3
-[ "$(wc -l <"$scratch/threads")" -le $(((100 - REVIEW_DRAINS) * workers)) ] ||
-    fail "$(wc -l <"$scratch/threads") trial threads are more than the $(((100 - REVIEW_DRAINS) * workers)) run A can replay"
+trial_threads="$(wc -l <"$scratch/threads")"
+[ "$trial_threads" -le $(((100 - REVIEW_DRAINS) * workers)) ] ||
+    fail "$trial_threads trial threads are more than the $(((100 - REVIEW_DRAINS) * workers)) run A can replay"
 if [ -n "$settling" ]; then
     printf 'record\tpointer\tstored\twindow\tthread_key\teligible\tassigned\tread_route\treach\n' >"$out/settling.tsv"
     cut -f2 "$scratch/map" | sort -u >"$scratch/map-pointers"
@@ -606,6 +608,38 @@ archive_sessions() {
         "$1" "$2" "$archived" "$archived_bytes" "$((archive_avail_after - archive_avail_before))"
 }
 
+# Runner call $@ (its verb and arguments) as task attempt $attempt of run $run, then the sessions
+# it sealed compressed and the next attempt numbered. A runner whose review phase checks
+# CTX_REVIEW_CLOSED_PATHS starts no review while ctx-agent can open a path it names; with the
+# trial's output mounted for root alone, an archived worker session stays closed to reviewers.
+runner_call() {
+    run_in_background env CLOUD_RUN_TASK_ATTEMPT="$attempt" CTX_INGEST_MODE=threads CTX_THREADS_PER_SESSION="$per" \
+        CTX_INGEST_WORKERS="$workers" CTX_DATA_DIR="$scratch/runner-data" CTX_EXECUTION="trial-$run" \
+        CTX_REVIEW_CLOSED_PATHS="$out" "$runner" "$@" || run_exit=$?
+    compress_sessions
+    attempt=$((attempt + 1))
+}
+# Archives the sessions the last runner call sealed (archive_sessions). The archive copies to the
+# output and reads the copy back, which the ingest does not do, so its seconds are counted apart,
+# in archive_seconds, and left out of the run's wall time.
+timed_archive() {
+    archive_started="$(date +%s.%N)"
+    archive_sessions "$attempt" "$run"
+    archive_seconds="$(jq -n --argjson total "$archive_seconds" --argjson started "$archive_started" --argjson ended "$(date +%s.%N)" '$total + $ended - $started')"
+}
+# The session results of run $1 in every task attempt of it, as one JSON list: those the runner's
+# contract.jq names execution trial-$1's sessions (session_name), and no other run's.
+run_results() {
+    results_execution="trial-$1"
+    set -- "$scratch/runner-data/agent-sessions"/*.result.json
+    if [ -f "$1" ]; then
+        jq -sc -L "$trial_lib" --arg execution "$results_execution" 'include "contract";
+            map(select(.session | session_name($execution)))' "$@"
+    else
+        echo '[]'
+    fi
+}
+
 # Stream attempts through a FIFO so decompression uses no scratch file. Waiting for the producer
 # separately makes a decompression error fail the trial rather than disappear behind jq's status.
 start_event_stream() {
@@ -667,19 +701,8 @@ for run in A B C; do
     split -l "$((workers * per))" "$scratch/threads" "$scratch/batch-"
     attempt=0 archive_seconds=0
     for batch in "$scratch"/batch-*; do
-        # A runner whose review phase checks CTX_REVIEW_CLOSED_PATHS starts no review while
-        # ctx-agent can open a path it names; with the trial's output mounted for root alone, an
-        # archived worker session stays closed to reviewers.
-        run_in_background env CLOUD_RUN_TASK_ATTEMPT="$attempt" CTX_INGEST_MODE=threads CTX_THREADS_PER_SESSION="$per" \
-            CTX_INGEST_WORKERS="$workers" CTX_DATA_DIR="$scratch/runner-data" CTX_EXECUTION="trial-$run" \
-            CTX_REVIEW_CLOSED_PATHS="$out" "$runner" replay "$batch" || run_exit=$?
-        compress_sessions
-        attempt=$((attempt + 1))
-        # The archive copies to the output and reads the copy back, which the ingest does not do,
-        # so its seconds are counted apart and left out of the run's wall time.
-        archive_started="$(date +%s.%N)"
-        archive_sessions "$attempt" "$run"
-        archive_seconds="$(jq -n --argjson total "$archive_seconds" --argjson started "$archive_started" --argjson ended "$(date +%s.%N)" '$total + $ended - $started')"
+        runner_call replay "$batch"
+        timed_archive
     done
     # One more task attempt each; read the waiting reviews now, as the next run removes the thread
     # state.
@@ -688,16 +711,10 @@ for run in A B C; do
         waiting_before="$(reviews_waiting | jq length)"
         [ "$waiting_before" -gt 0 ] || break
         drain=$((drain + 1))
-        run_in_background env CLOUD_RUN_TASK_ATTEMPT="$attempt" CTX_INGEST_MODE=threads CTX_THREADS_PER_SESSION="$per" \
-            CTX_INGEST_WORKERS="$workers" CTX_DATA_DIR="$scratch/runner-data" CTX_EXECUTION="trial-$run" \
-            CTX_REVIEW_CLOSED_PATHS="$out" "$runner" review || run_exit=$?
-        compress_sessions
-        attempt=$((attempt + 1))
+        runner_call review
         printf 'thread-trial: run %s: review drain %s: %s review(s) waiting before, %s after\n' \
             "$run" "$drain" "$waiting_before" "$(reviews_waiting | jq length)"
-        archive_started="$(date +%s.%N)"
-        archive_sessions "$attempt" "$run"
-        archive_seconds="$(jq -n --argjson total "$archive_seconds" --argjson started "$archive_started" --argjson ended "$(date +%s.%N)" '$total + $ended - $started')"
+        timed_archive
     done
     reviews_waiting >"$scratch/reviews-waiting-$run"
     ended="$(date +%s.%N)"
@@ -708,18 +725,10 @@ for run in A B C; do
     if ! "$script_dir/thread-report.sh" "$scratch/runner-data/agent-sessions" "trial-$run" >"$out/report-$run.tsv"; then
         echo "thread-trial: run $run has an incomplete cost report" >&2; trial_status=1
     fi
-    # The run's session results in every task attempt of it, as the runner's contract.jq names
-    # execution trial-$run's sessions (session_name), and no other run's.
-    results='[]'
-    set -- "$scratch/runner-data/agent-sessions"/*.result.json
-    if [ -f "$1" ]; then
-        results="$(jq -sc -L "$trial_lib" --arg execution "trial-$run" 'include "contract";
-            map(select(.session | session_name($execution)))' "$@")"
-    fi
+    results="$(run_results "$run")"
     # A run's cost, its worker sessions' cost and its cross-thread and review sessions' cost: a
     # cross-thread or review session is not a thread's, so only the workers' cost is. A run is
     # complete when its workers did every thread the trial gave it.
-    trial_threads="$(wc -l <"$scratch/threads")"
     if [ "$results" != '[]' ]; then
         stats="$(printf '%s' "$results" | jq -c --argjson started "$started" --argjson ended "$ended" --argjson archive "$archive_seconds" --argjson exit "$run_exit" \
             --slurpfile waiting "$scratch/reviews-waiting-$run" --argjson trial_threads "$trial_threads" '
@@ -937,21 +946,18 @@ for run in A B C; do
     # 429 list incomplete, never a lower count; a 429's minute sums are null too while such a
     # session's interval (its result's started and ended, in seconds) overlaps that minute, or
     # when the session has none.
-    unread='[]'
-    set -- "$scratch/runner-data/agent-sessions"/*.result.json
-    if [ -f "$1" ]; then
-        unread="$(jq -sc -L "$trial_lib" --arg execution "trial-$run" --arg run "$run" --rawfile read "$scratch/turns-read" '
-            include "contract";
-            ([$read | split("\n")[] | select(length > 0) | split("\t") | select(.[0] == $run) | .[1]]) as $seen
-            | [.[] | select(.session | session_name($execution)) | select(.session | IN($seen[]) | not)
-               | {session, kind: (.kind // "-"), started, ended}] | unique' "$@")"
-    fi
+    results="$(run_results "$run")"
+    unread="$(printf '%s' "$results" | jq -c --arg run "$run" --rawfile read "$scratch/turns-read" '
+        ([$read | split("\n")[] | select(length > 0) | split("\t") | select(.[0] == $run) | .[1]]) as $seen
+        | [.[] | select(.session | IN($seen[]) | not) | {session, kind: (.kind // "-"), started, ended}] | unique')"
     printf '%s' "$unread" | jq -r --arg run "$run" '.[] | "thread-trial: run \($run): \(.session) has no readable events; its turns are UNKNOWN"' >&2
     turns="$(jq -sc --arg run "$run" --argjson unread "$unread" '
         def minute: .time / 60000 | floor;
         def median: sort | if length == 0 then null elif length % 2 == 1 then .[length / 2 | floor]
             else (.[length / 2 - 1] + .[length / 2]) / 2 end;
+        def spread: {median: median, max: max};
         def unknown_kinds: reduce ($unread[].kind) as $kind (.; .[$kind] = null);
+        def by_kind(f): group_by(.kind) | map({key: .[0].kind, value: f}) | from_entries | unknown_kinds;
         def unread_during($at): any($unread[]; (.started | type) != "number" or (.ended | type) != "number"
             or (.started * 1000 <= $at and (.ended + 1) * 1000 > $at - 60000));
         map(select(.run == $run)) as $turns
@@ -962,22 +968,18 @@ for run in A B C; do
             | {kind, uncached_per_minute: (.uncached / .minutes | round),
                cache_read_per_minute: (.cache_read / .minutes | round)}]) as $sessions
         | {turns_unread: [$unread[].session],
-           model_turns: ($turns | group_by(.kind) | map({key: .[0].kind, value: length}) | from_entries | unknown_kinds),
-           rate_limited: ($turns | group_by(.kind)
-               | map({key: .[0].kind, value: (map(select(.rate_limited)) | length)}) | from_entries | unknown_kinds),
+           model_turns: ($turns | by_kind(length)),
+           rate_limited: ($turns | by_kind(map(select(.rate_limited)) | length)),
            rate_limit_answers_complete: ($unread | length == 0),
            rate_limit_answers: [$turns[] | select(.rate_limited) | .time as $at
-               | (if $at == null or unread_during($at) then null
-                  else [$used[] | select(.time > $at - 60000 and .time <= $at)] end) as $minute
+               | (if $at == null or unread_during($at) then {uncached_per_minute: null, total_per_minute: null}
+                  else [$used[] | select(.time > $at - 60000 and .time <= $at)]
+                  | {uncached_per_minute: (map(.uncached) | add // 0), total_per_minute: (map(.uncached + .cache_read) | add // 0)} end) as $sums
                | {session, kind, time: (if $at == null then null else $at / 1000 | floor | todate end),
-                  errorStatus, errorMessage,
-                  uncached_per_minute: (if $minute == null then null else ($minute | map(.uncached) | add // 0) end),
-                  total_per_minute: (if $minute == null then null else ($minute | map(.uncached + .cache_read) | add // 0) end)}],
-           input_per_minute: ($sessions | group_by(.kind)
-               | map({key: .[0].kind, value: {
-                   uncached_per_minute: {median: (map(.uncached_per_minute) | median), max: (map(.uncached_per_minute) | max)},
-                   cache_read_per_minute: {median: (map(.cache_read_per_minute) | median), max: (map(.cache_read_per_minute) | max)}}})
-               | from_entries | unknown_kinds)}' "$scratch/turns.jsonl")"
+                  errorStatus, errorMessage} + $sums],
+           input_per_minute: ($sessions | by_kind({
+               uncached_per_minute: (map(.uncached_per_minute) | spread),
+               cache_read_per_minute: (map(.cache_read_per_minute) | spread)}))}' "$scratch/turns.jsonl")"
     runs="$(printf '%s' "$runs" | jq -c --arg run "$run" --argjson turns "$turns" '.[$run] += $turns')"
     if [ "$unexplained" -ne 0 ]; then
         printf 'thread-trial: run %s has %s commit paths that no changed put or removal explains\n' "$run" "$unexplained" >&2
@@ -992,34 +994,29 @@ second_run_writes="$(jq -Rn '[inputs|split("\t")|select(.[0]=="C")|{commit:.[1],
 # run's head cites all its evidence.
 printf 'run\tsession\tworker\trecord\tworker_verdict\tverdict\treason\tevidence\tcited_after\n' >"$scratch/review-verdicts.tsv"
 : >"$scratch/review-verdicts.jsonl"
-set -- "$scratch/runner-data/agent-sessions"/*.result.json
-if [ -f "$1" ]; then
-    for run in A B C; do
-        jq -c -L "$trial_lib" --arg execution "trial-$run" --arg run "$run" --slurpfile reviews "$scratch/reviews.jsonl" '
-            include "contract";
-            select(.kind == "review" and (.session | session_name($execution))) | . as $result
-            | ([$result.verdicts[]? | {record, verdict, reason, evidence: [.evidence[]? | strings]}]
-               + [$result.missing[]? | {record: (if type == "string" then . else .record end), verdict: "none", reason: "-", evidence: []}])[]
-            | . as $verdict
-            | {run: $run, session: $result.session, worker: ($result.worker // "-"), record: $verdict.record,
-               worker_verdict: ([$reviews[] | select(.valid and .run == $run and .session == $result.worker and .record == $verdict.record)
-                   | "\(.verdict):\(.reason)"] | if length == 0 then "-" else join(";") end),
-               verdict: $verdict.verdict, reason: $verdict.reason, evidence: $verdict.evidence}' "$@" >>"$scratch/review-verdicts.jsonl"
-    done
-fi
+for run in A B C; do
+    results="$(run_results "$run")"
+    printf '%s' "$results" | jq -c --arg run "$run" --slurpfile reviews "$scratch/reviews.jsonl" '
+        .[] | select(.kind == "review") | . as $result
+        | ([$result.verdicts[]? | {record, verdict, reason, evidence: [.evidence[]? | strings]}]
+           + [$result.missing[]? | {record: (if type == "string" then . else .record end), verdict: "none", reason: "-", evidence: []}])[]
+        | . as $verdict
+        | {run: $run, session: $result.session, worker: ($result.worker // "-"), record: $verdict.record,
+           worker_verdict: ([$reviews[] | select(.valid and .run == $run and .session == $result.worker and .record == $verdict.record)
+               | "\(.verdict):\(.reason)"] | if length == 0 then "-" else join(";") end),
+           verdict: $verdict.verdict, reason: $verdict.reason, evidence: $verdict.evidence}' >>"$scratch/review-verdicts.jsonl"
+done
 while IFS= read -r row; do
-    cited=-
+    cites=null
     if [ "$(printf '%s' "$row" | jq -r .verdict)" = changed ]; then
         cites="$(record_at "$scratch/tree.git" "$(cat "$scratch/head-$(printf '%s' "$row" | jq -r .run)")" \
             "$(printf '%s' "$row" | jq -r .record)" | jq -c .cites)"
-        cited="$(printf '%s' "$row" | jq -r --argjson cites "$cites" \
-            'if (.evidence | length) > 0 and all(.evidence[]; IN($cites[])) then "y" else "n" end')"
     fi
-    printf '%s' "$row" | jq -r --arg cited "$cited" \
+    printf '%s' "$row" | jq -r --argjson cites "$cites" \
         '[.run, .session, .worker, .record, .worker_verdict, .verdict, .reason,
-          (.evidence | if length == 0 then "-" else join(",") end), $cited] | @tsv' >>"$scratch/review-verdicts.tsv"
+          (.evidence | if length == 0 then "-" else join(",") end),
+          (if $cites == null then "-" elif (.evidence | length) > 0 and all(.evidence[]; IN($cites[])) then "y" else "n" end)] | @tsv' >>"$scratch/review-verdicts.tsv"
 done <"$scratch/review-verdicts.jsonl"
-# A round file's call is the task attempt its name carries (`.a<N>`, none for attempt 0).
 : >"$scratch/review-capacity.rows"
 printf 'run\tcall\tround\tdemand_records\tdemand_sessions\twaves\tsessions_run\twave_minutes\twaiting_after\trate_limited\tisolation\n' >"$scratch/review-capacity.tsv"
 printf 'run\tround_file\tthread\trecord\tpointer\tfor\tchange\tack\treason\tsession\n' >"$scratch/notes.tsv"
@@ -1028,11 +1025,12 @@ for file in "$scratch"/runner-data/agent-sessions/trial-*.r*.review-round.json "
     [ -f "$file" ] || continue
     name="${file##*/}"
     run="${name#trial-}" run="${run%%[.]*}"
-    call="$(printf '%s' "$name" | sed -n 's/^trial-[ABC][.]a\([0-9]*\)[.]r.*/\1/p')" call="${call:-0}"
-    round="$(printf '%s' "$name" | sed -n 's/.*[.]r\([0-9]*\)[.][a-z-]*[.]json$/\1/p')"
     case "$run" in A | B | C) ;; *) continue ;; esac
     case "$name" in
     *.review-round.json)
+        # A round file's call is the task attempt its name carries (`.a<N>`, none for attempt 0).
+        call="$(printf '%s' "$name" | sed -n 's/^trial-[ABC][.]a\([0-9]*\)[.]r.*/\1/p')" call="${call:-0}"
+        round="$(printf '%s' "$name" | sed -n 's/.*[.]r\([0-9]*\)[.][a-z-]*[.]json$/\1/p')"
         jq -r --arg run "$run" --arg call "$call" --arg round "$round" '[$run, $call, $round, .demand_records, .demand_sessions,
             .waves, .sessions_run, ([.wave_minutes[]? | tostring] | if length == 0 then "-" else join(",") end), .waiting_after,
             .rate_limited, .isolation] | map(. // "-" | tostring) | @tsv' "$file" >>"$scratch/review-capacity.rows"
