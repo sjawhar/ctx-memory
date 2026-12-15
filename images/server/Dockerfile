@@ -1,4 +1,7 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# The Dockerfile frontend above is docker/dockerfile:1 (1.29.0), pinned by the digest of its
+# multi-platform index (`docker buildx imagetools inspect docker/dockerfile:1`, 2026-12-15),
+# because a tag can be moved to another image.
 #
 # The server image: the static `ctx` of one ctx-memory release, and git, which is every program
 # `ctx serve` and `ctx fetch` run. One image serves both (docs/deployment.md, "The server and the

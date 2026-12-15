@@ -33,7 +33,10 @@ jobs:
           rustup show active-toolchain
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      # Every cargo command that resolves dependencies takes --locked, as the release builds do:
+      # it uses Cargo.lock as committed and fails when Cargo.toml needs another, rather than
+      # resolve and download new versions. cargo fmt takes no such flag and resolves nothing.
+      - run: cargo clippy --locked --all-targets -- -D warnings
       # The replay probe's monitor test runs once with mawk as awk, because mawk reads a pipe in
       # blocks unless told otherwise. Under CI that test fails when mawk is missing.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq mawk
@@ -41,9 +44,11 @@ jobs:
       # downloads both through the REST API with the workflow's token, and only it has the token.
       # A download with no token counts against the limit GitHub keeps for anonymous callers, which
       # every job on the runner's address shares, and such a download of jaq was once refused with
-      # HTTP 403. gh does not retry, so each download gets three tries, ten seconds apart, for a
-      # server error or a dropped connection. Each asset is checked against its SHA-256: jaq's here,
-      # omp's the one runner/omp.lock names, so a digest that does not match fails the step.
+      # HTTP 403. gh does not retry, so each download gets three tries, ten seconds apart. The loop
+      # retries every failure, not only a server error or a dropped connection, so a wrong asset
+      # name or a missing release fails 20 seconds later. Each asset is checked against its
+      # SHA-256: jaq's here, omp's the one runner/omp.lock names, so a digest that does not match
+      # fails the step.
       - name: Download jaq and omp
         env:
           GH_TOKEN: ${{ github.token }}
@@ -65,17 +70,17 @@ jobs:
           printf '%s  %s\n' "$digest" "$RUNNER_TEMP/omp.tar.gz" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/omp"
           tar -xzf "$RUNNER_TEMP/omp.tar.gz" -C "$RUNNER_TEMP/omp" --strip-components=2 --no-same-owner
-      - run: cargo test
+      - run: cargo test --locked
       - name: fetch report under jaq
         run: |
           set -o pipefail
-          CTX_TEST_JAQ="$RUNNER_TEMP/jaq" cargo test --test fetch_runs -- --ignored --exact fetch_runs_reports_the_same_lines_under_jaq | tee "$RUNNER_TEMP/jaq-test-output"
+          CTX_TEST_JAQ="$RUNNER_TEMP/jaq" cargo test --locked --test fetch_runs -- --ignored --exact fetch_runs_reports_the_same_lines_under_jaq | tee "$RUNNER_TEMP/jaq-test-output"
           grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/jaq-test-output"
       # The ingest runner's live probe drives the omp release runner/omp.lock pins, which the
       # download step checked against the SHA-256 the lock names. The probe is #[ignore]d in the
       # plain run above, which has no omp. The test that needs root runs in the next step.
       - name: agent cycle live probe (pinned omp)
-        run: CTX_TEST_OMP="$RUNNER_TEMP/omp/omp" cargo test --test agent_cycle -- --ignored --skip as_root
+        run: CTX_TEST_OMP="$RUNNER_TEMP/omp/omp" cargo test --locked --test agent_cycle -- --ignored --skip as_root
       # run-cycle.sh checks, as ctx-agent, that the session can read every window after the
       # marker, and thread-trial.sh hands every runner it starts a data directory of its own.
       # Only a real second user makes those checks the kernel's, so these tests run as root,
@@ -87,11 +92,11 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E env CTX_TEST_THROWAWAY_MACHINE=1 $PWD/scripts/test-runner" \
-            cargo test --test agent_cycle -- --ignored as_root
+            cargo test --locked --test agent_cycle -- --ignored as_root
       # The starter tree is what a new tree is copied from, so it must pass both checks its own
       # rules page asks for: the sweep, and cite verify, which exits 1 on a claim it cannot check.
-      - run: cargo run -- --memory starter sweep
-      - run: cargo run -- --memory starter cite verify
+      - run: cargo run --locked -- --memory starter sweep
+      - run: cargo run --locked -- --memory starter cite verify
       # The ingest runner ships shell scripts, and what they do with the model key and the
       # session's privileges is security-relevant, so they are checked like the Rust is: the
       # entrypoint, the library it sources from runner/lib, the trial and its report; so are the

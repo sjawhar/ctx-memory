@@ -1,4 +1,7 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+# The Dockerfile frontend above is docker/dockerfile:1.7 (1.7.1), pinned by the digest of its
+# multi-platform index (`docker buildx imagetools inspect docker/dockerfile:1.7`, 2026-12-15),
+# because a tag can be moved to another image.
 ARG BASE
 ARG RUNNER_STAGE=released-runner
 FROM ${BASE} AS released-runner
