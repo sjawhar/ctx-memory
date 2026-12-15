@@ -89,12 +89,11 @@ def note_ack($acks):
 		else {ack: "declined", reason: $ack.reason} end);
 
 # The sessions of list $sessions, entries {thread, record, pointer, for, session} in the order the
-# runner handed the notes on, that were handed the input note and are in list $started, the
-# sessions that started: a handed-on pointer's ledger line and a waiting thread's failure name the
-# last of them.
-def held_by($sessions; $started):
+# runner handed the notes on, that were handed the input note: a handed-on pointer's ledger line
+# and a waiting thread's failure name the last of them.
+def held_by($sessions):
 	. as $note
-	| $sessions[] | select(note_identity == ($note | note_identity) and (.session | IN($started[])))
+	| $sessions[] | select(note_identity == ($note | note_identity))
 	| .session;
 
 # The reasons a session gives for a message no record holds.

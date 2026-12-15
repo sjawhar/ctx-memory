@@ -159,7 +159,6 @@ the last paragraph of that step instead."
 		cross_uncounted="$(printf '%s\n' "$cross_uncounted" "$gate_failed" | jq -cs -L "$runner_lib" '
 			include "contract"; .[1] as $offered | [.[0][] | . as $note
 				| select(any($offered[]; note_identity==($note|note_identity))|not)]')" || return 1
-		started_sessions="$(printf '%s' "${started_sessions:-[]}" | jq -c --arg s "${gate_dir##*/}" '.+[$s]')"
 		wait_sessions || return 1
 		gate_verdict="$(judge_session "$gate_dir" "$(cross_complete_line)")"
 		gate_status="$(printf '%s' "$gate_verdict" | jq '.status')"
@@ -288,7 +287,6 @@ run_cross_steps() {
 	acknowledged_notes='[]'
 	cross_dirs=
 	cross_uncounted="$round_notes"
-	started_sessions='[]'
 	note_sessions="$(printf '%s' "${round_gate_items:-[]}" | jq -c 'map({thread,record,pointer,for,session:(.thread|ltrimstr("review:"))})')" || return 1
 	cross_dir="$CTX_DATA_DIR/agent-sessions/$run_name.r${round}x"
 	cross_rules="$(ctx rules --json)" || return 1
@@ -429,7 +427,6 @@ run_cross_chunk() {
 		chunk_started=true
 		cross_dirs="${cross_dirs:+$cross_dirs
 }$cross_dir"
-		started_sessions="$(printf '%s' "$started_sessions" | jq -c --arg s "${cross_dir##*/}" '.+[$s]')"
 		wait_sessions || return 1
 		cross_verdict="$(judge_session "$cross_dir" "$(cross_complete_line)")"
 		cross_status="$(printf '%s' "$cross_verdict" | jq '.status')"

@@ -439,9 +439,9 @@ EOF
 # The session that acknowledged note $1 (JSON): the started session that last held it, else the
 # round's cross directory's.
 note_session() {
-	printf '%s\n' "$1" "${note_sessions:-[]}" "${started_sessions:-[]}" | jq -rs -L "$runner_lib" --arg fallback "${cross_dir##*/}" '
+	printf '%s\n' "$1" "${note_sessions:-[]}" | jq -rs -L "$runner_lib" --arg fallback "${cross_dir##*/}" '
 		include "contract";
-		.[1] as $sessions | .[2] as $started | ([.[0] | held_by($sessions; $started)] | last) // $fallback'
+		.[1] as $sessions | ([.[0] | held_by($sessions)] | last) // $fallback'
 }
 
 finalize_handoffs() {
@@ -485,18 +485,18 @@ EOF
 	# cite check dropped (cross_uncounted), count none. A thread whose waiting notes are all of those
 	# gets back its state from before the round and counts no failure.
 	thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" "$handoff_waiting" "$round_notes" \
-		"${note_sessions:-[]}" "${started_sessions:-[]}" "${cross_uncounted:-[]}" |
+		"${note_sessions:-[]}" "${cross_uncounted:-[]}" |
 		jq -cs -L "$runner_lib" --arg session "${cross_dir##*/}" --arg at "$handoff_at" '
 		include "contract";
-		.[1] as $before | .[2] as $waiting | .[3] as $considered | .[4] as $sessions | .[5] as $started
-		| .[6] as $uncounted | .[0]
+		.[1] as $before | .[2] as $waiting | .[3] as $considered | .[4] as $sessions
+		| .[5] as $uncounted | .[0]
 		| ([.notes[]|select(.ack==null)]) as $open
 		|
 		reduce ($considered|map(.thread)|unique[]) as $key (.;
 			if $key|IN($waiting[]) then
 				([$open[]|select(.thread==$key)]) as $key_open
 				| ([$key_open[] | . as $note | select(any($uncounted[]; note_identity==($note|note_identity))|not)]) as $counting
-				| ([$counting[] | held_by($sessions; $started)]|last) as $held
+				| ([$counting[] | held_by($sessions)]|last) as $held
 				| (if $before.handled|has($key) then .handled[$key]=$before.handled[$key] else del(.handled[$key]) end)
 				| if ($key_open|length)>0 and ($counting|length)==0 then .
 				else
