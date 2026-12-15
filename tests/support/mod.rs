@@ -314,6 +314,7 @@ pub const SEED_LINKS: &[&str] = &[
     "decisions/plain.md",
     "decisions/usable.md",
     "decisions/under-broken-rules.md",
+    "decisions/reviewed.md",
 ];
 
 fn write_seed_links(tree: &Path) -> Result<()> {

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use crate::fixtures::{good_record, put_body};
 use crate::support::{fetch_window, fixture_clone, git, Server};
 
-const PATH: &str = "decisions/x.md";
+const PATH: &str = "decisions/reviewed.md";
 const PUT: &str = "/v1/records/put";
 
 fn shown(server: &Server) -> Result<(String, String)> {
@@ -59,7 +59,7 @@ fn two_reviewers_of_one_record_lose_no_update() -> Result<()> {
         &put_body(PATH, &format!("{control_b}Line Y.\n"), "review-2"),
     )?;
     assert_eq!(unguarded.status, 200, "{}", unguarded.body);
-    let control_head = git(&tree, &["show", "HEAD:decisions/x.md"])?;
+    let control_head = git(&tree, &["show", &format!("HEAD:{PATH}")])?;
     assert_eq!(control_head + "\n", format!("{start}Line Y.\n"));
 
     let reset = server.post_as(
@@ -102,7 +102,7 @@ fn two_reviewers_of_one_record_lose_no_update() -> Result<()> {
     )?;
     assert_eq!(retry.status, 200, "{}", retry.body);
     assert_eq!(
-        git(&tree, &["show", "HEAD:decisions/x.md"])? + "\n",
+        git(&tree, &["show", &format!("HEAD:{PATH}")])? + "\n",
         format!("{start}Line X.\nLine Y.\n")
     );
     Ok(())
