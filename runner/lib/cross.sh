@@ -153,8 +153,9 @@ the last paragraph of that step instead."
 	fi
 	gate_count="$(printf '%s' "$gate_failed" | jq length)"
 	# A gate that does not start for lack of time, or stops before it finishes, judged none of its
-	# notes: each stays unacknowledged, keeps its window for a later round or run, and, as one in
-	# cross_uncounted, counts no failure.
+	# items: each stays unacknowledged. Each note keeps its window for a later round or run and, as
+	# one in cross_uncounted, counts no failure; a review item has no window and is only reported
+	# unacknowledged.
 	if [ "$gate_minutes" -le 0 ]; then
 		echo "run-cycle: round $round: cite gate did not start: no time left; $gate_count note(s) stay unacknowledged" >&2
 		return 0
