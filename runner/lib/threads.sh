@@ -232,11 +232,15 @@ merge_thread_notes() {
 				else .notes[$index].windows=((.notes[$index].windows+$origin.windows)|unique) end)')"
 }
 
+# Names each thread that has newly failed twice, with its window and the sessions that failed it,
+# as failed.<key>.sessions in the thread state lists them: their job-log lines and transcripts are
+# where a reader finds why. A state written without that list names none, and says so.
 report_blocked_threads() {
 	new_blocked="$(printf '%s\n' "$thread_state" "${reported_blocked:-[]}" | jq -cs '
 		.[1] as $reported | [.[0].failed|to_entries[]|select(.value.count>=2)|select(.key|IN($reported[])|not)]')"
 	printf '%s' "$new_blocked" | jq -r '.[] |
-		"run-cycle: thread blocked: \(.key) in window \(.value.window), failed \(.value.count) times since \(.value.since); the marker waits before that window"' >&2
+		((.value.sessions // []) | if length == 0 then "unknown" else join(", ") end) as $sessions |
+		"run-cycle: thread blocked: \(.key) in window \(.value.window), failed \(.value.count) times since \(.value.since); the marker waits before that window; sessions \($sessions)"' >&2
 	reported_blocked="$(printf '%s\n' "$new_blocked" "${reported_blocked:-[]}" | jq -cs '.[1]+(.[0]|map(.key))|unique')"
 }
 

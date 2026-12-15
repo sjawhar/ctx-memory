@@ -55,7 +55,10 @@
    `skill://ctx-memory-ingest/references/threads.md` for which changes to write. Use
    `skill://ctx-memory-ingest/references/thread-writes.md` for guarded writes. Write one
    record per batch, using the last-read `data.sha256` as `expect_sha256`. On `stale_record`,
-   read again, reconcile and retry as that reference says. Unlike a thread worker, this
+   read again, reconcile and retry as that reference says. A review takes no `index.md`
+   fallback from that reference: it adds no record and writes no page that `review.json`
+   does not list. A review write refused for an `orphan` took out a link a record needs, so
+   keep that link, as the finding says, and write the record again. Unlike a thread worker, this
    reviewer may write a listed record when the proving message belongs to another thread in
    `threads.json`, if that message changes the record in one of the three ways step 5 names.
    Do not emit thread-worker handoff notes or `record-review` lines.

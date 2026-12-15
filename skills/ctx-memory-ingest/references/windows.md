@@ -31,7 +31,8 @@
 7. Record the cycle in the cycle log the rules page names in its `cycle_log` field, if any,
    as data only: the window id, the counts, and what was minted, updated and closed, as
    wikilinks. Do not narrate your reasoning. With no cycle log named, write no record about
-   the cycle.
+   the cycle. A cycle log that does not exist yet is a new record: write it in the same call
+   as the index page you change to link it.
 8. Verify each new quote against its source with `ctx_resolve`, with `thread: true` for a
    thread pointer.
 9. Write with the `ctx_record_put` tool: its `records` list holds each record's tree path,
@@ -52,7 +53,9 @@
    before that page: the call's `records` list holds both, the new record with `absent` and
    the page's whole text with the `data.sha256` you read, or `absent` when the page is new
    too. New records that link each other go in that call too. The server commits a call all
-   or none, so a cycle that stops between calls leaves no orphan.
+   or none and refuses a call that would leave a record no page links to, so a cycle that
+   stops between calls leaves no orphan. Write a call refused for an orphan again with
+   `index.md` added, as `skill://ctx-memory-ingest/references/thread-writes.md` says.
 
        {"records": [
          {"path": "decisions/new-item.md", "content": "<the whole new record>", "expect_sha256": "absent"},

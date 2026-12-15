@@ -52,7 +52,13 @@
    that source's quote, under the text rules above, and decline it only as `unsupported`,
    `already-recorded` or `conflict`.
 5. Write each changed record with `ctx_record_put` and its last-read `expect_sha256`.
-   A new path uses `"absent"`. On `stale_record`, read again, reconcile and retry at most
+   A new path uses `"absent"`. Write a new path in the same call as a page that links it.
+   A refused write changed nothing: for an `orphan` finding, write the call again with
+   `index.md` added, and rename a record the call adds when the finding asks, as
+   `skill://ctx-memory-ingest/references/thread-writes.md` says; fix any other finding and
+   write again. When that reference says to write nothing for a record, report its note
+   unapplied and omit it from both arrays, as for a refusal `long-reads.md` handles; that is
+   no failed required write. On `stale_record`, read again, reconcile and retry at most
    three times. Do not overwrite newer content from an old copy. If a required write still
    fails, report it and do not print the completion line.
 6. A note whose record was successfully written goes in `applied`. A note considered and
@@ -71,8 +77,10 @@
    flag is true: read the round file's `changes` and your own successful put answers'
    `data.changes`. Successful puts with only false flags write no entry. Read the cycle-log
    path with `ctx_record_show` and write with that sha (`"absent"` only for a
-   genuinely new path). Include outcomes, changes, declined and unapplied notes, and gaps:
-   your own notes, and the round file's `earlier`, which lists the notes the round's earlier
+   genuinely new path), and write a new cycle log in the same call as the page you change to
+   link it. A new cycle log that no page can link gets no entry this round, as for a refused
+   cycle log in `long-reads.md`. Include outcomes, changes, declined and unapplied notes, and
+   gaps: your own notes, and the round file's `earlier`, which lists the notes the round's earlier
    cross sessions were given, each with its `ack` (`applied`, `declined` with its `reason`, or
    `none` for one they left unapplied).
    Replay writes no entry. Do not mint pipeline-bookkeeping records.

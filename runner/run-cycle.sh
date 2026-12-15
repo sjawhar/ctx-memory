@@ -982,8 +982,12 @@ fi
 # asks: the server refuses a put whose record changed since that read with stale_record and writes
 # nothing, so the session reads the record again and writes again, and no session's update is
 # lost; a record too long to read whole is not written at all. It says a new record goes in the
-# same put as the parent or index page that links it: the server commits one put all or none, so a
-# session stopped between two puts leaves no orphan for ctx sweep.
+# same put as the parent or index page that links it: the server commits one put all or none and
+# refuses a put that would leave a record no page links to, so a session stopped between two puts
+# leaves no orphan for ctx sweep, and a refused put is written again with index.md linking each
+# path the refusal names by its full path, or, when the refusal says no link can reach a record
+# under its name (a folder note shares its stem, or the name cannot be written as a link), with
+# that record renamed.
 shell_rule() {
 	printf '%s' "Read the graph only with the read tools ctx_rules, ctx_record_show, ctx_resolve, \
 ctx_open, ctx_pending, ctx_search and ctx_dossier: each returns ctx's JSON answer whole, or refuses \
@@ -998,7 +1002,17 @@ with ctx_record_put, as expect_sha256, the data.sha256 that ctx_record_show retu
 your write starts from, or absent for a path that holds no record. Write each new record in the \
 same ctx_record_put call as the parent or index page you change to link it, never in a call before \
 that page: the server commits one call all or none, so a session that stops between calls leaves \
-no orphan. A write that fails with stale_record \
+no orphan. A write refused for an orphan changed nothing: write the same call again with index.md \
+added (in a tree without index.md, the page the rules page links as its root index), with the text \
+the call gave it or its whole text and data.sha256 from ctx_record_show of that page, and one line \
+- [[<path>]] added at its end for each path an orphan finding names, the full path with .md, \
+taking nothing out of it. When an orphan finding says [[<path>]] is ambiguous or does not reach \
+the record and asks you to give a record this call adds another file name, give that record \
+another file name, change every link to it in the call, add the line for its new name instead, and \
+name the new path in your result line; never rename a record the call does not add, but put back \
+the link the call took out. skill://ctx-memory-ingest/references/thread-writes.md says what to do \
+when that page cannot take the lines. A write that \
+fails with stale_record \
 changed nothing: a record it names changed since you read it, so read that record again with \
 ctx_record_show, make your change to the text it holds now, and write it again with its new \
 sha256. A record ctx_record_show refuses as too long cannot be read whole: write nothing to it, \
