@@ -386,12 +386,20 @@ run_thread_round() {
 $round_session_dirs
 EOF
 	lock_round_workers || return 1
-	review_phase || return 1
+	if ! review_phase; then
+		# An earlier wave's save already wrote its reviews that wait for their gate items, which no
+		# gate was given: they wait again, at no attempt. Only what a save wrote is settled; a wave
+		# the failure cut short is reviewed again as it was before that wave.
+		load_thread_state
+		requeue_unjudged_reviews '[]' no-attempt || :
+		return 1
+	fi
 	round_notes="$(printf '%s\n' "$thread_state" "$pending" "$assignment_failures" | jq -cs '
 		.[1] as $threads | .[2] as $failed | .[0]
 		| [.notes[] | select(.ack==null) | select(.thread|IN($threads.data.threads[].thread_key))
 			| select(($failed[.thread].count//0)<2) | del(.windows,.ack,.delivered)]')"
-	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
+	# A termination ends the round before its cross step: no gate judges the reviews' items.
+	[ -z "${run_terminated-}" ] || { requeue_unjudged_reviews '[]' || :; save_thread_state; return 1; }
 	if ! run_cross_thread; then
 		if [ "${cross_stage-}" = cross ] && [ "${round_gate_items:-[]}" != '[]' ]; then
 			echo "run-cycle: round $round: cite gate skipped for $(printf '%s' "$round_gate_items" | jq length) review item(s): the cross-thread step did not finish" >&2

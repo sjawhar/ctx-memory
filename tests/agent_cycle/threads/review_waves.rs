@@ -181,7 +181,8 @@ fn a_record_without_a_verdict_twice_is_abandoned_and_logged() -> Result<()> {
         field(&h.get("data/agent-sessions/thread-state.json")?, "/reviews")?,
         &json!([])
     );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("review of decisions/x.md from trial-test.r1w1 abandoned after 2 sessions without a verdict"));
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("review of decisions/x.md from trial-test.r1w1 abandoned after 2 attempts"));
     Ok(())
 }
 

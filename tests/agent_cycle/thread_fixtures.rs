@@ -4,11 +4,15 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::fixtures::{remove_scratch, runner, runner_lib, scratch, script_function};
+
+/// Numbers the script files `Harness::command` writes, so that no two commands share one.
+static HARNESS_SCRIPTS: AtomicUsize = AtomicUsize::new(0);
 
 const FUNCTIONS: &[&str] = &[
     "assign_threads",
@@ -24,6 +28,7 @@ const FUNCTIONS: &[&str] = &[
     "review_prompt",
     "review_minutes_left",
     "review_count_attempts",
+    "requeue_unjudged_reviews",
     "review_result",
     "review_phase",
     "seal_session",
@@ -357,12 +362,21 @@ impl Harness {
             settings.push(assignment);
         }
         let settings = settings.join("\n");
+        // sh reads the script from a file in the harness's root, outside every directory a review's
+        // scan reads: given as one `sh -c` argument it can pass the 128 KiB Linux allows a single
+        // argument (MAX_ARG_STRLEN), and the command then fails with E2BIG before sh starts.
+        let script = self.root.join(format!(
+            "harness-{}.sh",
+            HARNESS_SCRIPTS.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(
+            &script,
+            format!("{functions}\n{settings}\n{THREAD_PRELUDE}\n{body}\n"),
+        )?;
         let mut command = Command::new("sh");
         command
-            .args(["-eu", "-c"])
-            .arg(format!(
-                "{functions}\n{settings}\n{THREAD_PRELUDE}\n{body}\n"
-            ))
+            .arg("-eu")
+            .arg(&script)
             .env("TEST_ROOT", &self.root)
             .env("RUNNER_LIB", runner_lib())
             .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"));
