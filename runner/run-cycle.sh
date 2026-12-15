@@ -361,14 +361,15 @@ done
 # below (sessions.sh, the session lifecycle; ledger.sh, the disposition ledger and the marker;
 # context.sh, the bound on a pass's or a worker's context file; threads.sh, thread mode;
 # review.sh, the review phase; cross.sh, the cross phase and cite gate; passes.sh, maintenance
-# passes) and the jq programs they include, in the directory lib beside the
+# passes), the files thread-trial.sh sources (trial-reads.sh, the trial's read reports) and the
+# jq modules they include (reads.jq is the trial's), in the directory lib beside the
 # path this script was started by (runner/lib in a checkout, /usr/local/bin/lib in the image).
 # They run as root, write the disposition ledger and move the marker, so they are closed to the
 # session as the policy and the record tools are: the directory is named with no symbolic link,
 # followed or not, and neither a file it holds, the directory nor a directory above them may be
 # ctx-agent's or writable by group or others, so no one but root could have put a file or a link
 # there.
-RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh threads.sh review.sh cross.sh"
+RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh reads.jq sessions.sh threads.sh trial-reads.sh review.sh cross.sh"
 case "$0" in
 */*) runner_lib="${0%/*}" ;;
 *) runner_lib=. ;;

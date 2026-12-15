@@ -13,7 +13,10 @@ RUN apt-get update \
        '    apiKey: "!cat /run/ctx-agent/model-key"' > /etc/ctx-memory/replay-models.yml \
     && chmod 0644 /etc/ctx-memory/replay-models.yml
 ENV CTX_MODELS_FILE=/etc/ctx-memory/replay-models.yml
+# The trial reads what each session read with lib/reads.jq and reports it with lib/trial-reads.sh,
+# which it sources, so the three travel together.
 COPY --from=trial --chown=0:0 --chmod=0755 /thread-trial.sh /usr/local/bin/
+COPY --from=trial --chown=0:0 --chmod=0644 /lib/reads.jq /lib/trial-reads.sh /usr/local/bin/lib/
 RUN rm -rf /opt/ctx-memory/skills
 COPY --from=skills --chown=0:0 / /opt/ctx-memory/skills/
 RUN find /opt/ctx-memory/skills -type d -exec chmod 0755 {} + \
@@ -24,6 +27,9 @@ FROM released-runner AS with-runner
 RUN rm -rf /usr/local/bin/lib
 COPY --from=runner --chown=0:0 --chmod=0755 /run-cycle.sh /thread-report.sh /usr/local/bin/
 COPY --from=runner --chown=0:0 /lib/ /usr/local/bin/lib/
+# The trial's reads.jq and trial-reads.sh travel with thread-trial.sh, and the given runner's
+# library may lack them.
+COPY --from=trial --chown=0:0 --chmod=0644 /lib/reads.jq /lib/trial-reads.sh /usr/local/bin/lib/
 # run-cycle.sh reads the session's policy and tools from CTX_RUNNER_ROOT, /opt/ctx-memory here,
 # and refuses them unless they are root's and closed to others.
 COPY --from=runner --chown=0:0 --chmod=0644 /policy.yml /ctx-record.ts /opt/ctx-memory/

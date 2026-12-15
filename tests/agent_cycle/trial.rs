@@ -519,6 +519,11 @@ cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
 jq -nc --argjson cost "$cost" --argjson threads "$threads" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
 session="$run_name.r1w1"
+# A worker whose directory holds no events: its capture could not be sealed into it.
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/eventless-worker" ]; then
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r2w1"
+ jq -nc --argjson threads "$threads" '{session:"trial-B.r2w1",kind:"worker",threads:$threads,done:[],cost:0,started:100,ended:200,turns:0}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r2w1.result.json"
+fi
 if [ -f "$TEST_ROOT/collision" ]; then
  mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
  printf 'existing gzip' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl.gz"
@@ -544,6 +549,7 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
  fi
  reviews=''; [ ! -f "$TEST_ROOT/reviews" ] || reviews=$(cat "$TEST_ROOT/reviews")
  jq -nc --arg text "$reviews" '{type:"message_end",message:{role:"assistant",content:[{type:"text",text:$text}]}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ [ ! -f "$TEST_ROOT/read-events-$CTX_EXECUTION" ] || cat "$TEST_ROOT/read-events-$CTX_EXECUTION" >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/two-attempts" ]; then
   cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.retry.jsonl"
  fi
@@ -563,6 +569,23 @@ if [ -d "$CTX_DATA_DIR/agent-sessions/$session" ]; then
  mkdir -p "$TEST_ROOT/original/$session"
  cp "$CTX_DATA_DIR/agent-sessions/$session"/events*.jsonl "$TEST_ROOT/original/$session/" 2>/dev/null || :
 fi
+# The run's other sessions: read-events-<execution>.<suffix> makes the session <run>.r1<suffix>
+# with those events, a review for a `v` suffix and a cross session for any other, as the runner
+# names and marks them, its runner data directory written @CTX_DATA_DIR@ in them.
+# read-inputs-<execution>.<suffix> becomes its inputs, <session>.inputs, as review.sh writes
+# them. no-result-<suffix> leaves it with no result file.
+for extra_events in "$TEST_ROOT/read-events-$CTX_EXECUTION".*; do
+ [ -f "$extra_events" ] || continue
+ extra_suffix="${extra_events##*.}"
+ extra_session="$run_name.r1$extra_suffix"
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/$extra_session"
+ sed "s#@CTX_DATA_DIR@#$CTX_DATA_DIR#g" "$extra_events" > "$CTX_DATA_DIR/agent-sessions/$extra_session/events.jsonl"
+ [ ! -d "$TEST_ROOT/read-inputs-$CTX_EXECUTION.$extra_suffix" ] ||
+  cp -R "$TEST_ROOT/read-inputs-$CTX_EXECUTION.$extra_suffix" "$CTX_DATA_DIR/agent-sessions/$extra_session.inputs"
+ case "$extra_suffix" in v*) extra_kind=review ;; *) extra_kind=cross ;; esac
+ [ -f "$TEST_ROOT/no-result-$extra_suffix" ] ||
+  jq -nc --arg session "$extra_session" --arg kind "$extra_kind" '{session:$session,kind:$kind,threads:[],done:[],cost:0,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$extra_session.result.json"
+done
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f "$CTX_DATA_DIR/agent-sessions/$session.result.json"; fi
 "#;
 
@@ -2453,6 +2476,18 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// One bash call's start and end events: `command`, answered with `answer`.
+    fn bash_call(id: &str, command: &str, answer: &str) -> String {
+        format!(
+            "{}\n{}\n",
+            json!({"type":"tool_execution_start","toolCallId":id,"toolName":"bash","args":{"command":command}}),
+            json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash","result":{"content":[{"type":"text","text":answer}],"details":{}},"isError":false})
+        )
+    }
+
+    /// What the trial reports of each session's reads: its own suite, with this module's rig.
+    mod reads;
+
     /// Nine threads: run A, one thread a session to each of four workers, replays them in three
     /// calls (`trial-A.r1w1`, `trial-A.a1.r1w1`, `trial-A.a2.r1w1`); B and C in one call each.
     fn three_batches_of_a(rig: &Rig) -> Result<()> {
@@ -2604,6 +2639,16 @@ exec /usr/bin/jq "$@"
             three_batches_of_a(rig)?;
             put_reviews(rig)?;
             std::fs::write(rig.root.join("distinct-attempts"), "")?;
+            for run in ["A", "B", "C"] {
+                std::fs::write(
+                    rig.root.join(format!("read-events-trial-{run}")),
+                    bash_call(
+                        "read-1",
+                        "ctx resolve echo:C0EXAMPLE01/reply",
+                        "echo:C0EXAMPLE01/reply Settled source",
+                    ),
+                )?;
+            }
         }
         cp_stand_in(&kept, "case \"$dest\" in */out/sessions/?*) exit 1;; esac")?;
         let archived_out = archived.run(false, false)?;
@@ -2628,6 +2673,8 @@ exec /usr/bin/jq "$@"
         for file in [
             "changes.tsv",
             "reviews.tsv",
+            "reads.tsv",
+            "c3-reads.tsv",
             "commit-log.tsv",
             "report-A.tsv",
             "report-B.tsv",

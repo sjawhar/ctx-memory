@@ -92,13 +92,21 @@ print_block() {
 # summary.json from the runs read so far; second_run_commits is null until run C has ended. Run B
 # runs with the ingest's settings, so its cross-thread cost per thread, cross_cost_per_thread, is
 # what the ingest's cross-thread step would add to each thread; null until B has ended.
+# reads_unknown lists, per run, the sessions whose reads are not known (a resolve this trial could
+# not read, a cut record show, a thread read whose key it could not map, events the reads program
+# could not read, or, for a worker, a review and a cross chunk, no resolve row at all): what they
+# read is not known, which is never the same as reading nothing.
 write_summary() {
     jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "${c_commits:-null}" \
-        --argjson writes "${second_run_writes:-[]}" \
+        --argjson writes "${second_run_writes:-[]}" --argjson reads_unknown "${reads_unknown:-null}" \
         '{base:$base,runs:($runs+{W:$w}),
         cross_cost_per_thread:(if ($runs.B.threads//0)>0 and $runs.B.cross_cost!=null then $runs.B.cross_cost/$runs.B.threads else null end),
-        second_run_commits:$commits,second_run_writes:$writes}' >"$out/summary.json"
+        second_run_commits:$commits,second_run_writes:$writes,reads_unknown:$reads_unknown}' >"$out/summary.json"
 }
+# The read reports travel with this script: hash_queries, read_session_resolves and
+# write_read_reports read the rows reads.jq gives.
+# shellcheck source-path=SCRIPTDIR source=lib/trial-reads.sh
+. "$script_dir/lib/trial-reads.sh"
 # Every runner call runs in the background while the trial waits for it, so a stop signal (the
 # job's task timeout, say, which Cloud Run follows with SIGKILL ten seconds later) runs the trap
 # below at once, and not after the call: the runner is told to stop, and the trial prints what it
@@ -118,7 +126,7 @@ stopped() {
     [ -z "$runner_pid" ] || kill -TERM "$runner_pid" 2>/dev/null || :
     echo 'thread-trial: stopped by a signal; printing the results it has' >&2
     if [ -n "${runs-}" ]; then write_summary || :; fi
-    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv changes.tsv commit-log.tsv reviews.tsv summary.json records.tsv record-diffs.txt c3.tsv projection.json; do
+    for file in settling.tsv report-A.tsv report-B.tsv report-C.tsv changes.tsv commit-log.tsv reviews.tsv reads.tsv c3-reads.tsv summary.json records.tsv record-diffs.txt c3.tsv projection.json; do
         print_block "$file"
     done
     exit 1
@@ -698,6 +706,12 @@ printf 'run\tsession\tthread\trecord\tverdict\treason\tevidence\n' >"$scratch/re
     done
     cat "$scratch/archived-sessions"
 } | sort -u >"$scratch/session-names"
+: >"$scratch/reads.jsonl"
+: >"$scratch/read-sessions.jsonl"
+: >"$scratch/read-failures.jsonl"
+: >"$scratch/no-inputs-index"
+# The sessions' search queries are free text: they stay in a directory only root can read.
+mkdir -m 0700 "$scratch/queries"
 for run in A B C; do
     before="$(cat "$scratch/before-$run")" head="$(cat "$scratch/head-$run")"
     git --git-dir="$scratch/tree.git" log --reverse \
@@ -728,6 +742,11 @@ for run in A B C; do
             set -- "$session_dir/events.jsonl.gz"
         fi
         while IFS= read -r events; do set -- "$@" "$events"; done <"$scratch/attempt-files"
+        has_events=false
+        ! session_has_events "$@" || has_events=true
+        jq -nc --arg run "$run" --arg session "$session" --argjson events "$has_events" \
+            --argjson resolves "$(read_session_resolves "$session" "$kind")" \
+            '{run:$run,session:$session,resolve_required:$resolves,has_events:$events}' >>"$scratch/read-sessions.jsonl"
         [ "$#" -gt 0 ] || continue
         start_event_stream "$@"
         jq -Rnc --arg run "$run" --arg session "$session" --arg kind "$kind" '
@@ -748,6 +767,47 @@ for run in A B C; do
                       else . end
                 else . end)
             | .rows[]' <"$scratch/events-stream" >>"$scratch/changes.jsonl"
+        finish_event_stream
+        start_event_stream "$@"
+        jq -nRc -L "$script_dir/lib" 'include "reads"; queries' \
+            <"$scratch/events-stream" >"$scratch/queries/$session"
+        finish_event_stream
+        hash_queries "$scratch/queries/$session" "$scratch/queries/$session.hashes"
+        start_event_stream "$@"
+        # A failure of either program loses rows, and this shell has no pipefail, so each status
+        # is read on its own: the session's reads are then UNKNOWN rather than quietly short.
+        read_failed=''
+        # A review session reads its sources from the files the runner wrote for it, which stay on
+        # the scratch beside its directory, archived or not: archive_sessions moves only a
+        # directory of events. Their index.json maps each file to the record or pointer it holds;
+        # without it, an input read reads nothing and makes the session UNKNOWN.
+        inputs_dir="$scratch/runner-data/agent-sessions/$session.inputs"
+        inputs_index="$scratch/no-inputs-index"
+        [ ! -f "$inputs_dir/index.json" ] || inputs_index="$inputs_dir/index.json"
+        # The stream is drained whatever the program does, so a failure of the program below ends
+        # this session's rows and not the trial: its producer never writes to a closed pipe.
+        {
+            jq -nRc -L "$script_dir/lib" --arg session "$session" --arg inputs_dir "$inputs_dir" \
+                --slurpfile query_hashes "$scratch/queries/$session.hashes" \
+                --slurpfile inputs_index "$inputs_index" \
+                'include "reads"; reads($session; ($query_hashes[0] // {});
+                    {dir: $inputs_dir, index: ($inputs_index[0] // null)})' \
+                >"$scratch/session-reads.jsonl" || read_failed=1
+            cat >/dev/null
+        } <"$scratch/events-stream"
+        if [ -z "$read_failed" ] &&
+            jq -c --arg run "$run" --arg kind "$kind" '. + {run:$run,kind:$kind}' \
+                "$scratch/session-reads.jsonl" >"$scratch/session-rows.jsonl"; then
+            cat "$scratch/session-rows.jsonl" >>"$scratch/reads.jsonl"
+        else
+            # A program that failed says nothing about what the session read, so none of the rows
+            # it did write is credited; the session is UNKNOWN below.
+            read_failed=1
+        fi
+        if [ -n "$read_failed" ]; then
+            jq -nc --arg run "$run" --arg session "$session" \
+                '{run:$run,session:$session}' >>"$scratch/read-failures.jsonl"
+        fi
         finish_event_stream
         if [ "$kind" != worker ]; then
             [ "$kind" = - ] || continue
@@ -801,6 +861,7 @@ mv "$scratch/reviews.tsv" "$out/reviews.tsv"
 print_block changes.tsv
 print_block commit-log.tsv
 print_block reviews.tsv
+write_read_reports
 write_summary
 print_block summary.json
 # Complete the record table before publishing it.

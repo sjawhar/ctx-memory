@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 
 use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
 
+/// The trial's reader of what a session read, `runner/lib/reads.jq`, which this probe's image
+/// carries: its own suite, with the rig and the helpers of this module.
+mod reads;
+
 struct Rig {
     root: PathBuf,
     /// Stand-ins every probe command finds after its own: an `ss` that sees no listener, so a
@@ -54,6 +58,31 @@ impl Rig {
             .args(args)
             .env("CTX_DATA_DIR", self.root.join("data"))
             .env("CTX_STATE_DIR", self.root.join("state"))
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_SERVER_AUDIENCE")
+            .env_remove("CTX_IMPERSONATE_SA")
+            .env_remove("CTX_MEMORY_REMOTE")
+            .output()?)
+    }
+
+    /// `ctx` with the echo source fixture on `PATH`, answering no resolve (`ECHO_RESOLVE=empty`):
+    /// a pointer resolves only from the fixture's stored windows.
+    fn ctx_with_echo_source(&self, args: &[&str]) -> Result<Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .arg("--memory")
+            .arg(self.root.join("tree"))
+            .args(args)
+            .env("CTX_DATA_DIR", self.root.join("data"))
+            .env("CTX_STATE_DIR", self.root.join("state"))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    repo().join("tests/fixtures").display(),
+                    std::env::var("PATH")?
+                ),
+            )
+            .env("ECHO_RESOLVE", "empty")
             .env_remove("CTX_SERVER")
             .env_remove("CTX_SERVER_AUDIENCE")
             .env_remove("CTX_IMPERSONATE_SA")
@@ -377,6 +406,36 @@ fn probe_check_passes_the_expected_outcomes() -> Result<()> {
     let out = rig.check()?;
     ok(&out)?;
     assert!(String::from_utf8_lossy(&out.stdout).contains("replay-probe: PASS"));
+    Ok(())
+}
+
+/// The reads control reads PASS only when a run-B session read P1's cited answer; a run-A reader,
+/// an unread row or no table reads UNKNOWN, and neither changes the verdict.
+#[test]
+fn probe_check_prints_the_reads_control() -> Result<()> {
+    let header = "run\trecord\tpointer\tread_by\tthread_read_by\tshown_by\tfound_by\treviewed_by\n";
+    for (table, expected) in [
+        (
+            Some("B\tquestions/which-proofs-team-b-takes.md\techo:C0EXAMPLE01/101\ttrial-B.r1w1\t-\t-\t-\t-\n"),
+            "replay-probe: reads control PASS",
+        ),
+        (
+            Some("B\tquestions/which-proofs-team-b-takes.md\techo:C0EXAMPLE01/101\t-\t-\t-\t-\t-\nA\tquestions/which-proofs-team-b-takes.md\techo:C0EXAMPLE01/101\ttrial-A.r1w1\t-\t-\t-\t-\n"),
+            "replay-probe: reads control UNKNOWN",
+        ),
+        (None, "replay-probe: reads control UNKNOWN"),
+    ] {
+        let rig = Rig::new()?;
+        rig.write_outputs("unconfirmed", "n", 0)?;
+        if let Some(rows) = table {
+            std::fs::write(rig.root.join("out/c3-reads.tsv"), format!("{header}{rows}"))?;
+        }
+        let out = rig.check()?;
+        ok(&out)?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(expected), "{stdout}");
+        assert!(stdout.contains("replay-probe: PASS"), "{stdout}");
+    }
     Ok(())
 }
 
@@ -746,6 +805,57 @@ fn the_with_runner_stage_copies_the_runners_policy_and_tools() -> Result<()> {
         !copies_both(&without),
         "control: the check passes with the copy taken out"
     );
+    Ok(())
+}
+
+/// The trial reads what each session read with `lib/reads.jq` and reports it with
+/// `lib/trial-reads.sh`, which both travel with `thread-trial.sh` from the trial context. The
+/// `with-runner` stage removes the image's library and copies the given runner's, which may hold
+/// neither, so it copies both again after them: without `reads.jq` `include "reads"` fails and
+/// without `trial-reads.sh` the trial cannot start, each after its paid runs or before them. The
+/// check reads the stage, and its control is the same check over the stage with each copy taken
+/// out.
+#[test]
+fn the_with_runner_stage_keeps_the_trials_read_library() -> Result<()> {
+    let dockerfile = std::fs::read_to_string(repo().join("probes/replay/Dockerfile"))?;
+    let with_runner = dockerfile
+        .split("FROM released-runner AS with-runner")
+        .nth(1)
+        .and_then(|rest| rest.split("\nFROM ").next())
+        .context("no with-runner stage")?
+        .to_owned();
+    let keeps = |stage: &str, file: &str| {
+        let lines: Vec<&str> = stage.lines().collect();
+        let last = |found: &dyn Fn(&str) -> bool| lines.iter().rposition(|line| found(line));
+        let removed = last(&|line| line.contains("rm -rf /usr/local/bin/lib"));
+        let runner_library =
+            last(&|line| line.starts_with("COPY --from=runner ") && line.contains(" /lib/ "));
+        let copied = last(&|line| {
+            line.starts_with("COPY --from=trial --chown=0:0 --chmod=0644 ")
+                && line.contains(&format!(" /lib/{file} "))
+                && line.trim_end().ends_with(" /usr/local/bin/lib/")
+        });
+        match (copied, removed, runner_library) {
+            (Some(copied), Some(removed), Some(library)) => copied > removed && copied > library,
+            _ => false,
+        }
+    };
+    for file in ["reads.jq", "trial-reads.sh"] {
+        ensure!(
+            keeps(&with_runner, file),
+            "the with-runner stage does not copy the trial's lib/{file} after the runner's \
+             library: {with_runner}"
+        );
+        let without: String = with_runner
+            .lines()
+            .filter(|line| !line.contains(&format!("/lib/{file} ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ensure!(
+            !keeps(&without, file),
+            "control: the check passes with the copy of {file} taken out"
+        );
+    }
     Ok(())
 }
 
