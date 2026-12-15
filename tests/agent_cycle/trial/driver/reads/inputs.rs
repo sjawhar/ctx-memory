@@ -114,3 +114,84 @@ fn thread_trial_credits_a_review_sessions_whole_read_of_its_own_cited_input() ->
     );
     Ok(())
 }
+
+/// A review session's read of its inputs spelled other than by their plain path, and a grep that
+/// climbs out of its directory with `..`, read nothing the trial can tie to a file, so the session
+/// is UNKNOWN even though its plain read of `cited/2.json` credits `/700`. A session whose reads
+/// are all plain stays out of `reads_unknown`.
+#[test]
+fn thread_trial_marks_a_session_unknown_for_an_input_read_spelled_another_way() -> Result<()> {
+    let rig = Rig::new()?;
+    std::fs::write(
+        rig.root.join("settling.txt"),
+        "decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/example.md\techo:C0EXAMPLE01/700\n\
+         decisions/other.md\techo:C0EXAMPLE01/reply\n",
+    )?;
+    for run in ["A", "B", "C"] {
+        give_inputs(&rig, run)?;
+    }
+    // A reads its own records/1.json through a relative path that climbs out of its directory.
+    let relative = review_read_events(&["63Up"], "trial-A.r1v1")?
+        .replace("@CTX_DATA_DIR@/agent-sessions/", "../");
+    std::fs::write(
+        rig.root.join("read-events-trial-A.v1"),
+        review_read_events(&["Nc5ZxW"], "trial-A.r1v1")? + &relative,
+    )?;
+    // B greps the directory above its own, which holds every session's inputs.
+    let grep_start = json!({"type":"tool_execution_start","toolCallId":"grep-1","toolName":"grep",
+                            "args":{"pattern":"C0EXAMPLE","path":".."}});
+    let grep_end = json!({"type":"tool_execution_end","toolCallId":"grep-1","toolName":"grep",
+                          "result":{"content":[{"type":"text","text":"cited/2.json:1:echo:C0EXAMPLE01/700"}],
+                                    "details":{}},"isError":false});
+    std::fs::write(
+        rig.root.join("read-events-trial-B.v1"),
+        review_read_events(&["Nc5ZxW"], "trial-B.r1v1")? + &format!("{grep_start}\n{grep_end}\n"),
+    )?;
+    // C reads its own cited/2.json by its plain path only.
+    std::fs::write(
+        rig.root.join("read-events-trial-C.v1"),
+        review_read_events(&["Nc5ZxW"], "trial-C.r1v1")?,
+    )?;
+    let out = rig.run(false, false)?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+    let read_by: Vec<&str> = ["A", "B", "C"]
+        .iter()
+        .map(|run| {
+            table_row(
+                &reads,
+                &[run, "decisions/example.md", "echo:C0EXAMPLE01/700"],
+            )
+            .map(|row| row.get(3).copied().unwrap_or(""))
+        })
+        .collect::<Result<_>>()?;
+    assert_eq!(
+        read_by,
+        ["trial-A.r1v1", "trial-B.r1v1", "trial-C.r1v1"],
+        "{reads}"
+    );
+    assert_eq!(
+        rig.json("summary.json")?.pointer("/reads_unknown"),
+        Some(
+            &json!({"A":["trial-A.r1v1","trial-A.r1w1"],"B":["trial-B.r1v1","trial-B.r1w1"],
+                     "C":["trial-C.r1w1"]})
+        )
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for (session, why) in [
+        ("trial-A.r1v1", "has an input read that ended unmapped"),
+        ("trial-B.r1v1", "has an input read that ended searched"),
+    ] {
+        assert!(
+            stderr.contains(&format!(
+                "thread-trial: reads: {session} {why}; what it read is UNKNOWN"
+            )),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}

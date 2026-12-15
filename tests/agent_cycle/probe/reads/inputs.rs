@@ -159,6 +159,160 @@ fn the_reads_program_credits_no_input_read_it_cannot_tie_to_the_session() -> Res
     Ok(())
 }
 
+/// The runner names each input file by one absolute path. A read of the session's inputs spelled
+/// any other way, and any read that climbs out of the session's directory with `..`, is a read
+/// this program cannot tie to a file: `unmapped`, crediting nothing, so the session is UNKNOWN.
+/// The plain path stays a whole read of the file.
+#[test]
+fn the_reads_program_credits_no_input_read_spelled_another_way() -> Result<()> {
+    let cited: Vec<Value> = review_reads()?
+        .into_iter()
+        .filter(|event| event.get("toolCallId") == Some(&json!("toolu_01QKsejR1WZEv3D71fNc5ZxW")))
+        .collect();
+    let inputs = review_inputs()?;
+    let dir = format!("{DATA_DIR}/agent-sessions/trial-B.r1v1.inputs");
+    let read_as = |path: &str| -> Result<Vec<Value>> {
+        let mut events = cited.clone();
+        set(
+            events.get_mut(0).context("no start event")?,
+            "/args/path",
+            json!(path),
+        )?;
+        input_reads("trial-B.r1v1", &events, &inputs)
+    };
+    let plain = one_row(read_as(&format!("{dir}/cited/2.json"))?)?;
+    assert_eq!(plain.get("result"), Some(&json!("ok")), "{plain}");
+    assert_eq!(
+        plain.get("pointers"),
+        Some(&json!(["echo:C0EXAMPLE01/700"])),
+        "{plain}"
+    );
+    let mut wrong = Vec::new();
+    for path in [
+        "trial-B.r1v1.inputs/cited/2.json".to_owned(),
+        "../trial-B.r1v1.inputs/cited/2.json".to_owned(),
+        format!("{DATA_DIR}/agent-sessions//trial-B.r1v1.inputs/cited/2.json"),
+        format!("{DATA_DIR}/agent-sessions/trial-B.r1v1/../trial-B.r1v1.inputs/cited/2.json"),
+        format!("{DATA_DIR}/agent-sessions/./trial-B.r1v1.inputs/cited/2.json"),
+        format!("{dir}/./cited/2.json"),
+        format!("/x/..{dir}/cited/2.json"),
+        "../served-B/schemas/decision.yaml".to_owned(),
+        // A plain path of the session's own name under a data directory the trial did not run.
+        "/elsewhere/agent-sessions/trial-B.r1v1.inputs/cited/2.json".to_owned(),
+    ] {
+        let rows = read_as(&path)?;
+        match rows.as_slice() {
+            [row]
+                if row.get("result") == Some(&json!("unmapped"))
+                    && row.get("pointers") == Some(&json!([])) => {}
+            _ => wrong.push(format!("{path}: {rows:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A grep or find that climbs out of the session's directory with `..` reaches every session's
+/// inputs, which sit beside that directory: `searched`. A grep of the session's own directory, and
+/// a grep whose pattern is `..`, reach no input and give no row.
+#[test]
+fn the_reads_program_marks_a_search_that_climbs_out() -> Result<()> {
+    let inputs = review_inputs()?;
+    let call = |id: &str, tool: &str, args: Value| {
+        vec![
+            json!({"type":"tool_execution_start","toolCallId":id,"toolName":tool,"args":args}),
+            json!({"type":"tool_execution_end","toolCallId":id,"toolName":tool,
+                   "result":{"content":[{"type":"text","text":"cited/2.json:1:echo:C0EXAMPLE01/700"}],
+                             "details":{}},"isError":false}),
+        ]
+    };
+    let mut events = Vec::new();
+    events.extend(call(
+        "up",
+        "grep",
+        json!({"pattern":"C0EXAMPLE","path":".."}),
+    ));
+    events.extend(call(
+        "up-find",
+        "find",
+        json!({"pattern":"../*/cited/*.json"}),
+    ));
+    events.extend(call(
+        "here",
+        "grep",
+        json!({"pattern":"C0EXAMPLE","path":"."}),
+    ));
+    events.extend(call(
+        "dots",
+        "grep",
+        json!({"pattern":"..","path":"/scratch/served-B"}),
+    ));
+    let rows = input_reads("trial-B.r1v1", &events, &inputs)?;
+    let found: Vec<(Option<&Value>, Option<&Value>)> = rows
+        .iter()
+        .map(|row| (row.get("call"), row.get("result")))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (Some(&json!("up")), Some(&json!("searched"))),
+            (Some(&json!("up-find")), Some(&json!("searched"))),
+        ],
+        "{rows:?}"
+    );
+    Ok(())
+}
+
+/// A grep whose path holds a wildcard (`*`, `?` or `[`) can reach every session's inputs without
+/// naming `.inputs` or climbing with `..`, as `/srv/*/runner-data/agent-sessions` does: `searched`.
+/// A wildcard in the pattern searched for, over a plain path, reaches no input and gives no row,
+/// and so does a glob, which lists names and reads no file.
+#[test]
+fn the_reads_program_marks_a_grep_of_a_wildcard_path() -> Result<()> {
+    let inputs = review_inputs()?;
+    let call = |id: &str, tool: &str, args: Value| {
+        vec![
+            json!({"type":"tool_execution_start","toolCallId":id,"toolName":tool,"args":args}),
+            json!({"type":"tool_execution_end","toolCallId":id,"toolName":tool,
+                   "result":{"content":[{"type":"text","text":"cited/2.json:1:echo:C0EXAMPLE01/700"}],
+                             "details":{}},"isError":false}),
+        ]
+    };
+    let mut events = Vec::new();
+    for (id, path) in [
+        ("star", "/srv/*/runner-data/agent-sessions"),
+        ("question", "/scratch/runner-dat?/agent-sessions"),
+        ("bracket", "/scratch/[r]unner-data"),
+    ] {
+        events.extend(call(id, "grep", json!({"pattern":"C0EXAMPLE","path":path})));
+    }
+    events.extend(call(
+        "pattern",
+        "grep",
+        json!({"pattern":"C0EXAMPLE.*[0-9]?","path":"/scratch/served-B"}),
+    ));
+    events.extend(call(
+        "glob",
+        "glob",
+        json!({"path":"/scratch/**/schemas/*.yaml"}),
+    ));
+    let rows = input_reads("trial-B.r1v1", &events, &inputs)?;
+    let found: Vec<(Option<&Value>, Option<&Value>)> = rows
+        .iter()
+        .map(|row| (row.get("call"), row.get("result")))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (Some(&json!("star")), Some(&json!("searched"))),
+            (Some(&json!("question")), Some(&json!("searched"))),
+            (Some(&json!("bracket")), Some(&json!("searched"))),
+        ],
+        "{rows:?}"
+    );
+    Ok(())
+}
+
 /// A search of the inputs reads a part of them this program cannot see: a grep or find inside the
 /// input directory, and a grep of a directory above it, read as `searched`. A glob of a directory
 /// above them lists names only, and a grep elsewhere reaches no input; neither gives a row.

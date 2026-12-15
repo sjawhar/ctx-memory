@@ -368,14 +368,17 @@ The output directory contains:
   session asked with. Each list is cut at 50 with `(+<n>)`.
   A review session's `read` of the files the runner wrote for it (`review_inputs` in
   `runner/lib/review.sh`) is a row too, its `args` `--input <file>`: a whole read of its own
-  `<session>.inputs/cited/<m>.json` is a resolve that reads the records of that ctx answer with no
-  error, and a whole read of its own `records/<n>.json` is a show of the record `index.json` maps
-  it to. The inputs stay on the scratch beside their session, archived or not, and the trial reads
-  their `index.json` when it reads the session. A read omp cut is `cut`, one with more than a path
-  or with a selector after the file `selected`, a read of another session's inputs `foreign`, a
-  file the index does not name `unmapped`, and a grep, find or glob of the inputs, or a grep of a
-  directory above them, `searched`; none reads anything. A read of the inputs' other files gives
-  no row.
+  `<session>.inputs/cited/<m>.json` by its plain path (absolute, with no empty, `.` or `..` part,
+  under the session's own inputs directory) is a resolve that reads the records of that ctx answer
+  with no error, and a whole read of its own `records/<n>.json` is a show of the record
+  `index.json` maps it to. The inputs stay on the scratch beside their session, archived or not,
+  and the trial reads their `index.json` when it reads the session. A read omp cut is `cut`, one
+  with more than a path or with a selector after the file `selected`, a read of another session's
+  inputs by its plain path `foreign`, and a file the index does not name, or any other read that
+  names `.inputs` or climbs out with `..` (a relative path, `//`, `/./`, `/x/../`), `unmapped`. A
+  grep, find or glob that names `.inputs`, a grep or find whose path climbs out with `..` or holds a
+  wildcard (`*`, `?`, `[`), and a grep of a directory above the inputs are `searched`. None reads
+  anything. A plain read of the inputs' other files, and a glob that only lists names, give no row.
 - `c3-reads.tsv`: for each settling pointer of each C3 record and each run, the sessions that
   read the pointer (`read_by`), read its thread as text (`thread_read_by`, only when
   `settling.tsv` marks that pointer both `stored` and `eligible`), showed the record with a show

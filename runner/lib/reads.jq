@@ -79,26 +79,45 @@ def tool_call($tool):
 # A review session reads the records it reviews and the sources they cite from files the runner
 # wrote for it (runner/lib/review.sh's `review_inputs`): `<session>.inputs/records/<n>.json`,
 # ctx's `record show --json` answer, and `cited/<m>.json`, ctx's `--json resolve` answer. omp's
-# `read` of one is a row: a record show or a resolve, its `input` the file. A read of another
-# session's inputs is `foreign`, and a read with more than its path, or a path with a selector
-# after the file (`:raw:1-1`, `?q=…`), only a part of the file. A read of any other file gives no
+# `read` of one by its plain path (absolute, with no empty, `.` or `..` part, and under the
+# session's own inputs directory when the trial names it) is a row: a record show or a resolve,
+# its `input` the file. A plain path of another session's inputs is `foreign`, and a read with
+# more than its path, or a path with a selector after the file (`:raw:1-1`, `?q=…`), only a part
+# of the file. Any other read that names `.inputs`, or that climbs out of the session's directory
+# with `..`, is `unmapped`: the trial cannot tie it to a file. A read of any other file gives no
 # row: the index and the prompt files hold no source.
-def input_read($session):
+def climbs_out: split("/") | any(.[]; . == "..");
+def plain_path: startswith("/") and (split("/")[1:] | all(.[]; . != "" and . != "." and . != ".."));
+def input_read($session; $input_files):
   if type != "object" or (.path | type) != "string" then null else
-    ([.path | capture("(^|/)agent-sessions/(?<owner>[^/]+)\\.inputs/(?<file>(?<kind>cited|records)/[0-9]+\\.json)(?<rest>.*)$")] | first) as $file
-    | if $file == null then null else
+    .path as $path
+    | (($input_files | objects | .dir | strings) // null) as $dir
+    | ([$path | capture("(^|/)agent-sessions/(?<owner>[^/]+)\\.inputs/(?<file>(?<kind>cited|records)/[0-9]+\\.json)(?<rest>.*)$")] | first) as $file
+    | if $file != null
+         and ($path | .[0:(length - ($file.rest | length))] | plain_path)
+         and ($file.owner != $session or $dir == null or ($path | startswith($dir + "/")))
+      then
         {command: (if $file.kind == "cited" then "resolve" else "record show" end), words: [],
          input: $file.file, foreign: ($file.owner != $session),
          whole: ($file.rest == "" and keys == ["path"])}
-      end
+      elif $file == null and ($path | plain_path) then null
+      elif ($path | contains(".inputs")) or ($path | climbs_out) then
+        {command: "read", words: [], input: "(unmapped)", unmapped: true}
+      else null end
   end;
 # A grep, find or glob of a session's inputs reads a part of them this program cannot see: one
-# whose arguments name an inputs directory, and a grep of a directory above the session's own.
-# A find or glob above them lists names only, and gives no row.
+# whose arguments name an inputs directory, a grep or find whose path climbs out of the session's
+# directory with `..` or holds a wildcard (`*`, `?`, `[`), either of which can reach every
+# session's inputs beside that directory, and a grep of a directory above the session's own
+# inputs. A find or glob above them lists names only, and gives no row; so does a glob of a
+# wildcard path, which reads no file.
 def input_search($tool; $input_files):
   [.. | strings] as $words
+  | [.path?, (if $tool == "grep" then empty else .pattern? end) | strings] as $paths
   | (($input_files | objects | .dir | strings) // null) as $dir
-  | if any($words[]; contains(".inputs")) then {command: $tool, words: [], input: "(search)", searched: true}
+  | if any($words[]; contains(".inputs"))
+       or (($tool | IN("grep", "find")) and any($paths[]; climbs_out or test("[*?\\[]")))
+    then {command: $tool, words: [], input: "(search)", searched: true}
     elif $tool == "grep" and any($words[]; . as $word | ($dir // "") | startswith(($word | rtrimstr("/")) + "/"))
     then {command: $tool, words: [], input: "(search)", searched: true}
     else null end;
@@ -106,7 +125,7 @@ def call_facts($session; $input_files):
   .toolName as $tool
   | if ($tool | type) != "string" then null
     elif $tool == "bash" then .args | parse_call
-    elif $tool == "read" then .args | input_read($session)
+    elif $tool == "read" then .args | input_read($session; $input_files)
     elif $tool | IN("grep", "find", "glob") then .args | input_search($tool; $input_files)
     else .args | tool_call($tool) end;
 # An end event omp wrote in a shape this program does not expect reads as no answer, never as an
@@ -221,9 +240,10 @@ def command_row($call; $end; $session; $hashes):
 # the records of its results with no error, as a whole resolve answer does, and a whole read of
 # its own record answer shows the record the runner's index maps it to. How the answer ended comes
 # first, as for any read, so an answer omp cut is `cut` whatever it read, as the job log marks it;
-# otherwise a search of the inputs is `searched`, another session's file `foreign`, a part of a
-# file `selected`, a file the index does not name `unmapped`, and a cited answer that is no JSON
-# `unparsed`: none reads anything, and each makes the session UNKNOWN.
+# otherwise a search of the inputs is `searched`, a read the trial cannot tie to a file (spelled
+# other than by its plain path, or climbing out with `..`) or a file the index does not name
+# `unmapped`, another session's file `foreign`, a part of a file `selected`, and a cited answer
+# that is no JSON `unparsed`: none reads anything, and each makes the session UNKNOWN.
 def input_row($call; $end; $session; $input_files):
   $call.facts as $facts
   | ($facts.input | startswith("cited/")) as $cited
@@ -238,13 +258,14 @@ def input_row($call; $end; $session; $input_files):
      else null end) as $results
   | (if $outcome != "ok" then $outcome
      elif $facts.searched == true then "searched"
+     elif $facts.unmapped == true then "unmapped"
      elif $facts.foreign then "foreign"
      elif ($facts.whole | not) then "selected"
      elif $key == null then "unmapped"
      elif $cited and $results == null then "unparsed"
      else "ok" end) as $result
   | {session: $session, call: $call.id, command: $facts.command, input: $facts.input,
-     args: (if $facts.searched == true then []
+     args: (if $facts.searched == true or $facts.unmapped == true then []
        else ["--input", $facts.input] + (if ($cited | not) and ($key | record_path) then [$key] else [] end) end),
      result: $result,
      pointers: (if $result == "ok" and $results != null then $results | returned_pointers else [] end),
