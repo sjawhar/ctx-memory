@@ -365,3 +365,38 @@ fn supervisor_ignores_terminal_output_stop_with_a_stoppable_control() -> Result<
     assert!(!stopped(helper)?, "the supervisor stopped on SIGTTOU");
     Ok(())
 }
+
+/// A setup error drops its server rather than waiting for graceful shutdown. The pidfd guard
+/// releases the control if that drop regresses to waiting on a server that ignores SIGTERM.
+#[test]
+fn dropping_a_server_that_ignores_term_force_stops_it() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let marker = scratch.0.join("ignores-term");
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "trap '' TERM; : > \"$1\"; exec sleep 300", "sh"])
+        .arg(&marker);
+    let server = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::Inherit,
+        support::supervisor::Output::Inherit,
+    )?;
+    let process = Descendant::open(server.id())?;
+    within(30, || Ok(marker.exists().then_some(())))?;
+    let (sent, received) = std::sync::mpsc::sync_channel(1);
+    let dropper = std::thread::spawn(move || {
+        drop(server);
+        sent.send(())
+    });
+    let completion = received.recv_timeout(Duration::from_secs(120));
+    // On the failing path this releases the blocked drop before joining its thread.
+    drop(process);
+    dropper
+        .join()
+        .map_err(|_| anyhow::anyhow!("the drop thread panicked"))??;
+    anyhow::ensure!(
+        completion.is_ok(),
+        "server drop waited for graceful shutdown"
+    );
+    Ok(())
+}

@@ -74,10 +74,19 @@ impl std::ops::DerefMut for TestRequest {
 }
 
 fn scratch() -> Result<Scratch> {
-    let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("ctx-github-{}-{suffix}", std::process::id()));
-    std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(Scratch(dir))
+    scratch_in(&std::env::temp_dir(), &NEXT_DIR)
+}
+
+fn scratch_in(parent: &std::path::Path, next: &AtomicUsize) -> Result<Scratch> {
+    loop {
+        let suffix = next.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!("ctx-github-{}-{suffix}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(Scratch(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -655,5 +664,21 @@ fn request_scratch_is_removed_on_error_and_unwind() -> Result<()> {
     });
     assert!(result.is_err());
     assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn request_scratch_skips_an_existing_name() -> Result<()> {
+    let parent = scratch()?;
+    let next = AtomicUsize::new(0);
+    let stale = parent
+        .0
+        .join(format!("ctx-github-{}-0", std::process::id()));
+    std::fs::create_dir(&stale)?;
+    std::fs::write(stale.join("keep"), "previous run")?;
+
+    let fresh = scratch_in(&parent.0, &next)?;
+    assert_ne!(fresh.0, stale);
+    assert_eq!(std::fs::read_to_string(stale.join("keep"))?, "previous run");
     Ok(())
 }

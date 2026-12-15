@@ -92,6 +92,8 @@ impl ServerChild {
 
 impl Drop for ServerChild {
     fn drop(&mut self) {
-        self.stop();
+        if let Err(error) = self.force_stop() {
+            eprintln!("cannot force test server to stop: {error}");
+        }
     }
 }

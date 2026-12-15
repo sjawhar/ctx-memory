@@ -333,7 +333,9 @@ impl ServerChild {
 impl Drop for ServerChild {
     fn drop(&mut self) {
         if self.started {
-            self.stop();
+            if let Err(error) = self.force_stop() {
+                eprintln!("cannot force test server {} to stop: {error}", self.pid);
+            }
             match self.exchange(&Request::Close) {
                 Ok(Response::Ack) => {}
                 Ok(Response::Error(error)) => {
