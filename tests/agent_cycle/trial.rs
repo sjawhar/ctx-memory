@@ -571,13 +571,17 @@ if [ -d "$CTX_DATA_DIR/agent-sessions/$session" ]; then
 fi
 # The run's other sessions: read-events-<execution>.<suffix> makes the session <run>.r1<suffix>
 # with those events, a review for a `v` suffix and a cross session for any other, as the runner
-# names and marks them. no-result-<suffix> leaves it with no result file.
+# names and marks them, its runner data directory written @CTX_DATA_DIR@ in them.
+# read-inputs-<execution>.<suffix> becomes its inputs, <session>.inputs, as review.sh writes
+# them. no-result-<suffix> leaves it with no result file.
 for extra_events in "$TEST_ROOT/read-events-$CTX_EXECUTION".*; do
  [ -f "$extra_events" ] || continue
  extra_suffix="${extra_events##*.}"
  extra_session="$run_name.r1$extra_suffix"
  mkdir -p "$CTX_DATA_DIR/agent-sessions/$extra_session"
- cat "$extra_events" > "$CTX_DATA_DIR/agent-sessions/$extra_session/events.jsonl"
+ sed "s#@CTX_DATA_DIR@#$CTX_DATA_DIR#g" "$extra_events" > "$CTX_DATA_DIR/agent-sessions/$extra_session/events.jsonl"
+ [ ! -d "$TEST_ROOT/read-inputs-$CTX_EXECUTION.$extra_suffix" ] ||
+  cp -R "$TEST_ROOT/read-inputs-$CTX_EXECUTION.$extra_suffix" "$CTX_DATA_DIR/agent-sessions/$extra_session.inputs"
  case "$extra_suffix" in v*) extra_kind=review ;; *) extra_kind=cross ;; esac
  [ -f "$TEST_ROOT/no-result-$extra_suffix" ] ||
   jq -nc --arg session "$extra_session" --arg kind "$extra_kind" '{session:$session,kind:$kind,threads:[],done:[],cost:0,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$extra_session.result.json"

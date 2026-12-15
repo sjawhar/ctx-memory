@@ -1,0 +1,1 @@
+{"version":1,"command":"resolve","data":{"results":[{"input":"echo:C0EXAMPLE00/1000","pointer":"echo:C0EXAMPLE00/1000","text":"[2026-11-03T00:00:00+00:00] ada [top-level]\necho:C0EXAMPLE00/1000\nI will have the task bundles built by 2026-11-04.","records":[{"pointer":"echo:C0EXAMPLE00/1000","ts":"2026-11-03T00:00:00.000000000Z"}],"error":null}]}}

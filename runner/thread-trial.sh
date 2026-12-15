@@ -709,6 +709,7 @@ printf 'run\tsession\tthread\trecord\tverdict\treason\tevidence\n' >"$scratch/re
 : >"$scratch/reads.jsonl"
 : >"$scratch/read-sessions.jsonl"
 : >"$scratch/read-failures.jsonl"
+: >"$scratch/no-inputs-index"
 # The sessions' search queries are free text: they stay in a directory only root can read.
 mkdir -m 0700 "$scratch/queries"
 for run in A B C; do
@@ -776,12 +777,21 @@ for run in A B C; do
         # A failure of either program loses rows, and this shell has no pipefail, so each status
         # is read on its own: the session's reads are then UNKNOWN rather than quietly short.
         read_failed=''
+        # A review session reads its sources from the files the runner wrote for it, which stay on
+        # the scratch beside its directory, archived or not: archive_sessions moves only a
+        # directory of events. Their index.json maps each file to the record or pointer it holds;
+        # without it, an input read reads nothing and makes the session UNKNOWN.
+        inputs_dir="$scratch/runner-data/agent-sessions/$session.inputs"
+        inputs_index="$scratch/no-inputs-index"
+        [ ! -f "$inputs_dir/index.json" ] || inputs_index="$inputs_dir/index.json"
         # The stream is drained whatever the program does, so a failure of the program below ends
         # this session's rows and not the trial: its producer never writes to a closed pipe.
         {
-            jq -nRc -L "$script_dir/lib" --arg session "$session" \
+            jq -nRc -L "$script_dir/lib" --arg session "$session" --arg inputs_dir "$inputs_dir" \
                 --slurpfile query_hashes "$scratch/queries/$session.hashes" \
-                'include "reads"; reads($session; ($query_hashes[0] // {}))' \
+                --slurpfile inputs_index "$inputs_index" \
+                'include "reads"; reads($session; ($query_hashes[0] // {});
+                    {dir: $inputs_dir, index: ($inputs_index[0] // null)})' \
                 >"$scratch/session-reads.jsonl" || read_failed=1
             cat >/dev/null
         } <"$scratch/events-stream"

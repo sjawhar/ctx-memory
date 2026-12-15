@@ -340,8 +340,9 @@ The output directory contains:
   for a resolve that asked for JSON and got none; `cut` when omp cut its answer, as its details
   or its own notice lines say; `threads` for a text read of more than one thread; `newest` for a
   text thread read with `--newest`; `not-found` for a text thread answer containing ctx's
-  `  not found` line; `unnamed` for a text resolve or text thread read whose answer names none of
-  the pointers it asked for; `malformed` for an end event this program does not read as an answer
+  `  not found` line; `unnamed` for a text resolve or text thread read whose answer leaves a
+  pointer it asked for unnamed; `malformed` for an end event this program does not read as an
+  answer
   at all; `exit-<n>`, `too-long`, `error` or `unfinished`. An end is read only when its `result` is
   an object, its `content` a list of objects holding a text item that is not empty, its `isError`
   a boolean, its `details` and their `meta` objects or absent, and its `isError` and `exitCode`
@@ -358,13 +359,23 @@ The output directory contains:
   whole answer, so its other records are read; a failed pointer is listed under its error (ctx's
   `not found` or `invalid or unregistered pointer`; any other error is `(withheld)`), never as read.
   A text answer of a resolve of pointers that ended `ok` reads each pointer argument its text
-  holds, since ctx prints each pointer it answers (`src/record.rs`); one that holds none of them
-  is `unnamed` and reads nothing. A text thread
+  holds, since ctx prints each pointer it answers (`src/record.rs`); one that leaves any of them
+  unnamed is `unnamed`, credits only those it names, and makes its session UNKNOWN. A text thread
   answer reads its thread and no pointer only when it names one pointer, its answer holds that
   pointer, and it has no `--newest` limit
   and no `  not found` line. A JSON thread answer counts only its returned pointers, never a whole
   thread. A text thread is its thread key, as `ctx thread --json` names it for the pointer the
   session asked with. Each list is cut at 50 with `(+<n>)`.
+  A review session's `read` of the files the runner wrote for it (`review_inputs` in
+  `runner/lib/review.sh`) is a row too, its `args` `--input <file>`: a whole read of its own
+  `<session>.inputs/cited/<m>.json` is a resolve that reads the records of that ctx answer with no
+  error, and a whole read of its own `records/<n>.json` is a show of the record `index.json` maps
+  it to. The inputs stay on the scratch beside their session, archived or not, and the trial reads
+  their `index.json` when it reads the session. A read omp cut is `cut`, one with more than a path
+  or with a selector after the file `selected`, a read of another session's inputs `foreign`, a
+  file the index does not name `unmapped`, and a grep, find or glob of the inputs, or a grep of a
+  directory above them, `searched`; none reads anything. A read of the inputs' other files gives
+  no row.
 - `c3-reads.tsv`: for each settling pointer of each C3 record and each run, the sessions that
   read the pointer (`read_by`), read its thread as text (`thread_read_by`, only when
   `settling.tsv` marks that pointer both `stored` and `eligible`), showed the record with a show
@@ -379,16 +390,16 @@ The output directory contains:
   malformed reviews, `second_run_commits`, `second_run_writes` with each C commit's session and
   paths, and `reads_unknown`: per run, each session of the run whose reads are not known. Every
   session is checked for a resolve that did not end `ok` or `partial` (a `cut` one may have been
-  read whole through the artifact omp names), a read of any command that ended `malformed`, a
-  `cut` record show, a thread read whose key `ctx
+  read whole through the artifact omp names), an input read that did not end `ok`, a read of any
+  command that ended `malformed`, a `cut` record show, a thread read whose key `ctx
   thread` did not give, and events the reads program could not read. A worker, a review and a
   cross chunk, each of which resolves the pointer of what it writes, are also UNKNOWN with no
   resolve row at all; a cite gate may correctly resolve nothing, so it is not. What such a
   session read is UNKNOWN, never clean, and the trial prints `thread-trial: reads: <session>
   <why>; what it read is UNKNOWN` to standard error, where `<why>` is `has no events`, `has
-  events the reads program could not read`, `has no resolve row`, `has a resolve that ended
-  <results>`, `has a read that ended malformed`, `has a cut record show` or `has a thread read
-  whose key ctx thread did not give`.
+  events the reads program could not read`, `has no resolve row`, `has an input read that ended
+  <results>`, `has a resolve that ended <results>`, `has a read that ended malformed`, `has a cut
+  record show` or `has a thread read whose key ctx thread did not give`.
   A session with no event file, or whose event files hold nothing, is UNKNOWN whatever its kind:
   its capture was lost, which is never the same as reading nothing. A failure of the reads
   program drops that session's rows, so nothing it wrote is credited.

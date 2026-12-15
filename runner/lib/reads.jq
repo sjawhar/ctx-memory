@@ -76,10 +76,38 @@ def tool_call($tool):
            elif type == "string" or type == "number" then $flag, tostring
            else empty end]}
     end;
-def call_facts:
+# A review session reads the records it reviews and the sources they cite from files the runner
+# wrote for it (runner/lib/review.sh's `review_inputs`): `<session>.inputs/records/<n>.json`,
+# ctx's `record show --json` answer, and `cited/<m>.json`, ctx's `--json resolve` answer. omp's
+# `read` of one is a row: a record show or a resolve, its `input` the file. A read of another
+# session's inputs is `foreign`, and a read with more than its path, or a path with a selector
+# after the file (`:raw:1-1`, `?q=…`), only a part of the file. A read of any other file gives no
+# row: the index and the prompt files hold no source.
+def input_read($session):
+  if type != "object" or (.path | type) != "string" then null else
+    ([.path | capture("(^|/)agent-sessions/(?<owner>[^/]+)\\.inputs/(?<file>(?<kind>cited|records)/[0-9]+\\.json)(?<rest>.*)$")] | first) as $file
+    | if $file == null then null else
+        {command: (if $file.kind == "cited" then "resolve" else "record show" end), words: [],
+         input: $file.file, foreign: ($file.owner != $session),
+         whole: ($file.rest == "" and keys == ["path"])}
+      end
+  end;
+# A grep, find or glob of a session's inputs reads a part of them this program cannot see: one
+# whose arguments name an inputs directory, and a grep of a directory above the session's own.
+# A find or glob above them lists names only, and gives no row.
+def input_search($tool; $input_files):
+  [.. | strings] as $words
+  | (($input_files | objects | .dir | strings) // null) as $dir
+  | if any($words[]; contains(".inputs")) then {command: $tool, words: [], input: "(search)", searched: true}
+    elif $tool == "grep" and any($words[]; . as $word | ($dir // "") | startswith(($word | rtrimstr("/")) + "/"))
+    then {command: $tool, words: [], input: "(search)", searched: true}
+    else null end;
+def call_facts($session; $input_files):
   .toolName as $tool
   | if ($tool | type) != "string" then null
     elif $tool == "bash" then .args | parse_call
+    elif $tool == "read" then .args | input_read($session)
+    elif $tool | IN("grep", "find", "glob") then .args | input_search($tool; $input_files)
     else .args | tool_call($tool) end;
 # An end event omp wrote in a shape this program does not expect reads as no answer, never as an
 # error: a failure here would end the session's rows where it happened, and reading it as an
@@ -141,12 +169,12 @@ def failed_pointers:
 # read, and each failed pointer is listed under its error. An answer to a call that asked for JSON
 # (a read tool, or `--json`) that is no JSON is `unparsed` and reads nothing. A text answer of a
 # resolve of pointers that exited 0 reads each pointer argument its text holds, since ctx prints
-# each pointer it answers; one that holds none of them is `unnamed` and reads nothing, so its
-# session is UNKNOWN rather than a session that read nothing. A text thread answer reads the
-# whole thread only for one pointer, without `--newest`, without a `  not found` line and when it
-# holds that pointer; otherwise its result is `threads`, `newest`, `not-found` or `unnamed`, and
-# the session is UNKNOWN. JSON thread reads use their records instead.
-def row($call; $end; $session; $hashes):
+# each pointer it answers; one that leaves any of them unnamed is no answer to what was asked: it
+# is `unnamed`, so its session is UNKNOWN, and it still credits the pointers it names. A text
+# thread answer reads the whole thread only for one pointer, without `--newest`, without a
+# `  not found` line and when it holds that pointer; otherwise its result is `threads`, `newest`,
+# `not-found` or `unnamed`, and the session is UNKNOWN. JSON thread reads use their records instead.
+def command_row($call; $end; $session; $hashes):
   $call.facts as $facts
   | ($facts.command | startswith("resolve")) as $resolve
   | (if $end == null then "unfinished"
@@ -172,13 +200,14 @@ def row($call; $end; $session; $hashes):
        elif ($answer | split("\n") | index("  not found") != null) then "not-found"
        elif ($named | length) == 0 then "unnamed"
        else "ok" end
-     elif $outcome == "ok" and ($asked_json | not) and ($named | length) == 0 then "unnamed"
+     elif $outcome == "ok" and ($asked_json | not)
+       and (($named | length) == 0 or ($named | length) < ($arguments | length)) then "unnamed"
      else $outcome end) as $result
   | ($result | IN("ok", "partial")) as $read
   | {session: $session, call: $call.id, command: $facts.command,
      args: (if $facts.command == "search" then $facts.words | search_args($hashes) else $facts.words | safe_args end),
      result: $result,
-     pointers: (if ($resolve | not) or ($read | not) then []
+     pointers: (if ($resolve | not) or (($read or $result == "unnamed") | not) then []
        elif $results != null then ($results | returned_pointers)
        elif $is_thread or $asked_json then []
        else $named end),
@@ -188,23 +217,62 @@ def row($call; $end; $session; $hashes):
      paths: (if ($facts.command == "search" or $facts.command == "open") and ($result | IN("ok", "cut"))
        then [$answer | scan("[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md") | select(record_path)] | unique
        else [] end)};
-def reads($session; $hashes):
+# A read of an input file (`input_read`): a whole read of the session's own cited answer reads
+# the records of its results with no error, as a whole resolve answer does, and a whole read of
+# its own record answer shows the record the runner's index maps it to. A read omp cut is `cut`,
+# a part of a file `selected`, another session's file `foreign`, a file the index does not name
+# `unmapped`, a cited answer that is no JSON `unparsed`, and a search of the inputs `searched`:
+# none reads anything, and each makes the session UNKNOWN.
+def input_row($call; $end; $session; $input_files):
+  $call.facts as $facts
+  | ($facts.input | startswith("cited/")) as $cited
+  | (if $end == null then "unfinished"
+     elif ($end | readable_end | not) then "malformed"
+     else ($end | outcome) end) as $outcome
+  | (($input_files | objects | .index | objects) // {}) as $index
+  | ([($index | if $cited then .cited else .records end | objects | to_entries[])
+      | select(.value == $facts.input) | .key] | first) as $key
+  | (if $cited and $outcome == "ok"
+     then [$end | answer | split("\n")[0] | try fromjson catch null | objects | .data | objects | .results | arrays] | first
+     else null end) as $results
+  | (if $facts.searched == true then "searched"
+     elif $facts.foreign then "foreign"
+     elif $outcome != "ok" then $outcome
+     elif ($facts.whole | not) then "selected"
+     elif $key == null then "unmapped"
+     elif $cited and $results == null then "unparsed"
+     else "ok" end) as $result
+  | {session: $session, call: $call.id, command: $facts.command, input: $facts.input,
+     args: (if $facts.searched == true then []
+       else ["--input", $facts.input] + (if ($cited | not) and ($key | record_path) then [$key] else [] end) end),
+     result: $result,
+     pointers: (if $result == "ok" and $results != null then $results | returned_pointers else [] end),
+     failed: (if $result == "ok" and $results != null then $results | failed_pointers else [] end),
+     thread: null, paths: []};
+def row($call; $end; $session; $hashes; $input_files):
+  if $call.facts.input != null then input_row($call; $end; $session; $input_files)
+  else command_row($call; $end; $session; $hashes) end;
+# One row per call, paired by toolCallId when its end arrives; a call with no end is unfinished.
+# $input_files names the session's input files: {dir, index}, the directory the runner wrote them
+# to and its index.json, or null for none. (A parameter named `$inputs` would hide jq's `inputs`.)
+def reads($session; $hashes; $input_files):
   foreach ((inputs | fromjson? | objects), null) as $event ({calls: {}, lines: []};
     .lines = []
     | if $event == null then
-        .lines = [.calls[] | row(.; null; $session; $hashes)] | .calls = {}
+        .lines = [.calls[] | row(.; null; $session; $hashes; $input_files)] | .calls = {}
       elif $event.type == "tool_execution_start" then
-        ($event | call_facts) as $facts
+        ($event | call_facts($session; $input_files)) as $facts
         | if $facts == null then . else
             .calls[$event.toolCallId | tostring] = {id: $event.toolCallId, facts: $facts} end
       elif $event.type == "tool_execution_end" then
         ($event.toolCallId | tostring) as $id
         | if .calls[$id] == null then . else
-            .lines = [row(.calls[$id]; $event; $session; $hashes)] | del(.calls[$id]) end
+            .lines = [row(.calls[$id]; $event; $session; $hashes; $input_files)] | del(.calls[$id]) end
       else . end;
     .lines[]);
+def reads($session; $hashes): reads($session; $hashes; null);
 # Each search query of the session, as typed, one JSON string a line.
 def queries:
-  inputs | fromjson? | objects | select(.type == "tool_execution_start") | call_facts
+  inputs | fromjson? | objects | select(.type == "tool_execution_start") | call_facts(""; null)
   | select(. != null and .command == "search") | .words as $words
   | range(0; $words | length) as $i | select($words | query_word($i)) | $words[$i];

@@ -384,9 +384,9 @@ fn the_reads_program_reads_a_text_answer_of_pointers_from_its_arguments() -> Res
 }
 
 /// ctx prints each pointer its text answer holds, so a text resolve reads only the pointer
-/// arguments its own answer names. An answer that names some of them is `ok` and credits those;
-/// one that names none is `unnamed`, which reads nothing, so the trial counts its session
-/// UNKNOWN rather than as a session that read nothing.
+/// arguments its own answer names. An answer that names all of them is `ok`. One that leaves any
+/// unnamed is no answer to what was asked: it is `unnamed`, so the trial counts its session
+/// UNKNOWN, and it still credits the pointers it names.
 #[test]
 fn a_text_resolve_reads_only_the_pointers_its_answer_names() -> Result<()> {
     let rig = Rig::new()?;
@@ -401,10 +401,40 @@ fn a_text_resolve_reads_only_the_pointers_its_answer_names() -> Result<()> {
         "ctx resolve echo:C0EXAMPLE01/102 echo:C0EXAMPLE01/101",
         &other,
     )?)?)?;
-    assert_eq!(row.get("result"), Some(&json!("ok")), "{row}");
+    assert_eq!(row.get("result"), Some(&json!("unnamed")), "{row}");
     assert_eq!(
         row.get("pointers"),
         Some(&json!(["echo:C0EXAMPLE01/101"])),
+        "{row}"
+    );
+    // The shell reads `1\02` as `102`, and the answer names /102; the word as typed is unnamed.
+    let mut events = resolve_events(
+        "ctx resolve echo:C0EXAMPLE01/101 echo:C0EXAMPLE01/1\\02",
+        &other,
+    )?;
+    set(
+        events.get_mut(1).context("no end event")?,
+        "/result/content/0/text",
+        json!("echo:C0EXAMPLE01/101\nFirst\n\necho:C0EXAMPLE01/102\nSecond"),
+    )?;
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(row.get("result"), Some(&json!("unnamed")), "{row}");
+    assert_eq!(
+        row.get("pointers"),
+        Some(&json!(["echo:C0EXAMPLE01/101"])),
+        "{row}"
+    );
+    // An answer that names every pointer asked is a whole read of them.
+    set(
+        events.get_mut(0).context("no start event")?,
+        "/args/command",
+        json!("ctx resolve echo:C0EXAMPLE01/101 echo:C0EXAMPLE01/102"),
+    )?;
+    let row = one_row(reads(&events)?)?;
+    assert_eq!(row.get("result"), Some(&json!("ok")), "{row}");
+    assert_eq!(
+        row.get("pointers"),
+        Some(&json!(["echo:C0EXAMPLE01/101", "echo:C0EXAMPLE01/102"])),
         "{row}"
     );
     // An answer that names no pointer the call asked for, or that is no ctx answer at all.
@@ -837,6 +867,9 @@ fn the_reads_program_ignores_a_compound_bash_command() -> Result<()> {
 
 /// Every shape of end this program does not read as an answer: its own suite.
 mod malformed;
+
+/// A review session's reads of the input files the runner wrote for it: their own suite.
+mod inputs;
 
 #[test]
 fn the_reads_program_withholds_free_text() -> Result<()> {

@@ -102,9 +102,11 @@ write_read_reports() {
 	    | [$reads[] | select(.run == $run and .session == $session)] as $rows
 	    | [$rows[] | select(.command | startswith("resolve"))] as $resolves
 	    | [$resolves[] | .result | select(IN("ok", "partial") | not)] as $unread
+	    | [$rows[] | select(.input != null and .result != "ok") | .result] as $inputs_unread
 	    | if ($has_events | not) then {run: $run, session: $session, why: "has no events"}
 	      elif any($failures[]; .run == $run and .session == $session) then {run: $run, session: $session, why: "has events the reads program could not read"}
 	      elif ($resolves | length) == 0 and $resolve_required then {run: $run, session: $session, why: "has no resolve row"}
+	      elif ($inputs_unread | length) > 0 then {run: $run, session: $session, why: "has an input read that ended \($inputs_unread | unique | join(", "))"}
 	      elif ($unread | length) > 0 then {run: $run, session: $session, why: "has a resolve that ended \($unread | unique | join(", "))"}
 	      elif any($rows[]; .result == "malformed") then {run: $run, session: $session, why: "has a read that ended malformed"}
 	      elif any($rows[]; .command == "record show" and .result == "cut") then {run: $run, session: $session, why: "has a cut record show"}

@@ -663,6 +663,9 @@ fn thread_trial_counts_what_a_resolve_that_exits_1_returned() -> Result<()> {
 /// Resolves the trial cannot read as a read, each its session's UNKNOWN: their own suite.
 mod unreadable;
 
+/// A review session's reads of the input files the runner wrote for it: their own suite.
+mod inputs;
+
 /// A text answer of a thread's resolve reads the thread and no pointer, and the row's `thread`
 /// is the thread's key, as `ctx thread --json` names it and `settling.tsv` holds it, not the
 /// pointer the session asked with. A thread whose key `ctx thread` does not give leaves its

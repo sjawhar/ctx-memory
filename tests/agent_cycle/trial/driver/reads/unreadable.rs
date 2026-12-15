@@ -126,8 +126,8 @@ fn thread_trial_marks_a_session_unknown_for_a_resolve_it_cannot_read() -> Result
 
 /// A text read whose answer names none of the pointers it asked for read nothing the trial can
 /// see: such a resolve, and such a thread read, end `unnamed`, and their sessions are UNKNOWN,
-/// never sessions that read nothing. An answer that names some of its pointers is a read, and
-/// credits those it names.
+/// never sessions that read nothing. An answer that names every pointer it asked for is a read,
+/// and credits them.
 #[test]
 fn thread_trial_marks_a_session_unknown_for_a_text_read_that_names_nothing() -> Result<()> {
     let rig = Rig::new()?;
@@ -141,7 +141,7 @@ fn thread_trial_marks_a_session_unknown_for_a_text_read_that_names_nothing() -> 
         (
             "C",
             "ctx resolve echo:C0EXAMPLE01/reply echo:C0EXAMPLE01/old",
-            "echo:C0EXAMPLE01/reply Settled source",
+            "echo:C0EXAMPLE01/reply Settled source\necho:C0EXAMPLE01/old Old source",
         ),
     ] {
         std::fs::write(
