@@ -72,9 +72,6 @@ impl ServerChild {
         }
         Ok(())
     }
-    pub fn stop(&mut self) {
-        self.stop_after(Duration::from_secs(360));
-    }
     pub fn stop_after(&mut self, grace: Duration) {
         if let Err(error) = self.terminate() {
             eprintln!("cannot terminate test server: {error}");

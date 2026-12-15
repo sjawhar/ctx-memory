@@ -291,10 +291,6 @@ impl ServerChild {
         }
     }
 
-    pub fn stop(&mut self) {
-        self.stop_after(Duration::from_secs(360));
-    }
-
     pub fn stop_after(&mut self, grace: Duration) {
         if !self.started || self.helper.is_none() {
             return;
