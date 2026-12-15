@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, runner_lib, scratch, script_function};
+use crate::fixtures::{remove_scratch, runner, runner_lib, scratch, script_function};
 
 const FUNCTIONS: &[&str] = &[
     "assign_threads",
@@ -56,12 +56,17 @@ const FUNCTIONS: &[&str] = &[
     "worker_prompt",
     "write_session_result",
     "run_cross_steps",
+    "run_cross_chunk",
+    "report_note_acks",
+    "note_sessions_add",
+    "note_session",
+    "cross_chunk_failed",
+    "cross_chunk_name",
     "thread_session_fields",
     "run_thread_round",
     "run_threads",
     "cross_complete_line",
     "cross_prompt",
-    "record_writes",
     "cite_source_time",
     "cite_gate_candidates",
     "cite_gate_failures",
@@ -262,7 +267,7 @@ start_session() {
           ["review-result "+({reviewed:$review[0].records}|tojson)]) | join("\n"))')
       if [ -f "$TEST_ROOT/on-review-start" ]; then sh "$TEST_ROOT/on-review-start" "$session_dir" "$answer"; fi ;;
     esac
-    case "$session_dir" in *x | *xr | *g | *gr)
+    case "${session_dir##*/}" in *x | *xr | *x[1-9]* | *g | *gr)
       answer=$(printf '%s\n' "$answer" "$round_notes" | jq -cs '
         .[0] as $answer | .[1] as $notes | $answer
         | .text //= ("cross-thread-result "+({applied:[$notes[]|select(.record|IN($answer.written[]?))|{thread,record,pointer}+(if has("for") then {for} else {} end)],declined:[]}|tojson)+"\ncross-thread step complete")') ;;
@@ -333,10 +338,31 @@ impl Harness {
             .map(|name| script_function(name))
             .collect::<Result<Vec<_>>>()?
             .join("\n");
+        let threads = runner("lib/threads.sh")?;
+        let mut settings = Vec::new();
+        for name in [
+            "CROSS_RECORDS_PER_SESSION",
+            "MIN_CROSS_MINUTES",
+            "MAX_CROSS_CHUNKS",
+        ] {
+            let prefix = format!("{name}=");
+            let mut assignments = threads.lines().filter(|line| line.starts_with(&prefix));
+            let assignment = assignments
+                .next()
+                .with_context(|| format!("threads.sh has no top-level {name} assignment"))?;
+            ensure!(
+                assignments.next().is_none(),
+                "threads.sh has more than one top-level {name} assignment"
+            );
+            settings.push(assignment);
+        }
+        let settings = settings.join("\n");
         let mut command = Command::new("sh");
         command
             .args(["-eu", "-c"])
-            .arg(format!("{functions}\n{THREAD_PRELUDE}\n{body}\n"))
+            .arg(format!(
+                "{functions}\n{settings}\n{THREAD_PRELUDE}\n{body}\n"
+            ))
             .env("TEST_ROOT", &self.root)
             .env("RUNNER_LIB", runner_lib())
             .env("TEST_CTX_BIN", env!("CARGO_BIN_EXE_ctx"));

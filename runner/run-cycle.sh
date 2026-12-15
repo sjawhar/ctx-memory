@@ -147,11 +147,13 @@ esac
 # be, since a name holds no '.'. So no attempt meets an earlier one's transcript, capture, status,
 # end or termination marker, or result at its own sessions' names. Its sessions are run_name
 # (a cycle's), run_name-retry (its fresh session), run_name.r<R>w<K> (a thread worker),
-# run_name.r<R>v<K> (a review), run_name.r<R>x[r] (a cross-thread step), run_name.r<R>g (a cite gate) and
+# run_name.r<R>v<K> (a review), run_name.r<R>x[<K>][r] (a cross-thread session, K numbering the
+# chunks after the first), run_name.r<R>g (a cite gate) and
 # run_name.c<K>[r|a|b] (a maintenance pass's chunk, its fresh session and its two halves), the
-# names contract.jq's session_name takes. A run has at most 99 rounds and a round at most 999
-# review sessions (threads.sh's LAST_ROUND and MAX_ROUND_REVIEWS), so the longest,
-# "<name>.a99.r99v999", fits the 128 characters a session id may hold.
+# names contract.jq's session_name takes. A run has at most 99 rounds, a round at most 999 review
+# sessions and 99 cross-thread chunks (threads.sh's LAST_ROUND, MAX_ROUND_REVIEWS and
+# MAX_CROSS_CHUNKS), so the longest, "<name>.a99.r99v999", fits the 128 characters a session id
+# may hold, as "<name>.a99.r99x99r" does.
 task_attempt="${CLOUD_RUN_TASK_ATTEMPT:-0}"
 case "$task_attempt" in
 [0-9] | [1-9][0-9]) ;;
@@ -358,14 +360,15 @@ done
 # The runner's library: the files RUNNER_LIBRARY names, the shell functions this script sources
 # below (sessions.sh, the session lifecycle; ledger.sh, the disposition ledger and the marker;
 # context.sh, the bound on a pass's or a worker's context file; threads.sh, thread mode;
-# passes.sh, maintenance passes) and the jq programs they include, in the directory lib beside the
+# review.sh, the review phase; cross.sh, the cross phase and cite gate; passes.sh, maintenance
+# passes) and the jq programs they include, in the directory lib beside the
 # path this script was started by (runner/lib in a checkout, /usr/local/bin/lib in the image).
 # They run as root, write the disposition ledger and move the marker, so they are closed to the
 # session as the policy and the record tools are: the directory is named with no symbolic link,
 # followed or not, and neither a file it holds, the directory nor a directory above them may be
 # ctx-agent's or writable by group or others, so no one but root could have put a file or a link
 # there.
-RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh threads.sh review.sh"
+RUNNER_LIBRARY="contract.jq context.sh ledger.sh passes.sh sessions.sh threads.sh review.sh cross.sh"
 case "$0" in
 */*) runner_lib="${0%/*}" ;;
 *) runner_lib=. ;;
@@ -392,6 +395,8 @@ done
 . "$runner_lib/threads.sh"
 # shellcheck source=lib/review.sh
 . "$runner_lib/review.sh"
+# shellcheck source=lib/cross.sh
+. "$runner_lib/cross.sh"
 # shellcheck source=lib/passes.sh
 . "$runner_lib/passes.sh"
 

@@ -300,6 +300,7 @@ fn run_after_launch(
 . '{runner_lib}/sessions.sh'
 . '{runner_lib}/ledger.sh'
 . '{runner_lib}/threads.sh'
+. '{runner_lib}/cross.sh'
 {refuse}
 {validate_pending}
 {write_context}

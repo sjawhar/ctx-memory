@@ -5,6 +5,7 @@
 
 mod assignment;
 mod backlog;
+mod earlier_guard;
 mod lifecycle;
 mod replay;
 mod review;

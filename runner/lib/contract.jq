@@ -11,7 +11,8 @@
 # the execution's name, then `.a<N>` for a later attempt N from 1 to 99 (run-cycle.sh's run_name),
 # then nothing (a cycle's session, or the runner's own requests), `-retry` (its fresh session),
 # `.r<R>w<K>` (thread worker K of round R), `.r<R>v<K>` (review session K of round R),
-# `.r<R>x[r]` (cross-thread step and its fresh session), `.r<R>g[r]` (cite gate and its fresh
+# `.r<R>x[<K>][r]` (the cross-thread step's session for chunk K of the round's notes, no number
+# for the first, and its fresh session), `.r<R>g[r]` (cite gate and its fresh
 # session), or `.c<K>`, `.c<K>r`, `.c<K>a` and `.c<K>b`
 # (chunk K of a maintenance pass, its fresh session, and the two halves its records run again as
 # when its time limit stopped it). $execution must be an execution's name, letters, digits, `_`
@@ -19,7 +20,7 @@
 def session_name($execution):
 	type == "string"
 	and ($execution | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_-]*$"))
-	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|[xg]r?)|[.]c[1-9][0-9]*[rab]?)?$");
+	and test("^" + $execution + "([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|x([2-9]|[1-9][0-9]+)?r?|gr?)|[.]c[1-9][0-9]*[rab]?)?$");
 
 # The shape of the record path a disposition or a note names.
 def record_path: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md$");
@@ -75,6 +76,26 @@ def window_id: type == "string" and test("^[0-9A-Za-z-]{1,64}$");
 # What identifies a note: its origin thread, the record it changes, the pointer that proves the
 # change, and the assigned new pointer it completes, null for a note without one.
 def note_identity: [.thread, .record, .pointer, .for];
+
+# The input note with what the cross-thread step made of it by acknowledgement list $acks, as the
+# round's notes file and the last cross-thread session's `earlier` list give it: `ack` is
+# `applied`, `declined` with the decline's `reason`, or `none` for a note no session acknowledged.
+def note_ack($acks):
+	. as $note
+	| ([$acks[] | select(note_identity == ($note | note_identity))] | first) as $ack
+	| {thread, record, pointer} + (if has("for") then {for} else {} end) + {change}
+	+ (if $ack == null then {ack: "none"}
+		elif $ack.disposition == "record" then {ack: "applied"}
+		else {ack: "declined", reason: $ack.reason} end);
+
+# The sessions of list $sessions, entries {thread, record, pointer, for, session} in the order the
+# runner handed the notes on, that were handed the input note and are in list $started, the
+# sessions that started: a handed-on pointer's ledger line and a waiting thread's failure name the
+# last of them.
+def held_by($sessions; $started):
+	. as $note
+	| $sessions[] | select(note_identity == ($note | note_identity) and (.session | IN($started[])))
+	| .session;
 
 # The reasons a session gives for a message no record holds.
 def worker_reasons: ["nothing-new", "not-a-record", "already-recorded"];

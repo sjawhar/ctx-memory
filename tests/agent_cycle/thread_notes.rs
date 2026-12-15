@@ -3,6 +3,7 @@ use crate::fixtures::runner_lib;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
+mod cross_chunks;
 const KEY: &str = "echo:C0EXAMPLE01";
 const NEW: &str = "echo:C0EXAMPLE01/0";
 const PROOF: &str = "echo:C0EXAMPLE09/proof";
