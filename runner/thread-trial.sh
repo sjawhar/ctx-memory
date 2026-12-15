@@ -799,8 +799,10 @@ for run in A B C; do
         --format='COMMIT%x09%H%x09%(trailers:key=Session,valueonly,separator=%x2C)' --name-only "$before..$head" |
         awk -F '\t' -v run="$run" 'BEGIN {OFS="\t"} $1=="COMMIT" {commit=$2; session=$3; next} NF && $0!="" {print run,commit,session,$0}' >>"$scratch/commit-log.tsv"
     while IFS= read -r session <&3; do
+        # A round's session of this run: not another run's, and not the runner's own directory
+        # for one of its calls (reads.jq's read_session).
         jq -ne -L "$trial_lib" --arg execution "trial-$run" --arg session "$session" \
-            'include "contract"; $session | session_name($execution)' >/dev/null || continue
+            'include "reads"; $session | read_session($execution)' >/dev/null || continue
         session_dir="$scratch/runner-data/agent-sessions/$session"
         if grep -qxF -- "$session" "$scratch/archived-sessions"; then session_dir="$out/sessions/$session"; fi
         result="$scratch/runner-data/agent-sessions/$session.result.json"

@@ -6,6 +6,16 @@
 # jq has no hash function, so thread-trial.sh hashes the queries `queries` prints.
 include "contract";
 
+# The sessions whose reads the trial reports, of execution $execution in any task attempt: a
+# round's worker (`.r<R>w<N>`), review (`.r<R>v<N>`), cross-thread chunk (`.r<R>x…`) and cite gate
+# (`.r<R>g`, `.r<R>gr`). Of the names session_name takes, they are those that hold `.r`: an
+# execution's name holds no `.`, and no other suffix holds `.r`. The runner's own directory for
+# each call, `<execution>` or `<execution>.a<N>`, holds only its `.started` stamp (run-cycle.sh)
+# and is no session, though session_name takes its name; a thread trial's runs start no windows
+# session and no pass's chunk.
+def read_session($execution):
+  session_name($execution) and contains(".r");
+
 def pointer: type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
 def unquote:
   if (startswith("\"") and endswith("\"")) or (startswith("'") and endswith("'"))
