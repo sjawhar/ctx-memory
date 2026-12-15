@@ -808,52 +808,66 @@ fn the_with_runner_stage_copies_the_runners_policy_and_tools() -> Result<()> {
     Ok(())
 }
 
-/// The trial reads what each session read with `lib/reads.jq` and reports it with
-/// `lib/trial-reads.sh`, which both travel with `thread-trial.sh` from the trial context. The
-/// `with-runner` stage removes the image's library and copies the given runner's, which may hold
-/// neither, so it copies both again after them: without `reads.jq` `include "reads"` fails and
-/// without `trial-reads.sh` the trial cannot start, each after its paid runs or before them. The
-/// check reads the stage, and its control is the same check over the stage with each copy taken
-/// out.
+/// The trial reads its library (`contract.jq`, `sessions.sh`, `reads.jq`, `trial-reads.sh` and
+/// `trial-reviews.sh`) from `/usr/local/lib/ctx-trial`, which the `released-runner` stage copies
+/// from the trial context: without `reads.jq` `include "reads"` fails, and without
+/// `trial-reads.sh` or `trial-reviews.sh` the trial cannot start. The `with-runner` stage
+/// removes the image's runner library and copies the given runner's, which may hold none of
+/// them, so it must leave the trial's library alone. The check reads both stages; its controls
+/// are the same check with each copy taken out, and with a `with-runner` line that removes or
+/// replaces the trial's library.
 #[test]
-fn the_with_runner_stage_keeps_the_trials_read_library() -> Result<()> {
+fn the_with_runner_stage_keeps_the_trials_library() -> Result<()> {
+    const LIBRARY: [&str; 5] = [
+        "contract.jq",
+        "sessions.sh",
+        "reads.jq",
+        "trial-reads.sh",
+        "trial-reviews.sh",
+    ];
     let dockerfile = std::fs::read_to_string(repo().join("probes/replay/Dockerfile"))?;
-    let with_runner = dockerfile
-        .split("FROM released-runner AS with-runner")
-        .nth(1)
-        .and_then(|rest| rest.split("\nFROM ").next())
-        .context("no with-runner stage")?
-        .to_owned();
-    let keeps = |stage: &str, file: &str| {
-        let lines: Vec<&str> = stage.lines().collect();
-        let last = |found: &dyn Fn(&str) -> bool| lines.iter().rposition(|line| found(line));
-        let removed = last(&|line| line.contains("rm -rf /usr/local/bin/lib"));
-        let runner_library =
-            last(&|line| line.starts_with("COPY --from=runner ") && line.contains(" /lib/ "));
-        let copied = last(&|line| {
+    let (released, with_runner) = dockerfile
+        .split_once("FROM released-runner AS with-runner")
+        .context("no with-runner stage")?;
+    let with_runner = with_runner
+        .split("\nFROM ")
+        .next()
+        .context("no with-runner stage")?;
+    let copies = |stage: &str, file: &str| {
+        stage.lines().any(|line| {
             line.starts_with("COPY --from=trial --chown=0:0 --chmod=0644 ")
                 && line.contains(&format!(" /lib/{file} "))
-                && line.trim_end().ends_with(" /usr/local/bin/lib/")
-        });
-        match (copied, removed, runner_library) {
-            (Some(copied), Some(removed), Some(library)) => copied > removed && copied > library,
-            _ => false,
-        }
+                && line.trim_end().ends_with(" /usr/local/lib/ctx-trial/")
+        })
     };
-    for file in ["reads.jq", "trial-reads.sh"] {
+    let leaves = |stage: &str| {
+        !stage.lines().any(|line| {
+            line.contains("/usr/local/lib/ctx-trial") || line.contains(" /usr/local/lib ")
+        })
+    };
+    for file in LIBRARY {
         ensure!(
-            keeps(&with_runner, file),
-            "the with-runner stage does not copy the trial's lib/{file} after the runner's \
-             library: {with_runner}"
+            copies(released, file),
+            "the released-runner stage does not copy lib/{file} into the trial's library: {released}"
         );
-        let without: String = with_runner
-            .lines()
-            .filter(|line| !line.contains(&format!("/lib/{file} ")))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let without = released.replace(&format!(" /lib/{file} "), " ");
         ensure!(
-            !keeps(&without, file),
+            !copies(&without, file),
             "control: the check passes with the copy of {file} taken out"
+        );
+    }
+    ensure!(
+        leaves(with_runner),
+        "the with-runner stage touches the trial's library: {with_runner}"
+    );
+    for line in [
+        "RUN rm -rf /usr/local/lib/ctx-trial",
+        "RUN rm -rf /usr/local/lib /usr/local/bin/lib",
+        "COPY --from=runner --chown=0:0 /lib/ /usr/local/lib/ctx-trial/",
+    ] {
+        ensure!(
+            !leaves(&format!("{with_runner}\n{line}")),
+            "control: the check passes with {line:?} in the with-runner stage"
         );
     }
     Ok(())
