@@ -48,20 +48,24 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 # release-asset <owner/repo> <tag> <asset> <file> writes one asset of a GitHub release to <file>.
 # It goes through the REST API, which takes a token, where the release's download URL takes none:
-# with the build secret github_token every request counts against that token's limit, and not the
-# one GitHub keeps for anonymous callers, which every build on a CI runner's address shares. It
-# says which of the two it reads as. images/server/Dockerfile has the same script: change both.
+# with the build secret github_token (a file, /run/secrets/github_token, in each step that mounts
+# it) every request counts against that token's limit, and not the one GitHub keeps for anonymous
+# callers, which every build on a CI runner's address shares. curl reads the token's header on its
+# standard input, so the token is on no command line. The script says which of the two it reads
+# as. images/server/Dockerfile has the same script: change both.
 COPY --chmod=0755 <<'EOF' /usr/local/bin/release-asset
 #!/bin/sh
 set -eu
+token=
+if [ -s /run/secrets/github_token ]; then token="$(cat /run/secrets/github_token)"; fi
 api() {
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        curl -fsSL --retry 3 -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
+    if [ -n "$token" ]; then
+        printf 'Authorization: Bearer %s\n' "$token" | curl -fsSL --retry 3 -H @- "$@"
     else
         curl -fsSL --retry 3 "$@"
     fi
 }
-if [ -n "${GITHUB_TOKEN:-}" ]; then as="the build's token"; else as=anonymous; fi
+if [ -n "$token" ]; then as="the build's token"; else as=anonymous; fi
 echo "release-asset: $3 of release $2 of $1, as $as" >&2
 release="$(api "https://api.github.com/repos/$1/releases/tags/$2")"
 id="$(printf '%s' "$release" | jq -er --arg name "$3" '.assets[] | select(.name == $name) | .id')" ||
@@ -81,7 +85,7 @@ EOF
 # which can be one of those.
 # runner/omp.lock is read below and not installed, and runner/models.example.yml is not installed,
 # because the provider file is the deployment's own.
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN set -eu; \
+RUN --mount=type=secret,id=github_token set -eu; \
     case "$CTX_VERSION" in "" | *[!0-9A-Za-z.-]*) echo "CTX_VERSION must be a release version such as 0.2.9: '$CTX_VERSION'" >&2; exit 1 ;; esac; \
     for sum in "$CTX_SHA256" "$CTX_SHARE_SHA256"; do \
         case "$sum" in *[!0-9a-f]*) echo "CTX_SHA256 and CTX_SHARE_SHA256 must be lowercase hex: '$sum'" >&2; exit 1 ;; esac; \
@@ -113,7 +117,7 @@ RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN set -eu; \
 # lock in the share archive just unpacked, so the image and the runner cannot name two omp builds.
 # The archive holds one file, <dir>/bin/omp, so two components are stripped. Its digest is checked
 # before anything is extracted, because a release asset can be replaced.
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN set -eu; \
+RUN --mount=type=secret,id=github_token set -eu; \
     lock=/tmp/share/runner/omp.lock; \
     release="$(sed -n 's/^OMP_RELEASE=//p' "$lock")"; \
     sha256="$(sed -n 's/^OMP_SHA256_LINUX_X64=//p' "$lock")"; \
