@@ -105,14 +105,16 @@ print_block() {
 # runs with the ingest's settings, so its cross-thread and review cost per thread,
 # cross_cost_per_thread and review_cost_per_thread, are what the ingest's cross-thread step and
 # review phase would add to each thread; null until B has ended. review_isolation_failed names
-# the rounds whose review phase found its isolation check failing.
+# the rounds whose review phase found its isolation check failing. Each field the trial reads
+# after the runs is null in a summary printed before it was read, as when a signal stops the
+# trial: null means not read, never none.
 # reads_unknown lists, per run, the sessions whose reads are not known (a resolve this trial could
 # not read, a cut record show, a thread read whose key it could not map, events the reads program
 # could not read, or, for a worker, a review and a cross chunk, no resolve row at all): what they
 # read is not known, which is never the same as reading nothing.
 write_summary() {
     jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "${c_commits:-null}" \
-        --argjson writes "${second_run_writes:-[]}" --argjson isolation_failed "${isolation_failed:-[]}" \
+        --argjson writes "${second_run_writes:-null}" --argjson isolation_failed "${isolation_failed:-null}" \
         --argjson reads_unknown "${reads_unknown:-null}" \
         'def per_b_thread(f): $runs.B | if (.threads//0)>0 and f!=null then f/.threads else null end;
         {base:$base,runs:($runs+{W:$w}),
@@ -720,6 +722,12 @@ for run in A B C; do
         timed_archive
     done
     reviews_waiting >"$scratch/reviews-waiting-$run"
+    # The notes left waiting and the failures the runner counted, as the run ends.
+    if [ -f "$scratch/runner-data/agent-sessions/thread-state.json" ]; then
+        jq -c '{notes: (.notes // []), failed: (.failed // {})}' "$scratch/runner-data/agent-sessions/thread-state.json" >"$scratch/final-state-$run"
+    else
+        echo '{"notes":[],"failed":{}}' >"$scratch/final-state-$run"
+    fi
     ended="$(date +%s.%N)"
     head="$(git --git-dir="$scratch/tree.git" rev-parse main)"
     commits="$(git --git-dir="$scratch/tree.git" rev-list --count "$before..$head")"
@@ -1003,13 +1011,14 @@ done <"$scratch/diff-paths"
 mv "$scratch/record-diffs.txt" "$out/record-diffs.txt"
 print_block record-diffs.txt
 # This table is mechanical evidence for a reader, not a judgment of whether an update is correct.
-printf 'record\ttype\tstatus_base\tstatus_W\tchanged_W\tsettled_status_W\tcites_settling_W\tcontrol\tstatus_B\tchanged_B\tsettled_status_B\tcites_settling_B\treview_B\treview_verdicts_B\treview_waiting_B\tstatus_C\tchanged_C\ttreatment\n' >"$scratch/c3.tsv"
+printf 'record\ttype\tstatus_base\tstatus_W\tchanged_W\tsettled_status_W\tcites_settling_W\tcontrol\tstatus_B\tchanged_B\tsettled_status_B\tcites_settling_B\treview_B\treview_verdicts_B\treview_waiting_B\tunjudged_B\tsettling_note_left_B\tstatus_C\tchanged_C\ttreatment\n' >"$scratch/c3.tsv"
 if [ -n "$settling" ]; then
     cut -f1 "$scratch/map" | sort -u >"$scratch/c3-table-records"
 else
     : >"$scratch/map"
     : >"$scratch/c3-table-records"
 fi
+run_b_judging
 windows_left="$(printf '%s' "$w_summary" | jq -r '.windows_left // 0')"
 while IFS= read -r record || [ -n "$record" ]; do
     [ -n "$record" ] || continue
@@ -1028,13 +1037,15 @@ while IFS= read -r record || [ -n "$record" ]; do
     pointers="$(jq -Rnc --arg record "$record" '[inputs|split("\t")|select(.[0]==$record)|.[1]]' "$scratch/map")"
     review="$(awk -F '\t' -v record="$record" '$1=="B" && $4==record {if (n++) printf ";"; printf "%s:%s",$5,$6} END {if (!n) printf "-"}' "$out/reviews.tsv")"
     review_verdicts="$(awk -F '\t' -v record="$record" '$1=="B" && $4==record {if (n++) printf ";"; printf "%s:%s",$6,$7} END {if (!n) printf "-"}' "$out/review-verdicts.tsv")"
-    review_waiting=n
-    jq -e --arg record "$record" 'index($record) != null' "$scratch/reviews-waiting-B" >/dev/null && review_waiting=y
+    review_waiting="$(record_review_waiting "$record")"
+    judging="$(record_judging "$record" "$pointers")"
+    unjudged="${judging%%"$tab"*}" note_left="${judging#*"$tab"}"
     jq -nr --arg path "$record" --argjson base "$original" --argjson w "$after_w" \
         --argjson b "$after_b" --argjson c "$after_c" --argjson pointers "$pointers" \
         --arg w_run "$w_run" --argjson windows_left "$windows_left" --arg cw "$changed_w" \
         --arg cb "$changed_b" --arg cc "$changed_c" --arg review "$review" \
-        --arg review_verdicts "$review_verdicts" --arg review_waiting "$review_waiting" '
+        --arg review_verdicts "$review_verdicts" --arg review_waiting "$review_waiting" \
+        --arg unjudged "$unjudged" --arg note_left "$note_left" '
         def settled($type;$status):
             if $type=="commitment" then $status|IN("completed","closed","superseded")
             elif $type=="question" then $status|IN("answered","closed","superseded")
@@ -1057,12 +1068,12 @@ while IFS= read -r record || [ -n "$record" ]; do
            elif $windows_left>0 then "unknown"
            elif $w_settled=="y" or $w_cites=="y" then "broken" else "held" end) as $control
         | [$path,$type,$base_status,(if $w_run=="y" then $w_status else "-" end),$cw,$w_settled,$w_cites,$control,
-           $b_status,$cb,$b_settled,$b_cites,$review,$review_verdicts,$review_waiting,($c.frontmatter.status // ""),$cc,
+           $b_status,$cb,$b_settled,$b_cites,$review,$review_verdicts,$review_waiting,$unjudged,$note_left,($c.frontmatter.status // ""),$cc,
            (if $cb=="y" then "candidate" else "fail" end)] | @tsv' >>"$scratch/c3.tsv"
 done <"$scratch/c3-table-records"
 mv "$scratch/c3.tsv" "$out/c3.tsv"
 print_block c3.tsv
-awk -F '\t' 'NR>1 {n++; if ($8=="held") held++; if ($8=="broken") broken++; if ($8=="unknown" || $8=="not-run") unknown++; if ($18=="candidate") candidates++} END {print n+0,held+0,candidates+0,broken+0,unknown+0}' "$out/c3.tsv" >"$scratch/c3-counts"
+awk -F '\t' 'NR>1 {n++; if ($8=="held") held++; if ($8=="broken") broken++; if ($8=="unknown" || $8=="not-run") unknown++; if ($20=="candidate") candidates++} END {print n+0,held+0,candidates+0,broken+0,unknown+0}' "$out/c3.tsv" >"$scratch/c3-counts"
 read -r c3_total c3_held c3_candidates c3_broken c3_unknown <"$scratch/c3-counts"
 c3_unreachable=0
 if [ -f "$out/settling.tsv" ]; then
@@ -1122,7 +1133,7 @@ jq -sn --slurpfile summary "$out/summary.json" --slurpfile windows "$scratch/win
     | $summary[0].review_cost_per_thread as $review
     | {snapshot_at:$snapshot_at,per_day:$daily,backlog_pairs:$pairs,cost_per_thread:$cost,review_cost_per_thread:$review,
         cost_per_day:(if $cost==null or $cross==null or $review==null or $mean==null then null else ($cost+$cross+$review)*$mean end),
-        cost_complete:($r.A.complete // false),
+        cost_complete:(($r.A.complete // false) and ($r.B.complete // false) and ($r.B.reviews_waiting == 0)),
         throughput_threads_per_hour:$throughput,inflow_threads_per_hour:$inflow,drain_hours:(if $throughput==null or $inflow==null or $throughput<=$inflow then null else $pairs/($throughput-$inflow) end)}' >"$out/projection.json"
 print_block projection.json
 cleanup

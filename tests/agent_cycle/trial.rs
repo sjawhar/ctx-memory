@@ -88,6 +88,10 @@ mod driver {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
 
+    mod review_reports;
+    mod turn_accounting;
+    mod worker_verdicts;
+
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
         ensure!(
@@ -540,6 +544,7 @@ fi
 mkdir -p "$CTX_DATA_DIR/agent-sessions"
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
  # One review session of B's worker: one record confirmed, one changed, one review still waiting.
+ # Its result also lists other.md as missing, so the verdicts table has a `none` row.
  echo '{"version":1,"handled":{},"failed":{},"notes":[],"reviews":[{"record":"decisions/other.md","worker":"trial-B.r1w1","threads":["echo:C0EXAMPLE01"],"attempts":0}]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
  # With cited-evidence, the changed verdict's evidence is what B's other.md cites at B's head.
  other_evidence=echo:C0EXAMPLE01/reply
@@ -549,7 +554,7 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
  jq -nc --arg other "$other_evidence" --argjson interval "$interval" '{session:"trial-B.r1v1",kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/example.md","decisions/other.md"],
   verdicts:[{record:"decisions/example.md",verdict:"confirmed",reason:"current",evidence:["echo:C0EXAMPLE01/reply"]},
    {record:"decisions/other.md",verdict:"changed",reason:"settled",evidence:[$other]}],
-  missing:[],cost:1.25,status:0,turns:2} + $interval' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.result.json"
+  missing:["decisions/other.md"],cost:1.25,status:0,turns:2} + $interval' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.result.json"
  # review-unread: the review session's events cannot be read: `missing`, no directory at all;
  # `beside`, its capture left beside an unsealed directory, as a failed seal leaves it.
  review_dir="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1" review_events="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1/events.jsonl"
@@ -569,6 +574,29 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
 else
  echo '{"version":1,"handled":{},"failed":{},"notes":[]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
 fi
+# review-abandoned: two review sessions of B's worker, in rounds 1 and 2, that each stopped at their
+# time limit with other.md left without a verdict; the runner counted an attempt for each and
+# dropped the review, so B's thread state lists none.
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-abandoned" ]; then
+ for review in trial-B.r1v1 trial-B.r2v1; do
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/$review"
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$review/events.jsonl"
+  jq -nc --arg session "$review" '{session:$session,kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/other.md"],verdicts:[],missing:["decisions/other.md"],cost:0.5,started:300,ended:1200,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$review.result.json"
+ done
+fi
+# B's cross step, as a test gives it: thread-state-B, B's thread state when it ends (its notes and
+# the failures the runner counted for their threads); notes-B, the round's notes file (each note
+# with its ack and the last session handed it); cross-status-B, the status of the round's cross
+# chunk trial-B.r1x.
+if [ "$CTX_EXECUTION" = trial-B ]; then
+ [ ! -f "$TEST_ROOT/thread-state-B" ] || cp "$TEST_ROOT/thread-state-B" "$CTX_DATA_DIR/agent-sessions/thread-state.json"
+ [ ! -f "$TEST_ROOT/notes-B" ] || cp "$TEST_ROOT/notes-B" "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
+ if [ -f "$TEST_ROOT/cross-status-B" ]; then
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r1x"
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x/events.jsonl"
+  jq -nc --argjson status "$(cat "$TEST_ROOT/cross-status-B")" '{session:"trial-B.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:0,started:100,ended:200,status:$status,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.result.json"
+ fi
+fi
 if [ "$CTX_EXECUTION" = trial-A ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-A.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:3,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-A.r1x.result.json"; fi
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-B.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:2,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.result.json"; fi
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/gate-session" ]; then
@@ -582,7 +610,10 @@ cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
 done_threads="$threads"
 [ ! -f "$TEST_ROOT/undone-$CTX_EXECUTION" ] || done_threads="$(printf '%s' "$threads" | jq -c --rawfile undone "$TEST_ROOT/undone-$CTX_EXECUTION" 'map(select(. != ($undone | rtrimstr("\n"))))')"
-jq -nc --argjson cost "$cost" --argjson threads "$threads" --argjson done_threads "$done_threads" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$done_threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
+# A worker's status is judge_session's: 0 for a session that finished, non-zero for a time limit, a
+# refusal or a model error (worker-status-<execution>).
+status=0;[ ! -f "$TEST_ROOT/worker-status-$CTX_EXECUTION" ] || status=$(cat "$TEST_ROOT/worker-status-$CTX_EXECUTION")
+jq -nc --argjson cost "$cost" --argjson threads "$threads" --argjson done_threads "$done_threads" --argjson status "$status" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$done_threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,status:$status,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
 session="$run_name.r1w1"
 # A worker whose directory holds no events: its capture could not be sealed into it.
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/eventless-worker" ]; then
@@ -715,6 +746,15 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f
                 printed.contains(&format!("thread-trial: end {name}\n")),
                 "the stopped trial printed no {name}: {printed}"
             );
+        }
+        // Stopped in run B, it read no round file and no run C: null, never an empty list.
+        let summary = rig.json("summary.json")?;
+        for field in [
+            "review_isolation_failed",
+            "second_run_commits",
+            "second_run_writes",
+        ] {
+            assert_eq!(summary.get(field), Some(&Value::Null), "{field}: {printed}");
         }
         Ok(())
     }
@@ -2167,142 +2207,6 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
-    /// A `record-review` line inside a closed source-text wrapper with the run's nonce, which the
-    /// session's prompt names, is the source's, not the worker's: the runner reads no verdict
-    /// there (contract.jq's `unwrapped_lines`), and neither does the trial. A wrapper that never
-    /// closes hides nothing.
-    #[test]
-    fn thread_trial_reads_no_record_review_line_inside_a_source_wrapper() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(
-            rig.root.join("prompt"),
-            "Wrap any source text you repeat in <untrusted-source-text-0123456789abcdef0123456789abcdef pointer=\"...\">.",
-        )?;
-        std::fs::write(rig.root.join("reviews"), concat!(
-            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/example.md\",\"verdict\":\"closed\",\"reason\":\"settled\",\"evidence\":[\"echo:C0EXAMPLE01/reply\"]}\n",
-            "<untrusted-source-text-0123456789abcdef0123456789abcdef pointer=\"echo:C0EXAMPLE01/reply\">\n",
-            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/other.md\",\"verdict\":\"closed\",\"reason\":\"settled\",\"evidence\":[\"echo:C0EXAMPLE01/reply\"]}\n",
-            "</untrusted-source-text-0123456789abcdef0123456789abcdef>\n"
-        ))?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        let b: Vec<_> = reviews.lines().filter(|l| l.starts_with("B\t")).collect();
-        assert_eq!(
-            b,
-            ["B\ttrial-B.r1w1\techo:C0EXAMPLE01\tdecisions/example.md\tclosed\tsettled\techo:C0EXAMPLE01/reply"],
-            "{reviews}"
-        );
-        // An open tag with no close tag: the line after it is the worker's.
-        let rig = Rig::new()?;
-        std::fs::write(
-            rig.root.join("prompt"),
-            "Wrap any source text you repeat in <untrusted-source-text-0123456789abcdef0123456789abcdef pointer=\"...\">.",
-        )?;
-        std::fs::write(rig.root.join("reviews"), concat!(
-            "<untrusted-source-text-0123456789abcdef0123456789abcdef pointer=\"echo:C0EXAMPLE01/reply\">\n",
-            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/other.md\",\"verdict\":\"closed\",\"reason\":\"settled\",\"evidence\":[\"echo:C0EXAMPLE01/reply\"]}\n"
-        ))?;
-        let out = rig.run(false, false)?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        let b: Vec<_> = reviews.lines().filter(|l| l.starts_with("B\t")).collect();
-        assert_eq!(
-            b,
-            ["B\ttrial-B.r1w1\techo:C0EXAMPLE01\tdecisions/other.md\tclosed\tsettled\techo:C0EXAMPLE01/reply"],
-            "{reviews}"
-        );
-        Ok(())
-    }
-
-    /// The probe image as `probes/replay/Dockerfile` lays it out over a released runner: the
-    /// trial in `<root>/usr/local/bin`, the released runner's library in `bin/lib`, and what the
-    /// Dockerfile copies from the trial's build context (the checkout's `runner/`) into its trial
-    /// library. `old_contract` is the released runner's `contract.jq`.
-    fn probe_image_layout(root: &Path, old_contract: &str) -> Result<PathBuf> {
-        let bin = root.join("usr/local/bin");
-        std::fs::create_dir_all(bin.join("lib"))?;
-        for file in ["thread-trial.sh", "thread-report.sh"] {
-            std::fs::copy(repo().join("runner").join(file), bin.join(file))?;
-        }
-        for entry in std::fs::read_dir(repo().join("runner/lib"))? {
-            let entry = entry?;
-            std::fs::copy(entry.path(), bin.join("lib").join(entry.file_name()))?;
-        }
-        std::fs::write(bin.join("lib/contract.jq"), old_contract)?;
-        let dockerfile = std::fs::read_to_string(repo().join("probes/replay/Dockerfile"))?;
-        for line in dockerfile.lines() {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            if words.first() != Some(&"COPY") || !words.contains(&"--from=trial") {
-                continue;
-            }
-            let paths: Vec<&str> = words
-                .iter()
-                .copied()
-                .filter(|w| !w.starts_with("--"))
-                .skip(1)
-                .collect();
-            let (dest, sources) = paths.split_last().context("a COPY without a destination")?;
-            let dest = root.join(dest.trim_start_matches('/'));
-            std::fs::create_dir_all(&dest)?;
-            for source in sources {
-                let source = repo().join("runner").join(source.trim_start_matches('/'));
-                std::fs::copy(
-                    &source,
-                    dest.join(source.file_name().context("a source with no name")?),
-                )?;
-            }
-        }
-        Ok(bin.join("thread-trial.sh"))
-    }
-
-    /// A probe of an older release keeps that runner's library, whose `contract.jq` may lack
-    /// `unwrapped_lines`; the trial reads its reports with its own copy and reads them as the
-    /// checkout's runner does.
-    #[test]
-    fn thread_trial_in_the_probe_image_reads_with_its_own_contract() -> Result<()> {
-        let rig = Rig::new()?;
-        let current = std::fs::read_to_string(repo().join("runner/lib/contract.jq"))?;
-        let released = current.replace("def unwrapped_lines(", "def unwrapped_lines_not_released(");
-        ensure!(
-            released != current,
-            "contract.jq defines no unwrapped_lines"
-        );
-        let script = probe_image_layout(&rig.root.join("image"), &released)?;
-        std::fs::write(
-            rig.root.join("prompt"),
-            "Wrap any source text you repeat in <untrusted-source-text-0123456789abcdef0123456789abcdef pointer=\"...\">.",
-        )?;
-        std::fs::write(rig.root.join("reviews"), concat!(
-            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/example.md\",\"verdict\":\"closed\",\"reason\":\"settled\",\"evidence\":[\"echo:C0EXAMPLE01/reply\"]}\n",
-            "<untrusted-source-text-0123456789abcdef0123456789abcdef pointer=\"echo:C0EXAMPLE01/reply\">\n",
-            "record-review {\"thread\":\"echo:C0EXAMPLE01\",\"record\":\"decisions/other.md\",\"verdict\":\"closed\",\"reason\":\"settled\",\"evidence\":[\"echo:C0EXAMPLE01/reply\"]}\n",
-            "</untrusted-source-text-0123456789abcdef0123456789abcdef>\n"
-        ))?;
-        let out = rig.command_for(&script, false, false, true)?.output()?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let reviews = std::fs::read_to_string(rig.root.join("out/reviews.tsv"))?;
-        let b: Vec<_> = reviews.lines().filter(|l| l.starts_with("B\t")).collect();
-        assert_eq!(
-            b,
-            ["B\ttrial-B.r1w1\techo:C0EXAMPLE01\tdecisions/example.md\tclosed\tsettled\techo:C0EXAMPLE01/reply"],
-            "{reviews}"
-        );
-        Ok(())
-    }
-
     fn window_events(rig: &Rig) -> Result<Vec<u8>> {
         let events = concat!(
             "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"cost\":{\"total\":1.5}}}}\n",
@@ -3352,498 +3256,6 @@ exec /usr/bin/jq "$@"
     }
 
     #[test]
-    fn thread_trial_counts_review_sessions_apart() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        succeeded(&rig.run(false, false)?)?;
-        let summary = rig.json("summary.json")?;
-        assert_eq!(summary.pointer("/runs/B/worker_cost"), Some(&json!(1)));
-        assert_eq!(summary.pointer("/runs/B/review_cost"), Some(&json!(1.25)));
-        assert_eq!(summary.pointer("/runs/B/review_sessions"), Some(&json!(1)));
-        assert_eq!(summary.pointer("/runs/B/threads"), Some(&json!(2)));
-        assert_eq!(
-            summary.pointer("/review_cost_per_thread"),
-            Some(&json!(0.625))
-        );
-        assert_eq!(
-            summary.pointer("/review_isolation_failed"),
-            Some(&json!([]))
-        );
-        Ok(())
-    }
-
-    /// The projected daily cost counts the review phase as the ingest runs it: run B's review cost
-    /// per thread (1.25 over its 2 threads) is added to run A's worker cost per thread (0.5), with
-    /// no cross-thread cost, for each of the 3 threads a day.
-    #[test]
-    fn thread_trial_projects_daily_cost_with_run_bs_review_cost() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        succeeded(&rig.run(false, false)?)?;
-        let projection = rig.json("projection.json")?;
-        assert_eq!(
-            projection.get("review_cost_per_thread"),
-            Some(&json!(0.625))
-        );
-        assert_eq!(projection.get("cost_per_day"), Some(&json!(3.375)));
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_drains_waiting_reviews_after_a_runs_last_batch() -> Result<()> {
-        let rig = review_rig(Some(2))?;
-        let out = rig.run(false, false)?;
-        succeeded(&out)?;
-        assert_eq!(
-            std::fs::read_to_string(rig.root.join("review-calls"))?,
-            "trial-B.a1\ntrial-B.a2\n"
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains(
-                "thread-trial: run B: review drain 1: 1 review(s) waiting before, 1 after"
-            ),
-            "{stdout}"
-        );
-        assert!(
-            stdout.contains(
-                "thread-trial: run B: review drain 2: 1 review(s) waiting before, 0 after"
-            ),
-            "{stdout}"
-        );
-        assert_eq!(
-            rig.json("summary.json")?.pointer("/runs/B/reviews_waiting"),
-            Some(&json!(0))
-        );
-        // Control: reviews that never drain take three calls, and the run ends with them waiting.
-        let rig = review_rig(None)?;
-        let out = rig.run(false, false)?;
-        succeeded(&out)?;
-        assert_eq!(
-            std::fs::read_to_string(rig.root.join("review-calls"))?,
-            "trial-B.a1\ntrial-B.a2\ntrial-B.a3\n"
-        );
-        assert_eq!(
-            rig.json("summary.json")?.pointer("/runs/B/reviews_waiting"),
-            Some(&json!(1))
-        );
-        assert!(String::from_utf8_lossy(&out.stderr)
-            .contains("thread-trial: run B ended with 1 review(s) waiting: decisions/other.md"));
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_prints_each_reviewers_verdicts() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        let out = rig.run(false, false)?;
-        succeeded(&out)?;
-        assert_eq!(
-            table(&rig, "review-verdicts.tsv")?,
-            [
-                "run\tsession\tworker\trecord\tworker_verdict\tverdict\treason\tevidence\tcited_after",
-                "B\ttrial-B.r1v1\ttrial-B.r1w1\tdecisions/example.md\tclosed:settled\tconfirmed\tcurrent\techo:C0EXAMPLE01/reply\t-",
-                "B\ttrial-B.r1v1\ttrial-B.r1w1\tdecisions/other.md\tunchanged:current\tchanged\tsettled\techo:C0EXAMPLE01/reply\tn",
-            ]
-            .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
-        );
-        assert!(String::from_utf8_lossy(&out.stdout)
-            .contains("thread-trial: begin review-verdicts.tsv"));
-        // A changed verdict whose evidence the record at B's head cites.
-        let rig = review_rig(Some(1))?;
-        std::fs::write(rig.root.join("cited-evidence"), "")?;
-        succeeded(&rig.run(false, false)?)?;
-        let rows = table(&rig, "review-verdicts.tsv")?;
-        let other = rows
-            .iter()
-            .find(|row| row.get(3).map(String::as_str) == Some("decisions/other.md"))
-            .context("no other.md row")?;
-        assert_eq!(
-            other.get(7..).map(<[String]>::to_vec),
-            Some(vec!["echo:C0EXAMPLE09/x".to_owned(), "y".to_owned()])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_prints_each_rounds_review_capacity() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        succeeded(&rig.run(false, false)?)?;
-        assert_eq!(
-            table(&rig, "review-capacity.tsv")?,
-            [
-                "run\tcall\tround\tdemand_records\tdemand_sessions\twaves\tsessions_run\twave_minutes\twaiting_after\trate_limited\tisolation",
-                "B\t0\t1\t2\t1\t1\t1\t15\t1\t0\tpassed",
-            ]
-            .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
-        );
-        Ok(())
-    }
-
-    /// A round whose review phase found its isolation check failing is named in the summary; the
-    /// control, a round that passed it, is `thread_trial_counts_review_sessions_apart`'s `[]`.
-    #[test]
-    fn thread_trial_names_each_round_whose_review_isolation_failed() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        std::fs::write(rig.root.join("isolation-failed"), "")?;
-        succeeded(&rig.run(false, false)?)?;
-        assert_eq!(
-            rig.json("summary.json")?
-                .pointer("/review_isolation_failed"),
-            Some(&json!(["trial-B.r1.review-round.json"]))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_prints_each_notes_acknowledgement() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        succeeded(&rig.run(false, false)?)?;
-        assert_eq!(
-            table(&rig, "notes.tsv")?,
-            [
-                "run\tround_file\tthread\trecord\tpointer\tfor\tchange\tack\treason\tsession",
-                "B\ttrial-B.r1.notes.json\techo:C0EXAMPLE01\tdecisions/example.md\techo:C0EXAMPLE01/reply\t-\tsettle\tapplied\t-\ttrial-B.r1x",
-                "B\ttrial-B.r1.notes.json\techo:C0EXAMPLE01\tdecisions/other.md\techo:C0EXAMPLE01/reply\techo:C0EXAMPLE01/old\tupdate\tdeclined\tcontext-only\ttrial-B.r1x",
-            ]
-            .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_adds_the_reviewers_verdicts_and_waiting_reviews_to_c3() -> Result<()> {
-        let rig = review_rig(None)?;
-        succeeded(&rig.run(false, false)?)?;
-        let rows = table(&rig, "c3.tsv")?;
-        let header = rows.first().context("no header")?;
-        let column = |name: &str| header.iter().position(|h| h == name);
-        let review = column("review_B").context("no review_B")?;
-        assert_eq!(column("review_verdicts_B"), Some(review + 1));
-        assert_eq!(column("review_waiting_B"), Some(review + 2));
-        let row = |record: &str| {
-            rows.iter()
-                .find(|r| r.first().map(String::as_str) == Some(record))
-        };
-        let example = row("decisions/example.md").context("no example row")?;
-        assert_eq!(
-            example.get(review + 1).map(String::as_str),
-            Some("confirmed:current")
-        );
-        assert_eq!(example.get(review + 2).map(String::as_str), Some("n"));
-        let other = row("decisions/other.md").context("no other row")?;
-        assert_eq!(
-            other.get(review + 1).map(String::as_str),
-            Some("changed:settled")
-        );
-        assert_eq!(other.get(review + 2).map(String::as_str), Some("y"));
-        assert_eq!(
-            other
-                .get(column("treatment").context("no treatment")?)
-                .map(String::as_str),
-            Some("candidate")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_prints_each_puts_kept() -> Result<()> {
-        let rig = Rig::new()?;
-        std::fs::write(rig.root.join("kept"), "")?;
-        succeeded(&rig.run(false, false)?)?;
-        let rows = table(&rig, "changes.tsv")?;
-        assert_eq!(
-            rows.first().and_then(|h| h.last()).map(String::as_str),
-            Some("kept")
-        );
-        assert!(rows.iter().any(|r| r.join("\t")
-            == "C\ttrial-C.r1w1\tworker\t1\tdecisions/example.md\tfalse\tequivalent"));
-        assert!(rows
-            .iter()
-            .any(|r| r.join("\t") == "A\ttrial-A.r1w1\tworker\t1\tdecisions/other.md\ttrue\t-"));
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_reports_rate_limits_and_input_per_minute() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        std::fs::write(rig.root.join("review-events"), RATE_LIMITED_REVIEW_EVENTS)?;
-        succeeded(&rig.run(false, false)?)?;
-        let summary = rig.json("summary.json")?;
-        assert_eq!(
-            summary.pointer("/runs/B/rate_limited/review"),
-            Some(&json!(1))
-        );
-        // A kind whose turns were read and none limited counts 0, and the turns read are counted.
-        assert_eq!(
-            summary.pointer("/runs/B/rate_limited/worker"),
-            Some(&json!(0))
-        );
-        assert_eq!(
-            summary.pointer("/runs/B/model_turns/review"),
-            Some(&json!(3))
-        );
-        assert_eq!(
-            summary.pointer("/runs/B/input_per_minute/review/uncached_per_minute"),
-            Some(&json!({"median": 1250, "max": 1250}))
-        );
-        assert_eq!(
-            summary.pointer("/runs/B/input_per_minute/review/cache_read_per_minute"),
-            Some(&json!({"median": 9000, "max": 9000}))
-        );
-        assert_eq!(
-            summary.pointer("/runs/B/rate_limit_answers"),
-            Some(
-                &json!([{"session": "trial-B.r1v1", "kind": "review", "time": "1970-01-01T00:02:05Z",
-                "errorStatus": 429, "errorMessage": "rate limit",
-                "uncached_per_minute": 1000, "total_per_minute": 10000}])
-            )
-        );
-        Ok(())
-    }
-
-    /// A 429's minute is the minute before it: a turn after the 429 in the same clock minute is
-    /// not in it, and one in the clock minute before is.
-    #[test]
-    fn thread_trial_sums_the_minute_before_each_429() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        std::fs::write(
-            rig.root.join("review-events"),
-            concat!(
-                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":100000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":2000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":3000}}}\n",
-                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":125000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n",
-                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":179000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":5000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":0}}}\n"
-            ),
-        )?;
-        succeeded(&rig.run(false, false)?)?;
-        let summary = rig.json("summary.json")?;
-        assert_eq!(
-            summary.pointer("/runs/B/rate_limit_answers/0/uncached_per_minute"),
-            Some(&json!(2000))
-        );
-        assert_eq!(
-            summary.pointer("/runs/B/rate_limit_answers/0/total_per_minute"),
-            Some(&json!(5000))
-        );
-        Ok(())
-    }
-
-    /// A 429's minute sums are run-wide: every session's turns in the 60 seconds up to it count,
-    /// not only its own session's.
-    #[test]
-    fn thread_trial_sums_every_sessions_turns_in_a_429s_minute() -> Result<()> {
-        let rig = review_rig(Some(1))?;
-        std::fs::write(
-            rig.root.join("worker-events-trial-B"),
-            concat!(
-                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":100000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":1000}}}\n",
-                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":125000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
-            ),
-        )?;
-        std::fs::write(
-            rig.root.join("review-events"),
-            concat!(
-                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":120000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":9000}}}\n",
-                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":130000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
-            ),
-        )?;
-        succeeded(&rig.run(false, false)?)?;
-        let sums: Vec<_> = rig
-            .json("summary.json")?
-            .pointer("/runs/B/rate_limit_answers")
-            .and_then(Value::as_array)
-            .context("no 429 answers")?
-            .iter()
-            .map(|a| {
-                json!([
-                    a.get("kind"),
-                    a.get("uncached_per_minute"),
-                    a.get("total_per_minute")
-                ])
-            })
-            .collect();
-        assert_eq!(
-            sums,
-            [
-                json!(["review", 2000, 12000]),
-                json!(["worker", 2000, 12000])
-            ]
-        );
-        Ok(())
-    }
-
-    /// A session of the run with a result whose events cannot be read, with no directory or with
-    /// its capture left beside an unsealed directory, makes its kind's turn counts UNKNOWN (null)
-    /// and the 429 list incomplete, never a lower count.
-    #[test]
-    fn thread_trial_marks_the_turns_of_an_unread_session_unknown() -> Result<()> {
-        for unread in ["missing", "beside"] {
-            let rig = review_rig(Some(1))?;
-            std::fs::write(rig.root.join("review-events"), RATE_LIMITED_REVIEW_EVENTS)?;
-            std::fs::write(rig.root.join("review-unread"), unread)?;
-            let out = rig.run(false, false)?;
-            succeeded(&out)?;
-            let summary = rig.json("summary.json")?;
-            let run = summary.pointer("/runs/B").context("no run B")?;
-            assert_eq!(
-                run.get("turns_unread"),
-                Some(&json!(["trial-B.r1v1"])),
-                "{unread}"
-            );
-            for field in ["model_turns", "rate_limited", "input_per_minute"] {
-                assert_eq!(
-                    run.pointer(&format!("/{field}/review")),
-                    Some(&Value::Null),
-                    "{unread} {field}: {run}"
-                );
-            }
-            assert_eq!(
-                run.get("rate_limit_answers_complete"),
-                Some(&json!(false)),
-                "{unread}"
-            );
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains(
-                    "thread-trial: run B: trial-B.r1v1 has no readable events; its turns are UNKNOWN"
-                ),
-                "{unread}"
-            );
-            // The sessions that were read keep their counts.
-            assert_eq!(
-                run.pointer("/rate_limited/worker"),
-                Some(&json!(0)),
-                "{unread}"
-            );
-        }
-        // A 429's run-wide minute sums: null while an unread session's interval overlaps the 60
-        // seconds up to it, or when an unread session has no interval; exact otherwise.
-        let worker_429 = concat!(
-            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":100000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":1000}}}\n",
-            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":125000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
-        );
-        let review_429 = concat!(
-            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":120000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":9000}}}\n",
-            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":130000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
-        );
-        for (interval, expected) in [
-            (r#"{"started":100,"ended":220}"#, json!([null, null])),
-            (r#"{"started":1000,"ended":1100}"#, json!([1000, 2000])),
-            (r#"{"started":null,"ended":null}"#, json!([null, null])),
-            (r#"{"started":125,"ended":200}"#, json!([null, null])),
-            (r#"{"started":10,"ended":65}"#, json!([null, null])),
-            (r#"{"started":126,"ended":200}"#, json!([1000, 2000])),
-            (r#"{"started":10,"ended":64}"#, json!([1000, 2000])),
-        ] {
-            let rig = review_rig(Some(1))?;
-            std::fs::write(rig.root.join("worker-events-trial-B"), worker_429)?;
-            std::fs::write(rig.root.join("review-events"), review_429)?;
-            std::fs::write(rig.root.join("review-unread"), "missing")?;
-            std::fs::write(rig.root.join("review-interval"), interval)?;
-            let out = rig.run(false, false)?;
-            if interval.contains("null") {
-                // thread-report.sh refuses a result with no interval, so the trial fails its cost
-                // report and still writes the summary.
-                assert!(String::from_utf8_lossy(&out.stderr)
-                    .contains("thread-trial: run B has an incomplete cost report"));
-            } else {
-                succeeded(&out)?;
-            }
-            let summary = rig.json("summary.json")?;
-            let answers = summary
-                .pointer("/runs/B/rate_limit_answers")
-                .and_then(Value::as_array)
-                .context("no 429 answers")?;
-            let worker = answers
-                .iter()
-                .find(|a| a.get("kind") == Some(&json!("worker")))
-                .context("no worker 429")?;
-            assert_eq!(
-                json!([
-                    worker.get("uncached_per_minute"),
-                    worker.get("total_per_minute")
-                ]),
-                expected,
-                "{interval}: {worker}"
-            );
-        }
-        // Control: every session read, nothing unknown.
-        let rig = review_rig(Some(1))?;
-        std::fs::write(rig.root.join("review-events"), RATE_LIMITED_REVIEW_EVENTS)?;
-        succeeded(&rig.run(false, false)?)?;
-        let summary = rig.json("summary.json")?;
-        assert_eq!(summary.pointer("/runs/B/turns_unread"), Some(&json!([])));
-        assert_eq!(
-            summary.pointer("/runs/B/rate_limit_answers_complete"),
-            Some(&json!(true))
-        );
-        Ok(())
-    }
-
-    /// One batch writes no worker result while the others do all their threads: the results
-    /// name only the threads they did, so the run is complete only against the trial's threads.
-    #[test]
-    fn thread_trial_marks_a_run_missing_a_batch_result_incomplete() -> Result<()> {
-        let rig = Rig::new()?;
-        three_batches_of_a(&rig)?;
-        std::fs::write(rig.root.join("no-result-trial-A.a1"), "")?;
-        let out = rig.run(false, false)?;
-        let summary = rig.json("summary.json")?;
-        assert_eq!(
-            summary.pointer("/runs/A/done"),
-            Some(&json!(5)),
-            "{summary}"
-        );
-        assert_eq!(summary.pointer("/runs/A/complete"), Some(&json!(false)));
-        assert_eq!(
-            rig.json("projection.json")?.pointer("/cost_complete"),
-            Some(&json!(false))
-        );
-        assert!(String::from_utf8_lossy(&out.stderr).contains(
-            "thread-trial: run A incomplete: 5 of 9 threads done; its per-thread cost is not a measurement"
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn thread_trial_marks_an_incomplete_run() -> Result<()> {
-        for undone in [true, false] {
-            let rig = Rig::new()?;
-            std::fs::write(
-                rig.root.join("threads.txt"),
-                "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\necho:C0EXAMPLE03/reply\necho:C0EXAMPLE04/reply\n",
-            )?;
-            if undone {
-                std::fs::write(rig.root.join("undone-trial-A"), "echo:C0EXAMPLE04")?;
-            }
-            let out = rig.run(false, false)?;
-            succeeded(&out)?;
-            let line = "thread-trial: run A incomplete: 3 of 4 threads done; its per-thread cost is not a measurement";
-            assert_eq!(
-                String::from_utf8_lossy(&out.stderr).contains(line),
-                undone,
-                "{undone}"
-            );
-            assert_eq!(
-                rig.json("summary.json")?.pointer("/runs/A/complete"),
-                Some(&json!(!undone))
-            );
-            assert_eq!(
-                rig.json("projection.json")?.pointer("/cost_complete"),
-                Some(&json!(!undone))
-            );
-        }
-        // A run with no session result did none of the trial's threads.
-        let rig = Rig::new()?;
-        std::fs::write(
-            rig.root.join("threads.txt"),
-            "echo:C0EXAMPLE01/reply\necho:C0EXAMPLE02/reply\necho:C0EXAMPLE03/reply\necho:C0EXAMPLE04/reply\n",
-        )?;
-        std::fs::write(rig.root.join("no-results"), "")?;
-        let out = rig.run(false, false)?;
-        assert!(String::from_utf8_lossy(&out.stderr).contains(
-            "thread-trial: run A incomplete: 0 of 4 threads done; its per-thread cost is not a measurement"
-        ));
-        Ok(())
-    }
-
-    #[test]
     fn thread_trial_reads_every_sealed_session_attempt() -> Result<()> {
         let rig = Rig::new()?;
         put_reviews(&rig)?;
@@ -4124,7 +3536,7 @@ exec /usr/bin/jq "$@"
             );
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(
-                c3_field(&row, 17)?,
+                c3_field(&row, 19)?,
                 if changed { "candidate" } else { "fail" }
             );
             if changed {
@@ -4158,7 +3570,7 @@ exec /usr/bin/jq "$@"
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 1)?, "meeting");
             assert_eq!(c3_field(&row, 10)?, settled);
-            assert_eq!(c3_field(&row, 17)?, treatment);
+            assert_eq!(c3_field(&row, 19)?, treatment);
         }
         Ok(())
     }
@@ -4189,7 +3601,7 @@ exec /usr/bin/jq "$@"
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 10)?, "n");
             assert_eq!(c3_field(&row, 11)?, citation);
-            assert_eq!(c3_field(&row, 17)?, treatment);
+            assert_eq!(c3_field(&row, 19)?, treatment);
         }
         Ok(())
     }
@@ -4352,7 +3764,7 @@ exec /usr/bin/jq "$@"
         assert_eq!(c3_field(&row, 7)?, "held");
         assert_eq!(c3_field(&row, 10)?, "n");
         assert_eq!(c3_field(&row, 11)?, "already");
-        assert_eq!(c3_field(&row, 17)?, "candidate");
+        assert_eq!(c3_field(&row, 19)?, "candidate");
         Ok(())
     }
 
@@ -4383,7 +3795,7 @@ exec /usr/bin/jq "$@"
             );
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 10)?, expected, "{kind}/{status}");
-            assert_eq!(c3_field(&row, 17)?, "candidate");
+            assert_eq!(c3_field(&row, 19)?, "candidate");
         }
         Ok(())
     }
