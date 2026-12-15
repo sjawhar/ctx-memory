@@ -24,6 +24,7 @@ const FUNCTIONS: &[&str] = &[
     "review_prompt",
     "review_minutes_left",
     "review_count_attempts",
+    "requeue_unjudged_reviews",
     "review_result",
     "review_phase",
     "seal_session",

@@ -154,8 +154,8 @@ the last paragraph of that step instead."
 	gate_count="$(printf '%s' "$gate_failed" | jq length)"
 	# A gate that does not start for lack of time, or stops before it finishes, judged none of its
 	# items: each stays unacknowledged. Each note keeps its window for a later round or run and, as
-	# one in cross_uncounted, counts no failure; a review item has no window and is only reported
-	# unacknowledged.
+	# one in cross_uncounted, counts no failure; a review item has no window, and its record goes
+	# back among the waiting reviews (requeue_unjudged_reviews, after the round's report).
 	if [ "$gate_minutes" -le 0 ]; then
 		echo "run-cycle: round $round: cite gate did not start: no time left; $gate_count note(s) stay unacknowledged" >&2
 		return 0
@@ -224,18 +224,20 @@ sweep_findings() {
 		echo "no finding the runner could read"
 }
 
-# The round's cross-thread step and cite gate, then each note's acknowledgement (report_note_acks),
-# then the lock of each session they started, a fresh retry's first session too, whether the step
-# finished or not and whether the report could be written. cross_stage says which step was running
-# when it ended: `gate` once the cite gate started (after a cross step that finished, or when no
-# cross session was needed), `report` when the step and the gate finished and the round's note
-# acknowledgements could not be written, else `cross`.
+# The round's cross-thread step and cite gate, then each note's acknowledgement (report_note_acks)
+# and the return to the waiting reviews of each review item no gate judged
+# (requeue_unjudged_reviews), then the lock of each session they started, a fresh retry's first
+# session too, whether the step finished or not and whether the report could be written.
+# cross_stage says which step was running when it ended: `gate` once the cite gate started (after
+# a cross step that finished, or when no cross session was needed), `report` when the step and
+# the gate finished and the round's note acknowledgements could not be written, else `cross`.
 run_cross_thread() {
 	cross_steps_status=0
 	cross_chunk_count=0
 	run_cross_steps || cross_steps_status=$?
 	cross_report_status=0
 	report_note_acks || cross_report_status=$?
+	requeue_unjudged_reviews "${acknowledged_notes:-[]}" || :
 	cross_lock_chunk=1
 	set -- g
 	while [ "$cross_lock_chunk" -le "$cross_chunk_count" ]; do

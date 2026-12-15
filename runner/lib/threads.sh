@@ -357,6 +357,9 @@ run_thread_round() {
 	fi
 	round_completed=0
 	round_gate_items='[]'
+	# Read by review.sh, which records each gate item's review here (requeue_unjudged_reviews).
+	# shellcheck disable=SC2034
+	round_gate_reviews='[]'
 	while IFS= read -r worker_dir; do
 		[ -n "$worker_dir" ] || continue
 		worker_verdict="$(judge_session "$worker_dir" "")"
@@ -386,12 +389,18 @@ run_thread_round() {
 $round_session_dirs
 EOF
 	lock_round_workers || return 1
-	review_phase || return 1
+	if ! review_phase; then
+		# A termination can stop the review phase between its waves; no gate judges the items of
+		# the earlier waves' reviews, which already left the waiting reviews.
+		[ -z "${run_terminated-}" ] || requeue_unjudged_reviews '[]' || :
+		return 1
+	fi
 	round_notes="$(printf '%s\n' "$thread_state" "$pending" "$assignment_failures" | jq -cs '
 		.[1] as $threads | .[2] as $failed | .[0]
 		| [.notes[] | select(.ack==null) | select(.thread|IN($threads.data.threads[].thread_key))
 			| select(($failed[.thread].count//0)<2) | del(.windows,.ack,.delivered)]')"
-	[ -z "${run_terminated-}" ] || { save_thread_state; return 1; }
+	# A termination ends the round before its cross step, so no gate judges the reviews' items.
+	[ -z "${run_terminated-}" ] || { requeue_unjudged_reviews '[]' || :; save_thread_state; return 1; }
 	if ! run_cross_thread; then
 		if [ "${cross_stage-}" = cross ] && [ "${round_gate_items:-[]}" != '[]' ]; then
 			echo "run-cycle: round $round: cite gate skipped for $(printf '%s' "$round_gate_items" | jq length) review item(s): the cross-thread step did not finish" >&2
