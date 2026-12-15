@@ -27,8 +27,6 @@ def safe_args:
      | if $i > 0 and ($words[$i-1] | IN("--owner", "--waiting-on"))
           and ($word | test("^[A-Za-z][A-Za-z .'-]{0,63}$"))
        then $word else ($word | safe_arg) end];
-# Whether word $i of a search's words is its query: a word after `--`, the value of `--query` (a
-# read tool's parameter), or any other word that is no flag and no flag's value.
 def query_word($i):
   (.[:$i] | index("--")) != null
   or ($i > 0 and .[$i - 1] == "--query")
@@ -125,7 +123,8 @@ def row($call; $end; $session; $hashes):
   | (if $end == null then "" else ($end | answer) end) as $answer
   | ($facts.words | index("--thread") != null) as $is_thread
   | (($facts.tool // false) or ($facts.words | index("--json") != null)) as $asked_json
-  | ([$facts.words[] | select(pointer)] | unique) as $arguments
+  | [$facts.words[] | select(pointer)] as $pointer_words
+  | ($pointer_words | unique) as $arguments
   | ($facts.command | startswith("resolve")) as $resolve
   | (if $resolve and $asked_json
      then [$answer | split("\n")[0] | try fromjson catch null | objects | .data | objects | .results | arrays] | first
@@ -133,9 +132,11 @@ def row($call; $end; $session; $hashes):
   | (if ($resolve | not) then $outcome
      elif ($outcome | startswith("exit-")) and $results != null then "partial"
      elif $outcome == "ok" and $asked_json and $results == null then "unparsed"
-     elif $outcome == "ok" and $is_thread and ($asked_json | not) and ([$facts.words[] | select(pointer)] | length) > 1 then "threads"
-     elif $outcome == "ok" and $is_thread and ($asked_json | not) and any($facts.words[]; . == "--newest" or startswith("--newest=")) then "newest"
-     elif $outcome == "ok" and $is_thread and ($asked_json | not) and ($answer | split("\n") | index("  not found") != null) then "not-found"
+     elif $outcome == "ok" and $is_thread and ($asked_json | not) then
+       if ($pointer_words | length) > 1 then "threads"
+       elif any($facts.words[]; . == "--newest" or startswith("--newest=")) then "newest"
+       elif ($answer | split("\n") | index("  not found") != null) then "not-found"
+       else "ok" end
      else $outcome end) as $result
   | ($result | IN("ok", "partial")) as $read
   | {session: $session, call: $call.id, command: $facts.command,
@@ -149,7 +150,6 @@ def row($call; $end; $session; $hashes):
      paths: (if ($facts.command == "search" or $facts.command == "open") and ($result | IN("ok", "cut"))
        then [$answer | scan("[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md") | select(record_path)] | unique
        else [] end)};
-# One row per call, paired by toolCallId when its end arrives; a call with no end is unfinished.
 def reads($session; $hashes):
   foreach ((inputs | fromjson? | objects), null) as $event ({calls: {}, lines: []};
     .lines = []

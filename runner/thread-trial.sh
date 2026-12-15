@@ -107,7 +107,7 @@ write_summary() {
 hash_queries() {
     while IFS= read -r query_json; do
         query_hash="$(printf '%s\n' "$query_json" | jq -j . | sha256sum | cut -c1-64)"
-        printf '%s\n' "$query_json" | jq -c --arg hash "$query_hash" '{(.): $hash}'
+        printf '{%s:"%s"}\n' "$query_json" "$query_hash"
     done <"$1" | jq -sc 'add // {}'
 }
 # Every runner call runs in the background while the trial waits for it, so a stop signal (the
@@ -768,8 +768,6 @@ for run in A B C; do
                 else . end)
             | .rows[]' <"$scratch/events-stream" >>"$scratch/changes.jsonl"
         finish_event_stream
-        # What the session read (runner/lib/reads.jq), each search query reduced to its sha256
-        # prefix, which jq cannot compute.
         start_event_stream "$@"
         jq -nRc -L "$script_dir/lib" 'include "reads"; queries' \
             <"$scratch/events-stream" >"$scratch/queries/$session"
@@ -854,21 +852,18 @@ jq -r 'def list: if length == 0 then "-" elif length > 50 then .[:50] + ["(+\(le
     | @tsv' "$scratch/reads.jsonl" >>"$scratch/reads.tsv"
 mv "$scratch/reads.tsv" "$out/reads.tsv"
 print_block reads.tsv
-# For each settling pointer of each C3 record and each run, from the full rows: who read the
-# pointer (a resolve answer that listed it), who read its thread as text (a thread resolve that
-# listed no pointer), who showed the record (`<session>(cut)` when omp cut each show of it the
-# session made), who found it by search or open, and who reviewed it.
 if [ -f "$scratch/map" ]; then
     printf 'run\trecord\tpointer\tread_by\tthread_read_by\tshown_by\tfound_by\treviewed_by\n' >"$scratch/c3-reads.tsv"
     jq -rn --slurpfile reads "$scratch/reads.jsonl" --slurpfile reviews "$scratch/reviews.jsonl" \
         --rawfile map "$scratch/map" --rawfile settling "$out/settling.tsv" '
         def list: unique | if length == 0 then "-" else join(",") end;
-        ([$settling | split("\n")[1:][] | select(length > 0) | split("\t") | {key: .[1], value: .[4]}]
-            | from_entries) as $keys
-        | [$settling | split("\n")[1:][] | select(length > 0) | split("\t") | select(.[2] == "y" and .[5] == "y") | .[1]] as $whole_thread
+        ([$settling | split("\n")[1:][] | select(length > 0) | split("\t")]) as $settling_rows
+        | ($settling_rows | map({key: .[1], value: .[4]}) | from_entries) as $keys
+        | [$settling_rows[] | select(.[2] == "y" and .[5] == "y") | .[1]] as $whole_thread
+        | ($map | split("\n")) as $map_rows
         | ["A", "B", "C"][] as $run
         | [$reads[] | select(.run == $run)] as $rows
-        | $map | split("\n")[] | select(length > 0) | split("\t") as [$record, $pointer]
+        | $map_rows[] | select(length > 0) | split("\t") as [$record, $pointer]
         | [$run, $record, $pointer,
            ([$rows[] | select(any(.pointers[]; . == $pointer)) | .session] | list),
            ([$rows[] | select(.result == "ok" and .thread != null and .thread == $keys[$pointer]
@@ -882,10 +877,6 @@ if [ -f "$scratch/map" ]; then
     mv "$scratch/c3-reads.tsv" "$out/c3-reads.tsv"
     print_block c3-reads.tsv
 fi
-# A worker or review session's reads are UNKNOWN when it has no resolve row; a resolve that did not
-# end `ok` or `partial` (too long, refused, unfinished, cut by omp, which keeps the whole answer in
-# an artifact no row follows, or an answer this trial cannot parse); a record show omp cut; or a
-# thread read whose key ctx did not give.
 jq -nc --slurpfile sessions "$scratch/read-sessions.jsonl" --slurpfile reads "$scratch/reads.jsonl" '
     $sessions[] | .run as $run | .session as $session
     | [$reads[] | select(.run == $run and .session == $session)] as $rows
