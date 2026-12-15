@@ -82,6 +82,24 @@ fn review_of_x(worker: &str, threads: &[&str], attempts: u64) -> Value {
     json!({"record":"decisions/x.md","worker":worker,"threads":threads,"attempts":attempts})
 }
 
+/// The review of decisions/x.md as `.reviews` holds it while its `changed` verdict waits for the
+/// cite gate to judge the item that review session `session` sent it.
+fn waiting_for_its_gate(worker: &str, threads: &[&str], attempts: u64, session: &str) -> Value {
+    let mut review = review_of_x(worker, threads, attempts);
+    if let Some(object) = review.as_object_mut() {
+        object.insert(
+            "gate_item".to_owned(),
+            json!({"thread":format!("review:{session}"),"pointer":"echo:C0EXAMPLE01/1"}),
+        );
+    }
+    review
+}
+
+/// The review of decisions/y.md from thread A's worker, not reviewed yet.
+fn review_of_y() -> Value {
+    json!({"record":"decisions/y.md","worker":"trial-test.r1w1","threads":["A"],"attempts":0})
+}
+
 /// The line the runner logs when it puts the review of decisions/x.md back for review.
 fn requeue_line(round: u32, attempt: u64) -> String {
     format!(
@@ -238,6 +256,26 @@ fn a_review_item_the_gate_applied_is_not_reviewed_again() -> Result<()> {
     Ok(())
 }
 
+/// Control, as the one above: a gate that finished and declined the review's item (it gave no
+/// reason, so `unsupported`) leaves the record out of `.reviews` and logs no requeue.
+#[test]
+fn a_review_item_the_gate_declined_is_not_reviewed_again() -> Result<()> {
+    let h = Harness::new("review-requeue-declined")?;
+    changed_without_its_put(&h, &[json!({})])?;
+    let out = h.run("run_thread_round 1")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "note review:trial-test.r1v1 decisions/x.md echo:C0EXAMPLE01/1: declined unsupported"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(reviews(&h)?, json!([]), "{stderr}");
+    assert!(!stderr.contains("waits for review again"), "{stderr}");
+    Ok(())
+}
+
 /// A review whose item no gate judged in two review-only rounds is reviewed once more, then
 /// dropped on the second requeue with one line, and the run ends: no third review starts.
 #[test]
@@ -274,11 +312,11 @@ fn a_review_item_unjudged_twice_is_dropped_and_logged() -> Result<()> {
 }
 
 /// Runs `script` with the runner's termination trap set, after a hook that terminates the run
-/// when review session `trial-test.r1v1` ends.
-fn run_terminated_after_r1v1(h: &Harness, script: &str) -> Result<std::process::Output> {
+/// when a session whose directory name matches shell pattern `session` ends.
+fn run_terminated_after(h: &Harness, session: &str, script: &str) -> Result<std::process::Output> {
     std::fs::write(
         h.root.join("after-session"),
-        "#!/bin/sh\ncase \"$1\" in *.r1v1) kill -TERM \"$RUNNER_PID\" ;; esac\n",
+        format!("#!/bin/sh\ncase \"$1\" in {session}) kill -TERM \"$RUNNER_PID\" ;; esac\n"),
     )?;
     let definitions = script_function("terminate_sessions")?;
     h.run(&format!(
@@ -288,13 +326,13 @@ fn run_terminated_after_r1v1(h: &Harness, script: &str) -> Result<std::process::
 }
 
 /// The run is terminated after the review answered `changed`, so the round ends before its cross
-/// step: the record goes back into `.reviews` with no attempt counted, as the runner's own
-/// termination counts none.
+/// step: the record waits for review again at no attempt, as the runner's own termination counts
+/// none.
 #[test]
-fn a_review_item_of_a_terminated_round_waits_for_review_again_without_an_attempt() -> Result<()> {
+fn a_review_item_of_a_terminated_round_waits_for_review_again_at_no_attempt() -> Result<()> {
     let h = Harness::new("review-requeue-terminated")?;
     changed_without_its_put(&h, &[])?;
-    let out = run_terminated_after_r1v1(&h, "run_thread_round 1")?;
+    let out = run_terminated_after(&h, "*.r1v1", "run_thread_round 1")?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     ensure!(!out.status.success(), "the round passed: {stderr}");
     let calls = h.calls();
@@ -310,9 +348,29 @@ fn a_review_item_of_a_terminated_round_waits_for_review_again_without_an_attempt
     Ok(())
 }
 
+/// The run is terminated while the gate session runs, so the gate does not finish: the record
+/// waits for review again at no attempt.
+#[test]
+fn a_review_item_of_a_gate_a_termination_stopped_waits_for_review_again_at_no_attempt() -> Result<()>
+{
+    let h = Harness::new("review-requeue-terminated-gate")?;
+    changed_without_its_put(&h, &[json!({})])?;
+    let out = run_terminated_after(&h, "*.r1g", "run_thread_round 1")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(!out.status.success(), "the round passed: {stderr}");
+    assert!(h.calls().contains("start trial-test.r1g"), "{stderr}");
+    assert_eq!(
+        reviews(&h)?,
+        json!([review_of_x("trial-test.r1w1", &["A"], 0)]),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&requeue_line(1, 0)), "{stderr}");
+    Ok(())
+}
+
 /// A termination during the first of two review waves stops the review phase before its second
-/// wave starts. The first wave's `changed` review, which already left `.reviews`, goes back with
-/// no attempt counted, and the second wave's record still waits, unreviewed.
+/// wave starts. The first wave's `changed` review waits for review again at no attempt, and the
+/// second wave's record still waits, unreviewed.
 #[test]
 fn a_review_item_of_a_review_phase_a_termination_stopped_waits_for_review_again() -> Result<()> {
     let h = Harness::new("review-requeue-terminated-waves")?;
@@ -321,8 +379,9 @@ fn a_review_item_of_a_review_phase_a_termination_stopped_waits_for_review_again(
         "answers",
         &json!([{}, {"text":review_verdict("changed","settled")}]),
     )?;
-    let out = run_terminated_after_r1v1(
+    let out = run_terminated_after(
         &h,
+        "*.r1v1",
         "REVIEW_RECORDS_PER_SESSION=1; CTX_REVIEW_WORKERS=1; run_thread_round 1",
     )?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -332,12 +391,115 @@ fn a_review_item_of_a_review_phase_a_termination_stopped_waits_for_review_again(
     assert!(!calls.contains("start trial-test.r1v2"), "{calls}");
     assert_eq!(
         reviews(&h)?,
-        json!([
-            {"record":"decisions/y.md","worker":"trial-test.r1w1","threads":["A"],"attempts":0},
-            review_of_x("trial-test.r1w1", &["A"], 0)
-        ]),
+        json!([review_of_x("trial-test.r1w1", &["A"], 0), review_of_y()]),
         "{stderr}"
     );
     assert!(stderr.contains(&requeue_line(1, 0)), "{stderr}");
+    Ok(())
+}
+
+/// The review phase fails in its second wave, whose session moved the marker, after the first
+/// wave's save. The second wave reviewed only its own record, not the first wave's entry that
+/// waits for its gate item; that entry waits for review again at no attempt, since no gate was
+/// given its item, and the second wave's record waits as it was.
+#[test]
+fn a_wave_two_failure_keeps_wave_ones_flagged_entry() -> Result<()> {
+    let h = Harness::new("review-requeue-later-wave")?;
+    review_assignment(&h, &["decisions/x.md", "decisions/y.md"])?;
+    h.put(
+        "answers",
+        &json!([{}, {"text":review_verdict("changed","settled")}, {"moves_marker":true}]),
+    )?;
+    let out = h.run("REVIEW_RECORDS_PER_SESSION=1; CTX_REVIEW_WORKERS=1; run_thread_round 1")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(!out.status.success(), "the round passed: {stderr}");
+    assert!(stderr.contains("the session moved the marker"), "{stderr}");
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r1v2.review.json")?,
+            "/records"
+        )?,
+        &json!(["decisions/y.md"]),
+        "{stderr}"
+    );
+    assert_eq!(
+        reviews(&h)?,
+        json!([review_of_x("trial-test.r1w1", &["A"], 0), review_of_y()]),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&requeue_line(1, 0)), "{stderr}");
+    Ok(())
+}
+
+/// The run exits after the gate session, before the requeue step: the marker check that follows
+/// the gate cannot read the marker. The saved state still lists the review, waiting for its gate
+/// item at its attempts.
+#[test]
+fn a_marker_check_exit_after_the_gate_session_leaves_the_record_in_reviews() -> Result<()> {
+    let h = Harness::new("review-requeue-exit")?;
+    changed_without_its_put(&h, &[json!({})])?;
+    std::fs::write(
+        h.root.join("after-session"),
+        "#!/bin/sh\ncase \"$1\" in *.r1g) printf 'not json\\n' > \"$TEST_ROOT/marker\" ;; esac\n",
+    )?;
+    let out = h.run("run_thread_round 1")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(!out.status.success(), "the round passed: {stderr}");
+    assert!(h.calls().contains("start trial-test.r1g"), "{stderr}");
+    assert!(
+        stderr.contains("could not read the marker ctx marker show answered after the cite gate"),
+        "{stderr}"
+    );
+    assert_eq!(
+        reviews(&h)?,
+        json!([waiting_for_its_gate(
+            "trial-test.r1w1",
+            &["A"],
+            0,
+            "trial-test.r1v1"
+        )]),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("waits for review again"), "{stderr}");
+    Ok(())
+}
+
+/// A review an earlier run left waiting for its gate item, as an exit leaves it, is reviewed
+/// again: the review phase logs it at its attempts and starts a review of the record. That review
+/// gives no verdict, which counts one attempt; the earlier gate item counts none, so the record
+/// still waits.
+#[test]
+fn a_review_item_left_waiting_by_an_earlier_run_is_reviewed_again() -> Result<()> {
+    let h = Harness::new("review-requeue-earlier-run")?;
+    h.put("pending", &answer(&[], &[]))?;
+    h.put(
+        "data/agent-sessions/thread-state.json",
+        &json!({"version":1,"handled":{},"failed":{},"notes":[],
+            "reviews":[waiting_for_its_gate("prior.r1w1", &["B"], 0, "prior.r1v1")],"review_waiting":[]}),
+    )?;
+    h.put(
+        "data/agent-sessions/prior.r1w1.threads.json",
+        &json!({"replay":true,"threads":[{"thread_key":"B","stored_messages":1}]}),
+    )?;
+    h.put(
+        "answers",
+        &json!([{"text":"review-result {\"reviewed\":[]}"}]),
+    )?;
+    let out = h.run("replay_mode=true; run_threads || :")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&requeue_line(1, 0)), "{stderr}");
+    assert!(h.calls().contains("start trial-test.r1v1"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "review trial-test.r1v1: 1 record(s): 0 confirmed, 0 changed, 1 without a verdict"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        reviews(&h)?,
+        json!([review_of_x("prior.r1w1", &["B"], 1)]),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("abandoned"), "{stderr}");
     Ok(())
 }
