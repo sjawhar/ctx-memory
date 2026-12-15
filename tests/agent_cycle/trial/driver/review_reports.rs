@@ -702,7 +702,8 @@ fn handed(note: &serde_json::Value, session: &str) -> Result<serde_json::Value> 
 
 /// A record no worker session that finished worked in run B is unjudged in B, when no session
 /// acknowledged one of its settling notes: its settling thread's only worker ended with a non-zero
-/// status, as a time limit, a refusal or a model error ends one.
+/// status, as a time limit, a refusal or a model error ends one. A notes file that lists the
+/// settling note with ack `none` shows it was not acknowledged.
 #[test]
 fn thread_trial_marks_a_record_no_finished_worker_worked_unjudged() -> Result<()> {
     let rig = Rig::new()?;
@@ -712,6 +713,23 @@ fn thread_trial_marks_a_record_no_finished_worker_worked_unjudged() -> Result<()
     for record in ["decisions/example.md", "decisions/other.md"] {
         assert_eq!(c3_value(&rig, record, "unjudged_B")?, "y", "{record}");
     }
+    let rig = Rig::new()?;
+    put_reviews(&rig)?;
+    std::fs::write(rig.root.join("worker-status-trial-B"), "1")?;
+    std::fs::write(
+        rig.root.join("thread-state-B"),
+        b_thread_state(&json!([]), &json!({})),
+    )?;
+    std::fs::write(
+        rig.root.join("notes-B"),
+        json!([handed(&settling_note(&json!("none")), "trial-B.r1x")?]).to_string(),
+    )?;
+    succeeded(&rig.run(false, false)?)?;
+    assert_eq!(
+        c3_value(&rig, "decisions/example.md", "unjudged_B")?,
+        "y",
+        "a settling note with ack none"
+    );
     Ok(())
 }
 
