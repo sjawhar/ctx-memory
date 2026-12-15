@@ -107,7 +107,7 @@ impl SlackApi for Timeline {
         Ok(None)
     }
 
-    fn list_conversations(&self, _types: &str, _exclude_archived: bool) -> Result<Vec<Value>> {
+    fn list_conversations(&self, _types: &str) -> Result<Vec<Value>> {
         bail!("timeline fetches use explicit streams")
     }
 }

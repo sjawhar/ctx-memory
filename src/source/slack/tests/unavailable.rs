@@ -34,7 +34,7 @@ fn discovery_request(root: &Path, end: DateTime<Utc>, configured: bool) -> Fetch
 
 fn discovered_fetch(request: FetchRequest, api: &FakeSlackApi) -> Result<SourceOutcome> {
     let config = parse_config(&request.config)?;
-    let (streams, warnings) = discover_streams(api, &config, false)?;
+    let (streams, warnings) = discover_streams(api, &config, &mut |_| false)?;
     assert!(warnings.is_empty(), "{warnings:?}");
     let schemes = crate::pointer::Schemes::new(["slack".to_owned()]);
     let request = Request::Fetch(request);
@@ -49,9 +49,14 @@ fn discovered_fetch(request: FetchRequest, api: &FakeSlackApi) -> Result<SourceO
     let Request::Fetch(fetch) = &request else {
         bail!("expected fetch");
     };
-    let run = fetch_with_api(fetch, &config, &streams, api, &mut |message| {
-        session.accept(message).map(|_| ())
-    });
+    let run = fetch_with_api(
+        fetch,
+        &config,
+        &streams,
+        &BTreeSet::new(),
+        api,
+        &mut |message| session.accept(message).map(|_| ()),
+    );
     Ok(session.finish(run.map(|_| ())))
 }
 

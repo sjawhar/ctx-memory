@@ -200,9 +200,14 @@ fn source_http_fixture_routes_by_method_and_parameters() -> Result<()> {
         "users.info?user=U0ADA00001",
         "conversations.history?channel=G0GROUPDM1&oldest=0&latest=9999999999&inclusive=true",
         "conversations.info?channel=G0GROUPDM1",
-        "conversations.list?types=public_channel,private_channel,mpim,im&exclude_archived=true&limit=1000",
+        "conversations.list?types=public_channel,private_channel,mpim,im&limit=1000",
     ] {
-        responses.push(client.get(format!("{api}/{route}")).send()?.json::<Value>()?);
+        responses.push(
+            client
+                .get(format!("{api}/{route}"))
+                .send()?
+                .json::<Value>()?,
+        );
     }
     let [user, history, info, listing] = responses.as_slice() else {
         bail!("each request must have a response");
