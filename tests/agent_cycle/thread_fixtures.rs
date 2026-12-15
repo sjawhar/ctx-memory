@@ -400,6 +400,20 @@ pub(super) fn refusal_lines(out: &Output) -> Vec<String> {
         .collect()
 }
 
+/// Makes each session whose directory name matches shell pattern `pattern` end as omp ends one
+/// its time limit stopped while a tool ran: exit 0, with a last message that still asks for a
+/// tool. It replaces the harness's after-session hook.
+pub(super) fn stop_sessions_at_the_time_limit(h: &Harness, pattern: &str) -> Result<()> {
+    std::fs::write(
+        h.root.join("after-session"),
+        format!(
+            "case \"$1\" in {pattern}) ;; *) exit 0 ;; esac\n\
+             printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}}}}' >> \"$1.events.json\"\n"
+        ),
+    )?;
+    Ok(())
+}
+
 pub(super) fn answer(windows: &[(&str, Option<Value>)], threads: &[Value]) -> Value {
     json!({"data":{"windows":windows.iter().map(|(window,page)| {
         let pointers: Vec<_> = threads.iter().filter(|t| t.get("windows").and_then(Value::as_array)

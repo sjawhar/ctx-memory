@@ -133,13 +133,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
 fn a_waiting_threads_failure_names_the_session_of_a_note_it_counts() -> Result<()> {
     for order in [["d", "a", "b", "c"], ["a", "b", "c", "d"]] {
         let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
-        std::fs::write(
-            h.root.join("after-session"),
-            r#"#!/bin/sh
-case "$1" in *.r1x2) ;; *) exit 0 ;; esac
-printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"bash"}]}}' >> "$1.events.json"
-"#,
-        )?;
+        stop_sessions_at_the_time_limit(&h, "*.r1x2")?;
         let notes: Vec<Value> = order
             .iter()
             .map(|name| proved(&format!("decisions/{name}.md"), PROOF))

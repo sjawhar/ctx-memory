@@ -132,7 +132,7 @@ fn a_second_cross_session_that_fails_keeps_the_threads_the_first_applied() -> Re
             {}
         ]),
     )?;
-    stop_workers_at_the_time_limit(&h, "*.r1x2")?;
+    stop_sessions_at_the_time_limit(&h, "*.r1x2")?;
     let out = h.run("run_thread_round 1")?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     ensure!(!out.status.success(), "the round passed: {stderr}");
