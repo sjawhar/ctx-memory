@@ -331,8 +331,8 @@ review_count_attempts() {
 # it, leaves the reviewer's change in no record: the review waits again with its attempts raised by
 # one, so a later round or run reviews the record again. A termination counts none, and neither
 # does a review phase that failed (`no-attempt` as $2), whose items no gate was given. An item that
-# would raise the attempts to 2 abandons the review instead, as two sessions without a verdict
-# abandon one, so a gate that never runs cannot keep a record waiting for ever. The thread state is
+# would raise the attempts to 2 abandons the review instead, as a second attempt of any kind does
+# after a wave, so a gate that never runs cannot keep a record waiting for ever. The thread state is
 # saved at once, since a later step of the round can fail before it saves. A run that exits before
 # this step leaves the reviews waiting for their items as saved, and so does a failure here, with
 # one line: the next review phase reviews them again, at no attempt.
@@ -367,10 +367,15 @@ requeue_unjudged_reviews() {
 review_phase() {
 	# A review still waiting for its cite-gate item here comes from a run that exited before
 	# requeue_unjudged_reviews settled it (check_session_marker, refuse), or from a failure of that
-	# step: no gate judged the item, so the record is reviewed again, at no attempt.
-	printf '%s' "$thread_state" | jq -r --arg round "$round" '.reviews[] | select(.gate_item != null)
-		| "run-cycle: round \($round): review item \(.record) \(.gate_item.pointer) was not judged; the record waits for review again (attempt \(.attempts))"' >&2
-	thread_state="$(printf '%s' "$thread_state" | jq -c '.reviews |= map(del(.gate_item))')" || return 1
+	# step: no gate judged the item, so the record is reviewed again, at no attempt. The unmarked
+	# state is saved at once, so that a review phase failing before its first save does not leave
+	# the mark on disk for the round's requeue step to log again.
+	if printf '%s' "$thread_state" | jq -e 'any(.reviews[]; .gate_item != null)' >/dev/null; then
+		printf '%s' "$thread_state" | jq -r --arg round "$round" '.reviews[] | select(.gate_item != null)
+			| "run-cycle: round \($round): review item \(.record) \(.gate_item.pointer) was not judged; the record waits for review again (attempt \(.attempts))"' >&2
+		thread_state="$(printf '%s' "$thread_state" | jq -c '.reviews |= map(del(.gate_item))')" || return 1
+		save_thread_state || return 1
+	fi
 	review_chunks="$(printf '%s' "$thread_state" | jq -c --argjson cap "$REVIEW_RECORDS_PER_SESSION" '
 		reduce .reviews[] as $item ([];
 			. as $chunks |
@@ -536,7 +541,7 @@ $review_wave_dirs
 EOF
 		while IFS= read -r abandoned; do
 			[ -n "$abandoned" ] || continue
-			echo "run-cycle: round $round: review of $(printf '%s' "$abandoned" | jq -r '.record') from $(printf '%s' "$abandoned" | jq -r '.worker') abandoned after 2 sessions without a verdict" >&2
+			echo "run-cycle: round $round: review of $(printf '%s' "$abandoned" | jq -r '.record') from $(printf '%s' "$abandoned" | jq -r '.worker') abandoned after 2 attempts" >&2
 		done <<EOF
 $(printf '%s' "$thread_state" | jq -c '.reviews[]|select(.attempts>=2)')
 EOF
@@ -545,7 +550,9 @@ EOF
 		# A transient model error would meet the next wave as well: the run's reviews end here.
 		[ -z "$review_model_stop" ] || break
 	done
-	# The reviews still waiting for a review session; those waiting for their gate item are not.
+	# The reviews still waiting for a review session as the phase ends, before the cross step and
+	# the cite gate: a review waiting for its gate item is not counted, so neither is one the round's
+	# requeue step puts back. report_waiting_reviews counts what waits at the end of the run.
 	review_waiting="$(printf '%s' "$thread_state" | jq '[.reviews[]|select(.gate_item==null)]|length')"
 	thread_state="$(printf '%s' "$thread_state" | jq -c --argjson n "$review_waiting" '.review_waiting = ((.review_waiting + [$n])[-4:])')"
 	if printf '%s' "$thread_state" | jq -e '.review_waiting|length==4 and .[0]<.[1] and .[1]<.[2] and .[2]<.[3]' >/dev/null; then

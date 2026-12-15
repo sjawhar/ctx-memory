@@ -554,3 +554,103 @@ fn a_review_item_left_waiting_by_an_earlier_run_is_reviewed_again() -> Result<()
     assert!(!stderr.contains("abandoned"), "{stderr}");
     Ok(())
 }
+
+/// A round counts its waiting reviews when its review phase ends, before its cross step and cite
+/// gate: with its gate cut off, the round logs 0 waiting and writes `waiting_after` 0, and the
+/// requeue line follows. The end of the run counts the record, which waits again.
+#[test]
+fn a_round_counts_its_waiting_reviews_before_its_gate() -> Result<()> {
+    let h = Harness::new("review-requeue-counts")?;
+    changed_without_its_put(&h, &[json!({})])?;
+    stop_sessions_at_the_time_limit(&h, "*.r1g")?;
+    let out = h.run("run_thread_round 1\nreport_waiting_reviews")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{stderr}");
+    let counted = stderr
+        .find("1 session(s) in 1 wave(s); 0 review(s) waiting")
+        .with_context(|| format!("no count of 0 waiting in {stderr}"))?;
+    let requeued = stderr
+        .find(&requeue_line(1, 1))
+        .with_context(|| format!("no requeue line in {stderr}"))?;
+    assert!(counted < requeued, "{stderr}");
+    assert_eq!(
+        field(
+            &h.get("data/agent-sessions/trial-test.r1.review-round.json")?,
+            "/waiting_after"
+        )?,
+        &json!(0),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("run-cycle: 1 review(s) still waiting at the end of the run"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+/// A review whose first attempt came from an unjudged gate item, and whose second from a session
+/// that gave no verdict, is dropped at the wave's end with a line that names two attempts, not two
+/// sessions without a verdict.
+#[test]
+fn a_review_dropped_after_a_requeue_and_a_session_without_a_verdict_names_two_attempts(
+) -> Result<()> {
+    let h = Harness::new("review-requeue-mixed-drop")?;
+    h.put("pending", &answer(&[], &[]))?;
+    h.put(
+        "data/agent-sessions/thread-state.json",
+        &json!({"version":1,"handled":{},"failed":{},"notes":[],
+            "reviews":[review_of_x("prior.r1w1", &["B"], 0)],"review_waiting":[]}),
+    )?;
+    h.put(
+        "data/agent-sessions/prior.r1w1.threads.json",
+        &json!({"replay":true,"threads":[{"thread_key":"B","stored_messages":1}]}),
+    )?;
+    h.put(
+        "answers",
+        &json!([
+            {"text":review_verdict("changed","settled")},
+            {},
+            {"text":"review-result {\"reviewed\":[]}"}
+        ]),
+    )?;
+    stop_sessions_at_the_time_limit(&h, "*.r1g")?;
+    let out = h.run("replay_mode=true; run_threads || :")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&requeue_line(1, 1)), "{stderr}");
+    assert!(h.calls().contains("start trial-test.r2v1"), "{stderr}");
+    let drop =
+        "run-cycle: round 2: review of decisions/x.md from prior.r1w1 abandoned after 2 attempts";
+    assert_eq!(stderr.matches(drop).count(), 1, "{stderr}");
+    assert!(!stderr.contains("sessions without a verdict"), "{stderr}");
+    assert_eq!(reviews(&h)?, json!([]), "{stderr}");
+    Ok(())
+}
+
+/// A review an earlier run left waiting for its gate item is logged once when the review phase
+/// fails before its first save (here its first session moves the marker): the round that settles
+/// it after reloading the saved state finds it already unmarked.
+#[test]
+fn a_review_left_waiting_is_logged_once_when_the_review_phase_fails_first() -> Result<()> {
+    let h = Harness::new("review-requeue-logged-once")?;
+    h.put("pending", &answer(&[], &[]))?;
+    h.put(
+        "data/agent-sessions/thread-state.json",
+        &json!({"version":1,"handled":{},"failed":{},"notes":[],
+            "reviews":[waiting_for_its_gate("prior.r1w1", &["B"], 0, "prior.r1v1")],"review_waiting":[]}),
+    )?;
+    h.put(
+        "data/agent-sessions/prior.r1w1.threads.json",
+        &json!({"replay":true,"threads":[{"thread_key":"B","stored_messages":1}]}),
+    )?;
+    h.put("answers", &json!([{"moves_marker":true}]))?;
+    let out = h.run("replay_mode=true; run_threads || :")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("the session moved the marker"), "{stderr}");
+    assert_eq!(stderr.matches(&requeue_line(1, 0)).count(), 1, "{stderr}");
+    assert_eq!(
+        reviews(&h)?,
+        json!([review_of_x("prior.r1w1", &["B"], 0)]),
+        "{stderr}"
+    );
+    Ok(())
+}
