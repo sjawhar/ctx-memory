@@ -563,7 +563,8 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
  else
   echo '{"type":"message_end","message":{"role":"assistant","content":[]}}' > "$review_events"
  fi
- echo '{"demand_records":2,"demand_sessions":1,"waves":1,"sessions_run":1,"wave_minutes":[15],"reviewed":2,"waiting_after":1,"rate_limited":0,"outside_puts":0,"isolation":"passed"}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.review-round.json"
+ isolation=passed; [ ! -f "$TEST_ROOT/isolation-failed" ] || isolation=failed
+ echo '{"demand_records":2,"demand_sessions":1,"waves":1,"sessions_run":1,"wave_minutes":[15],"reviewed":2,"waiting_after":1,"rate_limited":0,"outside_puts":0,"isolation":"'"$isolation"'"}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.review-round.json"
  echo '[{"thread":"echo:C0EXAMPLE01","record":"decisions/example.md","pointer":"echo:C0EXAMPLE01/reply","change":"settle","ack":"applied","session":"trial-B.r1x"},{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE01/reply","for":"echo:C0EXAMPLE01/old","change":"update","ack":"declined","reason":"context-only","session":"trial-B.r1x"}]' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
 else
  echo '{"version":1,"handled":{},"failed":{},"notes":[]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
@@ -3370,6 +3371,22 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// The projected daily cost counts the review phase as the ingest runs it: run B's review cost
+    /// per thread (1.25 over its 2 threads) is added to run A's worker cost per thread (0.5), with
+    /// no cross-thread cost, for each of the 3 threads a day.
+    #[test]
+    fn thread_trial_projects_daily_cost_with_run_bs_review_cost() -> Result<()> {
+        let rig = review_rig(Some(1))?;
+        succeeded(&rig.run(false, false)?)?;
+        let projection = rig.json("projection.json")?;
+        assert_eq!(
+            projection.get("review_cost_per_thread"),
+            Some(&json!(0.625))
+        );
+        assert_eq!(projection.get("cost_per_day"), Some(&json!(3.375)));
+        Ok(())
+    }
+
     #[test]
     fn thread_trial_drains_waiting_reviews_after_a_runs_last_batch() -> Result<()> {
         let rig = review_rig(Some(2))?;
@@ -3456,6 +3473,21 @@ exec /usr/bin/jq "$@"
                 "B\t0\t1\t2\t1\t1\t1\t15\t1\t0\tpassed",
             ]
             .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
+        );
+        Ok(())
+    }
+
+    /// A round whose review phase found its isolation check failing is named in the summary; the
+    /// control, a round that passed it, is `thread_trial_counts_review_sessions_apart`'s `[]`.
+    #[test]
+    fn thread_trial_names_each_round_whose_review_isolation_failed() -> Result<()> {
+        let rig = review_rig(Some(1))?;
+        std::fs::write(rig.root.join("isolation-failed"), "")?;
+        succeeded(&rig.run(false, false)?)?;
+        assert_eq!(
+            rig.json("summary.json")?
+                .pointer("/review_isolation_failed"),
+            Some(&json!(["trial-B.r1.review-round.json"]))
         );
         Ok(())
     }
@@ -3589,6 +3621,50 @@ exec /usr/bin/jq "$@"
         assert_eq!(
             summary.pointer("/runs/B/rate_limit_answers/0/total_per_minute"),
             Some(&json!(5000))
+        );
+        Ok(())
+    }
+
+    /// A 429's minute sums are run-wide: every session's turns in the 60 seconds up to it count,
+    /// not only its own session's.
+    #[test]
+    fn thread_trial_sums_every_sessions_turns_in_a_429s_minute() -> Result<()> {
+        let rig = review_rig(Some(1))?;
+        std::fs::write(
+            rig.root.join("worker-events-trial-B"),
+            concat!(
+                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":100000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":1000}}}\n",
+                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":125000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
+            ),
+        )?;
+        std::fs::write(
+            rig.root.join("review-events"),
+            concat!(
+                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":120000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":9000}}}\n",
+                "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":130000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
+            ),
+        )?;
+        succeeded(&rig.run(false, false)?)?;
+        let sums: Vec<_> = rig
+            .json("summary.json")?
+            .pointer("/runs/B/rate_limit_answers")
+            .and_then(Value::as_array)
+            .context("no 429 answers")?
+            .iter()
+            .map(|a| {
+                json!([
+                    a.get("kind"),
+                    a.get("uncached_per_minute"),
+                    a.get("total_per_minute")
+                ])
+            })
+            .collect();
+        assert_eq!(
+            sums,
+            [
+                json!(["review", 2000, 12000]),
+                json!(["worker", 2000, 12000])
+            ]
         );
         Ok(())
     }
