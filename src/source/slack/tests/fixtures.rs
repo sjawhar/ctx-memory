@@ -22,9 +22,9 @@ pub(super) use super::super::super::{
 };
 pub(super) use super::super::auth::Authenticator;
 pub(super) use super::super::fetch::{
-    discover_streams, fetch_pipeline, fetch_with_api, flag, is_conversation_id, read_archive_index,
-    read_thread_index, resolve_with_api, update_thread_activity, write_thread_index, HistoryPage,
-    SlackApi, ThreadIndex, THREAD_INDEX_FILE,
+    discover_streams, fetch_pipeline, fetch_with_api, flag, is_conversation_id, read_thread_index,
+    resolve_with_api, update_thread_activity, write_thread_index, HistoryPage, SlackApi,
+    ThreadIndex, ARCHIVE_INDEX_FILE, THREAD_INDEX_FILE,
 };
 pub(super) use super::super::records::{
     message_timestamp, record_from_message, served_text, slack_timestamp,

@@ -193,8 +193,11 @@ fn a_fetch_leaves_out_an_archived_channel_once_it_read_through_the_archive() -> 
         )]
     );
     assert_eq!(
-        read_archive_index(&root.join("state"))?,
-        BTreeMap::from([(ARCHIVED.to_owned(), "2026-12-15T01:43:00Z".to_owned())])
+        archive_index(&root)?,
+        json!({ARCHIVED: {
+            "archived_at": "2026-12-15T01:43:00Z",
+            "read_through": "2026-12-15T02:00:00Z",
+        }})
     );
 
     let mut previous = first;
@@ -245,7 +248,7 @@ fn an_archived_channel_with_no_cursor_is_never_read() -> Result<()> {
         )]
     );
     assert_eq!(history_reads(&api, ARCHIVED), 0);
-    assert!(read_archive_index(&root.join("state"))?.is_empty());
+    assert_eq!(archive_index(&root)?, Value::Null);
     Ok(())
 }
 
@@ -296,7 +299,7 @@ fn an_unarchived_channel_is_read_again_and_so_is_its_next_archive() -> Result<()
     let second = next_fetch(&first, &ran, end + Duration::minutes(15));
     let ran = fetch_discovered(&second, &api_with(history.clone(), false))?;
     assert!(pointers(&ran).contains(&pointer(ARCHIVED, back)));
-    assert!(read_archive_index(&root.join("state"))?.is_empty());
+    assert_eq!(archive_index(&root)?, json!({}));
 
     // Archived again: the fetch reads what came before this archive, then stops again.
     let goodbye = end + Duration::minutes(18);
@@ -315,5 +318,201 @@ fn an_unarchived_channel_is_read_again_and_so_is_its_next_archive() -> Result<()
     let fourth = fetch_discovered(&next_fetch(&third, &ran, end + Duration::minutes(45)), &api)?;
     assert_eq!(hello_streams(&fourth), [LIVE]);
     assert_eq!(history_reads(&api, ARCHIVED), 1);
+    Ok(())
+}
+
+/// The archive index file in the source's state directory.
+fn archive_index_path(root: &Path) -> std::path::PathBuf {
+    root.join("state").join(ARCHIVE_INDEX_FILE)
+}
+
+/// The archive index file as JSON, or null when there is no file.
+fn archive_index(root: &Path) -> Result<Value> {
+    match std::fs::read_to_string(archive_index_path(root)) {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Runs fetches one after another, each 15 minutes after the one before, from `first`; answers
+/// each fetch's messages.
+fn fetches<C: SlackApi + ?Sized>(
+    first: &FetchRequest,
+    api: &C,
+    count: i32,
+) -> Result<Vec<Vec<Message>>> {
+    let mut request = first.clone();
+    let mut runs: Vec<Vec<Message>> = Vec::new();
+    for later in 0..count {
+        if let Some(ran) = runs.last() {
+            request = next_fetch(
+                &request,
+                ran,
+                first.window_end + Duration::minutes(15 * i64::from(later)),
+            );
+        }
+        runs.push(fetch_discovered(&request, api)?);
+    }
+    Ok(runs)
+}
+
+#[test]
+fn an_old_archive_in_a_seven_day_slice_does_not_stop_the_reads() -> Result<()> {
+    // A cursor a month behind is read seven days at a time. The first slice holds an archive
+    // the channel was unarchived from, inside the slice or after it; a message follows on day
+    // 20, and the archive that holds on day 25.
+    for unarchived_after in [Duration::hours(3), Duration::days(10)] {
+        let root = scratch("archived-old-slice")?;
+        let end = at("2026-12-15T02:00:00Z")?;
+        let cursor = end - Duration::days(30);
+        let day_20 = cursor + Duration::days(20);
+        let api = api_with(
+            vec![
+                event(cursor + Duration::hours(2), "channel_archive"),
+                event(cursor + unarchived_after, "channel_unarchive"),
+                said(day_20, "written while live"),
+                event(cursor + Duration::days(25), "channel_archive"),
+            ],
+            true,
+        );
+
+        let runs = fetches(&first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]), &api, 8)?;
+
+        assert!(
+            runs.iter()
+                .any(|run| pointers(run).contains(&pointer(ARCHIVED, day_20))),
+            "unarchived after {unarchived_after}: the day 20 message was not fetched"
+        );
+        // Five reads take the cursor through the window end, past the day 25 archive; then the
+        // fetch leaves the channel out.
+        assert_eq!(
+            history_reads(&api, ARCHIVED),
+            5,
+            "unarchived after {unarchived_after}"
+        );
+        let last = runs.last().context("eight fetches ran")?;
+        assert_eq!(hello_streams(last), [LIVE]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_channel_an_older_release_read_live_is_read_again_at_its_next_archive() -> Result<()> {
+    let root = scratch("archived-older-release")?;
+    let end = at("2026-12-15T02:00:00Z")?;
+    let cursor = end - Duration::minutes(30);
+    let mut history = vec![
+        said(cursor + Duration::minutes(5), "the last words"),
+        event(cursor + Duration::minutes(13), "channel_archive"),
+    ];
+    let first = first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]);
+    let ran = fetch_discovered(&first, &api_with(history.clone(), true))?;
+
+    // A release that keeps no archive index reads the channel while it is live, through
+    // 02:30, and leaves the index as it was. Then the channel is archived again.
+    history.push(event(end + Duration::minutes(5), "channel_unarchive"));
+    history.push(said(
+        end + Duration::minutes(7),
+        "read by the older release",
+    ));
+    let later = end + Duration::minutes(35);
+    history.push(said(later, "after the older release's last read"));
+    history.push(event(end + Duration::minutes(40), "channel_archive"));
+    let mut next = next_fetch(&first, &ran, end + Duration::minutes(45));
+    next.cursors.insert(
+        ARCHIVED.to_owned(),
+        (end + Duration::minutes(30)).to_rfc3339_opts(SecondsFormat::Secs, true),
+    );
+    archive_lines();
+    let api = api_with(history, true);
+    let ran = fetch_discovered(&next, &api)?;
+
+    assert!(
+        pointers(&ran).contains(&pointer(ARCHIVED, later)),
+        "{ran:?}"
+    );
+    assert_eq!(
+        archive_lines(),
+        [format!(
+            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through its archive event (2026-12-15T02:40:00Z); later fetches leave it out"
+        )]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_archive_index_costs_one_read_and_one_log_line() -> Result<()> {
+    // A file that is no JSON, and an entry whose time is no time, as a damaged file or another
+    // release's format would leave them. Believed, the entry would leave the channel out.
+    for content in [
+        "not json".to_owned(),
+        format!(
+            r#"{{"{ARCHIVED}": {{"archived_at": "not a time", "read_through": "2026-12-15T01:30:00Z"}}}}"#
+        ),
+    ] {
+        let root = scratch("archived-unreadable-index")?;
+        std::fs::create_dir_all(root.join("state"))?;
+        std::fs::write(archive_index_path(&root), &content)?;
+        let end = at("2026-12-15T02:00:00Z")?;
+        let cursor = end - Duration::minutes(30);
+        let posted = cursor + Duration::minutes(5);
+        let api = api_with(
+            vec![
+                said(posted, "the last words"),
+                event(cursor + Duration::minutes(13), "channel_archive"),
+            ],
+            true,
+        );
+        crate::source::content_net::tests::take_logged();
+
+        let first = first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]);
+        let ran = fetch_discovered(&first, &api)?;
+
+        let index_lines = |logged: Vec<String>| {
+            logged
+                .into_iter()
+                .filter(|line| line.contains("the archive index"))
+                .collect::<Vec<_>>()
+        };
+        let logged = index_lines(crate::source::content_net::tests::take_logged());
+        assert_eq!(logged.len(), 1, "{content}: {logged:?}");
+        assert!(
+            pointers(&ran).contains(&pointer(ARCHIVED, posted)),
+            "{content}"
+        );
+        // The read wrote the file again, so the next fetch leaves the channel out, and logs
+        // nothing about the index.
+        let next = fetch_discovered(&next_fetch(&first, &ran, end + Duration::minutes(15)), &api)?;
+        assert_eq!(hello_streams(&next), [LIVE], "{content}");
+        assert_eq!(
+            index_lines(crate::source::content_net::tests::take_logged()),
+            Vec::<String>::new()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_archived_channel_slack_cannot_find_is_logged_as_not_found() -> Result<()> {
+    let root = scratch("archived-not-found")?;
+    let end = at("2026-12-15T02:00:00Z")?;
+    let cursor = end - Duration::minutes(30);
+    let mut api = api_with(Vec::new(), true);
+    api.history_errors
+        .insert(ARCHIVED.to_owned(), "channel_not_found".to_owned());
+    archive_lines();
+
+    let first = first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]);
+    let ran = fetch_discovered(&first, &api)?;
+
+    assert_eq!(
+        archive_lines(),
+        [format!(
+            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as Slack answers channel_not_found for it (2026-12-15T02:00:00Z); later fetches leave it out"
+        )]
+    );
+    let next = fetch_discovered(&next_fetch(&first, &ran, end + Duration::minutes(15)), &api)?;
+    assert_eq!(hello_streams(&next), [LIVE]);
     Ok(())
 }
