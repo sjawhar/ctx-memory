@@ -40,7 +40,7 @@ fn each_note_ack_is_logged_and_written_to_the_round_notes_file() -> Result<()> {
             ]),
         )?;
         if !finishes {
-            stop_workers_at_the_time_limit(&h, "*.r1x")?;
+            stop_sessions_at_the_time_limit(&h, "*.r1x")?;
         }
         let out = h.run("run_thread_round 1 || :")?;
         let stderr = String::from_utf8_lossy(&out.stderr);

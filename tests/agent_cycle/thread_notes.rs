@@ -1,5 +1,5 @@
 use super::thread_fixtures::{
-    answer, refusal_lines, stop_workers_at_the_time_limit, thread, Harness,
+    answer, refusal_lines, stop_sessions_at_the_time_limit, thread, Harness,
 };
 use crate::fixtures::runner_lib;
 use anyhow::{ensure, Context, Result};
@@ -1448,7 +1448,7 @@ fn a_cite_gate_with_no_time_left_leaves_its_notes_unacknowledged() -> Result<()>
 #[test]
 fn a_cut_off_cite_gate_leaves_its_notes_unacknowledged() -> Result<()> {
     let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
-    stop_workers_at_the_time_limit(&h, "*.r1g")?;
+    stop_sessions_at_the_time_limit(&h, "*.r1g")?;
     let out = gate_run(&h, refused(), cross(vec![], vec![], &[]))?;
     assert!(h.calls().contains("start trial-test.r1g"));
     assert_gate_notes_wait(

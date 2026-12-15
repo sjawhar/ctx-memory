@@ -7,7 +7,7 @@ use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::thread_fixtures::{
-    answer, field, refusal_lines, stage_round, stop_workers_at_the_time_limit, thread, Harness,
+    answer, field, refusal_lines, stage_round, stop_sessions_at_the_time_limit, thread, Harness,
 };
 
 fn action(h: &Harness, done: &[&str]) -> Result<String> {
@@ -223,7 +223,7 @@ fn a_shared_session_stopped_at_its_time_limit_counts_each_thread_failed_once() -
         shared_window(&h)?;
         h.put("answers", &answers)?;
         if hook {
-            stop_workers_at_the_time_limit(&h, "*w[0-9]*")?;
+            stop_sessions_at_the_time_limit(&h, "*w[0-9]*")?;
         }
         let out = h.run("run_thread_round 1")?;
         ensure!(
@@ -258,7 +258,7 @@ fn threads_a_shared_session_ran_out_of_time_on_run_alone_and_then_block() -> Res
     let h = Harness::new("thread-time-limit-livelock")?;
     shared_window(&h)?;
     h.put("answers", &json!(vec![json!({"done":[]}); 20]))?;
-    stop_workers_at_the_time_limit(&h, "*w[0-9]*")?;
+    stop_sessions_at_the_time_limit(&h, "*w[0-9]*")?;
     let out = h.run("run_threads")?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     ensure!(!out.status.success(), "the run passed: {stderr}");
@@ -308,7 +308,7 @@ fn a_thread_isolated_after_a_shared_time_limit_that_finishes_alone_is_cleared() 
     let h = Harness::new("thread-time-limit-cleared")?;
     shared_window(&h)?;
     h.put("answers", &json!([{"done":[]}, {}, {}]))?;
-    stop_workers_at_the_time_limit(&h, "*.r1w1")?;
+    stop_sessions_at_the_time_limit(&h, "*.r1w1")?;
     let out = h.run("run_threads")?;
     ensure!(
         out.status.success(),
@@ -421,7 +421,7 @@ fn a_cross_step_its_time_limit_stopped_keeps_the_rounds_threads_without_notes() 
     let h = Harness::new("thread-cross-time-limit")?;
     stage_round(&h)?;
     h.put("answers", &json!([noting_a(), {}]))?;
-    stop_workers_at_the_time_limit(&h, "*.r1x")?;
+    stop_sessions_at_the_time_limit(&h, "*.r1x")?;
     let out = h.run("run_thread_round 1")?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     ensure!(!out.status.success(), "the round passed: {stderr}");
@@ -451,7 +451,7 @@ fn the_next_run_works_only_the_noted_thread_after_a_cut_off_cross_step() -> Resu
     let h = Harness::new("thread-cross-cut-off-next-run")?;
     stage_round(&h)?;
     h.put("answers", &json!([noting_a(), {}]))?;
-    stop_workers_at_the_time_limit(&h, "*.r1x")?;
+    stop_sessions_at_the_time_limit(&h, "*.r1x")?;
     let first = h.run("run_thread_round 1")?;
     ensure!(
         !first.status.success(),

@@ -481,9 +481,10 @@ $(printf '%s' "$completed_handoffs" | jq -c '.[]')
 EOF
 	handoff_waiting="$(printf '%s' "$thread_state" | jq -c '[.notes[]|select(.ack==null)|.thread]|unique')"
 	# A waiting thread's failure names the started session that last held one of the waiting notes
-	# that count the failure. Notes no session was given, and notes whose acknowledgement the undone
-	# cite check dropped (cross_uncounted), count none. A thread whose waiting notes are all of those
-	# gets back its state from before the round and counts no failure.
+	# that count the failure. Notes no session was given, notes whose acknowledgement the undone
+	# cite check dropped, and notes of a cite gate that did not start or did not finish
+	# (cross_uncounted) count none. A thread whose waiting notes are all of those gets back its
+	# state from before the round and counts no failure.
 	thread_state="$(printf '%s\n' "$thread_state" "$round_state_before" "$handoff_waiting" "$round_notes" \
 		"${note_sessions:-[]}" "${cross_uncounted:-[]}" |
 		jq -cs -L "$runner_lib" --arg session "${cross_dir##*/}" --arg at "$handoff_at" '
