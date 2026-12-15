@@ -340,8 +340,8 @@ The output directory contains:
   (`review_waiting_B`: `y` while B's thread state still lists one when B ends; `abandoned` when it
   lists none and every B review verdict for the record is `none`, as when the runner dropped the
   review after two sessions gave no verdict; `n` otherwise), whether run B left the record
-  unjudged (`unjudged_B`: `y` when a note naming one of the record's settling pointers was still
-  unacknowledged in B's thread state when B ended, or when no worker session that finished
+  unjudged (`unjudged_B`: `y` when a note for the record naming one of its settling pointers was
+  still unacknowledged in B's thread state when B ended, or when no worker session that finished
   normally, result status 0, was given one of its settling threads; a settling thread is the
   `thread_key` of a settling pointer, or, for reach `cited`, a thread of the record that the trial
   replays; `n` otherwise), the cross and gate sessions that finished normally and still left such

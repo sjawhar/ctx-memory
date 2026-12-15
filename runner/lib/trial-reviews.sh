@@ -163,11 +163,12 @@ record_review_waiting() {
 }
 
 # Record $1's unjudged_B and settling_note_left_B, tab-separated, for its settling pointers $2 (a
-# JSON list), from run_b_judging's file. unjudged_B is y when a note naming a settling pointer still
-# waited as B ended, or when no finished worker was given a settling thread (the thread_key of a
-# settling pointer or, for reach `cited`, a replayed thread of the record). settling_note_left_B
-# is, for each thread of those waiting notes, once, its failure sessions that finished normally as
-# cross or gate sessions and that a notes file shows were handed one of them; summed; - for none.
+# JSON list), from run_b_judging's file. unjudged_B is y when a note for the record naming one of
+# its settling pointers still waited as B ended, or when no finished worker was given a settling
+# thread (the thread_key of a settling pointer or, for reach `cited`, a replayed thread of the
+# record). settling_note_left_B is, for each thread of those waiting notes, once, its failure
+# sessions that finished normally as cross or gate sessions and that a notes file shows were handed
+# one of them; summed; - for none.
 record_judging() {
 	jq -rn -L "$trial_lib" --arg record "$1" --argjson pointers "$2" --slurpfile judging "$scratch/c3-judging.json" \
 		--rawfile settling "$out/settling.tsv" --rawfile threads "$scratch/threads" \
@@ -179,7 +180,7 @@ record_judging() {
 			| if .[8] == "cited" then
 				($record_threads[] | select(.record == $record) | .answer.data.threads[]?.thread_key | select(IN($trial[])))
 			  elif .[4] != "-" then .[4] else empty end] | unique) as $settling_threads
-		| [$b.notes[] | select(.ack == null and (.pointer | IN($pointers[])))] as $waiting
+		| [$b.notes[] | select(.ack == null and .record == $record and (.pointer | IN($pointers[])))] as $waiting
 		| ([$waiting | group_by(.thread)[] | . as $thread_notes
 			| ([$b.handed[] | . as $row | select(any($thread_notes[]; note_identity == ($row | note_identity)))
 				| .session | strings] | unique) as $holders

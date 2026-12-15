@@ -368,8 +368,10 @@ thread)
  *refused*) echo '{"version":1,"command":"thread","error":{"message":"invalid or unregistered pointer"}}'; exit 1 ;;
  *) eval "last=\${$#}"; keys="$(jq -nc --arg key "${last%%/*}" '[$key]')" ;;
  esac
+ # A test names thread keys that hold no stored message in empty-keys, one a line.
  count=2; [ ! -f "$TEST_ROOT/no-eligible" ] || count=0
- jq -nc --argjson keys "$keys" --argjson count "$count" '{data:{threads:[$keys[]|{thread_key:.,records:[],stored_messages:$count}]}}' ;;
+ empty='[]'; [ ! -f "$TEST_ROOT/empty-keys" ] || empty=$(jq -Rnc '[inputs]' < "$TEST_ROOT/empty-keys")
+ jq -nc --argjson keys "$keys" --argjson count "$count" --argjson empty "$empty" '{data:{threads:[$keys[]|. as $key|{thread_key:$key,records:[],stored_messages:(if any($empty[];.==$key) then 0 else $count end)}]}}' ;;
 record)
  if [ -f "$TEST_ROOT/hold-records" ] && grep -qs '^trial-C' "$TEST_ROOT/replays"; then : > "$TEST_ROOT/records-started"; sleep 5; fi
  path="$3"

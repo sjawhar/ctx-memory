@@ -3,7 +3,9 @@
 //! `c3.tsv`, each put's `kept`, and whether a run, and the projected cost, is complete. The rig
 //! and its review fixtures are the driver's.
 
-use super::{put_reviews, review_rig, succeeded, table, three_batches_of_a, Rig};
+use super::{
+    put_reviews, review_rig, rule_github, succeeded, table, three_batches_of_a, Rig, COMMIT,
+};
 use anyhow::{Context as _, Result};
 use serde_json::json;
 
@@ -373,14 +375,16 @@ fn settling_note(ack: &serde_json::Value) -> serde_json::Value {
         "pointer": "echo:C0EXAMPLE01/reply", "change": "settle", "ack": ack})
 }
 
-/// A note of one of a record's settling pointers still unacknowledged when run B ends leaves the
-/// record unjudged in B, whether no session was ever given it or the cross chunk given it was cut
-/// off. `settling_note_left_B` counts the cross and gate sessions that finished normally and still
-/// left such a note, from the sessions the runner listed for its thread's failures: a chunk cut
-/// off by its time limit, or a worker, is not one. Both records of the rig settle on that pointer.
+/// A note for the record of one of its settling pointers still unacknowledged when run B ends
+/// leaves the record unjudged in B, whether no session was ever given it or the cross chunk given
+/// it was cut off. A note for another record does not, though both records of the rig settle on
+/// that pointer. `settling_note_left_B` counts the cross and gate sessions that finished normally
+/// and still left such a note, from the sessions the runner listed for its thread's failures: a
+/// chunk cut off by its time limit, or a worker, is not one.
 #[test]
 fn thread_trial_marks_a_record_whose_settling_note_still_waits_unjudged() -> Result<()> {
-    // Never offered: the note waits, and no session was handed it.
+    // Never offered: the note for example.md waits, and no session was handed it. other.md's
+    // worker finished, and no note for other.md waits.
     let rig = Rig::new()?;
     put_reviews(&rig)?;
     std::fs::write(
@@ -388,8 +392,8 @@ fn thread_trial_marks_a_record_whose_settling_note_still_waits_unjudged() -> Res
         b_thread_state(&json!([settling_note(&json!(null))]), &json!({})),
     )?;
     succeeded(&rig.run(false, false)?)?;
-    for record in ["decisions/example.md", "decisions/other.md"] {
-        assert_eq!(c3_value(&rig, record, "unjudged_B")?, "y", "{record}");
+    for (record, unjudged) in [("decisions/example.md", "y"), ("decisions/other.md", "n")] {
+        assert_eq!(c3_value(&rig, record, "unjudged_B")?, unjudged, "{record}");
         assert_eq!(
             c3_value(&rig, record, "settling_note_left_B")?,
             "-",
@@ -576,5 +580,30 @@ fn thread_trial_reads_a_record_a_finished_session_judged_as_judged() -> Result<(
             "{record}"
         );
     }
+    Ok(())
+}
+
+/// A record reached only by citation (`reach` `cited`: its settling pointer, a commit, is not
+/// eligible, and its thread holds no stored message, so it is not replayed) is judged when a
+/// finished worker was given one of the record's replayed threads.
+#[test]
+fn thread_trial_reads_a_cited_record_a_finished_worker_worked_as_judged() -> Result<()> {
+    let rig = Rig::new()?;
+    rule_github(&rig, true)?;
+    std::fs::write(
+        rig.root.join("settling.txt"),
+        format!("decisions/example.md\techo:C0EXAMPLE01/reply\ndecisions/other.md\t{COMMIT}\n"),
+    )?;
+    std::fs::write(rig.root.join("empty-keys"), "github:example-org\n")?;
+    succeeded(&rig.run(false, false)?)?;
+    let settling = table(&rig, "settling.tsv")?;
+    let row = settling
+        .iter()
+        .find(|r| r.first().map(String::as_str) == Some("decisions/other.md"))
+        .context("no settling row for other.md")?;
+    // The settling pointer's own thread was given to no worker.
+    assert_eq!(row.get(6).map(String::as_str), Some("n"));
+    assert_eq!(row.get(8).map(String::as_str), Some("cited"));
+    assert_eq!(c3_value(&rig, "decisions/other.md", "unjudged_B")?, "n");
     Ok(())
 }
