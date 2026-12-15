@@ -141,10 +141,11 @@ def failed_pointers:
 # read, and each failed pointer is listed under its error. An answer to a call that asked for JSON
 # (a read tool, or `--json`) that is no JSON is `unparsed` and reads nothing. A text answer of a
 # resolve of pointers that exited 0 reads each pointer argument its text holds, since ctx prints
-# each pointer it answers. A text thread answer reads the
-# whole thread only for one pointer, without `--newest` and without a `  not found` line;
-# otherwise its result is `threads`, `newest` or `not-found`, and the session is UNKNOWN. JSON
-# thread reads use their records instead.
+# each pointer it answers; one that holds none of them is `unnamed` and reads nothing, so its
+# session is UNKNOWN rather than a session that read nothing. A text thread answer reads the
+# whole thread only for one pointer, without `--newest`, without a `  not found` line and when it
+# holds that pointer; otherwise its result is `threads`, `newest`, `not-found` or `unnamed`, and
+# the session is UNKNOWN. JSON thread reads use their records instead.
 def row($call; $end; $session; $hashes):
   $call.facts as $facts
   | ($facts.command | startswith("resolve")) as $resolve
@@ -169,7 +170,9 @@ def row($call; $end; $session; $hashes):
        if ($pointer_words | length) > 1 then "threads"
        elif any($facts.words[]; . == "--newest" or startswith("--newest=")) then "newest"
        elif ($answer | split("\n") | index("  not found") != null) then "not-found"
+       elif ($named | length) == 0 then "unnamed"
        else "ok" end
+     elif $outcome == "ok" and ($asked_json | not) and ($named | length) == 0 then "unnamed"
      else $outcome end) as $result
   | ($result | IN("ok", "partial")) as $read
   | {session: $session, call: $call.id, command: $facts.command,

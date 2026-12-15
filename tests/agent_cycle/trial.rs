@@ -2641,7 +2641,7 @@ exec /usr/bin/jq "$@"
                     bash_call(
                         "read-1",
                         "ctx resolve echo:C0EXAMPLE01/reply",
-                        "Settled source",
+                        "echo:C0EXAMPLE01/reply Settled source",
                     ),
                 )?;
             }

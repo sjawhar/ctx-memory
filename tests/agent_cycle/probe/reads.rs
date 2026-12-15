@@ -384,7 +384,9 @@ fn the_reads_program_reads_a_text_answer_of_pointers_from_its_arguments() -> Res
 }
 
 /// ctx prints each pointer its text answer holds, so a text resolve reads only the pointer
-/// arguments its own answer names: an answer about another pointer credits nothing.
+/// arguments its own answer names. An answer that names some of them is `ok` and credits those;
+/// one that names none is `unnamed`, which reads nothing, so the trial counts its session
+/// UNKNOWN rather than as a session that read nothing.
 #[test]
 fn a_text_resolve_reads_only_the_pointers_its_answer_names() -> Result<()> {
     let rig = Rig::new()?;
@@ -405,19 +407,29 @@ fn a_text_resolve_reads_only_the_pointers_its_answer_names() -> Result<()> {
         Some(&json!(["echo:C0EXAMPLE01/101"])),
         "{row}"
     );
-    // An answer that names no pointer the call asked for credits nothing at all.
-    let row = one_row(reads(&resolve_events(
-        "ctx resolve echo:C0EXAMPLE01/102",
-        &other,
-    )?)?)?;
-    assert_eq!(row.get("result"), Some(&json!("ok")), "{row}");
-    assert_eq!(row.get("pointers"), Some(&json!([])), "{row}");
+    // An answer that names no pointer the call asked for, or that is no ctx answer at all.
+    for (command, output_text) in [
+        ("ctx resolve echo:C0EXAMPLE01/102", None),
+        ("ctx resolve echo:C0EXAMPLE01/102", Some("x")),
+    ] {
+        let mut events = resolve_events(command, &other)?;
+        if let Some(text) = output_text {
+            set(
+                events.get_mut(1).context("no end event")?,
+                "/result/content/0/text",
+                json!(text),
+            )?;
+        }
+        let row = one_row(reads(&events)?)?;
+        assert_eq!(row.get("result"), Some(&json!("unnamed")), "{row}");
+        assert_eq!(row.get("pointers"), Some(&json!([])), "{row}");
+    }
     Ok(())
 }
 
 /// ctx's text answer prints each message's pointer (src/record.rs), so a text thread read names
-/// its thread only when its answer holds the pointer it asked for: an answer about another
-/// thread names none.
+/// its thread only when its answer holds the pointer it asked for. An answer about another
+/// thread is `unnamed`: it names no thread, and the trial counts its session UNKNOWN.
 #[test]
 fn a_text_thread_read_names_its_thread_only_when_the_answer_holds_it() -> Result<()> {
     let rig = Rig::new()?;
@@ -442,7 +454,7 @@ fn a_text_thread_read_names_its_thread_only_when_the_answer_holds_it() -> Result
         "ctx resolve --thread echo:C0EXAMPLE02/1",
         &thread,
     )?)?)?;
-    assert_eq!(row.get("result"), Some(&json!("ok")), "{row}");
+    assert_eq!(row.get("result"), Some(&json!("unnamed")), "{row}");
     assert_eq!(row.get("thread"), Some(&json!(null)), "{row}");
     assert_eq!(row.get("pointers"), Some(&json!([])), "{row}");
     Ok(())
@@ -603,7 +615,8 @@ fn the_reads_program_distinguishes_cut_notices_from_page_continuations() -> Resu
             json!({"type":"tool_execution_start", "toolCallId":"notice", "toolName":"bash",
                    "args":{"command":"ctx resolve echo:C0EXAMPLE01/101"}}),
             json!({"type":"tool_execution_end", "toolCallId":"notice", "toolName":"bash",
-                   "result":{"content":[{"type":"text","text":format!("answer\n{notice}")}],
+                   "result":{"content":[{"type":"text",
+                                         "text":format!("echo:C0EXAMPLE01/101 answer\n{notice}")}],
                              "details":{}}, "isError":false}),
         ];
         let row = one_row(reads(&events)?)?;

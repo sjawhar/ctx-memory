@@ -340,8 +340,9 @@ The output directory contains:
   for a resolve that asked for JSON and got none; `cut` when omp cut its answer, as its details
   or its own notice lines say; `threads` for a text read of more than one thread; `newest` for a
   text thread read with `--newest`; `not-found` for a text thread answer containing ctx's
-  `  not found` line; `malformed` for an end event this program does not read as an answer at
-  all; `exit-<n>`, `too-long`, `error` or `unfinished`. An end is read only when its `result` is
+  `  not found` line; `unnamed` for a text resolve or text thread read whose answer names none of
+  the pointers it asked for; `malformed` for an end event this program does not read as an answer
+  at all; `exit-<n>`, `too-long`, `error` or `unfinished`. An end is read only when its `result` is
   an object, its `content` a list of objects holding a text item that is not empty, its `isError`
   a boolean, its `details` and their `meta` objects or absent, and its `isError` and `exitCode`
   agree (an answer over the read limit is the one error at exit 0, and says so with `tooLong`);
@@ -357,7 +358,8 @@ The output directory contains:
   whole answer, so its other records are read; a failed pointer is listed under its error (ctx's
   `not found` or `invalid or unregistered pointer`; any other error is `(withheld)`), never as read.
   A text answer of a resolve of pointers that ended `ok` reads each pointer argument its text
-  holds, since ctx prints each pointer it answers (`src/record.rs`). A text thread
+  holds, since ctx prints each pointer it answers (`src/record.rs`); one that holds none of them
+  is `unnamed` and reads nothing. A text thread
   answer reads its thread and no pointer only when it names one pointer, its answer holds that
   pointer, and it has no `--newest` limit
   and no `  not found` line. A JSON thread answer counts only its returned pointers, never a whole
