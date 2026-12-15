@@ -19,7 +19,7 @@ const OWNER: &str = "other-org";
 const NAME: &str = "memory";
 
 /// A private remote with the fixture tree on `main`, and the GitHub that guards it.
-fn private_remote(label: &str) -> Result<(std::path::PathBuf, FakeGithub)> {
+fn private_remote(label: &str) -> Result<(support::ScratchDir, FakeGithub)> {
     let root = scratch(label)?;
     let seed = root.join("seed");
     support::write_source_tree(&seed)?;

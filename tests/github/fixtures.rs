@@ -17,10 +17,84 @@ use serde_json::{json, Value};
 use crate::support;
 use crate::support::fake_http::{Recorded, Response};
 
-pub(super) fn scratch(label: &str) -> Result<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join(format!("ctx-github-it-{label}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
+pub(super) struct Scratch(std::path::PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) fn scratch(label: &str) -> Result<Scratch> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    loop {
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ctx-github-it-{label}-{}-{number}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(Scratch(dir)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+}
+
+#[test]
+fn scratch_is_removed_after_return_error_and_unwind() -> Result<()> {
+    let normal_path;
+    {
+        let dir = scratch("cleanup-return")?;
+        normal_path = dir.to_path_buf();
+        std::fs::write(dir.join("fixture"), b"live")?;
+        assert!(normal_path.join("fixture").exists());
+    }
+    assert!(!normal_path.exists());
+
+    let mut error_path = None;
+    let result: Result<()> = (|| {
+        let dir = scratch("cleanup-error")?;
+        error_path = Some(dir.to_path_buf());
+        Err(anyhow!("expected error"))
+    })();
+    assert!(result.is_err());
+    assert!(!error_path.context("scratch was not created")?.exists());
+
+    let mut unwind_path = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+        let dir = scratch("cleanup-unwind")?;
+        unwind_path = Some(dir.to_path_buf());
+        std::panic::resume_unwind(Box::new("expected unwind"))
+    }));
+    assert!(result.is_err());
+    assert!(!unwind_path.context("scratch was not created")?.exists());
+    Ok(())
+}
+
+#[test]
+fn scratches_with_the_same_label_have_independent_lifetimes() -> Result<()> {
+    let first = scratch("cleanup-same-label")?;
+    let first_path = first.to_path_buf();
+    let second = scratch("cleanup-same-label")?;
+    let second_path = second.to_path_buf();
+    assert_ne!(first_path, second_path);
+    std::fs::write(second.join("fixture"), b"live")?;
+
+    drop(first);
+    assert!(!first_path.exists());
+    assert_eq!(std::fs::read(second.join("fixture"))?, b"live");
+    drop(second);
+    assert!(!second_path.exists());
+    Ok(())
 }
 
 /// The `StreamEnd` of each stream the run reported: its id, status, cursor, and error.
@@ -552,9 +626,10 @@ pub(super) fn busy_comment(id: u64, updated: &str) -> Value {
 /// Runs one fetch of `example-org/busy` from 2026-10-01, and returns its records' pointers.
 pub(super) fn fetch_busy(address: SocketAddr, label: &str) -> Result<BTreeSet<String>> {
     let messages = against(address, || {
+        let state = scratch(label)?;
         run_fetch(
             json!({ "installations": [1_000_002] }),
-            scratch(label)?,
+            state.to_path_buf(),
             BTreeMap::from([(BUSY_STREAM.to_owned(), "2026-10-01T00:00:00Z".to_owned())]),
         )
     })?;

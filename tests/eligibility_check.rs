@@ -111,7 +111,7 @@ fn messages(with_ready: bool) -> Vec<Message> {
 
 /// A scratch share holding `WINDOW`, and a tree whose GitHub source names `example-person`.
 struct Fixture {
-    root: PathBuf,
+    root: support::ScratchDir,
 }
 
 impl Fixture {
@@ -262,12 +262,6 @@ impl Fixture {
             command.env("PATH", path);
         }
         command
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 

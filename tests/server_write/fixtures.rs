@@ -8,6 +8,353 @@ use serde_json::{json, Value};
 use crate::support;
 use crate::support::{commit, git, remote_of};
 
+#[test]
+fn fixture_guard_removes_scratch_on_error_and_unwind() -> Result<()> {
+    let normal = {
+        let root = support::scratch("fixture-normal")?;
+        let path = root.to_path_buf();
+        std::fs::write(root.join("file"), "owned")?;
+        assert!(path.exists());
+        path
+    };
+    assert!(!normal.exists(), "scratch remained at {}", normal.display());
+    for unwind in [false, true] {
+        let root = support::scratch("fixture-guard")?;
+        let path = root.to_path_buf();
+        let result = std::panic::catch_unwind(|| -> Result<()> {
+            let _tree = support::FixtureTree::new(root);
+            if unwind {
+                std::panic::resume_unwind(Box::new("fixture failure"));
+            }
+            anyhow::bail!("fixture failure");
+        });
+        assert!(if unwind {
+            result.is_err()
+        } else {
+            matches!(result, Ok(Err(_)))
+        });
+        assert!(!path.exists(), "fixture remained at {}", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forced_server_stop_kills_a_live_grandchild() -> Result<()> {
+    let root = support::scratch("server-child-guard")?;
+    let pid_file = root.join("pid");
+    let mut command = std::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            "trap '' TERM; sh -c 'sleep 300 & echo $! > \"$1\"; wait' sh \"$1\" & wait",
+            "sh",
+        ])
+        .arg(&pid_file);
+    let mut child = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::Inherit,
+        support::supervisor::Output::Inherit,
+    )?;
+    let pid: u32 = within(10, || {
+        Ok(std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok()))
+    })?;
+    let status = || std::fs::read_to_string(format!("/proc/{pid}/status")).ok();
+    assert!(status().is_some(), "the control grandchild was not running");
+    child.stop_after(std::time::Duration::ZERO);
+    within(10, || {
+        let live = status().is_some_and(|text| {
+            text.lines()
+                .find(|line| line.starts_with("State:"))
+                .is_some_and(|line| !line.contains("Z (zombie)"))
+        });
+        Ok((!live).then_some(()))
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervised_server_stops_on_error_and_unwind() -> Result<()> {
+    let root = support::scratch("server-error-and-unwind")?;
+    for unwind in [false, true] {
+        let pid_file = root.join(if unwind { "panic-pid" } else { "error-pid" });
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 300 & echo $! > \"$1\"; wait", "sh"])
+            .arg(&pid_file);
+        let server = support::ServerChild::spawn(
+            &mut command,
+            support::supervisor::Output::Inherit,
+            support::supervisor::Output::Inherit,
+        )?;
+        let server_pid = server.id();
+        let descendant: u32 = within(10, || {
+            Ok(std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok()))
+        })?;
+        assert!(Path::new(&format!("/proc/{descendant}")).exists());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            let _server = server;
+            if unwind {
+                std::panic::resume_unwind(Box::new("expected unwind"));
+            }
+            anyhow::bail!("expected early return");
+        }));
+        assert!(if unwind {
+            outcome.is_err()
+        } else {
+            matches!(outcome, Ok(Err(_)))
+        });
+        for pid in [server_pid, descendant] {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "process {pid} was not reaped"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A real process which leaves one zombie and one environment-cleared child behind.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "entry point for the supervisor orphan regression"]
+fn supervisor_fixture_process() -> Result<()> {
+    let Some(root) = std::env::var_os("CTX_SUPERVISOR_FIXTURE_DIR") else {
+        return Ok(());
+    };
+    let root = std::path::PathBuf::from(root);
+    let live = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 300"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .spawn()?;
+    // The fork child only calls _exit, which is safe after forking the test harness.
+    let zombie = unsafe { libc::fork() };
+    if zombie == 0 {
+        unsafe { libc::_exit(0) };
+    }
+    anyhow::ensure!(
+        zombie > 0,
+        "forking the zombie: {}",
+        std::io::Error::last_os_error()
+    );
+    within(10, || {
+        let status = std::fs::read_to_string(format!("/proc/{zombie}/status"))?;
+        Ok(status
+            .lines()
+            .any(|line| line.starts_with("State:") && line.contains("Z (zombie)"))
+            .then_some(()))
+    })?;
+    std::fs::write(root.join("pids"), format!("{zombie} {}\n", live.id()))?;
+    within(30, || Ok(root.join("exit").exists().then_some(())))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn assert_adopted_children(server_pid: u32, zombie: u32, live: u32) -> Result<()> {
+    let mut adopted_by = Vec::new();
+    for pid in [zombie, live] {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        if pid == zombie {
+            assert!(status
+                .lines()
+                .any(|line| line.starts_with("State:") && line.contains("Z (zombie)")));
+        }
+        let parent: u32 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .context("missing adopted parent")?
+            .trim()
+            .parse()?;
+        assert_ne!(parent, server_pid);
+        assert_ne!(
+            parent,
+            std::process::id(),
+            "the test process adopted a server child"
+        );
+        adopted_by.push(parent);
+    }
+    assert_eq!(
+        adopted_by.first(),
+        adopted_by.get(1),
+        "children reached different supervisors"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_reaps_already_zombie_and_live_reparented_children() -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let root = support::scratch("server-reparented")?;
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "fixtures::supervisor_fixture_process",
+            "--nocapture",
+        ])
+        .env("CTX_SUPERVISOR_FIXTURE_DIR", &root)
+        .env("CTX_TEST_SERVER_OWNER", "positive-control");
+    let mut server = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::Piped,
+        support::supervisor::Output::Piped,
+    )?;
+    let server_pid = server.id();
+    within(10, || {
+        let parent_env = std::fs::read(format!("/proc/{server_pid}/environ"))?;
+        Ok(parent_env
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == b"CTX_TEST_SERVER_OWNER=positive-control")
+            .then_some(()))
+    })?;
+    let (zombie, live) = within(10, || {
+        let Some(text) = std::fs::read_to_string(root.join("pids")).ok() else {
+            return Ok(None);
+        };
+        let mut pids = text
+            .split_whitespace()
+            .filter_map(|value| value.parse::<u32>().ok());
+        Ok(pids.next().zip(pids.next()))
+    })?;
+    let mut pinned = Vec::new();
+    for pid in [zombie, live] {
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        anyhow::ensure!(
+            raw >= 0,
+            "opening pidfd for {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        pinned.push(unsafe { OwnedFd::from_raw_fd(i32::try_from(raw)?) });
+    }
+    let before = std::fs::read_to_string(format!("/proc/{zombie}/status"))?;
+    assert!(before
+        .lines()
+        .any(|line| line.starts_with("State:") && line.contains("Z (zombie)")));
+    let live_env = std::fs::read(format!("/proc/{live}/environ"))?;
+    assert!(!live_env
+        .split(|byte| *byte == 0)
+        .any(|entry| entry.starts_with(b"CTX_TEST_SERVER_OWNER=")));
+
+    let mut other = std::process::Command::new("/bin/sh");
+    other.args(["-c", "exec sleep 300"]);
+    let mut other = support::ServerChild::spawn(
+        &mut other,
+        support::supervisor::Output::Inherit,
+        support::supervisor::Output::Inherit,
+    )?;
+    assert!(other.try_wait()?.is_none());
+    std::fs::write(root.join("exit"), "")?;
+    let ended = within(30, || {
+        Ok(server.probe()?.filter(std::process::ExitStatus::success))
+    })?;
+    assert!(ended.success());
+    assert_adopted_children(server_pid, zombie, live)?;
+    drop(server);
+    for (fd, pid) in pinned.iter().zip([zombie, live]) {
+        let alive = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), 0, 0, 0) };
+        assert_eq!(alive, -1, "the exact child was not reaped");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} was not reaped"
+        );
+    }
+    assert!(
+        other.try_wait()?.is_none(),
+        "cleanup stopped another server"
+    );
+    drop(other);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervisor_preserves_server_streams_and_exit_status() -> Result<()> {
+    use std::io::Read as _;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let root = support::scratch("supervisor-streams")?;
+    let log = root.join("stderr");
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", "printf stdout; printf stderr >&2; exit 23"]);
+    let mut child = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::Piped,
+        support::supervisor::Output::File(std::fs::File::create(&log)?),
+    )?;
+    let status = child.wait()?;
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .context("missing server stdout")?
+        .read_to_string(&mut stdout)?;
+    assert_eq!(status.code(), Some(23));
+    assert_eq!(stdout, "stdout");
+    assert_eq!(std::fs::read_to_string(log)?, "stderr");
+
+    let mut sleeper = std::process::Command::new("/bin/sh");
+    sleeper.args(["-c", "exec sleep 300"]);
+    let mut sleeper = support::ServerChild::spawn(
+        &mut sleeper,
+        support::supervisor::Output::Inherit,
+        support::supervisor::Output::Inherit,
+    )?;
+    sleeper.terminate()?;
+    assert_eq!(sleeper.wait()?.signal(), Some(libc::SIGTERM));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forced_stop_does_not_run_the_graceful_shutdown_handler() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let root = support::scratch("server-force-versus-term")?;
+    for force in [false, true] {
+        let label = if force { "force" } else { "graceful" };
+        let ready = root.join(format!("{label}-ready"));
+        let terminated = root.join(format!("{label}-term"));
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap 'printf term > \"$1\"; exit 0' TERM; printf ready > \"$2\"; while :; do sleep 0.1; done",
+                "sh",
+            ])
+            .arg(&terminated)
+            .arg(&ready);
+        let mut server = support::ServerChild::spawn(
+            &mut command,
+            support::supervisor::Output::Inherit,
+            support::supervisor::Output::Inherit,
+        )?;
+        support::wait_for_path(&ready, "the shutdown handler starting")?;
+        if force {
+            server.force_stop()?;
+            assert_eq!(server.wait()?.signal(), Some(libc::SIGKILL));
+            assert!(!terminated.exists(), "force-stop ran the shutdown handler");
+        } else {
+            server.terminate()?;
+            assert!(server.wait()?.success());
+            assert_eq!(std::fs::read_to_string(&terminated)?, "term");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn good_record() -> String {
     support::cited_record()
 }

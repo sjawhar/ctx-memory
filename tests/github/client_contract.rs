@@ -68,9 +68,10 @@ fn mints_read_only_tokens_per_installation() -> Result<()> {
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
     let outcome = (|| -> Result<Vec<Message>> {
+        let state = scratch("mint")?;
         let request = fetch_request(
             json!({ "installations": [1_000_002, 1_000_001] }),
-            scratch("mint")?,
+            state.to_path_buf(),
         )?;
         let mut messages = Vec::new();
         GithubSource::new().run(&request, &mut |message| {
@@ -176,7 +177,8 @@ fn empty_repository_commits_409_is_not_a_stream_error() -> Result<()> {
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
     let outcome = (|| -> Result<Vec<Message>> {
-        let request = fetch_request(json!({ "installations": [1_000_002] }), scratch("empty")?)?;
+        let state = scratch("empty")?;
+        let request = fetch_request(json!({ "installations": [1_000_002] }), state.to_path_buf())?;
         let mut messages = Vec::new();
         GithubSource::new().run(&request, &mut |message| {
             messages.push(message);
@@ -249,7 +251,8 @@ fn a_repository_listed_without_an_id_is_not_read_and_a_warning_says_so() -> Resu
     std::env::set_var("CTX_GITHUB_API", api.url(""));
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
     let outcome = (|| -> Result<Vec<Message>> {
-        let request = fetch_request(json!({ "installations": [1_000_002] }), scratch("no-id")?)?;
+        let state = scratch("no-id")?;
+        let request = fetch_request(json!({ "installations": [1_000_002] }), state.to_path_buf())?;
         let mut messages = Vec::new();
         GithubSource::new().run(&request, &mut |message| {
             messages.push(message);
@@ -326,7 +329,8 @@ fn an_empty_repository_is_a_quiet_stream_whose_cursor_moves() -> Result<()> {
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
     let outcome = (|| -> Result<Vec<Message>> {
-        let request = fetch_request(json!({ "installations": [1_000_002] }), scratch("quiet")?)?;
+        let state = scratch("quiet")?;
+        let request = fetch_request(json!({ "installations": [1_000_002] }), state.to_path_buf())?;
         let mut messages = Vec::new();
         GithubSource::new().run(&request, &mut |message| {
             messages.push(message);
@@ -399,7 +403,8 @@ fn a_rate_limited_listing_holds_its_cursor_instead_of_erroring() -> Result<()> {
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
     let outcome = (|| -> Result<Vec<Message>> {
-        let request = fetch_request(json!({ "installations": [1_000_002] }), scratch("busy")?)?;
+        let state = scratch("busy")?;
+        let request = fetch_request(json!({ "installations": [1_000_002] }), state.to_path_buf())?;
         let mut messages = Vec::new();
         GithubSource::new().run(&request, &mut |message| {
             messages.push(message);
@@ -485,9 +490,10 @@ fn a_throttled_repository_listing_skips_one_installation_only() -> Result<()> {
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
     let outcome = (|| -> Result<Vec<Message>> {
+        let state = scratch("throttled-listing")?;
         let request = fetch_request(
             json!({ "installations": [1_000_002, 1_000_001] }),
-            scratch("throttled-listing")?,
+            state.to_path_buf(),
         )?;
         let mut messages = Vec::new();
         GithubSource::new().run(&request, &mut |message| {
@@ -563,7 +569,8 @@ fn a_plus_in_the_default_branch_reaches_github_percent_encoded() -> Result<()> {
     std::env::set_var("CTX_CREDENTIAL_GITHUB_APP", &credential);
 
     let outcome = (|| -> Result<Vec<Message>> {
-        let request = fetch_request(json!({ "installations": [1_000_002] }), scratch("plus")?)?;
+        let state = scratch("plus")?;
+        let request = fetch_request(json!({ "installations": [1_000_002] }), state.to_path_buf())?;
         let mut messages = Vec::new();
         GithubSource::new().run(&request, &mut |message| {
             messages.push(message);
@@ -881,7 +888,6 @@ fn a_public_repository_lookup_retries_a_secondary_limit() -> Result<()> {
     assert!(crate::fixtures::fetched_window(&root)?
         .0
         .contains(&"github:example-org/public#1".to_owned()));
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -964,6 +970,5 @@ fn a_public_lookup_stop_keeps_every_existing_github_cursor() -> Result<()> {
         String::from_utf8_lossy(&second.stderr).contains("GitHub limited the request rate again")
     );
     assert_eq!(api.hits("/repos/example-org/public")?, 3);
-    std::fs::remove_dir_all(root)?;
     Ok(())
 }

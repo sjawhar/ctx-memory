@@ -683,6 +683,7 @@ impl Stalled {
 /// and stops it.
 fn stalled_server(label: &str, pipes: Pipes) -> Result<Stalled> {
     use std::io::{BufRead as _, Read as _};
+    use std::os::fd::{FromRawFd as _, IntoRawFd as _};
     let tree = fixture_tree(label)?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
     let (stdout, stdout_writer) = std::io::pipe()?;
@@ -703,12 +704,16 @@ fn stalled_server(label: &str, pipes: Pipes) -> Result<Stalled> {
     command
         .args(["--memory", tree_text, "serve", "--tailnet-listen"])
         .args(["127.0.0.1:0", "--pull-interval", "3600"])
-        .envs(support::tree_env(&tree)?)
-        .stdout(stdout_writer)
-        .stderr(stderr_writer);
-    let mut child = command.spawn().context("starting ctx serve")?;
-    // The writing ends this process held went to the child; `command` holds them until dropped.
-    drop(command);
+        .envs(support::tree_env(&tree)?);
+    // Transfer the original pipe writers into the server supervisor without changing the
+    // shared-pipe case or their deliberately restricted capacity.
+    let stdout_writer = unsafe { std::fs::File::from_raw_fd(stdout_writer.into_raw_fd()) };
+    let stderr_writer = unsafe { std::fs::File::from_raw_fd(stderr_writer.into_raw_fd()) };
+    let mut child = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::File(stdout_writer),
+        support::supervisor::Output::File(stderr_writer),
+    )?;
     let mut stdout = std::io::BufReader::new(stdout);
     // A shared pipe may carry a line of standard error before the listener line.
     let mut address = None;
@@ -732,10 +737,7 @@ fn stalled_server(label: &str, pipes: Pipes) -> Result<Stalled> {
             Some(format!("ctx serve printed no listener: {printed:?}")),
         ),
     };
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: the pid is this process's own child, which has not been waited for.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-    }
+    child.terminate().context("stopping ctx serve")?;
     // The server waits a moment for its last lines, then stops whatever the pipes hold.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let stopped = loop {
@@ -745,8 +747,7 @@ fn stalled_server(label: &str, pipes: Pipes) -> Result<Stalled> {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             None => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.force_stop().context("force-stopping ctx serve")?;
                 break None;
             }
         }
@@ -1282,6 +1283,30 @@ fn the_local_door_logs_each_request_as_the_local_caller() -> Result<()> {
     Ok(())
 }
 
+fn wait_for_test_server(child: &mut support::ServerChild) -> Result<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_wait().context("waiting for ctx serve")? {
+            return Ok(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.force_stop().context("force-stopping ctx serve")?;
+            anyhow::bail!("ctx serve did not exit within 120s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn capture_pipe(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
 /// Starts `ctx serve` with `arguments` on `tree`, outside any shared deployment unless
 /// `environment` says otherwise, and returns what it said on standard error as it refused to
 /// start. A server that binds a port instead fails the test.
@@ -1290,7 +1315,6 @@ fn serve_refusal(
     arguments: &[&str],
     environment: &[(&str, &str)],
 ) -> Result<String> {
-    use std::process::Stdio;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
     let mut command = support::binary();
     command
@@ -1301,28 +1325,28 @@ fn serve_refusal(
         .env_remove("K_SERVICE")
         .env_remove("CLOUD_RUN_JOB")
         .env_remove("CTX_SERVER_LOCAL_CALLER")
-        .envs(environment.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().context("starting ctx serve")?;
+        .envs(environment.iter().copied());
+    let mut child = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::Piped,
+        support::supervisor::Output::Piped,
+    )?;
     let stdout = support::read_lines(child.stdout.take().context("ctx serve has no stdout")?);
     let stderr = support::read_lines(child.stderr.take().context("ctx serve has no stderr")?);
     // A server prints one line for each port it binds; one that refuses prints none and exits,
     // which closes the pipe.
     match stdout.recv_timeout(std::time::Duration::from_secs(120)) {
         Ok(line) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.force_stop().context("force-stopping ctx serve")?;
             anyhow::bail!("ctx serve started instead of refusing: {line}");
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.force_stop().context("force-stopping ctx serve")?;
             anyhow::bail!("ctx serve neither bound a port nor stopped within 120s");
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
     }
-    let status = child.wait().context("waiting for ctx serve")?;
+    let status = wait_for_test_server(&mut child)?;
     let said = stderr.iter().collect::<Vec<_>>().join("\n");
     anyhow::ensure!(
         !status.success(),
@@ -2528,7 +2552,7 @@ fn remote_marker_advance_answers_as_local_does() -> Result<()> {
 
 /// A fixture tree whose echo source delivers five messages into one fetched window, two to a
 /// page. Returns the tree and the window.
-fn tree_of_pages(label: &str) -> Result<(std::path::PathBuf, String)> {
+fn tree_of_pages(label: &str) -> Result<(support::FixtureTree, String)> {
     let tree = support::fixture_clone(label)?;
     let config = std::fs::read_to_string(tree.join("ctx.toml"))?.replace(
         "streams = [\"C0EXAMPLE01\"]",
@@ -2950,18 +2974,31 @@ fn an_allowed_tagged_node_is_answered_by_its_tag() -> Result<()> {
 fn refused_serve(label: &str, arguments: &[&str]) -> Result<String> {
     let tree = fixture_tree(label)?;
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
-    let output = support::binary()
+    let mut command = support::binary();
+    command
         .args(["--memory", tree_text, "serve"])
         .args(arguments)
         .args(["--pull-interval", "3600"])
         .envs(support::tree_env(&tree)?)
         .env_remove("CTX_SERVER_TAILNET_TAGS")
-        .env_remove("CTX_TAILSCALE_SOCKET")
-        .output()
-        .context("running ctx serve")?;
+        .env_remove("CTX_TAILSCALE_SOCKET");
+    let mut child = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::Piped,
+        support::supervisor::Output::Piped,
+    )?;
+    let stdout = capture_pipe(child.stdout.take().context("ctx serve has no stdout")?);
+    let stderr = capture_pipe(child.stderr.take().context("ctx serve has no stderr")?);
+    let status = wait_for_test_server(&mut child)?;
+    let _ = stdout
+        .join()
+        .map_err(|_| anyhow::anyhow!("stdout reader panicked"))??;
+    let stderr = stderr
+        .join()
+        .map_err(|_| anyhow::anyhow!("stderr reader panicked"))??;
     remove_fixture(&tree)?;
-    assert!(!output.status.success(), "ctx serve started: {arguments:?}");
-    Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+    assert!(!status.success(), "ctx serve started: {arguments:?}");
+    Ok(String::from_utf8_lossy(&stderr).into_owned())
 }
 
 /// A deployment that allows a tag must name a well-formed tag, the tailnet listener the node

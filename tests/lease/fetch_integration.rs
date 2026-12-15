@@ -18,9 +18,8 @@ use crate::support::fake_embed;
 use crate::support::{binary, remove_fixture, scratch};
 
 /// A tree whose only source is the echo fixture, with its own state and data directories.
-fn source_tree(label: &str) -> Result<PathBuf> {
-    let root = scratch(label)?;
-    let tree = root.join("tree");
+fn source_tree(label: &str) -> Result<support::FixtureTree> {
+    let tree = support::FixtureTree::new(scratch(label)?);
     support::write_source_tree(&tree)?;
     Ok(tree)
 }

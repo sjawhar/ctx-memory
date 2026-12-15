@@ -73,7 +73,7 @@ fn a_run_the_budget_stopped_reads_the_follow_up_it_did_not_reach_next_time() -> 
         // before the comments listing with the cursor held.
         let first = run_fetch(
             json!({ "installations": [1_000_002], "request_budget": 1 }),
-            state.clone(),
+            state.to_path_buf(),
             BTreeMap::new(),
         )?;
         let held = proposed(&first, "github:example-org/example-repo");
@@ -81,7 +81,11 @@ fn a_run_the_budget_stopped_reads_the_follow_up_it_did_not_reach_next_time() -> 
         let cursors = held.clone().map_or_else(BTreeMap::new, |cursor| {
             BTreeMap::from([("github:example-org/example-repo".to_owned(), cursor)])
         });
-        let second = run_fetch(json!({ "installations": [1_000_002] }), state, cursors)?;
+        let second = run_fetch(
+            json!({ "installations": [1_000_002] }),
+            state.to_path_buf(),
+            cursors,
+        )?;
         Ok((held, boundary, second))
     })();
 
@@ -198,7 +202,7 @@ fn a_review_held_past_the_window_is_read_by_the_next_run_whatever_graphql_says()
         let state = scratch("held-review")?;
         let first = run_fetch(
             json!({ "installations": [1_000_002] }),
-            state.clone(),
+            state.to_path_buf(),
             BTreeMap::new(),
         )?;
         let cursor = proposed(&first, "github:example-org/example-repo")
@@ -206,7 +210,7 @@ fn a_review_held_past_the_window_is_read_by_the_next_run_whatever_graphql_says()
         let boundary = api.requests()?.len();
         let second = run_fetch_until(
             json!({ "installations": [1_000_002] }),
-            state,
+            state.to_path_buf(),
             BTreeMap::from([("github:example-org/example-repo".to_owned(), cursor)]),
             "2026-10-27T01:00:00Z",
         )?;
@@ -269,7 +273,7 @@ fn an_unchanged_listing_costs_nothing_on_the_next_run_under_its_new_token() -> R
         let state = scratch("unchanged")?;
         let first = run_fetch(
             json!({ "installations": [1_000_002] }),
-            state.clone(),
+            state.to_path_buf(),
             BTreeMap::new(),
         )?;
         let cursor = proposed(&first, BUSY_STREAM).context("the first run proposed a cursor")?;
@@ -280,7 +284,7 @@ fn an_unchanged_listing_costs_nothing_on_the_next_run_under_its_new_token() -> R
             .len();
         let second = run_fetch_until(
             json!({ "installations": [1_000_002] }),
-            state,
+            state.to_path_buf(),
             BTreeMap::from([(BUSY_STREAM.to_owned(), cursor)]),
             "2026-10-27T00:15:00Z",
         )?;
@@ -364,7 +368,7 @@ fn a_force_push_between_runs_leaves_no_rewritten_commit_unread() -> Result<()> {
         let state = scratch("force-push-between")?;
         let first = run_fetch(
             json!({ "installations": [1_000_002] }),
-            state.clone(),
+            state.to_path_buf(),
             BTreeMap::from([(BUSY_STREAM.to_owned(), "2026-10-01T00:00:00Z".to_owned())]),
         )?;
         let cursor = proposed(&first, BUSY_STREAM).context("the first run proposed a cursor")?;
@@ -374,7 +378,7 @@ fn a_force_push_between_runs_leaves_no_rewritten_commit_unread() -> Result<()> {
             .main = Some("f000002".to_owned());
         let second = run_fetch_until(
             json!({ "installations": [1_000_002] }),
-            state,
+            state.to_path_buf(),
             BTreeMap::from([(BUSY_STREAM.to_owned(), cursor)]),
             "2026-10-27T00:15:00Z",
         )?;
@@ -413,7 +417,7 @@ fn a_comparison_cut_short(label: &str, dated: fn(u64) -> String) -> Result<Vec<M
         let state = scratch(label)?;
         let first = run_fetch(
             json!({ "installations": [1_000_002] }),
-            state.clone(),
+            state.to_path_buf(),
             BTreeMap::from([(BUSY_STREAM.to_owned(), "2026-10-01T00:00:00Z".to_owned())]),
         )?;
         let cursor = proposed(&first, BUSY_STREAM).context("the first run proposed a cursor")?;
@@ -434,7 +438,7 @@ fn a_comparison_cut_short(label: &str, dated: fn(u64) -> String) -> Result<Vec<M
         }
         run_fetch_until(
             json!({ "installations": [1_000_002] }),
-            state,
+            state.to_path_buf(),
             BTreeMap::from([(BUSY_STREAM.to_owned(), cursor)]),
             "2026-10-27T00:15:00Z",
         )
@@ -556,7 +560,7 @@ fn a_second_with_more_issues_than_one_runs_budget_is_finished_across_runs() -> R
         for _ in 0..6 {
             let messages = run_fetch(
                 json!({ "installations": [1_000_002], "request_budget": 50 }),
-                state.clone(),
+                state.to_path_buf(),
                 cursors.clone(),
             )?;
             stored.extend(pointers(&messages));
@@ -655,7 +659,7 @@ fn a_history_longer_than_one_runs_budget_is_read_across_runs_and_each_commit_onc
                 .len();
             let messages = run_fetch_until(
                 config.clone(),
-                state.clone(),
+                state.to_path_buf(),
                 BTreeMap::from([(BUSY_STREAM.to_owned(), cursor.clone())]),
                 window_end,
             )?;
@@ -722,9 +726,10 @@ fn an_excluded_commit_stream_is_not_read() -> Result<()> {
     let (address, shared) = busy.serve()?;
 
     let messages = against(address, || {
+        let state = scratch("excluded-commits")?;
         run_fetch_excluding(
             json!({ "installations": [1_000_002] }),
-            scratch("excluded-commits")?,
+            state.to_path_buf(),
             BTreeMap::from([(BUSY_STREAM.to_owned(), "2026-10-01T00:00:00Z".to_owned())]),
             "2026-10-27T00:00:00Z",
             &["github:example-org/busy@*"],
@@ -771,6 +776,7 @@ fn a_repository_the_environment_excludes_by_id_is_not_read() -> Result<()> {
         };
         let (address, shared) = busy.serve()?;
         let messages = against(address, || {
+            let state = scratch(&format!("excluded-by-id-{excluded}"))?;
             if excluded {
                 std::env::set_var(
                     "CTX_GITHUB_EXCLUDE_REPOSITORY_IDS",
@@ -779,7 +785,7 @@ fn a_repository_the_environment_excludes_by_id_is_not_read() -> Result<()> {
             }
             let run = run_fetch(
                 json!({ "installations": [1_000_002] }),
-                scratch(&format!("excluded-by-id-{excluded}"))?,
+                state.to_path_buf(),
                 BTreeMap::from([(BUSY_STREAM.to_owned(), "2026-10-01T00:00:00Z".to_owned())]),
             );
             std::env::remove_var("CTX_GITHUB_EXCLUDE_REPOSITORY_IDS");
@@ -866,7 +872,7 @@ fn a_comparison_longer_than_one_runs_budget_is_read_across_runs_and_each_commit_
             }
             let messages = run_fetch_until(
                 config.clone(),
-                state.clone(),
+                state.to_path_buf(),
                 BTreeMap::from([(BUSY_STREAM.to_owned(), cursor.clone())]),
                 window_end,
             )?;
@@ -947,7 +953,7 @@ fn a_stopped_fill_of_a_short_comparison_keeps_the_stored_head() -> Result<()> {
             }
             let messages = run_fetch_until(
                 json!({ "installations": [1_000_002], "request_budget": 3 }),
-                state.clone(),
+                state.to_path_buf(),
                 BTreeMap::from([(BUSY_STREAM.to_owned(), cursor.clone())]),
                 window_end,
             )?;

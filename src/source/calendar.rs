@@ -887,6 +887,7 @@ fn event_end(event: &Value) -> Option<String> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::ops::{Deref, DerefMut};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -958,16 +959,64 @@ mod tests {
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-    /// A state directory of its own, as each tree's source has.
-    fn scratch() -> Result<PathBuf> {
-        let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("ctx-calendar-{}-{suffix}", std::process::id()));
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        Ok(dir)
+    struct ScratchDir(PathBuf);
+
+    impl Deref for ScratchDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
     }
 
-    fn request(cursor: Option<&str>) -> Result<FetchRequest> {
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ScratchRequest {
+        request: FetchRequest,
+        dir: ScratchDir,
+    }
+
+    impl Deref for ScratchRequest {
+        type Target = FetchRequest;
+
+        fn deref(&self) -> &Self::Target {
+            &self.request
+        }
+    }
+
+    impl DerefMut for ScratchRequest {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.request
+        }
+    }
+
+    /// A state directory of its own, as each tree's source has.
+    fn scratch() -> Result<ScratchDir> {
+        loop {
+            let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("ctx-calendar-{}-{suffix}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(ScratchDir(dir)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("creating {}", dir.display()));
+                }
+            }
+        }
+    }
+
+    fn request(cursor: Option<&str>) -> Result<ScratchRequest> {
+        let dir = scratch()?;
+        let request = request_in(cursor, &dir)?;
+        Ok(ScratchRequest { request, dir })
+    }
+
+    fn request_in(cursor: Option<&str>, state_dir: &Path) -> Result<FetchRequest> {
         let mut cursors = BTreeMap::new();
         if let Some(cursor) = cursor {
             cursors.insert("team@example.com".to_owned(), cursor.to_owned());
@@ -984,7 +1033,7 @@ mod tests {
             backfill_hours: 24,
             cursors,
             discovered: Vec::new(),
-            state_dir: scratch()?,
+            state_dir: state_dir.to_owned(),
             exclude: Vec::new(),
         })
     }
@@ -992,9 +1041,62 @@ mod tests {
     /// A request for the fetch after the one whose state is in `state_dir`, as the fetches of one
     /// tree share it.
     fn request_after(cursor: &str, state_dir: &Path) -> Result<FetchRequest> {
-        let mut request = request(Some(cursor))?;
-        request.state_dir = state_dir.to_owned();
-        Ok(request)
+        request_in(Some(cursor), state_dir)
+    }
+
+    #[test]
+    fn calendar_scratch_is_removed_on_return_error_and_unwind() -> Result<()> {
+        let path;
+        {
+            let request = request(None)?;
+            path = request.state_dir.clone();
+            assert!(path.is_dir());
+            std::fs::write(path.join("marker"), b"state")?;
+            let after = request_after("sync-2", &path)?;
+            drop(after);
+            assert!(path.join("marker").is_file());
+        }
+        assert!(!path.exists());
+
+        let mut error_path = PathBuf::new();
+        let mut error_marker_written = false;
+        let failed = (|| -> Result<()> {
+            let request = request(None)?;
+            error_path = request.state_dir.clone();
+            std::fs::write(error_path.join("marker"), b"state")?;
+            error_marker_written = true;
+            Err(anyhow!("test error"))
+        })();
+        assert!(failed.is_err());
+        assert!(error_marker_written);
+        assert!(!error_path.exists());
+
+        let mut panic_path = PathBuf::new();
+        let mut panic_marker_written = false;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            let request = request(None)?;
+            panic_path = request.state_dir.clone();
+            std::fs::write(panic_path.join("marker"), b"state")?;
+            panic_marker_written = true;
+            std::panic::resume_unwind(Box::new("test unwind"));
+        }));
+        assert!(unwound.is_err());
+        assert!(panic_marker_written);
+        assert!(!panic_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn first_fetch_keeps_its_scratch_until_its_owner_is_dropped() -> Result<()> {
+        let (state_dir, cursor, _) = first_fetch(vec![meeting()])?;
+        let path = state_dir.to_path_buf();
+        assert!(path.join("emitted.json").is_file());
+        let after = request_after(&cursor, &state_dir)?;
+        drop(after);
+        assert!(path.join("emitted.json").is_file());
+        drop(state_dir);
+        assert!(!path.exists());
+        Ok(())
     }
 
     fn warnings(messages: &[Message]) -> Vec<String> {
@@ -1489,7 +1591,8 @@ mod tests {
             slot,
         );
         let first_api = api(vec![listing("sync-3", vec![stored])]);
-        let first_messages = run_fetch(&first_api, &request(None)?)?;
+        let first_request = request(None)?;
+        let first_messages = run_fetch(&first_api, &first_request)?;
         assert_eq!(starts(&records(&first_messages)), [slot]);
         let first_cursor = cursor(&first_messages).context("the first fetch moved on")?;
 
@@ -1505,7 +1608,8 @@ mod tests {
             slot,
         );
         let second_api = api(vec![listing("sync-4", vec![moved])]);
-        let messages = run_fetch(&second_api, &request(Some(&first_cursor))?)?;
+        let second_request = request(Some(&first_cursor))?;
+        let messages = run_fetch(&second_api, &second_request)?;
 
         let records = records(&messages);
         assert_eq!(
@@ -1669,7 +1773,8 @@ mod tests {
             ),
         ] {
             let api = api(pages);
-            let messages = run_fetch(&api, &request(cursor)?)?;
+            let request = request(cursor)?;
+            let messages = run_fetch(&api, &request)?;
 
             assert_eq!(
                 pointers(&records(&messages)),
@@ -2002,9 +2107,11 @@ mod tests {
         // A fetch given a window end long before its cursor's time; Google refuses a listing
         // whose `timeMin` is not before its `timeMax`.
         let by_time = api(vec![listing("sync-3", Vec::new())]);
-        run_fetch(&by_time, &request(Some("2028-01-01T00:00:00Z"))?)?;
+        let by_time_request = request(Some("2028-01-01T00:00:00Z"))?;
+        run_fetch(&by_time, &by_time_request)?;
         let resync = api(vec![gone(), listing("sync-3", Vec::new())]);
-        run_fetch(&resync, &request(Some("sync-2@2028-01-01T00:00:00Z"))?)?;
+        let resync_request = request(Some("sync-2@2028-01-01T00:00:00Z"))?;
+        run_fetch(&resync, &resync_request)?;
 
         let by_time_calls = by_time.calls.borrow();
         let resync_calls = resync.calls.borrow();
@@ -2080,12 +2187,12 @@ mod tests {
 
     /// Runs a first fetch over `items`, with no cursor, and returns its state directory and the
     /// cursor it proposed.
-    fn first_fetch(items: Vec<Value>) -> Result<(PathBuf, String, Vec<Record>)> {
+    fn first_fetch(items: Vec<Value>) -> Result<(ScratchDir, String, Vec<Record>)> {
         let api = api(vec![listing("sync-2", items)]);
         let request = request(None)?;
         let messages = run_fetch(&api, &request)?;
         let cursor = cursor(&messages).context("the first fetch moved on")?;
-        Ok((request.state_dir, cursor, records(&messages)))
+        Ok((request.dir, cursor, records(&messages)))
     }
 
     #[test]

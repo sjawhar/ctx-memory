@@ -1,7 +1,7 @@
 //! The source only trusts a filtered comment listing when it fits in one answer.
 use super::fixtures::*;
 
-fn setup(stored: &str) -> Result<(FakeGithub, Repo, FetchRequest)> {
+fn setup(stored: &str) -> Result<(FakeGithub, Repo, TestRequest)> {
     let subject = repo("example-org", "tasks");
     let fake = FakeGithub {
         repos: BTreeMap::from([(1, vec![subject.clone()])]),

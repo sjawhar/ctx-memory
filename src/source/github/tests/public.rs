@@ -61,7 +61,7 @@ fn listing(public: &[&str], ruled: bool) -> Result<GithubConfig> {
 }
 
 /// A request whose cursors name both repositories.
-fn both() -> Result<FetchRequest> {
+fn both() -> Result<TestRequest> {
     request(BTreeMap::from([
         (stream_id(&installed()), CURSOR.to_owned()),
         (stream_id(&upstream()), CURSOR.to_owned()),

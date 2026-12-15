@@ -343,24 +343,113 @@ mod tests {
         Ok(())
     }
 
+    /// The socket's private directory is removed on return, error and unwind.
+    struct DescendantSocket(PathBuf);
+
+    impl Drop for DescendantSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Accepts the output-holding descendant and releases it when asked. The limit is only a
+    /// hang guard: the result says whether the child was reported before the descendant left.
+    fn hold_descendant(
+        listener: &std::os::unix::net::UnixListener,
+        connected: &std::sync::mpsc::Sender<()>,
+        release: &std::sync::mpsc::Receiver<()>,
+    ) -> Result<(bool, bool, bool)> {
+        use std::io::Read as _;
+
+        listener.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "the output-holding descendant did not connect"
+                    );
+                    match release.try_recv() {
+                        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            anyhow::bail!("the child ended before the descendant connected");
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        connected.send(())?;
+        let timely = release
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .is_ok();
+        stream.set_nonblocking(true)?;
+        let alive = matches!(
+            stream.read(&mut [0_u8; 1]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        );
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let closed = stream.read(&mut [0_u8; 1])? == 0;
+        Ok((timely, alive, closed))
+    }
+
     #[test]
     fn a_failed_child_is_reported_even_if_a_descendant_keeps_its_output_open() -> Result<()> {
-        if std::env::var_os("CTX_TEST_OUTPUT_DESCENDANT").is_some() {
-            let _child = std::process::Command::new("sleep").arg("5").spawn()?;
-            return Err(anyhow!("deliberate failure with a live descendant"));
-        }
+        use std::io::Read as _;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
         let thread = std::thread::current();
         let name = thread.name().context("test thread has no name")?;
-        let started = std::time::Instant::now();
-        let error =
-            crate::test_environment::run_child(name, &[("CTX_TEST_OUTPUT_DESCENDANT", "1")])
-                .err()
-                .context("a failing child was accepted")?;
-        assert!(format!("{error:#}").contains("deliberate failure with a live descendant"));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(3),
-            "reporting the child waited for its descendant"
+        let mode = std::env::var("CTX_TEST_OUTPUT_DESCENDANT").ok();
+        if mode.as_deref() == Some("holder") {
+            let socket = std::env::var_os("CTX_TEST_OUTPUT_SOCKET")
+                .context("the descendant has no socket")?;
+            let mut stream = UnixStream::connect(socket)?;
+            let _ = stream.read(&mut [0_u8; 1])?;
+            return Ok(());
+        }
+        if mode.as_deref() == Some("child") {
+            let _child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "--include-ignored", "--nocapture", name])
+                .env("CTX_TEST_OUTPUT_DESCENDANT", "holder")
+                .spawn()?;
+            return Err(anyhow!("deliberate failure with a live descendant"));
+        }
+
+        let root = DescendantSocket(scratch()?);
+        let socket = root.0.join("s");
+        let listener = UnixListener::bind(&socket)?;
+        let (connected_tx, connected_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let controller =
+            std::thread::spawn(move || hold_descendant(&listener, &connected_tx, &release_rx));
+        let socket = socket.to_str().context("socket path is not UTF-8")?;
+        let answer = crate::test_environment::run_child(
+            name,
+            &[
+                ("CTX_TEST_OUTPUT_DESCENDANT", "child"),
+                ("CTX_TEST_OUTPUT_SOCKET", socket),
+            ],
         );
+        let connected = connected_rx.recv_timeout(std::time::Duration::from_secs(120));
+        let _ = release_tx.send(());
+        let (timely, alive, closed) = controller
+            .join()
+            .map_err(|_| anyhow!("the descendant controller panicked"))??;
+        connected.context("the descendant never connected")?;
+        let error = answer.err().context("a failing child was accepted")?;
+        assert!(format!("{error:#}").contains("deliberate failure with a live descendant"));
+        anyhow::ensure!(
+            alive,
+            "the descendant exited before its parent was reported"
+        );
+        anyhow::ensure!(closed, "the descendant did not close its socket");
+        anyhow::ensure!(timely, "reporting the child waited for its descendant");
         Ok(())
     }
 

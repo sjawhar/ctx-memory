@@ -100,7 +100,6 @@ fn fetch(api: &FakeHttp, root: &Path) -> Result<Output> {
         command.env_remove(name);
     }
     let output = command.output().context("running ctx fetch")?;
-    std::fs::remove_dir_all(root).with_context(|| format!("removing {}", root.display()))?;
     Ok(output)
 }
 

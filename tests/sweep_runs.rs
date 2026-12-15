@@ -2,14 +2,13 @@ mod support;
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 struct Rig {
-    root: PathBuf,
+    root: support::ScratchDir,
 }
 
 impl Rig {
@@ -109,12 +108,6 @@ esac
             .env("FAKE_ROOT", &self.root)
             .output()
             .context("running sweep-runs")
-    }
-}
-
-impl Drop for Rig {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 

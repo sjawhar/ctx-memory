@@ -26,6 +26,34 @@ fn put_without_waiting(address: SocketAddr, user: &str, body: &Value) -> Result<
     Ok(stream)
 }
 
+struct StoppingServer {
+    resume: std::path::PathBuf,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl StoppingServer {
+    fn finish(&mut self) -> Result<()> {
+        std::fs::write(&self.resume, "")?;
+        match self.thread.take() {
+            Some(thread) => thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("the stopping thread panicked"))?,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for StoppingServer {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            let _ = std::fs::write(&self.resume, "");
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
 /// A Cloud Run rollout stops the old copy with SIGTERM, and the copy frees its write lease so
 /// the new one writes at once. A write whose caller hung up runs on after the request is gone,
 /// and the copy freed the lease while that write was still pushing: for as long as the push
@@ -74,7 +102,10 @@ fn a_stopping_server_frees_its_lease_only_after_a_write_its_caller_left() -> Res
     wait_for_path(&pushing, "the write's push")?;
     // The caller hangs up while the write is pushing, and the copy is told to stop.
     drop(caller);
-    let stopping = std::thread::spawn(move || server.terminate());
+    let mut stopping = StoppingServer {
+        resume: resume.clone(),
+        thread: Some(std::thread::spawn(move || server.terminate())),
+    };
     // Once the port refuses connections, the copy has taken the signal and closed every
     // connection: what is left is the write and the lease.
     let closed = within(60, || {
@@ -82,10 +113,7 @@ fn a_stopping_server_frees_its_lease_only_after_a_write_its_caller_left() -> Res
     });
     std::thread::sleep(std::time::Duration::from_secs(1));
     let freed_while_pushing = storage.deletes()?.len();
-    std::fs::write(&resume, "")?;
-    let stopped = stopping
-        .join()
-        .map_err(|_| anyhow::anyhow!("the stopping thread panicked"))?;
+    let stopped = stopping.finish();
     let freed = storage.deletes()?.len();
     let listing = git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
     remove_fixture(&tree)?;

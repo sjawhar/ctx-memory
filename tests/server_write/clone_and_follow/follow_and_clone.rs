@@ -263,10 +263,12 @@ fn start_serve(tree: &Path, environment: &[(&str, &str)]) -> Result<Started> {
             "127.0.0.1:0",
         ])
         .envs(support::tree_env(tree)?)
-        .envs(environment.iter().copied())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn().context("starting ctx serve")?;
+        .envs(environment.iter().copied());
+    let mut child = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::Piped,
+        support::supervisor::Output::Piped,
+    )?;
     let stdout = child.stdout.take().context("ctx serve has no stdout")?;
     let (lines, listened) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -286,13 +288,9 @@ fn start_serve(tree: &Path, environment: &[(&str, &str)]) -> Result<Started> {
             return Ok(Started::Refused(status.code(), stderr));
         }
         if listened.try_recv().is_ok() {
-            let _ = child.kill();
-            let _ = child.wait();
             return Ok(Started::Serving);
         }
         if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             anyhow::bail!("ctx serve neither refused nor started within two minutes");
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -601,6 +599,17 @@ fn healthz_answers_while_a_write_holds_the_tree() -> Result<()> {
     Ok(())
 }
 
+/// Releases the blocked upload-pack before the server is stopped on errors and unwinds.
+struct Release(std::path::PathBuf);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::write(&self.0, "") {
+            eprintln!("releasing upload-pack: {error}");
+        }
+    }
+}
+
 /// A probe that finds the tree busy answers from the last check the server made. The first
 /// follow pass can take the tree before any probe arrives, which on a loaded machine it often
 /// does, and the server had made no check then: the probe said `ok` with no head, about a
@@ -627,10 +636,12 @@ fn a_probe_during_the_first_follow_pass_answers_from_a_check() -> Result<()> {
     let head = git(&tree, &["rev-parse", "HEAD"])?;
 
     let server = Server::start(&tree, &["--pull-interval", "1"])?;
+    let release = Release(resume.clone());
     let tailnet = server.tailnet_address()?;
     let probe = within(120, || Ok(pulling.exists().then_some(())))
         .and_then(|()| server.get(tailnet, "/healthz", &[]));
     std::fs::write(&resume, "")?;
+    drop(release);
     drop(server);
     remove_fixture(&tree)?;
 

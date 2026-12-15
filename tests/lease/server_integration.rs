@@ -1,9 +1,7 @@
 //! The server's lease: one holder across copies, checked before each push and the marker, and
 //! given back when the server stops.
 
-use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{Duration, Utc};
@@ -339,7 +337,8 @@ fn a_refused_renewal_says_so_in_one_line() -> Result<()> {
         .join("serve.log");
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
     // No follow pass runs during the test, so the renewal is the only thing that can log.
-    let mut child = binary()
+    let mut command = binary();
+    command
         .args([
             "--memory",
             tree_text,
@@ -350,18 +349,20 @@ fn a_refused_renewal_says_so_in_one_line() -> Result<()> {
             "3600",
         ])
         .envs(support::tree_env(&tree)?)
-        .envs(cloud.environment())
-        .stdout(Stdio::piped())
-        .stderr(std::fs::File::create(&log)?)
-        .spawn()
-        .context("starting ctx serve")?;
+        .envs(cloud.environment());
+    let mut child = support::ServerChild::spawn(
+        &mut command,
+        support::supervisor::Output::Piped,
+        support::supervisor::Output::File(std::fs::File::create(&log)?),
+    )?;
     let outcome = (|| -> Result<(u16, String)> {
         let stdout = child.stdout.take().context("ctx serve has no stdout")?;
-        let mut lines = BufReader::new(stdout).lines();
+        let lines = support::read_lines(stdout);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         let tailnet = loop {
             let line = lines
-                .next()
-                .context("ctx serve stopped before it listened")??;
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .context("ctx serve stopped or timed out before it listened")?;
             if let Some(address) = line.strip_prefix("tailnet-listen ") {
                 break address.to_owned();
             }
@@ -396,8 +397,7 @@ fn a_refused_renewal_says_so_in_one_line() -> Result<()> {
         takeover.check()?;
         Ok((put, std::fs::read_to_string(&log)?))
     })();
-    let _ = child.kill();
-    let _ = child.wait();
+    child.force_stop().context("force-stopping ctx serve")?;
     remove_fixture(&tree)?;
 
     let (put, logged) = outcome?;
@@ -422,7 +422,7 @@ fn a_refused_renewal_says_so_in_one_line() -> Result<()> {
 /// A `ctx serve` with the lease environment whose standard error goes to a file, as Cloud
 /// Logging collects it.
 struct Logged {
-    child: std::process::Child,
+    child: support::ServerChild,
     tailnet: String,
     log: PathBuf,
     client: reqwest::blocking::Client,
@@ -445,7 +445,8 @@ impl Logged {
             .context("the fixture has a root")?
             .join("serve.log");
         let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
-        let mut child = binary()
+        let mut command = binary();
+        command
             .args([
                 "--memory",
                 tree_text,
@@ -455,19 +456,19 @@ impl Logged {
             ])
             .args(extra)
             .envs(support::tree_env(tree)?)
-            .envs(cloud.environment())
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log)?)
-            .spawn()
-            .context("starting ctx serve")?;
+            .envs(cloud.environment());
+        let mut child = support::ServerChild::spawn(
+            &mut command,
+            support::supervisor::Output::Piped,
+            support::supervisor::Output::File(std::fs::File::create(&log)?),
+        )?;
         let stdout = child.stdout.take().context("ctx serve has no stdout")?;
         let lines = support::read_lines(stdout);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         let tailnet = loop {
-            let Ok(line) = lines.recv() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("ctx serve stopped before it listened");
-            };
+            let line = lines
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .context("ctx serve stopped or timed out before it listened")?;
             if let Some(address) = line.strip_prefix("tailnet-listen ") {
                 break address.trim().to_owned();
             }
@@ -505,16 +506,18 @@ impl Logged {
 
     /// Stops the server and returns what it wrote on standard error.
     fn stop_and_read_log(mut self) -> Result<String> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child
+            .force_stop()
+            .context("force-stopping ctx serve")?;
         Ok(std::fs::read_to_string(&self.log)?)
     }
 }
 
 impl Drop for Logged {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(error) = self.child.force_stop() {
+            eprintln!("cannot force-stop logged ctx serve: {error}");
+        }
     }
 }
 

@@ -63,7 +63,6 @@ fn a_fetch_stores_only_eligible_github_messages() -> Result<()> {
         let root = scratch(&format!("eligibility-{ruled}"))?;
         let output = ctx_fetch(api, &root, ruled)?;
         let window = fetched_window(&root);
-        std::fs::remove_dir_all(&root)?;
         assert!(
             output.status.success(),
             "{}{}",

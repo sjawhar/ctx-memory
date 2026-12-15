@@ -71,9 +71,10 @@ fn an_issue_changed_while_the_feed_is_read_is_followed_once() -> Result<()> {
     let (address, served) = busy.serve()?;
 
     let messages = against(address, || {
+        let state = scratch("busy-feed-twice")?;
         run_fetch(
             json!({ "installations": [1_000_002] }),
-            scratch("busy-feed-twice")?,
+            state.to_path_buf(),
             BTreeMap::from([(BUSY_STREAM.to_owned(), "2026-10-01T00:00:00Z".to_owned())]),
         )
     })?;
@@ -129,7 +130,6 @@ fn a_fetch_warns_of_the_issues_the_feed_listed_again() -> Result<()> {
         let root = scratch(&format!("busy-relisted-{changed}"))?;
         let output = ctx_fetch(api, &root, false)?;
         let window = fetched_window(&root);
-        std::fs::remove_dir_all(&root)?;
         assert!(
             output.status.success(),
             "{}{}",

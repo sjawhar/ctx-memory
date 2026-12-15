@@ -241,7 +241,11 @@ fn healthz_reports_a_clone_that_cannot_fast_forward() -> Result<()> {
 /// server's clone.
 fn clone_ctx_makes(
     label: &str,
-) -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+) -> Result<(
+    crate::support::FixtureTree,
+    std::path::PathBuf,
+    std::path::PathBuf,
+)> {
     let seed = fixture_clone(label)?;
     fetch_window(&seed)?;
     let bare = remote_of(&seed)?;
