@@ -4,7 +4,7 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 use anyhow::{ensure, Context as _, Result};
@@ -360,7 +360,7 @@ fn keyed(line: &Value, rescheme: bool) -> Result<(String, Value)> {
 }
 
 struct Tree {
-    root: PathBuf,
+    root: support::ScratchDir,
     api: FakeHttp,
     written: Written,
     requests: Vec<Recorded>,

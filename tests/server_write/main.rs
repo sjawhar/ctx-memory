@@ -2,12 +2,18 @@
 //! caller's name and pushes it.
 
 #[path = "../support/mod.rs"]
-mod support;
+mod shared_support;
+
+mod support {
+    pub use crate::shared_support::*;
+}
 
 mod batch;
 mod clone_and_follow;
 mod equivalent;
 mod fixtures;
+#[cfg(target_os = "linux")]
+mod group_cleanup;
 mod guard;
 mod lease_and_shutdown;
 mod logging;

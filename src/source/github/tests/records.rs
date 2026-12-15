@@ -12,7 +12,7 @@ fn a_branch_read_once(
     subject: &Repo,
     head: &Value,
     history: Vec<Value>,
-) -> Result<(FetchRequest, SourceOutcome)> {
+) -> Result<(TestRequest, SourceOutcome)> {
     quiet(fake, subject);
     branch_at(fake, subject, head);
     let sha = head.get("sha").and_then(Value::as_str).unwrap_or_default();

@@ -1,7 +1,7 @@
 //! `ctx lease run`: a program that runs while its role's lease is held, and never beside another
 //! copy that holds it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration as Wait, Instant};
 
@@ -102,7 +102,7 @@ fn finish(mut child: Child, seconds: u64, dir: &Path) -> Result<Output> {
     child.wait_with_output().context("reading ctx lease run")
 }
 
-fn remove(dir: &PathBuf) -> Result<()> {
+fn remove(dir: &Path) -> Result<()> {
     std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
 }
 

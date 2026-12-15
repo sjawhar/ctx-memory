@@ -9,12 +9,18 @@ pub mod fake_google;
 pub mod fake_http;
 pub mod fake_matrix;
 pub mod fake_tailscaled;
+#[cfg(target_os = "linux")]
+pub mod supervisor;
+#[cfg(not(target_os = "linux"))]
+#[path = "supervisor_portable.rs"]
+pub mod supervisor;
+pub use self::supervisor::ServerChild;
 pub mod test_environment;
 
 use std::io::{BufRead as _, BufReader, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
@@ -116,18 +122,88 @@ pub fn sign_token(audience: &str, email: &str, issuer: &str, key_id: &str) -> Re
     jsonwebtoken::encode(&header, &claims, &key).context("signing a test identity token")
 }
 
-/// A fresh empty directory under the system temporary directory.
-pub fn scratch(label: &str) -> Result<PathBuf> {
-    let suffix = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "ctx-memory-{label}-{}-{suffix}",
-        std::process::id()
-    ));
-    if root.exists() {
-        std::fs::remove_dir_all(&root)?;
+/// Owns one test scratch directory until its caller returns or unwinds.
+pub struct ScratchDir(PathBuf);
+
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
     }
-    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-    Ok(root)
+}
+
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for ScratchDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("removing scratch {}: {error}", self.0.display());
+            }
+        }
+    }
+}
+
+/// Creates a fresh directory without replacing an existing path.
+pub fn scratch(label: &str) -> Result<ScratchDir> {
+    loop {
+        let suffix = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ctx-memory-{label}-{}-{suffix}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&root) {
+            Ok(()) => return Ok(ScratchDir(root)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", root.display()))
+            }
+        }
+    }
+}
+
+/// A fixture tree which keeps its scratch root alive.
+pub struct FixtureTree {
+    root: ScratchDir,
+    tree: PathBuf,
+}
+
+impl FixtureTree {
+    pub fn new(root: ScratchDir) -> Self {
+        let tree = root.join("tree");
+        Self { root, tree }
+    }
+}
+
+impl std::ops::Deref for FixtureTree {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.tree
+    }
+}
+
+impl AsRef<Path> for FixtureTree {
+    fn as_ref(&self) -> &Path {
+        &self.tree
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for FixtureTree {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.tree.as_os_str()
+    }
 }
 
 pub fn remove_scratch(path: &Path) -> Result<()> {
@@ -177,9 +253,8 @@ pub fn wait_for_path(path: &Path, what: &str) -> Result<()> {
 /// A small tree with one decision record, with its own state and data directories.
 ///
 /// Each fixture keeps its own directories, so one test cannot see another's windows.
-pub fn fixture_tree(label: &str) -> Result<PathBuf> {
-    let root = scratch(label)?;
-    let tree = root.join("tree");
+pub fn fixture_tree(label: &str) -> Result<FixtureTree> {
+    let tree = FixtureTree::new(scratch(label)?);
     std::fs::create_dir_all(&tree)?;
     write_tree(&tree)?;
     Ok(tree)
@@ -224,15 +299,22 @@ pub fn tree_env(tree: &Path) -> Result<Vec<(String, String)>> {
 ///
 /// Returns the clone. The bare remote is `remote.git` beside it, and its source is the echo
 /// fixture, so a test can fetch a real window and cite the records it stored.
-pub fn fixture_clone(label: &str) -> Result<PathBuf> {
+pub fn fixture_clone(label: &str) -> Result<FixtureTree> {
     let root = scratch(label)?;
+    let tree = FixtureTree::new(root);
+    populate_fixture_clone(&tree.root)?;
+    Ok(tree)
+}
+
+/// Populates an already owned fixture root.
+pub fn populate_fixture_clone(root: &Path) -> Result<()> {
     let bare = root.join("remote.git");
     git(
-        &root,
+        root,
         &["init", "--bare", "--initial-branch=main", "remote.git"],
     )?;
     let seed = root.join("seed");
-    git(&root, &["init", "--initial-branch=main", "seed"])?;
+    git(root, &["init", "--initial-branch=main", "seed"])?;
     write_source_tree(&seed)?;
     git(&seed, &["add", "."])?;
     commit(&seed, "the starting tree")?;
@@ -240,8 +322,8 @@ pub fn fixture_clone(label: &str) -> Result<PathBuf> {
     git(&seed, &["remote", "add", "origin", bare_text])?;
     git(&seed, &["push", "--quiet", "origin", "main"])?;
     std::fs::remove_dir_all(&seed)?;
-    git(&root, &["clone", "--quiet", bare_text, "tree"])?;
-    Ok(root.join("tree"))
+    git(root, &["clone", "--quiet", bare_text, "tree"])?;
+    Ok(())
 }
 
 /// The bare remote beside a cloned fixture tree.
@@ -464,7 +546,7 @@ impl Reply {
 
 /// A `ctx serve` child process bound to loopback ports the kernel chose.
 pub struct Server {
-    child: Child,
+    child: ServerChild,
     /// The `--tailnet-listen` port, which every server has unless it was started
     /// [without one](Server::start_without_tailnet).
     pub tailnet: Option<SocketAddr>,
@@ -505,46 +587,37 @@ impl Server {
     }
 
     fn launch(tree: &Path, arguments: &[&str], environment: &[(&str, &str)]) -> Result<Self> {
-        Self::launch_with_stderr(tree, arguments, environment, Stdio::inherit())
+        Self::launch_with_stderr(tree, arguments, environment, supervisor::Output::Inherit)
     }
 
     pub fn start_with_stderr(tree: &Path, extra: &[&str], stderr: std::fs::File) -> Result<Self> {
         let mut arguments = vec!["--tailnet-listen", "127.0.0.1:0"];
         arguments.extend_from_slice(extra);
-        Self::launch_with_stderr(tree, &arguments, &[], Stdio::from(stderr))
+        Self::launch_with_stderr(tree, &arguments, &[], supervisor::Output::File(stderr))
     }
 
     fn launch_with_stderr(
         tree: &Path,
         arguments: &[&str],
         environment: &[(&str, &str)],
-        stderr: Stdio,
+        stderr: supervisor::Output,
     ) -> Result<Self> {
         let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
         let mut command = binary();
         command
             .args(["--memory", tree_text, "serve"])
             .envs(tree_env(tree)?)
-            .args(arguments)
-            .stdout(Stdio::piped())
-            .stderr(stderr);
+            .args(arguments);
         for (name, value) in environment {
             command.env(name, value);
         }
-        let mut child = command.spawn().context("starting ctx serve")?;
+        let mut child = ServerChild::spawn(&mut command, supervisor::Output::Piped, stderr)?;
         let stdout = child
             .stdout
             .take()
             .ok_or_else(|| anyhow!("ctx serve has no stdout"))?;
         let stdout = read_lines(stdout);
-        let listeners = match read_listeners(&stdout, arguments) {
-            Ok(listeners) => listeners,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-        };
+        let listeners = read_listeners(&stdout, arguments)?;
         Ok(Self {
             child,
             tailnet: listeners.tailnet,
@@ -655,13 +728,28 @@ impl Server {
 
     /// Stops the server the way Cloud Run does, and waits for it to finish.
     pub fn terminate(&mut self) -> Result<()> {
-        let pid = i32::try_from(self.child.id()).context("the server has an unusable pid")?;
-        // SAFETY: the pid is this process's own child, which has not been waited for.
-        let sent = unsafe { libc::kill(pid, libc::SIGTERM) };
-        if sent != 0 {
-            bail!("sending SIGTERM to {pid} failed");
+        if self
+            .child
+            .try_wait()
+            .context("waiting for ctx serve")?
+            .is_some()
+        {
+            bail!("ctx serve had already stopped");
         }
-        let status = self.child.wait().context("waiting for ctx serve")?;
+        self.child
+            .terminate()
+            .context("sending SIGTERM to ctx serve")?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(360);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().context("waiting for ctx serve")? {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                self.child.stop_after(Duration::ZERO);
+                bail!("ctx serve did not stop within 360 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         if !status.success() {
             bail!("ctx serve stopped with {status}");
         }
@@ -683,8 +771,9 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(error) = self.child.force_stop() {
+            eprintln!("cannot force-stop test server: {error}");
+        }
     }
 }
 

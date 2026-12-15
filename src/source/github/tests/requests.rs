@@ -180,7 +180,7 @@ pub(super) fn knows(fake: &FakeGithub, number: u64, item: Value, head: Option<Va
     }
 }
 
-pub(super) fn first_request() -> Result<FetchRequest> {
+pub(super) fn first_request() -> Result<TestRequest> {
     request(BTreeMap::from([(stream_id(&tasks()), CURSOR.to_owned())]))
 }
 

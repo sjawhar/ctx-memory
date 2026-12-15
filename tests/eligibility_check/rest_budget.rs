@@ -210,7 +210,7 @@ impl Github {
 
 /// A scratch directory, a tree and a data directory read through the emulated GitHub.
 struct Scenario {
-    root: PathBuf,
+    root: support::ScratchDir,
     api: SocketAddr,
     github: Arc<Mutex<Github>>,
     /// The seed that puts `example-org/quiet#601` on the watch list.
@@ -386,12 +386,6 @@ impl Scenario {
             .output()
             .context("running scripts/eligibility-check")?;
         Ok(Driver { output, out })
-    }
-}
-
-impl Drop for Scenario {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 

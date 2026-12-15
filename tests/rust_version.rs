@@ -5,14 +5,14 @@
 mod support;
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 use anyhow::{Context as _, Result};
 
 /// A scratch tree with a copy of the script, a toolchain file whose channel line is `channel`, and
 /// `files`, each a path under `.github/` and its text.
-fn tree(label: &str, channel: &str, files: &[(&str, &str)]) -> Result<PathBuf> {
+fn tree(label: &str, channel: &str, files: &[(&str, &str)]) -> Result<support::ScratchDir> {
     let root = support::scratch(label)?;
     std::fs::create_dir_all(root.join("scripts"))?;
     std::fs::copy(

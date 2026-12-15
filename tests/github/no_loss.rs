@@ -448,7 +448,6 @@ pub(super) fn run_configured(
         stderr,
     };
     let max = served.max_in_flight.load(Ordering::SeqCst);
-    fs::remove_dir_all(root)?;
     Ok((observed, max, snapshots, requests))
 }
 fn pointers(window: &WindowSeen) -> Vec<&str> {
@@ -759,7 +758,6 @@ fn two_github_sources(throttle: Vec<Throttle>) -> Result<(usize, Vec<Arrival>)> 
         .map_err(|_| anyhow!("stand-in poisoned"))?
         .arrivals
         .clone();
-    fs::remove_dir_all(root)?;
     Ok((max, arrivals))
 }
 

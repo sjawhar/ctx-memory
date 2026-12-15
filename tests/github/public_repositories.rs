@@ -425,7 +425,6 @@ fn a_listed_public_repository_is_read_under_the_rule() -> Result<()> {
         let (pointers, _) = fetched_window(&root)?;
         let log = stderr(&output);
         let public_requests = asked_of(&github, &format!("/repos/{PUBLIC}"))?;
-        std::fs::remove_dir_all(&root)?;
 
         assert!(
             pointers.contains(&"github:example-org/private#1".to_owned()),
@@ -526,7 +525,6 @@ fn seed_open_requests_watches_the_persons_open_requests() -> Result<()> {
         let (pointers, _) = fetched_window(&root)?;
         Ok::<_, anyhow::Error>((pointers, watched(&root)?))
     })();
-    std::fs::remove_dir_all(&root)?;
     assert!(output.status.success(), "{}", printed(&output));
     let (pointers, watched) = outcome?;
 
@@ -604,7 +602,6 @@ fn seed_open_requests_of_an_installed_repository_reads_with_its_installation() -
     )?;
     let log = stderr(&output);
     let watched = watched(&root);
-    std::fs::remove_dir_all(&root)?;
     assert!(output.status.success(), "{}", printed(&output));
 
     assert_eq!(
@@ -652,7 +649,6 @@ fn seed_open_requests_of_an_unreadable_repository_seeds_nothing() -> Result<()> 
         )?;
         let log = stderr(&output);
         let watched = watched(&root);
-        std::fs::remove_dir_all(&root)?;
 
         assert!(output.status.success(), "{label}: {}", printed(&output));
         assert!(
@@ -682,7 +678,6 @@ fn seed_open_requests_refuses_a_repository_the_source_does_not_read() -> Result<
     let (api, served) = Github::new().serve()?;
     let root = scratch("seed-unlisted")?;
     let output = ctx_fetch_with(api, &root, &ruled(""), &["--seed-open-requests", PUBLIC])?;
-    std::fs::remove_dir_all(&root)?;
 
     assert!(!output.status.success(), "{}", printed(&output));
     assert!(printed(&output).contains(PUBLIC), "{}", printed(&output));
@@ -744,7 +739,6 @@ fn a_rate_limited_public_read_keeps_the_repositorys_state_and_watch_list() -> Re
         let after = std::fs::read_to_string(&state)?;
         Ok::<_, anyhow::Error>((second, stream, after, watched(&root)?))
     })();
-    std::fs::remove_dir_all(&root)?;
     let (second, stream, after, watched) = outcome?;
 
     assert!(second.status.success(), "{}", printed(&second));

@@ -264,14 +264,71 @@ fn conversation_type(conversation: &Value) -> &'static str {
     }
 }
 
-pub(super) fn scratch(label: &str) -> Result<std::path::PathBuf> {
+#[test]
+fn scratch_is_removed_on_return_error_and_unwind() -> Result<()> {
+    let root = scratch("cleanup-return")?;
+    let path = root.to_path_buf();
+    std::fs::write(root.join("file"), "fixture")?;
+    assert!(path.join("file").exists());
+    drop(root);
+    assert!(!path.exists());
+
+    let root = scratch("cleanup-error")?;
+    let path = root.to_path_buf();
+    assert!(path.is_dir());
+    let result: Result<()> = (|| {
+        let _root = root;
+        bail!("fixture error")
+    })();
+    assert!(result.is_err());
+    assert!(!path.exists());
+
+    let root = scratch("cleanup-unwind")?;
+    let path = root.to_path_buf();
+    assert!(path.is_dir());
+    let result = std::panic::catch_unwind(|| {
+        let _root = root;
+        std::panic::resume_unwind(Box::new("fixture panic"));
+    });
+    assert!(result.is_err());
+    assert!(!path.exists());
+    Ok(())
+}
+
+pub(super) struct Scratch(std::path::PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::PathBuf;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("failed to remove {}: {error}", self.0.display());
+            }
+        }
+    }
+}
+
+pub(super) fn scratch(label: &str) -> Result<Scratch> {
     let sequence = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
         "ctx-memory-slack-{label}-{}-{sequence}",
         std::process::id()
     ));
     std::fs::create_dir(&path).with_context(|| format!("creating {}", path.display()))?;
-    Ok(path)
+    Ok(Scratch(path))
 }
 
 pub(super) fn at(value: &str) -> Result<DateTime<Utc>> {

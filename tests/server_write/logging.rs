@@ -17,7 +17,7 @@ use crate::support::{fetch_window, fixture_clone, remote_of, remove_fixture};
 
 /// A `ctx serve` whose standard error goes to a file, as Cloud Logging collects it.
 pub(super) struct Logged {
-    child: std::process::Child,
+    child: support::ServerChild,
     tailnet: SocketAddr,
     client: reqwest::blocking::Client,
     /// What the server prints on standard output after its listener line.
@@ -37,17 +37,18 @@ impl Logged {
                 "127.0.0.1:0",
             ])
             .args(extra)
-            .envs(support::tree_env(tree)?)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::fs::File::create(log)?);
-        let mut child = command.spawn().context("starting ctx serve")?;
+            .envs(support::tree_env(tree)?);
+        let mut child = support::ServerChild::spawn(
+            &mut command,
+            support::supervisor::Output::Piped,
+            support::supervisor::Output::File(std::fs::File::create(log)?),
+        )?;
         let stdout = support::read_lines(child.stdout.take().context("ctx serve has no stdout")?);
+        let deadline = Instant::now() + Duration::from_secs(300);
         let tailnet = loop {
-            let Ok(line) = stdout.recv() else {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!("ctx serve stopped before it listened");
-            };
+            let line = stdout
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .context("ctx serve stopped or timed out before it listened")?;
             if let Some(address) = line.strip_prefix("tailnet-listen ") {
                 break address.parse()?;
             }
@@ -82,29 +83,8 @@ impl Logged {
             .collect()
     }
 
-    /// Stops the server as Cloud Run does, with SIGTERM, so it finishes the follow pass it is in
-    /// before it exits. ctx runs each git command in a process group of its own
-    /// (`src/proc.rs`), so a SIGKILL would leave a pass's git running in the fixture while the
-    /// test removes it, and the removal would fail. SIGKILL only if it has not stopped within a
-    /// minute.
     fn stop(&mut self) {
-        // A child already waited for is not signalled again: its pid may be another process's.
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        if let Ok(pid) = i32::try_from(self.child.id()) {
-            // SAFETY: the pid is this process's own child, which has not been waited for.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while Instant::now() < deadline {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.stop();
     }
 
     /// Posts `body` to `path`, signed in as `user` when there is one, and returns the status.

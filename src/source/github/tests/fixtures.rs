@@ -41,11 +41,43 @@ pub(super) const NO_WAIT: [Duration; 0] = [];
 
 pub(super) static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn scratch() -> Result<PathBuf> {
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("removing {}: {error}", self.0.display());
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct TestRequest {
+    request: FetchRequest,
+    _scratch: Rc<Scratch>,
+}
+
+impl std::ops::Deref for TestRequest {
+    type Target = FetchRequest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.request
+    }
+}
+
+impl std::ops::DerefMut for TestRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.request
+    }
+}
+
+fn scratch() -> Result<Scratch> {
     let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("ctx-github-{}-{suffix}", std::process::id()));
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
+    std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(Scratch(dir))
 }
 
 #[derive(Default)]
@@ -429,30 +461,32 @@ pub(super) fn at(time: &str) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(time)?.with_timezone(&Utc))
 }
 
-pub(super) fn request(cursors: BTreeMap<String, String>) -> Result<FetchRequest> {
-    Ok(FetchRequest {
-        protocol: PROTOCOL_VERSION,
-        source: SourceRef {
-            id: "github".to_owned(),
-            kind: "github".to_owned(),
-            scheme: "github".to_owned(),
+pub(super) fn request(cursors: BTreeMap<String, String>) -> Result<TestRequest> {
+    let window_end = at(WINDOW_END)?;
+    let scratch = Rc::new(scratch()?);
+    Ok(TestRequest {
+        request: FetchRequest {
+            protocol: PROTOCOL_VERSION,
+            source: SourceRef {
+                id: "github".to_owned(),
+                kind: "github".to_owned(),
+                scheme: "github".to_owned(),
+            },
+            config: Value::Null,
+            window_end,
+            backfill_hours: 24,
+            cursors,
+            discovered: Vec::new(),
+            state_dir: scratch.0.clone(),
+            exclude: Vec::new(),
         },
-        config: Value::Null,
-        window_end: at(WINDOW_END)?,
-        backfill_hours: 24,
-        cursors,
-        discovered: Vec::new(),
-        state_dir: scratch()?,
-        exclude: Vec::new(),
+        _scratch: scratch,
     })
 }
 
 /// The request of the run after `outcome`'s, fifteen minutes later, with the cursors it
 /// proposed and the same state directory.
-pub(super) fn next_request(
-    earlier: &FetchRequest,
-    outcome: &SourceOutcome,
-) -> Result<FetchRequest> {
+pub(super) fn next_request(earlier: &TestRequest, outcome: &SourceOutcome) -> Result<TestRequest> {
     let mut next = earlier.clone();
     next.window_end = at(LATER_END)?;
     for (stream, result) in &outcome.streams {
@@ -465,7 +499,7 @@ pub(super) fn next_request(
 
 pub(super) fn run(
     api: &FakeGithub,
-    request: &FetchRequest,
+    request: &TestRequest,
     config: &GithubConfig,
 ) -> Result<SourceOutcome> {
     run_declaring(api, request, config, None)
@@ -474,7 +508,7 @@ pub(super) fn run(
 /// [`run`], with `list_ids` as the value of `CTX_GMAIL_EXCLUDE_LIST_IDS`.
 pub(super) fn run_declaring(
     api: &FakeGithub,
-    request: &FetchRequest,
+    request: &TestRequest,
     config: &GithubConfig,
     list_ids: Option<&str>,
 ) -> Result<SourceOutcome> {
@@ -484,7 +518,7 @@ pub(super) fn run_declaring(
         list_ids: declared_list_ids(list_ids),
     };
     let schemes = Schemes::new([]).with_github_grammar([request.source.scheme.clone()]);
-    let request_enum = Request::Fetch(request.clone());
+    let request_enum = Request::Fetch(request.request.clone());
     let mut session = Session::new(&request_enum, &schemes);
     let mut governor = api.governor(config.request_budget, config.rate_limit_floor);
     let run = fetch_with_api(
@@ -576,4 +610,50 @@ pub(super) fn commit(sha: &str, date: &str) -> Value {
 /// `subject`'s default branch head is `head`.
 pub(super) fn branch_at(fake: &FakeGithub, subject: &Repo, head: &Value) {
     fake.page(&head_url(&api_base(), subject), page(vec![head.clone()]));
+}
+
+#[test]
+fn request_scratch_lives_until_the_last_request_is_dropped() -> Result<()> {
+    let first = request(BTreeMap::new())?;
+    let path = first.state_dir.clone();
+    std::fs::write(path.join("state"), b"state")?;
+    let second = next_request(
+        &first,
+        &SourceOutcome {
+            records: Vec::new(),
+            streams: BTreeMap::new(),
+            warnings: Vec::new(),
+            verbatim: None,
+            error: None,
+        },
+    )?;
+    drop(first);
+    assert!(path.join("state").is_file());
+    drop(second);
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn request_scratch_is_removed_on_error_and_unwind() -> Result<()> {
+    let first = request(BTreeMap::new())?;
+    let path = first.state_dir.clone();
+    assert!(path.is_dir());
+    let result: Result<()> = {
+        let _request = first;
+        Err(anyhow!("early return"))
+    };
+    assert!(result.is_err());
+    assert!(!path.exists());
+
+    let second = request(BTreeMap::new())?;
+    let path = second.state_dir.clone();
+    assert!(path.is_dir());
+    let result = std::panic::catch_unwind(move || {
+        let _request = second;
+        std::panic::resume_unwind(Box::new("unwind"));
+    });
+    assert!(result.is_err());
+    assert!(!path.exists());
+    Ok(())
 }

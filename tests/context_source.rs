@@ -18,7 +18,11 @@ const CYCLE: &str = "cycle@example.com";
 /// A cloned fixture tree whose `[context_source]` runs `stub` (a shell script) and whose open
 /// question is tracked by a link, with one fetched window. Returns the tree, the window id and
 /// the file the stub writes its standard input to.
-fn tree_with_source(label: &str, stub: &str, extra: &str) -> Result<(PathBuf, String, PathBuf)> {
+fn tree_with_source(
+    label: &str,
+    stub: &str,
+    extra: &str,
+) -> Result<(support::FixtureTree, String, PathBuf)> {
     tree_with_source_for(label, stub, extra, &format!("'{CYCLE}'"), &["C0EXAMPLE01"])
 }
 
@@ -30,7 +34,7 @@ fn tree_with_source_for(
     extra: &str,
     callers: &str,
     streams: &[&str],
-) -> Result<(PathBuf, String, PathBuf)> {
+) -> Result<(support::FixtureTree, String, PathBuf)> {
     let tree = fixture_clone(label)?;
     let root = tree
         .parent()
@@ -373,11 +377,14 @@ fn a_window_that_is_not_there_is_refused() -> Result<()> {
     Ok(())
 }
 
-fn scoped_fixture(label: &str) -> Result<(PathBuf, PathBuf)> {
+fn scoped_fixture(label: &str) -> Result<(support::FixtureTree, PathBuf)> {
     scoped_fixture_with_scheme(label, "github")
 }
 
-fn scoped_fixture_with_scheme(label: &str, scheme: &str) -> Result<(PathBuf, PathBuf)> {
+fn scoped_fixture_with_scheme(
+    label: &str,
+    scheme: &str,
+) -> Result<(support::FixtureTree, PathBuf)> {
     let (tree, _, request) = tree_with_source(label, r#"printf '%s' '{"items":[]}'"#, "")?;
     let config = std::fs::read_to_string(tree.join("ctx.toml"))?
         .replace(
@@ -845,7 +852,10 @@ fn configured_context_rows(scheme: &str) -> Vec<Value> {
     .collect()
 }
 
-fn configured_context_fixture(scheme: &str, allowed: bool) -> Result<(PathBuf, PathBuf)> {
+fn configured_context_fixture(
+    scheme: &str,
+    allowed: bool,
+) -> Result<(support::FixtureTree, PathBuf)> {
     let label = format!("context-configured-{scheme}-{allowed}");
     let (tree, request) = scoped_fixture_with_scheme(&label, scheme)?;
     let mut config = std::fs::read_to_string(tree.join("ctx.toml"))?.replace(
