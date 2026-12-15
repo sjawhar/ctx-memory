@@ -84,7 +84,7 @@ impl Logged {
     }
 
     fn stop(&mut self) {
-        self.child.stop();
+        self.child.stop_after(Duration::from_secs(60));
     }
 
     /// Posts `body` to `path`, signed in as `user` when there is one, and returns the status.

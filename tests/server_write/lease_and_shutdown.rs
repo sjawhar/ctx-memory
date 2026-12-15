@@ -26,10 +26,6 @@ fn put_without_waiting(address: SocketAddr, user: &str, body: &Value) -> Result<
     Ok(stream)
 }
 
-/// A Cloud Run rollout stops the old copy with SIGTERM, and the copy frees its write lease so
-/// the new one writes at once. A write whose caller hung up runs on after the request is gone,
-/// and the copy freed the lease while that write was still pushing: for as long as the push
-/// took, two copies could publish. The lease is freed only once the write has finished.
 struct StoppingServer {
     resume: std::path::PathBuf,
     thread: Option<std::thread::JoinHandle<Result<()>>>,
@@ -58,6 +54,10 @@ impl Drop for StoppingServer {
     }
 }
 
+/// A Cloud Run rollout stops the old copy with SIGTERM, and the copy frees its write lease so
+/// the new one writes at once. A write whose caller hung up runs on after the request is gone,
+/// and the copy freed the lease while that write was still pushing: for as long as the push
+/// took, two copies could publish. The lease is freed only once the write has finished.
 #[test]
 fn a_stopping_server_frees_its_lease_only_after_a_write_its_caller_left() -> Result<()> {
     let tree = fixture_clone("stop-detached-write")?;
