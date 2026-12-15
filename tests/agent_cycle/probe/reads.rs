@@ -756,21 +756,18 @@ fn the_reads_program_ignores_a_compound_bash_command() -> Result<()> {
     Ok(())
 }
 
-/// Every end this program reads as an answer is well formed: its `result` is an object, its
-/// `content` an array of objects holding a text item that is not empty, its `isError` a boolean,
-/// and its `details` and `details.meta` objects or absent. Any other end is `malformed`: it
-/// credits no pointer, no thread and no path, whatever the command it answers, so the trial
-/// counts its session UNKNOWN. A start event with no tool name gives no row at all, and neither
-/// shape may stop the program: the rows around it survive.
-#[test]
-fn the_reads_program_reads_no_answer_from_a_malformed_end() -> Result<()> {
-    let text =
-        |answer: &str| json!({"content":[{"type":"text","text":answer}],"details":{"exitCode":0}});
-    let good = text("echo:C0EXAMPLE01/102 Fixture answer");
-    // Each shape as the `result` and `isError` it gives an end whose answer is otherwise whole;
-    // `None` leaves that field out of the event.
-    type Shape = (&'static str, fn(&Value) -> (Option<Value>, Option<Value>));
-    let shapes: Vec<Shape> = vec![
+/// An answer's text, as an end's whole result holds it.
+fn text_result(answer: &str) -> Value {
+    json!({"content":[{"type":"text","text":answer}],"details":{"exitCode":0}})
+}
+
+/// A malformed end's `result` and `isError`, from the whole result of the call it answers;
+/// `None` leaves that field out of the event.
+type MalformedShape = (&'static str, fn(&Value) -> (Option<Value>, Option<Value>));
+
+/// Every shape of end this program does not read as an answer.
+fn malformed_shapes() -> Vec<MalformedShape> {
+    vec![
         ("a result that is a string", |_| {
             (Some(json!("answer")), Some(json!(false)))
         }),
@@ -802,38 +799,56 @@ fn the_reads_program_reads_no_answer_from_a_malformed_end() -> Result<()> {
                 Some(json!(false)),
             )
         }),
-        ("a details field that is a string", |good| {
-            let mut result = good.clone();
-            result["details"] = json!("tooLong");
-            (Some(result), Some(json!(false)))
+        ("a details field that is a string", |_| {
+            (
+                Some(json!({"content":[{"type":"text","text":"answer"}],"details":"tooLong"})),
+                Some(json!(false)),
+            )
         }),
-        ("a details meta that is a string", |good| {
-            let mut result = good.clone();
-            result["details"]["meta"] = json!("truncated");
-            (Some(result), Some(json!(false)))
+        ("a details meta that is a string", |_| {
+            (
+                Some(json!({"content":[{"type":"text","text":"answer"}],
+                            "details":{"meta":"truncated"}})),
+                Some(json!(false)),
+            )
         }),
-        ("a tooLong that is no boolean", |good| {
-            let mut result = good.clone();
-            result["details"]["tooLong"] = json!("true");
-            (Some(result), Some(json!(false)))
+        ("a tooLong that is no boolean", |_| {
+            (
+                Some(json!({"content":[{"type":"text","text":"answer"}],
+                            "details":{"tooLong":"true"}})),
+                Some(json!(false)),
+            )
         }),
-        ("an exitCode that is no number", |good| {
-            let mut result = good.clone();
-            result["details"]["exitCode"] = json!("0");
-            (Some(result), Some(json!(false)))
+        ("an exitCode that is no number", |_| {
+            (
+                Some(json!({"content":[{"type":"text","text":"answer"}],
+                            "details":{"exitCode":"0"}})),
+                Some(json!(false)),
+            )
         }),
         ("an isError that is a string", |good| {
             (Some(good.clone()), Some(json!("true")))
         }),
         ("no isError at all", |good| (Some(good.clone()), None)),
-    ];
+    ]
+}
+
+/// Every end this program reads as an answer is well formed: its `result` is an object, its
+/// `content` an array of objects holding a text item that is not empty, its `isError` a boolean,
+/// and its `details` and `details.meta` objects or absent. Any other end is `malformed`: it
+/// credits no pointer, no thread and no path, whatever the command it answers, so the trial
+/// counts its session UNKNOWN. A start event with no tool name gives no row at all, and neither
+/// shape may stop the program: the rows around it survive.
+#[test]
+fn the_reads_program_reads_no_answer_from_a_malformed_end() -> Result<()> {
+    let good = text_result("echo:C0EXAMPLE01/102 Fixture answer");
     // The commands a malformed end can answer: a text resolve, a text thread read, a record show
     // and a read tool, whose whole answer is ctx's JSON.
     let json_answer = json!({"version":1,"command":"resolve","data":{"results":[
         {"input":"echo:C0EXAMPLE01/102","pointer":"echo:C0EXAMPLE01/102","error":null,
          "records":[{"pointer":"echo:C0EXAMPLE01/102"}]}]}})
     .to_string();
-    for (shape, build) in shapes {
+    for (shape, build) in malformed_shapes() {
         for (call, tool, args, whole_result) in [
             (
                 "a text resolve",
@@ -851,7 +866,7 @@ fn the_reads_program_reads_no_answer_from_a_malformed_end() -> Result<()> {
                 "a record show",
                 "bash",
                 json!({"command":"ctx record show decisions/example.md"}),
-                text("decisions/example.md: Fixture record"),
+                text_result("decisions/example.md: Fixture record"),
             ),
             (
                 "a resolve tool call",

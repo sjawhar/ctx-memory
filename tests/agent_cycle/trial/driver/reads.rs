@@ -420,7 +420,7 @@ fn thread_trial_marks_a_session_unknown_when_the_reads_program_fails() -> Result
     for (when, planted) in [
         (
             "before it writes a row",
-            format!("echo 'jq: error: planted failure' >&2; exit 5"),
+            "echo 'jq: error: planted failure' >&2; exit 5".to_owned(),
         ),
         ("after it wrote every row", format!("{jq} \"$@\"; exit 5")),
     ] {
