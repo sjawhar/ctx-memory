@@ -106,6 +106,7 @@ write_read_reports() {
 	      elif any($failures[]; .run == $run and .session == $session) then {run: $run, session: $session, why: "has events the reads program could not read"}
 	      elif ($resolves | length) == 0 and $resolve_required then {run: $run, session: $session, why: "has no resolve row"}
 	      elif ($unread | length) > 0 then {run: $run, session: $session, why: "has a resolve that ended \($unread | unique | join(", "))"}
+	      elif any($rows[]; .result == "malformed") then {run: $run, session: $session, why: "has a read that ended malformed"}
 	      elif any($rows[]; .command == "record show" and .result == "cut") then {run: $run, session: $session, why: "has a cut record show"}
 	      elif any($rows[]; .thread_unmapped == true) then {run: $run, session: $session, why: "has a thread read whose key ctx thread did not give"}
 	      else empty end' | jq -sc 'unique' >"$scratch/reads-unknown.json"

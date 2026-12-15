@@ -95,7 +95,13 @@ def readable_end:
   and (.result.details | type | IN("null", "object"))
   and (.result.details.meta | type | IN("null", "object"))
   and (.result.details.tooLong | type | IN("null", "boolean"))
-  and (.result.details.exitCode | type | IN("null", "number"));
+  and (.result.details.exitCode | type | IN("null", "number"))
+  # The read tool and omp both set isError from the command's exit (runner/ctx-record.ts), so an
+  # answer whose two disagree is no answer either of them wrote. Their one exception says so:
+  # a refusal of an answer over the read limit is an error at exit 0, with tooLong.
+  and (.result.details.tooLong == true
+       or .result.details.exitCode == null
+       or .isError == (.result.details.exitCode != 0));
 def details: (.result? | objects | .details? | objects) // {};
 def answer: [.result? | objects | .content[]? | objects | select(.type == "text") | .text | strings] | join("\n");
 # Whether omp cut the answer: its details record the cut (`meta.truncation` for a head, tail or
@@ -150,6 +156,9 @@ def row($call; $end; $session; $hashes):
   | (($facts.tool // false) or ($facts.words | index("--json") != null)) as $asked_json
   | [$facts.words[] | select(pointer)] as $pointer_words
   | ($pointer_words | unique) as $arguments
+  # ctx's text answer prints each message's pointer (src/record.rs), so a text answer reads only
+  # the pointer arguments it holds, and names a thread only when it holds the pointer it asked.
+  | [$arguments[] | . as $argument | select($answer | contains($argument))] as $named
   | (if $resolve and $asked_json
      then [$answer | split("\n")[0] | try fromjson catch null | objects | .data | objects | .results | arrays] | first
      else null end) as $results
@@ -169,9 +178,10 @@ def row($call; $end; $session; $hashes):
      pointers: (if ($resolve | not) or ($read | not) then []
        elif $results != null then ($results | returned_pointers)
        elif $is_thread or $asked_json then []
-       else [$arguments[] | select($answer | contains(.))] end),
+       else $named end),
      failed: (if $read and $results != null then $results | failed_pointers else [] end),
-     thread: (if $resolve and $is_thread and ($asked_json | not) and $result == "ok" then $arguments[0] // null else null end),
+     thread: (if $resolve and $is_thread and ($asked_json | not) and $result == "ok"
+       then $named[0] // null else null end),
      paths: (if ($facts.command == "search" or $facts.command == "open") and ($result | IN("ok", "cut"))
        then [$answer | scan("[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md") | select(record_path)] | unique
        else [] end)};

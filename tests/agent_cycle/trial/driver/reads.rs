@@ -552,6 +552,52 @@ fn thread_trial_marks_a_session_unknown_for_a_malformed_answer() -> Result<()> {
     Ok(())
 }
 
+/// A read of any command whose answer this program cannot read leaves what the session saw
+/// unknown, not only a resolve: a session whose resolves were whole and whose record show was
+/// malformed is UNKNOWN too.
+#[test]
+fn thread_trial_marks_a_session_unknown_for_a_malformed_record_show() -> Result<()> {
+    let rig = Rig::new()?;
+    let show = json!({"type":"tool_execution_start","toolCallId":"show-1","toolName":"bash",
+                      "args":{"command":"ctx record show decisions/example.md"}});
+    let end = json!({"type":"tool_execution_end","toolCallId":"show-1","toolName":"bash",
+                     "result":"# Fixture record","isError":false});
+    std::fs::write(
+        rig.root.join("read-events-trial-B"),
+        format!(
+            "{}{show}\n{end}\n",
+            bash_call(
+                "read-1",
+                "ctx resolve echo:C0EXAMPLE01/reply",
+                "echo:C0EXAMPLE01/reply Settled source",
+            )
+        ),
+    )?;
+    let out = rig.run(false, false)?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+    let row = table_row(&reads, &["B", "decisions/example.md"])?;
+    assert_eq!(row.get(3), Some(&"trial-B.r1w1"), "{reads}");
+    assert_eq!(row.get(5), Some(&"-"), "{reads}");
+    assert_eq!(
+        rig.json("summary.json")?.pointer("/reads_unknown/B"),
+        Some(&json!(["trial-B.r1w1"]))
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "thread-trial: reads: trial-B.r1w1 has a read that ended malformed; \
+             what it read is UNKNOWN"
+        ),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// ctx exits 1 when any pointer of a resolve names no message, and the read tool returns its
 /// whole answer with `isError`, so the session read what that answer returned. The answer is
 /// the real ctx's for the settling pointer and a pointer that names no message: the session
@@ -756,13 +802,14 @@ fn thread_trial_names_who_read_a_thread_as_text() -> Result<()> {
             &text,
         ),
     )?;
-    // The rig's ctx refuses a thread of a pointer that names `refused`.
+    // The rig's ctx refuses a thread of a pointer that names `refused`. Its answer names the
+    // pointer, as ctx's own text answer does, so the row holds the thread the map cannot read.
     std::fs::write(
         rig.root.join("read-events-trial-C"),
         bash_call(
             "read-1",
             "ctx resolve --thread echo:C0EXAMPLE01/refused",
-            "Old source",
+            "echo:C0EXAMPLE01/refused Old source",
         ),
     )?;
     let out = rig.run(false, false)?;
