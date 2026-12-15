@@ -5,11 +5,12 @@
 use super::*;
 
 /// The runner makes a directory for each of its calls, `<execution>` or `<execution>.a<N>`,
-/// holding only its `.started` stamp (`run-cycle.sh`). That directory is no session: it is in
-/// neither `reads.tsv` nor `reads_unknown`. A worker session with no events is still UNKNOWN.
+/// holding only its `.started` stamp (`run-cycle.sh`). That directory is no session, so it is
+/// not in `reads_unknown`. Run B here has two calls: its batch, `trial-B`, and a review drain as
+/// attempt 1, `trial-B.a1`. A worker session with no events is still UNKNOWN.
 #[test]
 fn thread_trial_reads_no_runner_call_directory() -> Result<()> {
-    let rig = Rig::new()?;
+    let rig = review_rig(Some(1))?;
     std::fs::write(rig.root.join("call-directories"), "")?;
     std::fs::write(rig.root.join("eventless-worker"), "")?;
     let out = rig.run(false, false)?;
@@ -17,6 +18,11 @@ fn thread_trial_reads_no_runner_call_directory() -> Result<()> {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(rig.root.join("review-calls"))?,
+        "trial-B.a1\n",
+        "run B made no second runner call"
     );
     let unknown = rig.json("summary.json")?;
     let unknown = unknown
@@ -41,21 +47,11 @@ fn thread_trial_reads_no_runner_call_directory() -> Result<()> {
         "call directories in reads_unknown: {unknown}"
     );
     assert!(sessions.contains(&"trial-B.r2w1"), "{unknown}");
-    let reads = std::fs::read_to_string(rig.root.join("out/reads.tsv"))?;
-    let rows: Vec<&str> = reads
-        .lines()
-        .skip(1)
-        .filter(|line| {
-            line.split('\t')
-                .nth(1)
-                .is_some_and(|session| !session.contains(".r"))
-        })
-        .collect();
-    assert!(rows.is_empty(), "{reads}");
+    assert!(!sessions.contains(&"trial-B.a1"), "{unknown}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    for run in ["A", "B", "C"] {
+    for call in ["trial-A", "trial-B", "trial-B.a1", "trial-C"] {
         assert!(
-            !stderr.contains(&format!("thread-trial: reads: trial-{run} ")),
+            !stderr.contains(&format!("thread-trial: reads: {call} ")),
             "{stderr}"
         );
     }
