@@ -578,6 +578,18 @@ fn thread_trial_marks_a_record_whose_review_gate_item_was_never_judged_unjudged(
             "changed:settled;confirmed:current;changed:settled;none:-",
             "n",
         ),
+        // The last item ended `none` in task attempt 2's round 1; the only later-numbered review,
+        // attempt 1's round 3, came before it, so the gate's item stays unjudged.
+        (
+            "reviewed in an earlier attempt",
+            vec![(
+                "trial-B.a2.r1",
+                item("trial-B.a2.r1v1", "none", "trial-B.a2.r1v1"),
+            )],
+            vec![("trial-B.a1.r3v1", confirmed.clone())],
+            "confirmed:current;changed:settled;none:-",
+            "y",
+        ),
     ];
     for (case, notes_files, reviews, verdicts, unjudged) in cases {
         let rig = Rig::new()?;
