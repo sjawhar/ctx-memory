@@ -434,7 +434,8 @@ scripts/replay-probe --skills skills --out "$(mktemp -d)"
 `--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.14
 image. `--runner <dir>` replaces the image's `run-cycle.sh`, `lib/`, `thread-report.sh`,
 `policy.yml` and `ctx-record.ts` with those from the directory, and keeps this checkout's
-`lib/reads.jq` beside `thread-trial.sh`, which reads it; without it the released runner
+`lib/reads.jq` and `lib/trial-reads.sh` beside `thread-trial.sh`, which reads and sources them;
+without it the released runner
 stays in place. `--ctx <file>` replaces
 the image's `ctx` with a static Linux binary. Build one from this checkout with
 `scripts/build-static-ctx <out-file>`, which needs Docker, `sudo` and `readelf`. The command prints
