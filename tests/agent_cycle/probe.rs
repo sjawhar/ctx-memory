@@ -834,6 +834,9 @@ fn the_reads_program_withholds_source_errors() -> Result<()> {
 fn the_reads_program_distinguishes_cut_notices_from_page_continuations() -> Result<()> {
     let mut mismatches = Vec::new();
     for (notice, expected) in [
+        ("[Some lines truncated to 768 bytes]", "cut"),
+        ("[Showing lines 1-2; 10 lines elided]", "cut"),
+        ("[Read artifact://0 for full output]", "cut"),
         ("[Showing line 1 (partial, 4KB of 10KB) of 1]", "cut"),
         (
             "[Read artifact://0 for a head/tail sample; 1MB from its middle was not saved]",
@@ -854,6 +857,24 @@ fn the_reads_program_distinguishes_cut_notices_from_page_continuations() -> Resu
                              "details":{}}, "isError":false}),
         ];
         let row = one_row(reads(&events)?)?;
+        let input = events
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let log = crate::job_log::summarized(&input)?;
+        let logged = log
+            .iter()
+            .find(|line| line.get("type") == Some(&json!("tool_call")))
+            .context("job log has no tool call")?
+            .get("truncated")
+            == Some(&json!(true));
+        if logged != (expected == "cut") || logged != (row.get("result") == Some(&json!("cut"))) {
+            mismatches.push(format!(
+                "{notice}: job-log truncated {logged}, reads row {row}"
+            ));
+        }
         if row.get("result") != Some(&json!(expected)) {
             mismatches.push(format!("{notice}: expected {expected}, got {row}"));
         }

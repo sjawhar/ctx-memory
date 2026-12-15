@@ -3317,6 +3317,16 @@ exec /usr/bin/jq "$@"
             three_batches_of_a(rig)?;
             put_reviews(rig)?;
             std::fs::write(rig.root.join("distinct-attempts"), "")?;
+            for run in ["A", "B", "C"] {
+                std::fs::write(
+                    rig.root.join(format!("read-events-trial-{run}")),
+                    bash_call(
+                        "read-1",
+                        "ctx resolve echo:C0EXAMPLE01/reply",
+                        "Settled source",
+                    ),
+                )?;
+            }
         }
         cp_stand_in(&kept, "case \"$dest\" in */out/sessions/?*) exit 1;; esac")?;
         let archived_out = archived.run(false, false)?;
@@ -3341,6 +3351,8 @@ exec /usr/bin/jq "$@"
         for file in [
             "changes.tsv",
             "reviews.tsv",
+            "reads.tsv",
+            "c3-reads.tsv",
             "commit-log.tsv",
             "report-A.tsv",
             "report-B.tsv",

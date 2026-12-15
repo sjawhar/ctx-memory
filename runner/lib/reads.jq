@@ -81,8 +81,8 @@ def tool_call($tool):
 def call_facts: .toolName as $tool | .args | if $tool == "bash" then parse_call else tool_call($tool) end;
 # Whether omp cut the answer: its details record the cut (`meta.truncation` for a head, tail or
 # middle cut, `meta.limits.columnTruncated` for a line cut at a column; output-meta.ts at the
-# pinned release), or a line of its own says so. Keep the notice test in sync with `cut` in
-# `summarize_events` (runner/lib/sessions.sh), which marks a job-log line `truncated`.
+# pinned release), or a line of its own says so. `summarize_events` (runner/lib/sessions.sh)
+# marks the same notices `truncated` in the job log.
 def omp_cut:
   any(.result?.details?.meta? | objects;
       .truncation != null or ((.limits | objects | .columnTruncated) // null) != null)
