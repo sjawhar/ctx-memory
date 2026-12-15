@@ -267,7 +267,7 @@ fn an_archived_channel_whose_history_shows_no_archive_is_read_once() -> Result<(
     assert_eq!(
         archive_lines(),
         [format!(
-            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history shows no archive event (2026-12-15T02:00:00Z); later fetches leave it out"
+            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-12-13T01:30:00Z shows no archive event that still holds (2026-12-15T02:00:00Z); later fetches leave it out"
         )]
     );
 
@@ -514,5 +514,168 @@ fn an_archived_channel_slack_cannot_find_is_logged_as_not_found() -> Result<()> 
     );
     let next = fetch_discovered(&next_fetch(&first, &ran, end + Duration::minutes(15)), &api)?;
     assert_eq!(hello_streams(&next), [LIVE]);
+    Ok(())
+}
+
+#[test]
+fn a_window_lost_after_a_not_found_read_does_not_keep_the_channel_read() -> Result<()> {
+    // Slack answers channel_not_found once, and that fetch's window is not published, so the
+    // cursor stays. Then Slack serves the history, whose archive is older than the window end
+    // the not-found read recorded.
+    let root = scratch("archived-lost-not-found")?;
+    let end = at("2026-12-15T02:00:00Z")?;
+    let cursor = end - Duration::minutes(30);
+    let mut not_found = api_with(Vec::new(), true);
+    not_found
+        .history_errors
+        .insert(ARCHIVED.to_owned(), "channel_not_found".to_owned());
+    let first = first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]);
+    fetch_discovered(&first, &not_found)?;
+
+    let api = api_with(
+        vec![
+            said(cursor + Duration::minutes(5), "the last words"),
+            event(cursor + Duration::minutes(13), "channel_archive"),
+        ],
+        true,
+    );
+    let unpublished = next_fetch(&first, &[], end + Duration::minutes(15));
+    let runs = fetches(&unpublished, &api, 5)?;
+
+    assert_eq!(history_reads(&api, ARCHIVED), 1);
+    let last = runs.last().context("five fetches ran")?;
+    assert_eq!(hello_streams(last), [LIVE]);
+    Ok(())
+}
+
+#[test]
+fn an_entry_later_than_the_archive_read_does_not_keep_the_channel_read() -> Result<()> {
+    // The index holds a later archive time than the history shows, and the channel's cursor is
+    // past the cursor it recorded.
+    let root = scratch("archived-later-entry")?;
+    let end = at("2026-12-15T02:00:00Z")?;
+    let cursor = end - Duration::minutes(10);
+    std::fs::create_dir_all(root.join("state"))?;
+    std::fs::write(
+        archive_index_path(&root),
+        json!({ARCHIVED: {
+            "archived_at": "2026-12-15T01:45:00Z",
+            "read_through": "2026-12-15T01:45:00Z",
+        }})
+        .to_string(),
+    )?;
+    let api = api_with(
+        vec![
+            said(end - Duration::minutes(40), "the last words"),
+            event(end - Duration::minutes(30), "channel_archive"),
+        ],
+        true,
+    );
+
+    let runs = fetches(&first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]), &api, 5)?;
+
+    assert_eq!(history_reads(&api, ARCHIVED), 1);
+    let last = runs.last().context("five fetches ran")?;
+    assert_eq!(hello_streams(last), [LIVE]);
+    Ok(())
+}
+
+#[test]
+fn an_index_the_fetch_cannot_open_is_not_written_over() -> Result<()> {
+    let root = scratch("archived-index-unopened")?;
+    let end = at("2026-12-15T02:00:00Z")?;
+    let cursor = end - Duration::minutes(30);
+    let api = api_with(
+        vec![
+            said(cursor + Duration::minutes(5), "the last words"),
+            event(cursor + Duration::minutes(13), "channel_archive"),
+        ],
+        true,
+    );
+    let first = first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]);
+    let ran = fetch_discovered(&first, &api)?;
+    let recorded = std::fs::read_to_string(archive_index_path(&root))?;
+
+    // For one fetch the file cannot be opened: something else stands at its path. The fetch
+    // reads the channel once more, and neither fails nor writes the index.
+    std::fs::rename(archive_index_path(&root), root.join("archives.aside"))?;
+    std::fs::create_dir(archive_index_path(&root))?;
+    let second = next_fetch(&first, &ran, end + Duration::minutes(15));
+    let ran = fetch_discovered(&second, &api)?;
+    assert_eq!(history_reads(&api, ARCHIVED), 2);
+    assert!(
+        std::fs::read_dir(archive_index_path(&root))?
+            .next()
+            .is_none(),
+        "the fetch wrote into the path it could not read"
+    );
+
+    // Once it can be opened again, the file holds what it held before.
+    std::fs::remove_dir(archive_index_path(&root))?;
+    std::fs::rename(root.join("archives.aside"), archive_index_path(&root))?;
+    assert_eq!(
+        std::fs::read_to_string(archive_index_path(&root))?,
+        recorded
+    );
+    let runs = fetches(
+        &next_fetch(&second, &ran, end + Duration::minutes(30)),
+        &api,
+        3,
+    )?;
+    let last = runs.last().context("three fetches ran")?;
+    assert_eq!(hello_streams(last), [LIVE]);
+    Ok(())
+}
+
+#[test]
+fn an_archive_undone_by_an_unarchive_is_not_recorded() -> Result<()> {
+    // The read through the window end holds an archive and the unarchive after it; Slack lists
+    // the channel as archived again, by an archive after the window end.
+    let root = scratch("archived-undone")?;
+    let end = at("2026-12-15T02:00:00Z")?;
+    let cursor = end - Duration::minutes(30);
+    let api = api_with(
+        vec![
+            event(cursor + Duration::minutes(5), "channel_archive"),
+            event(cursor + Duration::minutes(10), "channel_unarchive"),
+            event(end + Duration::minutes(1), "channel_archive"),
+        ],
+        true,
+    );
+
+    fetch_discovered(&first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]), &api)?;
+
+    // The archive the read found does not hold, so the read stands for the archive.
+    assert_eq!(
+        archive_index(&root)?,
+        json!({ARCHIVED: {
+            "archived_at": "2026-12-15T02:00:00Z",
+            "read_through": "2026-12-15T02:00:00Z",
+        }})
+    );
+    Ok(())
+}
+
+#[test]
+fn a_long_archived_channel_logs_how_far_back_its_last_read_looked() -> Result<()> {
+    // The archive is in the first seven-day slice; the last read, through the window end,
+    // looks back 48 hours from its cursor and no further.
+    let root = scratch("archived-long-ago")?;
+    let end = at("2026-12-15T02:00:00Z")?;
+    let cursor = end - Duration::days(30);
+    let api = api_with(
+        vec![event(cursor + Duration::hours(2), "channel_archive")],
+        true,
+    );
+    archive_lines();
+
+    fetches(&first_fetch(&root, end, cursor, &[LIVE, ARCHIVED]), &api, 6)?;
+
+    assert_eq!(
+        archive_lines(),
+        [format!(
+            "ctx fetch: source slack: Slack channel {ARCHIVED} is archived, and this fetch read it through the window end, as its history from 2026-12-11T02:00:00Z shows no archive event that still holds (2026-12-15T03:00:00Z); later fetches leave it out"
+        )]
+    );
     Ok(())
 }

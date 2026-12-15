@@ -184,7 +184,7 @@ pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<usize> {
     let (archives, unreadable) = load_archive_index(&request.state_dir);
-    if let Some(unreadable) = unreadable {
+    if let Some(Unreadable::Unopened(unreadable) | Unreadable::Damaged(unreadable)) = unreadable {
         log(&format!(
             "ctx fetch: source {}: {unreadable}; each archived channel it does not hold is read again",
             request.source.id
@@ -444,7 +444,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     at: request.window_end,
                     through: ReadThrough::NotFound,
                 };
-                archive_reads.push((channel.clone(), Some(not_found), request.window_end));
+                archive_reads.push((channel.clone(), not_found, request.window_end));
                 ends.push(successful_channel_end(channel, end));
             }
             Err(error) => {
@@ -517,19 +517,18 @@ fn read_stream<C: SlackApi + ?Sized>(
     Ok((read, span))
 }
 
-/// Saves what each stream's read, through `end` with the archive `event` it found, tells the
-/// archive index (`archived` holds the streams discovery found archived), and logs each channel
-/// it records as read through a new archive.
+/// Saves what each stream's read, through `end` with the archive `event` it stands for, tells
+/// the archive index (`archived` holds the streams discovery found archived), and logs each
+/// channel it records as read through a new archive.
 ///
 /// Only a read through the window end counts: an earlier archive in a slice that ends before
-/// it can be one the channel was unarchived from. A read through the window end of an archived
-/// channel whose history shows no archive event stands for one, so that a fetch stops reading
-/// such a channel too. Slack lists a channel as archived only after its archive; were it
-/// archived between the window end and the listing, what was posted then would not be read.
+/// it can be one the channel was unarchived from. Slack lists a channel as archived only after
+/// its archive; were it archived between the window end and the listing, what was posted then
+/// would not be read.
 fn record_archives(
     request: &FetchRequest,
     archived: &BTreeSet<String>,
-    reads: Vec<(String, Option<ArchiveEvent>, DateTime<Utc>)>,
+    reads: Vec<(String, ArchiveEvent, DateTime<Utc>)>,
 ) -> Result<()> {
     let reads = reads
         .into_iter()
@@ -540,10 +539,7 @@ fn record_archives(
                 ArchiveRead::Short
             } else {
                 ArchiveRead::Through {
-                    event: event.unwrap_or(ArchiveEvent {
-                        at: end,
-                        through: ReadThrough::WindowEnd,
-                    }),
+                    event,
                     read_through: end,
                 }
             };
@@ -552,9 +548,14 @@ fn record_archives(
         .collect();
     for (channel, event) in save_archive_index(&request.state_dir, reads)? {
         let through = match event.through {
-            ReadThrough::Event => "its archive event",
-            ReadThrough::WindowEnd => "the window end, as its history shows no archive event",
-            ReadThrough::NotFound => "the window end, as Slack answers channel_not_found for it",
+            ReadThrough::Event => "its archive event".to_owned(),
+            ReadThrough::WindowEnd { from } => format!(
+                "the window end, as its history from {} shows no archive event that still holds",
+                channel_cursor(from)
+            ),
+            ReadThrough::NotFound => {
+                "the window end, as Slack answers channel_not_found for it".to_owned()
+            }
         };
         log(&format!(
             "ctx fetch: source {}: Slack channel {channel} is archived, and this fetch read it through {through} ({}); later fetches leave it out",
@@ -632,9 +633,10 @@ struct ChannelRead {
     idle_threads: usize,
     /// Threads read whose newest reply was newer than the `latest_reply` the history showed.
     behind: usize,
-    /// The newest archive event in the history this read went through, the part before the
-    /// cursor included, unless an unarchive event came after it.
-    archive_event: Option<ArchiveEvent>,
+    /// What the read stands for if the channel is archived: the newest archive event in the
+    /// history it went through, the part before the cursor included, unless an unarchive event
+    /// came after it; else the end of the read.
+    archive_event: ArchiveEvent,
 }
 
 /// The time a channel was archived, as a fetch read it.
@@ -644,15 +646,23 @@ struct ArchiveEvent {
 }
 
 impl ArchiveEvent {
-    /// The archive event a read's newest archive change is, if that change archived the
-    /// channel.
-    fn archived(change: Option<(DateTime<Utc>, bool)>) -> Option<Self> {
-        change
-            .filter(|(_, archived)| *archived)
-            .map(|(at, _)| Self {
+    /// What a read through `end`, of the history from `from`, stands for, given its newest
+    /// archive change.
+    fn read(
+        change: Option<(DateTime<Utc>, bool)>,
+        end: DateTime<Utc>,
+        from: DateTime<Utc>,
+    ) -> Self {
+        match change {
+            Some((at, true)) => Self {
                 at,
                 through: ReadThrough::Event,
-            })
+            },
+            _ => Self {
+                at: end,
+                through: ReadThrough::WindowEnd { from },
+            },
+        }
     }
 }
 
@@ -661,8 +671,10 @@ impl ArchiveEvent {
 enum ReadThrough {
     /// The archive event in the channel's history.
     Event,
-    /// The window end, for a channel whose history shows no archive event.
-    WindowEnd,
+    /// The window end, for a channel whose history from `from` shows no archive event that an
+    /// unarchive did not undo. An archive older than `from`, as a channel archived long ago
+    /// has, is not in it.
+    WindowEnd { from: DateTime<Utc> },
     /// The window end, for a channel Slack answers `channel_not_found` for.
     NotFound,
 }
@@ -830,7 +842,7 @@ fn fetch_channel<C: SlackApi + ?Sized>(
         records,
         idle_threads: skipped_threads,
         behind,
-        archive_event: ArchiveEvent::archived(archive_change),
+        archive_event: ArchiveEvent::read(archive_change, end, read_from),
     })
 }
 
@@ -1461,24 +1473,41 @@ pub(super) struct ArchiveEntry {
     read_through: String,
 }
 
+/// What in the archive index file a fetch could not read.
+pub(super) enum Unreadable {
+    /// The file could not be opened or read. A save leaves it as it is, since what it holds
+    /// may be sound.
+    Unopened(String),
+    /// The file, or an entry in it, was read and not understood. A save writes the file again
+    /// without it.
+    Damaged(String),
+}
+
 /// The archive index as the file holds it, and what in the file could not be read, if
 /// anything. An unreadable file, or an unreadable entry, is left out: a channel the index does
-/// not hold costs one more read, so it never fails the source.
-pub(super) fn load_archive_index(state_dir: &Path) -> (ArchiveIndex, Option<String>) {
+/// not hold is read again, so it never fails the source.
+pub(super) fn load_archive_index(state_dir: &Path) -> (ArchiveIndex, Option<Unreadable>) {
     let path = state_dir.join(ARCHIVE_INDEX_FILE);
-    let unreadable = |error: &dyn std::fmt::Display| {
-        Some(format!(
-            "cannot read the archive index {} ({error})",
-            path.display()
-        ))
+    let cannot_read = |error: &dyn std::fmt::Display| {
+        format!("cannot read the archive index {} ({error})", path.display())
     };
     let entries: BTreeMap<String, Value> = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str(&text) {
             Ok(entries) => entries,
-            Err(error) => return (ArchiveIndex::new(), unreadable(&error)),
+            Err(error) => {
+                return (
+                    ArchiveIndex::new(),
+                    Some(Unreadable::Damaged(cannot_read(&error))),
+                )
+            }
         },
         Err(error) if error.kind() == ErrorKind::NotFound => return (ArchiveIndex::new(), None),
-        Err(error) => return (ArchiveIndex::new(), unreadable(&error)),
+        Err(error) => {
+            return (
+                ArchiveIndex::new(),
+                Some(Unreadable::Unopened(cannot_read(&error))),
+            )
+        }
     };
     let mut index = ArchiveIndex::new();
     let mut skipped = Vec::new();
@@ -1493,14 +1522,14 @@ pub(super) fn load_archive_index(state_dir: &Path) -> (ArchiveIndex, Option<Stri
             _ => skipped.push(channel),
         }
     }
-    let note = (!skipped.is_empty()).then(|| {
-        format!(
+    let unreadable = (!skipped.is_empty()).then(|| {
+        Unreadable::Damaged(format!(
             "the archive index {} holds an entry it cannot read for {}",
             path.display(),
             skipped.join(", ")
-        )
+        ))
     });
-    (index, note)
+    (index, unreadable)
 }
 
 fn archive_time(value: &str) -> Result<DateTime<Utc>> {
@@ -1510,19 +1539,23 @@ fn archive_time(value: &str) -> Result<DateTime<Utc>> {
 }
 
 /// Applies each stream's read to the index as the file holds it now, and writes the file when
-/// that changed it or left out what it could not read. Answers each channel this save records
-/// as read through a new archive.
+/// that changed it or left out what it could not understand. A file it could not open it
+/// leaves as it is. Answers each channel this save records as read through a new archive.
 ///
 /// Like the thread index, the file can have changed since this run read it. A read only moves
 /// an archived channel's entry forward, and removes the entry of a channel that is live again,
 /// whose next archive the fetch reads as it did the first; so merging what is on disk hides
-/// nothing.
+/// nothing. A read through an archive older than the one the entry holds moves only the
+/// recorded cursor, so that the channel is not read again on every fetch.
 fn save_archive_index(
     state_dir: &Path,
     reads: Vec<(String, ArchiveRead)>,
 ) -> Result<Vec<(String, ArchiveEvent)>> {
     let path = state_dir.join(ARCHIVE_INDEX_FILE);
     let (before, unreadable) = load_archive_index(state_dir);
+    if matches!(unreadable, Some(Unreadable::Unopened(_))) {
+        return Ok(Vec::new());
+    }
     let mut index = before.clone();
     let mut recorded = Vec::new();
     for (channel, read) in reads {
@@ -1550,6 +1583,8 @@ fn save_archive_index(
                         recorded.push((channel.clone(), event));
                     }
                     index.insert(channel, entry);
+                } else if let Some(kept) = index.get_mut(&channel) {
+                    kept.read_through = entry.read_through;
                 }
             }
         }
