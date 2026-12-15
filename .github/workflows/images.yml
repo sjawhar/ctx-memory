@@ -139,13 +139,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The build downloads the release's archives, and omp's, through GitHub's REST API, with
+      # the workflow's token as the build secret github_token (the Dockerfiles' release-asset):
+      # anonymous, every download would count against one limit that every job on the runner's
+      # address shares. The secret is mounted only in the steps that download.
       - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           args=(--build-arg "CTX_VERSION=$VERSION" --build-arg "CTX_SHA256=$CTX_SHA256")
           if [ "$IMAGE" = agent ]; then
             args+=(--build-arg "CTX_SHARE_SHA256=$CTX_SHARE_SHA256")
           fi
-          docker build --provenance=false "${args[@]}" -t "$LOCAL" "images/$IMAGE"
+          docker build --provenance=false --secret id=github_token,env=GH_TOKEN "${args[@]}" -t "$LOCAL" "images/$IMAGE"
       # The image that is pushed below is this one, by tag, with nothing rebuilt in between.
       - name: Smoke test
         run: |

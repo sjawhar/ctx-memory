@@ -20,16 +20,21 @@
 # release's SHA256SUMS:
 #   docker build --build-arg CTX_VERSION=<version> --build-arg CTX_SHA256=<sha256> \
 #     --build-arg CTX_SHARE_SHA256=<sha256> images/agent
+# The build reads the releases through GitHub's REST API, which answers 60 anonymous requests an
+# hour from one address. Given a GitHub token as the build secret github_token, as images.yml gives
+# it the workflow's, it reads with that token instead: add `--secret id=github_token,env=GH_TOKEN`
+# with the token in GH_TOKEN.
 
 # The release this image installs, and the SHA-256 of each archive it takes from it as the
 # release's SHA256SUMS lists them: the x86_64 `ctx` archive and the share archive, whose skills/
 # and runner/ trees the cycle runs. A release asset can be replaced, so each archive is checked
 # against its digest before anything in it is unpacked. None has a default: an image installs the
-# release its build names, and no other.
+# release its build names, and no other. CTX_RELEASE_REPO is the GitHub repository whose release
+# it is.
 ARG CTX_VERSION
 ARG CTX_SHA256
 ARG CTX_SHARE_SHA256
-ARG CTX_RELEASE_URL=https://github.com/sjawhar/ctx-memory/releases/download
+ARG CTX_RELEASE_REPO=sjawhar/ctx-memory
 
 # debian:trixie-slim, pinned by the digest of its multi-platform index (`crane digest
 # debian:trixie-slim`, 2026-11-02), because a tag can be moved to another image.
@@ -37,10 +42,32 @@ FROM debian@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3
 ARG CTX_VERSION
 ARG CTX_SHA256
 ARG CTX_SHARE_SHA256
-ARG CTX_RELEASE_URL
+ARG CTX_RELEASE_REPO
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl jq \
     && rm -rf /var/lib/apt/lists/*
+# release-asset <owner/repo> <tag> <asset> <file> writes one asset of a GitHub release to <file>.
+# It goes through the REST API, which takes a token, where the release's download URL takes none:
+# with the build secret github_token every request counts against that token's limit, and not the
+# one GitHub keeps for anonymous callers, which every build on a CI runner's address shares. It
+# says which of the two it reads as. images/server/Dockerfile has the same script: change both.
+COPY --chmod=0755 <<'EOF' /usr/local/bin/release-asset
+#!/bin/sh
+set -eu
+api() {
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        curl -fsSL --retry 3 -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
+    else
+        curl -fsSL --retry 3 "$@"
+    fi
+}
+if [ -n "${GITHUB_TOKEN:-}" ]; then as="the build's token"; else as=anonymous; fi
+echo "release-asset: $3 of release $2 of $1, as $as" >&2
+release="$(api "https://api.github.com/repos/$1/releases/tags/$2")"
+id="$(printf '%s' "$release" | jq -er --arg name "$3" '.assets[] | select(.name == $name) | .id')" ||
+    { echo "release-asset: release $2 of $1 has no asset $3" >&2; exit 1; }
+api -H 'Accept: application/octet-stream' -o "$4" "https://api.github.com/repos/$1/releases/assets/$id"
+EOF
 # /out holds what the final stage copies, laid out as it lands: bin/ goes to /usr/local/bin and
 # opt/ to /opt/ctx-memory. Each archive's digest is checked before anything in it is extracted; the
 # `ctx` archive holds that one file. Of the share archive only the files the image contract names
@@ -54,15 +81,14 @@ RUN apt-get update \
 # which can be one of those.
 # runner/omp.lock is read below and not installed, and runner/models.example.yml is not installed,
 # because the provider file is the deployment's own.
-RUN set -eu; \
+RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN set -eu; \
     case "$CTX_VERSION" in "" | *[!0-9A-Za-z.-]*) echo "CTX_VERSION must be a release version such as 0.2.9: '$CTX_VERSION'" >&2; exit 1 ;; esac; \
     for sum in "$CTX_SHA256" "$CTX_SHARE_SHA256"; do \
         case "$sum" in *[!0-9a-f]*) echo "CTX_SHA256 and CTX_SHARE_SHA256 must be lowercase hex: '$sum'" >&2; exit 1 ;; esac; \
         test "${#sum}" -eq 64 || { echo "CTX_SHA256 and CTX_SHARE_SHA256 must be the archives' SHA-256 from the release's SHA256SUMS" >&2; exit 1; }; \
     done; \
-    url="${CTX_RELEASE_URL}/v${CTX_VERSION}"; \
-    curl -fsSL --retry 3 -o /tmp/ctx.tar.gz "$url/ctx-x86_64-unknown-linux-musl.tar.gz"; \
-    curl -fsSL --retry 3 -o /tmp/share.tar.gz "$url/ctx-memory-${CTX_VERSION}-share.tar.gz"; \
+    release-asset "$CTX_RELEASE_REPO" "v$CTX_VERSION" ctx-x86_64-unknown-linux-musl.tar.gz /tmp/ctx.tar.gz; \
+    release-asset "$CTX_RELEASE_REPO" "v$CTX_VERSION" "ctx-memory-${CTX_VERSION}-share.tar.gz" /tmp/share.tar.gz; \
     printf '%s  %s\n' "$CTX_SHA256" /tmp/ctx.tar.gz "$CTX_SHARE_SHA256" /tmp/share.tar.gz | sha256sum --check --strict; \
     test "$(tar -tzf /tmp/ctx.tar.gz)" = ctx; \
     mkdir -p /out/bin /out/opt /tmp/share; \
@@ -87,15 +113,14 @@ RUN set -eu; \
 # lock in the share archive just unpacked, so the image and the runner cannot name two omp builds.
 # The archive holds one file, <dir>/bin/omp, so two components are stripped. Its digest is checked
 # before anything is extracted, because a release asset can be replaced.
-RUN set -eu; \
+RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN set -eu; \
     lock=/tmp/share/runner/omp.lock; \
     release="$(sed -n 's/^OMP_RELEASE=//p' "$lock")"; \
     sha256="$(sed -n 's/^OMP_SHA256_LINUX_X64=//p' "$lock")"; \
     case "$release" in "" | *[!A-Za-z0-9._-]*) echo "omp.lock names no usable OMP_RELEASE: '$release'" >&2; exit 1 ;; esac; \
     case "$sha256" in *[!0-9a-f]*) echo "omp.lock's OMP_SHA256_LINUX_X64 is not lowercase hex: '$sha256'" >&2; exit 1 ;; esac; \
     test "${#sha256}" -eq 64; \
-    curl -fsSL --retry 3 -o /tmp/omp.tar.gz \
-        "https://github.com/sjawhar/oh-my-pi/releases/download/${release}/omp-${release}-linux-x64.tar.gz"; \
+    release-asset sjawhar/oh-my-pi "$release" "omp-${release}-linux-x64.tar.gz" /tmp/omp.tar.gz; \
     printf '%s  %s\n' "$sha256" /tmp/omp.tar.gz | sha256sum --check --strict; \
     tar -xzf /tmp/omp.tar.gz -C /out/bin --strip-components=2 --no-same-owner --wildcards '*/bin/omp'; \
     rm -r /tmp/omp.tar.gz /tmp/share; \

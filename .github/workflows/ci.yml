@@ -38,9 +38,15 @@ jobs:
       # blocks unless told otherwise. Under CI that test fails when mawk is missing.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq mawk
       - run: cargo test
+      # jaq and omp (below) are GitHub release assets, and gh downloads each through the REST API
+      # with the workflow's token. A download with no token counts against the limit GitHub keeps
+      # for anonymous callers, which every job on the runner's address shares, and such a download
+      # of jaq was once refused with HTTP 403. Each asset is still checked against its SHA-256.
       - name: fetch report under jaq
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSLo "$RUNNER_TEMP/jaq" https://github.com/01mf02/jaq/releases/download/v3.1.1/jaq-x86_64-unknown-linux-gnu
+          gh release download v3.1.1 --repo 01mf02/jaq --pattern jaq-x86_64-unknown-linux-gnu --output "$RUNNER_TEMP/jaq"
           printf '%s  %s\n' 5922c7b67d9bd6841d6676d1f954410c6bf04b47203dcb661c4f052dfef7f454 "$RUNNER_TEMP/jaq" | sha256sum --check --strict
           chmod +x "$RUNNER_TEMP/jaq"
           set -o pipefail
@@ -51,12 +57,14 @@ jobs:
       # #[ignore]d in the plain run above, which has no omp. The test that needs root runs in the
       # next step.
       - name: agent cycle live probe (pinned omp)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           release="$(sed -n 's/^OMP_RELEASE=//p' runner/omp.lock)"
           digest="$(sed -n 's/^OMP_SHA256_LINUX_X64=//p' runner/omp.lock)"
           test -n "$release" && test -n "$digest"
-          curl -fsSLo "$RUNNER_TEMP/omp.tar.gz" \
-            "https://github.com/sjawhar/oh-my-pi/releases/download/${release}/omp-${release}-linux-x64.tar.gz"
+          gh release download "$release" --repo sjawhar/oh-my-pi \
+            --pattern "omp-${release}-linux-x64.tar.gz" --output "$RUNNER_TEMP/omp.tar.gz"
           printf '%s  %s\n' "$digest" "$RUNNER_TEMP/omp.tar.gz" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/omp"
           tar -xzf "$RUNNER_TEMP/omp.tar.gz" -C "$RUNNER_TEMP/omp" --strip-components=2 --no-same-owner
