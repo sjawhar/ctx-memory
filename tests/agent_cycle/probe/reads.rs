@@ -756,123 +756,174 @@ fn the_reads_program_ignores_a_compound_bash_command() -> Result<()> {
     Ok(())
 }
 
-/// An event of a shape the reader does not expect must not stop it, and must not read as an
-/// answer either: an answer this program cannot read credits no pointer, and its result is
-/// `malformed`, so the trial counts the session UNKNOWN. The shapes are a text item that is a
-/// string, a result that is a string, a details field that is a string, a `tooLong` that is no
-/// boolean, an `isError` that is no boolean, a resolve answer with no text of any kind, and a
-/// start event with no tool name, which gives no row at all.
+/// Every end this program reads as an answer is well formed: its `result` is an object, its
+/// `content` an array of objects holding a text item that is not empty, its `isError` a boolean,
+/// and its `details` and `details.meta` objects or absent. Any other end is `malformed`: it
+/// credits no pointer, no thread and no path, whatever the command it answers, so the trial
+/// counts its session UNKNOWN. A start event with no tool name gives no row at all, and neither
+/// shape may stop the program: the rows around it survive.
 #[test]
-fn the_reads_program_reads_no_answer_from_an_event_of_an_unexpected_shape() -> Result<()> {
-    let start = |id: &str, pointer: &str| {
-        json!({"type":"tool_execution_start","toolCallId":id,"toolName":"bash",
-               "args":{"command":format!("ctx resolve {pointer}")}})
-    };
-    let end = |id: &str, result: Value, is_error: Value| {
-        json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
-               "result":result,"isError":is_error})
-    };
+fn the_reads_program_reads_no_answer_from_a_malformed_end() -> Result<()> {
     let text =
-        json!({"content":[{"type":"text","text":"Fixture answer"}],"details":{"exitCode":0}});
-    for (shape, odd, expected) in [
-        (
-            "a text item that is a string",
-            vec![
-                start("odd", "echo:C0EXAMPLE01/102"),
-                end(
-                    "odd",
-                    json!({"content":["Fixture answer"],"details":{}}),
-                    json!(false),
-                ),
-            ],
-            Some("malformed"),
-        ),
-        (
-            "a result that is a string",
-            vec![
-                start("odd", "echo:C0EXAMPLE01/102"),
-                end("odd", json!("Fixture answer"), json!(false)),
-            ],
-            Some("malformed"),
-        ),
-        (
-            "a details field that is a string",
-            vec![
-                start("odd", "echo:C0EXAMPLE01/102"),
-                end(
-                    "odd",
-                    json!({"content":[{"type":"text","text":"Fixture answer"}],"details":"none"}),
-                    json!(false),
-                ),
-            ],
-            Some("malformed"),
-        ),
-        (
-            "an isError that is no boolean",
-            vec![
-                start("odd", "echo:C0EXAMPLE01/102"),
-                end("odd", text.clone(), json!("false")),
-            ],
-            Some("malformed"),
-        ),
-        (
-            "a tooLong that is no boolean",
-            vec![
-                start("odd", "echo:C0EXAMPLE01/102"),
-                end(
-                    "odd",
-                    json!({"content":[{"type":"text","text":"answer too long"}],
-                           "details":{"exitCode":0,"tooLong":"yes"}}),
-                    json!(false),
-                ),
-            ],
-            Some("malformed"),
-        ),
-        (
-            "a resolve answer with no text",
-            vec![
-                start("odd", "echo:C0EXAMPLE01/102"),
-                end(
-                    "odd",
-                    json!({"content":[{"type":"image","data":"…"}],"details":{"exitCode":0}}),
-                    json!(false),
-                ),
-            ],
-            Some("malformed"),
-        ),
-        (
-            "a start event with no tool name",
-            vec![json!({"type":"tool_execution_start","toolCallId":"odd",
-                       "args":{"command":"ctx resolve echo:C0EXAMPLE01/102"}})],
-            None,
-        ),
+        |answer: &str| json!({"content":[{"type":"text","text":answer}],"details":{"exitCode":0}});
+    let good = text("echo:C0EXAMPLE01/102 Fixture answer");
+    // Each shape as the `result` and `isError` it gives an end whose answer is otherwise whole;
+    // `None` leaves that field out of the event.
+    type Shape = (&'static str, fn(&Value) -> (Option<Value>, Option<Value>));
+    let shapes: Vec<Shape> = vec![
+        ("a result that is a string", |_| {
+            (Some(json!("answer")), Some(json!(false)))
+        }),
+        ("a result that is null", |_| {
+            (Some(Value::Null), Some(json!(false)))
+        }),
+        ("no result at all", |_| (None, Some(json!(false)))),
+        ("an empty result object", |_| {
+            (Some(json!({})), Some(json!(false)))
+        }),
+        ("a content item that is a string", |_| {
+            (
+                Some(json!({"content":["answer"],"details":{}})),
+                Some(json!(false)),
+            )
+        }),
+        ("content that is empty", |_| {
+            (Some(json!({"content":[],"details":{}})), Some(json!(false)))
+        }),
+        ("content with no text item", |_| {
+            (
+                Some(json!({"content":[{"type":"image","data":"…"}],"details":{}})),
+                Some(json!(false)),
+            )
+        }),
+        ("a text item that is empty", |_| {
+            (
+                Some(json!({"content":[{"type":"text","text":""}],"details":{}})),
+                Some(json!(false)),
+            )
+        }),
+        ("a details field that is a string", |good| {
+            let mut result = good.clone();
+            result["details"] = json!("tooLong");
+            (Some(result), Some(json!(false)))
+        }),
+        ("a details meta that is a string", |good| {
+            let mut result = good.clone();
+            result["details"]["meta"] = json!("truncated");
+            (Some(result), Some(json!(false)))
+        }),
+        ("a tooLong that is no boolean", |good| {
+            let mut result = good.clone();
+            result["details"]["tooLong"] = json!("true");
+            (Some(result), Some(json!(false)))
+        }),
+        ("an exitCode that is no number", |good| {
+            let mut result = good.clone();
+            result["details"]["exitCode"] = json!("0");
+            (Some(result), Some(json!(false)))
+        }),
+        ("an isError that is a string", |good| {
+            (Some(good.clone()), Some(json!("true")))
+        }),
+        ("no isError at all", |good| (Some(good.clone()), None)),
+    ];
+    // The commands a malformed end can answer: a text resolve, a text thread read, a record show
+    // and a read tool, whose whole answer is ctx's JSON.
+    let json_answer = json!({"version":1,"command":"resolve","data":{"results":[
+        {"input":"echo:C0EXAMPLE01/102","pointer":"echo:C0EXAMPLE01/102","error":null,
+         "records":[{"pointer":"echo:C0EXAMPLE01/102"}]}]}})
+    .to_string();
+    for (shape, build) in shapes {
+        for (call, tool, args, whole_result) in [
+            (
+                "a text resolve",
+                "bash",
+                json!({"command":"ctx resolve echo:C0EXAMPLE01/102"}),
+                good.clone(),
+            ),
+            (
+                "a text thread read",
+                "bash",
+                json!({"command":"ctx resolve --thread echo:C0EXAMPLE01/102"}),
+                good.clone(),
+            ),
+            (
+                "a record show",
+                "bash",
+                json!({"command":"ctx record show decisions/example.md"}),
+                text("decisions/example.md: Fixture record"),
+            ),
+            (
+                "a resolve tool call",
+                "ctx_resolve",
+                json!({"pointers":["echo:C0EXAMPLE01/102"]}),
+                json!({"content":[{"type":"text","text":json_answer}],
+                       "details":{"exitCode":0,"bytes":json_answer.len()}}),
+            ),
+        ] {
+            let (result, is_error) = build(&whole_result);
+            let mut end = json!({"type":"tool_execution_end","toolCallId":"odd","toolName":tool});
+            let fields = end.as_object_mut().context("no end object")?;
+            if let Some(result) = result {
+                fields.insert("result".to_owned(), result);
+            }
+            if let Some(is_error) = is_error {
+                fields.insert("isError".to_owned(), is_error);
+            }
+            let events = vec![
+                json!({"type":"tool_execution_start","toolCallId":"odd","toolName":tool,
+                       "args":args}),
+                end,
+            ];
+            let row = one_row(reads(&events)?)?;
+            let case = format!("{shape} on {call}");
+            assert_eq!(
+                row.get("result"),
+                Some(&json!("malformed")),
+                "{case}: {row}"
+            );
+            assert_eq!(row.get("pointers"), Some(&json!([])), "{case}: {row}");
+            assert_eq!(row.get("thread"), Some(&json!(null)), "{case}: {row}");
+            assert_eq!(row.get("paths"), Some(&json!([])), "{case}: {row}");
+        }
+    }
+    // A malformed end, and a start event with no tool name, each leave the rows around them.
+    let whole = json!({"type":"tool_execution_end","toolCallId":"first","toolName":"bash",
+                       "result":good,"isError":false});
+    for odd in [
+        vec![
+            json!({"type":"tool_execution_start","toolCallId":"odd","toolName":"bash",
+                   "args":{"command":"ctx resolve echo:C0EXAMPLE01/104"}}),
+            json!({"type":"tool_execution_end","toolCallId":"odd","toolName":"bash",
+                   "result":"answer","isError":false}),
+        ],
+        vec![json!({"type":"tool_execution_start","toolCallId":"odd",
+                    "args":{"command":"ctx resolve echo:C0EXAMPLE01/104"}})],
     ] {
         let mut events = vec![
-            start("first", "echo:C0EXAMPLE01/101"),
-            end("first", text.clone(), json!(false)),
+            json!({"type":"tool_execution_start","toolCallId":"first","toolName":"bash",
+                   "args":{"command":"ctx resolve echo:C0EXAMPLE01/102"}}),
+            whole.clone(),
         ];
         events.extend(odd);
-        events.push(start("last", "echo:C0EXAMPLE01/103"));
-        events.push(end("last", text.clone(), json!(false)));
-        let rows = reads(&events)?;
-        let calls: Vec<Option<&Value>> = rows.iter().map(|row| row.get("call")).collect();
-        assert!(
-            calls.contains(&Some(&json!("first"))) && calls.contains(&Some(&json!("last"))),
-            "{shape}: {rows:?}"
+        events.push(
+            json!({"type":"tool_execution_start","toolCallId":"last","toolName":"bash",
+                   "args":{"command":"ctx resolve echo:C0EXAMPLE01/102"}}),
         );
-        let odd_row = rows
+        let mut last = whole.clone();
+        set(&mut last, "/toolCallId", json!("last"))?;
+        events.push(last);
+        let rows = reads(&events)?;
+        let read: Vec<Option<&Value>> = rows
             .iter()
-            .find(|row| row.get("call") == Some(&json!("odd")));
-        match (expected, odd_row) {
-            (None, row) => assert!(row.is_none(), "{shape}: {rows:?}"),
-            (Some(result), Some(row)) => {
-                assert_eq!(row.get("result"), Some(&json!(result)), "{shape}: {row}");
-                assert_eq!(row.get("pointers"), Some(&json!([])), "{shape}: {row}");
-                assert_eq!(row.get("thread"), Some(&json!(null)), "{shape}: {row}");
-                assert_eq!(row.get("paths"), Some(&json!([])), "{shape}: {row}");
-            }
-            (Some(_), None) => anyhow::bail!("{shape}: no row for the odd call in {rows:?}"),
-        }
+            .filter(|row| row.get("result") == Some(&json!("ok")))
+            .map(|row| row.get("call"))
+            .collect();
+        assert_eq!(
+            read,
+            [Some(&json!("first")), Some(&json!("last"))],
+            "{rows:?}"
+        );
     }
     Ok(())
 }

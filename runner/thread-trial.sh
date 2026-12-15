@@ -741,9 +741,11 @@ for run in A B C; do
             set -- "$session_dir/events.jsonl.gz"
         fi
         while IFS= read -r events; do set -- "$@" "$events"; done <"$scratch/attempt-files"
-        jq -nc --arg run "$run" --arg session "$session" \
+        has_events=false
+        ! session_has_events "$@" || has_events=true
+        jq -nc --arg run "$run" --arg session "$session" --argjson events "$has_events" \
             --argjson resolves "$(read_session_resolves "$session" "$kind")" \
-            '{run:$run,session:$session,resolve_required:$resolves}' >>"$scratch/read-sessions.jsonl"
+            '{run:$run,session:$session,resolve_required:$resolves,has_events:$events}' >>"$scratch/read-sessions.jsonl"
         [ "$#" -gt 0 ] || continue
         start_event_stream "$@"
         jq -Rnc --arg run "$run" --arg session "$session" --arg kind "$kind" '
@@ -783,8 +785,15 @@ for run in A B C; do
                 >"$scratch/session-reads.jsonl" || read_failed=1
             cat >/dev/null
         } <"$scratch/events-stream"
-        jq -c --arg run "$run" --arg kind "$kind" '. + {run:$run,kind:$kind}' \
-            "$scratch/session-reads.jsonl" >>"$scratch/reads.jsonl" || read_failed=1
+        if [ -z "$read_failed" ] &&
+            jq -c --arg run "$run" --arg kind "$kind" '. + {run:$run,kind:$kind}' \
+                "$scratch/session-reads.jsonl" >"$scratch/session-rows.jsonl"; then
+            cat "$scratch/session-rows.jsonl" >>"$scratch/reads.jsonl"
+        else
+            # A program that failed says nothing about what the session read, so none of the rows
+            # it did write is credited; the session is UNKNOWN below.
+            read_failed=1
+        fi
         if [ -n "$read_failed" ]; then
             jq -nc --arg run "$run" --arg session "$session" \
                 '{run:$run,session:$session}' >>"$scratch/read-failures.jsonl"

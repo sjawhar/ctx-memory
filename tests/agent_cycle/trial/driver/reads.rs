@@ -409,29 +409,74 @@ fn thread_trial_requires_a_resolve_row_of_a_cross_chunk_and_not_of_a_cite_gate()
 }
 
 /// A failure of the reads program itself would end a session's rows part way. Its status is
-/// read, so the session's reads are UNKNOWN and the trial goes on with its other sessions.
+/// read, so the session's reads are UNKNOWN and the trial goes on with its other sessions. The
+/// program can fail before it writes a row, which the stream's own status already caught, and
+/// after it wrote every row, which only its status catches.
 #[test]
 fn thread_trial_marks_a_session_unknown_when_the_reads_program_fails() -> Result<()> {
-    let rig = Rig::new()?;
     let jq = Command::new("sh").args(["-c", "command -v jq"]).output()?;
     let jq = String::from_utf8(jq.stdout)?;
-    write_executable(
+    let jq = jq.trim();
+    for (when, planted) in [
+        (
+            "before it writes a row",
+            format!("echo 'jq: error: planted failure' >&2; exit 5"),
+        ),
+        ("after it wrote every row", format!("{jq} \"$@\"; exit 5")),
+    ] {
+        let rig = Rig::new()?;
+        write_executable(
             &rig.root.join("bin/jq"),
             &format!(
                 "#!/bin/sh\ncase \"$*\" in *'include \"reads\"; reads($session'*)\n\
-                 case \"$*\" in *trial-B.r1w1*) echo 'jq: error: planted failure' >&2; exit 5;; esac;;\n\
-                 esac\nexec {} \"$@\"\n",
-                jq.trim()
+                 case \"$*\" in *trial-B.r1w1*) {planted};; esac;;\n\
+                 esac\nexec {jq} \"$@\"\n",
             ),
         )?;
-    std::fs::write(
-        rig.root.join("read-events-trial-B"),
-        bash_call(
-            "read-1",
-            "ctx resolve echo:C0EXAMPLE01/reply",
-            "Settled source",
-        ),
-    )?;
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            bash_call(
+                "read-1",
+                "ctx resolve echo:C0EXAMPLE01/reply",
+                "echo:C0EXAMPLE01/reply Settled source",
+            ),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{when}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown/B"),
+            Some(&json!(["trial-B.r1w1"])),
+            "{when}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "thread-trial: reads: trial-B.r1w1 has events the reads program could not read; \
+                 what it read is UNKNOWN"
+            ),
+            "{when}: {stderr}"
+        );
+        let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+        let row = table_row(&reads, &["B", "decisions/example.md"])?;
+        assert_eq!(row.get(3), Some(&"-"), "{when}: {reads}");
+    }
+    Ok(())
+}
+
+/// A session whose capture was lost read nothing this trial can see, which is never the same as
+/// reading nothing: a session with no events file, and one whose events file is empty, are
+/// UNKNOWN whatever their kind, a cite gate included.
+#[test]
+fn thread_trial_marks_a_session_with_no_events_unknown() -> Result<()> {
+    let rig = Rig::new()?;
+    // trial-B.r2w1 gets a result file and no events file at all.
+    std::fs::write(rig.root.join("eventless-worker"), "")?;
+    // trial-B.r1g, a cite gate, gets an events file with nothing in it.
+    std::fs::write(rig.root.join("read-events-trial-B.g"), "")?;
     let out = rig.run(false, false)?;
     ensure!(
         out.status.success(),
@@ -440,18 +485,17 @@ fn thread_trial_marks_a_session_unknown_when_the_reads_program_fails() -> Result
     );
     assert_eq!(
         rig.json("summary.json")?.pointer("/reads_unknown/B"),
-        Some(&json!(["trial-B.r1w1"]))
+        Some(&json!(["trial-B.r1g", "trial-B.r1w1", "trial-B.r2w1"]))
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(
-            "thread-trial: reads: trial-B.r1w1 has events the reads program could not read; \
-                 what it read is UNKNOWN"
-        ),
-        "{stderr}"
-    );
-    let reads = std::fs::read_to_string(rig.root.join("out/reads.tsv"))?;
-    assert!(!reads.contains("trial-B.r1w1"), "{reads}");
+    for session in ["trial-B.r1g", "trial-B.r2w1"] {
+        assert!(
+            stderr.contains(&format!(
+                "thread-trial: reads: {session} has no events; what it read is UNKNOWN"
+            )),
+            "{stderr}"
+        );
+    }
     Ok(())
 }
 

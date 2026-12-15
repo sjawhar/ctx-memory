@@ -30,6 +30,19 @@ read_session_resolves() {
 	esac
 }
 
+# Whether any event file of a session holds an event at all: a session whose capture was lost, or
+# whose capture holds nothing, read nothing this trial can see, which is never the same as
+# reading nothing. Its event files are the arguments.
+session_has_events() {
+	for events_file do
+		case "$events_file" in
+		*.gz) [ -z "$(gzip -dc -- "$events_file" 2>/dev/null | head -c 1)" ] || return 0 ;;
+		*) [ ! -s "$events_file" ] || return 0 ;;
+		esac
+	done
+	return 1
+}
+
 # The read reports of the trial, from $scratch/reads.jsonl, $scratch/read-sessions.jsonl and
 # $scratch/read-failures.jsonl, which the extraction wrote: reads.tsv, c3-reads.tsv when the trial
 # was given a settling map, and reads_unknown, which write_summary prints. Each report is printed
@@ -84,11 +97,13 @@ write_read_reports() {
 	fi
 	jq -nc --slurpfile sessions "$scratch/read-sessions.jsonl" --slurpfile reads "$scratch/reads.jsonl" \
 		--slurpfile failures "$scratch/read-failures.jsonl" '
-	    $sessions[] | .resolve_required as $resolve_required | .run as $run | .session as $session
+	    $sessions[] | .resolve_required as $resolve_required | .has_events as $has_events
+	    | .run as $run | .session as $session
 	    | [$reads[] | select(.run == $run and .session == $session)] as $rows
 	    | [$rows[] | select(.command | startswith("resolve"))] as $resolves
 	    | [$resolves[] | .result | select(IN("ok", "partial") | not)] as $unread
-	    | if any($failures[]; .run == $run and .session == $session) then {run: $run, session: $session, why: "has events the reads program could not read"}
+	    | if ($has_events | not) then {run: $run, session: $session, why: "has no events"}
+	      elif any($failures[]; .run == $run and .session == $session) then {run: $run, session: $session, why: "has events the reads program could not read"}
 	      elif ($resolves | length) == 0 and $resolve_required then {run: $run, session: $session, why: "has no resolve row"}
 	      elif ($unread | length) > 0 then {run: $run, session: $session, why: "has a resolve that ended \($unread | unique | join(", "))"}
 	      elif any($rows[]; .command == "record show" and .result == "cut") then {run: $run, session: $session, why: "has a cut record show"}

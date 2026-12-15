@@ -81,22 +81,23 @@ def call_facts:
   | if ($tool | type) != "string" then null
     elif $tool == "bash" then .args | parse_call
     else .args | tool_call($tool) end;
-# An event omp wrote in a shape this program does not expect reads as no answer, never as an
-# error: a failure here would end the session's rows where it happened. Such an end is
-# `malformed` below, never `ok`: what the session read from it is not known, so it reads nothing.
+# An end event omp wrote in a shape this program does not expect reads as no answer, never as an
+# error: a failure here would end the session's rows where it happened, and reading it as an
+# answer would credit a read that may not have happened. So only a whole end is read: its result
+# is an object, its content a list of objects with a text item that is not empty, its isError a
+# boolean, and its details and their meta objects or absent. Any other end is `malformed` below.
 def readable_end:
   (.result | type) == "object"
-  and (.result.content | type | IN("null", "array"))
-  and all(.result.content[]?; type == "object")
+  and (.result.content | type) == "array"
+  and all(.result.content[]; type == "object")
+  and any(.result.content[]; .type == "text" and (.text | type) == "string" and .text != "")
+  and (.isError | type) == "boolean"
   and (.result.details | type | IN("null", "object"))
+  and (.result.details.meta | type | IN("null", "object"))
   and (.result.details.tooLong | type | IN("null", "boolean"))
-  and (.result.details.exitCode | type | IN("null", "number"))
-  and (.isError | type | IN("null", "boolean"));
+  and (.result.details.exitCode | type | IN("null", "number"));
 def details: (.result? | objects | .details? | objects) // {};
 def answer: [.result? | objects | .content[]? | objects | select(.type == "text") | .text | strings] | join("\n");
-# Whether the end holds an answer's text at all. A resolve whose end holds none says nothing
-# about what the session read, so it is `malformed` too, never an answer of its own arguments.
-def answer_text: any(.result? | objects | .content[]? | objects; .type == "text" and (.text | type) == "string");
 # Whether omp cut the answer: its details record the cut (`meta.truncation` for a head, tail or
 # middle cut, `meta.limits.columnTruncated` for a line cut at a column; output-meta.ts at the
 # pinned release), or a line of its own says so. `summarize_events` (runner/lib/sessions.sh)
@@ -133,7 +134,8 @@ def failed_pointers:
 # that whole answer, so such a resolve is `partial`: the records of its results with no error are
 # read, and each failed pointer is listed under its error. An answer to a call that asked for JSON
 # (a read tool, or `--json`) that is no JSON is `unparsed` and reads nothing. A text answer of a
-# resolve of pointers that exited 0 reads its pointer arguments. A text thread answer reads the
+# resolve of pointers that exited 0 reads each pointer argument its text holds, since ctx prints
+# each pointer it answers. A text thread answer reads the
 # whole thread only for one pointer, without `--newest` and without a `  not found` line;
 # otherwise its result is `threads`, `newest` or `not-found`, and the session is UNKNOWN. JSON
 # thread reads use their records instead.
@@ -142,7 +144,6 @@ def row($call; $end; $session; $hashes):
   | ($facts.command | startswith("resolve")) as $resolve
   | (if $end == null then "unfinished"
      elif ($end | readable_end | not) then "malformed"
-     elif $resolve and ($end | answer_text | not) then "malformed"
      else ($end | outcome) end) as $outcome
   | (if $outcome == "malformed" or $end == null then "" else ($end | answer) end) as $answer
   | ($facts.words | index("--thread") != null) as $is_thread
@@ -167,7 +168,8 @@ def row($call; $end; $session; $hashes):
      result: $result,
      pointers: (if ($resolve | not) or ($read | not) then []
        elif $results != null then ($results | returned_pointers)
-       elif $is_thread or $asked_json then [] else $arguments end),
+       elif $is_thread or $asked_json then []
+       else [$arguments[] | select($answer | contains(.))] end),
      failed: (if $read and $results != null then $results | failed_pointers else [] end),
      thread: (if $resolve and $is_thread and ($asked_json | not) and $result == "ok" then $arguments[0] // null else null end),
      paths: (if ($facts.command == "search" or $facts.command == "open") and ($result | IN("ok", "cut"))

@@ -340,10 +340,11 @@ The output directory contains:
   for a resolve that asked for JSON and got none; `cut` when omp cut its answer, as its details
   or its own notice lines say; `threads` for a text read of more than one thread; `newest` for a
   text thread read with `--newest`; `not-found` for a text thread answer containing ctx's
-  `  not found` line; `malformed` for an end event this program cannot read (a result, a content
-  item, a details field, `tooLong`, `exitCode` or `isError` of an unexpected type, or a resolve
-  answer with no text at all), which says nothing about what the session read; `exit-<n>`,
-  `too-long`, `error` or `unfinished`. The `failed` column lists
+  `  not found` line; `malformed` for an end event this program does not read as an answer at
+  all; `exit-<n>`, `too-long`, `error` or `unfinished`. An end is read only when its `result` is
+  an object, its `content` a list of objects holding a text item that is not empty, its `isError`
+  a boolean, and its `details` and their `meta` objects or absent; any other end is `malformed`,
+  since it says nothing about what the session read. The `failed` column lists
   each pointer that failed with its error. An argument is kept only
   as a flag of a ctx read command or read tool, a number, a pointer, a record path or a person's
   name after `--owner` or `--waiting-on`; anything else is `(withheld)`, and a search query is
@@ -353,7 +354,8 @@ The output directory contains:
   when any pointer names no message and still answers every pointer, and the session sees that
   whole answer, so its other records are read; a failed pointer is listed under its error (ctx's
   `not found` or `invalid or unregistered pointer`; any other error is `(withheld)`), never as read.
-  A text answer of a resolve of pointers that ended `ok` reads its pointer arguments. A text thread
+  A text answer of a resolve of pointers that ended `ok` reads each pointer argument its text
+  holds, since ctx prints each pointer it answers. A text thread
   answer reads its thread and no pointer only when it names one pointer, has no `--newest` limit
   and no `  not found` line. A JSON thread answer counts only its returned pointers, never a whole
   thread. A text thread is its thread key, as `ctx thread --json` names it for the pointer the
@@ -377,9 +379,12 @@ The output directory contains:
   cross chunk, each of which resolves the pointer of what it writes, are also UNKNOWN with no
   resolve row at all; a cite gate may correctly resolve nothing, so it is not. What such a
   session read is UNKNOWN, never clean, and the trial prints `thread-trial: reads: <session>
-  <why>; what it read is UNKNOWN` to standard error, where `<why>` is `has events the reads
-  program could not read`, `has no resolve row`, `has a resolve that ended <results>`, `has a cut
-  record show` or `has a thread read whose key ctx thread did not give`.
+  <why>; what it read is UNKNOWN` to standard error, where `<why>` is `has no events`, `has
+  events the reads program could not read`, `has no resolve row`, `has a resolve that ended
+  <results>`, `has a cut record show` or `has a thread read whose key ctx thread did not give`.
+  A session with no event file, or whose event files hold nothing, is UNKNOWN whatever its kind:
+  its capture was lost, which is never the same as reading nothing. A failure of the reads
+  program drops that session's rows, so nothing it wrote is credited.
 - `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
   per-day eligible-message and thread counts, backlog thread appearances at that snapshot
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
