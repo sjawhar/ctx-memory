@@ -1,0 +1,134 @@
+# shellcheck shell=sh disable=SC2154
+# The thread trial's review reporting, which runner/thread-trial.sh sources from its trial library
+# (/usr/local/lib/ctx-trial in the probe image, runner/lib in a checkout) after sessions.sh: each
+# run's model turns, rate limits and input tokens a minute, each review session's verdicts beside
+# its worker's, and each review round's capacity and notes. The scratch directory and the
+# functions run_results and record_at are the trial's; run-cycle.sh never sources this file.
+
+# Each model turn of session $2, of kind $3, in run $1, from the session's events on standard input,
+# one JSON line a turn: its time, its input tokens apart from its cache reads, and whether it ended
+# in a rate limit as the runner counts one (error_class), with the answer's status and text.
+session_turns() {
+	jq -Rnc --arg run "$1" --arg session "$2" --arg kind "$3" "$(error_class_def)"'
+		inputs | fromjson? | objects | select(.type? == "message_end" and .message.role? == "assistant") | .message
+		| {run:$run,session:$session,kind:$kind,
+		   time:(.timestamp | if type == "number" then . else null end),
+		   usage:(.usage | type == "object"),
+		   uncached:((.usage.input? // 0) + (.usage.cacheWrite? // 0)),
+		   cache_read:(.usage.cacheRead? // 0),
+		   rate_limited:(.stopReason == "error" and ((.stopDetails | objects | .type) // null) != "refusal"
+		       and error_class == "rate_limited"),
+		   errorStatus:(.errorStatus // null),errorMessage:(.errorMessage // null)}'
+}
+
+# Run $1's turns as one JSON object, from the turns the trial read ($scratch/turns.jsonl) and run
+# $1's session results $2. A session's input a minute is over its own minutes, from its first turn
+# to its last; uncached is `input` + `cacheWrite`, what the provider counts toward its
+# input-tokens-a-minute limit. A 429's minute is the 60 seconds up to it, over every session of the
+# run. A session with a result whose events were not read makes its kind's counts null (UNKNOWN)
+# and the 429 list incomplete, never a lower count; a 429's minute sums are null too while such a
+# session's interval (its result's started and ended, in seconds) overlaps that minute, or when the
+# session has none.
+run_turns() {
+	turns_unread="$(printf '%s' "$2" | jq -c --arg run "$1" --rawfile read "$scratch/turns-read" '
+		([$read | split("\n")[] | select(length > 0) | split("\t") | select(.[0] == $run) | .[1]]) as $seen
+		| [.[] | select(.session | IN($seen[]) | not) | {session, kind: (.kind // "-"), started, ended}] | unique')"
+	printf '%s' "$turns_unread" | jq -r --arg run "$1" '.[] | "thread-trial: run \($run): \(.session) has no readable events; its turns are UNKNOWN"' >&2
+	jq -sc --arg run "$1" --argjson unread "$turns_unread" '
+		def minute: .time / 60000 | floor;
+		def median: sort | if length == 0 then null elif length % 2 == 1 then .[length / 2 | floor]
+			else (.[length / 2 - 1] + .[length / 2]) / 2 end;
+		def spread: {median: median, max: max};
+		def unknown_kinds: reduce ($unread[].kind) as $kind (.; .[$kind] = null);
+		def by_kind(f): group_by(.kind) | map({key: .[0].kind, value: f}) | from_entries | unknown_kinds;
+		def unread_during($at): any($unread[]; (.started | type) != "number" or (.ended | type) != "number"
+			or (.started * 1000 <= $at and (.ended + 1) * 1000 > $at - 60000));
+		map(select(.run == $run)) as $turns
+		| [$turns[] | select(.usage and .time != null)] as $used
+		| ([$used | group_by(.session)[]
+			| {kind: .[0].kind, minutes: ((map(minute) | max) - (map(minute) | min) + 1),
+			   uncached: (map(.uncached) | add), cache_read: (map(.cache_read) | add)}
+			| {kind, uncached_per_minute: (.uncached / .minutes | round),
+			   cache_read_per_minute: (.cache_read / .minutes | round)}]) as $sessions
+		| {turns_unread: [$unread[].session],
+		   model_turns: ($turns | by_kind(length)),
+		   rate_limited: ($turns | by_kind(map(select(.rate_limited)) | length)),
+		   rate_limit_answers_complete: ($unread | length == 0),
+		   rate_limit_answers: [$turns[] | select(.rate_limited) | .time as $at
+			   | (if $at == null or unread_during($at) then {uncached_per_minute: null, total_per_minute: null}
+				  else [$used[] | select(.time > $at - 60000 and .time <= $at)]
+				  | {uncached_per_minute: (map(.uncached) | add // 0), total_per_minute: (map(.uncached + .cache_read) | add // 0)} end) as $sums
+			   | {session, kind, time: (if $at == null then null else $at / 1000 | floor | todate end),
+				  errorStatus, errorMessage} + $sums],
+		   input_per_minute: ($sessions | by_kind({
+			   uncached_per_minute: (map(.uncached_per_minute) | spread),
+			   cache_read_per_minute: (map(.cache_read_per_minute) | spread)}))}' "$scratch/turns.jsonl"
+}
+
+# Each review session's verdicts in runs A, B and C, as $scratch/review-verdicts.tsv: from its
+# result (a record it left missing has verdict none), beside its worker's record-review line
+# ($scratch/reviews.jsonl); cited_after says, for a changed verdict, whether the record at the
+# run's head cites all its evidence.
+review_verdict_rows() {
+	printf 'run\tsession\tworker\trecord\tworker_verdict\tverdict\treason\tevidence\tcited_after\n' >"$scratch/review-verdicts.tsv"
+	: >"$scratch/review-verdicts.jsonl"
+	for verdicts_run in A B C; do
+		verdicts_results="$(run_results "$verdicts_run")"
+		printf '%s' "$verdicts_results" | jq -c --arg run "$verdicts_run" --slurpfile reviews "$scratch/reviews.jsonl" '
+			.[] | select(.kind == "review") | . as $result
+			| ([$result.verdicts[]? | {record, verdict, reason, evidence: [.evidence[]? | strings]}]
+			   + [$result.missing[]? | {record: (if type == "string" then . else .record end), verdict: "none", reason: "-", evidence: []}])[]
+			| . as $verdict
+			| {run: $run, session: $result.session, worker: ($result.worker // "-"), record: $verdict.record,
+			   worker_verdict: ([$reviews[] | select(.valid and .run == $run and .session == $result.worker and .record == $verdict.record)
+				   | "\(.verdict):\(.reason)"] | if length == 0 then "-" else join(";") end),
+			   verdict: $verdict.verdict, reason: $verdict.reason, evidence: $verdict.evidence}' >>"$scratch/review-verdicts.jsonl"
+	done
+	while IFS= read -r verdicts_row; do
+		verdicts_cites=null
+		if [ "$(printf '%s' "$verdicts_row" | jq -r .verdict)" = changed ]; then
+			verdicts_cites="$(record_at "$scratch/tree.git" "$(cat "$scratch/head-$(printf '%s' "$verdicts_row" | jq -r .run)")" \
+				"$(printf '%s' "$verdicts_row" | jq -r .record)" | jq -c .cites)"
+		fi
+		printf '%s' "$verdicts_row" | jq -r --argjson cites "$verdicts_cites" \
+			'[.run, .session, .worker, .record, .worker_verdict, .verdict, .reason,
+			  (.evidence | if length == 0 then "-" else join(",") end),
+			  (if $cites == null then "-" elif (.evidence | length) > 0 and all(.evidence[]; IN($cites[])) then "y" else "n" end)] | @tsv' >>"$scratch/review-verdicts.tsv"
+	done <"$scratch/review-verdicts.jsonl"
+}
+
+# Each review round's capacity, from every <run>.r<R>.review-round.json, as
+# $scratch/review-capacity.tsv in run, call and round order, and each note's acknowledgement, from
+# every <run>.r<R>.notes.json, as $scratch/notes.tsv. Prints, as one JSON list, the round files
+# whose review phase found its isolation check failing.
+review_round_rows() {
+	: >"$scratch/review-capacity.rows"
+	printf 'run\tcall\tround\tdemand_records\tdemand_sessions\twaves\tsessions_run\twave_minutes\twaiting_after\trate_limited\tisolation\n' >"$scratch/review-capacity.tsv"
+	printf 'run\tround_file\tthread\trecord\tpointer\tfor\tchange\tack\treason\tsession\n' >"$scratch/notes.tsv"
+	rounds_failed='[]'
+	for rounds_file in "$scratch"/runner-data/agent-sessions/trial-*.r*.review-round.json "$scratch"/runner-data/agent-sessions/trial-*.r*.notes.json; do
+		[ -f "$rounds_file" ] || continue
+		rounds_name="${rounds_file##*/}"
+		rounds_run="${rounds_name#trial-}" rounds_run="${rounds_run%%[.]*}"
+		case "$rounds_run" in A | B | C) ;; *) continue ;; esac
+		case "$rounds_name" in
+		*.review-round.json)
+			# A round file's call is the task attempt its name carries (`.a<N>`, none for attempt 0).
+			rounds_call="$(printf '%s' "$rounds_name" | sed -n 's/^trial-[ABC][.]a\([0-9]*\)[.]r.*/\1/p')" rounds_call="${rounds_call:-0}"
+			rounds_round="$(printf '%s' "$rounds_name" | sed -n 's/.*[.]r\([0-9]*\)[.][a-z-]*[.]json$/\1/p')"
+			jq -r --arg run "$rounds_run" --arg call "$rounds_call" --arg round "$rounds_round" '[$run, $call, $round, .demand_records, .demand_sessions,
+				.waves, .sessions_run, ([.wave_minutes[]? | tostring] | if length == 0 then "-" else join(",") end), .waiting_after,
+				.rate_limited, .isolation] | map(. // "-" | tostring) | @tsv' "$rounds_file" >>"$scratch/review-capacity.rows"
+			if [ "$(jq -r .isolation "$rounds_file")" = failed ]; then
+				rounds_failed="$(printf '%s' "$rounds_failed" | jq -c --arg name "$rounds_name" '. + [$name]')"
+			fi
+			;;
+		*)
+			jq -r --arg run "$rounds_run" --arg name "$rounds_name" '.[]? | [$run, $name, .thread, .record, .pointer, .for, .change, .ack,
+				.reason, .session] | map(. // "-" | tostring) | @tsv' "$rounds_file" >>"$scratch/notes.tsv"
+			;;
+		esac
+	done
+	sort -t "$(printf '\t')" -k1,1 -k2,2n -k3,3n "$scratch/review-capacity.rows" >>"$scratch/review-capacity.tsv"
+	printf '%s\n' "$rounds_failed"
+}
