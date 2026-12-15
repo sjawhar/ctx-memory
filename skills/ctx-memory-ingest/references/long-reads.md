@@ -12,12 +12,13 @@ report the numeric unread count: `max(0, omitted_messages - distinct older messa
 individually read)`. Do not count an unread or duplicated pointer as read. These reads
 are not the whole history; do not drain the omitted history automatically.
 
-## A partial message line
+## A cut message line
 
-When a `read` of a `records.jsonl` line shows a partial-line notice (`(partial, …)`),
-read that message whole with `ctx_resolve` using its pointer. If `ctx_resolve` refuses
-it as too long, follow the message case below: write nothing for the message, give it
-no disposition, and leave its window waiting.
+When a `read` or `grep` of a `records.jsonl` line shows a cut notice (`(partial, …)`,
+`Some lines truncated to`, or `[Line … exceeds … limit]`), read that message whole
+with `ctx_resolve` using its pointer. If `ctx_resolve` refuses it as too long, follow
+the message case below: write nothing for the message, give it no disposition, and
+leave its window waiting.
 
 ## When a read is refused
 
