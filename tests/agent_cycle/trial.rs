@@ -569,6 +569,19 @@ if [ -d "$CTX_DATA_DIR/agent-sessions/$session" ]; then
  mkdir -p "$TEST_ROOT/original/$session"
  cp "$CTX_DATA_DIR/agent-sessions/$session"/events*.jsonl "$TEST_ROOT/original/$session/" 2>/dev/null || :
 fi
+# The run's other sessions: read-events-<execution>.<suffix> makes the session <run>.r1<suffix>
+# with those events, a review for a `v` suffix and a cross session for any other, as the runner
+# names and marks them. no-result-<suffix> leaves it with no result file.
+for extra_events in "$TEST_ROOT/read-events-$CTX_EXECUTION".*; do
+ [ -f "$extra_events" ] || continue
+ extra_suffix="${extra_events##*.}"
+ extra_session="$run_name.r1$extra_suffix"
+ mkdir -p "$CTX_DATA_DIR/agent-sessions/$extra_session"
+ cat "$extra_events" > "$CTX_DATA_DIR/agent-sessions/$extra_session/events.jsonl"
+ case "$extra_suffix" in v*) extra_kind=review ;; *) extra_kind=cross ;; esac
+ [ -f "$TEST_ROOT/no-result-$extra_suffix" ] ||
+  jq -nc --arg session "$extra_session" --arg kind "$extra_kind" '{session:$session,kind:$kind,threads:[],done:[],cost:0,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$extra_session.result.json"
+done
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f "$CTX_DATA_DIR/agent-sessions/$session.result.json"; fi
 "#;
 
@@ -2772,6 +2785,152 @@ exec /usr/bin/jq "$@"
             rig.json("summary.json")?.pointer("/reads_unknown/B"),
             Some(&json!(["trial-B.r1w1", "trial-B.r2w1"]))
         );
+        Ok(())
+    }
+
+    /// A cross chunk and a review session read the settling pointer too (cross-thread.md), and a
+    /// review session whose result file was never written is still a session that read. So each
+    /// is UNKNOWN when its resolve cannot be read, as a worker is.
+    #[test]
+    fn thread_trial_marks_a_cross_or_review_session_unknown_for_a_resolve_it_cannot_read(
+    ) -> Result<()> {
+        let rig = Rig::new()?;
+        let pointers = json!({"pointers": ["echo:C0EXAMPLE01/reply"]});
+        std::fs::write(
+            rig.root.join("read-events-trial-B.x"),
+            read_call("cross-1", "ctx_resolve", &pointers, None),
+        )?;
+        std::fs::write(
+            rig.root.join("read-events-trial-B.x2"),
+            read_call(
+                "cross-2",
+                "ctx_resolve",
+                &pointers,
+                Some((
+                    "answer too long: 300000 bytes",
+                    json!({"exitCode": 0, "bytes": 300_000, "tooLong": true}),
+                    true,
+                )),
+            ),
+        )?;
+        // A review session the runner started and whose result file it never wrote.
+        std::fs::write(
+            rig.root.join("read-events-trial-B.v1"),
+            read_call("review-1", "ctx_resolve", &pointers, None),
+        )?;
+        std::fs::write(rig.root.join("no-result-v1"), "")?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown/B"),
+            Some(&json!([
+                "trial-B.r1v1",
+                "trial-B.r1w1",
+                "trial-B.r1x",
+                "trial-B.r1x2"
+            ]))
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for (session, why) in [
+            ("trial-B.r1x", "has a resolve that ended unfinished"),
+            ("trial-B.r1x2", "has a resolve that ended too-long"),
+            ("trial-B.r1v1", "has a resolve that ended unfinished"),
+        ] {
+            assert!(
+                stderr.contains(&format!(
+                    "thread-trial: reads: {session} {why}; what it read is UNKNOWN"
+                )),
+                "{stderr}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A cross chunk resolves the pointer of each note it judges, so a chunk with no resolve row
+    /// read nothing of what it wrote: UNKNOWN. A cite gate judges the notes a chunk left uncited
+    /// and may correctly resolve nothing, so no resolve row of its own is not UNKNOWN.
+    #[test]
+    fn thread_trial_requires_a_resolve_row_of_a_cross_chunk_and_not_of_a_cite_gate() -> Result<()> {
+        let rig = Rig::new()?;
+        for suffix in ["x", "g"] {
+            std::fs::write(
+                rig.root.join(format!("read-events-trial-B.{suffix}")),
+                bash_call(
+                    &format!("show-{suffix}"),
+                    "ctx record show decisions/example.md",
+                    "# Fixture",
+                ),
+            )?;
+        }
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown/B"),
+            Some(&json!(["trial-B.r1w1", "trial-B.r1x"]))
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "thread-trial: reads: trial-B.r1x has no resolve row; what it read is UNKNOWN"
+            ),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("trial-B.r1g"), "{stderr}");
+        Ok(())
+    }
+
+    /// A failure of the reads program itself would end a session's rows part way. Its status is
+    /// read, so the session's reads are UNKNOWN and the trial goes on with its other sessions.
+    #[test]
+    fn thread_trial_marks_a_session_unknown_when_the_reads_program_fails() -> Result<()> {
+        let rig = Rig::new()?;
+        let jq = Command::new("sh").args(["-c", "command -v jq"]).output()?;
+        let jq = String::from_utf8(jq.stdout)?;
+        write_executable(
+            &rig.root.join("bin/jq"),
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *'include \"reads\"; reads($session'*)\n\
+                 case \"$*\" in *trial-B.r1w1*) echo 'jq: error: planted failure' >&2; exit 5;; esac;;\n\
+                 esac\nexec {} \"$@\"\n",
+                jq.trim()
+            ),
+        )?;
+        std::fs::write(
+            rig.root.join("read-events-trial-B"),
+            bash_call(
+                "read-1",
+                "ctx resolve echo:C0EXAMPLE01/reply",
+                "Settled source",
+            ),
+        )?;
+        let out = rig.run(false, false)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            rig.json("summary.json")?.pointer("/reads_unknown/B"),
+            Some(&json!(["trial-B.r1w1"]))
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "thread-trial: reads: trial-B.r1w1 has events the reads program could not read; \
+                 what it read is UNKNOWN"
+            ),
+            "{stderr}"
+        );
+        let reads = std::fs::read_to_string(rig.root.join("out/reads.tsv"))?;
+        assert!(!reads.contains("trial-B.r1w1"), "{reads}");
         Ok(())
     }
 

@@ -76,15 +76,23 @@ def tool_call($tool):
            elif type == "string" or type == "number" then $flag, tostring
            else empty end]}
     end;
-def call_facts: .toolName as $tool | .args | if $tool == "bash" then parse_call else tool_call($tool) end;
+def call_facts:
+  .toolName as $tool
+  | if ($tool | type) != "string" then null
+    elif $tool == "bash" then .args | parse_call
+    else .args | tool_call($tool) end;
+# An event omp wrote in a shape this program does not expect reads as no answer, never as an
+# error: a failure here would end the session's rows where it happened.
+def details: (.result? | objects | .details? | objects) // {};
+def answer: [.result? | objects | .content[]? | objects | select(.type == "text") | .text | strings] | join("\n");
 # Whether omp cut the answer: its details record the cut (`meta.truncation` for a head, tail or
 # middle cut, `meta.limits.columnTruncated` for a line cut at a column; output-meta.ts at the
 # pinned release), or a line of its own says so. `summarize_events` (runner/lib/sessions.sh)
 # marks the same notices `truncated` in the job log.
 def omp_cut:
-  any(.result?.details?.meta? | objects;
+  any(details.meta | objects;
       .truncation != null or ((.limits | objects | .columnTruncated) // null) != null)
-  or ([.result.content[]? | select(.type? == "text") | .text | strings] | join("\n") | split("\n")
+  or (answer | split("\n")
       | any(.[]; startswith("[") and endswith("]")
           and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")
             or contains("(partial, ") or contains("from its middle was not saved")
@@ -92,12 +100,12 @@ def omp_cut:
 # How a call ended; `cut` when omp cut its answer, whatever ctx's exit (the answer stays readable
 # whole through the artifact omp names).
 def outcome:
-  if .result.details.tooLong? == true then "too-long"
-  elif omp_cut then "cut"
-  elif .isError == true then
-    if (.result.details.exitCode? | type) == "number" then "exit-\(.result.details.exitCode)" else "error" end
-  else "ok" end;
-def answer: [.result.content[]? | select(.type == "text") | .text | strings] | join("\n");
+  details as $details
+  | if $details.tooLong == true then "too-long"
+    elif omp_cut then "cut"
+    elif .isError == true then
+      (if ($details.exitCode | type) == "number" then "exit-\($details.exitCode)" else "error" end)
+    else "ok" end;
 # The pointers a resolve's JSON results returned: records[].pointer of each result with no error,
 # never `input`, which every result echoes (src/resolve.rs).
 def returned_pointers: [.[] | objects | select(.error == null) | .records[]? | objects | .pointer | select(pointer)] | unique;

@@ -1071,6 +1071,59 @@ fn the_reads_program_ignores_a_compound_bash_command() -> Result<()> {
     Ok(())
 }
 
+/// An event of a shape the reader does not expect must not stop it: every row after the odd
+/// event would be lost. The three shapes are a text item that is a string, a result that is a
+/// string, and a start event with no tool name.
+#[test]
+fn the_reads_program_passes_over_an_event_of_an_unexpected_shape() -> Result<()> {
+    let start = |id: &str, pointer: &str| {
+        json!({"type":"tool_execution_start","toolCallId":id,"toolName":"bash",
+               "args":{"command":format!("ctx resolve {pointer}")}})
+    };
+    let end = |id: &str, result: Value| {
+        json!({"type":"tool_execution_end","toolCallId":id,"toolName":"bash",
+               "result":result,"isError":false})
+    };
+    let text =
+        json!({"content":[{"type":"text","text":"Fixture answer"}],"details":{"exitCode":0}});
+    for (shape, odd) in [
+        (
+            "a text item that is a string",
+            vec![
+                start("odd", "echo:C0EXAMPLE01/102"),
+                end("odd", json!({"content":["Fixture answer"],"details":{}})),
+            ],
+        ),
+        (
+            "a result that is a string",
+            vec![
+                start("odd", "echo:C0EXAMPLE01/102"),
+                end("odd", json!("Fixture answer")),
+            ],
+        ),
+        (
+            "a start event with no tool name",
+            vec![json!({"type":"tool_execution_start","toolCallId":"odd",
+                       "args":{"command":"ctx resolve echo:C0EXAMPLE01/102"}})],
+        ),
+    ] {
+        let mut events = vec![
+            start("first", "echo:C0EXAMPLE01/101"),
+            end("first", text.clone()),
+        ];
+        events.extend(odd);
+        events.push(start("last", "echo:C0EXAMPLE01/103"));
+        events.push(end("last", text.clone()));
+        let rows = reads(&events)?;
+        let calls: Vec<Option<&Value>> = rows.iter().map(|row| row.get("call")).collect();
+        assert!(
+            calls.contains(&Some(&json!("first"))) && calls.contains(&Some(&json!("last"))),
+            "{shape}: {rows:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn the_reads_program_withholds_free_text() -> Result<()> {
     let rig = Rig::new()?;

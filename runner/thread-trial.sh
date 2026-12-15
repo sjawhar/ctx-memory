@@ -92,9 +92,10 @@ print_block() {
 # summary.json from the runs read so far; second_run_commits is null until run C has ended. Run B
 # runs with the ingest's settings, so its cross-thread cost per thread, cross_cost_per_thread, is
 # what the ingest's cross-thread step would add to each thread; null until B has ended.
-# reads_unknown lists, per run, the worker and review sessions whose reads are not known (no
-# resolve row, a resolve this trial could not read, a cut record show, or a thread read whose key
-# it could not map): what they read is not known, which is never the same as reading nothing.
+# reads_unknown lists, per run, the sessions whose reads are not known (a resolve this trial could
+# not read, a cut record show, a thread read whose key it could not map, events the reads program
+# could not read, or, for a worker, a review and a cross chunk, no resolve row at all): what they
+# read is not known, which is never the same as reading nothing.
 write_summary() {
     jq -n --arg base "$base" --argjson runs "$runs" --argjson w "$w_summary" --argjson commits "${c_commits:-null}" \
         --argjson writes "${second_run_writes:-[]}" --argjson reads_unknown "${reads_unknown:-null}" \
@@ -102,13 +103,29 @@ write_summary() {
         cross_cost_per_thread:(if ($runs.B.threads//0)>0 and $runs.B.cross_cost!=null then $runs.B.cross_cost/$runs.B.threads else null end),
         second_run_commits:$commits,second_run_writes:$writes,reads_unknown:$reads_unknown}' >"$out/summary.json"
 }
-# {"<query>": "<sha256 hex>"} for the queries file $1 holds, one JSON string a line, as reads.jq's
-# reads takes it: jq has no hash function.
+# {"<query>": "<sha256 hex>"} for the queries file $1 holds, one JSON string a line, written to
+# file $2 as reads.jq's reads takes it: jq has no hash function. The file, not an argument, keeps
+# the queries out of the command line other users read in /proc.
 hash_queries() {
     while IFS= read -r query_json; do
         query_hash="$(printf '%s\n' "$query_json" | jq -j . | sha256sum | cut -c1-64)"
         printf '{%s:"%s"}\n' "$query_json" "$query_hash"
-    done <"$1" | jq -sc 'add // {}'
+    done <"$1" | jq -sc 'add // {}' >"$2"
+}
+# Whether session $1, of kind $2, must hold a resolve row: a worker, a review and a cross chunk
+# each resolve the pointer of what they write, so no resolve row means their reads are not known.
+# A cite gate (`.r<N>g`) judges the notes a chunk left uncited and may correctly resolve nothing.
+# Every session is read either way, for the resolves it did run, its record shows and its threads.
+read_session_resolves() {
+    case "$2" in
+    worker | review) printf 'true\n' ;;
+    *)
+        case "${1##*.}" in
+        r[1-9]*w[1-9]* | r[1-9]*v[1-9]* | r[1-9]*x | r[1-9]*x[1-9]* | r[1-9]*xr | r[1-9]*x[1-9]*r)
+            printf 'true\n' ;;
+        *) printf 'false\n' ;;
+        esac ;;
+    esac
 }
 # Every runner call runs in the background while the trial waits for it, so a stop signal (the
 # job's task timeout, say, which Cloud Run follows with SIGKILL ten seconds later) runs the trap
@@ -711,6 +728,7 @@ printf 'run\tsession\tthread\trecord\tverdict\treason\tevidence\n' >"$scratch/re
 } | sort -u >"$scratch/session-names"
 : >"$scratch/reads.jsonl"
 : >"$scratch/read-sessions.jsonl"
+: >"$scratch/read-failures.jsonl"
 # The sessions' search queries are free text: they stay in a directory only root can read.
 mkdir -m 0700 "$scratch/queries"
 for run in A B C; do
@@ -743,10 +761,9 @@ for run in A B C; do
             set -- "$session_dir/events.jsonl.gz"
         fi
         while IFS= read -r events; do set -- "$@" "$events"; done <"$scratch/attempt-files"
-        case "$kind:$session" in
-        worker:* | review:* | -:*.r*w*)
-            jq -nc --arg run "$run" --arg session "$session" '{run:$run,session:$session}' >>"$scratch/read-sessions.jsonl" ;;
-        esac
+        jq -nc --arg run "$run" --arg session "$session" \
+            --argjson resolves "$(read_session_resolves "$session" "$kind")" \
+            '{run:$run,session:$session,resolve_required:$resolves}' >>"$scratch/read-sessions.jsonl"
         [ "$#" -gt 0 ] || continue
         start_event_stream "$@"
         jq -Rnc --arg run "$run" --arg session "$session" --arg kind "$kind" '
@@ -772,11 +789,26 @@ for run in A B C; do
         jq -nRc -L "$script_dir/lib" 'include "reads"; queries' \
             <"$scratch/events-stream" >"$scratch/queries/$session"
         finish_event_stream
-        hashes="$(hash_queries "$scratch/queries/$session")"
+        hash_queries "$scratch/queries/$session" "$scratch/queries/$session.hashes"
         start_event_stream "$@"
-        jq -nRc -L "$script_dir/lib" --arg session "$session" --argjson query_hashes "$hashes" \
-            'include "reads"; reads($session; $query_hashes)' <"$scratch/events-stream" |
-            jq -c --arg run "$run" --arg kind "$kind" '. + {run:$run,kind:$kind}' >>"$scratch/reads.jsonl"
+        # A failure of either program loses rows, and this shell has no pipefail, so each status
+        # is read on its own: the session's reads are then UNKNOWN rather than quietly short.
+        read_failed=''
+        # The stream is drained whatever the program does, so a failure of the program below ends
+        # this session's rows and not the trial: its producer never writes to a closed pipe.
+        {
+            jq -nRc -L "$script_dir/lib" --arg session "$session" \
+                --slurpfile query_hashes "$scratch/queries/$session.hashes" \
+                'include "reads"; reads($session; ($query_hashes[0] // {}))' \
+                >"$scratch/session-reads.jsonl" || read_failed=1
+            cat >/dev/null
+        } <"$scratch/events-stream"
+        jq -c --arg run "$run" --arg kind "$kind" '. + {run:$run,kind:$kind}' \
+            "$scratch/session-reads.jsonl" >>"$scratch/reads.jsonl" || read_failed=1
+        if [ -n "$read_failed" ]; then
+            jq -nc --arg run "$run" --arg session "$session" \
+                '{run:$run,session:$session}' >>"$scratch/read-failures.jsonl"
+        fi
         finish_event_stream
         if [ "$kind" != worker ]; then
             [ "$kind" = - ] || continue
@@ -877,12 +909,14 @@ if [ -f "$scratch/map" ]; then
     mv "$scratch/c3-reads.tsv" "$out/c3-reads.tsv"
     print_block c3-reads.tsv
 fi
-jq -nc --slurpfile sessions "$scratch/read-sessions.jsonl" --slurpfile reads "$scratch/reads.jsonl" '
-    $sessions[] | .run as $run | .session as $session
+jq -nc --slurpfile sessions "$scratch/read-sessions.jsonl" --slurpfile reads "$scratch/reads.jsonl" \
+    --slurpfile failures "$scratch/read-failures.jsonl" '
+    $sessions[] | .resolve_required as $resolve_required | .run as $run | .session as $session
     | [$reads[] | select(.run == $run and .session == $session)] as $rows
     | [$rows[] | select(.command | startswith("resolve"))] as $resolves
     | [$resolves[] | .result | select(IN("ok", "partial") | not)] as $unread
-    | if ($resolves | length) == 0 then {run: $run, session: $session, why: "has no resolve row"}
+    | if any($failures[]; .run == $run and .session == $session) then {run: $run, session: $session, why: "has events the reads program could not read"}
+      elif ($resolves | length) == 0 and $resolve_required then {run: $run, session: $session, why: "has no resolve row"}
       elif ($unread | length) > 0 then {run: $run, session: $session, why: "has a resolve that ended \($unread | unique | join(", "))"}
       elif any($rows[]; .command == "record show" and .result == "cut") then {run: $run, session: $session, why: "has a cut record show"}
       elif any($rows[]; .thread_unmapped == true) then {run: $run, session: $session, why: "has a thread read whose key ctx thread did not give"}

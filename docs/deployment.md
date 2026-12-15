@@ -367,13 +367,16 @@ The output directory contains:
   threads: B runs with the ingest's settings, so this is what the ingest's cross-thread step adds
   to each thread), W's cycle/window counts, each run's changed puts, unexplained commits and
   malformed reviews, `second_run_commits`, `second_run_writes` with each C commit's session and
-  paths, and `reads_unknown`: per run, the worker and review sessions with no resolve row, with a
-  resolve that did not end `ok` or `partial` (a `cut` one may have been read whole through the
-  artifact omp names), with a `cut` record show, or with a thread read whose key `ctx thread` did
-  not give. What such a session read is UNKNOWN, never clean, and the trial prints `thread-trial:
-  reads: <session> <why>; what it read is UNKNOWN` to standard error, where `<why>` is `has no
-  resolve row`, `has a resolve that ended <results>`, `has a cut record show` or `has a thread
-  read whose key ctx thread did not give`.
+  paths, and `reads_unknown`: per run, each session of the run whose reads are not known. Every
+  session is checked for a resolve that did not end `ok` or `partial` (a `cut` one may have been
+  read whole through the artifact omp names), a `cut` record show, a thread read whose key `ctx
+  thread` did not give, and events the reads program could not read. A worker, a review and a
+  cross chunk, each of which resolves the pointer of what it writes, are also UNKNOWN with no
+  resolve row at all; a cite gate may correctly resolve nothing, so it is not. What such a
+  session read is UNKNOWN, never clean, and the trial prints `thread-trial: reads: <session>
+  <why>; what it read is UNKNOWN` to standard error, where `<why>` is `has events the reads
+  program could not read`, `has no resolve row`, `has a resolve that ended <results>`, `has a cut
+  record show` or `has a thread read whose key ctx thread did not give`.
 - `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
   per-day eligible-message and thread counts, backlog thread appearances at that snapshot
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
