@@ -88,6 +88,10 @@ mod driver {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
 
+    mod review_reports;
+    mod turn_accounting;
+    mod worker_verdicts;
+
     fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
         ensure!(
@@ -233,13 +237,28 @@ mod driver {
             lease: bool,
             control: bool,
         ) -> Result<Command> {
+            self.command_for(
+                &repo().join("runner/thread-trial.sh"),
+                commit_c,
+                lease,
+                control,
+            )
+        }
+        /// The trial at `script`, a copy installed elsewhere, over this rig.
+        fn command_for(
+            &self,
+            script: &Path,
+            commit_c: bool,
+            lease: bool,
+            control: bool,
+        ) -> Result<Command> {
             let mut cmd = Command::new("sh");
             cmd.args([
                 "-c",
                 "[ -z \"${TEST_UMASK-}\" ] || umask \"$TEST_UMASK\"; exec sh \"$@\"",
                 "sh",
             ])
-            .arg(repo().join("runner/thread-trial.sh"))
+            .arg(script)
             .arg("--tree-remote")
             .arg(self.root.join("base"))
             .arg("--data")
@@ -349,8 +368,10 @@ thread)
  *refused*) echo '{"version":1,"command":"thread","error":{"message":"invalid or unregistered pointer"}}'; exit 1 ;;
  *) eval "last=\${$#}"; keys="$(jq -nc --arg key "${last%%/*}" '[$key]')" ;;
  esac
+ # A test names thread keys that hold no stored message in empty-keys, one a line.
  count=2; [ ! -f "$TEST_ROOT/no-eligible" ] || count=0
- jq -nc --argjson keys "$keys" --argjson count "$count" '{data:{threads:[$keys[]|{thread_key:.,records:[],stored_messages:$count}]}}' ;;
+ empty='[]'; [ ! -f "$TEST_ROOT/empty-keys" ] || empty=$(jq -Rnc '[inputs]' < "$TEST_ROOT/empty-keys")
+ jq -nc --argjson keys "$keys" --argjson count "$count" --argjson empty "$empty" '{data:{threads:[$keys[]|. as $key|{thread_key:$key,records:[],stored_messages:(if any($empty[];.==$key) then 0 else $count end)}]}}' ;;
 record)
  if [ -f "$TEST_ROOT/hold-records" ] && grep -qs '^trial-C' "$TEST_ROOT/replays"; then : > "$TEST_ROOT/records-started"; sleep 5; fi
  path="$3"
@@ -428,6 +449,23 @@ fi
 run_name="$CTX_EXECUTION"
 [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ] || run_name="$CTX_EXECUTION.a$CLOUD_RUN_TASK_ATTEMPT"
 find "$CTX_DATA_DIR/agent-sessions" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort > "$TEST_ROOT/held-$run_name"
+# The review verb, which the trial calls after a run's last batch while reviews wait: it notes the
+# call, and empties the waiting reviews from the call that drain-empties-at names on.
+if [ "${1-}" = review ]; then
+ echo "$run_name" >> "$TEST_ROOT/review-calls"
+ calls=$(grep -c "^$CTX_EXECUTION" "$TEST_ROOT/review-calls")
+ if [ -f "$TEST_ROOT/drain-empties-at" ] && [ "$calls" -ge "$(cat "$TEST_ROOT/drain-empties-at")" ]; then
+  jq -c '.reviews = []' "$CTX_DATA_DIR/agent-sessions/thread-state.json" > "$CTX_DATA_DIR/agent-sessions/thread-state.json.new"
+  mv "$CTX_DATA_DIR/agent-sessions/thread-state.json.new" "$CTX_DATA_DIR/agent-sessions/thread-state.json"
+ fi
+ # A review session of the drain call, sealed as the runner leaves one.
+ if [ -f "$TEST_ROOT/drain-session" ]; then
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/$run_name.r1v1"
+  echo '{"type":"message_end","message":{"role":"assistant","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1v1/events.jsonl"
+  jq -nc --arg session "$run_name.r1v1" '{session:$session,kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:[],verdicts:[],missing:[],cost:0.5,started:300,ended:360,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1v1.result.json"
+ fi
+ exit 0
+fi
 if [ "$CTX_EXECUTION" = trial-A ] && [ "${CLOUD_RUN_TASK_ATTEMPT:-0}" = 0 ]; then
  s=${CTX_DATA_DIR%/runner-data}
  for path in state-W served-W w-data/agent-sessions w-tree.git; do
@@ -506,7 +544,88 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ "$TEST_COMMIT_C" = 1 ]; then
  fi
 fi
 mkdir -p "$CTX_DATA_DIR/agent-sessions"
-echo '{"version":1,"handled":{},"failed":{},"notes":[]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
+ # One review session of B's worker: one record confirmed, one changed, one review still waiting.
+ # Its result also lists other.md as missing, so the verdicts table has a `none` row. Its map
+ # names both records, as the runner writes one for each review chunk.
+ echo '{"version":1,"handled":{},"failed":{},"notes":[],"reviews":[{"record":"decisions/other.md","worker":"trial-B.r1w1","threads":["echo:C0EXAMPLE01"],"attempts":0}]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
+ jq -nc '{worker:"trial-B.r1w1",records:["decisions/example.md","decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.review.json"
+ # With cited-evidence, the changed verdict's evidence is what B's other.md cites at B's head.
+ other_evidence=echo:C0EXAMPLE01/reply
+ [ ! -f "$TEST_ROOT/cited-evidence" ] || other_evidence=echo:C0EXAMPLE09/x
+ # review-interval: a JSON object that replaces the result's started and ended (seconds).
+ interval='{"started":100,"ended":220}'; [ ! -f "$TEST_ROOT/review-interval" ] || interval=$(cat "$TEST_ROOT/review-interval")
+ jq -nc --arg other "$other_evidence" --argjson interval "$interval" '{session:"trial-B.r1v1",kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/example.md","decisions/other.md"],
+  verdicts:[{record:"decisions/example.md",verdict:"confirmed",reason:"current",evidence:["echo:C0EXAMPLE01/reply"]},
+   {record:"decisions/other.md",verdict:"changed",reason:"settled",evidence:[$other]}],
+  missing:["decisions/other.md"],cost:1.25,status:0,turns:2} + $interval' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.result.json"
+ # review-unread: the review session's events cannot be read: `missing`, no directory at all;
+ # `beside`, its capture left beside an unsealed directory, as a failed seal leaves it.
+ review_dir="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1" review_events="$CTX_DATA_DIR/agent-sessions/trial-B.r1v1/events.jsonl"
+ unread=; [ ! -f "$TEST_ROOT/review-unread" ] || unread=$(cat "$TEST_ROOT/review-unread")
+ [ "$unread" = missing ] || mkdir -p "$review_dir"
+ if [ "$unread" = beside ]; then chmod 0777 "$review_dir"; review_events="$review_dir.events.json"; fi
+ if [ "$unread" = missing ]; then
+  :
+ elif [ -f "$TEST_ROOT/review-events" ]; then
+  cp "$TEST_ROOT/review-events" "$review_events"
+ else
+  echo '{"type":"message_end","message":{"role":"assistant","content":[]}}' > "$review_events"
+ fi
+ isolation=passed; [ ! -f "$TEST_ROOT/isolation-failed" ] || isolation=failed
+ echo '{"demand_records":2,"demand_sessions":1,"waves":1,"sessions_run":1,"wave_minutes":[15],"reviewed":2,"waiting_after":1,"rate_limited":0,"outside_puts":0,"isolation":"'"$isolation"'"}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.review-round.json"
+ echo '[{"thread":"echo:C0EXAMPLE01","record":"decisions/example.md","pointer":"echo:C0EXAMPLE01/reply","change":"settle","ack":"applied","session":"trial-B.r1x"},{"thread":"echo:C0EXAMPLE01","record":"decisions/other.md","pointer":"echo:C0EXAMPLE01/reply","for":"echo:C0EXAMPLE01/old","change":"update","ack":"declined","reason":"context-only","session":"trial-B.r1x"}]' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
+else
+ echo '{"version":1,"handled":{},"failed":{},"notes":[]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
+fi
+# review-abandoned: two review sessions of B's worker, in rounds 1 and 2, that each stopped at their
+# time limit with other.md left without a verdict; the runner counted an attempt for each and
+# dropped the review, so B's thread state lists none. Each chunk has its map, as the runner
+# writes one before it builds the chunk's inputs.
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-abandoned" ]; then
+ for review in trial-B.r1v1 trial-B.r2v1; do
+  jq -nc '{worker:"trial-B.r1w1",records:["decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/$review.review.json"
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/$review"
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$review/events.jsonl"
+  jq -nc --arg session "$review" '{session:$session,kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/other.md"],verdicts:[],missing:["decisions/other.md"],cost:0.5,started:300,ended:1200,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$review.result.json"
+ done
+fi
+# review-inputs-failed: two review chunks of B's worker, in rounds 1 and 2, whose inputs could not
+# be built: the runner wrote each chunk's map, ran no session and counted an attempt for each, then
+# dropped the review, so B's thread state lists none and no review result exists.
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-inputs-failed" ]; then
+ for review in trial-B.r1v1 trial-B.r2v1; do
+  jq -nc '{worker:"trial-B.r1w1",records:["decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/$review.review.json"
+ done
+fi
+# B's cross step, as a test gives it: thread-state-B, B's thread state when it ends (its notes and
+# the failures the runner counted for their threads); notes-B, round 1's notes file (each note with
+# its ack and the last session handed it), and notes-at-<round>, the notes file of round <round>
+# (trial-B.r2, trial-B.a1.r2, ...); cross-status-B and gate-status-B, the status of round 1's cross
+# chunk trial-B.r1x and of its cite gate trial-B.r1g; review-at-<session>, the verdicts (a JSON
+# list) of review session <session> (trial-B.r2v1, ...) of B's worker for decisions/other.md.
+if [ "$CTX_EXECUTION" = trial-B ]; then
+ [ ! -f "$TEST_ROOT/thread-state-B" ] || cp "$TEST_ROOT/thread-state-B" "$CTX_DATA_DIR/agent-sessions/thread-state.json"
+ [ ! -f "$TEST_ROOT/notes-B" ] || cp "$TEST_ROOT/notes-B" "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
+ for notes_file in "$TEST_ROOT"/notes-at-*; do
+  [ -f "$notes_file" ] || continue
+  cp "$notes_file" "$CTX_DATA_DIR/agent-sessions/${notes_file##*/notes-at-}.notes.json"
+ done
+ for verdicts_file in "$TEST_ROOT"/review-at-*; do
+  [ -f "$verdicts_file" ] || continue
+  review="${verdicts_file##*/review-at-}"
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/$review"
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$review/events.jsonl"
+  jq -nc --arg session "$review" --slurpfile verdicts "$verdicts_file" '{session:$session,kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/other.md"],verdicts:$verdicts[0],missing:[],cost:0.5,started:300,ended:400,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$review.result.json"
+ done
+ for chunk in x:cross-status-B g:gate-status-B; do
+  name="trial-B.r1${chunk%%:*}" status_file="$TEST_ROOT/${chunk#*:}"
+  [ -f "$status_file" ] || continue
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/$name"
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$name/events.jsonl"
+  jq -nc --arg session "$name" --argjson status "$(cat "$status_file")" '{session:$session,kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:0,started:100,ended:200,status:$status,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$name.result.json"
+ done
+fi
 if [ "$CTX_EXECUTION" = trial-A ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-A.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:3,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-A.r1x.result.json"; fi
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/cross-cost" ]; then jq -nc '{session:"trial-B.r1x",kind:"cross",threads:["echo:C0EXAMPLE01"],done:[],cost:2,started:100,ended:200,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1x.result.json"; fi
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/gate-session" ]; then
@@ -515,9 +634,15 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/gate-session" ]; then
  jq -nc '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:[{path:"decisions/example.md",changed:true},{path:"decisions/other.md",changed:true}]}}}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1g/events.jsonl"
 fi
 [ ! -f "$TEST_ROOT/no-results" ] || exit 0
+[ ! -f "$TEST_ROOT/no-result-$run_name" ] || exit 0
 cost=1;[ ! -f "$TEST_ROOT/no-cost" ] || cost=null
 threads="$(jq -Rsc 'split("\n")|map(select(length>0))' "$2")"
-jq -nc --argjson cost "$cost" --argjson threads "$threads" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
+done_threads="$threads"
+[ ! -f "$TEST_ROOT/undone-$CTX_EXECUTION" ] || done_threads="$(printf '%s' "$threads" | jq -c --rawfile undone "$TEST_ROOT/undone-$CTX_EXECUTION" 'map(select(. != ($undone | rtrimstr("\n"))))')"
+# A worker's status is judge_session's: 0 for a session that finished, non-zero for a time limit, a
+# refusal or a model error (worker-status-<execution>).
+status=0;[ ! -f "$TEST_ROOT/worker-status-$CTX_EXECUTION" ] || status=$(cat "$TEST_ROOT/worker-status-$CTX_EXECUTION")
+jq -nc --argjson cost "$cost" --argjson threads "$threads" --argjson done_threads "$done_threads" --argjson status "$status" --arg session "$run_name.r1w1" '{session:$session,kind:"worker",threads:$threads,done:[$done_threads[]|{thread:.,dispositions:[]}],cost:$cost,started:100,ended:200,status:$status,turns:2}' > "$CTX_DATA_DIR/agent-sessions/$run_name.r1w1.result.json"
 session="$run_name.r1w1"
 # A worker whose directory holds no events: its capture could not be sealed into it.
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/eventless-worker" ]; then
@@ -537,6 +662,7 @@ fi
 mkdir -p "$CTX_DATA_DIR/agent-sessions/$session"
 if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
  changes='[{"path":"decisions/example.md","changed":false}]'
+ [ ! -f "$TEST_ROOT/kept" ] || changes='[{"path":"decisions/example.md","changed":false,"kept":["equivalent"]}]'
  if [ "$changed" = true ]; then
   changes='[{"path":"decisions/example.md","changed":true},{"path":"decisions/other.md","changed":true}]'
   if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/remove-b" ]; then
@@ -544,12 +670,14 @@ if [ "$CTX_EXECUTION" != trial-C ] || [ ! -f "$TEST_ROOT/no-events" ]; then
   fi
  fi
  jq -nc --argjson changes "$changes" '{type:"tool_execution_end",toolName:"ctx_record_put",isError:false,result:{details:{changes:$changes}}}' > "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ [ ! -f "$TEST_ROOT/prompt" ] || jq -nc --rawfile text "$TEST_ROOT/prompt" '{type:"message_end",message:{role:"user",content:[{type:"text",text:$text}]}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/remove-b" ] && [ ! -f "$TEST_ROOT/no-rm-event" ]; then
   jq -nc '{type:"tool_execution_start",toolName:"ctx_record_rm",toolCallId:"remove-1",args:{path:"decisions/other.md"}},{type:"tool_execution_end",toolName:"ctx_record_rm",toolCallId:"remove-1",isError:false,result:{details:{}}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  fi
  reviews=''; [ ! -f "$TEST_ROOT/reviews" ] || reviews=$(cat "$TEST_ROOT/reviews")
  jq -nc --arg text "$reviews" '{type:"message_end",message:{role:"assistant",content:[{type:"text",text:$text}]}}' >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  [ ! -f "$TEST_ROOT/read-events-$CTX_EXECUTION" ] || cat "$TEST_ROOT/read-events-$CTX_EXECUTION" >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
+ [ ! -f "$TEST_ROOT/worker-events-$CTX_EXECUTION" ] || cat "$TEST_ROOT/worker-events-$CTX_EXECUTION" >> "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl"
  if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/two-attempts" ]; then
   cp "$CTX_DATA_DIR/agent-sessions/$session/events.jsonl" "$CTX_DATA_DIR/agent-sessions/$session/events.retry.jsonl"
  fi
@@ -647,6 +775,15 @@ if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/no-result-b" ]; then rm -f
                 printed.contains(&format!("thread-trial: end {name}\n")),
                 "the stopped trial printed no {name}: {printed}"
             );
+        }
+        // Stopped in run B, it read no round file and no run C: null, never an empty list.
+        let summary = rig.json("summary.json")?;
+        for field in [
+            "review_isolation_failed",
+            "second_run_commits",
+            "second_run_writes",
+        ] {
+            assert_eq!(summary.get(field), Some(&Value::Null), "{field}: {printed}");
         }
         Ok(())
     }
@@ -1366,6 +1503,9 @@ exec /usr/bin/jq "$@"
             "changes.tsv",
             "commit-log.tsv",
             "reviews.tsv",
+            "review-verdicts.tsv",
+            "review-capacity.tsv",
+            "notes.tsv",
             "summary.json",
             "records.tsv",
             "record-diffs.txt",
@@ -1976,7 +2116,8 @@ exec /usr/bin/jq "$@"
                 "worker",
                 "1",
                 "decisions/example.md",
-                "false"
+                "false",
+                "-"
             ]
         );
         let summary = rig.json("summary.json")?;
@@ -2649,6 +2790,11 @@ exec /usr/bin/jq "$@"
                     ),
                 )?;
             }
+            // Run B's review session answers one turn 429, and two drain calls each run a review.
+            std::fs::write(rig.root.join("review-session"), "")?;
+            std::fs::write(rig.root.join("review-events"), RATE_LIMITED_REVIEW_EVENTS)?;
+            std::fs::write(rig.root.join("drain-empties-at"), "2")?;
+            std::fs::write(rig.root.join("drain-session"), "")?;
         }
         cp_stand_in(&kept, "case \"$dest\" in */out/sessions/?*) exit 1;; esac")?;
         let archived_out = archived.run(false, false)?;
@@ -2669,12 +2815,22 @@ exec /usr/bin/jq "$@"
         assert!(held_at_start(&kept, "trial-A.a1")?
             .iter()
             .any(|s| s == BATCH_ONE));
+        // The drain calls archive as the batches do: the first drain's review is gone from the
+        // scratch when the second starts.
+        assert!(!held_at_start(&archived, "trial-B.a2")?
+            .iter()
+            .any(|s| s == "trial-B.a1.r1v1"));
+        assert!(archived
+            .root
+            .join("out/sessions/trial-B.a1.r1v1/events.jsonl.gz")
+            .is_file());
         let mut mismatches = Vec::new();
         for file in [
             "changes.tsv",
             "reviews.tsv",
             "reads.tsv",
             "c3-reads.tsv",
+            "review-verdicts.tsv",
             "commit-log.tsv",
             "report-A.tsv",
             "report-B.tsv",
@@ -2703,6 +2859,22 @@ exec /usr/bin/jq "$@"
             }
         }
         assert!(mismatches.is_empty(), "different outputs: {mismatches:?}");
+        // The summary's fields read from session events are the same, and not empty.
+        let fields = |rig: &Rig| -> Result<Value> {
+            let summary = rig.json("summary.json")?;
+            Ok(json!(["A", "B", "C"].map(|run| json!({
+                "rate_limited": summary.pointer(&format!("/runs/{run}/rate_limited")),
+                "rate_limit_answers": summary.pointer(&format!("/runs/{run}/rate_limit_answers")),
+                "input_per_minute": summary.pointer(&format!("/runs/{run}/input_per_minute")),
+            }))))
+        };
+        let archived_fields = fields(&archived)?;
+        assert_eq!(
+            archived_fields.pointer("/1/rate_limited/review"),
+            Some(&json!(1)),
+            "{archived_fields}"
+        );
+        assert_eq!(archived_fields, fields(&kept)?);
         Ok(())
     }
 
@@ -2738,6 +2910,42 @@ exec /usr/bin/jq "$@"
                 "trial-A-1",
                 "trial-A-2",
                 "trial-B-0",
+                "trial-C-0",
+                "trial-W-0"
+            ]
+        );
+        for (call, value) in &calls {
+            if call.starts_with("trial-W-") {
+                assert_eq!(value, "", "{call}");
+            } else {
+                assert_eq!(value, expected, "{call}");
+            }
+        }
+        // The drain calls close it too: the review rig's exact list of calls.
+        let rig = review_rig(Some(2))?;
+        succeeded(&rig.run(false, false)?)?;
+        let expected = std::fs::canonicalize(rig.root.join("out"))?;
+        let expected = expected.to_str().context("out path is not UTF-8")?;
+        let mut calls = Vec::new();
+        for entry in std::fs::read_dir(&rig.root)? {
+            let name = entry?
+                .file_name()
+                .into_string()
+                .map_err(|name| anyhow::anyhow!("a file name that is not UTF-8: {name:?}"))?;
+            if let Some(call) = name.strip_prefix("closed-") {
+                let value = std::fs::read_to_string(rig.root.join(&name))?;
+                calls.push((call.to_owned(), value));
+            }
+        }
+        calls.sort();
+        let names: Vec<_> = calls.iter().map(|(call, _)| call.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "trial-A-0",
+                "trial-B-0",
+                "trial-B-1",
+                "trial-B-2",
                 "trial-C-0",
                 "trial-W-0"
             ]
@@ -3039,6 +3247,43 @@ exec /usr/bin/jq "$@"
         Ok(())
     }
 
+    /// A review session's turns: two with usage over two minutes, then one the provider answered
+    /// 429.
+    const RATE_LIMITED_REVIEW_EVENTS: &str = concat!(
+        "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":60000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":500,\"cacheRead\":9000}}}\n",
+        "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":120000,\"stopReason\":\"toolUse\",\"usage\":{\"input\":1000,\"output\":10,\"cacheWrite\":0,\"cacheRead\":9000}}}\n",
+        "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"timestamp\":125000,\"stopReason\":\"error\",\"errorStatus\":429,\"errorMessage\":\"rate limit\"}}\n"
+    );
+
+    /// A rig whose run B has one review session of its worker (`trial-B.r1v1`, cost 1.25, one
+    /// record confirmed and one changed), a review round file, a notes file and one review left
+    /// waiting; `drain_empties_at` names the review call that empties the waiting reviews.
+    fn review_rig(drain_empties_at: Option<u32>) -> Result<Rig> {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(rig.root.join("review-session"), "")?;
+        if let Some(call) = drain_empties_at {
+            std::fs::write(rig.root.join("drain-empties-at"), call.to_string())?;
+        }
+        Ok(rig)
+    }
+
+    fn table(rig: &Rig, name: &str) -> Result<Vec<Vec<String>>> {
+        Ok(std::fs::read_to_string(rig.root.join("out").join(name))?
+            .lines()
+            .map(|line| line.split('\t').map(str::to_owned).collect())
+            .collect())
+    }
+
+    fn succeeded(out: &Output) -> Result<()> {
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
     #[test]
     fn thread_trial_reads_every_sealed_session_attempt() -> Result<()> {
         let rig = Rig::new()?;
@@ -3320,7 +3565,7 @@ exec /usr/bin/jq "$@"
             );
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(
-                c3_field(&row, 15)?,
+                c3_field(&row, 19)?,
                 if changed { "candidate" } else { "fail" }
             );
             if changed {
@@ -3354,7 +3599,7 @@ exec /usr/bin/jq "$@"
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 1)?, "meeting");
             assert_eq!(c3_field(&row, 10)?, settled);
-            assert_eq!(c3_field(&row, 15)?, treatment);
+            assert_eq!(c3_field(&row, 19)?, treatment);
         }
         Ok(())
     }
@@ -3385,7 +3630,7 @@ exec /usr/bin/jq "$@"
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 10)?, "n");
             assert_eq!(c3_field(&row, 11)?, citation);
-            assert_eq!(c3_field(&row, 15)?, treatment);
+            assert_eq!(c3_field(&row, 19)?, treatment);
         }
         Ok(())
     }
@@ -3548,7 +3793,7 @@ exec /usr/bin/jq "$@"
         assert_eq!(c3_field(&row, 7)?, "held");
         assert_eq!(c3_field(&row, 10)?, "n");
         assert_eq!(c3_field(&row, 11)?, "already");
-        assert_eq!(c3_field(&row, 15)?, "candidate");
+        assert_eq!(c3_field(&row, 19)?, "candidate");
         Ok(())
     }
 
@@ -3579,7 +3824,7 @@ exec /usr/bin/jq "$@"
             );
             let row = evidence_row(&rig, "c3.tsv", "decisions/example.md\t")?;
             assert_eq!(c3_field(&row, 10)?, expected, "{kind}/{status}");
-            assert_eq!(c3_field(&row, 15)?, "candidate");
+            assert_eq!(c3_field(&row, 19)?, "candidate");
         }
         Ok(())
     }

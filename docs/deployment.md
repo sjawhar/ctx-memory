@@ -257,8 +257,9 @@ B's settings, so `second_run_commits` measures repeat writes. Each run starts wi
 thread state. A replay call is sure to start only its first round (the 50-minute budget above),
 so each run replays its threads in calls of one round each, four threads for A and 32 for B and
 C, every call a task attempt of the run's execution (`trial-A`, `trial-A.a1`, …), and every
-thread gets its cost; run A holds at most 400 threads, which the trial checks before the windows
-control and before any model run. The current server listens on
+thread gets its cost; run A holds at most 388 threads (97 calls of four, keeping three of the 100
+task attempts for the review drain), which the trial checks before the windows control
+and before any model run. The current server listens on
 loopback port 8181; the S1 control uses 8182. Without a lease bucket the servers use their local
 caller. With a bucket they use the named principal and matching audience; every runner gets
 that trial bucket. An inherited lease bucket is never reused.
@@ -294,14 +295,23 @@ the end. When a verified copy's scratch directory cannot be removed, the trial p
 reads that session from the archive, and skips it in later batches. After each batch, standard
 output has `thread-trial: batch <n> of run <run>: <k> session(s) archived (<bytes> bytes);
 <bytes> bytes freed`. An output directory that already holds `sessions/` is refused before
-anything runs, since its session names would be this trial's. Every replay call gets the output
-directory in `CTX_REVIEW_CLOSED_PATHS`, so a runner whose review phase checks that `ctx-agent`
-cannot open those paths starts no review while it can. The trial job must therefore mount its
-output for root alone (`uid=0`, `gid=0`, `file-mode=600`, `dir-mode=700`), so an archived worker
-session stays closed to reviewers. `CTX_REVIEW_CLOSED_PATHS` is a list separated by colons, so
-an output directory whose real path holds a colon is refused before anything runs, too. A server
+anything runs, since its session names would be this trial's. Every replay call and every review
+drain call gets the output directory in `CTX_REVIEW_CLOSED_PATHS`, so a runner whose review phase
+checks that `ctx-agent` cannot open those paths starts no review while it can. The trial job must
+therefore mount its output for root alone (`uid=0`, `gid=0`, `file-mode=600`, `dir-mode=700`), so
+an archived worker session stays closed to reviewers. `CTX_REVIEW_CLOSED_PATHS` is a list
+separated by colons, so an output directory whose real path holds a colon is refused before
+anything runs, too. A server
 binds its port only once its index is built (`ctx serve --index-wait 3600`); the trial waits
 while the server runs. A cold build of the 5.04 GB index took the fetch job 8.9 minutes.
+
+After a run's last batch, while the thread state lists reviews waiting, the trial calls
+`run-cycle.sh review` as one more task attempt of the run, at most three times, archives that
+call's sessions as a batch's, and prints `thread-trial: run <run>: review drain <k>: <n>
+review(s) waiting before, <m> after`. A run that ends with reviews waiting prints `thread-trial:
+run <run> ended with <n> review(s) waiting: <path>, …`; a run whose workers did fewer than the
+trial's threads prints `thread-trial: run <run> incomplete: <done> of <threads> threads done; its
+per-thread cost is not a measurement`. Both go to standard error.
 
 The output directory contains:
 
@@ -325,14 +335,46 @@ The output directory contains:
 - `record-diffs.txt`: W against the base, B against the base, and C against B, for each
   requested record and every other path C changed.
 - `c3.tsv`: one row per settling-map record, with type-aware status and citation evidence for
-  W and B, B's reviews, and C's change flag. Any B change is a treatment candidate; a reader
-  checks whether it is correct. The `C3 mechanical` line summarizes the control, candidates,
-  C's commits and unreachable records. It is evidence, not a verdict on correctness, and it
-  does not change the trial's exit status.
-- `changes.tsv`: each successful record put's per-path `changed` flag, and each successful
-  removal. `commit-log.tsv` lists each changed path with its commit and `Session:` trailer.
-  `reviews.tsv` lists valid `record-review` lines from each sealed worker-session attempt.
-  A commit path without a matching changed put or successful removal makes the trial fail.
+  W and B, B's reviews (`review_B`, the workers' `record-review` lines), the reviewers' verdicts
+  (`review_verdicts_B`, `verdict:reason` joined by `;`), whether a review of the record was left
+  (`review_waiting_B`: `y` while B's thread state still lists one when B ends; `abandoned` when
+  run B dropped it: a review map of B (`<run>.r<R>v<K>.review.json`, which the runner writes for
+  each review chunk before it builds its inputs) names the record, B's thread state no longer
+  lists it, and no B review verdict for it is other than `none`, as after two sessions gave no
+  verdict or two chunks whose inputs could not be built ran no session; `n` otherwise), whether
+  run B left the record unjudged (`unjudged_B`: `y` when a note for the record naming one of its
+  settling pointers was still unacknowledged in B's thread state when B ended, or when the cite
+  gate never judged a reviewer's change to it: one of the record's review gate items (`thread`
+  `review:<session>`) in the latest round of B that had any ended with ack `none` in that round's
+  notes file, and no B review gave the record a verdict other than `none` in a later round;
+  otherwise `n` when a session of B acknowledged a settling note of the record, `applied` or
+  `declined` in a round's notes file, since the runner acknowledges a note only from a session
+  that finished; otherwise `y` when no worker session that finished normally, result status 0,
+  was given one of its settling threads; a settling thread is the `thread_key` of a settling
+  pointer, or, for reach `cited`, a thread of the record that the trial replays; `n` otherwise),
+  the cross and gate sessions that finished normally and still left such a waiting note
+  (`settling_note_left_B`: for each thread of those waiting notes, counted once, the entries of
+  its failure sessions in B's final thread state that are named `.r<R>x…` or `.r<R>g`, whose
+  result has status 0, and that a round's notes file shows were handed one of those notes;
+  summed; `-` when none), and C's change flag. B's thread state is read when B ends, since each
+  run starts with an empty one. Any B change is a treatment candidate; a reader checks whether
+  it is correct. The `C3 mechanical` line summarizes the control, candidates, C's commits and
+  unreachable records. It is evidence, not a verdict on correctness, and it does not change the
+  trial's exit status.
+- `changes.tsv`: each successful record put's per-path `changed` flag and what the put kept
+  (`kept`, comma-joined; `-` when none), and each successful removal. `commit-log.tsv` lists
+  each changed path with its commit and `Session:` trailer. `reviews.tsv` lists valid
+  `record-review` lines from each sealed worker-session attempt. A commit path without a
+  matching changed put or successful removal makes the trial fail.
+- `review-verdicts.tsv`: each review session's verdicts, from its result (a record it left
+  `missing` has verdict `none`), beside its worker's `record-review` line (`worker_verdict`);
+  `cited_after` says, for a `changed` verdict only, whether the record at the run's head cites
+  all of its evidence (`y`/`n`; `-` otherwise).
+- `review-capacity.tsv`: one row per review round file (`<run>.r<R>.review-round.json`): its
+  run, call (task attempt), round, demand, waves, sessions run, wave minutes, reviews waiting
+  after, rate-limited reviews and isolation check.
+- `notes.tsv`: each note of every `<run>.r<R>.notes.json`, with its acknowledgement (`applied`,
+  `declined` and its reason, or `none`) and the session it was handed to.
 - `reads.tsv`: one row per ctx read of each session of A, B and C, a bash call of one ctx read
   command or a call of a ctx read tool (`runner/lib/reads.jq`). Its columns are `run`, `session`,
   `kind`, `call`, `command`, `args`, `result`, `pointers`, `failed`, `thread` and `paths`.
@@ -384,14 +426,34 @@ The output directory contains:
   `settling.tsv` marks that pointer both `stored` and `eligible`), showed the record with a show
   that ended `ok` or `cut` (`<session>(cut)` when omp cut each show of it the session made), found
   it by search or open, and gave it a `record-review` line; `-` when none.
-- `summary.json`: base commit, each run's exit/count/time readings and its cost three ways
-  (`cost`, `worker_cost` and `cross_cost`: a cross-thread session runs once a round whatever its
-  threads), each run's `archive_seconds` (the time its batch archives took) and `wall_seconds`
-  (its time less `archive_seconds`), `cross_cost_per_thread` (run B's `cross_cost` over its
-  threads: B runs with the ingest's settings, so this is what the ingest's cross-thread step adds
-  to each thread), W's cycle/window counts, each run's changed puts, unexplained commits and
-  malformed reviews, `second_run_commits`, `second_run_writes` with each C commit's session and
-  paths, and `reads_unknown`: per run, each session of the run whose reads are not known. Every
+- `summary.json`: base commit, each run's exit/count/time readings and its cost four ways
+  (`cost`, `worker_cost`, `cross_cost` and `review_cost`: a cross-thread or review session is not
+  a thread's, so `worker_cost` and `done` leave both out), `review_sessions`, `complete` (done
+  equals the trial's threads) and `reviews_waiting`. Each run's `archive_seconds` is the time its
+  batch archives took; `wall_seconds` excludes it. `cross_cost_per_thread` and `review_cost_per_thread`
+  (run B's `cross_cost` and `review_cost` over its threads: B runs with the ingest's settings, so
+  these are what the ingest's cross-thread step and review phase add to each thread);
+  `review_isolation_failed`, the round files whose isolation check failed; W's cycle/window
+  counts, each run's changed puts, unexplained commits and malformed reviews,
+  `second_run_commits`, `second_run_writes` with each C commit's session and paths, and
+  `reads_unknown`: per run, each session of the run whose reads are not known.
+  `review_isolation_failed`, `second_run_commits` and `second_run_writes` are null in a summary
+  printed before the trial read them, as when a signal stops it: null means not read. Each
+  run also has, from its sessions' events on the scratch or in `sessions/`: `model_turns`, the
+  model turns read per session kind; `rate_limited`, how many of them ended in a rate limit (0
+  for a kind with none); `rate_limit_answers`, each such turn's session, UTC time, `errorStatus`
+  and `errorMessage` with the run-wide `uncached_per_minute` and `total_per_minute` of the 60
+  seconds up to it; and `input_per_minute`, per kind, the median and highest of
+  each session's `uncached_per_minute` (`input` + `cacheWrite` over the minutes from its first
+  turn to its last, what the provider counts toward its input-tokens-a-minute limit) and, apart,
+  its `cache_read_per_minute`. A session with a result whose events cannot be read (no
+  directory, or no event file in it, as a failed seal leaves it) is listed in `turns_unread`; its
+  kind's `model_turns`, `rate_limited` and `input_per_minute` are null, which means UNKNOWN, not
+  zero; `rate_limit_answers_complete` is false; a listed 429's `uncached_per_minute` and
+  `total_per_minute` are null while such a session's interval (its result's `started` to `ended`)
+  overlaps the 60 seconds up to it, or when the session has no interval; and the trial prints
+  `thread-trial: run <run>: <session> has no readable events; its turns are UNKNOWN` to
+  standard error. For `reads_unknown`, every
   session is checked for a resolve that did not end `ok` or `partial` (a `cut` one may have been
   read whole through the artifact omp names), an input read that did not end `ok`, a read of any
   command that ended `malformed`, a `cut` record show, a thread read whose key `ctx
@@ -409,10 +471,12 @@ The output directory contains:
 - `projection.json`: `snapshot_at`, the UTC time the trial began capturing its data snapshot;
   per-day eligible-message and thread counts, backlog thread appearances at that snapshot
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
-  daily cost (`cost_per_day`: that cost plus `cross_cost_per_thread`, for each thread of an
-  average day), B's throughput (B's done threads over its `wall_seconds`: the archive copies each
-  batch to the output and reads it back, which the ingest does not do, so its time does not lower
-  the throughput),
+  daily cost (`cost_per_day`: that cost plus `cross_cost_per_thread` and
+  `review_cost_per_thread`, for each thread of an average day), `review_cost_per_thread`,
+  `cost_complete` (whether runs A and B did all their threads and B ended with no review waiting
+  and dropped none, a dropped review being one `c3.tsv`'s `review_waiting_B` would read
+  `abandoned`: `cost_per_day` takes its terms from both), B's throughput (B's done threads over its
+  `wall_seconds`, excluding archive time because the ingest does not perform that copying),
   daily inflow and estimated drain hours. Drain is null when throughput does not exceed inflow;
   missing readings remain null. Each window counts on the UTC date of the time its id names
   (`20261127T020000Z-0000` counts on 2026-11-27); a window directory whose name is not a window
@@ -433,7 +497,8 @@ The output directory contains:
 The job log prints each file between `thread-trial: begin <file>` and `thread-trial: end
 <file>` as soon as it is complete: after each run, a `thread-trial: run <run> {…}` line with its
 readings and its `report-<run>.tsv`; after the runs, `changes.tsv`, `commit-log.tsv`,
-`reviews.tsv`, `reads.tsv`, `c3-reads.tsv`, `summary.json`, `records.tsv`, `record-diffs.txt` and `c3.tsv`; and
+`reviews.tsv`, `review-verdicts.tsv`, `review-capacity.tsv`, `notes.tsv`, `reads.tsv`,
+`c3-reads.tsv`, `summary.json`, `records.tsv`, `record-diffs.txt` and `c3.tsv`; and
 `projection.json` last.
 Each runner call runs in the background while the trial waits for it, so
 a stop signal (the job's task timeout, say) reaches the trial at once: it tells the runner to
@@ -462,10 +527,11 @@ scripts/replay-probe --skills skills --out "$(mktemp -d)"
 
 `--base-image <ref>` selects another agent image; otherwise the command uses the pinned 0.4.14
 image. `--runner <dir>` replaces the image's `run-cycle.sh`, `lib/`, `thread-report.sh`,
-`policy.yml` and `ctx-record.ts` with those from the directory, and keeps this checkout's
-`lib/reads.jq` and `lib/trial-reads.sh` beside `thread-trial.sh`, which reads and sources them;
-without it the released runner
-stays in place. `--ctx <file>` replaces
+`policy.yml` and `ctx-record.ts` with those from the directory; without it the released runner
+stays in place. Either way the trial is this checkout's `runner/thread-trial.sh`, and it reads its
+reports with this checkout's `contract.jq`, `sessions.sh`, `reads.jq`, `trial-reads.sh` and
+`trial-reviews.sh`, which the image holds in `/usr/local/lib/ctx-trial` apart from the runner's
+`lib/`, so a runner whose library lacks them still runs the trial. `--ctx <file>` replaces
 the image's `ctx` with a static Linux binary. Build one from this checkout with
 `scripts/build-static-ctx <out-file>`, which needs Docker, `sudo` and `readelf`. The command prints
 the model, runner selection and binary's SHA-256, or says it uses the released binary.
