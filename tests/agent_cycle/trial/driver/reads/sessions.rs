@@ -69,7 +69,7 @@ fn thread_trial_reads_no_runner_call_directory() -> Result<()> {
 /// The names whose reads the trial reports are a round's sessions of the run, in any attempt:
 /// workers, reviews, cross-thread chunks and cite gates, fresh sessions included. The runner's
 /// call directories, a windows session's retry, a pass's chunks and another run's sessions are
-/// not, though `session_name` in `contract.jq` takes the first four.
+/// not, though `session_name` in `contract.jq` takes the first three.
 #[test]
 fn the_reads_program_reads_only_a_runs_round_sessions() -> Result<()> {
     let taken = [
