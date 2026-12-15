@@ -12,7 +12,10 @@
    its `pointer`, `thread`, `ts`, `author` and `text`), `rendered.md` and `delta.md` (the
    records each new message touches; update, supersede or close those instead of minting).
    Work only from the messages `ctx_pending` lists, and read `records.jsonl` by their
-   pointers, a few at a time, never whole.
+   pointers, a few at a time, never whole. When a read shows a partial-line notice
+   (`(partial, …)`), read that message whole with `ctx_resolve` using its pointer. If
+   `ctx_resolve` refuses it as too long, follow `long-reads.md`: write nothing for the
+   message, give it no disposition, and leave its window waiting.
 4. When a window holds a meeting (notes, transcript or calendar event), read
    `skill://ctx-memory-ingest/references/meetings.md` before you write its records.
 5. Cite each message by the `pointer` of its line in `records.jsonl`, copied exactly (a
