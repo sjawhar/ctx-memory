@@ -1121,7 +1121,7 @@ for dir in "$data"/windows/*; do
                 pairs:[.new_messages[]|{pointer,thread_key:$keys[.pointer]}]}
           else error("message missing from thread view") end' >>"$scratch/windows.jsonl"
 done
-jq -sn --slurpfile summary "$out/summary.json" --slurpfile windows "$scratch/windows.jsonl" --arg marker "$marker" --arg from "$project_from" --arg to "$project_to" --arg snapshot_at "$snapshot_at" '
+jq -sn --slurpfile summary "$out/summary.json" --slurpfile windows "$scratch/windows.jsonl" --slurpfile dropped "$scratch/reviews-dropped-B" --arg marker "$marker" --arg from "$project_from" --arg to "$project_to" --arg snapshot_at "$snapshot_at" '
     (reduce ($windows[]|select(.date>=$from and .date<$to)) as $w ({};.[$w.date].new_messages=(.[$w.date].new_messages//0)+$w.new_messages|.[$w.date].threads=(.[$w.date].threads//0)+$w.threads)) as $daily
     | ([$daily[].threads]|if length>0 then add/length else null end) as $mean
     | [$windows[]|select(.window>$marker)|.pairs[].thread_key] as $backlog
@@ -1133,7 +1133,7 @@ jq -sn --slurpfile summary "$out/summary.json" --slurpfile windows "$scratch/win
     | $summary[0].review_cost_per_thread as $review
     | {snapshot_at:$snapshot_at,per_day:$daily,backlog_pairs:$pairs,cost_per_thread:$cost,review_cost_per_thread:$review,
         cost_per_day:(if $cost==null or $cross==null or $review==null or $mean==null then null else ($cost+$cross+$review)*$mean end),
-        cost_complete:(($r.A.complete // false) and ($r.B.complete // false) and ($r.B.reviews_waiting == 0)),
+        cost_complete:(($r.A.complete // false) and ($r.B.complete // false) and ($r.B.reviews_waiting == 0) and ($dropped[0] | length) == 0),
         throughput_threads_per_hour:$throughput,inflow_threads_per_hour:$inflow,drain_hours:(if $throughput==null or $inflow==null or $throughput<=$inflow then null else $pairs/($throughput-$inflow) end)}' >"$out/projection.json"
 print_block projection.json
 cleanup

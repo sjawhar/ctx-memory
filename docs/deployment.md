@@ -337,17 +337,25 @@ The output directory contains:
 - `c3.tsv`: one row per settling-map record, with type-aware status and citation evidence for
   W and B, B's reviews (`review_B`, the workers' `record-review` lines), the reviewers' verdicts
   (`review_verdicts_B`, `verdict:reason` joined by `;`), whether a review of the record was left
-  (`review_waiting_B`: `y` while B's thread state still lists one when B ends; `abandoned` when it
-  lists none and every B review verdict for the record is `none`, as when the runner dropped the
-  review after two sessions gave no verdict; `n` otherwise), whether run B left the record
-  unjudged (`unjudged_B`: `y` when a note for the record naming one of its settling pointers was
-  still unacknowledged in B's thread state when B ended, or when no worker session that finished
-  normally, result status 0, was given one of its settling threads; a settling thread is the
-  `thread_key` of a settling pointer, or, for reach `cited`, a thread of the record that the trial
-  replays; `n` otherwise), the cross and gate sessions that finished normally and still left such
-  a waiting note (`settling_note_left_B`: for each thread of those waiting notes, counted once, the
-  entries of its failure sessions in B's final thread state that are named `.r<R>x…` or `.r<R>g`,
-  whose result has status 0, and that a round's notes file shows were handed one of those notes;
+  (`review_waiting_B`: `y` while B's thread state still lists one when B ends; `abandoned` when
+  run B dropped it: a review map of B (`<run>.r<R>v<K>.review.json`, which the runner writes for
+  each review chunk before it builds its inputs) names the record, B's thread state no longer
+  lists it, and no B review verdict for it is other than `none`, as after two sessions gave no
+  verdict or two chunks whose inputs could not be built ran no session; `n` otherwise), whether
+  run B left the record unjudged (`unjudged_B`: `y` when a note for the record naming one of its
+  settling pointers was still unacknowledged in B's thread state when B ended, or when the cite
+  gate never judged a reviewer's change to it: one of the record's review gate items (`thread`
+  `review:<session>`) in the latest round of B that had any ended with ack `none` in that round's
+  notes file, and no B review gave the record a verdict other than `none` in a later round;
+  otherwise `n` when a session of B acknowledged a settling note of the record, `applied` or
+  `declined` in a round's notes file, since the runner acknowledges a note only from a session
+  that finished; otherwise `y` when no worker session that finished normally, result status 0,
+  was given one of its settling threads; a settling thread is the `thread_key` of a settling
+  pointer, or, for reach `cited`, a thread of the record that the trial replays; `n` otherwise),
+  the cross and gate sessions that finished normally and still left such a waiting note
+  (`settling_note_left_B`: for each thread of those waiting notes, counted once, the entries of
+  its failure sessions in B's final thread state that are named `.r<R>x…` or `.r<R>g`, whose
+  result has status 0, and that a round's notes file shows were handed one of those notes;
   summed; `-` when none), and C's change flag. B's thread state is read when B ends, since each
   run starts with an empty one. Any B change is a treatment candidate; a reader checks whether
   it is correct. The `C3 mechanical` line summarizes the control, candidates, C's commits and
@@ -465,8 +473,9 @@ The output directory contains:
   in pages of at most 500 messages, A's worker cost per thread (`cost_per_thread`), the projected
   daily cost (`cost_per_day`: that cost plus `cross_cost_per_thread` and
   `review_cost_per_thread`, for each thread of an average day), `review_cost_per_thread`,
-  `cost_complete` (whether runs A and B did all their threads and B ended with no review waiting:
-  `cost_per_day` takes its terms from both), B's throughput (B's done threads over its
+  `cost_complete` (whether runs A and B did all their threads and B ended with no review waiting
+  and dropped none, a dropped review being one `c3.tsv`'s `review_waiting_B` would read
+  `abandoned`: `cost_per_day` takes its terms from both), B's throughput (B's done threads over its
   `wall_seconds`, excluding archive time because the ingest does not perform that copying),
   daily inflow and estimated drain hours. Drain is null when throughput does not exceed inflow;
   missing readings remain null. Each window counts on the UTC date of the time its id names

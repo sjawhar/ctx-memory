@@ -546,8 +546,10 @@ fi
 mkdir -p "$CTX_DATA_DIR/agent-sessions"
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-session" ]; then
  # One review session of B's worker: one record confirmed, one changed, one review still waiting.
- # Its result also lists other.md as missing, so the verdicts table has a `none` row.
+ # Its result also lists other.md as missing, so the verdicts table has a `none` row. Its map
+ # names both records, as the runner writes one for each review chunk.
  echo '{"version":1,"handled":{},"failed":{},"notes":[],"reviews":[{"record":"decisions/other.md","worker":"trial-B.r1w1","threads":["echo:C0EXAMPLE01"],"attempts":0}]}' > "$CTX_DATA_DIR/agent-sessions/thread-state.json"
+ jq -nc '{worker:"trial-B.r1w1",records:["decisions/example.md","decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r1v1.review.json"
  # With cited-evidence, the changed verdict's evidence is what B's other.md cites at B's head.
  other_evidence=echo:C0EXAMPLE01/reply
  [ ! -f "$TEST_ROOT/cited-evidence" ] || other_evidence=echo:C0EXAMPLE09/x
@@ -578,21 +580,39 @@ else
 fi
 # review-abandoned: two review sessions of B's worker, in rounds 1 and 2, that each stopped at their
 # time limit with other.md left without a verdict; the runner counted an attempt for each and
-# dropped the review, so B's thread state lists none.
+# dropped the review, so B's thread state lists none. Each chunk has its map, as the runner
+# writes one before it builds the chunk's inputs.
 if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-abandoned" ]; then
  for review in trial-B.r1v1 trial-B.r2v1; do
+  jq -nc '{worker:"trial-B.r1w1",records:["decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/$review.review.json"
   mkdir -p "$CTX_DATA_DIR/agent-sessions/$review"
   echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/$review/events.jsonl"
   jq -nc --arg session "$review" '{session:$session,kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/other.md"],verdicts:[],missing:["decisions/other.md"],cost:0.5,started:300,ended:1200,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/$review.result.json"
  done
 fi
+# review-inputs-failed: two review chunks of B's worker, in rounds 1 and 2, whose inputs could not
+# be built: the runner wrote each chunk's map, ran no session and counted an attempt for each, then
+# dropped the review, so B's thread state lists none and no review result exists.
+if [ "$CTX_EXECUTION" = trial-B ] && [ -f "$TEST_ROOT/review-inputs-failed" ]; then
+ for review in trial-B.r1v1 trial-B.r2v1; do
+  jq -nc '{worker:"trial-B.r1w1",records:["decisions/other.md"],threads:["echo:C0EXAMPLE01"]}' > "$CTX_DATA_DIR/agent-sessions/$review.review.json"
+ done
+fi
 # B's cross step, as a test gives it: thread-state-B, B's thread state when it ends (its notes and
-# the failures the runner counted for their threads); notes-B, the round's notes file (each note
-# with its ack and the last session handed it); cross-status-B and gate-status-B, the status of
-# the round's cross chunk trial-B.r1x and of its cite gate trial-B.r1g.
+# the failures the runner counted for their threads); notes-B and notes-B-r2, round 1's and round
+# 2's notes files (each note with its ack and the last session handed it); cross-status-B and
+# gate-status-B, the status of round 1's cross chunk trial-B.r1x and of its cite gate trial-B.r1g;
+# review-B-r2, the verdicts (a JSON list) of a review session of B's worker in round 2,
+# trial-B.r2v1, for decisions/other.md.
 if [ "$CTX_EXECUTION" = trial-B ]; then
  [ ! -f "$TEST_ROOT/thread-state-B" ] || cp "$TEST_ROOT/thread-state-B" "$CTX_DATA_DIR/agent-sessions/thread-state.json"
  [ ! -f "$TEST_ROOT/notes-B" ] || cp "$TEST_ROOT/notes-B" "$CTX_DATA_DIR/agent-sessions/trial-B.r1.notes.json"
+ [ ! -f "$TEST_ROOT/notes-B-r2" ] || cp "$TEST_ROOT/notes-B-r2" "$CTX_DATA_DIR/agent-sessions/trial-B.r2.notes.json"
+ if [ -f "$TEST_ROOT/review-B-r2" ]; then
+  mkdir -p "$CTX_DATA_DIR/agent-sessions/trial-B.r2v1"
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r2v1/events.jsonl"
+  jq -nc --slurpfile verdicts "$TEST_ROOT/review-B-r2" '{session:"trial-B.r2v1",kind:"review",threads:["echo:C0EXAMPLE01"],done:[],worker:"trial-B.r1w1",records:["decisions/other.md"],verdicts:$verdicts[0],missing:[],cost:0.5,started:300,ended:400,status:0,turns:1}' > "$CTX_DATA_DIR/agent-sessions/trial-B.r2v1.result.json"
+ fi
  for chunk in x:cross-status-B g:gate-status-B; do
   name="trial-B.r1${chunk%%:*}" status_file="$TEST_ROOT/${chunk#*:}"
   [ -f "$status_file" ] || continue

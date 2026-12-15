@@ -303,9 +303,11 @@ fn thread_trial_marks_an_incomplete_run() -> Result<()> {
     Ok(())
 }
 
-/// A review that two sessions each left without a verdict, as sessions stopped at their time limit
-/// leave one, is dropped by the runner: B's thread state lists it no more, and `c3.tsv` reads it
-/// `abandoned`, not `n`. A record with a verdict and no review left waiting reads `n`.
+/// The runner drops a review after its attempts: two sessions that each left the record without a
+/// verdict, as sessions stopped at their time limit leave one, or two chunks whose inputs could not
+/// be built, which run no session at all. Either way a review map of run B names the record, B's
+/// thread state lists it no more, and no B verdict for it is other than `none`, so `c3.tsv` reads
+/// it `abandoned`, not `n`. A record no map names, or a map names and a review judged, reads `n`.
 #[test]
 fn thread_trial_marks_a_review_the_runner_abandoned() -> Result<()> {
     let rig = Rig::new()?;
@@ -315,6 +317,23 @@ fn thread_trial_marks_a_review_the_runner_abandoned() -> Result<()> {
     assert_eq!(
         c3_value(&rig, "decisions/other.md", "review_verdicts_B")?,
         "none:-;none:-"
+    );
+    assert_eq!(
+        c3_value(&rig, "decisions/other.md", "review_waiting_B")?,
+        "abandoned"
+    );
+    assert_eq!(
+        c3_value(&rig, "decisions/example.md", "review_waiting_B")?,
+        "n"
+    );
+    // No session: the inputs of both chunks could not be built, so there is no verdict row.
+    let rig = Rig::new()?;
+    put_reviews(&rig)?;
+    std::fs::write(rig.root.join("review-inputs-failed"), "")?;
+    succeeded(&rig.run(false, false)?)?;
+    assert_eq!(
+        c3_value(&rig, "decisions/other.md", "review_verdicts_B")?,
+        "-"
     );
     assert_eq!(
         c3_value(&rig, "decisions/other.md", "review_waiting_B")?,
@@ -334,11 +353,17 @@ fn thread_trial_marks_a_review_the_runner_abandoned() -> Result<()> {
         c3_value(&rig, "decisions/other.md", "review_waiting_B")?,
         "n"
     );
+    // The review's map names example.md too, and the review confirmed it.
+    assert_eq!(
+        c3_value(&rig, "decisions/example.md", "review_waiting_B")?,
+        "n"
+    );
     Ok(())
 }
 
 /// The projected daily cost takes run A's worker cost and run B's cross-thread and review costs,
-/// so it is complete only when both runs did all their threads and B ended with no review waiting.
+/// so it is complete only when both runs did all their threads and B ended with no review waiting
+/// and none dropped.
 #[test]
 fn thread_trial_marks_the_cost_incomplete_when_run_b_is() -> Result<()> {
     let rig = Rig::new()?;
@@ -357,6 +382,19 @@ fn thread_trial_marks_the_cost_incomplete_when_run_b_is() -> Result<()> {
     let summary = rig.json("summary.json")?;
     assert_eq!(summary.pointer("/runs/B/complete"), Some(&json!(true)));
     assert_eq!(summary.pointer("/runs/B/reviews_waiting"), Some(&json!(1)));
+    assert_eq!(
+        rig.json("projection.json")?.get("cost_complete"),
+        Some(&json!(false))
+    );
+    // Both runs complete and no review waiting, but B dropped a review it never ran.
+    let rig = Rig::new()?;
+    put_reviews(&rig)?;
+    std::fs::write(rig.root.join("review-inputs-failed"), "")?;
+    succeeded(&rig.run(false, false)?)?;
+    let summary = rig.json("summary.json")?;
+    assert_eq!(summary.pointer("/runs/A/complete"), Some(&json!(true)));
+    assert_eq!(summary.pointer("/runs/B/complete"), Some(&json!(true)));
+    assert_eq!(summary.pointer("/runs/B/reviews_waiting"), Some(&json!(0)));
     assert_eq!(
         rig.json("projection.json")?.get("cost_complete"),
         Some(&json!(false))
@@ -468,6 +506,100 @@ fn thread_trial_marks_a_record_whose_cite_gate_did_not_finish_unjudged() -> Resu
     Ok(())
 }
 
+/// A reviewer's `changed` verdict whose change it did not write itself becomes a cite-gate item
+/// (`thread` `review:<session>`), which only the gate judges. When the gate never judged the
+/// record's last such item (it did not start, did not finish, or the cross step stopped first),
+/// that round's notes file lists it with ack `none`, and the record is unjudged in B though its
+/// worker finished, unless a review of a later round of B judged the record again, as one does
+/// when the runner queues the review again. When the gate judged the item, the record reads `n`.
+#[test]
+fn thread_trial_marks_a_record_whose_review_gate_item_was_never_judged_unjudged() -> Result<()> {
+    let item = |review: &str, ack: &str, session: &str| {
+        json!([{"thread": format!("review:{review}"), "record": "decisions/other.md",
+            "pointer": "echo:C0EXAMPLE01/reply", "change": "settle", "ack": ack,
+            "session": session}])
+    };
+    let changed = json!({"record": "decisions/other.md", "verdict": "changed",
+        "reason": "settled", "evidence": ["echo:C0EXAMPLE01/reply"]});
+    let confirmed = json!({"record": "decisions/other.md", "verdict": "confirmed",
+        "reason": "current", "evidence": ["echo:C0EXAMPLE01/reply"]});
+    let cases = [
+        // The gate did not start, and no later round reviewed the record.
+        (
+            "not judged",
+            item("trial-B.r1v1", "none", "trial-B.r1v1"),
+            None,
+            None,
+            "changed:settled;none:-",
+            "y",
+        ),
+        // The gate judged the item.
+        (
+            "judged",
+            item("trial-B.r1v1", "applied", "trial-B.r1g"),
+            None,
+            None,
+            "changed:settled;none:-",
+            "n",
+        ),
+        // Round 1's item ended `none`; round 2 reviewed the record again, and its gate applied
+        // the change.
+        (
+            "judged in round 2",
+            item("trial-B.r1v1", "none", "trial-B.r1v1"),
+            Some(json!([changed])),
+            Some(item("trial-B.r2v1", "applied", "trial-B.r2g")),
+            "changed:settled;none:-;changed:settled",
+            "n",
+        ),
+        // Round 1's item ended `none`; round 2 reviewed the record again and confirmed it.
+        (
+            "confirmed in round 2",
+            item("trial-B.r1v1", "none", "trial-B.r1v1"),
+            Some(json!([confirmed])),
+            None,
+            "changed:settled;none:-;confirmed:current",
+            "n",
+        ),
+    ];
+    for (case, notes, review_r2, notes_r2, verdicts, unjudged) in cases {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(rig.root.join("review-session"), "")?;
+        std::fs::write(
+            rig.root.join("thread-state-B"),
+            b_thread_state(&json!([]), &json!({})),
+        )?;
+        std::fs::write(rig.root.join("notes-B"), notes.to_string())?;
+        if case == "judged" {
+            std::fs::write(rig.root.join("gate-status-B"), "0")?;
+        }
+        if let Some(review) = review_r2 {
+            std::fs::write(rig.root.join("review-B-r2"), review.to_string())?;
+        }
+        if let Some(notes) = notes_r2 {
+            std::fs::write(rig.root.join("notes-B-r2"), notes.to_string())?;
+        }
+        succeeded(&rig.run(false, false)?)?;
+        assert_eq!(
+            c3_value(&rig, "decisions/other.md", "review_verdicts_B")?,
+            verdicts,
+            "{case}"
+        );
+        assert_eq!(
+            c3_value(&rig, "decisions/other.md", "unjudged_B")?,
+            unjudged,
+            "{case}"
+        );
+        assert_eq!(
+            c3_value(&rig, "decisions/example.md", "unjudged_B")?,
+            "n",
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
 /// `settling_note_left_B` counts a failure session only when a round's notes file shows it was
 /// handed the settling note, and each thread of the record's waiting settling notes once.
 #[test]
@@ -568,9 +700,9 @@ fn handed(note: &serde_json::Value, session: &str) -> Result<serde_json::Value> 
     with(note, "session", json!(session))
 }
 
-/// A record no worker session that finished worked in run B is unjudged in B: its settling
-/// thread's only worker ended with a non-zero status, as a time limit, a refusal or a model
-/// error ends one.
+/// A record no worker session that finished worked in run B is unjudged in B, when no session
+/// acknowledged one of its settling notes: its settling thread's only worker ended with a non-zero
+/// status, as a time limit, a refusal or a model error ends one.
 #[test]
 fn thread_trial_marks_a_record_no_finished_worker_worked_unjudged() -> Result<()> {
     let rig = Rig::new()?;
@@ -579,6 +711,41 @@ fn thread_trial_marks_a_record_no_finished_worker_worked_unjudged() -> Result<()
     succeeded(&rig.run(false, false)?)?;
     for record in ["decisions/example.md", "decisions/other.md"] {
         assert_eq!(c3_value(&rig, record, "unjudged_B")?, "y", "{record}");
+    }
+    Ok(())
+}
+
+/// A settling note for the record that a session of run B acknowledged, applied or declined, is a
+/// judgment: the runner acknowledges a note only from a session that finished
+/// (`runner/lib/cross.sh`). So the record reads `n` though its settling thread's worker was cut
+/// off; the case above, with no acknowledgement, reads `y`. other.md settles on the same pointer,
+/// but the acknowledged note is not for it, so it still reads `y`.
+#[test]
+fn thread_trial_reads_a_record_whose_settling_note_was_acknowledged_as_judged() -> Result<()> {
+    for ack in ["applied", "declined"] {
+        let rig = Rig::new()?;
+        put_reviews(&rig)?;
+        std::fs::write(rig.root.join("worker-status-trial-B"), "1")?;
+        std::fs::write(
+            rig.root.join("thread-state-B"),
+            b_thread_state(&json!([]), &json!({})),
+        )?;
+        std::fs::write(
+            rig.root.join("notes-B"),
+            json!([handed(&settling_note(&json!(ack)), "trial-B.r1x")?]).to_string(),
+        )?;
+        std::fs::write(rig.root.join("cross-status-B"), "0")?;
+        succeeded(&rig.run(false, false)?)?;
+        assert_eq!(
+            c3_value(&rig, "decisions/example.md", "unjudged_B")?,
+            "n",
+            "{ack}"
+        );
+        assert_eq!(
+            c3_value(&rig, "decisions/other.md", "unjudged_B")?,
+            "y",
+            "{ack}"
+        );
     }
     Ok(())
 }

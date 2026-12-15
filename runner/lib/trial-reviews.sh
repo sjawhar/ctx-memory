@@ -137,25 +137,45 @@ review_round_rows() {
 # What judged each record in run B, as $scratch/c3-judging.json: the threads a worker session that
 # finished normally (result status 0, judge_session's `finished`) was given, the cross and gate
 # sessions (.r<R>x…, .r<R>g) that finished normally, the notes and failures of B's thread state as
-# B ended ($scratch/final-state-B), and each note of B's rounds' notes files with the session it
-# was last handed to.
+# B ended ($scratch/final-state-B), and each note and review gate item of B's per-round notes
+# files (<run>[.a<N>].r<R>.notes.json) with its acknowledgement, the session it was last handed to
+# and its round's order ([N, R], N 0 for the first task attempt). Also the reviews run B dropped,
+# as $scratch/reviews-dropped-B (reviews_dropped_b).
 run_b_judging() {
 	for judging_notes in "$scratch"/runner-data/agent-sessions/trial-B.*notes.json; do
-		if [ -f "$judging_notes" ]; then cat "$judging_notes"; fi
+		[ -f "$judging_notes" ] || continue
+		jq -c --arg file "${judging_notes##*/}" '
+			($file | capture("^trial-B([.]a(?<attempt>[0-9]+))?[.]r(?<round>[0-9]+)[.]notes[.]json$")) as $name
+			| map(. + {order: [($name.attempt // "0" | tonumber), ($name.round | tonumber)]})' "$judging_notes"
 	done | jq -cs 'add // []' >"$scratch/notes-handed-B"
 	run_results B | jq -c --slurpfile state "$scratch/final-state-B" --slurpfile handed "$scratch/notes-handed-B" '
 		{finished_threads: ([.[] | select(.kind != "cross" and .kind != "review" and .status == 0) | .threads[]?] | unique),
 		 finished_cross: [.[] | select(.status == 0) | .session | select(test("[.]r[0-9]+(x[^.]*|g)$"))],
 		 notes: $state[0].notes, failed: $state[0].failed, handed: $handed[0]}' >"$scratch/c3-judging.json"
+	reviews_dropped_b >"$scratch/reviews-dropped-B"
+}
+
+# The records whose review run B dropped, as a JSON list: named by one of B's review maps
+# (<run>.r<R>v<K>.review.json, which the runner writes for each review chunk before it builds the
+# chunk's inputs, whether a session then runs or not, and which stay on the scratch), no longer
+# listed in B's thread state as B ended, and with no B verdict other than none. The runner takes a
+# record off its waiting reviews only for a verdict or after its attempts, so this is a review it
+# gave up on: two sessions without a verdict, or two chunks whose inputs could not be built.
+reviews_dropped_b() {
+	for dropped_map in "$scratch"/runner-data/agent-sessions/trial-B*.r*v*.review.json; do
+		if [ -f "$dropped_map" ]; then cat "$dropped_map"; fi
+	done | jq -cs --slurpfile waiting "$scratch/reviews-waiting-B" --rawfile verdicts "$out/review-verdicts.tsv" '
+		[$verdicts | split("\n")[1:][] | split("\t") | select(.[0] == "B" and (.[5] // "none") != "none") | .[3]] as $judged
+		| [.[].records[]? | strings] | unique
+		| map(select(IN($waiting[0][]) or IN($judged[]) | not))'
 }
 
 # Record $1's review_waiting_B: y while B's thread state still listed a review of it when B ended;
-# abandoned when it listed none and every B review verdict for it is none, as when the runner
-# dropped the review after its attempts; else n.
+# abandoned when run B dropped its review (reviews_dropped_b); else n.
 record_review_waiting() {
 	if jq -e --arg record "$1" 'index($record) != null' "$scratch/reviews-waiting-B" >/dev/null; then
 		echo y
-	elif awk -F '\t' -v record="$1" '$1=="B" && $4==record {n++; if ($6!="none") judged=1} END {exit !(n && !judged)}' "$out/review-verdicts.tsv"; then
+	elif jq -e --arg record "$1" 'index($record) != null' "$scratch/reviews-dropped-B" >/dev/null; then
 		echo abandoned
 	else
 		echo n
@@ -164,15 +184,21 @@ record_review_waiting() {
 
 # Record $1's unjudged_B and settling_note_left_B, tab-separated, for its settling pointers $2 (a
 # JSON list), from run_b_judging's file. unjudged_B is y when a note for the record naming one of
-# its settling pointers still waited as B ended, or when no finished worker was given a settling
-# thread (the thread_key of a settling pointer or, for reach `cited`, a replayed thread of the
-# record). settling_note_left_B is, for each thread of those waiting notes, once, its failure
-# sessions that finished normally as cross or gate sessions and that a notes file shows were handed
-# one of them; summed; - for none.
+# its settling pointers still waited as B ended, or when the gate never judged a reviewer's change
+# to it: one of the record's review gate items (thread `review:<session>`, which only the cite gate
+# judges) in the latest round of B that had any ended with ack none in that round's notes file,
+# and no B review gave the record a verdict other than none in a later round
+# ($out/review-verdicts.tsv), as one does when the runner queues the review again; else n when a
+# session of B acknowledged a settling note of the record (applied or declined in a notes file:
+# the runner acknowledges a note only from a session that finished); else y when no finished
+# worker was given a settling thread (the thread_key of a settling pointer or, for reach `cited`,
+# a replayed thread of the record); else n. settling_note_left_B is, for each thread of those
+# waiting notes, once, its failure sessions that finished normally as cross or gate sessions and
+# that a notes file shows were handed one of them; summed; - for none.
 record_judging() {
 	jq -rn -L "$trial_lib" --arg record "$1" --argjson pointers "$2" --slurpfile judging "$scratch/c3-judging.json" \
 		--rawfile settling "$out/settling.tsv" --rawfile threads "$scratch/threads" \
-		--slurpfile record_threads "$scratch/record-threads.jsonl" '
+		--slurpfile record_threads "$scratch/record-threads.jsonl" --rawfile verdicts "$out/review-verdicts.tsv" '
 		include "contract";
 		$judging[0] as $b
 		| ($threads | split("\n") | map(select(length > 0))) as $trial
@@ -181,11 +207,20 @@ record_judging() {
 				($record_threads[] | select(.record == $record) | .answer.data.threads[]?.thread_key | select(IN($trial[])))
 			  elif .[4] != "-" then .[4] else empty end] | unique) as $settling_threads
 		| [$b.notes[] | select(.ack == null and .record == $record and (.pointer | IN($pointers[])))] as $waiting
+		| any($b.handed[]; .record == $record and (.pointer | IN($pointers[])) and (.ack | IN("applied", "declined"))) as $acknowledged
+		| [$b.handed[] | select((.thread | strings | startswith("review:")) and .record == $record)] as $gate_items
+		| ($gate_items | map(.order) | max) as $last_gate
+		| [$verdicts | split("\n")[1:][] | split("\t") | select(.[0] == "B" and .[3] == $record and (.[5] // "none") != "none")
+			| .[1] | capture("^trial-B([.]a(?<attempt>[0-9]+))?[.]r(?<round>[0-9]+)v") | [(.attempt // "0" | tonumber), (.round | tonumber)]] as $verdict_rounds
+		| (any($gate_items[]; .order == $last_gate and .ack == "none")
+			and (any($verdict_rounds[]; . > $last_gate) | not)) as $gate_lost
 		| ([$waiting | group_by(.thread)[] | . as $thread_notes
 			| ([$b.handed[] | . as $row | select(any($thread_notes[]; note_identity == ($row | note_identity)))
 				| .session | strings] | unique) as $holders
 			| ($b.failed[$thread_notes[0].thread // ""] | objects | .sessions // [])[]
 			| select(IN($b.finished_cross[]) and IN($holders[]))] | length) as $left
-		| [(if ($waiting | length) > 0 or (any($settling_threads[]; IN($b.finished_threads[])) | not) then "y" else "n" end),
+		| [(if ($waiting | length) > 0 or $gate_lost then "y"
+		    elif $acknowledged then "n"
+		    elif any($settling_threads[]; IN($b.finished_threads[])) then "n" else "y" end),
 		   (if $left > 0 then $left else "-" end)] | @tsv'
 }
