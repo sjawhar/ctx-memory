@@ -151,26 +151,35 @@ the last paragraph of that step instead."
 		gate_left=$(((RUN_MINUTES*60-($(date +%s)-run_started))/60))
 		[ "$gate_left" -ge "$gate_minutes" ] || gate_minutes="$gate_left"
 	fi
-	gate_changes='[]'
-	gate_result='{}'
-	if [ "$gate_minutes" -gt 0 ]; then
-		start_session "$gate_dir" "$gate_minutes" "$prompt" || return 1
-		note_sessions_add "$gate_failed" "${gate_dir##*/}"
-		cross_uncounted="$(printf '%s\n' "$cross_uncounted" "$gate_failed" | jq -cs -L "$runner_lib" '
-			include "contract"; .[1] as $offered | [.[0][] | . as $note
-				| select(any($offered[]; note_identity==($note|note_identity))|not)]')" || return 1
-		wait_sessions || return 1
-		gate_verdict="$(judge_session "$gate_dir" "$(cross_complete_line)")"
-		gate_status="$(printf '%s' "$gate_verdict" | jq '.status')"
-		last_stop="$(printf '%s' "$gate_verdict" | jq -r '.stop')"
-		report_refused_session "$gate_dir" "$gate_status"
-		write_session_result "$gate_dir" cross "$gate_status" \
-			"$(thread_session_fields "$gate_dir.threads.json" '{"done":[],"notes":[]}')" || return 1
-		check_session_marker "after the cite gate"
-		[ -z "$marker_moved" ] && [ -z "${run_terminated-}" ] || return 1
-		gate_changes="$(record_changes "$gate_dir.events.json")"
-		[ "$gate_status" -ne 0 ] || gate_result="$(cross_result "$gate_dir")"
+	gate_count="$(printf '%s' "$gate_failed" | jq length)"
+	# A gate that does not start for lack of time, or stops before it finishes, judged none of its
+	# notes: each stays unacknowledged, keeps its window for a later round or run, and, as one in
+	# cross_uncounted, counts no failure.
+	if [ "$gate_minutes" -le 0 ]; then
+		echo "run-cycle: round $round: cite gate did not start: no time left; $gate_count note(s) stay unacknowledged" >&2
+		return 0
 	fi
+	start_session "$gate_dir" "$gate_minutes" "$prompt" || return 1
+	note_sessions_add "$gate_failed" "${gate_dir##*/}"
+	cross_uncounted="$(printf '%s\n' "$cross_uncounted" "$gate_failed" | jq -cs -L "$runner_lib" '
+		include "contract"; .[1] as $offered | [.[0][] | . as $note
+			| select(any($offered[]; note_identity==($note|note_identity))|not)]')" || return 1
+	wait_sessions || return 1
+	gate_verdict="$(judge_session "$gate_dir" "$(cross_complete_line)")"
+	gate_status="$(printf '%s' "$gate_verdict" | jq '.status')"
+	last_stop="$(printf '%s' "$gate_verdict" | jq -r '.stop')"
+	report_refused_session "$gate_dir" "$gate_status"
+	write_session_result "$gate_dir" cross "$gate_status" \
+		"$(thread_session_fields "$gate_dir.threads.json" '{"done":[],"notes":[]}')" || return 1
+	check_session_marker "after the cite gate"
+	[ -z "$marker_moved" ] && [ -z "${run_terminated-}" ] || return 1
+	if [ "$gate_status" -ne 0 ]; then
+		cross_uncounted="$(printf '%s\n' "$cross_uncounted" "$gate_failed" | jq -cs '.[0]+.[1]')" || return 1
+		echo "run-cycle: round $round: cite gate did not finish: $last_stop; $gate_count note(s) stay unacknowledged" >&2
+		return 0
+	fi
+	gate_changes="$(record_changes "$gate_dir.events.json")"
+	gate_result="$(cross_result "$gate_dir")"
 	while IFS= read -r gate_note; do
 		[ -n "$gate_note" ] || continue
 		gate_path="$(printf '%s' "$gate_note" | jq -r '.record')"

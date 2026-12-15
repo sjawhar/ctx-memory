@@ -6,7 +6,9 @@ use std::process::Command;
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::thread_fixtures::{answer, field, refusal_lines, stage_round, thread, Harness};
+use crate::thread_fixtures::{
+    answer, field, refusal_lines, stage_round, stop_workers_at_the_time_limit, thread, Harness,
+};
 
 fn action(h: &Harness, done: &[&str]) -> Result<String> {
     h.put("done", &json!(done))?;
@@ -195,20 +197,6 @@ fn a_session_the_runner_stopped_counts_no_failure() -> Result<()> {
         )?,
         &json!(1)
     );
-    Ok(())
-}
-
-/// Makes each worker session whose directory name matches shell pattern `pattern` end as omp ends
-/// one its time limit stopped while a tool ran: exit 0, with a last message that still asks for a
-/// tool.
-fn stop_workers_at_the_time_limit(h: &Harness, pattern: &str) -> Result<()> {
-    std::fs::write(
-        h.root.join("after-session"),
-        format!(
-            "case \"$1\" in {pattern}) ;; *) exit 0 ;; esac\n\
-             printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}}}}' >> \"$1.events.json\"\n"
-        ),
-    )?;
     Ok(())
 }
 

@@ -1,4 +1,6 @@
-use super::thread_fixtures::{answer, refusal_lines, thread, Harness};
+use super::thread_fixtures::{
+    answer, refusal_lines, stop_workers_at_the_time_limit, thread, Harness,
+};
 use crate::fixtures::runner_lib;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -1324,6 +1326,51 @@ fn a_non_open_status_is_outside_the_gate() -> Result<()> {
     Ok(())
 }
 
+/// Window w1's ledger lines for the thread's new pointer; none when the ledger has none.
+fn new_pointer_lines(h: &Harness) -> Result<Vec<Value>> {
+    let lines = json_output(
+        h,
+        "if [ -e \"$ledger_dir/w1.jsonl\" ]; then jq -sc . \"$ledger_dir/w1.jsonl\"; else echo '[]'; fi",
+    )?;
+    Ok(lines
+        .as_array()
+        .context("ledger lines")?
+        .iter()
+        .filter(|line| line.get("pointer") == Some(&json!(NEW)))
+        .cloned()
+        .collect())
+}
+
+/// A cite gate that did not judge its notes left each of `records`' notes waiting: in the thread
+/// state with no acknowledgement and logged `unacknowledged`, with no ledger line for the new
+/// pointer, the marker where it was and no failure counted, and `cause` names why. No note was
+/// declined.
+fn assert_gate_notes_wait(
+    h: &Harness,
+    out: &std::process::Output,
+    records: &[&str],
+    cause: &str,
+) -> Result<()> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "the round failed: {stderr}");
+    let waiting: Vec<String> = saved_notes(h)?
+        .iter()
+        .filter(|n| n.get("ack").is_none())
+        .filter_map(|n| n.get("record").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert_eq!(waiting, records, "{stderr}");
+    assert_eq!(new_pointer_lines(h)?, [] as [Value; 0], "{stderr}");
+    for record in records {
+        let line = format!("note {KEY} {record} {PROOF} for {NEW}: unacknowledged");
+        assert!(stderr.contains(&line), "no `{line}` in {stderr}");
+    }
+    assert!(!h.calls().contains("marker advance w1"), "{stderr}");
+    assert_eq!(state_count(h)?, None, "{stderr}");
+    assert!(!stderr.contains("cite gate refused"), "{stderr}");
+    assert!(stderr.contains(cause), "{stderr}");
+    Ok(())
+}
+
 #[test]
 fn a_refused_cite_gate_session_names_itself() -> Result<()> {
     let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
@@ -1336,10 +1383,12 @@ fn a_refused_cite_gate_session_names_itself() -> Result<()> {
         refusal_lines(&out),
         ["run-cycle: the session was stopped by a model refusal: trial-test.r1g"]
     );
-    assert!(String::from_utf8_lossy(&out.stderr)
-        .contains("cite gate refused decisions/x.md echo:C0EXAMPLE09/proof"));
-    assert!(h.calls().contains("marker advance w1"));
-    Ok(())
+    assert_gate_notes_wait(
+        &h,
+        &out,
+        &["decisions/x.md"],
+        "run-cycle: round 1: cite gate did not finish: model; 1 note(s) stay unacknowledged",
+    )
 }
 
 #[test]
@@ -1357,8 +1406,11 @@ fn a_second_refusal_keeps_the_decline_logs_it_and_moves_the_marker() -> Result<(
     Ok(())
 }
 
+/// The run has no minute left for the cite gate when the cross step ends, so no gate session
+/// starts: each note it was to judge stays unacknowledged and keeps its window, and its thread
+/// counts no failure.
 #[test]
-fn a_cite_gate_with_no_time_refuses_each_note_and_passes_the_window() -> Result<()> {
+fn a_cite_gate_with_no_time_left_leaves_its_notes_unacknowledged() -> Result<()> {
     let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
     std::fs::write(
         h.root.join("after-session"),
@@ -1382,25 +1434,49 @@ fn a_cite_gate_with_no_time_refuses_each_note_and_passes_the_window() -> Result<
         ]),
     )?;
     let out = h.run("echo 1000 > \"$TEST_ROOT/clock\"; run_started=0; run_thread_round 1")?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     assert!(!h.calls().contains("start trial-test.r1g"));
+    assert_gate_notes_wait(
+        &h,
+        &out,
+        &["decisions/x.md", "decisions/y.md"],
+        "run-cycle: round 1: cite gate did not start: no time left; 2 note(s) stay unacknowledged",
+    )
+}
+
+/// The gate session starts and its time limit stops it: as with no time left, its note stays
+/// unacknowledged and keeps its window, and its thread counts no failure.
+#[test]
+fn a_cut_off_cite_gate_leaves_its_notes_unacknowledged() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    stop_workers_at_the_time_limit(&h, "*.r1g")?;
+    let out = gate_run(&h, refused(), cross(vec![], vec![], &[]))?;
+    assert!(h.calls().contains("start trial-test.r1g"));
+    assert_gate_notes_wait(
+        &h,
+        &out,
+        &["decisions/x.md"],
+        "run-cycle: round 1: cite gate did not finish: time-limit; 1 note(s) stay unacknowledged",
+    )
+}
+
+/// Control for the two tests above: a gate that finished normally and gave the note no reason
+/// declines it `unsupported`, so its window passes.
+#[test]
+fn a_cite_gate_that_finished_without_a_reason_declines_unsupported() -> Result<()> {
+    let h = gate_fixture("open", &["echo:C0EXAMPLE09/old"], &gate_times())?;
+    let out = gate_run(&h, refused(), cross(vec![], vec![], &[]))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
-    for path in ["decisions/x.md", "decisions/y.md"] {
-        assert!(
-            stderr.contains(&format!("cite gate refused {path} {PROOF}")),
-            "{stderr}"
-        );
-    }
-    assert!(h.calls().contains("marker advance w1"));
-    assert_eq!(
-        ledger(&h, "w1")?.pointer("/0/reason"),
-        Some(&json!("handoff-declined:unsupported"))
+    assert!(h.calls().contains("start trial-test.r1g"), "{stderr}");
+    let reasons: Vec<Value> = new_pointer_lines(&h)?
+        .iter()
+        .filter_map(|line| line.get("reason").cloned())
+        .collect();
+    assert_eq!(reasons, [json!("handoff-declined:unsupported")], "{stderr}");
+    assert!(h.calls().contains("marker advance w1"), "{stderr}");
+    assert!(
+        stderr.contains("cite gate refused decisions/x.md echo:C0EXAMPLE09/proof"),
+        "{stderr}"
     );
-    assert_eq!(saved_notes(&h)?, [] as [Value; 0]);
     Ok(())
 }
 
