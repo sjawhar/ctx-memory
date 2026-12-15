@@ -511,7 +511,8 @@ fn thread_trial_marks_a_record_whose_cite_gate_did_not_finish_unjudged() -> Resu
 /// record's last such item (it did not start, did not finish, or the cross step stopped first),
 /// that round's notes file lists it with ack `none`, and the record is unjudged in B though its
 /// worker finished, unless a review of a later round of B judged the record again, as one does
-/// when the runner queues the review again. When the gate judged the item, the record reads `n`.
+/// when the runner queues the review again. Rounds are ordered by task attempt, then round. When
+/// the gate judged the item, the record reads `n`.
 #[test]
 fn thread_trial_marks_a_record_whose_review_gate_item_was_never_judged_unjudged() -> Result<()> {
     let item = |review: &str, ack: &str, session: &str| {
@@ -519,26 +520,26 @@ fn thread_trial_marks_a_record_whose_review_gate_item_was_never_judged_unjudged(
             "pointer": "echo:C0EXAMPLE01/reply", "change": "settle", "ack": ack,
             "session": session}])
     };
-    let changed = json!({"record": "decisions/other.md", "verdict": "changed",
-        "reason": "settled", "evidence": ["echo:C0EXAMPLE01/reply"]});
-    let confirmed = json!({"record": "decisions/other.md", "verdict": "confirmed",
-        "reason": "current", "evidence": ["echo:C0EXAMPLE01/reply"]});
+    let changed = json!([{"record": "decisions/other.md", "verdict": "changed",
+        "reason": "settled", "evidence": ["echo:C0EXAMPLE01/reply"]}]);
+    let confirmed = json!([{"record": "decisions/other.md", "verdict": "confirmed",
+        "reason": "current", "evidence": ["echo:C0EXAMPLE01/reply"]}]);
+    // Each case: its round notes files, its review sessions beside the rig's trial-B.r1v1 (which
+    // changed other.md), other.md's B verdicts, and other.md's unjudged_B.
     let cases = [
         // The gate did not start, and no later round reviewed the record.
         (
             "not judged",
-            item("trial-B.r1v1", "none", "trial-B.r1v1"),
-            None,
-            None,
+            vec![("trial-B.r1", item("trial-B.r1v1", "none", "trial-B.r1v1"))],
+            vec![],
             "changed:settled;none:-",
             "y",
         ),
         // The gate judged the item.
         (
             "judged",
-            item("trial-B.r1v1", "applied", "trial-B.r1g"),
-            None,
-            None,
+            vec![("trial-B.r1", item("trial-B.r1v1", "applied", "trial-B.r1g"))],
+            vec![],
             "changed:settled;none:-",
             "n",
         ),
@@ -546,23 +547,39 @@ fn thread_trial_marks_a_record_whose_review_gate_item_was_never_judged_unjudged(
         // the change.
         (
             "judged in round 2",
-            item("trial-B.r1v1", "none", "trial-B.r1v1"),
-            Some(json!([changed])),
-            Some(item("trial-B.r2v1", "applied", "trial-B.r2g")),
+            vec![
+                ("trial-B.r1", item("trial-B.r1v1", "none", "trial-B.r1v1")),
+                ("trial-B.r2", item("trial-B.r2v1", "applied", "trial-B.r2g")),
+            ],
+            vec![("trial-B.r2v1", changed.clone())],
             "changed:settled;none:-;changed:settled",
             "n",
         ),
         // Round 1's item ended `none`; round 2 reviewed the record again and confirmed it.
         (
             "confirmed in round 2",
-            item("trial-B.r1v1", "none", "trial-B.r1v1"),
-            Some(json!([confirmed])),
-            None,
+            vec![("trial-B.r1", item("trial-B.r1v1", "none", "trial-B.r1v1"))],
+            vec![("trial-B.r2v1", confirmed.clone())],
             "changed:settled;none:-;confirmed:current",
             "n",
         ),
+        // The last item ended `none` in task attempt 1's round 2; attempt 2's round 1 reviewed
+        // the record again and confirmed it: a later round, though its round number is lower.
+        (
+            "confirmed in a later attempt",
+            vec![(
+                "trial-B.a1.r2",
+                item("trial-B.a1.r2v1", "none", "trial-B.a1.r2v1"),
+            )],
+            vec![
+                ("trial-B.a1.r2v1", changed.clone()),
+                ("trial-B.a2.r1v1", confirmed.clone()),
+            ],
+            "changed:settled;confirmed:current;changed:settled;none:-",
+            "n",
+        ),
     ];
-    for (case, notes, review_r2, notes_r2, verdicts, unjudged) in cases {
+    for (case, notes_files, reviews, verdicts, unjudged) in cases {
         let rig = Rig::new()?;
         put_reviews(&rig)?;
         std::fs::write(rig.root.join("review-session"), "")?;
@@ -570,15 +587,20 @@ fn thread_trial_marks_a_record_whose_review_gate_item_was_never_judged_unjudged(
             rig.root.join("thread-state-B"),
             b_thread_state(&json!([]), &json!({})),
         )?;
-        std::fs::write(rig.root.join("notes-B"), notes.to_string())?;
+        for (round, notes) in notes_files {
+            std::fs::write(
+                rig.root.join(format!("notes-at-{round}")),
+                notes.to_string(),
+            )?;
+        }
+        for (session, review) in reviews {
+            std::fs::write(
+                rig.root.join(format!("review-at-{session}")),
+                review.to_string(),
+            )?;
+        }
         if case == "judged" {
             std::fs::write(rig.root.join("gate-status-B"), "0")?;
-        }
-        if let Some(review) = review_r2 {
-            std::fs::write(rig.root.join("review-B-r2"), review.to_string())?;
-        }
-        if let Some(notes) = notes_r2 {
-            std::fs::write(rig.root.join("notes-B-r2"), notes.to_string())?;
         }
         succeeded(&rig.run(false, false)?)?;
         assert_eq!(
