@@ -73,33 +73,34 @@ impl Lags {
         window_end: DateTime<Utc>,
     ) -> Option<Lag> {
         if !streams.is_empty() {
-            let kept = self.sources.remove(source).unwrap_or_default();
-            let noted = streams
-                .iter()
-                .map(|(stream, result)| {
-                    let last = kept.get(stream).copied();
+            if !self.sources.contains_key(source) {
+                self.sources.insert(source.to_owned(), BTreeMap::new());
+            }
+            if let Some(kept) = self.sources.get_mut(source) {
+                kept.retain(|stream, _| streams.contains_key(stream));
+                for (stream, result) in streams {
                     let read_to_its_end = result.status == StreamStatus::Ok && !result.stopped;
-                    let through = match last {
-                        Some(last) if read_to_its_end => last.max(window_end),
-                        Some(last) => last,
-                        None => window_end,
-                    };
-                    (stream.clone(), through)
-                })
-                .collect();
-            self.sources.insert(source.to_owned(), noted);
-        }
-        let mut largest: Option<Lag> = None;
-        for (stream, through) in self.sources.get(source)? {
-            let seconds = (window_end - *through).num_seconds().max(0);
-            if largest.as_ref().is_none_or(|lag| seconds > lag.seconds) {
-                largest = Some(Lag {
-                    stream: stream.clone(),
-                    seconds,
-                });
+                    match kept.get_mut(stream) {
+                        Some(through) if read_to_its_end => *through = (*through).max(window_end),
+                        Some(_) => {}
+                        None => {
+                            kept.insert(stream.clone(), window_end);
+                        }
+                    }
+                }
             }
         }
-        largest
+        let mut largest: Option<(&String, i64)> = None;
+        for (stream, through) in self.sources.get(source)? {
+            let seconds = (window_end - *through).num_seconds().max(0);
+            if largest.is_none_or(|(_, most)| seconds > most) {
+                largest = Some((stream, seconds));
+            }
+        }
+        largest.map(|(stream, seconds)| Lag {
+            stream: stream.clone(),
+            seconds,
+        })
     }
 }
 

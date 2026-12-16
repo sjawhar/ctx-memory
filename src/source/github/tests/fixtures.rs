@@ -20,7 +20,9 @@ pub(super) use super::super::super::{
     FetchRequest, Session, SourceOutcome, SourceRef, StreamStatus,
 };
 use super::super::collect::Governor;
-pub(super) use super::super::cursor_state::{Position, Reading, OLD_ETAGS_FILE, STATE_FILE};
+pub(super) use super::super::cursor_state::{
+    Position, Reading, IDS_FILE, OLD_ETAGS_FILE, STATE_FILE,
+};
 pub(super) use super::super::events::Event;
 pub(super) use super::super::records::{
     commits_url, compare_url, head_url, issue_comments_since_url, issue_comments_url, issues_url,

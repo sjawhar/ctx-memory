@@ -451,6 +451,82 @@ fn a_repository_of_a_refused_installation_stays_behind_until_its_listing_returns
     Ok(())
 }
 
+/// A repository the deployment excludes by id is never declared, even while its installation's
+/// listing is refused and an old cursor still names it: its name reaches no stream, warning or
+/// record of the run, so neither the window's manifest nor the fetch's lag line holds it. Nor is
+/// a stream whose id no earlier listing recorded. The repository `excluded` was read before the
+/// deployment excluded it; `unknown` is a cursor no listing ever named.
+#[test]
+fn a_refused_installation_never_declares_a_repository_the_deployment_excludes() -> Result<()> {
+    let first = Repo {
+        id: 1,
+        ..repo("example-org", "first")
+    };
+    let kept = Repo {
+        id: 2,
+        ..repo("example-org", "kept")
+    };
+    let excluded = Repo {
+        id: 3,
+        ..repo("example-org", "excluded-secret")
+    };
+    let repos = BTreeMap::from([
+        (1, vec![first.clone()]),
+        (2, vec![kept.clone(), excluded.clone()]),
+    ]);
+    let listed = FakeGithub {
+        repos: repos.clone(),
+        ..FakeGithub::default()
+    };
+    let throttled = FakeGithub {
+        repos,
+        throttled: BTreeSet::from([2]),
+        ..FakeGithub::default()
+    };
+    for fake in [&listed, &throttled] {
+        for subject in [&first, &kept, &excluded] {
+            quiet(fake, subject);
+        }
+    }
+    let cursors = [&first, &kept, &excluded]
+        .into_iter()
+        .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+        .collect();
+    let read_request = request(cursors)?;
+    let read = run(&listed, &read_request, &config(vec![1, 2], 600, 2000))?;
+    let mut refused_request = next_request(&read_request, &read)?;
+    refused_request
+        .cursors
+        .insert("github:example-org/unknown".to_owned(), CURSOR.to_owned());
+    let mut excluding = config(vec![1, 2], 600, 2000);
+    excluding.exclude_repository_ids = vec![3];
+    let refused = run(&throttled, &refused_request, &excluding)?;
+
+    assert_eq!(
+        refused
+            .streams
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["github:example-org/first", "github:example-org/kept"]
+    );
+    assert!(stopped_of(&refused, &stream_id(&kept))?);
+    let written = serde_json::to_string(&refused)?;
+    assert!(!written.contains("excluded-secret"), "{written}");
+    let mut lags = crate::lag::Lags::default();
+    lags.note("github", &read.streams, read_request.window_end);
+    let behind = lags.note("github", &refused.streams, refused_request.window_end);
+    assert_eq!(
+        behind.map(|lag| lag.stream),
+        Some(stream_id(&kept)),
+        "the lag line names the held repository, not the excluded one"
+    );
+    let ids = std::fs::read_to_string(refused_request.state_dir.join(IDS_FILE))?;
+    assert!(ids.contains("example-org/kept"), "{ids}");
+    assert!(!ids.contains("excluded-secret"), "{ids}");
+    Ok(())
+}
+
 #[test]
 fn a_run_starts_at_the_repository_the_last_run_held() -> Result<()> {
     // Every repository changes between the runs, so the pre-pass saves no request: only

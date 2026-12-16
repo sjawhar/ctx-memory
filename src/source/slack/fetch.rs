@@ -430,7 +430,6 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     names.sent(&record);
                     sink(Message::Record(Box::new(record)))?;
                 }
-                // A slice that ends before the window end stopped short of it.
                 ends.push(successful_channel_end(
                     channel,
                     end,

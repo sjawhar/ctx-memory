@@ -832,7 +832,6 @@ impl<'a> Session<'a> {
                 status,
                 cursor,
                 error,
-                // A failed stream did not read to its end whatever it says.
                 stopped: stopped && status == StreamStatus::Ok,
             },
         );

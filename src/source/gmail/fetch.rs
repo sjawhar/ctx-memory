@@ -9,9 +9,9 @@ use serde_json::Value;
 use crate::api::client;
 use crate::api::google::{self, Google};
 use crate::source::{
-    latest_believable, slice_cursor, slice_end, token_cursor, window_start, FetchRequest, Message,
-    Op, ResolveRequest, SliceCursor, StreamStatus, TokenCursor, CLOCK_SKEW_MARGIN, MAX_SLICE_DAYS,
-    PROTOCOL_VERSION,
+    emit_stream_with_stop, latest_believable, slice_cursor, slice_end, token_cursor, window_start,
+    FetchRequest, Message, Op, ResolveRequest, SliceCursor, TokenCursor, CLOCK_SKEW_MARGIN,
+    MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, ContentNet, Hit};
@@ -302,27 +302,9 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
             message: warning,
         })?;
     }
-    match result {
-        Ok((records, cursor, stopped)) => {
-            for record in records {
-                sink(Message::Record(Box::new(record)))?;
-            }
-            sink(Message::StreamEnd {
-                stream: STREAM.to_owned(),
-                status: StreamStatus::Ok,
-                cursor: Some(cursor),
-                error: None,
-                stopped,
-            })
-        }
-        Err(error) => sink(Message::StreamEnd {
-            stream: STREAM.to_owned(),
-            status: StreamStatus::Error,
-            cursor: None,
-            error: Some(format!("{error:#}")),
-            stopped: false,
-        }),
-    }
+    let stopped = result.as_ref().is_ok_and(|(_, _, stopped)| *stopped);
+    let collected = result.map(|(records, cursor, _)| (Vec::new(), records, cursor));
+    emit_stream_with_stop(STREAM, collected, stopped, sink)
 }
 
 /// Collects the messages of one fetch: by history when the cursor names a history ID, else by

@@ -19,8 +19,11 @@ pub(super) const STATE_FILE: &str = "state.json";
 /// the page, and every fetch mints its own installation token, so no stored `ETag` was ever
 /// answered `304` on a later run. The file is deleted on sight.
 pub(super) const OLD_ETAGS_FILE: &str = "etags.json";
+/// Where a run keeps each repository stream's id ([`State::ids`]). It is a file of its own, so
+/// [`STATE_FILE`] keeps the form earlier builds read and write.
+pub(super) const IDS_FILE: &str = "repository-ids.json";
 
-/// What one run leaves the next, in [`STATE_FILE`].
+/// What one run leaves the next, in [`STATE_FILE`] and [`IDS_FILE`].
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct State {
     /// The stream the last run stopped at, which the next run reads first.
@@ -33,6 +36,11 @@ pub(super) struct State {
     /// stopped, or failed is read through REST, so nothing it listed waits on a later change.
     #[serde(default)]
     pub(super) settled: BTreeMap<String, String>,
+    /// Each repository stream's GitHub id, as the last listing that named it gave it, kept in
+    /// [`IDS_FILE`]. While a listing is refused, a run tells by it which of the streams its
+    /// cursors name the deployment excludes by id ([`super::unreached_streams`]).
+    #[serde(skip)]
+    pub(super) ids: BTreeMap<String, u64>,
 }
 
 impl State {
@@ -52,7 +60,7 @@ impl State {
             )),
         }
         let path = dir.join(STATE_FILE);
-        let state = match fs::read(&path) {
+        let mut state: Self = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 warnings.push(format!(
                     "{} is not what this build reads ({error}); every repository is read through its REST listings this run",
@@ -64,6 +72,18 @@ impl State {
             Err(error) => {
                 return Err(error).with_context(|| format!("reading {}", path.display()))
             }
+        };
+        let ids = dir.join(IDS_FILE);
+        state.ids = match fs::read(&ids) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                warnings.push(format!(
+                    "{} is not what this build reads ({error}); while a listing is refused, no repository it leaves unlisted is declared this run",
+                    ids.display()
+                ));
+                BTreeMap::new()
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", ids.display())),
         };
         Ok((state, warnings))
     }
@@ -82,12 +102,15 @@ impl State {
     pub(super) fn retain(&mut self, streams: &[String]) {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();
         self.settled.retain(|stream, _| planned.contains(&**stream));
+        self.ids.retain(|stream, _| planned.contains(&**stream));
     }
 
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join(STATE_FILE);
         let bytes = serde_json::to_vec_pretty(self).context("serializing the GitHub state")?;
-        write_replace(&path, &bytes)
+        write_replace(&path, &bytes)?;
+        let ids = serde_json::to_vec_pretty(&self.ids).context("serializing the repository ids")?;
+        write_replace(&dir.join(IDS_FILE), &ids)
     }
 }
 

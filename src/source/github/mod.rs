@@ -336,7 +336,7 @@ fn excluded(config: &GithubConfig) -> Result<Excluded> {
 
 fn emit_fetch_hello(
     request: &FetchRequest,
-    streams: &[String],
+    streams: Vec<String>,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     sink(Message::Hello {
@@ -344,7 +344,7 @@ fn emit_fetch_hello(
         scheme: request.source.scheme.clone(),
         ops: vec![Op::Fetch],
         verbatim: true,
-        streams: streams.to_vec(),
+        streams,
     })
 }
 
@@ -587,11 +587,14 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         governor,
     )?;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
-    let unreached = unreached_streams(request, any_throttled, &streams, &withheld);
+    let loaded = State::load(&request.state_dir);
+    let known = loaded.as_ref().ok().map(|(state, _)| &state.ids);
+    let unreached = unreached_streams(request, any_throttled, &streams, known, &excluded.ids);
     hello_declaring(request, &streams, &unreached, out.sink)?;
     warn(out.sink, listing_warnings)?;
 
-    let (mut state, warnings) = State::load(&request.state_dir)?;
+    let (mut state, warnings) = loaded?;
+    note_ids(&mut state, &repos, &excluded.ids);
     warn(out.sink, warnings)?;
     let rule = config.rule()?;
     let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
@@ -683,6 +686,15 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     )
 }
 
+/// Notes in the state the id of each repository the listings named, and forgets each id the
+/// deployment excludes, so the state never names a repository it excludes.
+fn note_ids(state: &mut State, repos: &[(u64, Repo)], excluded: &BTreeSet<u64>) {
+    state
+        .ids
+        .extend(repos.iter().map(|(_, repo)| (stream_id(repo), repo.id)));
+    state.ids.retain(|_, id| !excluded.contains(id));
+}
+
 /// The fetch's hello: the streams of the repositories the listings reached, then those of
 /// `unreached` ([`unreached_streams`]).
 fn hello_declaring(
@@ -696,30 +708,36 @@ fn hello_declaring(
         .chain(unreached.iter().map(|(stream, _)| stream))
         .cloned()
         .collect();
-    emit_fetch_hello(request, &declared, sink)
+    emit_fetch_hello(request, declared, sink)
 }
 
 /// The streams this run's cursors name that no listing reached while GitHub refused an
 /// installation's listing or gave no answer on a public repository (`any_throttled`), with
-/// their cursors, leaving out those the deployment withholds. Any of them can be a repository
-/// the run could not list: each is declared and ends with its cursor unchanged and `stopped`,
-/// as one the run could not read, so the fetch keeps counting its lag rather than forget it.
-/// Once every listing answers, a stream no listing names is one the app no longer reads, and
-/// none is declared.
+/// their cursors. Any of them can be a repository the run could not list: each is declared and
+/// ends with its cursor unchanged and `stopped`, as one the run could not read, so the fetch
+/// keeps counting its lag rather than forget it. Only a stream whose id an earlier listing
+/// recorded in the state (`known`) is declared, and only when the deployment does not exclude
+/// that id (`excluded`): a repository excluded by id is never named, and one whose id no
+/// listing recorded cannot be told from one, so it waits for its listing. The state is read
+/// before the hello that declares these streams; one that cannot be read declares none, and
+/// fails the run after the hello, as before. Once every listing answers, a stream no listing
+/// names is one the app no longer reads, and none is declared.
 fn unreached_streams(
     request: &FetchRequest,
     any_throttled: bool,
     streams: &[String],
-    withheld: &BTreeSet<String>,
+    known: Option<&BTreeMap<String, u64>>,
+    excluded: &BTreeSet<u64>,
 ) -> Vec<(String, String)> {
-    if !any_throttled {
+    let Some(known) = known.filter(|_| any_throttled) else {
         return Vec::new();
-    }
+    };
     let listed: BTreeSet<&String> = streams.iter().collect();
     request
         .cursors
         .iter()
-        .filter(|(stream, _)| !listed.contains(stream) && !withheld.contains(*stream))
+        .filter(|(stream, _)| !listed.contains(stream))
+        .filter(|(stream, _)| known.get(*stream).is_some_and(|id| !excluded.contains(id)))
         .map(|(stream, cursor)| (stream.clone(), cursor.clone()))
         .collect()
 }
