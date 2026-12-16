@@ -150,6 +150,42 @@ fn the_scorer_passes_a_matching_end_state_and_fails_one_field_off() -> Result<()
     Ok(())
 }
 
+/// A fail reason holds the end state's own value, which the model wrote and which can quote an
+/// outside message: the scorer prints it on one line, so a line break in it cannot split the
+/// eval's line, and a summary line inside it cannot pass for one of the eval's own.
+#[test]
+fn a_value_with_a_line_break_cannot_fake_a_summary_line() -> Result<()> {
+    let faked =
+        "eval: 9 cases, k=3: pass^k 1.000 (95% interval 0.664–1.000), per-run pass rate 1.000";
+    let output = score(
+        "eval-score-line-break",
+        "questions/q.md\tstatus\tanswered\n",
+        &[record(
+            "questions/q.md",
+            true,
+            &json!({"status": format!("open\n{faked}")}),
+            &[],
+        )],
+        0,
+    )?;
+    let printed = String::from_utf8(output.stdout)?;
+    assert_eq!(
+        printed,
+        format!("fail\tquestions/q.md status: want answered, got open {faked}; 0 of 1 expectations met\n")
+    );
+    assert_eq!(printed.lines().count(), 1, "{printed}");
+    // A reader finds the cases line by its prefix, and the record's own text must not add one.
+    assert_eq!(
+        printed
+            .lines()
+            .filter(|line| line.starts_with("eval: 9 cases, "))
+            .count(),
+        0,
+        "{printed}"
+    );
+    Ok(())
+}
+
 #[test]
 fn each_field_kind_holds_or_says_what_the_end_state_holds() -> Result<()> {
     let end = [
@@ -3086,7 +3122,8 @@ fn stand_in_answer(
 
 /// A rig whose cases are copies of the probe case, the probe case itself left out: each
 /// `(id, expect.txt, text, unit)` with `text` added at the end of the case's record and, when
-/// given, the unit in its labels.json; a case given none is a unit of its own.
+/// given, the unit in its labels.json. Each copy reads the probe case's thread, so `run` joins
+/// them all into one unit; a case given another thread, and naming no unit, is a unit of its own.
 fn judge_rig(label: &str, cases: &[(&str, &str, &str, Option<&str>)]) -> Result<Rig> {
     let rig = Rig::new(label)?;
     for (id, expect, added, unit) in cases {
@@ -3225,7 +3262,8 @@ fn lines_from<'a>(printed: &'a str, first: &str) -> Vec<&'a str> {
 /// judge reads the record as asserting it (on a `!` line, as not asserting it); a line whose
 /// lexical part fails, and a record the end state lacks, take no call; a glob judges the changed
 /// record it names; a judgement made once is not made again; and the summary ends with the cost,
-/// the per-run rate, the judge's two lines, the units line and C-eval's line. The key reaches curl
+/// the per-run rate, the judge's two lines, the units line and C-eval's line. The cases read one
+/// thread, so they are one unit, which one failing case fails. The key reaches curl
 /// on its standard input, never its arguments.
 #[test]
 fn the_judge_decides_claims_and_a_unit_passes_only_whole() -> Result<()> {
@@ -3309,7 +3347,7 @@ fn the_judge_decides_claims_and_a_unit_passes_only_whole() -> Result<()> {
             "eval: per-run pass rate 0.444 (95% interval 0.137–0.788), 4 of 9 runs",
             judge_lines[0].as_str(),
             judge_lines[1].as_str(),
-            "eval: 8 units, k=1: pass^k 0.375 (95% interval 0.085–0.755)",
+            "eval: 1 units, k=1: pass^k 0.000 (95% interval 0.000–0.975)",
             "eval: 9 cases, k=1: pass^k 0.444 (95% interval 0.137–0.788), per-run pass rate 0.444",
         ]
     );
@@ -3340,10 +3378,17 @@ fn claims_run_left(rig: &Rig, model: &ModelStandIn) -> Result<()> {
         (calibration.get("agreed"), calibration.get("n")),
         (Some(&json!(2)), Some(&json!(2)))
     );
+    // Every case reads the probe case's thread, so the two that name u-proofs join the rest into
+    // that one unit.
     let plan: Value = serde_json::from_slice(&fs::read(out.join("plan.json"))?)?;
-    assert_eq!(
-        plan.get("units"),
-        Some(&json!({"judge-asserts": "u-proofs", "judge-denies": "u-proofs"}))
+    let units = plan
+        .get("units")
+        .and_then(Value::as_object)
+        .context("units")?;
+    assert_eq!(units.len(), 9, "{plan}");
+    assert!(
+        units.values().all(|unit| unit == &json!("u-proofs")),
+        "{plan}"
     );
     assert_eq!(
         plan.pointer("/judge/model"),
@@ -4164,6 +4209,121 @@ fn run_needs_the_calibration_set_for_a_claims_case() -> Result<()> {
         text(&output)
     );
     assert_eq!(rig.calls(), "", "no run started");
+    Ok(())
+}
+
+/// `run` and `score --judge-calibration` check the judge's pins themselves, before any call or
+/// run: a --judge whose sha256 is not the --judge-sha256 given is refused by each, not only by
+/// `calibrate`, and not only by judge.sh's own check of the prompt against judge.json.
+#[test]
+fn run_and_score_refuse_a_judge_that_is_not_its_pin() -> Result<()> {
+    let claimed = format!("{RECORD}\texists\tyes\t{CLAIM}\n");
+    let rig = judge_rig(
+        "eval-judge-run-pin",
+        &[("judge-run-pin", &claimed, "", None)],
+    )?;
+    let model = ModelStandIn::start()?;
+    let set = agreeing_set(&rig.root)?;
+    // The judge is the pinned one, with the prompt it pins: only the --judge-sha256 given is
+    // wrong, so judge.sh's own checks pass and only scripts/eval's pin refuses it.
+    let judge = judge_settings(&rig.root, &json!({}))?;
+    let mut mispinned = judge_args(&judge)?;
+    let wrong = "0".repeat(64);
+    *mispinned.get_mut(3).context("the judge's sha256")? = wrong.clone();
+    let want = format!(
+        "the judge settings {} have sha256 {}, not the pinned {wrong}",
+        judge.display(),
+        sha256_file(&judge)?
+    );
+    let mut run_args = vec![
+        "--max-cost",
+        "5",
+        "--judge-calibration",
+        set.to_str().context("a UTF-8 path")?,
+    ];
+    run_args.extend(strs(&mispinned));
+    let run = rig.run("out", "1", &run_args, &[("CTX_MODEL_BASE_URL", &model.url)])?;
+    assert_eq!(run.status.code(), Some(2), "{}", text(&run));
+    assert!(text(&run).contains(&want), "{}", text(&run));
+    assert_eq!(rig.calls(), "", "no run started");
+    assert!(!rig.root.join("out/plan.json").exists(), "no out directory");
+
+    let run_dir = rig.root.join("scored");
+    fs::create_dir_all(&run_dir)?;
+    let case = rig.cases.join("judge-run-pin");
+    fs::write(
+        run_dir.join("end.jsonl"),
+        format!("{}\n", new_record(RECORD, "open", "A record.")),
+    )?;
+    fs::write(
+        run_dir.join("run.json"),
+        json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null, "threads": 1,
+               "assigned": 1, "undone": [], "requested": ["echo:C0EXAMPLE01/100"]})
+        .to_string(),
+    )?;
+    let scored = eval(&rig.root, &rig.bin)
+        .args(["score", "--case"])
+        .arg(&case)
+        .arg("--run")
+        .arg(&run_dir)
+        .arg("--judge-calibration")
+        .arg(&set)
+        .args(strs(&mispinned))
+        .env("CTX_MODEL_BASE_URL", &model.url)
+        .output()?;
+    assert_eq!(scored.status.code(), Some(2), "{}", text(&scored));
+    assert!(text(&scored).contains(&want), "{}", text(&scored));
+    assert!(
+        !run_dir.join("judge.jsonl").exists(),
+        "the scorer judged nothing"
+    );
+    assert_eq!(model.requests()?.len(), 0, "a refused judge makes no call");
+    Ok(())
+}
+
+/// Cases that share a thread are one unit, whether or not their labels.json names one: a thread's
+/// cases are not independent. Two cases of one pointer and no unit are one unit; a third, on its
+/// own thread, is a unit of its own.
+#[test]
+fn cases_that_share_a_thread_are_one_unit() -> Result<()> {
+    let rig = judge_rig(
+        "eval-units-thread",
+        &[
+            ("shared-one", &format!("{RECORD}\texists\tyes\n"), "", None),
+            (
+                "shared-other",
+                &format!("{RECORD}\texists\tyes\n"),
+                "",
+                None,
+            ),
+            ("apart", &format!("{RECORD}\texists\tyes\n"), "", None),
+        ],
+    )?;
+    // The two read the probe case's thread, as judge_rig's copies do; the third reads another, and
+    // a comment line is no pointer.
+    fs::write(
+        rig.cases.join("apart/threads.txt"),
+        "# a thread no other case reads\necho:C0EXAMPLE09/900\n",
+    )?;
+    let output = rig.run_on("out", "1", "3", free_ports(3)?, &["--max-cost", "5"], &[])?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let plan: Value = serde_json::from_slice(&fs::read(rig.root.join("out/plan.json"))?)?;
+    assert_eq!(
+        plan.get("units"),
+        Some(
+            &json!({"shared-one": "threads of shared-one", "shared-other": "threads of shared-one"})
+        ),
+        "{plan}"
+    );
+    assert!(
+        printed.contains("eval: 2 units, k=1: pass^k 1.000 (95% interval 0.158–1.000)\n"),
+        "{printed}"
+    );
+    assert_eq!(
+        printed.lines().last().unwrap_or_default(),
+        "eval: 3 cases, k=1: pass^k 1.000 (95% interval 0.292–1.000), per-run pass rate 1.000"
+    );
     Ok(())
 }
 

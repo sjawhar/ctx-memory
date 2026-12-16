@@ -238,8 +238,10 @@ before any run.
 
 All intervals are two-sided 95% Clopper–Pearson. The per-run interval treats the runs as
 independent; runs of one case are not, so that interval is narrower than the truth. Cases are not
-independent either when they share a thread or a record: such cases name one `unit` in their
-labels.json, and a case that names none is a unit of its own. A unit passes when every run of
+independent either when they share a thread or a record. `run` joins them into one unit two ways,
+and a unit is a group the two join: cases that name one `unit` in their labels.json are of one
+unit, and so are cases whose threads.txt share a pointer, whether or not they name a unit. A case
+joined to no other, and naming no unit, is a unit of its own. A unit passes when every run of
 every case in it passed, and the units line is pass^k over units, which are independent. C-eval's
 line, over cases, stays last.
 
@@ -278,7 +280,8 @@ and whose `unit`, when it names one, is a non-empty string on one line.
 The out directory must be empty. An exclusive claim prevents two evals from writing to it together.
 
 `<out>/plan.json` holds the cases, k, engine, image and model the run was asked for, `units` (each
-case that names one, with its unit) and `judge` (the judge's settings, null when the eval
+case of a unit with the unit's name, a case joined to no other and naming none left out) and
+`judge` (the judge's settings, null when the eval
 calibrated no judge), `<out>/runs.tsv` one line a run, `case, run, outcome, cost, turns, turns with no cost,
 threads, wall seconds, exit, judge cost, judge calls` (the run's whole cost, its threads beside
 it), and `<out>/retries.tsv` one line for each retried attempt, `case, run, try, cost, turns, turns

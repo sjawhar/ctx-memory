@@ -59,10 +59,13 @@ def has_text: .exists and .text != "";
 
 def none: . == null or . == "" or . == [] or . == {};
 
+# What the end state holds, on one line: a record's own text decides a value, and a line break in
+# it would split the eval's line and could fake one of its own.
 def shown:
   if none then "(none)"
   elif type == "array" then map(tostring) | join(", ")
-  else tostring end;
+  else tostring end
+  | gsub("[\r\n]+"; " ");
 
 # Whether the field of expectation . holds one of its values for entry $e, before any `!`, and what
 # the end state holds there: {ok, got}.

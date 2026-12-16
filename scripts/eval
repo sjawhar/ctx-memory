@@ -147,10 +147,13 @@ score_run() {
     [ ! -f "$2/judge.jsonl" ] || judged=(--slurpfile judge "$2/judge.jsonl")
     report="$(jq -n -L "$evals" --rawfile expect "$1/expect.txt" --slurpfile end "$2/end.jsonl" \
         --slurpfile run "$2/run.json" "${judged[@]}" -f "$evals/score.jq")" || return 1
+    # The reason holds the end state's own text, so it is flattened: a line break in it would
+    # split the line the eval prints, and could fake another of its lines.
     printf '%s' "$report" | jq -r '
         if .outcome == "pass" then "pass\t\(.met) of \(.total) expectations met"
         else "fail\t\(.reasons[0])\(if (.reasons|length) > 1 then " (and \((.reasons|length) - 1) more)" else "" end); \(.met) of \(.total) expectations met"
-        end'
+        end
+        | gsub("[\r\n]+"; " ")'
 }
 
 # Stops the eval unless file $1 is a calibration set of the judge whose settings are $2: one item
@@ -565,7 +568,7 @@ else
     done
 fi
 [ "${#ids[@]}" -gt 0 ] || die "no case to run in $cases_dir"
-declare -A seen_id=() unit_of=() judged_case=()
+declare -A seen_id=() unit_of=() judged_case=() threads_of=()
 judged_cases=()
 for id in "${ids[@]}"; do
     [[ $id =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "case id '$id' is not lowercase letters, digits and '-', at most 63"
@@ -573,7 +576,8 @@ for id in "${ids[@]}"; do
     seen_id[$id]=1
     dir="$cases_dir/$id"
     [ -d "$dir/tree" ] && [ -d "$dir/data/windows" ] && [ -f "$dir/labels.json" ] || die "case $id lacks tree/, data/windows/ or labels.json"
-    [ -n "$(content_lines "$dir/threads.txt" 2>/dev/null)" ] || die "case $id has no thread in threads.txt"
+    threads_of[$id]="$(content_lines "$dir/threads.txt" 2>/dev/null)"
+    [ -n "${threads_of[$id]}" ] || die "case $id has no thread in threads.txt"
     [ -f "$dir/expect.txt" ] || die "case $id has no expect.txt"
     expect_read="$(jq -rn -L "$evals" --rawfile expect "$dir/expect.txt" '
         include "expect";
@@ -621,9 +625,29 @@ mkdir -- "$out/runs"
 : >"$out/runs.tsv"
 : >"$out/retries.tsv"
 : >"$out/summary.txt"
-# The units of the cases that name one; the judge's settings, null when the eval calibrates none.
-units_json="$(for id in "${!unit_of[@]}"; do printf '%s\t%s\n' "$id" "${unit_of[$id]}"; done |
-    jq -Rn '[inputs | split("\t") | {key: .[0], value: .[1]}] | from_entries')"
+# The units: cases are of one unit when they name the same unit in labels.json, or when they share
+# a thread, since a thread's cases are not independent. Each is a relation between cases, and a
+# unit is a group the two of them join: a case joined to no other, and naming no unit, is left out,
+# and counts as a unit of its own (evals/stats.awk).
+cases_json="$(for id in "${ids[@]}"; do
+    jq -Rn --arg id "$id" --arg unit "${unit_of[$id]:-}" \
+        '{id: $id, unit: (if $unit == "" then null else $unit end), threads: [inputs | select(length > 0)]}' \
+        <<<"${threads_of[$id]}"
+done | jq -sc .)" || die 'cannot read the cases'"'"' threads and units'
+units_json="$(jq -c '
+    # Each case holds the keys that join it to another: its unit, and each of its threads.
+    map({id, unit, keys: ([.unit | select(. != null) | "unit:" + .] + (.threads | map("thread:" + .)))})
+    | reduce .[] as $case ([];
+        (map(select(.keys | any(IN($case.keys[])))) ) as $joined
+        | (map(select((.keys | any(IN($case.keys[]))) | not))) as $apart
+        | $apart + [{members: ([$case.id] + ($joined | map(.members) | add // []) | unique),
+                     keys: ($case.keys + ($joined | map(.keys) | add // []) | unique)}])
+    # A group of one case that names no unit is no unit of its own to write down.
+    | map(select((.members | length) > 1 or (.keys | any(startswith("unit:")))))
+    | map((.keys | map(select(startswith("unit:")) | .[5:]) | sort) as $named
+          | (if ($named | length) > 0 then $named | join(" + ") else "threads of " + (.members | first) end) as $name
+          | .members | map({key: ., value: $name}))
+    | add // [] | from_entries' <<<"$cases_json")" || die 'cannot read the cases'"'"' threads and units'
 printf '%s\n' "${ids[@]}" | jq -Rn --argjson k "$k" --arg engine "$engine" --arg image "${image:-installed}" \
     --arg model "$model" --argjson units "$units_json" --argjson judge "$judge_settings" \
     '{ids: [inputs], k: $k, engine: $engine, image: $image, model: $model, units: $units, judge: $judge}' >"$out/plan.json"
