@@ -1,22 +1,58 @@
 #!/bin/sh
 # Checks a remote server's read surface and, with --write, its guarded write round trip.
-#
-# Usage:
-#   CTX_SERVER='http://ctx-memory.<tailnet>.ts.net' scripts/remote-smoke.sh [--write] [query]
-#
-# CTX_SERVER is required: the script names no server of its own and stops before any request
-# without one. On a dev box the tailnet says who is calling and no token is needed. Inside
-# Google Cloud, set CTX_SERVER to the Cloud Run URL and CTX_SERVER_AUDIENCE to the same value,
-# and from a Kubernetes pod without a Google service account of its own also set
-# CTX_IMPERSONATE_SA.
+# scripts/remote-smoke.sh --help prints its usage.
 set -eu
 
+usage() {
+    cat <<EOF
+Usage: CTX_SERVER=<server URL> $0 [--write] [query]
+
+Checks a remote server's read surface: ctx protocol, /healthz, ctx rules, ctx search <query>
+(default: renewal) and ctx pending.
+
+  --write     also check the guarded write round trip: a put of a record no page links to
+              must be refused as orphan, then a linked pair is written, rewritten, read and
+              removed. Between the two removals one commit holds an orphan, so do not pass
+              --write during a sweep measurement window.
+  -h, --help  print this usage and exit
+
+CTX_SERVER is required, for example http://ctx-memory.<tailnet>.ts.net: the script names no
+server of its own and stops before any request without one. On a dev box the tailnet says who
+is calling and no token is needed. Inside Google Cloud, set CTX_SERVER to the Cloud Run URL and
+CTX_SERVER_AUDIENCE to the same value, and from a Kubernetes pod without a Google service
+account of its own also set CTX_IMPERSONATE_SA. CTX_BIN names the ctx binary (default: ctx).
+EOF
+}
+
 write=0
-if [ "${1-}" = "--write" ]; then
-    write=1
+query=renewal
+queried=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    --write)
+        write=1
+        ;;
+    -*)
+        echo "remote-smoke: unknown option $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    *)
+        if [ "$queried" -eq 1 ]; then
+            echo "remote-smoke: more than one query: $query, $1" >&2
+            usage >&2
+            exit 2
+        fi
+        query=$1
+        queried=1
+        ;;
+    esac
     shift
-fi
-query=${1-renewal}
+done
 
 : "${CTX_SERVER:?set CTX_SERVER to the server URL, for example http://ctx-memory.<tailnet>.ts.net}"
 ctx=${CTX_BIN:-ctx}

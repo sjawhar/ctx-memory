@@ -1,6 +1,7 @@
 mod support;
 
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 
 use anyhow::{Context as _, Result};
 use support::{fetch_window, fixture_clone, git, remote_of, remove_fixture, Server};
@@ -146,6 +147,151 @@ exit 0
             );
         }
     }
+    support::remove_scratch(&root)?;
+    Ok(())
+}
+
+/// A stand-in for ctx that only appends the arguments of each call to `$CALL_LOG`.
+const LOGGING_CTX: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$CALL_LOG"
+"#;
+
+/// Runs the smoke script with `fake` as ctx, against `server` or with `CTX_SERVER` unset.
+fn smoke_with_stand_in(
+    fake: &Path,
+    log: &Path,
+    args: &[&str],
+    server: Option<&str>,
+) -> Result<Output> {
+    let mut command = Command::new("scripts/remote-smoke.sh");
+    command.args(args).env("CTX_BIN", fake).env("CALL_LOG", log);
+    match server {
+        Some(server) => command.env("CTX_SERVER", server),
+        None => command.env_remove("CTX_SERVER"),
+    };
+    Ok(command.output()?)
+}
+
+/// The calls a read-only run with `args` makes to the stand-in. It shows the stand-in logs
+/// every call the script makes, so an absent log after another run means ctx never ran.
+fn read_only_calls(fake: &Path, log: &Path, args: &[&str]) -> Result<String> {
+    let output = smoke_with_stand_in(fake, log, args, Some("https://example.run.app"))?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    Ok(std::fs::read_to_string(log)?)
+}
+
+#[test]
+fn help_prints_the_usage_and_runs_nothing() -> Result<()> {
+    let root = support::scratch("remote-smoke-help")?;
+    let fake = root.join("ctx");
+    support::write_executable(&fake, LOGGING_CTX)?;
+    assert_eq!(
+        read_only_calls(&fake, &root.join("calls-control"), &[])?,
+        "protocol\nrules\nsearch renewal\npending\n"
+    );
+    let cases: [&[&str]; 4] = [
+        &["--help"],
+        &["-h"],
+        &["--write", "--help"],
+        &["renewal", "-h"],
+    ];
+    for (case, args) in cases.into_iter().enumerate() {
+        for server in [Some("https://example.run.app"), None] {
+            let log = root.join(format!("calls-{case}-{}", server.is_some()));
+            let output = smoke_with_stand_in(&fake, &log, args, server)?;
+            let stdout = String::from_utf8(output.stdout)?;
+            let stderr = String::from_utf8(output.stderr)?;
+            let context = format!("{args:?} with CTX_SERVER {server:?}\n{stdout}\n{stderr}");
+            assert_eq!(output.status.code(), Some(0), "{context}");
+            assert!(stdout.starts_with("Usage: "), "{context}");
+            assert!(stdout.contains("--write"), "{context}");
+            assert!(stderr.is_empty(), "{context}");
+            assert!(
+                !log.exists(),
+                "{context}\nctx ran:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+    }
+    support::remove_scratch(&root)?;
+    Ok(())
+}
+
+#[test]
+fn a_bad_argument_exits_2_with_the_usage_and_runs_nothing() -> Result<()> {
+    let root = support::scratch("remote-smoke-bad-argument")?;
+    let fake = root.join("ctx");
+    support::write_executable(&fake, LOGGING_CTX)?;
+    assert_eq!(
+        read_only_calls(&fake, &root.join("calls-control"), &["probe"])?,
+        "protocol\nrules\nsearch probe\npending\n"
+    );
+    let cases: [(&[&str], &str); 5] = [
+        (&["--bogus"], "remote-smoke: unknown option --bogus"),
+        (&["-x"], "remote-smoke: unknown option -x"),
+        (
+            &["--write", "--bogus"],
+            "remote-smoke: unknown option --bogus",
+        ),
+        (
+            &["renewal", "--bogus"],
+            "remote-smoke: unknown option --bogus",
+        ),
+        (
+            &["renewal", "probe"],
+            "remote-smoke: more than one query: renewal, probe",
+        ),
+    ];
+    for (case, (args, error)) in cases.into_iter().enumerate() {
+        for server in [Some("https://example.run.app"), None] {
+            let log = root.join(format!("calls-{case}-{}", server.is_some()));
+            let output = smoke_with_stand_in(&fake, &log, args, server)?;
+            let stdout = String::from_utf8(output.stdout)?;
+            let stderr = String::from_utf8(output.stderr)?;
+            let context = format!("{args:?} with CTX_SERVER {server:?}\n{stdout}\n{stderr}");
+            assert_eq!(output.status.code(), Some(2), "{context}");
+            assert!(stdout.is_empty(), "{context}");
+            assert!(
+                stderr.starts_with(&format!("{error}\nUsage: ")),
+                "{context}"
+            );
+            assert!(stderr.contains("--write"), "{context}");
+            assert!(
+                !log.exists(),
+                "{context}\nctx ran:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+    }
+    support::remove_scratch(&root)?;
+    Ok(())
+}
+
+#[test]
+fn write_after_the_query_runs_the_write_round_trip() -> Result<()> {
+    let root = support::scratch("remote-smoke-write-after-query")?;
+    let fake = root.join("ctx");
+    support::write_executable(&fake, LOGGING_CTX)?;
+    let log = root.join("calls");
+    let output = smoke_with_stand_in(
+        &fake,
+        &log,
+        &["probe", "--write"],
+        Some("https://example.run.app"),
+    )?;
+    let stderr = String::from_utf8(output.stderr)?;
+    let calls = std::fs::read_to_string(&log)?;
+    // The stand-in accepts every put, so the run stops at the lone put that must be refused.
+    assert_eq!(output.status.code(), Some(1), "{stderr}\n{calls}");
+    assert!(stderr.contains("was not refused as orphan"), "{stderr}");
+    assert!(calls.lines().any(|line| line == "search probe"), "{calls}");
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.starts_with("record put smoke/remote-")),
+        "{calls}"
+    );
     support::remove_scratch(&root)?;
     Ok(())
 }
