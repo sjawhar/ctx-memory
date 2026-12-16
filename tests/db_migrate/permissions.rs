@@ -71,7 +71,8 @@ fn surface() -> Vec<(String, String)> {
         ("update record", "UPDATE record SET raw = raw WHERE false".to_owned()),
         ("insert link of a reviewed record", link("rules.md", "notes/server.md")),
         ("insert link of a server record", link("notes/server.md", "rules.md")),
-        ("update link", "UPDATE link SET target_text = target_text WHERE false".to_owned()),
+        ("update link target", "UPDATE link SET target_id = target_id WHERE false".to_owned()),
+        ("update link text", "UPDATE link SET target_text = target_text WHERE false".to_owned()),
         ("insert record_cite of a reviewed record", cite("rules.md")),
         ("insert record_cite of a server record", cite("notes/server.md")),
         ("update record_cite", "UPDATE record_cite SET thread_key = thread_key WHERE false".to_owned()),
@@ -171,7 +172,8 @@ fn may(role: &str) -> Vec<String> {
             "delete record",
             "insert link of a reviewed record",
             "insert link of a server record",
-            "update link",
+            "update link target",
+            "update link text",
             "delete link",
             "insert record_cite of a reviewed record",
             "insert record_cite of a server record",
@@ -205,7 +207,7 @@ fn may(role: &str) -> Vec<String> {
             "update record",
             "delete record",
             "insert link of a reviewed record",
-            "update link",
+            "update link target",
             "delete link",
             "insert record_cite of a reviewed record",
             "update record_cite",
@@ -428,6 +430,7 @@ fn ctx_syncer_writes_reviewed_and_entities_records() -> Result<()> {
     );
     refused(&syncer, "UPDATE config_state SET fenced_by = 'syncer'")?;
     refused(&syncer, "UPDATE config_state SET restoring = true")?;
+    // No record of the syncer's origins carries this hash, so its vector is not the syncer's.
     refused(&syncer, "INSERT INTO embedding (text_sha256, model, v) VALUES ('\\x01', 'm', array_fill(0.5, ARRAY[3072])::vector)")?;
     Ok(())
 }
@@ -511,9 +514,16 @@ fn of(column: &str, path: &str) -> String {
     format!("{column} = (SELECT id FROM record WHERE path = '{path}')")
 }
 
+/// The id of the record at `path`, as a SQL expression.
+fn id_of(path: &str) -> String {
+    format!("(SELECT id FROM record WHERE path = '{path}')")
+}
+
 #[test]
-fn ctx_syncer_cannot_write_a_server_records_links() -> Result<()> {
-    let Some(mut db) = TestDb::new("ctx_syncer_cannot_write_a_server_records_links")? else {
+fn ctx_syncer_repoints_a_server_records_link_and_changes_nothing_else() -> Result<()> {
+    let Some(mut db) =
+        TestDb::new("ctx_syncer_repoints_a_server_records_link_and_changes_nothing_else")?
+    else {
         return Ok(());
     };
     db.migrate()?;
@@ -522,21 +532,52 @@ fn ctx_syncer_cannot_write_a_server_records_links() -> Result<()> {
     let syncer = db.as_role("ctx_syncer")?;
     let server = of("source_id", "notes/server.md");
     let reviewed = of("source_id", "rules.md");
+    let target_of_server_link = |db: &TestDb| -> Result<Vec<String>> {
+        Ok(names(
+            &db.admin()?,
+            &format!(
+                "SELECT t.path FROM link l JOIN record t ON t.id = l.target_id WHERE l.{server}"
+            ),
+            &[],
+        )?
+        .into_iter()
+        .collect())
+    };
 
+    // A reviewed change moves the resolution of a server record's link: the syncer re-points it.
+    let repoint = format!(
+        "UPDATE link SET target_id = {} WHERE {server}",
+        id_of("people/example.md")
+    );
+    assert_eq!(allowed(&syncer, &repoint)?, 1);
+    assert_eq!(target_of_server_link(&db)?, ["people/example.md"]);
+
+    // It changes nothing else of a link: not its text, its place or its owner, on any record.
+    refused(
+        &syncer,
+        &format!("UPDATE link SET target_text = 'taken' WHERE {server}"),
+    )?;
+    refused(
+        &syncer,
+        &format!("UPDATE link SET target_text = 'changed' WHERE {reviewed}"),
+    )?;
+    refused(
+        &syncer,
+        &format!(
+            "UPDATE link SET source_id = {} WHERE {reviewed}",
+            id_of("notes/server.md")
+        ),
+    )?;
+    refused(
+        &syncer,
+        &format!("UPDATE link SET ordinal = 5 WHERE {reviewed}"),
+    )?;
+    // A server record's links are neither added nor taken away.
     refused(&syncer, &link_row("notes/server.md", 1, "rules.md"))?;
-    let changed = format!("UPDATE link SET target_text = 'taken' WHERE {server}");
-    assert_eq!(allowed(&syncer, &changed)?, 0);
     assert_eq!(
         allowed(&syncer, &format!("DELETE FROM link WHERE {server}"))?,
         0
     );
-    refused(
-        &syncer,
-        &format!(
-            "UPDATE link SET ordinal = 5, {} WHERE {reviewed}",
-            of("source_id", "notes/server.md")
-        ),
-    )?;
     let kept: Vec<String> = names(
         &db.admin()?,
         &format!("SELECT target_text FROM link WHERE {server}"),
@@ -546,17 +587,62 @@ fn ctx_syncer_cannot_write_a_server_records_links() -> Result<()> {
     .collect();
     assert_eq!(kept, ["first"]);
 
-    // Control: the same writes to a reviewed record's links are taken, so the record's origin
-    // is what refused them, not a missing grant.
+    // Control: a reviewed record's links are added and taken away, so the record's origin is
+    // what refused those writes, not a missing grant.
     assert_eq!(
         allowed(&syncer, &link_row("rules.md", 1, "notes/server.md"))?,
         1
     );
-    let changed =
-        format!("UPDATE link SET target_text = 'changed' WHERE {reviewed} AND ordinal = 0");
-    assert_eq!(allowed(&syncer, &changed)?, 1);
     let removed = format!("DELETE FROM link WHERE {reviewed} AND ordinal = 1");
     assert_eq!(allowed(&syncer, &removed)?, 1);
+
+    // Control: in a database of its own without ctx_syncer_resolve, the grant alone re-points
+    // no server record's link, so that policy is what admits the update.
+    let mut control =
+        TestDb::new("ctx_syncer_repoints_a_server_records_link_and_changes_nothing_else")?
+            .context("the test server was there a moment ago")?;
+    control.migrate()?;
+    control.seed()?;
+    seed_hanging_rows(&control)?;
+    let without = control.as_role("ctx_syncer")?;
+    control
+        .admin()?
+        .blocking(|client| client.batch_execute("DROP POLICY ctx_syncer_resolve ON link"))?;
+    assert_eq!(allowed(&without, &repoint)?, 0);
+    assert_eq!(target_of_server_link(&control)?, ["rules.md"]);
+    Ok(())
+}
+
+#[test]
+fn ctx_syncer_stores_the_embeddings_of_its_own_records() -> Result<()> {
+    let Some(mut db) = TestDb::new("ctx_syncer_stores_the_embeddings_of_its_own_records")? else {
+        return Ok(());
+    };
+    db.migrate()?;
+    db.seed()?;
+    db.admin()?.blocking(|client| {
+        client.batch_execute(
+            "UPDATE record SET embed_sha256 = '\\x0a', embed_model = 'm' WHERE path = 'rules.md';
+             UPDATE record SET embed_sha256 = '\\x0b', embed_model = 'm' WHERE path = 'notes/server.md';",
+        )
+    })?;
+    let syncer = db.as_role("ctx_syncer")?;
+    let vector = |hash: &str, model: &str| {
+        format!(
+            "INSERT INTO embedding (text_sha256, model, v)
+               VALUES ('{hash}', '{model}', array_fill(0.5, ARRAY[3072])::vector)"
+        )
+    };
+    // The vector of a reviewed record's text is the syncer's to store.
+    assert_eq!(allowed(&syncer, &vector("\\x0a", "m"))?, 1);
+    // The vector of a text only a server record carries is not, nor that of another model.
+    refused(&syncer, &vector("\\x0b", "m"))?;
+    refused(&syncer, &vector("\\x0a", "another-model"))?;
+    // No role changes a stored vector.
+    refused(&syncer, "UPDATE embedding SET model = model")?;
+    // Control: the server stores the server record's vector.
+    let writer = db.as_role("ctx_writer")?;
+    assert_eq!(allowed(&writer, &vector("\\x0b", "m"))?, 1);
     Ok(())
 }
 

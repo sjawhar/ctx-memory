@@ -502,9 +502,11 @@ fn concurrent_migrations_with_repeatable_read_defaults() -> Result<()> {
                 })
             })
             .collect();
+        // Until both runs wait for the lock. The bound is a guard against a hang, not a
+        // measure of how long a loaded machine may take to reach the lock.
         let mut waiting = 0;
-        // Up to two minutes: on a loaded machine a run takes long to reach the lock.
-        for _ in 0..2400 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while waiting != 2 {
             waiting = holder
                 .query_one(
                     "SELECT count(*) FROM pg_locks
@@ -513,12 +515,12 @@ fn concurrent_migrations_with_repeatable_read_defaults() -> Result<()> {
                     &[],
                 )?
                 .try_get::<_, i64>(0)?;
-            if waiting == 2 {
-                break;
-            }
+            ensure!(
+                waiting == 2 || std::time::Instant::now() < deadline,
+                "the two runs never both waited for the lock within 600 s"
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        ensure!(waiting == 2, "the two runs never both waited for the lock");
         holder.commit()?;
         runs.into_iter()
             .map(|run| run.join().map_err(|_| anyhow::anyhow!("a run panicked"))?)
@@ -722,10 +724,16 @@ fn an_existing_group_role_that_signs_in_is_held_to_nologin() -> Result<()> {
     Ok(())
 }
 
-/// Grants `held` to a user of its own in a transaction it keeps open, so a run's grant of the
-/// same role waits inside the run's membership transaction; starts a run with `grants`; and,
-/// once the run waits, calls `probe` with the waiting backend's pid. The open transaction is
-/// then rolled back and the run must finish.
+/// Opens the run's connection, named by an application name of its own; grants `held` to a
+/// user of its own in a transaction it keeps open, so the run's grant of the same role waits
+/// on that role's lock; starts the run with `grants`; waits until the run's backend is blocked
+/// on a lock, and calls `probe` with its pid. The open transaction is then rolled back and the
+/// run must finish.
+///
+/// The run's connection is opened first, so what the test waits for is the run reaching its
+/// grant, never a connection. A run that ends without ever blocking fails the test: it edited
+/// memberships while another session held the role, so it took no lock. The bound on the wait
+/// is a guard against a hang, not a measure of how long a loaded machine may take.
 fn while_a_run_waits<T>(
     db: &mut TestDb,
     held: &str,
@@ -733,36 +741,58 @@ fn while_a_run_waits<T>(
     probe: impl FnOnce(&mut ctx_memory::db::Transaction<'_>, i32) -> Result<T>,
 ) -> Result<T> {
     let (holder_user, _) = db.user("holder")?;
-    let url = db.url();
+    let name = unique("run");
+    let running = Db::connect(
+        &format!("{}?application_name={name}", db.url()),
+        Password::InUrl,
+        None,
+    )?;
     let grants = grants.to_vec();
-    db.admin()?.blocking(|client| {
-        let mut holder = client.transaction()?;
-        holder.batch_execute(&format!("GRANT {held} TO {holder_user}"))?;
-        let run = std::thread::spawn(move || -> Result<u32> {
-            migrate::migrate(&Db::connect(&url, Password::InUrl, None)?, &grants, &[])
-        });
-        let mut waiting: Option<i32> = None;
-        // Up to two minutes: on a loaded machine a run takes long to reach its grant.
-        for _ in 0..2400 {
-            waiting = holder
-                .query_opt(
-                    "SELECT pid FROM pg_locks
-                      WHERE NOT granted AND pid <> pg_backend_pid()
-                        AND pid IN (SELECT pid FROM pg_stat_activity
-                                     WHERE datname = current_database())
-                      LIMIT 1",
-                    &[],
-                )?
+    let admin = db.admin()?;
+    // The run's own backend, by its application name, when it is open at all and when it waits
+    // for `held`'s own lock. Roles belong to the whole server, so another test's holder can
+    // block the run on another role first; this waits for the one `held` names.
+    let backend =
+        |holder: &mut ctx_memory::db::Transaction<'_>, blocked: bool| -> Result<Option<i32>> {
+            let open = "SELECT a.pid FROM pg_stat_activity a
+                         WHERE a.application_name = $1 AND $2::text IS NOT NULL";
+            let waiting = "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+                            WHERE a.application_name = $1 AND NOT l.granted
+                              AND l.locktype = 'object' AND l.classid = 'pg_authid'::regclass
+                              AND l.objid = (SELECT oid FROM pg_roles WHERE rolname = $2)";
+            Ok(holder
+                .query_opt(if blocked { waiting } else { open }, &[&name, &held])?
                 .map(|row| row.try_get(0))
-                .transpose()?;
+                .transpose()?)
+        };
+    admin.blocking(|client| {
+        let mut holder = client.transaction()?;
+        ensure!(
+            backend(&mut holder, false)?.is_some(),
+            "the run's connection is not open"
+        );
+        holder.batch_execute(&format!("GRANT {held} TO {holder_user}"))?;
+        let run =
+            std::thread::spawn(move || -> Result<u32> { migrate::migrate(&running, &grants, &[]) });
+        let mut waiting = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while waiting.is_none() {
+            waiting = backend(&mut holder, true)?;
             if waiting.is_some() || run.is_finished() {
                 break;
             }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "the run neither blocked nor ended within 600 s"
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let probed = match waiting {
             Some(pid) => probe(&mut holder, pid),
-            None => Err(anyhow::anyhow!("the run's grant never waited")),
+            None => Err(anyhow::anyhow!(
+                "the run ended while {held} was held by another session, so its membership \
+                 edits took no lock"
+            )),
         };
         drop(holder);
         let finished = run

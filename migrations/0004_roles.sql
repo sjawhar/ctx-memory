@@ -8,7 +8,9 @@
 -- ctx_fetcher   the fetch: reads everything; writes windows, source records, source
 --               declarations and the embedding cache.
 -- ctx_syncer    the mirror job: reads everything; writes the graph for records of origin
---               reviewed and entities alone, the reviewed configuration and the mirror's position.
+--               reviewed and entities alone, moves the target of any record's link when a
+--               reviewed change moves its resolution, stores the vectors of its own records'
+--               texts, and writes the reviewed configuration and the mirror's position.
 -- ctx_reader    reads everything and writes nothing.
 -- ctx_replayer  what a load and a replay write beside ctx_writer: the reviewed configuration,
 --               but no fence, and the mirror's position.
@@ -53,14 +55,16 @@ GRANT SELECT ON
 -- The graph, written by the server and, for its own origins, by the mirror job.
 GRANT INSERT ON revision, revision_file TO ctx_writer, ctx_syncer;
 GRANT INSERT, UPDATE ON graph_head TO ctx_writer, ctx_syncer;
-GRANT INSERT, UPDATE, DELETE ON record, link, record_cite TO ctx_writer, ctx_syncer;
+GRANT INSERT, UPDATE, DELETE ON record, link, record_cite TO ctx_writer;
+GRANT INSERT, UPDATE, DELETE ON record, record_cite TO ctx_syncer;
+GRANT INSERT, DELETE, UPDATE (target_id) ON link TO ctx_syncer;
 GRANT USAGE ON SEQUENCE revision_id_seq TO ctx_writer, ctx_syncer;
 
 -- The marker and the embedding cache, written by the server; a live resolve's source record,
 -- which carries no window because window_id is not among its columns.
 GRANT INSERT, UPDATE ON marker, marker_page TO ctx_writer;
 GRANT INSERT ON marker_event TO ctx_writer;
-GRANT INSERT ON embedding TO ctx_writer, ctx_fetcher;
+GRANT INSERT ON embedding TO ctx_writer, ctx_fetcher, ctx_syncer;
 GRANT INSERT (pointer, version, scheme, source, stream, thread, thread_key, ts, fetched_at,
               last_seen, json)
   ON source_record TO ctx_writer;
@@ -81,28 +85,33 @@ GRANT UPDATE ON SEQUENCE revision_id_seq TO ctx_restorer;
 GRANT SELECT, UPDATE ON marker, marker_page, mirror_position TO ctx_restorer;
 GRANT SELECT, UPDATE (restoring) ON config_state TO ctx_restorer;
 
--- Row level security on records and revisions, and on the rows that hang from them: a record's
--- links and citations, and a revision's files. It takes nothing from reads and nothing from
--- ctx_writer. From ctx_syncer it takes every record but those of origin reviewed and entities,
--- the links and citations of those other records, every revision but those of kind config and
--- entities, and the files of those other revisions. The other roles hold no write grant on any
--- of these tables.
+-- Row level security on records and revisions, on the rows that hang from them (a record's
+-- links and citations, and a revision's files), and on the vectors. It takes nothing from reads
+-- and nothing from ctx_writer or, for vectors, ctx_fetcher. From ctx_syncer it takes every
+-- record but those of origin reviewed and entities, the links and citations of those other
+-- records but the target of a link, every revision but those of kind config and entities, the
+-- files of those other revisions and of a server record, and the vector of any text none of
+-- its own records carries. The other roles hold no write grant on any of these tables.
 ALTER TABLE record ENABLE ROW LEVEL SECURITY;
 ALTER TABLE revision ENABLE ROW LEVEL SECURITY;
 ALTER TABLE link ENABLE ROW LEVEL SECURITY;
 ALTER TABLE record_cite ENABLE ROW LEVEL SECURITY;
 ALTER TABLE revision_file ENABLE ROW LEVEL SECURITY;
+ALTER TABLE embedding ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY ctx_read ON record FOR SELECT USING (true);
 CREATE POLICY ctx_read ON revision FOR SELECT USING (true);
 CREATE POLICY ctx_read ON link FOR SELECT USING (true);
 CREATE POLICY ctx_read ON record_cite FOR SELECT USING (true);
 CREATE POLICY ctx_read ON revision_file FOR SELECT USING (true);
+CREATE POLICY ctx_read ON embedding FOR SELECT USING (true);
 CREATE POLICY ctx_writer_all ON record FOR ALL TO ctx_writer USING (true) WITH CHECK (true);
 CREATE POLICY ctx_writer_all ON revision FOR ALL TO ctx_writer USING (true) WITH CHECK (true);
 CREATE POLICY ctx_writer_all ON link FOR ALL TO ctx_writer USING (true) WITH CHECK (true);
 CREATE POLICY ctx_writer_all ON record_cite FOR ALL TO ctx_writer USING (true) WITH CHECK (true);
 CREATE POLICY ctx_writer_all ON revision_file FOR ALL TO ctx_writer USING (true) WITH CHECK (true);
+CREATE POLICY ctx_writer_all ON embedding FOR ALL TO ctx_writer USING (true) WITH CHECK (true);
+CREATE POLICY ctx_fetcher_all ON embedding FOR ALL TO ctx_fetcher USING (true) WITH CHECK (true);
 CREATE POLICY ctx_syncer_origins ON record FOR ALL TO ctx_syncer
   USING (origin IN ('reviewed', 'entities'))
   WITH CHECK (origin IN ('reviewed', 'entities'));
@@ -113,6 +122,7 @@ CREATE POLICY ctx_syncer_origins ON link FOR ALL TO ctx_syncer
                   WHERE r.id = link.source_id AND r.origin IN ('reviewed', 'entities')))
   WITH CHECK (EXISTS (SELECT 1 FROM record r
                        WHERE r.id = link.source_id AND r.origin IN ('reviewed', 'entities')));
+CREATE POLICY ctx_syncer_resolve ON link FOR UPDATE TO ctx_syncer USING (true) WITH CHECK (true);
 CREATE POLICY ctx_syncer_origins ON record_cite FOR ALL TO ctx_syncer
   USING (EXISTS (SELECT 1 FROM record r
                   WHERE r.id = record_cite.record_id AND r.origin IN ('reviewed', 'entities')))
@@ -123,3 +133,8 @@ CREATE POLICY ctx_syncer_origins ON revision_file FOR INSERT TO ctx_syncer
                        WHERE v.id = revision_file.revision_id AND v.kind IN ('config', 'entities'))
               AND NOT EXISTS (SELECT 1 FROM record r
                                WHERE r.path = revision_file.path AND r.origin = 'server'));
+CREATE POLICY ctx_syncer_origins ON embedding FOR INSERT TO ctx_syncer
+  WITH CHECK (EXISTS (SELECT 1 FROM record r
+                       WHERE r.embed_sha256 = embedding.text_sha256
+                         AND r.embed_model = embedding.model
+                         AND r.origin IN ('reviewed', 'entities')));
