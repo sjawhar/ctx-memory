@@ -6,8 +6,8 @@ use ctx_memory::db::migrate;
 use ctx_memory::db::Db;
 
 use super::harness::{
-    allowed, link_row, names, record, refused, refused_privilege, revision, rolled_back, TestDb,
-    CONFIG_REVISION, SCHEMA, TABLES,
+    allowed, editing_memberships, link_row, names, record, refused, refused_privilege, revision,
+    rolled_back, TestDb, CONFIG_REVISION, SCHEMA, TABLES,
 };
 
 /// Every read and write a role could try, each labelled, against the rows [`TestDb::seed`]
@@ -613,9 +613,21 @@ fn ctx_syncer_repoints_a_server_records_link_and_changes_nothing_else() -> Resul
     Ok(())
 }
 
+/// An insert of the vector of the text `hash` under `model`.
+fn vector_row(hash: &str, model: &str) -> String {
+    format!(
+        "INSERT INTO embedding (text_sha256, model, v)
+           VALUES ('{hash}', '{model}', array_fill(0.5, ARRAY[3072])::vector)"
+    )
+}
+
+/// The vectors are the server's and the fetch's. A policy over the records that carry a text's
+/// hash would check a claim the mirror job makes itself: it could set the hash on a record of
+/// its own, store the vector, and take the hash off again in the same transaction, leaving the
+/// vector of a server record's text stored by it.
 #[test]
-fn ctx_syncer_stores_the_embeddings_of_its_own_records() -> Result<()> {
-    let Some(mut db) = TestDb::new("ctx_syncer_stores_the_embeddings_of_its_own_records")? else {
+fn ctx_syncer_stores_no_embedding() -> Result<()> {
+    let Some(mut db) = TestDb::new("ctx_syncer_stores_no_embedding")? else {
         return Ok(());
     };
     db.migrate()?;
@@ -627,22 +639,55 @@ fn ctx_syncer_stores_the_embeddings_of_its_own_records() -> Result<()> {
         )
     })?;
     let syncer = db.as_role("ctx_syncer")?;
-    let vector = |hash: &str, model: &str| {
-        format!(
-            "INSERT INTO embedding (text_sha256, model, v)
-               VALUES ('{hash}', '{model}', array_fill(0.5, ARRAY[3072])::vector)"
-        )
-    };
-    // The vector of a reviewed record's text is the syncer's to store.
-    assert_eq!(allowed(&syncer, &vector("\\x0a", "m"))?, 1);
-    // The vector of a text only a server record carries is not, nor that of another model.
-    refused(&syncer, &vector("\\x0b", "m"))?;
-    refused(&syncer, &vector("\\x0a", "another-model"))?;
-    // No role changes a stored vector.
+    // Its own record's text, a server record's text, and a text no record carries.
+    for (hash, model) in [("\\x0a", "m"), ("\\x0b", "m"), ("\\x0c", "another-model")] {
+        refused(&syncer, &vector_row(hash, model))?;
+    }
     refused(&syncer, "UPDATE embedding SET model = model")?;
-    // Control: the server stores the server record's vector.
+
+    // The three steps that a policy over the records' hashes would admit: take the hash of a
+    // server record's text onto a record of its own, store the vector, and put the hash back,
+    // all in one transaction. It now fails at the insert.
+    let bypass = syncer.blocking(|client| {
+        let mut change = client.transaction()?;
+        change.execute(
+            "UPDATE record SET embed_sha256 = '\\x0b' WHERE path = 'rules.md'",
+            &[],
+        )?;
+        Ok(change.execute(&vector_row("\\x0b", "m"), &[]).err())
+    })?;
+    let error = bypass.context("the mirror job stored a server record's vector")?;
+    ensure!(
+        refused_privilege(&error),
+        "the insert failed for another reason"
+    );
+    let stored: Vec<String> = names(&db.admin()?, "SELECT model FROM embedding", &[])?
+        .into_iter()
+        .collect();
+    assert!(stored.is_empty(), "a vector was stored: {stored:?}");
+
+    // Control: with the grant and the policy design v12 gave it, the same insert passes.
+    let mut control = TestDb::new("ctx_syncer_stores_no_embedding")?
+        .context("the test server was there a moment ago")?;
+    control.migrate()?;
+    control.seed()?;
+    let loose = control.as_role("ctx_syncer")?;
+    control.admin()?.blocking(|client| {
+        client.batch_execute(
+            "UPDATE record SET embed_sha256 = '\\x0a', embed_model = 'm' WHERE path = 'rules.md';
+             GRANT INSERT ON embedding TO ctx_syncer;
+             CREATE POLICY ctx_syncer_origins ON embedding FOR INSERT TO ctx_syncer
+               WITH CHECK (EXISTS (SELECT 1 FROM record r
+                                    WHERE r.embed_sha256 = embedding.text_sha256
+                                      AND r.embed_model = embedding.model
+                                      AND r.origin IN ('reviewed', 'entities')));",
+        )
+    })?;
+    assert_eq!(allowed(&loose, &vector_row("\\x0a", "m"))?, 1);
+
+    // Control: the server stores a vector, whatever record carries its text.
     let writer = db.as_role("ctx_writer")?;
-    assert_eq!(allowed(&writer, &vector("\\x0b", "m"))?, 1);
+    assert_eq!(allowed(&writer, &vector_row("\\x0b", "m"))?, 1);
     Ok(())
 }
 
@@ -765,7 +810,9 @@ fn a_widened_grant_fails_the_permission_check() -> Result<()> {
         .push_str("\nGRANT UPDATE (blocked) ON config_state TO ctx_restorer;\n");
     let (user, password) = db.user("widened")?;
     let grant = [("ctx_restorer".to_owned(), user.clone())];
-    ensure!(migrate::migrate_with(&db.admin()?, &widened, &grant, &[])? == SCHEMA);
+    let applied =
+        editing_memberships(|| migrate::migrate_with(&db.admin()?, &widened, &grant, &[]))?;
+    ensure!(applied == SCHEMA);
     db.seed()?;
     let restorer = db.signed_in(&user, &password)?;
     let error = check_surface(&db.admin()?, &restorer, &may("ctx_restorer"))

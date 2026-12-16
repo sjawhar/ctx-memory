@@ -280,22 +280,46 @@ impl Drop for TestDb {
     }
 }
 
-/// Runs `ctx` with `url` as `CTX_DATABASE_URL` and `environment` beside it.
+/// Runs `f` while no other test of this binary edits memberships.
+///
+/// A grant or a revoke locks its role, and roles belong to the whole server, so two tests'
+/// transactions can each hold a role the other waits for. Where one of them waits in a test's
+/// own polling loop rather than on a lock, Postgres sees no cycle and neither run gives way.
+pub(super) fn editing_memberships<T>(f: impl FnOnce() -> T) -> T {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f()
+}
+
+/// Runs `ctx` with `url` as `CTX_DATABASE_URL` and `environment` beside it. A run that grants
+/// or revokes a membership waits for every other test's membership edits.
 pub(super) fn ctx_with(
     url: &str,
     environment: &[(&str, &str)],
     arguments: &[&str],
 ) -> Result<Output> {
-    support::binary()
-        .args(arguments)
-        .env("CTX_DATABASE_URL", url)
-        .env_remove("CTX_DATABASE_PASSWORD")
-        .env_remove("CTX_DATABASE_CA")
-        .env_remove("CTX_MEMORY")
-        .env_remove("CTX_SERVER")
-        .envs(environment.iter().copied())
-        .output()
-        .context("running ctx")
+    let membership = arguments
+        .iter()
+        .any(|argument| *argument == "--grant" || *argument == "--revoke");
+    let run = || {
+        support::binary()
+            .args(arguments)
+            .env("CTX_DATABASE_URL", url)
+            .env_remove("CTX_DATABASE_PASSWORD")
+            .env_remove("CTX_DATABASE_CA")
+            .env_remove("CTX_MEMORY")
+            .env_remove("CTX_SERVER")
+            .envs(environment.iter().copied())
+            .output()
+            .context("running ctx")
+    };
+    if membership {
+        editing_memberships(run)
+    } else {
+        run()
+    }
 }
 
 /// An insert of a record at `path` of `origin`, written by revision `revision`.

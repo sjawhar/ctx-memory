@@ -9,8 +9,8 @@ use ctx_memory::db::{Db, Password, ROLES};
 use tokio_postgres::error::SqlState;
 
 use super::harness::{
-    allowed, link_row, memberships, names, refused, stderr, stdout, succeeded, unique, TestDb,
-    SCHEMA, TABLES,
+    allowed, editing_memberships, link_row, memberships, names, refused, stderr, stdout, succeeded,
+    unique, TestDb, SCHEMA, TABLES,
 };
 
 #[test]
@@ -298,7 +298,7 @@ fn the_library_refuses_an_unknown_role() -> Result<()> {
     // pg_monitor exists on every server, so only ctx's own check can refuse it.
     let unknown = vec![("pg_monitor".to_owned(), user.clone())];
     for (grants, revokes) in [(unknown.clone(), Vec::new()), (Vec::new(), unknown)] {
-        let error = migrate::migrate(&admin, &grants, &revokes)
+        let error = editing_memberships(|| migrate::migrate(&admin, &grants, &revokes))
             .err()
             .context("migrate took a role outside the six")?;
         let message = format!("{error:#}");
@@ -314,7 +314,9 @@ fn the_library_refuses_an_unknown_role() -> Result<()> {
     assert!(memberships(&admin, &user)?.is_empty());
 
     // Control: one of the six is granted.
-    migrate::migrate(&admin, &[("ctx_reader".to_owned(), user.clone())], &[])?;
+    editing_memberships(|| {
+        migrate::migrate(&admin, &[("ctx_reader".to_owned(), user.clone())], &[])
+    })?;
     assert_eq!(
         memberships(&admin, &user)?,
         BTreeSet::from(["ctx_reader".to_owned()])
@@ -376,14 +378,16 @@ fn rejects_overlong_membership_without_changing_prefix_user() -> Result<()> {
     let admin = db.admin()?;
     let long_grant = [("ctx_reader".to_owned(), longer.clone())];
 
-    let error = migrate::migrate(&admin, &long_grant, &[])
+    let error = editing_memberships(|| migrate::migrate(&admin, &long_grant, &[]))
         .err()
         .context("a 64-byte user name was granted a role")?;
     assert!(format!("{error:#}").contains("1 to 63 bytes"), "{error:#}");
     assert!(memberships(&admin, &prefix)?.is_empty());
 
-    migrate::migrate(&admin, &[("ctx_reader".to_owned(), prefix.clone())], &[])?;
-    let error = migrate::migrate(&admin, &[], &long_grant)
+    editing_memberships(|| {
+        migrate::migrate(&admin, &[("ctx_reader".to_owned(), prefix.clone())], &[])
+    })?;
+    let error = editing_memberships(|| migrate::migrate(&admin, &[], &long_grant))
         .err()
         .context("a 64-byte user name had a role revoked")?;
     assert!(format!("{error:#}").contains("1 to 63 bytes"), "{error:#}");
@@ -439,12 +443,14 @@ fn a_revoke_takes_a_role_granted_by_several_grantors() -> Result<()> {
     let (user, _) = db.user("twice")?;
     let grantor = db.group("grantor")?;
     let admin = db.admin()?;
-    admin.blocking(|client| {
-        client.batch_execute(&format!(
-            "GRANT ctx_reader TO {grantor} WITH ADMIN OPTION;
-             GRANT ctx_reader TO {user} GRANTED BY {grantor};
-             GRANT ctx_reader TO {user};"
-        ))
+    editing_memberships(|| {
+        admin.blocking(|client| {
+            client.batch_execute(&format!(
+                "GRANT ctx_reader TO {grantor} WITH ADMIN OPTION;
+                 GRANT ctx_reader TO {user} GRANTED BY {grantor};
+                 GRANT ctx_reader TO {user};"
+            ))
+        })
     })?;
     let grants = |admin: &Db| -> Result<i64> {
         admin.blocking(|client| {
@@ -555,12 +561,14 @@ fn a_failed_migration_leaves_the_ones_before_it_applied() -> Result<()> {
             sql: "CREATE TABLE second_table (); SELECT 1 / 0;".to_owned(),
         },
     ];
-    let error = migrate::migrate_with(
-        &admin,
-        &migrations,
-        &[("ctx_reader".to_owned(), user.clone())],
-        &[],
-    )
+    let error = editing_memberships(|| {
+        migrate::migrate_with(
+            &admin,
+            &migrations,
+            &[("ctx_reader".to_owned(), user.clone())],
+            &[],
+        )
+    })
     .err()
     .context("a failing migration was applied")?;
     assert!(
@@ -765,42 +773,45 @@ fn while_a_run_waits<T>(
                 .map(|row| row.try_get(0))
                 .transpose()?)
         };
-    admin.blocking(|client| {
-        let mut holder = client.transaction()?;
-        ensure!(
-            backend(&mut holder, false)?.is_some(),
-            "the run's connection is not open"
-        );
-        holder.batch_execute(&format!("GRANT {held} TO {holder_user}"))?;
-        let run =
-            std::thread::spawn(move || -> Result<u32> { migrate::migrate(&running, &grants, &[]) });
-        let mut waiting = None;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-        while waiting.is_none() {
-            waiting = backend(&mut holder, true)?;
-            if waiting.is_some() || run.is_finished() {
-                break;
-            }
+    editing_memberships(|| {
+        admin.blocking(|client| {
+            let mut holder = client.transaction()?;
             ensure!(
-                std::time::Instant::now() < deadline,
-                "the run neither blocked nor ended within 600 s"
+                backend(&mut holder, false)?.is_some(),
+                "the run's connection is not open"
             );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let probed = match waiting {
-            Some(pid) => probe(&mut holder, pid),
-            None => Err(anyhow::anyhow!(
-                "the run ended while {held} was held by another session, so its membership \
+            holder.batch_execute(&format!("GRANT {held} TO {holder_user}"))?;
+            let run = std::thread::spawn(move || -> Result<u32> {
+                migrate::migrate(&running, &grants, &[])
+            });
+            let mut waiting = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+            while waiting.is_none() {
+                waiting = backend(&mut holder, true)?;
+                if waiting.is_some() || run.is_finished() {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "the run neither blocked nor ended within 600 s"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let probed = match waiting {
+                Some(pid) => probe(&mut holder, pid),
+                None => Err(anyhow::anyhow!(
+                    "the run ended while {held} was held by another session, so its membership \
                  edits took no lock"
-            )),
-        };
-        drop(holder);
-        let finished = run
-            .join()
-            .map_err(|_| anyhow::anyhow!("the run panicked"))?;
-        let probed = probed.with_context(|| format!("the run ended with {finished:?}"))?;
-        ensure!(finished? == SCHEMA);
-        Ok(probed)
+                )),
+            };
+            drop(holder);
+            let finished = run
+                .join()
+                .map_err(|_| anyhow::anyhow!("the run panicked"))?;
+            let probed = probed.with_context(|| format!("the run ended with {finished:?}"))?;
+            ensure!(finished? == SCHEMA);
+            Ok(probed)
+        })
     })
 }
 

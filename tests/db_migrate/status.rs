@@ -6,7 +6,7 @@ use anyhow::Result;
 use ctx_memory::db::migrate;
 use ctx_memory::db::DERIVE_VERSION;
 
-use super::harness::{names, revision, stderr, succeeded, TestDb, SCHEMA};
+use super::harness::{editing_memberships, names, revision, stderr, succeeded, TestDb, SCHEMA};
 
 #[test]
 fn status_lists_each_sign_in_with_the_roles_it_holds() -> Result<()> {
@@ -32,12 +32,14 @@ fn status_lists_each_sign_in_with_the_roles_it_holds() -> Result<()> {
         "--grant",
         &format!("ctx_restorer={settable}"),
     ])?)?;
-    db.admin()?.blocking(|client| {
-        client.batch_execute(&format!(
-            "GRANT ctx_fetcher TO {admin_only} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
-             GRANT ctx_writer TO {group};
-             GRANT {group} TO {through};"
-        ))
+    editing_memberships(|| {
+        db.admin()?.blocking(|client| {
+            client.batch_execute(&format!(
+                "GRANT ctx_fetcher TO {admin_only} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+                 GRANT ctx_writer TO {group};
+                 GRANT {group} TO {through};"
+            ))
+        })
     })?;
     let lines = succeeded(&db.ctx(&["db", "status"])?)?;
     let ours: BTreeSet<&str> = lines

@@ -9,8 +9,12 @@
 --               declarations and the embedding cache.
 -- ctx_syncer    the mirror job: reads everything; writes the graph for records of origin
 --               reviewed and entities alone, moves the target of any record's link when a
---               reviewed change moves its resolution, stores the vectors of its own records'
---               texts, and writes the reviewed configuration and the mirror's position.
+--               reviewed change moves its resolution, and writes the reviewed configuration
+--               and the mirror's position. It stores no vector: a rule over the records that
+--               carry a text's hash would check a claim it makes itself, since it could set
+--               that hash on a record of its own, store the vector and take the hash off
+--               again in one transaction. The server's fill loop stores the vectors of its
+--               records too.
 -- ctx_reader    reads everything and writes nothing.
 -- ctx_replayer  what a load and a replay write beside ctx_writer: the reviewed configuration,
 --               but no fence, and the mirror's position.
@@ -64,7 +68,7 @@ GRANT USAGE ON SEQUENCE revision_id_seq TO ctx_writer, ctx_syncer;
 -- which carries no window because window_id is not among its columns.
 GRANT INSERT, UPDATE ON marker, marker_page TO ctx_writer;
 GRANT INSERT ON marker_event TO ctx_writer;
-GRANT INSERT ON embedding TO ctx_writer, ctx_fetcher, ctx_syncer;
+GRANT INSERT ON embedding TO ctx_writer, ctx_fetcher;
 GRANT INSERT (pointer, version, scheme, source, stream, thread, thread_key, ts, fetched_at,
               last_seen, json)
   ON source_record TO ctx_writer;
@@ -89,9 +93,9 @@ GRANT SELECT, UPDATE (restoring) ON config_state TO ctx_restorer;
 -- links and citations, and a revision's files), and on the vectors. It takes nothing from reads
 -- and nothing from ctx_writer or, for vectors, ctx_fetcher. From ctx_syncer it takes every
 -- record but those of origin reviewed and entities, the links and citations of those other
--- records but the target of a link, every revision but those of kind config and entities, the
--- files of those other revisions and of a server record, and the vector of any text none of
--- its own records carries. The other roles hold no write grant on any of these tables.
+-- records but the target of a link, every revision but those of kind config and entities, and
+-- the files of those other revisions and of a server record. The other roles hold no write
+-- grant on any of these tables.
 ALTER TABLE record ENABLE ROW LEVEL SECURITY;
 ALTER TABLE revision ENABLE ROW LEVEL SECURITY;
 ALTER TABLE link ENABLE ROW LEVEL SECURITY;
@@ -133,8 +137,3 @@ CREATE POLICY ctx_syncer_origins ON revision_file FOR INSERT TO ctx_syncer
                        WHERE v.id = revision_file.revision_id AND v.kind IN ('config', 'entities'))
               AND NOT EXISTS (SELECT 1 FROM record r
                                WHERE r.path = revision_file.path AND r.origin = 'server'));
-CREATE POLICY ctx_syncer_origins ON embedding FOR INSERT TO ctx_syncer
-  WITH CHECK (EXISTS (SELECT 1 FROM record r
-                       WHERE r.embed_sha256 = embedding.text_sha256
-                         AND r.embed_model = embedding.model
-                         AND r.origin IN ('reviewed', 'entities')));
