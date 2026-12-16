@@ -1,0 +1,8 @@
+{
+  "source": "the replay probe (probes/replay, sjawhar/ctx-memory dddeb6f): expect.txt and threads.txt",
+  "labeller": "the replay probe's expect.txt, converted line for line",
+  "case": "probe-grader-pinned-unchanged",
+  "note": "a repeated message changes nothing",
+  "split": "public",
+  "unit": "probe"
+}

@@ -1,0 +1,2 @@
+questions/permission-for-snapshot-use.md	status	open
+questions/permission-for-snapshot-use.md	cites	echo:C0EXAMPLE02/300

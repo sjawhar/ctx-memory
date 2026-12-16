@@ -1,0 +1,2 @@
+questions/which-machine-decides-the-model.md	status	answered
+questions/which-machine-decides-the-model.md	cites	echo:C0EXAMPLE00/1201

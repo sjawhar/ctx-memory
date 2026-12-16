@@ -1,0 +1,1060 @@
+#!/usr/bin/env bash
+# The offline eval (evals/README.md): each case's threads through the ingest of the image under
+# test, k runs a case, each scored by its end state against the case's expect.txt, and pass^k with
+# its interval; or recall@N of `ctx search` on a pinned tree.
+#
+#   scripts/eval run --cases <dir> --out <dir> --max-cost <usd> (--image <ref> | --installed)
+#                    [--select <file>] [--k <n>] [--engine replay|windows] [--model <provider/id>]
+#                    [--jobs <n>] [--port-base <n>] [--env NAME=VALUE]...
+#                    [--judge-calibration <set.jsonl>] [<judge>]
+#   scripts/eval summarize <out dir>...
+#   scripts/eval score --case <dir> --run <run dir> [--judge-calibration <set.jsonl>] [<judge>]
+#   scripts/eval calibrate --set <set.jsonl> [--out <file>] [<judge>]
+#   scripts/eval search --queries <tsv> --tree <dir> [--limit <n>] [--ctx <file>]
+# where <judge>, for a judge other than the pinned evals/judge.json, is
+#   --judge <judge.json> --judge-sha256 <its sha256> --prompt-sha256 <its prompt's sha256>
+#
+# `run` prints `eval: case <id> run <k>: pass|fail <reason>` as each run ends, then the summary:
+# the cost line, with the cost a run and the total --max-cost is held to; the per-run pass rate
+# with its interval; the judge's two lines when it was calibrated; pass^k over units and, last,
+# C-eval's summary line:
+#   eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass rate <r>
+# A reader finds each line by its prefix (evals/README.md). It writes the cases, their units and k
+# it was asked for to <out>/plan.json, each run's files under <out>/runs/<case>/<k>/
+# (evals/run-case.sh lists them; judge.jsonl holds the judge's verdicts and judge-calls.jsonl each
+# call's cost), one line a run to <out>/runs.tsv, one line a retried attempt to
+# <out>/retries.tsv, and the printed lines to <out>/summary.txt. A run that could not be set up or
+# judged is tried once more; a run that still cannot, or a stop at --max-cost, leaves the eval
+# incomplete: it prints why, what the eval spent in all once every run and judging has ended, and
+# no summary line, and exits 1. `summarize` prints the summary of
+# several out directories as one eval, as a run split across machines needs; each must hold every
+# run its plan.json asked for, once, and the plans one k, one engine, one image, one model and one
+# judge and no case twice. `score` scores one run's files again. `search` prints the ctx it used,
+# one line a query and last
+#   eval: search: <q> queries, recall@<n> <r> (95% interval <lo>–<hi>), <h> of <e> expected records
+#
+# A line's claim, its fourth column, is read by the judge (evals/judge.sh), the model and prompt
+# that judge.json sets, with the record's whole text. The judge's settings file and its prompt are
+# each pinned by their sha256: the default evals/judge.json by JUDGE_SHA256 and PROMPT_SHA256
+# below, another --judge by --judge-sha256 and --prompt-sha256; either mismatch stops the eval
+# before any call. `run` needs
+# --judge-calibration when a case it runs has one: it first runs the judge on that calibration set
+# and prints a line for each item the judge disagrees with, asserts against the rest, then the two
+# judge lines, as `calibrate` does:
+#   eval: judge calibration <id>: want <label>, got <verdict>
+#   eval: judge <model>: agreement <a> on <n> labelled assertions and denials
+#   eval: judge agreement 95% interval <lo>–<hi>, prompt <sha256, 12 hex>, calibration $<cost>
+# A calibration below judge.json's min_agreement, or with an item the judge gave no verdict, stops
+# the eval before any run, and a calibration set that a judge always or never asserting would pass
+# is refused. A judge that gives no usable answer for a run's claim leaves the run with no verdict,
+# as a run that could not be set up has.
+#
+# --image builds evals/Dockerfile on the image and runs each run in a container of it, on the
+# host's network, with its own server port (--port-base and up, one a concurrent run). --installed
+# runs evals/run-case.sh here, with the runner and ctx on PATH, as inside an image of the runner.
+# --max-cost stops every run once the turns' costs in all the runs' job logs and the judge's calls
+# pass it, as scripts/replay-probe stops its container; a turn or a judge call with no cost counts
+# as a stop too, since the cap cannot count it. A container create runs beside the cost watch, so
+# a create the daemon holds does not hold the watch. CTX_MODEL_BASE_URL and ANTHROPIC_API_KEY
+# reach the runner, which needs both, and the judge; --model sets CTX_MODEL, else the image's own
+# is used; --env passes more of the runner's settings, such as the CTX_CYCLE_MAX_WINDOWS a
+# deployment sets.
+set -euo pipefail
+
+repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+evals="$repo/evals"
+
+die() { echo "eval: $*" >&2; exit 2; }
+usage() { sed -n '6,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# The judge the eval uses unless --judge names another: evals/judge.json and the prompt it names,
+# each pinned by its sha256. A change to either is a judge change: pin its new sha256 here, in the
+# same commit, and run the calibration set again.
+JUDGE_SHA256=f9c1d015b80092534042c0f319b43ad9b59ee09522cedbf55fb23672149fe419
+PROMPT_SHA256=05cd2602c7b1c9f6878754c475bce114dd30285f8ffc08cb5bb0fd457ca1ca30
+judge='' judge_pin='' prompt_pin=''
+
+# Settles the judge once the arguments are read: the pinned default, or an alternate --judge with
+# both its pins. Pins without --judge would loosen the default's, so they are refused.
+resolve_judge() {
+    if [ -z "$judge" ]; then
+        [ -z "$judge_pin$prompt_pin" ] ||
+            die '--judge-sha256 and --prompt-sha256 pin an alternate --judge; the default judge is pinned in scripts/eval'
+        judge="$evals/judge.json" judge_pin="$JUDGE_SHA256" prompt_pin="$PROMPT_SHA256"
+    elif [ -z "$judge_pin" ] || [ -z "$prompt_pin" ]; then
+        die "an alternate --judge needs --judge-sha256 and --prompt-sha256, the sha256 of $judge and of the prompt it names"
+    fi
+}
+
+# The sha256 of file $1.
+sha256_of() {
+    local sum
+    sum="$(sha256sum <"$1")" || return 1
+    printf '%s\n' "${sum%% *}"
+}
+
+# Prints the judge's settings (evals/judge.sh --check) once its settings file and its prompt have
+# the sha256 resolve_judge pinned; stops the eval otherwise, before any call.
+pinned_judge() {
+    local sum settings prompt
+    [ -f "$judge" ] || die "cannot read the judge settings $judge"
+    sum="$(sha256_of "$judge")" || die "cannot read the judge settings $judge"
+    [ "$sum" = "$judge_pin" ] ||
+        die "the judge settings $judge have sha256 $sum, not the pinned $judge_pin: a judge change pins its new sha256 (in scripts/eval for evals/judge.json, with --judge-sha256 for another) and runs the calibration set again"
+    settings="$("$evals/judge.sh" --judge "$judge" --check)" || exit 2
+    prompt="$(jq -r .prompt <<<"$settings")" || die "cannot read the judge settings $judge"
+    case "$prompt" in /*) ;; *) prompt="$repo/$prompt" ;; esac
+    sum="$(sha256_of "$prompt")" || die "cannot read the judge prompt $prompt"
+    [ "$sum" = "$prompt_pin" ] ||
+        die "the judge prompt $prompt has sha256 $sum, not the pinned $prompt_pin: a judge change pins its new sha256 (in scripts/eval for evals/judge.json, with --prompt-sha256 for another) and runs the calibration set again"
+    printf '%s\n' "$settings"
+}
+
+# The lines of file $1 that are neither empty nor comments.
+content_lines() { grep -v '^[[:space:]]*$' "$1" | grep -v '^#' || :; }
+
+# Turn costs of run directory $1's job log: `<sum> <turns> <turns with no cost>`. A cost that is
+# not a number of dollars at or above 0 is no cost, as scripts/replay-probe reads one.
+run_cost() {
+    if [ -f "$1/run.log" ]; then
+        jq -Rr 'fromjson? | objects | select(.type? == "message_end")
+            | (.cost | numbers | select(. >= 0)) // "unknown"' "$1/run.log" |
+            awk -v format="${2:-%.6f}" '$1 == "unknown" {u++; n++; next} {s += $1; n++} END {printf format " %d %d\n", s, n, u}'
+    else
+        echo '0.000000 0 0'
+    fi
+}
+
+# Judge costs of a judge.jsonl or calibration.jsonl, $1: `<sum> <calls> <lines with no cost>`, as
+# run_cost answers for turns; a file that does not exist holds none. A line whose cost is null
+# holds a call that carried no cost.
+judge_cost() {
+    if [ -f "$1" ]; then
+        jq -r 'if (.calls | type) == "number" and ((.cost | type) == "number" and .cost >= 0) then "\(.cost) \(.calls)"
+            elif (.calls | type) == "number" and .cost == null then "unknown \(.calls)"
+            else error("a judge line without its cost and calls") end' "$1" |
+            awk -v format="${2:-%.6f}" '$1 == "unknown" {u++; c += $2; next} {s += $1; c += $2} END {printf format " %d %d\n", s, c, u}'
+    else
+        echo '0.000000 0 0'
+    fi
+}
+
+# Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`. The judge's
+# verdicts are the run's judge.jsonl, none when the run holds none.
+score_run() {
+    local report
+    local -a judged=(--argjson judge '[]')
+    [ ! -f "$2/judge.jsonl" ] || judged=(--slurpfile judge "$2/judge.jsonl")
+    report="$(jq -n -L "$evals" --rawfile expect "$1/expect.txt" --slurpfile end "$2/end.jsonl" \
+        --slurpfile run "$2/run.json" "${judged[@]}" -f "$evals/score.jq")" || return 1
+    printf '%s' "$report" | jq -r '
+        if .outcome == "pass" then "pass\t\(.met) of \(.total) expectations met"
+        else "fail\t\(.reasons[0])\(if (.reasons|length) > 1 then " (and \((.reasons|length) - 1) more)" else "" end); \(.met) of \(.total) expectations met"
+        end'
+}
+
+# Stops the eval unless file $1 is a calibration set of the judge whose settings are $2: one item
+# a line, {id, case, claim, text, label}, each id once, each claim a sentence on one line without
+# a tab, and each label asserts, denies or absent; and one that a judge giving one verdict to every
+# item fails. A judge that always asserts agrees with the asserts items, one that never asserts
+# with the rest, so neither share may reach the min_agreement the settings pin.
+check_calibration_set() {
+    local problem
+    [ -f "$1" ] || die "cannot read the calibration set $1"
+    problem="$(jq -Rrn --argjson settings "$2" '
+        [inputs] | to_entries | map(select(.value | test("^[[:space:]]*$") | not)) as $lines
+        | ($lines | map(.value | try fromjson catch null)) as $items
+        | ($items | length) as $n
+        | ([$items[] | select(.label? == "asserts")] | length) as $asserts
+        | $settings.min_agreement as $min
+        | if ($lines | length) == 0 then "holds no item"
+          else first(($lines[] | (.key + 1) as $n | .value | (try fromjson catch null) as $item
+                | select(($item | type) != "object"
+                    or any($item.id, $item.case, $item.claim, $item.text, $item.label; type != "string")
+                    or ($item.id | test("^[^\t\r\n]*[^[:space:]][^\t\r\n]*$") | not)
+                    or ($item.claim | test("^[^\t\r\n]*[^[:space:]][^\t\r\n]*$") | not)
+                    or ($item.label | IN("asserts", "denies", "absent") | not))
+                | "line \($n) is not {id, case, claim, text, label}, with an id and a claim each on one line, and a label of asserts, denies or absent: \(.[0:200])"),
+              ($items | map(.id) | group_by(.)[] | select(length > 1) | "names item \(.[0]) twice"),
+              (if $asserts / $n >= $min then "lets a judge that always asserts agree with \($asserts) of its \($n) items, at or above the min_agreement \($min) the judge pins: it needs more items labelled denies or absent" else empty end),
+              (if ($n - $asserts) / $n >= $min then "lets a judge that never asserts agree with \($n - $asserts) of its \($n) items, at or above the min_agreement \($min) the judge pins: it needs more items labelled asserts" else empty end)
+              ) // "" end' "$1")" ||
+        die "cannot read the calibration set $1"
+    [ -z "$problem" ] || die "the calibration set $1 $problem"
+}
+
+# The two judge lines of calibration summary $1 (calibration.json): the agreement, as C-eval
+# names it, and its interval, prompt and cost. When $2, the number of calibrations summarised, is
+# more than one, the interval line says its cost is the one shard's whose agreement it shows.
+judge_lines() {
+    local fields model sha agreed n cost lo hi
+    fields="$(jq -r '[.model, .prompt_sha256[0:12], .agreed, .n, .cost] | @tsv' "$1")" || return 1
+    IFS=$'\t' read -r model sha agreed n cost <<<"$fields"
+    read -r lo hi < <(awk -v x="$agreed" -v n="$n" -f "$evals/stats.awk" </dev/null) || return 1
+    awk -v model="$model" -v sha="$sha" -v a="$agreed" -v n="$n" -v cost="$cost" -v lo="$lo" -v hi="$hi" \
+        -v shards="${2:-1}" 'BEGIN {
+        printf "eval: judge %s: agreement %.3f on %d labelled assertions and denials\n", model, a / n, n
+        printf "eval: judge agreement 95%% interval %s\342\200\223%s, prompt %s, calibration $%.6f%s\n", lo, hi, sha, cost, (shards > 1 ? " in the shard of lowest agreement" : "")
+    }'
+}
+
+# The judge's calibration report: the verdicts $1 the judge (settings $2) gave a calibration set.
+# Agreement is binary: a verdict agrees with its label when both are asserts or neither is, so an
+# absent label counts as a denial. It prints a line for each item that disagrees, writes the
+# summary $3 (calibration.json: model, prompt_sha256, agreed, n, cost, calls, min_agreement), and
+# prints the two judge lines. It answers 1 when an item has no verdict or a call no cost, so the
+# calibration is incomplete, and 3 when the agreement is below judge.json's min_agreement.
+calibration_report() {
+    local counts n agree none cost calls unknown
+    jq -r 'if .verdict == null then "eval: judge calibration \(.id): no verdict: \(.reason)"
+        elif (.verdict == "asserts") != (.label == "asserts") then "eval: judge calibration \(.id): want \(.label), got \(.verdict)"
+        else empty end' "$1" || return 2
+    counts="$(jq -rs '"\(length) \(map(select(.verdict != null and ((.verdict == "asserts") == (.label == "asserts")))) | length) \(map(select(.verdict == null)) | length)"' "$1")" ||
+        return 2
+    read -r n agree none <<<"$counts"
+    counts="$(judge_cost "$1")" || return 2
+    read -r cost calls unknown <<<"$counts"
+    if [ "$none" -gt 0 ]; then
+        echo "eval: judge calibration incomplete: $none of $n items have no verdict, so no agreement"
+        return 1
+    fi
+    if [ "$unknown" -gt 0 ]; then
+        echo "eval: judge calibration incomplete: the calls of $unknown items carried no cost, so its cost is unknown"
+        return 1
+    fi
+    jq -n --argjson settings "$2" --argjson agreed "$agree" --argjson n "$n" --argjson cost "$cost" --argjson calls "$calls" \
+        '{model: $settings.model, prompt_sha256: $settings.prompt_sha256, agreed: $agreed, n: $n, cost: $cost,
+          calls: $calls, min_agreement: $settings.min_agreement}' >"$3" || return 2
+    judge_lines "$3" || return 2
+    if ! jq -e '.agreed / .n >= .min_agreement' "$3" >/dev/null; then
+        jq -r '"eval: judge calibration failed: agreement \(.agreed) of \(.n) is below the min_agreement \(.min_agreement) judge.json pins, so its verdicts cannot score a run"' "$3"
+        return 3
+    fi
+}
+
+# The pairs the judge answers for case directory $1's run directory $2 (evals/expect.jq,
+# claim_pairs), one JSON object a line.
+judge_pairs() {
+    jq -nc -L "$evals" --rawfile expect "$1/expect.txt" --slurpfile end "$2/end.jsonl" \
+        'include "expect"; claim_pairs(expectations($expect); $end | map(end_entry))[]'
+}
+
+# The first pair of verdicts file $1 the judge gave no verdict, `<path>: <why>`, or nothing.
+unjudged() {
+    jq -rn 'first(inputs | select(.verdict == null) | "\(.path): \(.reason)") // empty' "$1"
+}
+
+# The cost line and the summary lines of out directories $@, once each holds every run its
+# plan.json asked for, once, and the plans agree on k, the engine, the image, the model and the
+# judge and share no case. A plan.json, runs.tsv or retries.tsv line that is not as `run` writes it
+# stops it. A case is in one plan, so in one unit. Each directory whose plan names a judge holds
+# its calibration.json, of that judge, with the min_agreement it pins and an agreement at or above
+# it; the calibrations of all the directories ran one model and one prompt, and the judge lines are
+# those of the lowest agreement among them. With more than one, the cost line sums them "across N
+# shards" and the interval line gives the one shard's cost.
+summarize() {
+    local dir rows problem calibrations calibration lowest judged shards
+    for dir in "$@"; do
+        [ -f "$dir/plan.json" ] && [ -f "$dir/runs.tsv" ] || die "$dir has no plan.json or runs.tsv: not an out directory of scripts/eval run"
+    done
+    if ! problem="$(for dir in "$@"; do jq -c --rawfile runs "$dir/runs.tsv" --arg dir "$dir" '
+            if (.ids | type) == "array" and all(.ids[]; type == "string")
+                and (.k | type) == "number" and .k >= 1 and .k == (.k | floor)
+                and (.engine | IN("replay", "windows")) and all(.image, .model; type == "string")
+                and ((.units // {}) | type) == "object"
+                and (.ids as $ids | all((.units // {}) | to_entries[];
+                    (.key | IN($ids[])) and (.value | type) == "string"
+                    and (.value | test("^[^\t\r\n]*[^[:space:]][^\t\r\n]*$"))))
+                and (.judge == null or (.judge | type) == "object")
+            then {dir: $dir, ids, k, engine, image, model, judge,
+                  rows: [$runs | split("\n")[] | select(length > 0) | split("\t") | {id: .[0], n: .[1]}]}
+            else error("\($dir)/plan.json is not as scripts/eval run writes it") end' "$dir/plan.json" || exit 1
+        done | jq -rs '
+            # Runs, each `<case>\t<run>`, as a refusal names them.
+            def named: map(sub("\t"; " run ")) | join(", ");
+            ([.[].k] | unique) as $ks | ([.[].engine] | unique) as $engines
+            | ([.[].image] | unique) as $images | ([.[].model] | unique) as $models
+            | ([.[].judge | select(. != null)] | unique) as $judges
+            | ([.[].ids[]] | group_by(.) | map(select(length > 1) | .[0])) as $twice
+            | if ($ks | length) != 1 then "the out directories ask for different k: \($ks | map(tostring) | join(", "))"
+              elif ($engines | length) != 1 then "the out directories ran different engines: \($engines | join(", "))"
+              elif ($images | length) != 1 then "the out directories ran different images: \($images | join(", "))"
+              elif ($models | length) != 1 then "the out directories ran different models: \($models | map(if . == "" then "(named by the image)" else . end) | join(", "))"
+              elif ($judges | length) > 1 then "the out directories ran different judges: \($judges | map("\(.model) (prompt \(.prompt_sha256 // "" | .[0:12]))") | join(", "))"
+              elif ($twice | length) > 0 then "a case is in more than one out directory: \($twice | join(" "))"
+              else first(.[] | . as $d
+                | ([$d.ids[] as $id | range(1; $d.k + 1) | "\($id)\t\(.)"] | sort) as $want
+                | ([$d.rows[] | "\(.id)\t\(.n)"] | sort) as $got
+                | select($want != $got)
+                # As many runs as the plan asks for can still be the wrong ones: name what differs.
+                | ($got | group_by(.) | map(select(length > 1) | .[0])) as $twice
+                | "\($d.dir) does not hold each run its plan.json asks for (\($d.ids | length) cases, k=\($d.k)) once: \([
+                    if ($want - $got) != [] then "it lacks \($want - $got | named)" else empty end,
+                    if ($got - $want) != [] then "its plan does not ask for \($got - $want | named)" else empty end,
+                    if $twice != [] then "it holds \($twice | named) twice" else empty end
+                  ] | join("; "))"
+                ) // "" end')"; then
+        die 'cannot read the out directories'"'"' plan.json and runs.tsv'
+    fi
+    [ -z "$problem" ] || die "$problem"
+    rows="$(for dir in "$@"; do cat "$dir/runs.tsv"; done | sed '/^$/d')"
+    [ -n "$rows" ] || die 'no run to summarise'
+    # Each out directory's calibration of the judge, as `run` saved it: of the judge its plan
+    # names, with the min_agreement that judge pins, and at or above it. A plan that names a judge
+    # calibrated one. A calibration it refuses is a line {problem}, which stops it with one plain
+    # line; one it cannot read at all stops it as unreadable.
+    calibrations="$(for dir in "$@"; do
+        judged="$(jq -r '.judge != null' "$dir/plan.json")" || exit 1
+        if [ -f "$dir/calibration.json" ]; then
+            jq -c --arg dir "$dir" --slurpfile plan "$dir/plan.json" '
+                $plan[0].judge as $judge
+                | if type == "object" and all(.model, .prompt_sha256; type == "string")
+                    and all(.agreed, .n, .cost, .calls, .min_agreement; type == "number") and .n > 0 and .agreed >= 0 and .agreed <= .n
+                    and .min_agreement >= 0 and .min_agreement <= 1
+                then if $judge == null then {problem: "\($dir)/calibration.json calibrated a judge its plan.json does not name"}
+                     elif $judge.model != .model or $judge.prompt_sha256 != .prompt_sha256 then
+                       {problem: "\($dir)/calibration.json calibrated \(.model) (prompt \(.prompt_sha256[0:12])), not the judge its plan.json names"}
+                     elif $judge.min_agreement != .min_agreement then
+                       {problem: "\($dir)/calibration.json holds min_agreement \(.min_agreement), not the \($judge.min_agreement) its plan.json'"'"'s judge pins"}
+                     elif .agreed / .n < .min_agreement then
+                       {problem: "\($dir)/calibration.json agreed with \(.agreed) of \(.n) items (\(.agreed / .n * 1000 | round / 1000)), below the min_agreement \(.min_agreement) its judge pins, so its verdicts cannot score a run"}
+                     else {dir: $dir} + . end
+                else {problem: "\($dir)/calibration.json is not as scripts/eval run writes it"} end' "$dir/calibration.json" || exit 1
+        elif [ "$judged" = true ]; then
+            jq -nc --arg dir "$dir" \
+                '{problem: "\($dir) names a judge but holds no calibration.json, so how far its judge agreed with labels is unknown"}'
+        fi
+    done)" || die 'cannot read the out directories'"'"' calibrations'
+    problem="$(printf '%s\n' "$calibrations" | jq -rs 'first(.[] | .problem // empty) // ""')" ||
+        die 'cannot read the out directories'"'"' calibrations'
+    [ -z "$problem" ] || die "$problem"
+    calibration='0 0 0' lowest='' shards=0
+    if [ -n "$calibrations" ]; then
+        problem="$(printf '%s\n' "$calibrations" | jq -rs '
+            ([.[].model] | unique) as $models | ([.[].prompt_sha256] | unique) as $prompts
+            | if ($models | length) > 1 then "the out directories calibrated different judge models: \($models | join(", "))"
+              elif ($prompts | length) > 1 then "the out directories calibrated different judge prompts: \($prompts | map(.[0:12]) | join(", "))"
+              else "" end')" || die 'cannot read the out directories'"'"' calibrations'
+        [ -z "$problem" ] || die "$problem"
+        calibration="$(printf '%s\n' "$calibrations" | jq -rs '"\(map(.cost) | add) \(map(.calls) | add) \(length)"')" ||
+            die 'cannot read the out directories'"'"' calibrations'
+        shards="${calibration##* }"
+        lowest="$(mktemp)"
+        printf '%s\n' "$calibrations" | jq -s 'min_by(.agreed / .n)' >"$lowest" ||
+            die 'cannot read the out directories'"'"' calibrations'
+    fi
+    # runs.tsv's and retries.tsv's judge columns trail the others: a line written before the judge
+    # existed lacks them, and spent nothing on it.
+    {
+        printf '%s\n' "$rows" | sed 's/^/run\t/'
+        for dir in "$@"; do [ ! -f "$dir/retries.tsv" ] || sed '/^$/d; s/^/retry\t/' "$dir/retries.tsv"; done
+    } | awk -F '\t' -v calibration="$calibration" '
+        function bad(file) {print "eval: cannot read a line of " file ": " substr($0, index($0, "\t") + 1) > "/dev/stderr"; failed = 1; exit 1}
+        $1 == "run" && ((NF != 10 && NF != 12) || ($5 != "unknown" && $5 !~ /^[0-9]+([.][0-9]+)?$/) || $6 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ \
+            || (NF == 12 && (($11 != "unknown" && $11 !~ /^[0-9]+([.][0-9]+)?$/) || $12 !~ /^[0-9]+$/))) {bad("runs.tsv")}
+        $1 == "retry" && ((NF != 7 && NF != 9) || $5 !~ /^[0-9]+([.][0-9]+)?$/ || $6 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ \
+            || (NF == 9 && (($8 != "unknown" && $8 !~ /^[0-9]+([.][0-9]+)?$/) || $9 !~ /^[0-9]+$/))) {bad("retries.tsv")}
+        $1 == "retry" {rn++; rs += $5; if ($6 == 0) ru++; if (NF == 9) {if ($8 == "unknown") ju++; else rs += $8}; next}
+        $5 == "unknown" {u++} {n++; turns += $6; nocost += $7; if ($5 != "unknown") s += $5}
+        NF == 12 {jc += $12; if ($11 == "unknown") ju++; else js += $11}
+        END {
+            if (failed) exit 1
+            split(calibration, c, " ")
+            printf "eval: cost $%.6f over %d runs ($%.6f a run), %d turns, %d turns with no cost, %d runs with no cost line; judge $%.6f in %d calls%s, $%.6f a run (calibration $%.6f in %d calls%s); $%.6f more in %d retried attempts, %d with no cost line; total $%.6f\n", s, n, s / n, turns, nocost, u + 0, js, jc + 0, (ju ? sprintf(", %d judgements with no cost", ju) : ""), js / n, c[1], c[2], (c[3] > 1 ? sprintf(" across %d shards", c[3]) : ""), rs, rn + 0, ru + 0, s + js + c[1] + rs
+        }'
+    # Each run with its case's unit, empty for a case that names none. The judge lines go between
+    # the per-run line and the units line.
+    judged=''
+    if [ -n "$lowest" ]; then
+        judged="$(judge_lines "$lowest" "$shards")" || die 'cannot read the out directories'"'"' calibrations'
+        rm -f -- "$lowest"
+    fi
+    printf '%s\n' "$rows" | cut -f 1-3 |
+        awk -F '\t' -v OFS='\t' 'FILENAME == ARGV[1] {unit[$1] = $2; next} {print $1, $2, $3, unit[$1]}' \
+            <(for dir in "$@"; do jq -r '(.units // {}) as $units | .ids[] as $id | "\($id)\t\($units[$id] // "")"' "$dir/plan.json"; done) - |
+        EVAL_JUDGE_LINES="$judged" awk -F '\t' -f "$evals/stats.awk"
+}
+
+cmd="${1:-}"
+[ -n "$cmd" ] || usage
+shift
+
+case "$cmd" in
+score)
+    case_dir='' run_dir='' calibration=''
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || usage
+        case "$1" in
+        --case) case_dir="$2" ;; --run) run_dir="$2" ;; --judge-calibration) calibration="$2" ;;
+        --judge) judge="$2" ;; --judge-sha256) judge_pin="$2" ;; --prompt-sha256) prompt_pin="$2" ;;
+        *) usage ;;
+        esac
+        shift 2
+    done
+    [ -n "$case_dir" ] && [ -n "$run_dir" ] || usage
+    resolve_judge
+    # With --judge-calibration, the judge is calibrated first, then answers the run's claims into
+    # its judge.jsonl, which must not exist yet: a run's verdicts are never written over.
+    if [ -n "$calibration" ]; then
+        [ -f "$case_dir/expect.txt" ] && [ -f "$run_dir/end.jsonl" ] || die "cannot read $case_dir/expect.txt or $run_dir/end.jsonl"
+        [ ! -e "$run_dir/judge.jsonl" ] ||
+            die "$run_dir already holds judge.jsonl: score it without --judge-calibration, or move judge.jsonl away first"
+        settings="$(pinned_judge)" || exit 2
+        check_calibration_set "$calibration" "$settings"
+        cache="$(mktemp -d)"
+        trap 'rm -rf "$cache"' EXIT
+        "$evals/judge.sh" --judge "$judge" --cache "$cache" <"$calibration" >"$cache/calibration.jsonl" || exit 2
+        calibration_report "$cache/calibration.jsonl" "$settings" "$cache/calibration.json" || exit 1
+        judge_pairs "$case_dir" "$run_dir" | "$evals/judge.sh" --judge "$judge" --cache "$cache" >"$run_dir/judge.jsonl" ||
+            die "the judge could not answer $run_dir's claims"
+        unanswered="$(unjudged "$run_dir/judge.jsonl")" || die "cannot read $run_dir/judge.jsonl"
+        [ -z "$unanswered" ] || { echo "eval: no verdict: the judge gave no usable answer for $unanswered" >&2; exit 1; }
+    fi
+    score_run "$case_dir" "$run_dir"
+    exit 0
+    ;;
+summarize)
+    [ "$#" -gt 0 ] || usage
+    summarize "$@"
+    exit 0
+    ;;
+search)
+    queries='' tree='' limit=10 ctx_bin=ctx
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || usage
+        case "$1" in
+        --queries) queries="$2" ;; --tree) tree="$2" ;; --limit) limit="$2" ;; --ctx) ctx_bin="$2" ;;
+        *) usage ;;
+        esac
+        shift 2
+    done
+    [ -f "$queries" ] && [ -d "$tree" ] || usage
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || die "--limit must be a positive number: '$limit'"
+    state="$(mktemp -d)"
+    trap 'rm -rf "$state"' EXIT
+    version="$("$ctx_bin" --version 2>/dev/null)" || die "cannot run $ctx_bin --version"
+    # Every record a query expects is one the tree holds, named as ctx's hits name it: relative to
+    # the tree's root, with no `.` or `..` part, and a markdown record `ctx record show` reads. A
+    # path written otherwise, or a typo, would score as a miss.
+    n=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        IFS=$'\t' read -r -a fields <<<"$line"
+        [ "${#fields[@]}" -ge 2 ] || die "query line $n is not <query>\\t<path>[\\t<path>...]: $line"
+        for path in "${fields[@]:1}"; do
+            if [[ $path == /* || $path == */ || $path == *//* || /$path/ == */./* || /$path/ == */../* ]]; then
+                die "query line $n expects $path, which is not a record path as ctx's hits name one: relative to the tree's root, with no empty, . or .. part"
+            fi
+            CTX_SERVER='' CTX_STATE_DIR="$state" "$ctx_bin" --memory "$tree" record show -- "$path" >/dev/null 2>"$state/why" ||
+                die "query line $n expects $path, which is not a record of $tree: $(head -n 1 "$state/why")"
+        done
+    done < <(content_lines "$queries")
+    printf 'eval: search with %s on %s\n' "$version" "$tree"
+    n=0 hits=0 expected=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        IFS=$'\t' read -r -a fields <<<"$line"
+        [ "${#fields[@]}" -ge 2 ] || die "query line $n is not <query>\\t<path>[\\t<path>...]: $line"
+        query="${fields[0]}"
+        # An empty CTX_SERVER reads the tree named here even where a user config names a server.
+        answer="$(CTX_SERVER='' CTX_STATE_DIR="$state" "$ctx_bin" --memory "$tree" --json search --limit "$limit" -- "$query")" ||
+            die "ctx search failed on query $n: $query"
+        found="$(printf '%s' "$answer" | jq -r '.data.hits[].path' | sort -u)" ||
+            die "cannot read ctx search's hits for query $n: $query"
+        h=0
+        for path in "${fields[@]:1}"; do
+            if printf '%s\n' "$found" | grep -Fxq -- "$path"; then h=$((h + 1)); fi
+        done
+        e=$((${#fields[@]} - 1))
+        hits=$((hits + h)) expected=$((expected + e))
+        printf 'eval: search query %d: %d of %d expected records in the top %d: %s\n' "$n" "$h" "$e" "$limit" "$query"
+    done < <(content_lines "$queries")
+    [ "$n" -gt 0 ] || die "$queries holds no query"
+    read -r lo hi < <(awk -v x="$hits" -v n="$expected" -f "$evals/stats.awk" </dev/null)
+    awk -v q="$n" -v l="$limit" -v h="$hits" -v e="$expected" -v lo="$lo" -v hi="$hi" \
+        'BEGIN {printf "eval: search: %d queries, recall@%d %.3f (95%% interval %s\342\200\223%s), %d of %d expected records\n", q, l, h / e, lo, hi, h, e}'
+    exit 0
+    ;;
+calibrate)
+    set_file='' results=''
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || usage
+        case "$1" in
+        --set) set_file="$2" ;; --out) results="$2" ;;
+        --judge) judge="$2" ;; --judge-sha256) judge_pin="$2" ;; --prompt-sha256) prompt_pin="$2" ;;
+        *) usage ;;
+        esac
+        shift 2
+    done
+    [ -n "$set_file" ] || usage
+    resolve_judge
+    settings="$(pinned_judge)" || exit 2
+    check_calibration_set "$set_file" "$settings"
+    cache="$(mktemp -d)"
+    trap 'rm -rf "$cache"' EXIT
+    results="${results:-$cache/calibration.jsonl}"
+    "$evals/judge.sh" --judge "$judge" --cache "$cache" <"$set_file" >"$results" || exit 2
+    status=0
+    calibration_report "$results" "$settings" "$cache/calibration.json" || status=$?
+    # Incomplete (1) and below min_agreement (3) both fail the calibration.
+    [ "$status" -ne 3 ] || status=1
+    exit "$status"
+    ;;
+run) ;;
+*) usage ;;
+esac
+
+cases_dir='' out='' max_cost='' image='' installed='' select_file='' k=3 engine=replay model='' jobs=4 port_base=18181
+calibration=''
+envs=()
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --installed ]; then installed=1; shift; continue; fi
+    [ "$#" -ge 2 ] || usage
+    case "$1" in
+    --cases) cases_dir="$2" ;;
+    --out) out="$2" ;;
+    --max-cost) max_cost="$2" ;;
+    --image) image="$2" ;;
+    --select) select_file="$2" ;;
+    --k) k="$2" ;;
+    --engine) engine="$2" ;;
+    --model) model="$2" ;;
+    --jobs) jobs="$2" ;;
+    --port-base) port_base="$2" ;;
+    --judge) judge="$2" ;;
+    --judge-sha256) judge_pin="$2" ;;
+    --prompt-sha256) prompt_pin="$2" ;;
+    --judge-calibration) calibration="$2" ;;
+    --env)
+        [[ $2 =~ ^[A-Z][A-Z0-9_]*=.*$ ]] || die "--env takes NAME=VALUE: '$2'"
+        envs+=("$2")
+        ;;
+    *) usage ;;
+    esac
+    shift 2
+done
+[ -n "$cases_dir" ] && [ -n "$out" ] || usage
+resolve_judge
+if { [ -n "$image" ] && [ -n "$installed" ]; } || { [ -z "$image" ] && [ -z "$installed" ]; }; then
+    die 'give one of --image <ref> and --installed'
+fi
+if ! [[ $max_cost =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || ! awk -v c="$max_cost" 'BEGIN {exit !(c + 0 > 0)}'; then
+    die "--max-cost must be a positive number of dollars: '$max_cost'"
+fi
+[[ $k =~ ^[1-9][0-9]*$ ]] || die "--k must be a positive number: '$k'"
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive number: '$jobs'"
+[[ $port_base =~ ^[1-9][0-9]*$ ]] && [ "$((port_base + jobs))" -le 65535 ] || die "--port-base must leave --jobs ports below 65536: '$port_base'"
+case "$engine" in replay | windows) ;; *) die "--engine must be replay or windows: '$engine'" ;; esac
+[ -n "${CTX_MODEL_BASE_URL:-}" ] || die 'CTX_MODEL_BASE_URL is required: the runner sends its model calls there'
+[ -n "${ANTHROPIC_API_KEY:-}" ] || die 'ANTHROPIC_API_KEY is required: the key the runner gives its model calls'
+[ -d "$cases_dir" ] || die "cannot read --cases $cases_dir"
+cases_dir="$(CDPATH='' cd -- "$cases_dir" && pwd)"
+
+# The cases: each directory under --cases, or the ones --select lists, one id a line. A case is
+# whole: tree/, data/windows/, threads.txt with a thread, an expect.txt the scorer reads
+# (evals/expect.jq), and labels.json, whose unit, when it names one, is the case's.
+ids=()
+if [ -n "$select_file" ]; then
+    [ -f "$select_file" ] || die "cannot read --select $select_file"
+    while IFS= read -r id; do ids+=("$id"); done < <(content_lines "$select_file")
+else
+    for dir in "$cases_dir"/*/; do
+        [ -d "$dir" ] || continue
+        dir="${dir%/}"
+        ids+=("${dir##*/}")
+    done
+fi
+[ "${#ids[@]}" -gt 0 ] || die "no case to run in $cases_dir"
+declare -A seen_id=() unit_of=() judged_case=()
+judged_cases=()
+for id in "${ids[@]}"; do
+    [[ $id =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "case id '$id' is not lowercase letters, digits and '-', at most 63"
+    [ -z "${seen_id[$id]:-}" ] || die "case $id is listed twice"
+    seen_id[$id]=1
+    dir="$cases_dir/$id"
+    [ -d "$dir/tree" ] && [ -d "$dir/data/windows" ] && [ -f "$dir/labels.json" ] || die "case $id lacks tree/, data/windows/ or labels.json"
+    [ -n "$(content_lines "$dir/threads.txt" 2>/dev/null)" ] || die "case $id has no thread in threads.txt"
+    [ -f "$dir/expect.txt" ] || die "case $id has no expect.txt"
+    expect_read="$(jq -rn -L "$evals" --rawfile expect "$dir/expect.txt" '
+        include "expect";
+        try (expectations($expect) | if any(.[]; .claim != null) then "claims" else "" end) catch "problem: \(.)"')" ||
+        die "cannot read case $id's expect.txt with evals/expect.jq"
+    case "$expect_read" in
+    'problem: '*) die "case $id: ${expect_read#problem: }" ;;
+    claims) judged_cases+=("$id") judged_case[$id]=1 ;;
+    esac
+    labels="$(jq -r '
+        if type != "object" or ([.source, .labeller] | all(type == "string" and test("[^[:space:]]")) | not) then "labels"
+        elif has("unit") and (.unit | type != "string" or (test("^[^\t\r\n]*[^[:space:]][^\t\r\n]*$") | not)) then "unit"
+        else "unit:\(.unit // "")" end' "$dir/labels.json" 2>/dev/null)" || labels=labels
+    case "$labels" in
+    labels) die "case $id: labels.json is not an object naming its source and its labeller, each a non-empty string" ;;
+    unit) die "case $id: labels.json's unit is not a non-empty string on one line" ;;
+    esac
+    [ "$labels" = unit: ] || unit_of[$id]="${labels#unit:}"
+done
+# A case with a claim is scored by the judge, whose agreement with the calibration set's labels is
+# how far its verdicts can be trusted: such a case runs only with that calibration. The plan names
+# the judge whenever the eval calibrates one.
+judge_settings=null
+if [ "${#judged_cases[@]}" -gt 0 ] && [ -z "$calibration" ]; then
+    die "case ${judged_cases[0]} has a claim, so run needs --judge-calibration <file>, the set the judge's agreement with labels is read on"
+fi
+if [ -n "$calibration" ]; then
+    judge_settings="$(pinned_judge)" || exit 2
+    check_calibration_set "$calibration" "$judge_settings"
+fi
+if ! command -v ss >/dev/null || ! ss -H -ltn >/dev/null 2>&1; then
+    die 'ss cannot list the listening ports, so a run could take a port another program holds'
+fi
+
+mkdir -p -- "$out"
+out="$(CDPATH='' cd -- "$out" && pwd)"
+mkdir -- "$out/.eval-lock" 2>/dev/null || die "--out is already in use: $out"
+trap 'rmdir -- "$out/.eval-lock"' EXIT
+out_contents="$(find "$out" -mindepth 1 -maxdepth 1 ! -name .eval-lock -printf x -quit)" ||
+    die "cannot read --out $out"
+if [ -n "$out_contents" ]; then
+    die "--out must be empty or not exist: $out"
+fi
+mkdir -- "$out/runs"
+: >"$out/runs.tsv"
+: >"$out/retries.tsv"
+: >"$out/summary.txt"
+# The units of the cases that name one; the judge's settings, null when the eval calibrates none.
+units_json="$(for id in "${!unit_of[@]}"; do printf '%s\t%s\n' "$id" "${unit_of[$id]}"; done |
+    jq -Rn '[inputs | split("\t") | {key: .[0], value: .[1]}] | from_entries')"
+printf '%s\n' "${ids[@]}" | jq -Rn --argjson k "$k" --arg engine "$engine" --arg image "${image:-installed}" \
+    --arg model "$model" --argjson units "$units_json" --argjson judge "$judge_settings" \
+    '{ids: [inputs], k: $k, engine: $engine, image: $image, model: $model, units: $units, judge: $judge}' >"$out/plan.json"
+# Each line the eval prints goes to summary.txt too: say on standard output, warn on standard error.
+say() { printf '%s\n' "$*" | tee -a "$out/summary.txt"; }
+warn() { printf '%s\n' "$*" | tee -a "$out/summary.txt" >&2; }
+
+suffix="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+image_built=''
+# run_of: each run's process; create_of: each container create still going, `<case> <run> <slot>`;
+# judge_of: each judging's, or the calibration's, process. A local run, a create and a judging each
+# run as a session of their own (setsid), so a stop ends it and everything it started.
+declare -A run_of=() slot_of=() tries=() slot_busy=() judge_of=() create_of=()
+# Whether process $1 still runs: a run that has ended but that this shell has not waited for is a
+# zombie, which kill -0 still finds.
+running() { [ -e "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; }
+# Whether a listener holds port $1 where a run's server binds it, 127.0.0.1: one on that address
+# or on an any-address answers 0; one on another address, such as [::1], leaves it free (1). A
+# listing ss cannot give answers 2: the port's state is unknown.
+port_taken() {
+    local listeners
+    listeners="$(ss -H -ltn "sport = :$1" 2>/dev/null)" || return 2
+    printf '%s\n' "$listeners" | awk '{print $4}' |
+        grep -Eq '^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]):[0-9]+$'
+}
+# The processes of local run $1's session. Each local run starts as a session of its own (setsid
+# in start_run), and the runner's children stay in it: `ctx lease run` puts its child in a process
+# group of its own (src/lease/run.rs), which a kill of the run's group would miss, but not in
+# another session. A child that outlives its parent keeps the session, so it is found too.
+session_pids() {
+    ps -e -o pid= -o sid= | awk -v sid="$1" '$2 == sid {print $1}'
+}
+# Stops each run, create and judging still going and waits for it. Every run is told to stop at
+# once, so none spends while another is being stopped: each container's removal starts in the
+# background, and each local run's session and each judging's gets TERM, then KILL after 10 s. A
+# create still going is waited for, up to 30 s, since the daemon makes the container even when its
+# client stops waiting, and the container is removed once the create ends; a create that does not
+# end is ended and its container named, as is each container whose removal fails. An exit, a
+# signal and a stop at --max-cost all come here.
+cleanup_runs() {
+    local pid id n waited left name pending
+    local -A removing=()
+    for pid in "${!run_of[@]}"; do
+        if [ -n "$image" ]; then
+            read -r id n <<<"${run_of[$pid]}"
+            name="ctx-eval-$suffix-$id-$n"
+            timeout -k 1 30 docker rm -f "$name" >/dev/null 2>&1 &
+            removing[$!]="$name"
+        else
+            for left in $(session_pids "$pid"); do kill -TERM "$left" 2>/dev/null || :; done
+        fi
+    done
+    for pid in "${!judge_of[@]}"; do
+        for left in $(session_pids "$pid"); do kill -TERM "$left" 2>/dev/null || :; done
+    done
+    waited=0
+    while [ "$waited" -lt 30 ]; do
+        pending=''
+        for pid in "${!create_of[@]}"; do ! running "$pid" || pending=1; done
+        [ -n "$pending" ] || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    for pid in "${!create_of[@]}"; do
+        read -r id n _ <<<"${create_of[$pid]}"
+        name="ctx-eval-$suffix-$id-$n"
+        if running "$pid"; then
+            for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+            warn "eval: container $name may remain; remove it with docker rm -f $name"
+        else
+            timeout -k 1 30 docker rm -f "$name" >/dev/null 2>&1 &
+            removing[$!]="$name"
+        fi
+        wait "$pid" 2>/dev/null || :
+        unset "create_of[$pid]"
+    done
+    for pid in "${!removing[@]}"; do
+        wait "$pid" || warn "eval: container ${removing[$pid]} may remain; remove it with docker rm -f ${removing[$pid]}"
+    done
+    for pid in "${!run_of[@]}"; do
+        waited=0
+        while { running "$pid" || { [ -z "$image" ] && [ -n "$(session_pids "$pid")" ]; }; } && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        kill -KILL "$pid" 2>/dev/null || :
+        if [ -z "$image" ]; then
+            for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+        fi
+        wait "$pid" 2>/dev/null || :
+        unset "run_of[$pid]"
+    done
+    for pid in "${!judge_of[@]}"; do
+        waited=0
+        while { running "$pid" || [ -n "$(session_pids "$pid")" ]; } && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+        wait "$pid" 2>/dev/null || :
+        unset "judge_of[$pid]"
+    done
+}
+cleanup() {
+    trap '' HUP INT TERM
+    cleanup_runs
+    if [ -n "$image_built" ] && ! timeout -k 1 30 docker image rm -f "$image_built" >/dev/null 2>&1; then
+        warn "eval: image $image_built may remain; remove it with docker image rm $image_built"
+    fi
+    rmdir -- "$out/.eval-lock"
+}
+trap cleanup EXIT
+trap 'warn "eval: stopped by a signal"; exit 1' HUP INT TERM
+
+say "eval: engine $engine, k=$k, ${#ids[@]} cases, model ${model:-named by the image}, max cost \$$max_cost"
+if [ -n "$image" ]; then
+    command -v docker >/dev/null || die '--image needs docker'
+    image_built="ctx-eval:$suffix"
+    docker build -q --build-arg "BASE=$image" -t "$image_built" "$evals" >/dev/null || die "cannot build evals/Dockerfile on $image"
+    digests="$(docker image inspect --format '{{join .RepoDigests " "}}' "$image" 2>/dev/null || :)"
+    say "eval: image $image (${digests:-no registry digest})"
+else
+    say "eval: installed runner $(command -v run-cycle.sh || echo '(none on PATH)'), $(ctx --version 2>/dev/null || echo 'no ctx')"
+fi
+
+# One run: case $1, run number $2, port $3, into run directory $4, in slot $5. A local run's
+# process exits as run-case.sh does. A container is created in the background, so the cost watch
+# goes on while the daemon creates it, and attached once the create ends (finish_create), as
+# scripts/replay-probe creates its container: a stop that comes while the daemon creates it finds
+# the container by name once the create ends.
+start_run() {
+    local id="$1" n="$2" port="$3" dir="$4" slot="$5" name="eval-$1-$2"
+    local -a settings=("${envs[@]}") env_args=(-e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY)
+    local item
+    [ -z "$model" ] || settings+=("CTX_MODEL=$model")
+    if [ -n "$image" ]; then
+        # Each setting reaches the container by name, from docker's own environment, so no value
+        # is on a command line another user of the machine can read.
+        for item in "${settings[@]}"; do env_args+=(-e "${item%%=*}"); done
+        env "${settings[@]}" setsid docker create --rm --init --name "ctx-eval-$suffix-$id-$n" --user 0 --network host \
+            "${env_args[@]}" -v "$cases_dir/$id:/case:ro" -v "$dir:/out" "$image_built" \
+            ctx-eval-run-case --case /case --out /out --engine "$engine" --run "$name" --port "$port" \
+            >"$dir/harness.log" 2>&1 &
+        create_of[$!]="$id $n $slot"
+    else
+        env "${settings[@]}" setsid "$evals/run-case.sh" --case "$cases_dir/$id" --out "$dir" --engine "$engine" \
+            --run "$name" --port "$port" >"$dir/harness.log" 2>&1 &
+        run_of[$!]="$id $n"
+        slot_of[$!]="$slot"
+    fi
+}
+
+# A container create ended: case, run and slot `${create_of[$1]}`, exit status $2. The container
+# is attached in the background, as the run's process; a create that failed leaves a run with no
+# verdict, which is tried once more.
+finish_create() {
+    local pid="$1" status="$2" id n slot dir
+    read -r id n slot <<<"${create_of[$pid]}"
+    unset "create_of[$pid]"
+    dir="$out/runs/$id/$n"
+    if [ "$status" -ne 0 ]; then
+        slot_busy[$slot]=''
+        conclude_run "$id" "$n" 'set up' "docker create exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
+        return 0
+    fi
+    docker start -a "ctx-eval-$suffix-$id-$n" >>"$dir/harness.log" 2>&1 &
+    run_of[$!]="$id $n"
+    slot_of[$!]="$slot"
+}
+
+# The queue: every run of every case, in order.
+queue=()
+for id in "${ids[@]}"; do
+    for ((n = 1; n <= k; n++)); do queue+=("$id $n"); done
+done
+next=0 errors=0 stop_reason='' finished=0 blocked=0
+
+# What the eval has spent so far, `<sum> <turns with no cost> <judge calls with no cost>`: the turn
+# costs in every run's job log, the tries that could not be set up or judged among them, and every
+# judge call's, the calibration's among them, as judge.sh publishes each one as it ends.
+observed_cost() {
+    local file
+    local -a logs=() ledgers=()
+    for file in "$out"/runs/*/*/run.log; do [ ! -f "$file" ] || logs+=("$file"); done
+    for file in "$out"/runs/*/*/judge-calls.jsonl "$out/calibration-calls.jsonl"; do
+        [ ! -f "$file" ] || ledgers+=("$file")
+    done
+    {
+        if [ "${#logs[@]}" -gt 0 ]; then
+            jq -Rr 'fromjson? | objects | select(.type? == "message_end")
+                | "turn \((.cost | numbers | select(. >= 0)) // "unknown")"' "${logs[@]}" || return 1
+        fi
+        if [ "${#ledgers[@]}" -gt 0 ]; then
+            jq -r '"judge \((.cost | numbers | select(. >= 0)) // "unknown")"' "${ledgers[@]}" || return 1
+        fi
+    } | awk '$2 == "unknown" {if ($1 == "turn") u++; else j++; next} {s += $2} END {printf "%.17g %d %d\n", s, u, j}'
+}
+
+# Stops every run, create and judging: $1 says why, as the stop was decided, and $2, when given,
+# is the reason the incomplete line gives, with no figure: that line gives what the eval spent
+# once everything has stopped.
+stop_all() {
+    stop_reason="${2:-$1}"
+    warn "eval: stopping: $1"
+    cleanup_runs
+}
+
+# Stops every run and judging once what the eval spent passes --max-cost, or a turn or a judge
+# call has no cost the cap can count. The comparison reads the sum at full precision; the line it
+# prints shows it to six decimals, as the cost line does.
+check_cost() {
+    local costs spent unknown judge_unknown shown
+    if ! costs="$(observed_cost)"; then
+        stop_all 'cannot read the observed model cost'
+        return 0
+    fi
+    read -r spent unknown judge_unknown <<<"$costs"
+    shown="$(awk -v s="$spent" 'BEGIN {printf "%.6f", s}')"
+    if [ "$unknown" -gt 0 ]; then
+        stop_all "a turn has no numeric cost, so --max-cost cannot count it (observed \$$shown)" \
+            'a turn has no numeric cost, so --max-cost cannot count it'
+    elif [ "$judge_unknown" -gt 0 ]; then
+        stop_all "a judge call has no numeric cost, so --max-cost cannot count it (observed \$$shown)" \
+            'a judge call has no numeric cost, so --max-cost cannot count it'
+    elif awk -v s="$spent" -v m="$max_cost" 'BEGIN {exit !(s + 0 > m + 0)}'; then
+        stop_all "observed model cost \$$shown passed --max-cost \$$max_cost" "the model cost passed --max-cost \$$max_cost"
+    fi
+}
+
+# A run's process ended: case and run `${run_of[$1]}`, exit status $2. A run whose case has a
+# claim goes to the judge, in the background, so the cost watch goes on while it judges; any
+# other run is concluded now.
+finish_run() {
+    local pid="$1" status="$2" id n dir left
+    read -r id n <<<"${run_of[$pid]}"
+    # What a finished local run left behind in its session, a lease's child among them, ends with it.
+    if [ -z "$image" ]; then
+        for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+    fi
+    slot_busy[${slot_of[$pid]}]=''
+    unset "run_of[$pid]" "slot_of[$pid]"
+    dir="$out/runs/$id/$n"
+    [ -z "$stop_reason" ] || return 0
+    if [ "$status" -ne 0 ] || [ ! -f "$dir/run.json" ] || [ ! -f "$dir/end.jsonl" ]; then
+        conclude_run "$id" "$n" 'set up' "exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
+    elif [ -n "${judged_case[$id]:-}" ]; then
+        if ! judge_pairs "$cases_dir/$id" "$dir" >"$dir/judge-pairs.jsonl" 2>"$dir/judge.log"; then
+            conclude_run "$id" "$n" judged "cannot list the claims to judge: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
+            return 0
+        fi
+        setsid "$evals/judge.sh" --judge "$judge" --cache "$out/judge-cache" --ledger "$dir/judge-calls.jsonl" \
+            <"$dir/judge-pairs.jsonl" >"$dir/judge.jsonl" 2>>"$dir/judge.log" &
+        judge_of[$!]="$id $n"
+    else
+        conclude_run "$id" "$n" '' ''
+    fi
+}
+
+# A judging's process ended: case and run `${judge_of[$1]}`, exit status $2.
+finish_judging() {
+    local pid="$1" status="$2" id n dir left unanswered
+    read -r id n <<<"${judge_of[$pid]}"
+    for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+    unset "judge_of[$pid]"
+    dir="$out/runs/$id/$n"
+    [ -z "$stop_reason" ] || return 0
+    if [ "$status" -ne 0 ]; then
+        conclude_run "$id" "$n" judged "the judge could not run: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
+    elif ! unanswered="$(unjudged "$dir/judge.jsonl")"; then
+        conclude_run "$id" "$n" judged 'cannot read the judge'"'"'s verdicts'
+    elif [ -n "$unanswered" ]; then
+        conclude_run "$id" "$n" judged "the judge gave no usable answer for $unanswered"
+    else
+        conclude_run "$id" "$n" '' ''
+    fi
+}
+
+# Case $1's run $2 is done: scored, or with no verdict ($3 says what could not be done, `set up` or
+# `judged`, and $4 why), tried once more or counted as an error.
+conclude_run() {
+    local id="$1" n="$2" unready="$3" why="$4" dir result outcome reason cost turns nocost wall threads exit_code
+    local cost_line judge_line judge_spent judge_calls judge_unknown
+    dir="$out/runs/$id/$n"
+    if ! cost_line="$(run_cost "$dir")"; then
+        stop_all "cannot read the model cost of case $id run $n"
+        return 0
+    fi
+    read -r cost turns nocost <<<"$cost_line"
+    if ! judge_line="$(judge_cost "$dir/judge-calls.jsonl")"; then
+        stop_all "cannot read the judge cost of case $id run $n"
+        return 0
+    fi
+    read -r judge_spent judge_calls judge_unknown <<<"$judge_line"
+    [ "$judge_unknown" -eq 0 ] || judge_spent=unknown
+    if [ -n "$unready" ]; then
+        tries[$id/$n]=$((${tries[$id/$n]:-0} + 1))
+        # What the attempt spent counts in the eval's cost, apart from the scored runs; one that
+        # ran no turn spent nothing.
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$n" "${tries[$id/$n]}" "$cost" "$turns" "$nocost" \
+            "$judge_spent" "$judge_calls" >>"$out/retries.tsv"
+        if [ "${tries[$id/$n]}" -lt 2 ]; then
+            warn "eval: case $id run $n: could not be $unready ($why); trying once more"
+            mv "$dir" "$dir.failed-${tries[$id/$n]}"
+            queue+=("$id $n")
+            return 0
+        fi
+        warn "eval: case $id run $n: error: could not be $unready twice ($why)"
+        errors=$((errors + 1))
+        return 0
+    fi
+    if ! result="$(score_run "$cases_dir/$id" "$dir")"; then
+        warn "eval: case $id run $n: error: cannot score it"
+        errors=$((errors + 1))
+        return 0
+    fi
+    outcome="${result%%$'\t'*}" reason="${result#*$'\t'}"
+    say "eval: case $id run $n: $outcome $reason"
+    [ "$turns" -gt 0 ] || cost=unknown
+    wall="$(jq -r '.ended - .started' "$dir/run.json")"
+    exit_code="$(jq -r '.exit' "$dir/run.json")"
+    threads="$(content_lines "$cases_dir/$id/threads.txt" | wc -l)"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$n" "$outcome" "$cost" "$turns" "$nocost" "$threads" \
+        "$wall" "$exit_code" "$judge_spent" "$judge_calls" >>"$out/runs.tsv"
+    finished=$((finished + 1))
+}
+
+# The judge's calibration, before any run spends. It runs in the background while the cost watch
+# reads each call's cost as it ends, and a calibration that is incomplete, or that agrees less
+# than judge.json's min_agreement, stops the eval before any run.
+if [ -n "$calibration" ]; then
+    setsid "$evals/judge.sh" --judge "$judge" --cache "$out/judge-cache" --ledger "$out/calibration-calls.jsonl" \
+        <"$calibration" >"$out/calibration.jsonl" 2>"$out/calibration.log" &
+    calibrating=$!
+    judge_of[$calibrating]=calibration
+    while [ -z "$stop_reason" ] && running "$calibrating"; do
+        sleep 1
+        check_cost
+    done
+    if [ -z "$stop_reason" ]; then
+        status=0
+        wait "$calibrating" || status=$?
+        unset "judge_of[$calibrating]"
+        if [ "$status" -ne 0 ]; then
+            stop_reason="the judge could not run its calibration: $(tail -n 1 "$out/calibration.log" 2>/dev/null)"
+        else
+            status=0
+            report="$(calibration_report "$out/calibration.jsonl" "$judge_settings" "$out/calibration.json")" || status=$?
+            [ -z "$report" ] || say "$report"
+            case "$status" in
+            0) check_cost ;;
+            3) stop_reason="the judge agreed less with the calibration set than judge.json's min_agreement" ;;
+            *) stop_reason='the judge'"'"'s calibration is incomplete' ;;
+            esac
+        fi
+    fi
+fi
+
+while :; do
+    # Launch into each free slot whose port is free, while runs wait and nothing stopped the eval.
+    # A launch returns at once, a container's create included, so the cost watch below keeps its
+    # pace while the daemon creates a container.
+    if [ -z "$stop_reason" ]; then
+        for ((slot = 0; slot < jobs; slot++)); do
+            [ "$next" -lt "${#queue[@]}" ] || break
+            [ -z "${slot_busy[$slot]:-}" ] || continue
+            port=$((port_base + slot))
+            port_state=0
+            port_taken "$port" || port_state=$?
+            if [ "$port_state" -eq 2 ]; then
+                stop_reason="ss could not list port $port's listeners"
+                break
+            fi
+            [ "$port_state" -ne 0 ] || continue
+            read -r id n <<<"${queue[$next]}"
+            next=$((next + 1))
+            dir="$out/runs/$id/$n"
+            mkdir -p "$dir"
+            start_run "$id" "$n" "$port" "$dir" "$slot"
+            slot_busy[$slot]=1
+        done
+    fi
+    if [ "${#run_of[@]}" -eq 0 ] && [ "${#judge_of[@]}" -eq 0 ] && [ "${#create_of[@]}" -eq 0 ]; then
+        [ -z "$stop_reason" ] && [ "$next" -lt "${#queue[@]}" ] || break
+        # Every slot's port is taken by something else.
+        blocked=$((blocked + 1))
+        [ "$blocked" -lt 150 ] || { stop_reason="ports $port_base to $((port_base + jobs - 1)) stayed bound for 300 s"; break; }
+    fi
+    [ -z "$stop_reason" ] || break
+    sleep 2
+    for pid in "${!create_of[@]}"; do
+        if [ -z "$stop_reason" ] && ! running "$pid"; then
+            status=0
+            wait "$pid" || status=$?
+            finish_create "$pid" "$status"
+        fi
+    done
+    for pid in "${!run_of[@]}"; do
+        if ! running "$pid"; then
+            status=0
+            wait "$pid" || status=$?
+            finish_run "$pid" "$status"
+            [ -z "$stop_reason" ] || break
+        fi
+    done
+    for pid in "${!judge_of[@]}"; do
+        if [ -z "$stop_reason" ] && ! running "$pid"; then
+            status=0
+            wait "$pid" || status=$?
+            finish_judging "$pid" "$status"
+        fi
+    done
+    if [ -z "$stop_reason" ]; then
+        check_cost
+    fi
+done
+
+want=$((${#ids[@]} * k))
+if [ -n "$stop_reason" ] || [ "$errors" -gt 0 ] || [ "$finished" -ne "$want" ]; then
+    # What the eval spent in all, read once every run, create and judging has ended, the turns and
+    # calls that ended while a stop was being carried out among them: not the reading a stop was
+    # decided on.
+    cleanup_runs
+    if costs="$(observed_cost)"; then
+        read -r spent unknown judge_unknown <<<"$costs"
+        spent="$(awk -v s="$spent" -v u="$unknown" -v j="$judge_unknown" 'BEGIN {
+            printf "spent $%.6f in all", s
+            if (u || j) printf ", with %d turns and %d judge calls of unknown cost", u, j }')"
+    else
+        spent='what it spent cannot be read'
+    fi
+    say "eval: incomplete: ${stop_reason:-$errors runs could not be run or scored}; $spent; $finished of $want runs scored, so no summary"
+    exit 1
+fi
+summarize "$out" | tee -a "$out/summary.txt"
