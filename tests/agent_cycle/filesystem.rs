@@ -219,6 +219,7 @@ impl CycleRig {
             .env_remove("CLOUD_RUN_JOB")
             .env_remove("CTX_LEASE_BUCKET")
             .env_remove("CTX_RUN_CYCLE_LEASED")
+            .env_remove("CTX_BATCH_MIN_AGE_SECONDS")
             .env("XDG_DATA_HOME", self.xdg("data"))
             .env("XDG_STATE_HOME", self.xdg("state"))
             .env("XDG_CACHE_HOME", self.xdg("cache"));
@@ -265,7 +266,12 @@ impl CycleRig {
             .context("running run-cycle.sh")
     }
 
-    fn session_command(&self, ctx: &str, omp: &str, env: &[(&str, &str)]) -> Result<Command> {
+    pub(crate) fn session_command(
+        &self,
+        ctx: &str,
+        omp: &str,
+        env: &[(&str, &str)],
+    ) -> Result<Command> {
         write_executable(
             &self.bin.join("setpriv"),
             "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\n\

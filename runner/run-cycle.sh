@@ -3,7 +3,8 @@
 # One ingest cycle: the command of a scheduled container job, such as a Cloud Run job that Cloud
 # Scheduler starts once an hour, in an image that installs this runner (docs/deployment.md).
 #
-# The job runs on every schedule and exits when no completed window waits after the marker.
+# The job runs on every schedule and exits when no completed window waits after the marker, or,
+# with CTX_BATCH_MIN_AGE_SECONDS set, when the oldest waiting message is younger than that.
 # Windows mode starts one session over the pending page; thread mode assigns threads to parallel
 # workers and runs a cross-thread settlement step before the runner advances the marker.
 # Sessions read and write the graph through the ctx server at CTX_SERVER.
@@ -44,10 +45,12 @@
 #
 # The exit status says whether the work finished (docs/deployment.md, "What the exit status
 # means"). 0 is a start that found its role's lease held by another run, which it names on a
-# `lease:` line, a cycle with no pending window, or a session that omp reports as a success,
-# that ended on its model's final answer and left the marker where it was; a cycle's must also
-# have given every message of each window it was handed a disposition, so the runner passed them
-# all, and a maintenance pass's every chunk must also end with the pass's completion line.
+# `lease:` line, a cycle with no pending window, a cycle whose oldest waiting message is younger
+# than CTX_BATCH_MIN_AGE_SECONDS, which says so on a `run-cycle: batching:` line, or a session
+# that omp reports as a success, that ended on its model's final answer and left the marker where
+# it was; a cycle's must also have given every message of each window it was handed a
+# disposition, so the runner passed them all, and a maintenance pass's every chunk must also end
+# with the pass's completion line.
 # Anything else is non-zero, with a `run-cycle:` line that says why, a session its time limit
 # stopped among them, which the pinned omp itself can report as a success (judge_session), and a
 # cycle that left a window waiting, which it names (waiting_windows). 75 is a cycle or a pass
@@ -92,6 +95,13 @@
 #                        is capped the same, so a retried execution can touch up to twice this
 #                        many across its two sessions. Unset, a session handles every pending
 #                        window
+#   CTX_BATCH_MIN_AGE_SECONDS
+#                        optional: how old, in whole seconds from 0 to 86400, the oldest waiting
+#                        message must be before a cycle starts its session. A cycle whose backlog
+#                        is younger starts none: it writes its backlog line, then one
+#                        `run-cycle: batching:` line, and exits 0, and a later cycle handles the
+#                        windows in one session. An age the pending answer does not give starts a
+#                        session. Unset or 0, every cycle with a pending window starts one
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
@@ -170,6 +180,14 @@ case "${CTX_CYCLE_MAX_WINDOWS-}" in
 "") ;;
 *[!0-9]* | 0*) refuse "CTX_CYCLE_MAX_WINDOWS, when it is set, must be a positive whole number of windows with no leading zero: '$CTX_CYCLE_MAX_WINDOWS'" ;;
 esac
+# The batching minimum is optional, and a whole number of seconds when it is set, at most a day: a
+# value of any other shape, an empty one among them, would batch by a number nobody meant or not
+# at all, so it starts nothing. Like the cap, it is written without a leading zero.
+CTX_BATCH_MIN_AGE_SECONDS="${CTX_BATCH_MIN_AGE_SECONDS-0}"
+case "$CTX_BATCH_MIN_AGE_SECONDS" in
+0 | [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9] | [1-9][0-9][0-9][0-9][0-9]) [ "$CTX_BATCH_MIN_AGE_SECONDS" -le 86400 ] ;;
+*) false ;;
+esac || refuse "CTX_BATCH_MIN_AGE_SECONDS, when it is set, must be a whole number of seconds from 0 to 86400, written without a leading zero: '$(printf %s "$CTX_BATCH_MIN_AGE_SECONDS" | tr -c '0-9' '?')'"
 CTX_INGEST_MODE="${CTX_INGEST_MODE:-windows}"
 CTX_INGEST_WORKERS="${CTX_INGEST_WORKERS:-4}"
 CTX_THREADS_PER_SESSION="${CTX_THREADS_PER_SESSION:-8}"
@@ -541,14 +559,36 @@ if [ -z "$pass" ] && [ -z "$replay_file" ] && [ "$review_only" != true ]; then
 		exit "$status"
 	fi
 
-	# A thread-mode cycle with no window still drains the reviews earlier runs left waiting; with
-	# none waiting it has nothing to do either. A state that cannot be read is load_thread_state's
-	# to refuse, so it keeps the cycle going.
-	if [ "$windows" -eq 0 ] && [ -z "$release_key" ]; then
-		idle_state="$CTX_DATA_DIR/agent-sessions/thread-state.json"
-		if [ "$CTX_INGEST_MODE" != threads ] || [ ! -e "$idle_state" ] ||
-			jq -e '(.reviews // []) | length == 0' "$idle_state" >/dev/null 2>&1; then
-			echo "run-cycle: no pending windows; nothing to ingest"
+	# A thread-mode cycle drains the reviews earlier runs left waiting, whether or not a window is
+	# pending. A state that cannot be read is load_thread_state's to refuse, so it counts as reviews
+	# waiting and keeps the cycle going. With no window and no review waiting, the cycle has
+	# nothing to do.
+	reviews_wait=
+	idle_state="$CTX_DATA_DIR/agent-sessions/thread-state.json"
+	if [ "$CTX_INGEST_MODE" = threads ] && [ -e "$idle_state" ] &&
+		! jq -e '(.reviews // []) | length == 0' "$idle_state" >/dev/null 2>&1; then
+		reviews_wait=true
+	fi
+	if [ "$windows" -eq 0 ] && [ -z "$release_key" ] && [ -z "$reviews_wait" ]; then
+		echo "run-cycle: no pending windows; nothing to ingest"
+		exit 0
+	fi
+
+	# Batching. A session costs about the same whatever it handles, so a cycle whose oldest
+	# waiting message is younger than CTX_BATCH_MIN_AGE_SECONDS starts none, and a later cycle
+	# handles those windows and the ones that arrive meanwhile in one session. Windows that hold
+	# no message read 0 and wait too, for the session a later message starts. The cycle decides
+	# here, before it prepares anything for a session: it writes nothing on the share, moves no
+	# marker, and exits 0, releasing the lease it read the backlog under. The gate holds back only
+	# a backlog it knows to be young: an unknown age (backlog_age empty) starts a session, and so
+	# does an operator's release. With reviews waiting, only a waiting message is held back, so a
+	# thread-mode cycle in which no message waits drains the reviews, which no message's age
+	# measures.
+	if [ -z "$release_key" ] && [ -n "$backlog_age" ] &&
+		[ "$backlog_age" -lt "$CTX_BATCH_MIN_AGE_SECONDS" ]; then
+		if [ -z "$reviews_wait" ] ||
+			[ "$(printf '%s' "$pending" | jq '[.data.windows[].listed_pointers | length] | add // 0')" -gt 0 ]; then
+			echo "run-cycle: batching: oldest waiting message $backlog_age s old, under $CTX_BATCH_MIN_AGE_SECONDS s; no session" >&2
 			exit 0
 		fi
 	fi

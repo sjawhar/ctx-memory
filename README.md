@@ -296,7 +296,7 @@ docker run --rm \
   ghcr.io/sjawhar/ctx-memory/agent:<version>
 ```
 
-Where the server is reached at `--listen`, add `-e CTX_SERVER_AUDIENCE=https://<ctx server>`: `ctx` then sends a Google identity token, which it takes from the Google metadata server (or mints as `CTX_IMPERSONATE_SA`), so the container needs a Google identity ([Remote mode](#remote-mode)). Run the cycle on a schedule, such as hourly; [docs/deployment.md](docs/deployment.md#what-the-exit-status-means) says what each exit status means.
+Where the server is reached at `--listen`, add `-e CTX_SERVER_AUDIENCE=https://<ctx server>`: `ctx` then sends a Google identity token, which it takes from the Google metadata server (or mints as `CTX_IMPERSONATE_SA`), so the container needs a Google identity ([Remote mode](#remote-mode)). Run the cycle on a schedule, such as hourly; [docs/deployment.md](docs/deployment.md#what-the-exit-status-means) says what each exit status means. To run it more often without paying for a session at each start, set `CTX_BATCH_MIN_AGE_SECONDS`: a cycle then starts its session only once the oldest waiting message is that many seconds old ([docs/deployment.md](docs/deployment.md#the-jobs-environment)).
 
 ## Extend
 
