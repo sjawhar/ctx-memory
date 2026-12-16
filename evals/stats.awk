@@ -29,7 +29,12 @@ BEGIN {
 function lnfact(n,    i, s) {
     if (n in lf) return lf[n]
     s = 0
-    for (i = 2; i <= n; i++) s += log(i)
+    # Each prefix is kept as the sum passes it: the same additions, in the same order, that a
+    # call for that prefix would make, so a later call adds nothing up again.
+    for (i = 2; i <= n; i++) {
+        s += log(i)
+        lf[i] = s
+    }
     lf[n] = s
     return s
 }

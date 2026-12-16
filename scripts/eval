@@ -119,7 +119,7 @@ run_cost() {
     if [ -f "$1/run.log" ]; then
         jq -Rr 'fromjson? | objects | select(.type? == "message_end")
             | (.cost | numbers | select(. >= 0)) // "unknown"' "$1/run.log" |
-            awk -v format="${2:-%.6f}" '$1 == "unknown" {u++; n++; next} {s += $1; n++} END {printf format " %d %d\n", s, n, u}'
+            awk '$1 == "unknown" {u++; n++; next} {s += $1; n++} END {printf "%.6f %d %d\n", s, n, u}'
     else
         echo '0.000000 0 0'
     fi
@@ -133,7 +133,7 @@ judge_cost() {
         jq -r 'if (.calls | type) == "number" and ((.cost | type) == "number" and .cost >= 0) then "\(.cost) \(.calls)"
             elif (.calls | type) == "number" and .cost == null then "unknown \(.calls)"
             else error("a judge line without its cost and calls") end' "$1" |
-            awk -v format="${2:-%.6f}" '$1 == "unknown" {u++; c += $2; next} {s += $1; c += $2} END {printf format " %d %d\n", s, c, u}'
+            awk '$1 == "unknown" {u++; c += $2; next} {s += $1; c += $2} END {printf "%.6f %d %d\n", s, c, u}'
     else
         echo '0.000000 0 0'
     fi
