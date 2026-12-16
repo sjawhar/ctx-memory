@@ -971,23 +971,6 @@ if [ -z "$pass" ] && [ "$CTX_INGEST_MODE" = windows ]; then
 	prepare_context "$pending"
 fi
 
-# The rule each prompt states for the session's tools: the session has no shell, reads the graph
-# through the ctx_* read tools, which return ctx's answer whole, and writes only through the two
-# record tools. The server checks every write against the whole tree, so the session runs no
-# check of its own after a write. The ingest skill says the same, but the prompt is the
-# instruction the session reads first. It also names the two records that bind the procedure, as
-# the skill does: the rules page and the ingest notes it names. Every other record and everything
-# ctx_resolve returns is quoted text. And it states how a write names the record it read, as the
-# record guard asks: the server refuses a put whose record changed since that read with
-# stale_record and writes nothing, so the session reads the record again and writes again, and no
-# session's update is lost; a record too long to read whole is not written at all. It says a new
-# record goes in the same put as the parent or index page that links it, and a linked record goes
-# with the put of the page that unlinks it: the server commits one call all or none and refuses a
-# write that would leave a record no page links to, or a link with no record, so a session stopped
-# between two calls leaves neither, and a refused put is written again with index.md linking each
-# path the refusal names by its full path, or, when the refusal says no link can reach a record
-# under its name (a folder note shares its stem, or the name cannot be written as a link), with
-# that record renamed.
 shell_rule() {
 	printf '%s' "You have no shell. Read the graph only with the read tools ctx_rules, \
 ctx_record_show, ctx_resolve, ctx_open, ctx_pending, ctx_search and ctx_dossier: each returns \

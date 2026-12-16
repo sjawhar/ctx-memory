@@ -104,13 +104,12 @@ async function readCtx(tool: ReadTool, argv: string[], signal: AbortSignal | und
 	return reply(text.endsWith("\n") ? text.slice(0, -1) : text, exitCode !== 0);
 }
 
-async function ctx(
-	args: string[],
-	input: string | undefined,
-	signal: AbortSignal | undefined,
-	readChanges = false,
-) {
-	const child = Bun.spawn(["ctx", ...(readChanges ? ["--json"] : []), ...args], {
+/**
+ * Runs one `ctx --json` write: a failure comes back as ctx's envelope, whose error.message the job
+ * log reads (a timeout among them), and a success with its per-record change evidence.
+ */
+async function ctx(args: string[], input: string | undefined, signal: AbortSignal | undefined) {
+	const child = Bun.spawn(["ctx", "--json", ...args], {
 		stdin: input === undefined ? "ignore" : new TextEncoder().encode(input),
 		stdout: "pipe",
 		stderr: "pipe",
@@ -124,13 +123,13 @@ async function ctx(
 	const text = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
 	// A refused write exits non-zero and prints its findings; the call fails with them.
 	if (code !== 0) throw new Error(text || `ctx ${args.slice(0, 2).join(" ")} exited ${code}`);
-	const changes: unknown = readChanges ? JSON.parse(stdout)?.data?.changes : undefined;
-	if (readChanges && !Array.isArray(changes)) {
+	const changes: unknown = JSON.parse(stdout)?.data?.changes;
+	if (!Array.isArray(changes)) {
 		throw new Error(`ctx ${args.slice(0, 2).join(" ")} returned no per-record change evidence`);
 	}
 	return {
 		content: [{ type: "text" as const, text: text || "ok" }],
-		details: readChanges ? { exitCode: code, changes } : { exitCode: code },
+		details: { exitCode: code, changes },
 	};
 }
 
@@ -154,9 +153,7 @@ async function removeRecord(
 		if (deletes.length > 0 || records.length > 0) {
 			throw new Error("ctx_record_rm needs expect_sha256 with deletes or records");
 		}
-		// With --json, as every other write: a failure comes back as ctx's envelope, whose
-		// error.message the job log reads (a timeout among them), and a success with its changes.
-		return ctx(["record", "rm", "--", path], undefined, signal, true);
+		return ctx(["record", "rm", "--", path], undefined, signal);
 	}
 	const directory = await mkdtemp(join(tmpdir(), "ctx-record-rm-"));
 	try {
@@ -174,7 +171,6 @@ async function removeRecord(
 			["record", "rm", "--expect-sha256", expect, ...removes, ...puts, "--", path],
 			undefined,
 			signal,
-			true,
 		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -225,9 +221,8 @@ export default function (pi: ExtensionAPI) {
 					["record", "put", "--expect-sha256", only.expect_sha256, "--", only.path, "-"],
 					only.content,
 					signal,
-					true,
 				);
-			return ctx(["record", "put", "--batch", "-"], JSON.stringify(params.records), signal, true);
+			return ctx(["record", "put", "--batch", "-"], JSON.stringify(params.records), signal);
 		},
 	});
 	pi.registerTool({
