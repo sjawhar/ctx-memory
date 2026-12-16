@@ -13,13 +13,16 @@ use crate::protocol;
 const PROBE_VALUES: &[&str] = &["x", "1", "x=y", "absent"];
 
 /// The values each argument that takes one is tried with, alone in an argv clap otherwise
-/// accepts, to say which of them its value parser takes. A change of parser — a number that
-/// may no longer be 0, a path that may no longer be empty — changes which it takes.
+/// accepts, to say which of them its value parser takes. A change of parser shows only where it
+/// changes which of these it takes: a number that may no longer be 0 or above a million, or
+/// that no longer takes 2^64, a path that may no longer be empty.
 const SAMPLE_VALUES: &[&str] = &[
     "",
     "-1",
     "0",
     "1",
+    "1000000",
+    "18446744073709551616",
     "a,b",
     "absent",
     "x",
@@ -44,13 +47,14 @@ const SAMPLE_VALUES: &[&str] = &[
 ///   positional index, what clap does with it, its value names and how many values it takes,
 ///   and its default and possible values. clap's own `help` subcommand and `--help` and
 ///   `--version` flags, which every command has alike, are left out.
-/// - `probe` and `pair`: for each of those commands that takes no subcommand, the shortest argv
-///   clap accepts, alone, with each optional argument, and with each two of them, and each
-///   global flag added to the first command's, with what the allowlist check answers for it:
-///   `runs`, or `refused` and the [`cli::Command::remote`] class of clap's parse. A probe for
-///   which no argv of up to two added arguments parses says `no argv parses`, which is how a
-///   conflict between two arguments shows.
-/// - `values`: which of a fixed set of sample values each argument that takes one accepts.
+/// - `probe` and `pair`: for each of those commands that takes no subcommand, with its own
+///   arguments and the global ones, the shortest argv clap accepts, alone, with each optional
+///   argument, and with each two of them, with what the allowlist check answers for it: `runs`,
+///   or `refused` and the [`cli::Command::remote`] class of clap's parse. A probe for which no
+///   argv of up to two added arguments parses says `no argv parses`, which is how a conflict
+///   between two arguments, a global one among them, shows.
+/// - `values`: which of a fixed set of sample values each argument that takes one accepts, a
+///   global one in each command, so a new value parser shows where it takes another set of them.
 #[must_use]
 pub fn remote_grammar() -> String {
     let mut root = without_env(cli::Cli::command());
@@ -76,6 +80,11 @@ pub fn remote_grammar() -> String {
         .filter(|arg| arg.is_global_set())
         .map(|arg| arg.get_id().as_str())
         .collect();
+    let global_args: Vec<&Arg> = root_args
+        .iter()
+        .copied()
+        .filter(|arg| arg.is_global_set())
+        .collect();
     let mut leaves = Vec::new();
     for command in subcommands(&root) {
         if first_word(command.get_name()) == "runs" {
@@ -88,15 +97,11 @@ pub fn remote_grammar() -> String {
             );
         }
     }
-    let mut first = None;
     for (path, leaf) in &leaves {
-        let base = probe_leaf(&mut lines, &parser, path, &own_args(leaf, &globals));
-        if first.is_none() {
-            first = base;
-        }
-    }
-    if let Some(first) = first {
-        probe_globals(&mut lines, &parser, &first, &root_args);
+        let mut declared = own_args(leaf, &globals);
+        declared.extend(global_args.iter().copied());
+        declared.sort_by_cached_key(|arg| (!arg.is_positional(), arg.get_index(), label(arg)));
+        probe_leaf(&mut lines, &parser, path, &declared);
     }
     let mut text = lines.join("\n");
     text.push('\n');
@@ -373,14 +378,9 @@ fn label(arg: &Arg) -> String {
     format!("<{name}>")
 }
 
-/// Writes the `probe`, `pair` and `values` lines of the command at `path`, whose arguments are
-/// `declared`, and returns its shortest argv, when one parses.
-fn probe_leaf<'command>(
-    lines: &mut Vec<String>,
-    parser: &Parser,
-    path: &[&str],
-    declared: &[&'command Arg],
-) -> Option<Found<'command>> {
+/// Writes the `probe`, `pair` and `values` lines of the command at `path`, whose arguments,
+/// its own and the global ones, are `declared`.
+fn probe_leaf(lines: &mut Vec<String>, parser: &Parser, path: &[&str], declared: &[&Arg]) {
     let named = path.join(" ");
     let values = probe_values(declared);
     let base = shortest(parser, path, declared, &[], &values);
@@ -434,38 +434,6 @@ fn probe_leaf<'command>(
     }
     value_lines.sort();
     lines.extend(value_lines);
-    base
-}
-
-/// Writes the `probe global` and `values global` lines: each argument the root declares, added
-/// to `first`, the first command's shortest argv.
-fn probe_globals(lines: &mut Vec<String>, parser: &Parser, first: &Found<'_>, root_args: &[&Arg]) {
-    let with = |arg: &Arg, value: &str| {
-        let mut argv = first.argv.clone();
-        argv.extend(tokens(arg, value));
-        argv
-    };
-    for arg in root_args {
-        let argv = with(arg, "x");
-        let found = parser.parse(&argv).map(|parsed| Found {
-            given: Vec::new(),
-            value: "x".to_owned(),
-            argv,
-            parsed,
-        });
-        lines.push(format!(
-            "probe global {}: {}",
-            label(arg),
-            probed(found.as_ref())
-        ));
-    }
-    for arg in root_args
-        .iter()
-        .filter(|arg| arg.get_action().takes_values())
-    {
-        let accepted = accepted_values(arg, |value| parser.parse(&with(arg, value)).is_some());
-        lines.push(format!("values global {}: {accepted}", label(arg)));
-    }
 }
 
 /// Which of the sample values, and of `arg`'s possible values, `parses` accepts, each quoted.

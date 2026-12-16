@@ -16,7 +16,9 @@
 //! ```
 //!
 //! It writes only the file of a version that has none yet, so it cannot make an unbumped change
-//! pass; the files of earlier versions stay as they are, the grammar each of them spoke.
+//! pass; the files of earlier versions stay as they are, the grammar each of them spoke. A change
+//! of value names alone, the `<NAME>`s clap prints, sends nothing new: the test says so, and the
+//! bump is then the author's choice, or the current file is deleted and written again in review.
 
 use std::path::PathBuf;
 
@@ -48,6 +50,15 @@ fn the_remote_grammar_is_the_one_its_protocol_version_names() -> Result<()> {
     let next = VERSION + 1;
     match pinned {
         Some(pinned) if pinned == rendered => Ok(()),
+        Some(pinned) if without_value_names(&pinned) == without_value_names(&rendered) => bail!(
+            "only value names changed in the grammar /v1/command takes ({}). A value name, the \
+             <NAME> clap prints, is never sent: a client's argv is the same, so no client breaks. \
+             Bump protocol::VERSION in src/protocol.rs to {next} and add \
+             tests/protocol/grammar-v{next}.txt if you want the bump anyway; if not, delete \
+             {shown} and write it again with `{WRITE}=1 cargo test --test protocol_grammar`, \
+             and say in review that only value names changed.",
+            first_difference(&pinned, &rendered)
+        ),
         Some(pinned) => bail!(
             "the grammar /v1/command takes changed, and protocol {VERSION} still names the one in \
              {shown} ({}). A change to it is a protocol change: bump protocol::VERSION in \
@@ -82,9 +93,10 @@ fn the_rendering_names_what_the_server_runs_and_refuses() {
         "probe sweep: sweep -> runs",
         "probe delta --write: delta --write -> refused, parsed as local",
         "probe record put: record put x -> refused, parsed as put",
-        "probe global --memory: cite verify --memory x -> refused, parsed as forward",
+        "probe cite verify --memory: cite verify --memory x -> refused, parsed as forward",
+        "pair search --json --verbatim: search --json --verbatim x -> runs",
         "pair delta --threads --write: no argv parses",
-        "values search --limit: \"0\" \"1\"",
+        "values search --limit: \"0\" \"1\" \"1000000\"",
     ] {
         assert!(
             rendered.lines().any(|rendered| rendered == line),
@@ -110,6 +122,28 @@ fn the_rendering_does_not_read_the_environment() {
         "an empty CTX_MEMORY changed the rendering, first at: {}",
         first_difference(&before, &during)
     );
+}
+
+/// `text` with each value name, the `<NAME>` between angle brackets, emptied to `<>`. A value
+/// name is what clap prints for an argument's value; no argv carries it.
+fn without_value_names(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut inside = false;
+    for c in text.chars() {
+        match c {
+            '<' => {
+                inside = true;
+                out.push(c);
+            }
+            '>' if inside => {
+                inside = false;
+                out.push(c);
+            }
+            _ if inside => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Where the file and the rendering first differ, by line.

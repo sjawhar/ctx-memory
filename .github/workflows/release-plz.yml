@@ -175,11 +175,15 @@ jobs:
             gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" "${fields[@]}" > /dev/null
           }
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          # A gh call that fails in either loop below is tried again at the next turn, not taken
+          # as the step's end: under `bash -e` it would end the step with `test` left pending.
           id=''
           for _ in $(seq 30); do
-            id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$BRANCH" \
+            if found="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$BRANCH" \
               --event workflow_dispatch --limit 20 --json databaseId,headSha \
-              --jq "map(select(.headSha == \"$SHA\")) | .[0].databaseId // empty")"
+              --jq "map(select(.headSha == \"$SHA\")) | .[0].databaseId // empty")"; then
+              id=$found
+            fi
             if [ -n "$id" ]; then
               break
             fi
@@ -195,10 +199,12 @@ jobs:
           echo "ci.yml runs on $BRANCH at $SHA: $url"
           state='' conclusion=''
           for _ in $(seq 180); do
-            read -r state conclusion < <(gh run view "$id" --repo "$GITHUB_REPOSITORY" \
-              --json status,conclusion --jq '"\(.status) \(.conclusion)"')
-            if [ "$state" = completed ]; then
-              break
+            if answer="$(gh run view "$id" --repo "$GITHUB_REPOSITORY" \
+              --json status,conclusion --jq '"\(.status) \(.conclusion)"')"; then
+              read -r state conclusion <<< "$answer"
+              if [ "$state" = completed ]; then
+                break
+              fi
             fi
             sleep 30
           done
