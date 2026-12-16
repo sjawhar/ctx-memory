@@ -20,16 +20,17 @@
 # C-eval's summary line:
 #   eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass rate <r>
 # A reader finds each line by its prefix (evals/README.md). It writes the cases, each with the
-# unit its labels.json names and the threads its threads.txt lists, and k it was asked for to
-# <out>/plan.json, each run's files under <out>/runs/<case>/<k>/
-# (evals/run-case.sh lists them; judge.jsonl holds the judge's verdicts and judge-calls.jsonl each
-# call's cost), one line a run to <out>/runs.tsv, one line a retried attempt to
+# unit its labels.json names, and k it was asked for to <out>/plan.json, each run's files under
+# <out>/runs/<case>/<k>/ (evals/run-case.sh lists them, run.json with the case's thread keys among
+# them; judge.jsonl holds the judge's verdicts and judge-calls.jsonl each call's cost), one line a
+# run to <out>/runs.tsv, one line a retried attempt to
 # <out>/retries.tsv, and the printed lines to <out>/summary.txt. A run that could not be set up or
 # judged is tried once more; a run that still cannot, or a stop at --max-cost, leaves the eval
 # incomplete: it prints why, what the eval spent in all once every run and judging has ended, and
 # no summary line, and exits 1. `summarize` prints the summary of
 # several out directories as one eval, as a run split across machines needs; each must hold every
-# run its plan.json asked for, once, and the plans one k, one engine, one image, one model and one
+# run its plan.json asked for, once, with its directory, and the plans one k, one engine, one
+# image, one model and one
 # judge and no case twice. `score` scores one run's files again. `search` prints the ctx it used,
 # one line a query and last
 #   eval: search: <q> queries, recall@<n> <r> (95% interval <lo>–<hi>), <h> of <e> expected records
@@ -255,9 +256,10 @@ unjudged() {
 # its calibration.json, of that judge, with the min_agreement it pins and an agreement at or above
 # it; the calibrations of all the directories ran one model and one prompt, and the judge lines are
 # those of the lowest agreement among them. With more than one, the cost line sums them "across N
-# shards" and the interval line gives the one shard's cost.
+# shards" and the interval line gives the one shard's cost. Each planned run's directory holds its
+# run.json, with the thread keys by which its case is joined into units.
 summarize() {
-    local dir rows problem calibrations calibration lowest judged shards cases_json recorded units_json file id
+    local dir rows problem calibrations calibration lowest judged shards cases_json recorded units_json file id n
     for dir in "$@"; do
         [ -f "$dir/plan.json" ] && [ -f "$dir/runs.tsv" ] || die "$dir has no plan.json or runs.tsv: not an out directory of scripts/eval run"
     done
@@ -344,6 +346,37 @@ summarize() {
         printf '%s\n' "$calibrations" | jq -s 'min_by(.agreed / .n)' >"$lowest" ||
             die 'cannot read the out directories'"'"' calibrations'
     fi
+    # The thread keys of each planned run: run.json's thread_keys, as evals/run-case.sh writes them
+    # under either engine, a non-empty list of strings. A planned run whose directory holds no such
+    # run.json stops it, naming the case and the run, since its case's units are unknown: summarise
+    # again with each run's directory, from an image whose ctx has `thread`.
+    recorded="$(for dir in "$@"; do
+        jq -r --arg dir "$dir" '.k as $k | .ids[] as $id | range(1; $k + 1) | "\($dir)\t\($id)\t\(.)"' \
+            "$dir/plan.json" || exit 1
+    done | while IFS=$'\t' read -r dir id n; do
+        file="$dir/runs/$id/$n/run.json"
+        if [ ! -f "$file" ]; then
+            jq -nc --arg why "case $id run $n: $dir/runs/$id/$n holds no run.json, so its thread keys, and so the units, are unknown: summarise with each run's directory" \
+                '{problem: $why}'
+        else
+            jq -c --arg id "$id" --arg why "case $id run $n: $file holds no thread_keys as evals/run-case.sh writes them, so its thread keys, and so the units, are unknown" '
+                if type == "object" and (.thread_keys | type) == "array" and (.thread_keys | length) > 0
+                    and all(.thread_keys[]; type == "string")
+                then {id: $id, keys: .thread_keys} else {problem: $why} end' "$file" 2>/dev/null ||
+                jq -nc --arg why "case $id run $n: cannot read $file, so its thread keys, and so the units, are unknown" '{problem: $why}'
+        fi
+    done | jq -sc .)" || die 'cannot read the thread keys the runs recorded'
+    problem="$(jq -r 'first(.[] | .problem // empty) // ""' <<<"$recorded")" ||
+        die 'cannot read the thread keys the runs recorded'
+    [ -z "$problem" ] || die "$problem"
+    # The units: the join (evals/units.jq) over the cases of every out directory at once, so one
+    # run and the same runs summarised as shards answer alike. Each case is joined by the unit its
+    # labels.json names and by the thread keys its runs recorded.
+    cases_json="$(for dir in "$@"; do jq -c '.cases' "$dir/plan.json"; done | jq -sc 'add')" ||
+        die 'cannot read the out directories'"'"' cases'
+    units_json="$(jq -nc -L "$evals" --argjson cases "$cases_json" --argjson recorded "$recorded" \
+        'include "units"; units(with_thread_keys($cases; $recorded))')" ||
+        die 'cannot read the out directories'"'"' cases'
     # runs.tsv's and retries.tsv's judge columns trail the others: a line written before the judge
     # existed lacks them, and spent nothing on it.
     {
@@ -363,26 +396,7 @@ summarize() {
             split(calibration, c, " ")
             printf "eval: cost $%.6f over %d runs ($%.6f a run), %d turns, %d turns with no cost, %d runs with no cost line; judge $%.6f in %d calls%s, $%.6f a run (calibration $%.6f in %d calls%s); $%.6f more in %d retried attempts, %d with no cost line; total $%.6f\n", s, n, s / n, turns, nocost, u + 0, js, jc + 0, (ju ? sprintf(", %d judgements with no cost", ju) : ""), js / n, c[1], c[2], (c[3] > 1 ? sprintf(" across %d shards", c[3]) : ""), rs, rn + 0, ru + 0, s + js + c[1] + rs
         }'
-    # The units: the join (evals/units.jq) over the cases of every out directory at once, so one
-    # run and the same runs summarised as shards answer alike. Each case is joined by the unit its
-    # labels.json names and by the thread keys its runs recorded (run.json's thread_keys, for
-    # either engine), read from the run directories of every out directory. The judge lines go
-    # between the per-run line and the units line.
-    cases_json="$(for dir in "$@"; do jq -c '.cases' "$dir/plan.json"; done | jq -sc 'add')" ||
-        die 'cannot read the out directories'"'"' cases'
-    recorded="$(for dir in "$@"; do
-        for file in "$dir"/runs/*/*/run.json; do
-            [ -f "$file" ] || continue
-            id="${file%/*/run.json}"
-            jq -c --arg id "${id##*/}" --arg file "$file" '
-                if (.thread_keys | type) == "array" and all(.thread_keys[]; type == "string")
-                then {id: $id, keys: .thread_keys}
-                else error("\($file) holds no thread_keys as evals/run-case.sh writes them") end' "$file" || exit 1
-        done
-    done | jq -sc .)" || die 'cannot read the thread keys the runs recorded'
-    units_json="$(jq -nc -L "$evals" --argjson cases "$cases_json" --argjson recorded "$recorded" \
-        'include "units"; units(with_recorded_threads($cases; $recorded))')" ||
-        die 'cannot read the out directories'"'"' cases'
+    # The judge lines go between the per-run line and the units line.
     judged=''
     if [ -n "$lowest" ]; then
         judged="$(judge_lines "$lowest" "$shards")" || die 'cannot read the out directories'"'"' calibrations'
@@ -584,7 +598,7 @@ else
     done
 fi
 [ "${#ids[@]}" -gt 0 ] || die "no case to run in $cases_dir"
-declare -A seen_id=() unit_of=() judged_case=() threads_of=()
+declare -A seen_id=() unit_of=() judged_case=()
 judged_cases=()
 for id in "${ids[@]}"; do
     [[ $id =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "case id '$id' is not lowercase letters, digits and '-', at most 63"
@@ -592,8 +606,7 @@ for id in "${ids[@]}"; do
     seen_id[$id]=1
     dir="$cases_dir/$id"
     [ -d "$dir/tree" ] && [ -d "$dir/data/windows" ] && [ -f "$dir/labels.json" ] || die "case $id lacks tree/, data/windows/ or labels.json"
-    threads_of[$id]="$(content_lines "$dir/threads.txt" 2>/dev/null)"
-    [ -n "${threads_of[$id]}" ] || die "case $id has no thread in threads.txt"
+    [ -n "$(content_lines "$dir/threads.txt" 2>/dev/null)" ] || die "case $id has no thread in threads.txt"
     [ -f "$dir/expect.txt" ] || die "case $id has no expect.txt"
     expect_read="$(jq -rn -L "$evals" --rawfile expect "$dir/expect.txt" '
         include "expect";
@@ -641,14 +654,11 @@ mkdir -- "$out/runs"
 : >"$out/runs.tsv"
 : >"$out/retries.tsv"
 : >"$out/summary.txt"
-# The cases of the plan, each with the unit its labels.json names and the threads its threads.txt
-# lists: `summarize` joins them into units (evals/units.jq), by those units and by the threads
-# they share, and it reads the thread keys the runs recorded in place of these pointers.
+# The cases of the plan, each with the unit its labels.json names: `summarize` joins them into units
+# (evals/units.jq), by those units and by the thread keys each run records in its run.json.
 cases_json="$(for id in "${ids[@]}"; do
-    jq -Rn --arg id "$id" --arg unit "${unit_of[$id]:-}" \
-        '{id: $id, unit: (if $unit == "" then null else $unit end), threads: [inputs | select(length > 0)]}' \
-        <<<"${threads_of[$id]}"
-done | jq -sc .)" || die 'cannot read the cases'"'"' threads and units'
+    jq -nc --arg id "$id" --arg unit "${unit_of[$id]:-}" '{id: $id, unit: (if $unit == "" then null else $unit end)}'
+done | jq -sc .)" || die 'cannot read the cases'"'"' units'
 printf '%s\n' "${ids[@]}" | jq -Rn --argjson k "$k" --arg engine "$engine" --arg image "${image:-installed}" \
     --arg model "$model" --argjson cases "$cases_json" --argjson judge "$judge_settings" \
     '{ids: [inputs], k: $k, engine: $engine, image: $image, model: $model, cases: $cases, judge: $judge}' >"$out/plan.json"

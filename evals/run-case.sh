@@ -165,20 +165,19 @@ pending_windows() {
 }
 # The thread keys the server names for the case's pointers, as run-cycle.sh's replay reads them
 # (runner/lib/threads.sh, read_replay_threads), whatever the engine: the summary joins by them the
-# cases that read one thread, though they list different messages of it (evals/units.jq). They are
-# the threads a replay must finish, and a replay whose pointers name no thread here has no verdict;
-# the windows engine finishes no thread of its own, so it only records them.
+# cases that read one thread, though they list different messages of it (evals/units.jq). ctx names
+# a key for every pointer it answers for, so a `ctx thread` that fails or names none, under either
+# engine, is no verdict: the case's units could not be known. The keys are the threads a replay
+# must finish; the windows engine finishes no thread of its own, so it only records them.
 set -- thread --json
 while IFS= read -r pointer; do set -- "$@" "$pointer"; done <"$threads"
-thread_answer="$(ctx "$@" 2>/dev/null)" || thread_answer=''
-thread_keys="$(printf '%s' "$thread_answer" | jq -c '[.data.threads[]?.thread_key | strings] | unique' 2>/dev/null)" ||
-    thread_keys='[]'
-[ -n "$thread_keys" ] || thread_keys='[]'
+thread_answer="$(ctx "$@" 2>/dev/null)" ||
+    fail_setup 'ctx thread failed, so the thread keys of the case'"'"'s pointers are unknown'
+thread_keys="$(printf '%s' "$thread_answer" |
+    jq -ce '[.data.threads[]?.thread_key | strings] | unique | select(length > 0)' 2>/dev/null)" ||
+    fail_setup 'ctx thread names no thread for the case'"'"'s pointers'
 requested='[]'
-if [ "$engine" = replay ]; then
-    [ "$thread_keys" != '[]' ] || fail_setup 'ctx thread names no thread for the case'"'"'s pointers'
-    requested="$thread_keys"
-fi
+[ "$engine" != replay ] || requested="$thread_keys"
 left=''
 case "$engine" in
 replay)

@@ -248,12 +248,15 @@ cases, stays last.
 Two cases read one thread when a thread key is in both. Every run, under either engine, records in
 its run.json `thread_keys` the key `ctx thread` gave each pointer the case lists, so two cases that
 list different messages of one thread are of one unit, though no pointer of theirs is the same.
-Those keys are read from the run directories of every out directory the summary covers, since a
-case is summarised only once it has run; runs of one case that disagree contribute their keys
-together. A case whose runs recorded no key, because no run directory holds its run.json or
-`ctx thread` gave a windows run no answer (a replay refuses such a run), is joined by the pointers
-its threads.txt lists. The join (`evals/units.jq`) runs once over the cases of every out directory,
-so one run and the same runs summarised as shards give one units line.
+`ctx thread` names a key for every pointer it answers for, so a run whose `ctx thread` fails or
+names no key has no verdict, under either engine, and is tried once more: the image's ctx must
+have `thread`, as every release from v0.4.6 on does. The summary reads the keys from each planned
+run's directory, in every out directory it covers; runs of one case that disagree contribute their
+keys together. A planned run whose directory holds no run.json with `thread_keys`, as a shard
+copied without its `runs/` would, stops the summary with no line printed, naming the case and the
+run: its units are unknown, and summarising again with each run's directory gives them. The join
+(`evals/units.jq`) runs once over the cases of every out directory, so one run and the same runs
+summarised as shards give one units line.
 
 `--max-cost` stops every run once the turn costs in all the runs' job logs, retried attempts'
 included, sum to more than it. A turn with no cost, or a cost below 0, also stops them, since the
@@ -290,14 +293,15 @@ and whose `unit`, when it names one, is a non-empty string on one line.
 The out directory must be empty. An exclusive claim prevents two evals from writing to it together.
 
 `<out>/plan.json` holds the cases, k, engine, image and model the run was asked for, `cases` (each
-case with the `unit` its labels.json names, null when it names none, and the `threads` its
-threads.txt lists) and `judge` (the judge's settings, null when the eval
+case with the `unit` its labels.json names, null when it names none) and `judge` (the judge's
+settings, null when the eval
 calibrated no judge), `<out>/runs.tsv` one line a run, `case, run, outcome, cost, turns, turns with no cost,
 threads, wall seconds, exit, judge cost, judge calls` (the run's whole cost, its threads beside
 it), and `<out>/retries.tsv` one line for each retried attempt, `case, run, try, cost, turns, turns
 with no cost, judge cost, judge calls`, with what it spent. `scripts/eval summarize <out>...` prints
 the summary of several out directories as one eval, for a run split across machines: each must
-hold every run its plan asked for, once, and the plans must agree on k, the engine, the image, the
+hold every run its plan asked for, once, with each run's directory (`runs/<case>/<run>/`, whose
+run.json gives its thread keys), and the plans must agree on k, the engine, the image, the
 model and the judge and share no case, so a case is in one plan and its unit is that plan's. Each
 directory whose plan names a judge must hold its calibration.json, of that judge, with the
 `min_agreement` it pins and an agreement at or above it; the calibrations must name one judge
