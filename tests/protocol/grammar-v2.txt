@@ -92,8 +92,8 @@ pair cite verify --content-net --memory: cite verify --content-net --memory x ->
 pair cite verify --json --live: cite verify --json --live -> runs
 pair cite verify --json --memory: cite verify --json --memory x -> refused, parsed as forward
 pair cite verify --live --memory: cite verify --live --memory x -> refused, parsed as forward
-values cite verify --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values cite verify <FILES>: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values cite verify --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values cite verify <FILES>: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe delta: delta -> runs
 probe delta --content-net: delta --content-net -> runs
 probe delta --json: delta --json -> runs
@@ -116,8 +116,8 @@ pair delta --memory --write: delta --memory x --write -> refused, parsed as loca
 pair delta --threads --window: delta --threads --window x -> runs
 pair delta --threads --write: no argv parses
 pair delta --window --write: delta --window x --write -> refused, parsed as local
-values delta --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values delta --window: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values delta --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values delta --window: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe dossier: dossier x -> runs
 probe dossier --content-net: dossier --content-net x -> runs
 probe dossier --json: dossier --json x -> runs
@@ -125,8 +125,8 @@ probe dossier --memory: dossier --memory x x -> refused, parsed as forward
 pair dossier --content-net --json: dossier --content-net --json x -> runs
 pair dossier --content-net --memory: dossier --content-net --memory x x -> refused, parsed as forward
 pair dossier --json --memory: dossier --json --memory x x -> refused, parsed as forward
-values dossier --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values dossier <ENTITY>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values dossier --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values dossier <ENTITY>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe eligible: eligible --from x -> runs
 probe eligible --check: eligible --check --from x -> refused, parsed as local
 probe eligible --content-net: eligible --content-net --from x -> runs
@@ -206,15 +206,15 @@ pair eligible --requests --window: eligible --requests x --window x --check -> r
 pair eligible --rows --until: eligible --rows x --until x --check --from x -> refused, parsed as local
 pair eligible --rows --window: eligible --rows x --window x --check -> refused, parsed as local
 pair eligible --until --window: no argv parses
-values eligible --expect-kept: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values eligible --expect-ready: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values eligible --from: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values eligible --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --expect-kept: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --expect-ready: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --from: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 values eligible --only: "dropped" "kept" "unknown"
-values eligible --requests: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values eligible --rows: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values eligible --until: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values eligible --window: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --requests: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --rows: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --until: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --window: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe marker advance: marker advance x -> refused, parsed as marker-advance
 probe marker advance --content-net: marker advance --content-net x -> refused, parsed as marker-advance
 probe marker advance --json: marker advance --json x -> refused, parsed as marker-advance
@@ -222,8 +222,8 @@ probe marker advance --memory: marker advance --memory x x -> refused, parsed as
 pair marker advance --content-net --json: marker advance --content-net --json x -> refused, parsed as marker-advance
 pair marker advance --content-net --memory: marker advance --content-net --memory x x -> refused, parsed as marker-advance
 pair marker advance --json --memory: marker advance --json --memory x x -> refused, parsed as marker-advance
-values marker advance --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values marker advance <WINDOW>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker advance --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker advance <WINDOW>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe marker page: marker page x x -> refused, parsed as marker-page
 probe marker page --content-net: marker page --content-net x x -> refused, parsed as marker-page
 probe marker page --json: marker page --json x x -> refused, parsed as marker-page
@@ -231,9 +231,9 @@ probe marker page --memory: marker page --memory x x x -> refused, parsed as mar
 pair marker page --content-net --json: marker page --content-net --json x x -> refused, parsed as marker-page
 pair marker page --content-net --memory: marker page --content-net --memory x x x -> refused, parsed as marker-page
 pair marker page --json --memory: marker page --json --memory x x x -> refused, parsed as marker-page
-values marker page --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values marker page <ENDS_AT>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values marker page <WINDOW>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker page --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker page <ENDS_AT>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker page <WINDOW>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe marker show: marker show -> runs
 probe marker show --content-net: marker show --content-net -> runs
 probe marker show --json: marker show --json -> runs
@@ -241,7 +241,7 @@ probe marker show --memory: marker show --memory x -> refused, parsed as forward
 pair marker show --content-net --json: marker show --content-net --json -> runs
 pair marker show --content-net --memory: marker show --content-net --memory x -> refused, parsed as forward
 pair marker show --json --memory: marker show --json --memory x -> refused, parsed as forward
-values marker show --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker show --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe open: open -> runs
 probe open --content-net: open --content-net -> runs
 probe open --json: open --json -> runs
@@ -280,9 +280,9 @@ pair open --owner --threads: open --owner x --threads -> runs
 pair open --owner --waiting-on: open --owner x --waiting-on x -> runs
 pair open --threads --waiting-on: open --threads --waiting-on x -> runs
 values open --linked: "x=y"
-values open --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values open --owner: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values open --waiting-on: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values open --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values open --owner: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values open --waiting-on: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe pending: pending -> runs
 probe pending --content-net: pending --content-net -> runs
 probe pending --json: pending --json -> runs
@@ -300,7 +300,7 @@ pair pending --limit --memory: pending --limit 1 --memory 1 -> refused, parsed a
 pair pending --limit --threads: pending --limit 1 --threads -> runs
 pair pending --memory --threads: pending --memory x --threads -> refused, parsed as forward
 values pending --limit: "0" "1" "1000000"
-values pending --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values pending --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe record put: record put x -> refused, parsed as put
 probe record put <PATH>: record put x -> refused, parsed as put
 probe record put <SOURCE>: record put x x -> refused, parsed as put
@@ -330,11 +330,11 @@ pair record put --content-net --memory: record put --content-net --memory x x ->
 pair record put --expect-sha256 --json: record put --expect-sha256 absent --json absent -> refused, parsed as put
 pair record put --expect-sha256 --memory: record put --expect-sha256 absent --memory absent absent -> refused, parsed as put
 pair record put --json --memory: record put --json --memory x x -> refused, parsed as put
-values record put --batch: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put --batch: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 values record put --expect-sha256: "absent"
-values record put --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values record put <PATH>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values record put <SOURCE>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put <PATH>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put <SOURCE>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe record rm: record rm x -> refused, parsed as rm
 probe record rm --content-net: record rm --content-net x -> refused, parsed as rm
 probe record rm --json: record rm --json x -> refused, parsed as rm
@@ -342,8 +342,8 @@ probe record rm --memory: record rm --memory x x -> refused, parsed as rm
 pair record rm --content-net --json: record rm --content-net --json x -> refused, parsed as rm
 pair record rm --content-net --memory: record rm --content-net --memory x x -> refused, parsed as rm
 pair record rm --json --memory: record rm --json --memory x x -> refused, parsed as rm
-values record rm --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values record rm <PATH>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record rm --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record rm <PATH>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe record show: record show x -> runs
 probe record show --content-net: record show --content-net x -> runs
 probe record show --json: record show --json x -> runs
@@ -351,8 +351,8 @@ probe record show --memory: record show --memory x x -> refused, parsed as forwa
 pair record show --content-net --json: record show --content-net --json x -> runs
 pair record show --content-net --memory: record show --content-net --memory x x -> refused, parsed as forward
 pair record show --json --memory: record show --json --memory x x -> refused, parsed as forward
-values record show --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values record show <PATH>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record show --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record show <PATH>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe resolve: resolve -> runs
 probe resolve <POINTERS>: resolve x -> runs
 probe resolve --content-net: resolve --content-net -> runs
@@ -375,9 +375,9 @@ pair resolve --json --thread: resolve --json --thread -> runs
 pair resolve --memory --newest: resolve --memory 1 --newest 1 --thread -> refused, parsed as forward
 pair resolve --memory --thread: resolve --memory x --thread -> refused, parsed as forward
 pair resolve --newest --thread: resolve --newest 1 --thread -> runs
-values resolve --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values resolve --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 values resolve --newest: "1" "1000000"
-values resolve <POINTERS>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values resolve <POINTERS>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe rules: rules -> runs
 probe rules --content-net: rules --content-net -> runs
 probe rules --json: rules --json -> runs
@@ -385,7 +385,7 @@ probe rules --memory: rules --memory x -> refused, parsed as forward
 pair rules --content-net --json: rules --content-net --json -> runs
 pair rules --content-net --memory: rules --content-net --memory x -> refused, parsed as forward
 pair rules --json --memory: rules --json --memory x -> refused, parsed as forward
-values rules --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values rules --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe search: search x -> runs
 probe search --content-net: search --content-net x -> runs
 probe search --json: search --json x -> runs
@@ -403,8 +403,8 @@ pair search --limit --memory: search --limit 1 --memory 1 1 -> refused, parsed a
 pair search --limit --verbatim: search --limit 1 --verbatim 1 -> runs
 pair search --memory --verbatim: search --memory x --verbatim x -> refused, parsed as forward
 values search --limit: "0" "1" "1000000"
-values search --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values search <QUERY>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values search --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values search <QUERY>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe sweep: sweep -> runs
 probe sweep --content-net: sweep --content-net -> runs
 probe sweep --json: sweep --json -> runs
@@ -412,7 +412,7 @@ probe sweep --memory: sweep --memory x -> refused, parsed as forward
 pair sweep --content-net --json: sweep --content-net --json -> runs
 pair sweep --content-net --memory: sweep --content-net --memory x -> refused, parsed as forward
 pair sweep --json --memory: sweep --json --memory x -> refused, parsed as forward
-values sweep --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values sweep --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
 probe thread: thread -> runs
 probe thread <POINTERS>: thread x -> runs
 probe thread --content-net: thread --content-net -> runs
@@ -429,6 +429,6 @@ pair thread --content-net --record: thread --content-net --record x -> runs
 pair thread --json --memory: thread --json --memory x -> refused, parsed as forward
 pair thread --json --record: thread --json --record x -> runs
 pair thread --memory --record: thread --memory x --record x -> refused, parsed as forward
-values thread --memory: "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values thread --record: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
-values thread <POINTERS>: "" "0" "1" "1000000" "18446744073709551616" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values thread --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values thread --record: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values thread <POINTERS>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"

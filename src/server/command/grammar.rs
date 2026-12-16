@@ -34,9 +34,11 @@ use crate::protocol::{self, VERSION};
 const PROBE_VALUES: &[&str] = &["x", "1", "x=y", "absent"];
 
 /// The values each argument that takes one is tried with, alone in an argv clap otherwise
-/// accepts, to say which of them its value parser takes. A change of parser shows only where it
-/// changes which of these it takes: a number that may no longer be 0 or above a million, or
-/// that no longer takes 2^64, a path that may no longer be empty.
+/// accepts, to say which of them its value parser takes and whether the allowlist check answers
+/// it as it answers that argv. A change of parser shows only where it changes which of these it
+/// takes: a number that may no longer be 0 or above a million, or that no longer takes 2^64, a
+/// path that may no longer be empty; and a refusal that turns on a value only where it turns on
+/// one of these, an absolute path among them.
 const SAMPLE_VALUES: &[&str] = &[
     "",
     "-1",
@@ -44,6 +46,7 @@ const SAMPLE_VALUES: &[&str] = &[
     "1",
     "1000000",
     "18446744073709551616",
+    "/x",
     "a,b",
     "absent",
     "x",
@@ -435,6 +438,7 @@ fn probe_leaf(lines: &mut Vec<String>, parser: &Parser, path: &[&str], declared:
     let mut value_lines = Vec::new();
     for (arg, within) in with_values {
         if let Some(within) = within {
+            let answer = verdict(&allowed(&within.argv, Some(&within.parsed)));
             let accepted = accepted_values(arg, |value| {
                 let argv = assemble(
                     path,
@@ -443,7 +447,9 @@ fn probe_leaf(lines: &mut Vec<String>, parser: &Parser, path: &[&str], declared:
                     &within.value,
                     Some((arg, value)),
                 );
-                parser.parse(&argv).is_some()
+                let parsed = parser.parse(&argv)?;
+                let given = verdict(&allowed(&argv, Some(&parsed)));
+                Some((given != answer).then_some(given))
             });
             value_lines.push(format!("values {named} {}: {accepted}", label(arg)));
         }
@@ -452,8 +458,11 @@ fn probe_leaf(lines: &mut Vec<String>, parser: &Parser, path: &[&str], declared:
     lines.extend(value_lines);
 }
 
-/// Which of the sample values, and of `arg`'s possible values, `parses` accepts, each quoted.
-fn accepted_values(arg: &Arg, parses: impl Fn(&str) -> bool) -> String {
+/// Which of the sample values, and of `arg`'s possible values, clap accepts, each quoted:
+/// `answer` is `None` for a value clap refuses, and for one it accepts, the allowlist check's
+/// answer when it differs from its answer for the argv the value was tried in, written after the
+/// value as `="refused"` or `="runs"`, so a refusal that turns on a value shows.
+fn accepted_values(arg: &Arg, answer: impl Fn(&str) -> Option<Option<&'static str>>) -> String {
     let mut samples: Vec<String> = SAMPLE_VALUES
         .iter()
         .map(|value| (*value).to_owned())
@@ -465,8 +474,10 @@ fn accepted_values(arg: &Arg, parses: impl Fn(&str) -> bool) -> String {
     }
     let accepted: Vec<String> = samples
         .iter()
-        .filter(|value| parses(value))
-        .map(|value| format!("{value:?}"))
+        .filter_map(|value| match answer(value)? {
+            None => Some(format!("{value:?}")),
+            Some(differs) => Some(format!("{value:?}={differs:?}")),
+        })
         .collect();
     if accepted.is_empty() {
         "none".to_owned()
@@ -729,6 +740,18 @@ fn the_rendering_names_what_the_server_runs_and_refuses() {
             "the rendering has no line {line:?}:\n{rendered}"
         );
     }
+}
+
+/// The snapshot holds with `CTX_MEMORY` set empty, which clap reads as a `--memory` the server
+/// refuses: a renderer or a parse that reads the environment makes every probe say
+/// `no argv parses` there. The snapshot test runs again in a child process of its own with the
+/// variable set, since this process's tests share their environment.
+#[test]
+fn the_snapshot_holds_with_an_empty_ctx_memory() -> Result<()> {
+    crate::test_environment::run_child(
+        "server::command::grammar::the_remote_grammar_is_the_one_its_protocol_version_names",
+        &[("CTX_MEMORY", "")],
+    )
 }
 
 /// The rendering reads nothing from the environment: the tree it renders holds no `env` binding,

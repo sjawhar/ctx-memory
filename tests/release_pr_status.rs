@@ -15,15 +15,28 @@ use anyhow::{Context as _, Result};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
+/// ci.yml's run by hand on this commit, 4242, alone.
+const THIS_RUN: &str =
+    r#"[{"databaseId": 4242, "headSha": "0123456789abcdef0123456789abcdef01234567"}]"#;
+
+/// The newer run of another commit of the branch, 9999, then this commit's, 4242.
+const ANOTHER_FIRST: &str = r#"[{"databaseId": 9999, "headSha": "ffffffffffffffffffffffffffffffffffffffff"}, {"databaseId": 4242, "headSha": "0123456789abcdef0123456789abcdef01234567"}]"#;
+
+/// Another commit's run alone.
+const ANOTHER_ONLY: &str =
+    r#"[{"databaseId": 9999, "headSha": "ffffffffffffffffffffffffffffffffffffffff"}]"#;
+
 struct Rig {
     root: support::ScratchDir,
 }
 
 impl Rig {
-    /// `found` is what `run list` answers once it answers; `view` what `run view` answers.
-    fn new(label: &str, found: &str, view: &str) -> Result<Self> {
+    /// `runs` is the JSON list of ci.yml's runs by hand on the branch, newest first, to which
+    /// `run list` applies the script's own `--jq` filter, as gh does; `view` is what `run view`
+    /// answers.
+    fn new(label: &str, runs: &str, view: &str) -> Result<Self> {
         let root = support::scratch(label)?;
-        fs::write(root.join("found"), found)?;
+        fs::write(root.join("runs.json"), runs)?;
         fs::write(root.join("view"), view)?;
         for name in ["list-fails", "view-fails", "post-fails"] {
             fs::write(root.join(name), "0")?;
@@ -47,7 +60,10 @@ case "$1 $2" in
     [ "$*" = 'workflow run ci.yml --repo example/tree --ref release-plz-x' ] || exit 64 ;;
   'run list')
     if fail list; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi
-    cat "$FAKE_ROOT/found" ;;
+    filter='' prev=''
+    for a in "$@"; do [ "$prev" = --jq ] && filter=$a; prev=$a; done
+    [ -n "$filter" ] || exit 64
+    jq -r "$filter" "$FAKE_ROOT/runs.json" ;;
   'run view')
     [ "$3" = 4242 ] || exit 64
     if fail view; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi
@@ -131,7 +147,7 @@ fn waits(delay: &str, count: usize) -> Vec<String> {
 
 #[test]
 fn a_passing_run_sets_pending_then_success() -> Result<()> {
-    let rig = Rig::new("release-status-pass", "4242\n", "completed success\n")?;
+    let rig = Rig::new("release-status-pass", THIS_RUN, "completed success\n")?;
     let output = rig.run()?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert_eq!(rig.lines("states")?, ["pending", "success"]);
@@ -146,7 +162,7 @@ fn a_passing_run_sets_pending_then_success() -> Result<()> {
 
 #[test]
 fn a_failed_run_sets_failure_and_exits_1() -> Result<()> {
-    let rig = Rig::new("release-status-fail", "4242\n", "completed failure\n")?;
+    let rig = Rig::new("release-status-fail", THIS_RUN, "completed failure\n")?;
     let output = rig.run()?;
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
     assert_eq!(rig.lines("states")?, ["pending", "failure"]);
@@ -155,7 +171,7 @@ fn a_failed_run_sets_failure_and_exits_1() -> Result<()> {
 
 #[test]
 fn a_run_that_never_appears_sets_error_after_30_reads_10_s_apart() -> Result<()> {
-    let rig = Rig::new("release-status-missing", "", "completed success\n")?;
+    let rig = Rig::new("release-status-missing", "[]", "completed success\n")?;
     let output = rig.run()?;
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
     assert_eq!(rig.lines("states")?, ["error"]);
@@ -171,7 +187,7 @@ fn a_run_that_never_appears_sets_error_after_30_reads_10_s_apart() -> Result<()>
 
 #[test]
 fn a_run_that_never_ends_sets_error_after_180_reads_30_s_apart() -> Result<()> {
-    let rig = Rig::new("release-status-timeout", "4242\n", "in_progress \n")?;
+    let rig = Rig::new("release-status-timeout", THIS_RUN, "in_progress \n")?;
     let output = rig.run()?;
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
     assert_eq!(rig.lines("states")?, ["pending", "error"]);
@@ -182,7 +198,7 @@ fn a_run_that_never_ends_sets_error_after_180_reads_30_s_apart() -> Result<()> {
 
 #[test]
 fn a_failed_run_list_is_tried_again_after_10_s() -> Result<()> {
-    let rig = Rig::new("release-status-list", "4242\n", "completed success\n")?;
+    let rig = Rig::new("release-status-list", THIS_RUN, "completed success\n")?;
     rig.fails("list", 1)?;
     let output = rig.run()?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
@@ -193,7 +209,7 @@ fn a_failed_run_list_is_tried_again_after_10_s() -> Result<()> {
 
 #[test]
 fn a_failed_run_view_is_tried_again_after_30_s() -> Result<()> {
-    let rig = Rig::new("release-status-view", "4242\n", "completed success\n")?;
+    let rig = Rig::new("release-status-view", THIS_RUN, "completed success\n")?;
     rig.fails("view", 1)?;
     let output = rig.run()?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
@@ -204,7 +220,7 @@ fn a_failed_run_view_is_tried_again_after_30_s() -> Result<()> {
 
 #[test]
 fn each_failed_status_post_is_tried_again_after_10_s() -> Result<()> {
-    let rig = Rig::new("release-status-post", "4242\n", "completed success\n")?;
+    let rig = Rig::new("release-status-post", THIS_RUN, "completed success\n")?;
     fs::write(rig.root.join("post-fails-each"), "yes\n")?;
     let output = rig.run()?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
@@ -218,7 +234,7 @@ fn each_failed_status_post_is_tried_again_after_10_s() -> Result<()> {
 fn a_status_post_that_fails_five_times_exits_1() -> Result<()> {
     let rig = Rig::new(
         "release-status-post-exhausted",
-        "4242\n",
+        THIS_RUN,
         "completed success\n",
     )?;
     rig.fails("post", 5)?;
@@ -232,5 +248,38 @@ fn a_status_post_that_fails_five_times_exits_1() -> Result<()> {
         "{}",
         text(&output)
     );
+    Ok(())
+}
+
+#[test]
+fn another_commits_newer_run_is_passed_over_for_this_commits() -> Result<()> {
+    let rig = Rig::new(
+        "release-status-other-first",
+        ANOTHER_FIRST,
+        "completed success\n",
+    )?;
+    let output = rig.run()?;
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert_eq!(rig.lines("states")?, ["pending", "success"]);
+    assert!(
+        text(&output).contains("https://github.com/example/tree/actions/runs/4242"),
+        "{}",
+        text(&output)
+    );
+    Ok(())
+}
+
+#[test]
+fn only_another_commits_run_sets_error_after_30_reads() -> Result<()> {
+    let rig = Rig::new(
+        "release-status-other-only",
+        ANOTHER_ONLY,
+        "completed success\n",
+    )?;
+    let output = rig.run()?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert_eq!(rig.lines("states")?, ["error"]);
+    assert_eq!(rig.calls("run list")?, 30);
+    assert_eq!(rig.calls("run view")?, 0);
     Ok(())
 }
