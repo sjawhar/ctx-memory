@@ -71,7 +71,8 @@ pub async fn command(
             return error_response(shared, StatusCode::UNAUTHORIZED, &format!("{error:#}"))
         }
     }
-    let deadline = match Deadline::of(&headers) {
+    let arrived = note.arrived().unwrap_or_else(std::time::Instant::now);
+    let deadline = match Deadline::of(&headers, arrived) {
         Ok(deadline) => deadline,
         Err(why) => return error_response(shared, StatusCode::BAD_REQUEST, &why),
     };

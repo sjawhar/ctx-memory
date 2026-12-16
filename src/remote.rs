@@ -99,8 +99,10 @@ const RESENDS: u32 = 2;
 enum Resend<'a> {
     /// It sends the identical request again, at most [`RESENDS`] times: the request means the
     /// same however often it arrives. A read changes nothing; a fully guarded put or change
-    /// whose files already hold what it writes is answered as written, and cannot overwrite a
-    /// later write; an advance to a window named by its id moves the marker there or nowhere.
+    /// whose files already hold what it writes is answered as written, and one whose files a
+    /// later write left with other text is refused as stale (a later write that put back the
+    /// exact text this one read is not told apart, docs/deployment.md "Rolling a release"); an
+    /// advance to a window named by its id moves the marker there or nowhere.
     Again,
     /// It never sends it again, and says the write may still be applied and to read with
     /// `read_with` before sending it again: an unguarded put or delete can replace a later
@@ -233,9 +235,10 @@ impl Client {
     }
 
     /// `request` with the caller's identity token and session, and its deadline in
-    /// [`protocol::DEADLINE_HEADER`]: the unix milliseconds at which this client stops waiting
-    /// for the answer, its request timeout from now, so the server drops the request if it has
-    /// not started it by then. Each request names its own, a request sent again too.
+    /// [`protocol::DEADLINE_HEADER`]: the milliseconds this client will wait for the answer, its
+    /// request timeout, which the server counts from when the request reaches it and drops the
+    /// request if it has not started it by then. No clock of the client's goes into it, and each
+    /// request names the whole timeout, a request sent again too.
     fn carrying(
         &self,
         mut request: reqwest::blocking::RequestBuilder,
@@ -246,14 +249,10 @@ impl Client {
         if let Some(session) = &self.session {
             request = request.header(session_id::HEADER, session);
         }
-        let deadline = std::time::SystemTime::now()
-            .checked_add(self.timeout)
-            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|since| since.as_millis());
-        if let Some(deadline) = deadline {
-            request = request.header(protocol::DEADLINE_HEADER, deadline.to_string());
-        }
-        request
+        request.header(
+            protocol::DEADLINE_HEADER,
+            self.timeout.as_millis().to_string(),
+        )
     }
 
     /// Runs one command on the server and returns what it printed. `drafts` are the files on

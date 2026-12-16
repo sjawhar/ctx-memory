@@ -86,7 +86,7 @@ fn the_protocol_is_3_since_one_change() {
     assert_eq!(GUARDED_SINCE, 2);
     assert_eq!(CHANGED_SINCE, 3);
     assert_eq!(CHANGE_ROUTE, "/v1/records/change");
-    assert_eq!(DEADLINE_HEADER, "X-Ctx-Deadline");
+    assert_eq!(DEADLINE_HEADER, "X-Ctx-Deadline-Ms");
 }
 
 /// A change keeps its bytes: each delete with its hash and path, each put as a batch's record,

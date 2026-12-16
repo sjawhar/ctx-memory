@@ -1409,10 +1409,11 @@ fn the_local_door_logs_each_request_as_the_local_caller() -> Result<()> {
     Ok(())
 }
 
-/// A request whose deadline (`X-Ctx-Deadline`) passed before the server started it does
-/// nothing, a write and a read alike: each is answered `504`, its request-log line is `WARNING`
-/// with the result `expired`, and standard error holds one `request dropped:` line for it and
-/// no `write failed:` line, since its caller had given up and the server is not at fault.
+/// A request whose time ran out (`X-Ctx-Deadline-Ms: 0`, no millisecond left when it arrived)
+/// before the server started it does nothing, a write and a read alike: each is answered `504`,
+/// its request-log line is `WARNING` with the result `expired`, and standard error holds one
+/// `request dropped:` line for it and no `write failed:` line, since its caller had given up and
+/// the server is not at fault.
 #[test]
 fn a_request_whose_deadline_passed_is_dropped_and_logged_expired() -> Result<()> {
     let tree = support::fixture_clone("server-deadline-passed")?;
@@ -1427,10 +1428,10 @@ fn a_request_whose_deadline_passed_is_dropped_and_logged_expired() -> Result<()>
         std::fs::File::create(&stderr_path)?,
     )?;
     let address = server.tailnet_address()?;
-    // Unix millisecond 1: long past.
+    // No millisecond left when the request arrives.
     let passed = [
         ("Tailscale-User-Login", "ada@example.com"),
-        ("X-Ctx-Deadline", "1"),
+        ("X-Ctx-Deadline-Ms", "0"),
     ];
     let write = server.post(
         address,
@@ -1446,7 +1447,7 @@ fn a_request_whose_deadline_passed_is_dropped_and_logged_expired() -> Result<()>
         &json!({"window": window, "session": "late"}),
         &[
             ("Tailscale-User-Login", "ada@example.com"),
-            ("X-Ctx-Deadline", "1"),
+            ("X-Ctx-Deadline-Ms", "0"),
             ("X-Ctx-Protocol", PROTOCOL),
         ],
     )?;
@@ -1505,6 +1506,48 @@ fn a_request_whose_deadline_passed_is_dropped_and_logged_expired() -> Result<()>
         !stderr.lines().any(|line| line.starts_with("write failed:")),
         "{stderr}"
     );
+    Ok(())
+}
+
+/// A deadline is the time left, counted from when the request reached the server, so a client
+/// whose clock is wrong is served all the same. A client whose clock runs 10 minutes behind the
+/// server's would have named, as an absolute time, a moment the server had passed already; here
+/// it names its 120 s left, and the absolute time its clock gives is in the request too, as an
+/// old-style header the server must not read. A read and a write are answered, and the write
+/// lands.
+#[test]
+fn a_client_clock_ten_minutes_behind_is_served() -> Result<()> {
+    let tree = support::fixture_clone("server-deadline-skew")?;
+    support::fetch_window(&tree)?;
+    let server = Server::start(&tree, &["--pull-interval", "3600"])?;
+    let address = server.tailnet_address()?;
+    let behind = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        - 600_000
+        + 120_000;
+    let behind = behind.to_string();
+    let headers = [
+        ("Tailscale-User-Login", "ada@example.com"),
+        ("X-Ctx-Deadline-Ms", "120000"),
+        ("X-Ctx-Deadline", behind.as_str()),
+    ];
+    let read = server.post(
+        address,
+        "/v1/command",
+        &json!({"argv": ["rules"]}),
+        &headers,
+    )?;
+    let write = server.post(
+        address,
+        "/v1/records/put",
+        &json!({"path": "decisions/late.md", "content": support::cited_record(), "session": "skew"}),
+        &headers,
+    )?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(read.status, 200, "{}", read.body);
+    assert_eq!(write.status, 200, "{}", write.body);
     Ok(())
 }
 

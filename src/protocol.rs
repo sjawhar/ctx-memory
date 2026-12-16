@@ -33,11 +33,12 @@ use crate::marker;
 ///   a record a page links goes together with the page's put that takes the link out.
 pub const VERSION: u32 = 3;
 
-/// The header in which a request names its deadline: the unix milliseconds at which its client
-/// stops waiting for the answer, its request timeout from when it sent it. A server drops a
-/// request whose deadline passed before it started it, answering `504` and doing nothing; a
-/// server older than the header reads none, so it changes no protocol version.
-pub const DEADLINE_HEADER: &str = "X-Ctx-Deadline";
+/// The header in which a request names its deadline: the milliseconds its client will still
+/// wait for the answer, its request timeout, which the server counts from when the request
+/// reached it, so no clock of the client's goes into it. A server drops a request whose time ran
+/// out before it started it, answering `504` and doing nothing; a server older than the header
+/// reads none, so it changes no protocol version.
+pub const DEADLINE_HEADER: &str = "X-Ctx-Deadline-Ms";
 
 /// What a server answers, with `504`, a request whose deadline passed before it started it.
 pub const DEADLINE_PASSED: &str = "deadline passed before the server started this request";

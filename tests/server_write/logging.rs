@@ -539,7 +539,8 @@ fn a_write_dropped_after_its_caller_hung_up_is_logged_unanswered_at_warning() ->
     let send = |path: &str, deadline: Option<u128>| -> Result<std::net::TcpStream> {
         let body = put_body(path, &good_record(), "s").to_string();
         let mut caller = std::net::TcpStream::connect(server.tailnet)?;
-        let deadline = deadline.map_or_else(String::new, |at| format!("X-Ctx-Deadline: {at}\r\n"));
+        let deadline =
+            deadline.map_or_else(String::new, |left| format!("X-Ctx-Deadline-Ms: {left}\r\n"));
         write!(
             caller,
             "POST /v1/records/put HTTP/1.1\r\nHost: ctx\r\nTailscale-User-Login: ada@example.com\r\n\
@@ -552,9 +553,8 @@ fn a_write_dropped_after_its_caller_hung_up_is_logged_unanswered_at_warning() ->
     // seed page links, so neither write adds an orphan.
     let holder = send("decisions/slow.md", None)?;
     let pushing = within(120, || Ok(reached.exists().then_some(())));
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let deadline = Duration::from_secs(2);
-    let waiting = send("decisions/late.md", Some((now + deadline).as_millis()))?;
+    let waiting = send("decisions/late.md", Some(deadline.as_millis()))?;
     // The second write waits for the tree; its caller hangs up, and its deadline passes.
     std::thread::sleep(Duration::from_millis(500));
     waiting.shutdown(std::net::Shutdown::Both)?;

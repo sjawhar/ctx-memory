@@ -390,7 +390,7 @@ async fn admit<Body: DeserializeOwned>(
 ) -> Result<(Caller, Body, Option<Deadline>), Box<Response>> {
     let caller = identify(listener, route, headers, note).await?;
     let shared = &listener.shared;
-    let deadline = deadline_of(shared, route, headers)?;
+    let deadline = deadline_of(shared, route, headers, note)?;
     Ok((caller, read_body(shared, route, body)?, deadline))
 }
 
@@ -413,18 +413,20 @@ async fn admit_speaking<Body: DeserializeOwned>(
     if client < since {
         return Err(Box::new(too_old(shared, route, client, route, since)));
     }
-    let deadline = deadline_of(shared, route, headers)?;
+    let deadline = deadline_of(shared, route, headers, note)?;
     Ok((caller, client, read_body(shared, route, body)?, deadline))
 }
 
-/// The deadline a request names ([`Deadline::of`]), or its `400` when it names one that is not
-/// unix milliseconds.
+/// The deadline a request names ([`Deadline::of`]), counted from when it reached the server as
+/// `note` has it, or its `400` when it names one that is not milliseconds.
 fn deadline_of(
     shared: &Shared,
     route: &str,
     headers: &HeaderMap,
+    note: &Note,
 ) -> Result<Option<Deadline>, Box<Response>> {
-    Deadline::of(headers).map_err(|why| Box::new(bad_request(shared, route, &why)))
+    let arrived = note.arrived().unwrap_or_else(std::time::Instant::now);
+    Deadline::of(headers, arrived).map_err(|why| Box::new(bad_request(shared, route, &why)))
 }
 
 /// The caller of one write, or its `401`. The caller goes in `note` for the request log.

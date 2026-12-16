@@ -129,18 +129,23 @@ pub struct ServeArgs {
 // .git/info/exclude; changing those between writes can make the cached set differ from a load.
 type FindingsCache = Mutex<Option<(String, Arc<write::validation::Structure>)>>;
 
-/// When the client of one request stops waiting for its answer, as it names it in
-/// [`protocol::DEADLINE_HEADER`]: unix milliseconds.
+/// When the client of one request stops waiting for its answer: the moment the request reached
+/// this server, on this server's own clock, plus the milliseconds the client names in
+/// [`protocol::DEADLINE_HEADER`].
 #[derive(Clone, Copy, Debug)]
-pub struct Deadline(std::time::SystemTime);
+pub struct Deadline(std::time::Instant);
 
 impl Deadline {
-    /// The deadline `headers` name, `None` when they name none.
+    /// The deadline `headers` name, counted from `arrived`, when the request reached the server;
+    /// `None` when they name none.
     ///
     /// # Errors
     ///
     /// Returns why the request names no one deadline, which the caller is answered with.
-    pub fn of(headers: &HeaderMap) -> std::result::Result<Option<Self>, String> {
+    pub fn of(
+        headers: &HeaderMap,
+        arrived: std::time::Instant,
+    ) -> std::result::Result<Option<Self>, String> {
         let header = protocol::DEADLINE_HEADER;
         let mut named = headers.get_all(header).iter();
         let Some(value) = named.next() else {
@@ -153,8 +158,8 @@ impl Deadline {
             .to_str()
             .ok()
             .and_then(|text| text.trim().parse().ok())
-            .ok_or_else(|| format!("{header} is not unix milliseconds, a whole number"))?;
-        Ok(std::time::UNIX_EPOCH
+            .ok_or_else(|| format!("{header} is not milliseconds, a whole number"))?;
+        Ok(arrived
             .checked_add(Duration::from_millis(milliseconds))
             .map(Self))
     }
@@ -162,7 +167,7 @@ impl Deadline {
     /// Whether the deadline has passed.
     #[must_use]
     pub fn passed(self) -> bool {
-        std::time::SystemTime::now() >= self.0
+        std::time::Instant::now() >= self.0
     }
 }
 
@@ -1783,16 +1788,15 @@ mod tests {
         Ok(tree)
     }
 
-    /// The unix milliseconds `seconds` from now, as a client names its deadline.
-    fn deadline_in(seconds: u64) -> Result<String> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        Ok((now + std::time::Duration::from_secs(seconds))
-            .as_millis()
-            .to_string())
+    /// The milliseconds a client still waits, `seconds` from when it sends, as it names them in
+    /// its deadline header.
+    fn deadline_in(seconds: u64) -> String {
+        (seconds * 1000).to_string()
     }
 
     /// Sends `body` to `route` at `address`, or a `GET` of `route` when there is no body, on a
-    /// thread of its own, naming `deadline` when it is given; the handle answers the status.
+    /// thread of its own, speaking protocol 3 as a client of this release does and naming
+    /// `deadline` when it is given; the handle answers the status.
     fn send(
         address: std::net::SocketAddr,
         route: &'static str,
@@ -1808,8 +1812,9 @@ mod tests {
                 Some(body) => client.post(url).json(&body),
                 None => client.get(url),
             };
+            request = request.header("X-Ctx-Protocol", "3");
             if let Some(deadline) = deadline {
-                request = request.header("X-Ctx-Deadline", deadline);
+                request = request.header("X-Ctx-Deadline-Ms", deadline);
             }
             Ok(request.send()?.status().as_u16())
         })
@@ -1818,9 +1823,9 @@ mod tests {
     /// What each request of [`waits_then_answers`] was answered, as `(what, status)`.
     type Answers = Vec<(&'static str, u16)>;
 
-    /// Sends a read, a write and a context read that each wait for the tree a holder keeps
-    /// longer than the deadline `named` gives them, and a read that waits for an index build
-    /// that ends after it, and answers each status.
+    /// Sends a read, a write, a context read, a marker advance and a page record that each wait
+    /// for the tree a holder keeps longer than the deadline `named` gives them, and a read and
+    /// a context read that wait for an index build that ends after it, and answers each status.
     fn waits_then_answers(label: &str, named: bool) -> Result<Answers> {
         let root =
             std::env::temp_dir().join(format!("ctx-deadline-{label}-{}", std::process::id()));
@@ -1834,7 +1839,7 @@ mod tests {
                 &root.join("state"),
             )?)?);
             let (address, _runtime) = serving(Arc::clone(&shared))?;
-            let deadline = || named.then(|| deadline_in(1)).transpose();
+            let deadline = || named.then(|| deadline_in(1));
             let mut answers = Vec::new();
 
             // A command and a context read wait for the index build past their deadlines.
@@ -1842,22 +1847,22 @@ mod tests {
                 address,
                 "/v1/command",
                 Some(serde_json::json!({"argv": ["rules"]})),
-                deadline()?,
+                deadline(),
             );
-            let context = send(address, "/v1/context?record=index.md", None, deadline()?);
+            let context = send(address, "/v1/context?record=index.md", None, deadline());
             std::thread::sleep(std::time::Duration::from_secs(2));
             shared.index_done();
             answers.push(("a read waiting for the index", joined(read)?));
             answers.push(("a context read waiting for the index", joined(context)?));
 
-            // A read, a write and a context read that wait for the tree, which a holder keeps
-            // past their deadline.
+            // A read, a write, a context read, a marker advance and a page record that wait for
+            // the tree, which a holder keeps past their deadline.
             let holder = shared.tree()?;
             let read = send(
                 address,
                 "/v1/command",
                 Some(serde_json::json!({"argv": ["rules"]})),
-                deadline()?,
+                deadline(),
             );
             let write = send(
                 address,
@@ -1867,14 +1872,33 @@ mod tests {
                     "path": "index.md",
                     "session": "deadline",
                 })),
-                deadline()?,
+                deadline(),
             );
-            let context = send(address, "/v1/context?record=index.md", None, deadline()?);
+            let context = send(address, "/v1/context?record=index.md", None, deadline());
+            let window = "20260102T000000Z-0000";
+            let advance = send(
+                address,
+                "/v1/marker/advance",
+                Some(serde_json::json!({"window": window, "session": "deadline"})),
+                deadline(),
+            );
+            let page = send(
+                address,
+                "/v1/marker/page",
+                Some(serde_json::json!({
+                    "ends_at": "echo:C0EXAMPLE01/record",
+                    "session": "deadline",
+                    "window": window,
+                })),
+                deadline(),
+            );
             std::thread::sleep(std::time::Duration::from_secs(2));
             drop(holder);
             answers.push(("a read waiting for the tree", joined(read)?));
             answers.push(("a write waiting for the tree", joined(write)?));
             answers.push(("a context read waiting for the tree", joined(context)?));
+            answers.push(("a marker advance waiting for the tree", joined(advance)?));
+            answers.push(("a page record waiting for the tree", joined(page)?));
             Ok(answers)
         })();
         std::fs::remove_dir_all(&root)?;
@@ -1900,6 +1924,8 @@ mod tests {
                 ("a read waiting for the tree", 504),
                 ("a write waiting for the tree", 504),
                 ("a context read waiting for the tree", 504),
+                ("a marker advance waiting for the tree", 504),
+                ("a page record waiting for the tree", 504),
             ]
         );
         Ok(())
@@ -1977,7 +2003,8 @@ mod tests {
     }
 
     /// Control: the same requests with no deadline are served as before, once the build ends
-    /// and the tree is free.
+    /// and the tree is free. The marker routes reach their own check of the window, which this
+    /// tree does not hold, and answer it `400`: served, not dropped.
     #[test]
     fn a_request_with_no_deadline_is_served_as_before() -> Result<()> {
         let answers = waits_then_answers("none", false)?;
@@ -1989,6 +2016,8 @@ mod tests {
                 ("a read waiting for the tree", 200),
                 ("a write waiting for the tree", 200),
                 ("a context read waiting for the tree", 200),
+                ("a marker advance waiting for the tree", 400),
+                ("a page record waiting for the tree", 400),
             ]
         );
         Ok(())

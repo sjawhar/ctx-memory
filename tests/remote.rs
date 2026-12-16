@@ -1577,15 +1577,15 @@ fn a_put_that_times_out_is_sent_again_and_answered_as_written() -> Result<()> {
         "{}",
         client.stderr
     );
-    let sent: Vec<(String, u128)> = server
+    let sent: Vec<(String, String)> = server
         .requests()?
         .into_iter()
         .filter(|request| request.path == "/v1/records/put")
         .map(|request| {
             let deadline = request
                 .headers
-                .get("x-ctx-deadline")
-                .and_then(|value| value.parse().ok())
+                .get("x-ctx-deadline-ms")
+                .cloned()
                 .context("a send carries no deadline")?;
             Ok((request.body, deadline))
         })
@@ -1597,11 +1597,11 @@ fn a_put_that_times_out_is_sent_again_and_answered_as_written() -> Result<()> {
         first_body, second_body,
         "the second send was not the same request"
     );
-    // Each send waits its own timeout, so the second names a later deadline than the first,
-    // which had passed by the time it was sent.
-    assert!(
-        second_deadline > first_deadline,
-        "the second send reused the first's deadline: {first_deadline} then {second_deadline}"
+    // Each send waits its own timeout, so each names the whole of it, 1 s here, as the time it
+    // has left: no clock goes into it.
+    assert_eq!(
+        [first_deadline.as_str(), second_deadline.as_str()],
+        ["1000", "1000"]
     );
     Ok(())
 }
@@ -2109,10 +2109,11 @@ fn advanced_marker() -> String {
     .to_string()
 }
 
-/// Every request names in `X-Ctx-Deadline` the unix milliseconds at which the client stops
-/// waiting for it, its 120 s timeout from when it was sent, so the server can drop one nobody
-/// waits for: every route the client sends to, reads, writes, the context reads and both asks
-/// for the server's protocol alike.
+/// Every request names in `X-Ctx-Deadline-Ms` the milliseconds the client will still wait for
+/// it, its whole 120 s timeout, which the server counts from when the request reaches it, so it
+/// can drop one nobody waits for and no clock of the client's goes into it: every route the
+/// client sends to, reads, writes, the context reads and both asks for the server's protocol
+/// alike.
 #[test]
 fn every_request_carries_its_deadline() -> Result<()> {
     let committed = json!({ "commit": "c0ffee" }).to_string();
@@ -2132,14 +2133,7 @@ fn every_request_carries_its_deadline() -> Result<()> {
     // A second server names no protocol at `/v1/protocol`, so `ctx protocol` asks `/healthz`.
     let old = FakeHttp::start()?;
     old.json_with_headers("/healthz", 200, &[("X-Ctx-Protocol", "1")], "{\"ok\":true}")?;
-    let now = || -> Result<u128> {
-        Ok(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis())
-    };
-    let before = now()?;
     send_to_every_route(&server, &old)?;
-    let after = now()?;
 
     let mut requests = server.requests()?;
     requests.extend(old.requests()?);
@@ -2165,15 +2159,13 @@ fn every_request_carries_its_deadline() -> Result<()> {
         );
     }
     for request in requests {
-        let deadline: u128 = request
+        let deadline = request
             .headers
-            .get("x-ctx-deadline")
-            .with_context(|| format!("{} carries no deadline", request.path))?
-            .parse()
-            .with_context(|| format!("{}'s deadline is no number", request.path))?;
-        assert!(
-            (before + 120_000..=after + 120_000).contains(&deadline),
-            "{}: {deadline} is not 120 s after it was sent ({before}..{after})",
+            .get("x-ctx-deadline-ms")
+            .with_context(|| format!("{} carries no deadline", request.path))?;
+        assert_eq!(
+            deadline, "120000",
+            "{}: the deadline is not the client's 120 s timeout",
             request.path
         );
     }
