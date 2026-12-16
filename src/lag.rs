@@ -16,7 +16,8 @@
 //!
 //! - A stream with no entry starts its clock at the first window this file sees it read in,
 //!   whether or not it read to its end there.
-//! - A run whose hello listed its streams keeps the entries of only the streams it reported. A
+//! - A run whose hello listed its streams keeps the entries of only the streams it reported,
+//!   even if its hello also says it could list none: the list wins over the flag. A
 //!   run whose hello named no stream and that ended without error has none: the source's
 //!   entries are forgotten, as when the deployment excludes its every repository. Any other run
 //!   cannot vouch for its stream list: one that failed before its hello, one whose hello named
@@ -81,8 +82,9 @@ impl Lags {
         outcome: &SourceOutcome,
         window_end: DateTime<Utc>,
     ) -> Option<Lag> {
-        // A run vouches for its stream list only when its hello listed it.
-        let vouched = outcome.hello && !outcome.unlisted;
+        // A run vouches for its stream list only when its hello listed it; a hello that lists
+        // streams vouches for them even when it also says `unlisted`.
+        let vouched = outcome.hello && !(outcome.unlisted && outcome.streams.is_empty());
         if vouched && !outcome.streams.is_empty() {
             return self.note(source, &outcome.streams, window_end);
         }

@@ -11,6 +11,7 @@ mod support;
 mod backoff;
 mod client_contract;
 mod cursors_and_commits;
+mod excluded;
 mod fetch_eligibility;
 mod fixtures;
 mod lag;

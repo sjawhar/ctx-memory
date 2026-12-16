@@ -18,7 +18,7 @@ fn fetch(api: SocketAddr, root: &Path, window_end: &str, budget: Option<u32>) ->
 }
 
 /// [`fetch`], with `arguments` after `fetch` and `environment` set.
-fn fetch_with(
+pub(super) fn fetch_with(
     api: SocketAddr,
     root: &Path,
     window_end: &str,
@@ -78,7 +78,7 @@ fn fetch_with(
 }
 
 /// The manifest of the window a [`fetch`] under `root` published, as its file holds it.
-fn manifest_text(root: &Path, output: &Output) -> Result<String> {
+pub(super) fn manifest_text(root: &Path, output: &Output) -> Result<String> {
     let printed: Value = serde_json::from_slice(&output.stdout).context("decoding fetch output")?;
     let window = printed
         .pointer("/data/window")

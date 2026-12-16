@@ -390,9 +390,10 @@ fn declared_list_ids(environment: Option<&str>) -> BTreeSet<String> {
 /// each drop logged by the repository's stream ([`super::content_net::withheld`]). Every
 /// pointer, request and stream of a repository starts from its listing, so one excluded by id
 /// is dropped here, under whatever name GitHub gives it now. Its notification mail, though, the
-/// Gmail source drops by the List-ID of a name, `<repo>.<owner>.github.com`: a warning names an
-/// excluded repository whose current List-ID `CTX_GMAIL_EXCLUDE_LIST_IDS` does not, so a rename
-/// or a transfer is seen. An entry with no id is not read, since no exclusion by id could be
+/// Gmail source drops by the List-ID of a name, `<repo>.<owner>.github.com`: the job log names
+/// an excluded repository whose current List-ID `CTX_GMAIL_EXCLUDE_LIST_IDS` does not, so a
+/// rename or a transfer is seen, and the run's warning gives only its id ([`withhold`]). An
+/// entry with no id is not read, since no exclusion by id could be
 /// checked against it; the warning counts such entries and names none, as a name may be one
 /// the deployment excludes.
 fn list_repositories<C: GithubApi + ?Sized>(
@@ -473,20 +474,35 @@ fn list_repositories<C: GithubApi + ?Sized>(
     Ok(listed)
 }
 
-/// Drops `repo`, which the deployment excludes by id, logged by its stream, and warns when
-/// `CTX_GMAIL_EXCLUDE_LIST_IDS` does not name the List-ID of its current name.
+/// Drops `repo`, which the deployment excludes by id, logged by its stream. When
+/// `CTX_GMAIL_EXCLUDE_LIST_IDS` does not name the List-ID of its current name, the job log names
+/// the repository and that List-ID, so the deployment sees a rename, and the run's warning gives
+/// only its id: a warning reaches the window's manifest, which the ingest reads, and the List-ID
+/// holds the name.
 fn withhold(listed: &mut Listed, excluded: &Excluded, repo: &Repo) {
     let stream = stream_id(repo);
     super::content_net::withheld(&super::content_net::Hit::RepositoryId, &stream);
     let mut list_id = format!("{}.{}.github.com", repo.name, repo.owner);
     list_id.make_ascii_lowercase();
     if !excluded.list_ids.contains(&list_id) {
-        listed.warnings.push(format!(
-            "repository {}, which the deployment excludes by id, is {}/{} now; the Gmail source drops its notification mail by the List-ID {list_id}, which CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its mail is stored until the deployment names it",
+        log_line(&format!(
+            "github: repository {}, which the deployment excludes by id, is {}/{} now; the Gmail source drops its notification mail by the List-ID {list_id}, which CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its mail is stored until the deployment names it",
             repo.id, repo.owner, repo.name
+        ));
+        listed.warnings.push(format!(
+            "repository {}, which the deployment excludes by id, has a Gmail List-ID that CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its notification mail is stored until the deployment names it; the job log names the repository and its List-ID",
+            repo.id
         ));
     }
     listed.withheld.insert(stream);
+}
+
+/// Writes one line to standard error, the job's log, which only the deployment's operators read.
+fn log_line(line: &str) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    crate::source::content_net::tests::LOGGED
+        .with(|logged| logged.borrow_mut().push(line.to_owned()));
 }
 
 /// Where a fetch's output goes: the protocol's messages (`sink`), and beside them, one JSON

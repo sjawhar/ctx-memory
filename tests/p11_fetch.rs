@@ -948,6 +948,41 @@ fn a_failing_source_says_how_far_behind_it_falls() -> Result<()> {
     Ok(())
 }
 
+/// A hello that lists its streams vouches for them even when it also says `unlisted`: the list
+/// wins over a flag that contradicts it, so the lag the run shows is not hidden. The echo source
+/// ends C0EXAMPLE02 stopped in each run, so its lag grows from the first run's window end.
+#[test]
+fn a_hello_that_lists_its_streams_vouches_for_them_though_it_says_unlisted() -> Result<()> {
+    let root = scratch("lag-unlisted-listed")?;
+    let tree = tree(&root)?;
+    let state = root.join("state");
+    let mut lines = Vec::new();
+    for window_end in ["2026-10-25T18:00:00Z", "2026-10-25T21:00:00Z"] {
+        let output = command(&tree, &state)?
+            .env("ECHO_HELLO_UNLISTED", "1")
+            .env("ECHO_STOP_STREAM", "C0EXAMPLE02")
+            .args(["fetch", "--window-end", window_end])
+            .output()
+            .context("running ctx fetch")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        lines.push(lag_lines(&output));
+    }
+    remove_scratch(&root)?;
+
+    assert_eq!(
+        lines,
+        [
+            vec!["ctx fetch: lag: source echo 0 s (stream C0EXAMPLE01)".to_owned()],
+            vec!["ctx fetch: lag: source echo 10800 s (stream C0EXAMPLE02)".to_owned()],
+        ]
+    );
+    Ok(())
+}
+
 /// A fetch that publishes no window prints no lag line and leaves `lag.json` as the last
 /// published window left it: the lag counts only windows the ingest can read. The second
 /// fetch stops at publishing, because a window of its own id appears while its source runs.

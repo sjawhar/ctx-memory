@@ -133,10 +133,12 @@ fn a_repository_excluded_by_id_is_never_read_under_any_name() -> Result<()> {
     Ok(())
 }
 
-/// A repository excluded by id is logged by its stream at each run, and a warning names it when
-/// its current List-ID, which follows its name, is not one `CTX_GMAIL_EXCLUDE_LIST_IDS` names:
-/// after a rename its notification mail would be stored. Control: with its current List-ID
-/// named, in any case, no warning names it; the drop is still logged.
+/// A repository excluded by id is logged by its stream at each run. When its current List-ID,
+/// which follows its name, is not one `CTX_GMAIL_EXCLUDE_LIST_IDS` names, so that after a rename
+/// its notification mail would be stored, the job log names it, its current name and that
+/// List-ID, and the run's warning gives only its id and points to the job log: a warning reaches
+/// the window's manifest, which the ingest reads, and the List-ID holds the name. Control: with
+/// its current List-ID named, in any case, neither warns; the drop is still logged.
 #[test]
 fn a_repository_excluded_by_id_under_a_new_name_is_warned_of() -> Result<()> {
     for (declared, warned) in [
@@ -158,25 +160,41 @@ fn a_repository_excluded_by_id_under_a_new_name_is_warned_of() -> Result<()> {
         crate::source::content_net::tests::take_logged();
         let outcome = run_declaring(&fake, &request(cursors)?, &config, Some(declared))?;
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
-        let named = outcome
+        let warnings = outcome
             .warnings
             .iter()
-            .filter(|warning| warning.message.contains("example-org/private-renamed"))
+            .map(|warning| warning.message.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(named.len(), usize::from(warned), "{declared}: {named:?}");
         assert!(
-            named.iter().all(|warning| warning
-                .message
-                .contains("private-renamed.example-org.github.com")),
-            "{named:?}"
+            warnings
+                .iter()
+                .all(|warning| !warning.contains("private-renamed")),
+            "{declared}: a warning names the repository: {warnings:?}"
         );
+        let by_id = warnings
+            .iter()
+            .filter(|warning| warning.contains(&format!("repository {EXCLUDED_ID}")))
+            .count();
+        assert_eq!(by_id, usize::from(warned), "{declared}: {warnings:?}");
+        let logged = crate::source::content_net::tests::take_logged();
         assert_eq!(
-            crate::source::content_net::tests::take_logged(),
-            [format!(
+            logged.first(),
+            Some(&format!(
                 r#"{{"event":"withheld","reason":"private-repository-id","pointer":"{}"}}"#,
                 stream_id(&excluded)
-            )]
+            ))
         );
+        let named = logged
+            .iter()
+            .skip(1)
+            .filter(|line| {
+                line.contains(&format!("repository {EXCLUDED_ID}"))
+                    && line.contains("example-org/private-renamed")
+                    && line.contains("private-renamed.example-org.github.com")
+            })
+            .count();
+        assert_eq!(named, usize::from(warned), "{declared}: {logged:?}");
+        assert_eq!(logged.len(), 1 + usize::from(warned), "{logged:?}");
     }
     Ok(())
 }

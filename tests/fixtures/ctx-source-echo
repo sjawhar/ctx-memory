@@ -71,7 +71,13 @@ if [ "${ECHO_NO_HELLO-}" = "1" ]; then
     exit 0
 fi
 
-printf '{"type":"hello","protocol":1,"scheme":"%s","ops":["fetch","resolve"],"verbatim":true,"streams":[%s]}\n' "$scheme" "$streams"
+# With ECHO_HELLO_UNLISTED=1 the hello also says the source could list none of its streams,
+# though it lists them, as a source that contradicts itself would.
+unlisted_field=
+if [ "${ECHO_HELLO_UNLISTED-}" = "1" ]; then
+    unlisted_field=',"unlisted":true'
+fi
+printf '{"type":"hello","protocol":1,"scheme":"%s","ops":["fetch","resolve"],"verbatim":true,"streams":[%s]%s}\n' "$scheme" "$streams" "$unlisted_field"
 
 if [ "$op" = "resolve" ]; then
     if [ "${ECHO_RESOLVE-}" = "empty" ]; then
@@ -135,6 +141,9 @@ for stream in $(printf '%s' "$streams" | tr ',' ' ' | tr -d '"'); do
         printf '{"type":"stream_end","stream":"%s","status":"error","cursor":"%s","error":"echo failure"}\n' "$stream" "$window_end"
     elif [ "${ECHO_FAIL_STREAM-}" = "$stream" ]; then
         printf '{"type":"stream_end","stream":"%s","status":"error","error":"echo failure"}\n' "$stream"
+    # With ECHO_STOP_STREAM naming a stream, it ends stopped short of the window end.
+    elif [ "${ECHO_STOP_STREAM-}" = "$stream" ]; then
+        printf '{"type":"stream_end","stream":"%s","status":"ok","cursor":"%s","stopped":true}\n' "$stream" "$window_end"
     elif [ "${ECHO_NO_END-}" != "$stream" ]; then
         printf '{"type":"stream_end","stream":"%s","status":"ok","cursor":"%s"}\n' "$stream" "$window_end"
         if [ "${ECHO_DUPLICATE_END-}" = "$stream" ]; then
