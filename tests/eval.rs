@@ -80,7 +80,8 @@ fn eval_at(program: &Path, root: &Path, path_first: &Path) -> Command {
 /// `scripts/eval score`'s output.
 fn score(label: &str, expect: &str, end: &[Value], exit: i32) -> Result<Output> {
     let run = json!({"engine": "replay", "exit": exit, "started": 0, "ended": 0, "left": null,
-                     "threads": 1, "requested": ["echo:C1/100"], "assigned": 1, "undone": []});
+                     "threads": 1, "requested": ["echo:C1/100"], "stubs": [], "assigned": 1,
+                     "undone": []});
     score_files(label, expect, end, &run)
 }
 
@@ -106,6 +107,33 @@ fn score_files(label: &str, expect: &str, end: &[Value], run: &Value) -> Result<
         .arg(&run_dir)
         .output()?;
     Ok(output)
+}
+
+/// The scorer reads the end state without the fixture's stubs: a changed stub meets no
+/// expectation of a `*` group, which a record the case is about must meet, and it fails the run
+/// as a write outside the fixture besides.
+#[test]
+fn a_changed_stub_meets_no_expectation() -> Result<()> {
+    let stub = "questions/held-elsewhere.md";
+    let end = [
+        record("questions/q.md", false, &json!({"status": "open"}), &[]),
+        json!({"path": stub, "exists": true, "changed": true, "added": false,
+               "frontmatter": {"status": "held"}, "cites": [], "text": "# Held"}),
+    ];
+    let run = json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null,
+                     "threads": 1, "requested": ["echo:C1/100"], "stubs": [stub], "assigned": 1,
+                     "undone": []});
+    let output = score_files(
+        "eval-stub-ignored",
+        "questions/*\tchanged\tyes\n",
+        &end,
+        &run,
+    )?;
+    assert_eq!(
+        text(&output),
+        format!("fail\tthe run wrote outside the fixture: 1 stub(s) changed: {stub} (and 1 more); 0 of 1 expectations met\n")
+    );
+    Ok(())
 }
 
 /// An end.jsonl line of a record the case's tree held, as evals/run-case.sh writes one.
@@ -398,7 +426,8 @@ fn a_run_json_or_end_line_not_as_run_case_writes_it_has_no_verdict() -> Result<(
     let expect = "questions/q.md\t!status\tanswered\n";
     let good = record("questions/q.md", false, &json!({"status": "open"}), &[]);
     let run = json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null,
-                     "threads": 1, "requested": ["echo:C1/100"], "assigned": 1, "undone": []});
+                     "threads": 1, "requested": ["echo:C1/100"], "stubs": [], "assigned": 1,
+                     "undone": []});
     let control = score_files(
         "eval-shape-control",
         expect,
@@ -429,6 +458,11 @@ fn a_run_json_or_end_line_not_as_run_case_writes_it_has_no_verdict() -> Result<(
         .as_object_mut()
         .context("run.json is an object")?
         .insert("requested".to_owned(), json!([]));
+    let mut stubs_text = run.clone();
+    stubs_text
+        .as_object_mut()
+        .context("run.json is an object")?
+        .insert("stubs".to_owned(), json!("questions/held.md"));
     let mut no_frontmatter = good.clone();
     no_frontmatter
         .as_object_mut()
@@ -439,6 +473,7 @@ fn a_run_json_or_end_line_not_as_run_case_writes_it_has_no_verdict() -> Result<(
         ("eval-shape-engine", &good, &no_engine, run_message),
         ("eval-shape-assigned", &good, &assigned_text, run_message),
         ("eval-shape-requested", &good, &no_requested, run_message),
+        ("eval-shape-stubs", &good, &stubs_text, run_message),
         (
             "eval-shape-none-requested",
             &good,
@@ -469,7 +504,7 @@ fn planned_cases(ids: &[&str]) -> Value {
 /// A run.json as evals/run-case.sh writes it for a replay, recording `keys` as its thread keys.
 fn run_json(keys: &[&str]) -> Value {
     json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null, "threads": 1,
-           "thread_keys": keys, "requested": keys, "assigned": 1, "undone": []})
+           "thread_keys": keys, "requested": keys, "stubs": [], "assigned": 1, "undone": []})
 }
 
 /// The run directories of out directory `dir` for cases `ids`, runs 1 to `k`, each holding a
@@ -754,6 +789,17 @@ if [ -n "${STUB_DELETE_PATH:-}" ]; then
     git clone -q "$(dirname "$CTX_DATA_DIR")/tree.git" "$work/tree"
     git -C "$work/tree" rm -q -- "$STUB_DELETE_PATH"
     git -C "$work/tree" -c user.name=stub -c user.email=stub@example.org commit -qm delete
+    git -C "$work/tree" push -q origin HEAD:main
+    rm -rf "$work"
+fi
+# STUB_EDIT_PATH: a record the run rewrites, pushed to the tree the run serves as
+# STUB_DELETE_PATH's record is: a run that wrote where the case's fixture does not reach.
+if [ -n "${STUB_EDIT_PATH:-}" ]; then
+    work="$(mktemp -d)"
+    git clone -q "$(dirname "$CTX_DATA_DIR")/tree.git" "$work/tree"
+    printf -- '---\ntype: note\nstatus: held\n---\n\n# The run wrote here\n' >"$work/tree/$STUB_EDIT_PATH"
+    git -C "$work/tree" add -A
+    git -C "$work/tree" -c user.name=stub -c user.email=stub@example.org commit -qm edit
     git -C "$work/tree" push -q origin HEAD:main
     rm -rf "$work"
 fi
@@ -1181,6 +1227,101 @@ fn kill_all(survivors: &[String]) {
     }
 }
 
+/// A case whose record links to a record the fixture leaves out: `questions/held-elsewhere` is in
+/// the case's own record and in no file of its tree, as a case cut from one thread has, so
+/// `ctx serve` would refuse the run's write to that record with a `gap` finding.
+fn gap_case(label: &str) -> Result<Rig> {
+    let rig = Rig::new(label)?;
+    let record = rig.cases.join(CASE).join("tree").join(RECORD);
+    let mut text = fs::read_to_string(&record)?;
+    text.push_str("\nThe rest of the thread is in [[questions/held-elsewhere]].\n");
+    fs::write(&record, text)?;
+    Ok(rig)
+}
+
+/// The sha256 of every file under `dir`, path by path, so a test can show the directory unchanged.
+fn tree_hash(dir: &Path) -> Result<String> {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("find . -type f | sort | xargs -r sha256sum")
+        .current_dir(dir)
+        .output()?;
+    anyhow::ensure!(output.status.success(), "{}", text(&output));
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// The harness serves a stub for each link the case's fixture leaves out, so a correct write to
+/// the case's own record lands: the run passes, run.json names the stub, the end state ignores it,
+/// and the case directory on disk is byte-identical afterwards, since the stub is in the served
+/// copy alone.
+#[test]
+fn a_link_the_fixture_leaves_out_is_served_a_stub() -> Result<()> {
+    let rig = gap_case("eval-fixture-stub")?;
+    let before = tree_hash(&rig.cases)?;
+    let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    assert!(
+        printed.contains(&format!(
+            "eval: case {CASE} run 1: pass 2 of 2 expectations met\n"
+        )),
+        "{printed}"
+    );
+    let run = rig.run_json("out")?;
+    assert_eq!(
+        run.get("stubs"),
+        Some(&json!(["questions/held-elsewhere.md"])),
+        "{run}"
+    );
+    // The stub is no part of the end state the expectations are read against, and the run left it
+    // as the harness wrote it, so the diff names it nowhere.
+    let diff = fs::read_to_string(rig.root.join("out/runs").join(CASE).join("1/diff.tsv"))?;
+    assert!(!diff.contains("held-elsewhere"), "{diff}");
+    // The stub is in no end.jsonl line of its own, though the record that links to it names it.
+    let stubbed: Vec<Value> =
+        fs::read_to_string(rig.root.join("out/runs").join(CASE).join("1/end.jsonl"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+    assert!(
+        stubbed
+            .iter()
+            .all(|entry| entry.get("path") != Some(&json!("questions/held-elsewhere.md"))),
+        "{stubbed:?}"
+    );
+    assert_eq!(tree_hash(&rig.cases)?, before, "the case directory changed");
+    Ok(())
+}
+
+/// A run that writes to a stub wrote outside the case's fixture: the scorer fails it with its own
+/// reason, whether the run rewrote the stub or deleted it.
+#[test]
+fn a_run_that_writes_to_a_stub_fails_outside_the_fixture() -> Result<()> {
+    let stub = "questions/held-elsewhere.md";
+    // The edit's run answers the question too, so the stub is its only fault; the delete's run
+    // leaves the question open, since the write that follows the delete has its link back.
+    for (out, knob, write) in [
+        ("out-edit", "STUB_EDIT_PATH", "1"),
+        ("out-delete", "STUB_DELETE_PATH", "0"),
+    ] {
+        let rig = gap_case(&format!("eval-fixture-stub-{out}"))?;
+        let output = rig.run(
+            out,
+            "1",
+            &["--max-cost", "5"],
+            &[("STUB_WRITE", write), (knob, stub)],
+        )?;
+        let printed = text(&output);
+        assert_eq!(output.status.code(), Some(0), "{knob}: {printed}");
+        assert!(
+            printed.contains(&format!(
+                "eval: case {CASE} run 1: fail the run wrote outside the fixture: 1 stub(s) changed: {stub}"
+            )),
+            "{knob}: {printed}"
+        );
+    }
+    Ok(())
+}
 #[test]
 fn a_run_scores_the_end_state_the_runner_left() -> Result<()> {
     let rig = Rig::new("eval-run-writes")?;
@@ -4308,7 +4449,7 @@ fn run_and_score_refuse_a_judge_that_is_not_its_pin() -> Result<()> {
     fs::write(
         run_dir.join("run.json"),
         json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null, "threads": 1,
-               "assigned": 1, "undone": [], "requested": ["echo:C0EXAMPLE01/100"]})
+               "assigned": 1, "undone": [], "stubs": [], "requested": ["echo:C0EXAMPLE01/100"]})
         .to_string(),
     )?;
     let scored = eval(&rig.root, &rig.bin)
@@ -4604,7 +4745,7 @@ fn score_judged(label: &str, expect: &str, end: &[Value], judged: &[Value]) -> R
     fs::write(run_dir.join("end.jsonl"), lines(end))?;
     fs::write(run_dir.join("judge.jsonl"), lines(judged))?;
     let run = json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null, "threads": 1,
-                     "assigned": 1, "undone": [], "requested": ["echo:C0EXAMPLE01/100"]});
+                     "assigned": 1, "undone": [], "stubs": [], "requested": ["echo:C0EXAMPLE01/100"]});
     fs::write(run_dir.join("run.json"), run.to_string())?;
     Ok(eval(&root, &root)
         .args(["score", "--case"])

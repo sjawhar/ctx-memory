@@ -24,6 +24,27 @@ characters):
 | `expect.txt` | each expected end state, one a line: `<record path>\t<field>\t<value>[\t<claim>]` |
 | `labels.json` | where the case came from and who labelled it (`source`, `labeller`), its `unit` when it shares one with other cases, and anything else its builder records |
 
+### The fixture's stubs
+
+A case's tree holds the records the case is about and no more, so a link of one of them to a
+record the case leaves out has no file. `ctx serve` refuses a write to a record whose own link has
+no file, a `gap` finding, so without a stub the run's correct write would be refused for the
+fixture's shape rather than the engine's work. Before it serves the tree, the harness runs
+`ctx sweep --json` on it and writes a stub at each link that finding names (the link's path, with
+`.md` where it has no suffix). Each stub holds one fixed body that says it stands for a record
+held outside this case. A link the harness cannot stub, one that climbs out of the tree or that
+its stub does not resolve, leaves the run with no verdict.
+
+The stubs live only in the copy the harness serves. The case directory is read and never written
+to, and no stub reaches the cases bucket, the export or a tree of the graph. `run.json`'s `stubs`
+names them. The scorer reads the end state without them, and counts a run that changed one, by
+writing to it or deleting it, as a write outside the fixture, which fails that run with its own
+reason.
+
+This is the fixture's limit to read results by: where production holds the linked record's text,
+the engine sees a stub that says the record is held elsewhere. A run's judgement of a record whose
+links the case leaves out is made on less than production gives it.
+
 ### What expect.txt says
 
 A value may list alternatives separated by `|`; each alternative must be non-empty. A field is:

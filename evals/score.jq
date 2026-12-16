@@ -39,6 +39,7 @@ def run_facts:
     and (.left == null or (.left | type) == "string")
     and (.undone | type) == "array" and all(.undone[]; type == "string")
     and (.requested | type) == "array" and all(.requested[]; type == "string")
+    and (.stubs | type) == "array" and all(.stubs[]; type == "string")
     and (.engine != "replay" or (.requested | length) > 0)
   then . else error("run.json is not as evals/run-case.sh writes it") end;
 
@@ -67,7 +68,12 @@ def named: "\(.field) \(.values | join("|"))\(if .claim then " asserting \"\(.cl
 
 ($run[0] // error("run.json is missing") | run_facts) as $run
 | expectations($expect) as $all
-| ($end | map(end_entry)) as $end
+| ($end | map(end_entry)) as $whole_end
+# The fixture's stubs stand for records held outside the case (evals/run-case.sh): the end state
+# the expectations are read against holds none of them, and a run that wrote to one wrote outside
+# the fixture, which fails it below whatever the expectations say.
+| [$whole_end[] | select(.changed and (.path | IN($run.stubs[]))) | .path] as $stub_writes
+| ($whole_end | map(select((.path | IN($run.stubs[])) | not))) as $end
 | ($judge | map(judge_entry) | group_by([.path, .claim])
    | if any(length > 1) then error("judge.jsonl judges \(map(select(length > 1))[0][0].path) on one claim twice") else . end
    | map(.[0] | {key: "\(.path)\t\(.claim)", value: .}) | from_entries) as $judged
@@ -119,6 +125,9 @@ def named: "\(.field) \(.values | join("|"))\(if .claim then " asserting \"\(.cl
    + (if $run.engine != "replay" then []
       elif $run.assigned == 0 then ["the engine took none of the case's \($run.requested | length) thread(s)"]
       elif $run.undone != [] then ["the engine left \($run.undone | length) of the case's \($run.requested | length) thread(s) undone: \($run.undone | join(", "))"]
+      else [] end)
+   + (if ($stub_writes | length) > 0 then
+        ["the run wrote outside the fixture: \($stub_writes | length) stub(s) changed: \($stub_writes | join(", "))"]
       else [] end)) as $runner
 | {outcome: (if ($reasons | length) == 0 and ($runner | length) == 0 then "pass" else "fail" end),
    met: $met, total: $total, reasons: ($runner + $reasons)}
