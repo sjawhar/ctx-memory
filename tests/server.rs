@@ -322,7 +322,7 @@ fn the_ready_route_answers_at_either_door_without_an_identity() -> Result<()> {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
         assert_eq!(
             reply.body,
-            json!({ "ready": true, "protocol": 2 }),
+            json!({ "ready": true, "protocol": 3 }),
             "{door}"
         );
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
@@ -400,10 +400,10 @@ fn ready_answers_503_while_the_index_build_runs_and_200_after() -> Result<()> {
         "while the build is held: {}",
         building.body
     );
-    assert_eq!(building.body, json!({ "ready": false, "protocol": 2 }));
+    assert_eq!(building.body, json!({ "ready": false, "protocol": 3 }));
     assert_eq!(building.protocol.as_deref(), Some(PROTOCOL));
     assert_eq!(built.status, 200, "once the build is free: {}", built.body);
-    assert_eq!(built.body, json!({ "ready": true, "protocol": 2 }));
+    assert_eq!(built.body, json!({ "ready": true, "protocol": 3 }));
     let lines = request_lines(&printed)?;
     let [first, .., last] = lines.as_slice() else {
         anyhow::bail!("fewer than two request lines: {}", printed.join("\n"));
