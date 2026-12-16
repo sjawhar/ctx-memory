@@ -267,3 +267,31 @@ fn a_bad_argument_exits_2_with_the_usage_and_runs_nothing() -> Result<()> {
     support::remove_scratch(&root)?;
     Ok(())
 }
+
+#[test]
+fn write_after_the_query_runs_the_write_round_trip() -> Result<()> {
+    let root = support::scratch("remote-smoke-write-after-query")?;
+    let fake = root.join("ctx");
+    support::write_executable(&fake, LOGGING_CTX)?;
+    let log = root.join("calls");
+    let output = smoke_with_stand_in(
+        &fake,
+        &log,
+        &["probe", "--write"],
+        Some("https://example.run.app"),
+    )?;
+    let stderr = String::from_utf8(output.stderr)?;
+    let calls = std::fs::read_to_string(&log)?;
+    // The stand-in accepts every put, so the run stops at the lone put that must be refused.
+    assert_eq!(output.status.code(), Some(1), "{stderr}\n{calls}");
+    assert!(stderr.contains("was not refused as orphan"), "{stderr}");
+    assert!(calls.lines().any(|line| line == "search probe"), "{calls}");
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.starts_with("record put smoke/remote-")),
+        "{calls}"
+    );
+    support::remove_scratch(&root)?;
+    Ok(())
+}
