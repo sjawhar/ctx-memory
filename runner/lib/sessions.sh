@@ -211,14 +211,18 @@ summarize_events() {
 		# omp marks a result it cut with a line of its own, "[…]", that says lines were truncated to
 		# a column, that a middle was elided, where to read the full output, that a line was shown
 		# only in part or exceeds its limit, or that some output was not saved
-		# (packages/tui/src/tools/output-meta.ts at the pinned release). A page notice, "[Showing
-		# lines 1-300 of …]", cuts nothing: it says how to read on. `omp_cut` in
-		# runner/lib/reads.jq recognizes the same notices for the trial read reports.
-		def cut: result_text | split("\n")
+		# (packages/tui/src/tools/output-meta.ts at the pinned release). Under policy.yml the first
+		# comes only from a grep of a line over about 46 KB, or a --config that sets a column. A page notice,
+		# "[Showing lines 1-300 of …]", cuts nothing: it says how to read on. A page notice from grep
+		# is the exception: it names the 50 KB result cap of grep, "(49.0KB limit)", and grep cannot
+		# read on from a line of its own output, so the matches past the cap are cut. `omp_cut` in
+		# runner/lib/reads.jq recognizes the same cuts for the trial read reports.
+		def cut: (.toolName == "grep") as $grep | result_text | split("\n")
 			| any(.[]; startswith("[") and endswith("]")
 				and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")
 					or contains("(partial, ") or test("^\\[Line [0-9]+ is .*exceeds .* limit")
-					or contains("from its middle was not saved") or contains("Full output was not saved")));
+					or contains("from its middle was not saved") or contains("Full output was not saved")
+					or ($grep and test("^\\[Showing lines [0-9]+-[0-9]+ of [0-9]+ \\([^)]* limit\\)"))));
 		def outcome:
 			if .isError != true then {result: "ok"}
 			elif .result.details.tooLong? == true then

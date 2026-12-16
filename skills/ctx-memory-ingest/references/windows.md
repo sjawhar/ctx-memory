@@ -11,10 +11,11 @@
    its `pointer`, `thread`, `ts`, `author` and `text`), `rendered.md` and `delta.md` (the
    records each new message touches; update, supersede or close those instead of minting).
    Work only from the messages `ctx_pending` lists, and read `records.jsonl` by their
-   pointers, a few at a time, never whole. When a `read` or `grep` shows a cut line
-   (`(partial, …)`, `Some lines truncated to`, or `[Line … exceeds … limit]`), read that
+   pointers, a few at a time, never whole. When a `grep` or `read` shows a cut line
+   (`Some lines truncated to`, `(partial, …)` or `[Line … exceeds … limit]`), read that
    message whole with `ctx_resolve` using its pointer. If `ctx_resolve` refuses it as too
-   long, follow the message case in `long-reads.md`.
+   long, follow the message case in `long-reads.md`, which also says what grep's result cap
+   leaves out.
 4. When a window holds a meeting (notes, transcript or calendar event), read
    `skill://ctx-memory-ingest/references/meetings.md` before you write its records.
 5. Cite each message by the `pointer` of its line in `records.jsonl`, copied exactly (a

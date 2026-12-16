@@ -14,11 +14,18 @@ are not the whole history; do not drain the omitted history automatically.
 
 ## A cut message line
 
-When a `read` or `grep` of a `records.jsonl` line shows a cut notice (`(partial, …)`,
-`Some lines truncated to`, or `[Line … exceeds … limit]`), read that message whole
-with `ctx_resolve` using its pointer. If `ctx_resolve` refuses it as too long, follow
-the message case below: write nothing for the message, give it no disposition, and
-leave its window waiting.
+A `grep` of `records.jsonl` shows each matching line whole up to about 46 KB. A longer one comes
+back as a window around its match, with `Some lines truncated to`: read that message whole with
+`ctx_resolve` using its pointer. The lines grep shows around a match keep at most 512 bytes and
+end in `...`; grep for such a message itself, or read it with `ctx_resolve`. A grep result also
+stops at 50 KB: a last line `[Showing lines 1-N of M (… limit)…]` means the matches past it were
+left out whole. Grep again with a narrower pattern for the messages you need.
+
+When a `read` of a `records.jsonl` line shows a cut notice (`(partial, …)` or
+`[Line … exceeds … limit]`), read that message whole with `ctx_resolve` using its pointer.
+
+If `ctx_resolve` refuses a message as too long, follow the message case below: write nothing
+for the message, give it no disposition, and leave its window waiting.
 
 ## When a read is refused
 

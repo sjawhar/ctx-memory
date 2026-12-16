@@ -162,9 +162,11 @@ def readable_end:
 def details: (.result? | objects | .details? | objects) // {};
 def answer: [.result? | objects | .content[]? | objects | select(.type == "text") | .text | strings] | join("\n");
 # Whether omp cut the answer: its details record the cut (`meta.truncation` for a head, tail or
-# middle cut, `meta.limits.columnTruncated` for a line cut at a column; output-meta.ts at the
-# pinned release), or a line of its own says so. `summarize_events` (runner/lib/sessions.sh)
-# marks the same notices `truncated` in the job log.
+# middle cut, grep's 50 KB result cap among them, `meta.limits.columnTruncated` for a line cut at a
+# column, under policy.yml only a grep line over about 46 KB; output-meta.ts at the pinned release),
+# or a line of its own says so. `summarize_events` (runner/lib/sessions.sh) reads only the notice
+# lines: it marks the same cut notices `truncated` in the job log, and of the page notices only
+# a grep's, which names its result cap.
 def omp_cut:
   any(details.meta | objects;
       .truncation != null or ((.limits | objects | .columnTruncated) // null) != null)

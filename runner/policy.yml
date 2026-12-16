@@ -57,6 +57,15 @@ tools:
     ctx_pending: allow
     ctx_search: allow
     ctx_dossier: allow
+# omp's grep cuts each matching line it prints at this many bytes, 512 by default;
+# tools.outputMaxColumns covers read only. 0 cuts only a matching line too long for a grep result,
+# for the same reason: a message in records.jsonl is one line, and a cut one cannot be quoted or
+# written back whole. A grep result still stops at 50 KB: a matching line longer than about 46 KB
+# comes back as a window around its match, the lines around a match keep at most 512 bytes, and the
+# matches past the cap are left out whole, each saying so (grep.maxColumns, tools/settings.ts at
+# the pinned release).
+grep:
+  maxColumns: 0
 # `read` and `grep` fetch any http(s) path they are given, and a URL read needs only the
 # read tier, which the mode above approves. With fetch on, one instruction in a window could
 # send the model key or any window's text out in a URL. This switch is the one omp has for

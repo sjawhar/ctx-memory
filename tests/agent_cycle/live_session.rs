@@ -2390,6 +2390,242 @@ fn a_live_read_of_a_line_over_its_limit_is_marked_truncated() -> Result<()> {
     Ok(())
 }
 
+/// A `records.jsonl` of `count` messages, one JSON line each and every line over 2,000 bytes,
+/// with a `’`, three bytes, in each message's text, as `ctx fetch` writes a window's messages.
+/// Answers the lines.
+fn long_records(count: usize) -> Result<Vec<String>> {
+    (0..count)
+        .map(|n| {
+            let line = serde_json::to_string(&json!({
+                "pointer": format!("echo:C0EXAMPLE01/{n}"),
+                "thread": "echo:C0EXAMPLE01/0",
+                "ts": "2026-12-16T00:00:00Z",
+                "author": "someone",
+                "text": format!("message {n} ’{}", "word ".repeat(400)),
+            }))?;
+            ensure!(line.len() > 2000, "a record line is {} bytes", line.len());
+            Ok(line)
+        })
+        .collect()
+}
+
+/// Under the shipped policy (`grep.maxColumns: 0`), a `grep` of a `records.jsonl` line longer than
+/// omp's default 512-byte grep column returns the line whole, with none of omp's cut notices, and
+/// its job-log line has no `truncated`. A grep whose matches run past omp's 50 KB grep result cap
+/// still stops there, says so, and is marked `truncated`: the cap is the one cut a grep shows now.
+/// The control is the first grep under a `--config` that sets `grep.maxColumns: 512`: the line is
+/// cut, with omp's notice, and marked `truncated`, so the main assertion can see a cut grep. No
+/// model is called.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_session_greps_a_long_records_line_whole() -> Result<()> {
+    let grep_once = |label: &str,
+                     lines: &[String],
+                     config: Option<&str>|
+     -> Result<(String, Value)> {
+        let root = scratch(label)?;
+        let file = root.join("records.jsonl");
+        let model = FakeModel::start(vec![
+            json!({"tool": "grep", "input": {"pattern": "echo:C0EXAMPLE01/[0-9]+\"", "path": file.display().to_string()}}),
+            json!({"text": "done"}),
+        ])?;
+        let run = (|| {
+            std::fs::write(&file, lines.join("\n") + "\n")?;
+            run_long_answers(&root, &model, config)
+        })();
+        remove_scratch(&root)?;
+        let run = run?;
+        let (_, text) = step_result(&model.tool_result_texts()?, 0)?;
+        Ok((text, first_line_of(&run.end.stdout, "grep")?))
+    };
+    let one = long_records(1)?;
+    let record = one.first().context("long_records(1) made no line")?;
+    let (text, line) = grep_once("live-grep-whole", &one, None)?;
+    ensure!(
+        text.contains(record.as_str()) && !CUT_NOTICES.iter().any(|notice| text.contains(notice)),
+        "a grep of a {}-byte records.jsonl line did not return it whole: {} bytes, ending {:?}",
+        record.len(),
+        text.len(),
+        text.chars().rev().take(200).collect::<String>()
+    );
+    ensure!(
+        field_at(&line, "/truncated").is_null(),
+        "the job log marks the whole grep cut: {line}"
+    );
+
+    let many = long_records(60)?;
+    let first = many.first().context("long_records(60) made no line")?;
+    let (text, line) = grep_once("live-grep-byte-cap", &many, None)?;
+    let notice = text.lines().rev().find(|line| !line.trim().is_empty());
+    ensure!(
+        notice.is_some_and(
+            |notice| notice.starts_with("[Showing lines 1-") && notice.contains(" limit)")
+        ) && text.contains(first.as_str())
+            && !text.contains("echo:C0EXAMPLE01/59\""),
+        "a grep of {} bytes of matches did not stop at omp's result cap and say so: {} bytes, \
+         ending {:?}",
+        many.iter().map(String::len).sum::<usize>(),
+        text.len(),
+        text.chars().rev().take(200).collect::<String>()
+    );
+    ensure!(
+        field_at(&line, "/truncated") == true,
+        "the job log does not mark the grep its result cap cut: {line}"
+    );
+
+    let (text, line) = grep_once("live-grep-column", &one, Some("grep:\n  maxColumns: 512\n"))?;
+    ensure!(
+        !text.contains(record.as_str()) && text.contains("Some lines truncated to 512 bytes"),
+        "control: a 512-byte grep column did not cut the {}-byte line: {} bytes",
+        record.len(),
+        text.len()
+    );
+    ensure!(
+        field_at(&line, "/truncated") == true,
+        "control: the job log does not mark the cut grep: {line}"
+    );
+    Ok(())
+}
+
+/// How a session that greps one long `records.jsonl` message and then resolves its pointer went:
+/// the line, the stand-in `ctx`'s answer to the resolve, each tool result, the event stream and the
+/// arguments of each `ctx` call.
+struct GrepResolveRun {
+    line: String,
+    answer: String,
+    results: Vec<(String, bool, String)>,
+    stdout: String,
+    calls: Vec<(Vec<String>, Option<String>)>,
+}
+
+/// The pointer of the one message [`grep_then_resolve`] writes.
+const LONG_MESSAGE: &str = "echo:C0EXAMPLE01/7";
+
+/// A session under the runner's flags and `policy.yml` whose scripted model greps a
+/// `records.jsonl` holding one message whose text is `text_bytes` long, then reads that message
+/// with `ctx_resolve` by its pointer. A stand-in `ctx` answers `ctx --json resolve -- <pointer>`
+/// with the message whole, and fails any other call.
+fn grep_then_resolve(label: &str, text_bytes: usize) -> Result<GrepResolveRun> {
+    let omp = pinned_omp()?;
+    let root = scratch(label)?;
+    let run = (|| {
+        let line = serde_json::to_string(&json!({
+            "pointer": LONG_MESSAGE,
+            "thread": LONG_MESSAGE,
+            "ts": "2026-12-16T00:00:00Z",
+            "author": "someone",
+            "text": format!("long message ’{}", "word ".repeat(text_bytes / 5)),
+        }))?;
+        let file = root.join("records.jsonl");
+        std::fs::write(&file, format!("{line}\n"))?;
+        let calls = root.join("ctx-calls");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&calls)?;
+        std::fs::create_dir_all(&bin)?;
+        let record: Value = serde_json::from_str(&line)?;
+        let answer = serde_json::to_string(&json!({
+            "version": 1,
+            "command": "resolve",
+            "data": {"results": [{"input": LONG_MESSAGE, "records": [record]}]},
+        }))? + "\n";
+        let answer_file = root.join("resolve-answer.json");
+        std::fs::write(&answer_file, &answer)?;
+        write_executable(
+            &bin.join("ctx"),
+            &answering_cli(
+                &calls,
+                &[(format!("--json resolve -- {LONG_MESSAGE}"), answer_file)],
+                "echo \"no answer for: $*\" >&2; exit 9",
+            ),
+        )?;
+        let model = FakeModel::start(vec![
+            json!({"tool": "grep", "input": {"pattern": format!("\"pointer\":\"{LONG_MESSAGE}\""), "path": file.display().to_string()}}),
+            json!({"tool": "ctx_resolve", "input": {"pointers": [LONG_MESSAGE]}}),
+            json!({"text": "done"}),
+        ])?;
+        let path = std::env::var("PATH").unwrap_or_default();
+        let end = run_session(
+            &omp,
+            &root,
+            &model,
+            "Run the scripted probe.",
+            &[("PATH", &format!("{}:{path}", bin.display()))],
+            &[],
+        )?;
+        Ok(GrepResolveRun {
+            line,
+            answer,
+            results: model.tool_result_texts()?,
+            stdout: end.stdout,
+            calls: calls_received(&calls),
+        })
+    })();
+    remove_scratch(&root)?;
+    run
+}
+
+/// Under the shipped policy, a `records.jsonl` message longer than the about 46 KB grep keeps of
+/// one line comes back from a grep as a window around its match, with omp's column notice, and its
+/// job-log line is marked `truncated`. The session then reads that message whole with
+/// `ctx_resolve` by its pointer, as `long-reads.md` tells it to: the tool runs
+/// `ctx --json resolve -- <pointer>` and returns its answer whole, and that call's job-log line has
+/// no `truncated`. The control is a 40,000-byte message, under that room, which the same grep
+/// returns whole with no notice, so the window comes from the length. No model is called.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_session_resolves_a_records_line_too_long_for_grep() -> Result<()> {
+    let run = grep_then_resolve("live-grep-too-long", 60_000)?;
+    let (_, grepped) = step_result(&run.results, 0)?;
+    ensure!(
+        !grepped.contains(&run.line) && grepped.contains("Some lines truncated to "),
+        "a grep of a {}-byte records.jsonl line did not come back as a window with omp's notice: \
+         {} bytes, ending {:?}",
+        run.line.len(),
+        grepped.len(),
+        grepped.chars().rev().take(200).collect::<String>()
+    );
+    let grep_line = first_line_of(&run.stdout, "grep")?;
+    ensure!(
+        field_at(&grep_line, "/truncated") == true,
+        "the job log does not mark the windowed grep: {grep_line}"
+    );
+    let (error, resolved) = step_result(&run.results, 1)?;
+    ensure!(
+        !error && resolved.trim_end() == run.answer.trim_end(),
+        "ctx_resolve did not return the message whole: error {error}, {} of {} bytes",
+        resolved.len(),
+        run.answer.len()
+    );
+    ensure!(
+        run.calls
+            == [(
+                ["--json", "resolve", "--", LONG_MESSAGE]
+                    .map(str::to_owned)
+                    .to_vec(),
+                None
+            )],
+        "the stand-in ctx was called otherwise: {:?}",
+        run.calls
+    );
+    let resolve_line = first_line_of(&run.stdout, "ctx_resolve")?;
+    ensure!(
+        field_at(&resolve_line, "/truncated").is_null(),
+        "the job log marks the whole resolve cut: {resolve_line}"
+    );
+
+    let control = grep_then_resolve("live-grep-under-room", 40_000)?;
+    let (_, grepped) = step_result(&control.results, 0)?;
+    ensure!(
+        grepped.contains(&control.line)
+            && !CUT_NOTICES.iter().any(|notice| grepped.contains(notice)),
+        "control: a grep of a {}-byte records.jsonl line, under grep's room for one line, did not \
+         return it whole: {} bytes",
+        control.line.len(),
+        grepped.len()
+    );
+    Ok(())
+}
+
 /// A worker session that reads past omp's compaction threshold compacts and goes on: its later
 /// read still arrives whole, and it ends with its final answer. The model is answered by the order
 /// of its requests, since compaction drops tool results from the history it sends. Its control,

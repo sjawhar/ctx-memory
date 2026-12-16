@@ -1344,6 +1344,50 @@ fn the_job_log_marks_omps_other_cut_notices_and_not_a_page_notice() -> Result<()
     Ok(())
 }
 
+/// A grep result stops at omp's 50 KB result cap and says so in a notice of the page form that
+/// names the cap, as a live grep under the shipped policy (`grep.maxColumns: 0`) printed it; the
+/// pinned release names no `:N` continuation there, and an earlier one did. A grep cannot read on
+/// from a line of its own output, so the matches past the cap are cut, and the job log marks that
+/// grep `truncated`. Its controls, in the same test: the same notice on a `read`, which reads on
+/// from it, and a grep's notice naming no cap mark no line.
+#[test]
+fn the_job_log_marks_a_grep_its_result_cap_cut() -> Result<()> {
+    let calls = [
+        ("grep", "[Showing lines 1-26 of 151 (49.0KB limit)]"),
+        (
+            "grep",
+            "[Showing lines 1-26 of 151 (49.0KB limit). Use :27 to continue]",
+        ),
+        (
+            "read",
+            "[Showing lines 1-26 of 151 (49.0KB limit). Use :27 to continue]",
+        ),
+        ("grep", "[Showing lines 1-300 of 6000]"),
+    ];
+    let mut events = Vec::new();
+    for (n, (tool, notice)) in calls.iter().enumerate() {
+        let id = format!("g{n}");
+        events.push(start(
+            &id,
+            tool,
+            &json!({"pattern": "x", "path": "/data/x"}),
+        ));
+        events.push(end(
+            &id,
+            tool,
+            &format!("FIXTURE-TEXT\n\n{notice}"),
+            &json!({}),
+            false,
+        ));
+    }
+    let marks: Vec<Option<Value>> = lines_of(&summarized(&stdout_of(&events))?, "tool_call")?
+        .iter()
+        .map(|line| line.get("truncated").cloned())
+        .collect();
+    assert_eq!(marks, [Some(json!(true)), Some(json!(true)), None, None]);
+    Ok(())
+}
+
 /// A read tool refuses an answer longer than it returns whole, with its size and no part of it.
 /// The job log names the refusal `too-long` with that size, at WARNING, so a query can list each
 /// record no session could read whole.
