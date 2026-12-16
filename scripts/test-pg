@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the test Postgres of tests/pg/Dockerfile, starts it on a free loopback port and prints
-# the two variables the Postgres tests read (tests/db_migrate.rs):
+# the two variables the Postgres tests read (tests/db_migrate/):
 #
 #   CTX_TEST_DATABASE_URL=postgres://postgres:<password>@127.0.0.1:<port>/postgres
 #   CTX_TEST_DATABASE_CA_FILE=<the PEM file of the authority that signed the server's certificate>
