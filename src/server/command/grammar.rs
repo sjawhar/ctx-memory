@@ -745,13 +745,48 @@ fn the_rendering_names_what_the_server_runs_and_refuses() {
 /// The snapshot holds with `CTX_MEMORY` set empty, which clap reads as a `--memory` the server
 /// refuses: a renderer or a parse that reads the environment makes every probe say
 /// `no argv parses` there. The snapshot test runs again in a child process of its own with the
-/// variable set, since this process's tests share their environment.
+/// variable set, since this process's tests share their environment. When only that run fails,
+/// the grammar did not change: the renderer reads the environment, and the failure says so
+/// instead of asking for a new protocol version.
 #[test]
 fn the_snapshot_holds_with_an_empty_ctx_memory() -> Result<()> {
-    crate::test_environment::run_child(
+    let child = crate::test_environment::run_child(
         "server::command::grammar::the_remote_grammar_is_the_one_its_protocol_version_names",
         &[("CTX_MEMORY", "")],
+    );
+    match child {
+        Err(error)
+            if std::fs::read_to_string(grammar_file(VERSION)).ok() == Some(remote_grammar()) =>
+        {
+            Err(reads_the_environment(error))
+        }
+        child => child,
+    }
+}
+
+/// The failure of a snapshot that matches its file here and differs with `CTX_MEMORY` set empty.
+fn reads_the_environment(error: anyhow::Error) -> anyhow::Error {
+    error.context(
+        "the grammar matches its file here but not with CTX_MEMORY set empty: the renderer, or \
+         its parse, reads the environment. This is no protocol change, so bump nothing; make \
+         them read only the tree without_env gives",
     )
+}
+
+/// That failure says the renderer reads the environment and that it is no protocol change.
+#[test]
+fn the_environment_failure_says_it_is_no_protocol_change() {
+    let shown = format!(
+        "{:#}",
+        reads_the_environment(anyhow::anyhow!("isolated test failed"))
+    );
+    for part in [
+        "reads the environment",
+        "no protocol change",
+        "isolated test failed",
+    ] {
+        assert!(shown.contains(part), "the failure has no {part:?}: {shown}");
+    }
 }
 
 /// The rendering reads nothing from the environment: the tree it renders holds no `env` binding,
