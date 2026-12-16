@@ -179,13 +179,39 @@ pub fn migrate_with(
 
         let mut transaction = client.transaction()?;
         lock(&mut transaction)?;
-        for (role, user) in grants {
+        // Each grant and revoke locks its role, which belongs to the whole server; taking the
+        // roles in name order keeps runs on two databases from each holding what the other
+        // waits for. The sort is stable, so one role's grants still come before its revokes.
+        let mut edits: Vec<(&str, &str, bool)> = grants
+            .iter()
+            .map(|(role, user)| (role.as_str(), user.as_str(), true))
+            .chain(
+                revokes
+                    .iter()
+                    .map(|(role, user)| (role.as_str(), user.as_str(), false)),
+            )
+            .collect();
+        edits.sort_by_key(|(role, _, _)| *role);
+        for (role, user, grant) in edits {
+            if !grant {
+                revoke(&mut transaction, role, user)?;
+                continue;
+            }
+            let signs_in: Option<bool> = transaction
+                .query_opt(
+                    "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
+                    &[&user],
+                )?
+                .map(|row| row.try_get(0))
+                .transpose()?;
+            ensure!(
+                signs_in != Some(false),
+                "ctx db migrate: {user} signs in to nothing; ctx db migrate grants roles to users \
+                 that sign in"
+            );
             transaction
                 .batch_execute(&format!("GRANT {role} TO {}", identifier(user)))
                 .with_context(|| format!("ctx db migrate: granting {role} to {user}"))?;
-        }
-        for (role, user) in revokes {
-            revoke(&mut transaction, role, user)?;
         }
 
         let schema: i32 = transaction

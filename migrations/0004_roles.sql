@@ -120,4 +120,6 @@ CREATE POLICY ctx_syncer_origins ON record_cite FOR ALL TO ctx_syncer
                        WHERE r.id = record_cite.record_id AND r.origin IN ('reviewed', 'entities')));
 CREATE POLICY ctx_syncer_origins ON revision_file FOR INSERT TO ctx_syncer
   WITH CHECK (EXISTS (SELECT 1 FROM revision v
-                       WHERE v.id = revision_file.revision_id AND v.kind IN ('config', 'entities')));
+                       WHERE v.id = revision_file.revision_id AND v.kind IN ('config', 'entities'))
+              AND NOT EXISTS (SELECT 1 FROM record r
+                               WHERE r.path = revision_file.path AND r.origin = 'server'));

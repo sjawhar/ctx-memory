@@ -6,7 +6,7 @@ use anyhow::Result;
 use ctx_memory::db::migrate;
 use ctx_memory::db::DERIVE_VERSION;
 
-use super::harness::{revision, stderr, succeeded, TestDb, SCHEMA};
+use super::harness::{names, revision, stderr, succeeded, TestDb, SCHEMA};
 
 #[test]
 fn status_lists_each_sign_in_with_the_roles_it_holds() -> Result<()> {
@@ -34,9 +34,9 @@ fn status_lists_each_sign_in_with_the_roles_it_holds() -> Result<()> {
     ])?)?;
     db.admin()?.blocking(|client| {
         client.batch_execute(&format!(
-            "GRANT ctx_writer TO {group};
-             GRANT {group} TO {through};
-             GRANT ctx_fetcher TO {admin_only} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;"
+            "GRANT ctx_fetcher TO {admin_only} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+             GRANT ctx_writer TO {group};
+             GRANT {group} TO {through};"
         ))
     })?;
     let lines = succeeded(&db.ctx(&["db", "status"])?)?;
@@ -162,6 +162,52 @@ fn status_prints_the_schema_version() -> Result<()> {
         Some(format!(
             "ctx db status: schema {SCHEMA}, revision 7, records 3 (1 below derive version {DERIVE_VERSION}), source records 1, fenced cutover"
         ).as_str())
+    );
+    Ok(())
+}
+
+/// A superuser holds every right without any membership, so status lists none, whatever
+/// it was granted.
+#[test]
+fn status_never_lists_a_superuser() -> Result<()> {
+    let Some(mut db) = TestDb::new("status_never_lists_a_superuser")? else {
+        return Ok(());
+    };
+    db.migrate()?;
+    let (superuser, _) = db.user("super")?;
+    succeeded(&db.ctx(&[
+        "db",
+        "migrate",
+        "--grant",
+        &format!("ctx_reader={superuser}"),
+    ])?)?;
+    let admin = db.admin()?;
+    admin.blocking(|client| client.batch_execute(&format!("ALTER ROLE {superuser} SUPERUSER")))?;
+    let lines = succeeded(&db.ctx(&["db", "status"])?)?;
+    let listed: Vec<String> = lines
+        .lines()
+        .filter_map(|line| line.strip_prefix("ctx db status: member "))
+        .filter_map(|line| line.split_once(": ").map(|(user, _)| user.to_owned()))
+        .collect();
+    // Control: the server holds superusers that hold every group role's rights, so a listing
+    // that let them through would show one.
+    let superusers = names(
+        &admin,
+        "SELECT rolname::text FROM pg_roles WHERE rolsuper AND rolcanlogin",
+        &[],
+    )?;
+    assert!(
+        superusers.contains(&superuser),
+        "the test's superuser is not one: {superusers:?}"
+    );
+    let listed_superusers = names(
+        &admin,
+        "SELECT rolname::text FROM pg_roles WHERE rolname = ANY($1) AND rolsuper",
+        &[&listed],
+    )?;
+    assert!(
+        listed_superusers.is_empty(),
+        "status lists superusers {listed_superusers:?}:\n{lines}"
     );
     Ok(())
 }

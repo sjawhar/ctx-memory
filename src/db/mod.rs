@@ -54,6 +54,8 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
+const RECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Where a connection's password comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Password {
@@ -272,6 +274,7 @@ fn pool(manager: Manager) -> Result<Pool<Manager>> {
         .runtime(deadpool::Runtime::Tokio1)
         .create_timeout(Some(CREATE_TIMEOUT))
         .wait_timeout(Some(WAIT_TIMEOUT))
+        .recycle_timeout(Some(RECYCLE_TIMEOUT))
         .build()
         .context("ctx db: building the connection pool")
 }
@@ -705,7 +708,8 @@ pub fn print_status(status: &Status, out: &mut dyn Write) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::{
-        on_this_machine, pool, Db, Manager, Password, CREATE_TIMEOUT, MAX_CONNECTIONS, WAIT_TIMEOUT,
+        on_this_machine, pool, Db, Manager, Password, CREATE_TIMEOUT, MAX_CONNECTIONS,
+        RECYCLE_TIMEOUT, WAIT_TIMEOUT,
     };
     use anyhow::{Context as _, Result};
 
@@ -722,6 +726,7 @@ mod tests {
         let timeouts = pool.timeouts();
         assert_eq!(timeouts.wait, Some(WAIT_TIMEOUT));
         assert_eq!(timeouts.create, Some(CREATE_TIMEOUT));
+        assert_eq!(timeouts.recycle, Some(RECYCLE_TIMEOUT));
         assert_eq!(pool.status().max_size, MAX_CONNECTIONS);
         Ok(())
     }

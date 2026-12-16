@@ -503,7 +503,8 @@ fn concurrent_migrations_with_repeatable_read_defaults() -> Result<()> {
             })
             .collect();
         let mut waiting = 0;
-        for _ in 0..600 {
+        // Up to two minutes: on a loaded machine a run takes long to reach the lock.
+        for _ in 0..2400 {
             waiting = holder
                 .query_one(
                     "SELECT count(*) FROM pg_locks
@@ -677,6 +678,236 @@ fn migrate_json_names_each_memberships_role_and_user() -> Result<()> {
     assert_eq!(
         value.pointer("/data/revoked"),
         Some(&serde_json::json!([{"role": "ctx_writer", "user": user}]))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_existing_group_role_that_signs_in_is_held_to_nologin() -> Result<()> {
+    let Some(roles) = TestDb::new("an_existing_group_role_that_signs_in_is_held_to_nologin")?
+    else {
+        return Ok(());
+    };
+    // Roles belong to the whole server; this makes sure the six exist before one is changed.
+    roles.migrate()?;
+    let db = TestDb::new("an_existing_group_role_that_signs_in_is_held_to_nologin")?
+        .context("the test server was there a moment ago")?;
+    let logins = db.admin()?.blocking(|client| {
+        // In a transaction that is rolled back, so no other test sees the role sign in.
+        let mut change = client.transaction()?;
+        let can_login = |change: &mut ctx_memory::db::Transaction<'_>| -> Result<bool> {
+            Ok(change
+                .query_one(
+                    "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'ctx_reader'",
+                    &[],
+                )?
+                .try_get(0)?)
+        };
+        change.batch_execute("ALTER ROLE ctx_reader LOGIN")?;
+        // The roles migration grants on the table `ctx db migrate` makes before the first.
+        change.batch_execute("CREATE TABLE schema_migration ()")?;
+        let before = can_login(&mut change)?;
+        for migration in migrate::embedded() {
+            change
+                .batch_execute(&migration.sql)
+                .with_context(|| format!("applying {}", migration.name))?;
+        }
+        Ok((before, can_login(&mut change)?))
+    })?;
+    assert_eq!(
+        logins,
+        (true, false),
+        "(signs in before the migrations, after them)"
+    );
+    Ok(())
+}
+
+/// Grants `held` to a user of its own in a transaction it keeps open, so a run's grant of the
+/// same role waits inside the run's membership transaction; starts a run with `grants`; and,
+/// once the run waits, calls `probe` with the waiting backend's pid. The open transaction is
+/// then rolled back and the run must finish.
+fn while_a_run_waits<T>(
+    db: &mut TestDb,
+    held: &str,
+    grants: &[(String, String)],
+    probe: impl FnOnce(&mut ctx_memory::db::Transaction<'_>, i32) -> Result<T>,
+) -> Result<T> {
+    let (holder_user, _) = db.user("holder")?;
+    let url = db.url();
+    let grants = grants.to_vec();
+    db.admin()?.blocking(|client| {
+        let mut holder = client.transaction()?;
+        holder.batch_execute(&format!("GRANT {held} TO {holder_user}"))?;
+        let run = std::thread::spawn(move || -> Result<u32> {
+            migrate::migrate(&Db::connect(&url, Password::InUrl, None)?, &grants, &[])
+        });
+        let mut waiting: Option<i32> = None;
+        // Up to two minutes: on a loaded machine a run takes long to reach its grant.
+        for _ in 0..2400 {
+            waiting = holder
+                .query_opt(
+                    "SELECT pid FROM pg_locks
+                      WHERE NOT granted AND pid <> pg_backend_pid()
+                        AND pid IN (SELECT pid FROM pg_stat_activity
+                                     WHERE datname = current_database())
+                      LIMIT 1",
+                    &[],
+                )?
+                .map(|row| row.try_get(0))
+                .transpose()?;
+            if waiting.is_some() || run.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let probed = match waiting {
+            Some(pid) => probe(&mut holder, pid),
+            None => Err(anyhow::anyhow!("the run's grant never waited")),
+        };
+        drop(holder);
+        let finished = run
+            .join()
+            .map_err(|_| anyhow::anyhow!("the run panicked"))?;
+        let probed = probed.with_context(|| format!("the run ended with {finished:?}"))?;
+        ensure!(finished? == SCHEMA);
+        Ok(probed)
+    })
+}
+
+#[test]
+fn grants_and_revokes_hold_the_migration_lock() -> Result<()> {
+    let Some(mut db) = TestDb::new("grants_and_revokes_hold_the_migration_lock")? else {
+        return Ok(());
+    };
+    db.migrate()?;
+    let (user, _) = db.user("locked")?;
+    let grant = [("ctx_reader".to_owned(), user.clone())];
+    let held = while_a_run_waits(&mut db, "ctx_reader", &grant, |holder, pid| {
+        Ok(holder
+            .query_one(
+                "SELECT count(*) FROM pg_locks
+                  WHERE pid = $1 AND locktype = 'advisory' AND granted AND objsubid = 1
+                    AND ((classid::bigint << 32) | objid::bigint) = $2",
+                &[&pid, &migrate::LOCK_KEY],
+            )?
+            .try_get::<_, i64>(0)?)
+    })?;
+    assert_eq!(
+        held, 1,
+        "the run edited memberships without the migration lock"
+    );
+    assert_eq!(
+        memberships(&db.admin()?, &user)?,
+        BTreeSet::from(["ctx_reader".to_owned()])
+    );
+    Ok(())
+}
+
+/// Each grant and revoke locks its role, and roles belong to the whole server, so runs on two
+/// databases of one server could each hold the role the other waits for. A run takes its roles
+/// in name order, whatever order it was given them in.
+#[test]
+fn grants_take_their_roles_in_name_order() -> Result<()> {
+    let Some(mut db) = TestDb::new("grants_take_their_roles_in_name_order")? else {
+        return Ok(());
+    };
+    db.migrate()?;
+    let (user, _) = db.user("ordered")?;
+    // Given writer first; ctx_reader comes first by name.
+    let grants = [
+        ("ctx_writer".to_owned(), user.clone()),
+        ("ctx_reader".to_owned(), user.clone()),
+    ];
+    let reader_held = while_a_run_waits(&mut db, "ctx_writer", &grants, |holder, pid| {
+        Ok(holder
+            .query_one(
+                "SELECT count(*) FROM pg_locks
+                  WHERE pid = $1 AND locktype = 'object' AND granted
+                    AND classid = 'pg_authid'::regclass
+                    AND objid = (SELECT oid FROM pg_roles WHERE rolname = 'ctx_reader')",
+                &[&pid],
+            )?
+            .try_get::<_, i64>(0)?)
+    })?;
+    assert_eq!(
+        reader_held, 1,
+        "the run waited for ctx_writer before it took ctx_reader"
+    );
+    assert_eq!(
+        memberships(&db.admin()?, &user)?,
+        BTreeSet::from(["ctx_reader".to_owned(), "ctx_writer".to_owned()])
+    );
+    Ok(())
+}
+
+#[test]
+fn migrations_out_of_order_are_refused() -> Result<()> {
+    let Some(db) = TestDb::new("migrations_out_of_order_are_refused")? else {
+        return Ok(());
+    };
+    let admin = db.admin()?;
+    let migration = |version: u32, name: &str, table: &str| Migration {
+        version,
+        name: name.to_owned(),
+        sql: format!("CREATE TABLE {table} ();"),
+    };
+    let error = migrate::migrate_with(
+        &admin,
+        &[
+            migration(1, "0001_first.sql", "first_table"),
+            migration(3, "0003_third.sql", "third_table"),
+        ],
+        &[],
+        &[],
+    )
+    .err()
+    .context("migrations with a gap in their numbers were applied")?;
+    assert!(
+        format!("{error:#}")
+            .contains("migration 3 (0003_third.sql) is out of order; migration 2 comes next"),
+        "{error:#}"
+    );
+    assert!(!has_ledger(&admin)?, "a refused run applied a migration");
+    Ok(())
+}
+
+#[test]
+fn a_grant_to_a_role_that_signs_in_to_nothing_is_refused() -> Result<()> {
+    let Some(mut db) = TestDb::new("a_grant_to_a_role_that_signs_in_to_nothing_is_refused")? else {
+        return Ok(());
+    };
+    db.migrate()?;
+    let group = db.group("nologin")?;
+    // pg_monitor is on every server and signs in to nothing.
+    for role in ["pg_monitor", group.as_str()] {
+        // Roles belong to the whole server, so the check is that this run changed nothing.
+        let before = memberships(&db.admin()?, role)?;
+        let refused = db.ctx(&["db", "migrate", "--grant", &format!("ctx_reader={role}")])?;
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "{role}: {}",
+            stdout(&refused)
+        );
+        assert!(
+            stderr(&refused).contains(&format!(
+                "{role} signs in to nothing; ctx db migrate grants roles to users that sign in"
+            )),
+            "{role}: {}",
+            stderr(&refused)
+        );
+        assert_eq!(
+            memberships(&db.admin()?, role)?,
+            before,
+            "{role}'s memberships changed"
+        );
+    }
+    // Control: a user that signs in is granted.
+    let (user, _) = db.user("signs_in")?;
+    succeeded(&db.ctx(&["db", "migrate", "--grant", &format!("ctx_reader={user}")])?)?;
+    assert_eq!(
+        memberships(&db.admin()?, &user)?,
+        BTreeSet::from(["ctx_reader".to_owned()])
     );
     Ok(())
 }

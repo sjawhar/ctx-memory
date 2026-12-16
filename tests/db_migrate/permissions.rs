@@ -611,21 +611,58 @@ fn ctx_syncer_cannot_write_the_files_of_another_kind_of_revision() -> Result<()>
     };
     db.migrate()?;
     db.seed()?;
-    db.admin()?
-        .blocking(|client| client.batch_execute(&revision(7, "write")))?;
+    db.admin()?.blocking(|client| {
+        client.batch_execute(&format!(
+            "{}; {}",
+            revision(7, "write"),
+            revision(8, "entities")
+        ))
+    })?;
     let syncer = db.as_role("ctx_syncer")?;
-    let file = |revision: i64, path: &str| {
-        format!(
-            "INSERT INTO revision_file (revision_id, path, after_raw, diff)
-               VALUES ({revision}, '{path}', 'text', '+text')"
-        )
-    };
     // The files of the server's write and of the load: refused.
-    refused(&syncer, &file(7, "notes/server.md"))?;
-    refused(&syncer, &file(1, "notes/server.md"))?;
-    // Control: the files of a configuration copy are taken.
-    assert_eq!(allowed(&syncer, &file(CONFIG_REVISION, "rules.md"))?, 1);
+    refused(&syncer, &revision_file(7, "notes/server.md"))?;
+    refused(&syncer, &revision_file(1, "notes/server.md"))?;
+    // A server record's file is refused in a revision of the syncer's own kind too.
+    refused(&syncer, &revision_file(8, "notes/server.md"))?;
+    // Control: the files of a configuration copy and of an entity page are taken.
+    assert_eq!(
+        allowed(&syncer, &revision_file(CONFIG_REVISION, "rules.md"))?,
+        1
+    );
+    assert_eq!(
+        allowed(&syncer, &revision_file(CONFIG_REVISION, "ctx.toml"))?,
+        1
+    );
+    assert_eq!(allowed(&syncer, &revision_file(8, "people/example.md"))?, 1);
+
+    // Control: in a database of its own whose policy checks only the revision's kind, the
+    // server record's file is taken, so the record's origin is what refused it.
+    let mut control = TestDb::new("ctx_syncer_cannot_write_the_files_of_another_kind_of_revision")?
+        .context("the test server was there a moment ago")?;
+    control.migrate()?;
+    control.seed()?;
+    control
+        .admin()?
+        .blocking(|client| client.batch_execute(&revision(8, "entities")))?;
+    let loose = control.as_role("ctx_syncer")?;
+    control.admin()?.blocking(|client| {
+        client.batch_execute(
+            "ALTER POLICY ctx_syncer_origins ON revision_file
+               WITH CHECK (EXISTS (SELECT 1 FROM revision v
+                                    WHERE v.id = revision_file.revision_id
+                                      AND v.kind IN ('config', 'entities')))",
+        )
+    })?;
+    assert_eq!(allowed(&loose, &revision_file(8, "notes/server.md"))?, 1);
     Ok(())
+}
+
+/// An insert of the file at `path` of revision `revision`.
+fn revision_file(revision: i64, path: &str) -> String {
+    format!(
+        "INSERT INTO revision_file (revision_id, path, after_raw, diff)
+           VALUES ({revision}, '{path}', 'text', '+text')"
+    )
 }
 
 #[test]

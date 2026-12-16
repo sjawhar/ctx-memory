@@ -1,6 +1,11 @@
 //! The connection: the certificate authority a server must chain to, and the metadata token
 //! that signs each new connection in.
 
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use anyhow::{ensure, Context as _, Result};
 use ctx_memory::db::{Db, Password};
 
@@ -270,5 +275,169 @@ fn a_second_connection_signs_in_with_a_token_of_its_own() -> Result<()> {
         ],
     )?;
     assert_eq!(metadata.requests()?.len(), 2);
+    Ok(())
+}
+
+/// A server that answers as Postgres does when it offers no TLS and asks for a cleartext
+/// password, and keeps every byte each connection sent it.
+struct PlainServer {
+    address: SocketAddr,
+    received: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl PlainServer {
+    fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&received);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let bytes = answer(stream);
+                if let Ok(mut all) = kept.lock() {
+                    all.push(bytes);
+                }
+            }
+        });
+        Ok(Self { address, received })
+    }
+
+    /// What each connection sent, in the order the connections ended.
+    fn received(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(self
+            .received
+            .lock()
+            .map_err(|_| anyhow::anyhow!("a connection's thread panicked"))?
+            .clone())
+    }
+}
+
+/// The code of the request a client sends to ask for TLS before its startup message.
+const SSL_REQUEST: u32 = 80_877_103;
+
+/// Declines TLS, asks the startup message's sender for a cleartext password, and returns
+/// every byte the client sent before it closed or went quiet.
+fn answer(mut stream: TcpStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .is_err()
+    {
+        return bytes;
+    }
+    // The first messages carry no type byte: a TLS request, then the startup message.
+    loop {
+        let mut length = [0_u8; 4];
+        if stream.read_exact(&mut length).is_err() {
+            return bytes;
+        }
+        let size = usize::try_from(u32::from_be_bytes(length)).unwrap_or(0);
+        let mut body = vec![0_u8; size.saturating_sub(4)];
+        if stream.read_exact(&mut body).is_err() {
+            return bytes;
+        }
+        bytes.extend_from_slice(&length);
+        bytes.extend_from_slice(&body);
+        let code = body
+            .get(..4)
+            .and_then(|code| <[u8; 4]>::try_from(code).ok())
+            .map(u32::from_be_bytes);
+        if code == Some(SSL_REQUEST) {
+            if stream.write_all(b"N").is_err() {
+                return bytes;
+            }
+            continue;
+        }
+        // AuthenticationCleartextPassword: 'R', length 8, code 3.
+        if stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).is_err() {
+            return bytes;
+        }
+        break;
+    }
+    // The password message: its type byte, its length, then the password.
+    let mut head = [0_u8; 5];
+    if stream.read_exact(&mut head).is_err() {
+        return bytes;
+    }
+    bytes.extend_from_slice(&head);
+    let length = head
+        .get(1..)
+        .and_then(|length| <[u8; 4]>::try_from(length).ok())
+        .map_or(0, u32::from_be_bytes);
+    let mut body = vec![0_u8; usize::try_from(length).unwrap_or(0).saturating_sub(4)];
+    if stream.read_exact(&mut body).is_ok() {
+        bytes.extend_from_slice(&body);
+    }
+    bytes
+}
+
+/// Whether `needle` is somewhere in `haystack`.
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// The variables that hand the child of the next test its two servers' URLs.
+const TLS_URL: &str = "CTX_TEST_TLS_TOKEN_URL";
+const CLEAR_URL: &str = "CTX_TEST_CLEAR_TOKEN_URL";
+
+/// The token the fake metadata server hands out; the fixture marks it as no secret.
+const TOKEN: &str = "not-a-secret-metadata-token";
+
+#[test]
+fn a_metadata_token_travels_only_over_tls() -> Result<()> {
+    if let (Ok(tls), Ok(clear)) = (std::env::var(TLS_URL), std::env::var(CLEAR_URL)) {
+        // The child. With an authority, a server that offers no TLS is refused before the
+        // token is sent.
+        let ca = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/db-other-ca.pem"
+        ))?;
+        let error = Db::connect(&tls, Password::GoogleMetadata, Some(&ca))
+            .err()
+            .context("a server that offers no TLS was signed in to")?;
+        ensure!(format!("{error:#}").contains("TLS"), "{error:#}");
+        // Control: with no authority, to this machine, the token is the cleartext password.
+        let error = Db::connect(&clear, Password::GoogleMetadata, None)
+            .err()
+            .context("the fake server let a connection through")?;
+        ensure!(!format!("{error:#}").contains(TOKEN), "{error:#}");
+        return Ok(());
+    }
+    let metadata = FakeHttp::start()?;
+    metadata.json(
+        TOKEN_PATH,
+        200,
+        &format!("{{\"access_token\": \"{TOKEN}\", \"expires_in\": 3599}}"),
+    )?;
+    let (tls, clear) = (PlainServer::start()?, PlainServer::start()?);
+    let url = |server: &PlainServer| format!("postgres://someone@{}/db", server.address);
+    let host = metadata.address().to_string();
+    support::test_environment::run_child(
+        "tls_and_tokens::a_metadata_token_travels_only_over_tls",
+        &[
+            (TLS_URL, url(&tls).as_str()),
+            (CLEAR_URL, url(&clear).as_str()),
+            ("GCE_METADATA_HOST", host.as_str()),
+        ],
+    )?;
+    let sent = tls.received()?;
+    ensure!(
+        !sent.is_empty(),
+        "UNKNOWN: the TLS server saw no connection"
+    );
+    for bytes in &sent {
+        ensure!(
+            !holds(bytes, TOKEN.as_bytes()),
+            "the token reached a server that offers no TLS: {bytes:?}"
+        );
+    }
+    let sent = clear.received()?;
+    ensure!(
+        sent.iter().any(|bytes| holds(bytes, TOKEN.as_bytes())),
+        "the control server never saw the token, so the check above could not see it either: \
+         {sent:?}"
+    );
     Ok(())
 }
