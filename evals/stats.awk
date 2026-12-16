@@ -83,7 +83,7 @@ NF != 4 || ($3 != "pass" && $3 != "fail") || $2 !~ /^[1-9][0-9]*$/ {
     if (unit_of[$1] != $4) bad("case " $1 " is in two units: " unit_of[$1] " and " $4)
     # A case with no unit is one of its own, kept apart from any unit's name.
     u = ($4 == "") ? ("case" SUBSEP $1) : ("unit" SUBSEP $4)
-    if (!(u in unit_all)) { unit_order[++units] = u; unit_all[u] = 1 }
+    if (!(u in unit_all)) { units++; unit_all[u] = 1 }
     runs[$1]++
     if ($2 + 0 > top[$1] + 0) top[$1] = $2 + 0
     if ($3 == "pass") passes++; else { all[$1] = 0; unit_all[u] = 0 }
@@ -99,7 +99,8 @@ END {
         if (runs[c] != k || top[c] != k) bad("case " c " has " runs[c] " runs numbered up to " top[c] ", not runs 1 to " k)
         allpass += all[c]
     }
-    for (i = 1; i <= units; i++) unitpass += unit_all[unit_order[i]]
+    # Each unit's value is 0 or 1, so the order they are summed in does not matter.
+    for (u in unit_all) unitpass += unit_all[u]
     r = passes / total
     p = allpass / cases
     printf "eval: per-run pass rate %.3f (95%% interval %.3f\342\200\223%.3f), %d of %d runs\n", r, lower(passes, total), upper(passes, total), passes, total

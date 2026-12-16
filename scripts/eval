@@ -655,10 +655,12 @@ mkdir -- "$out/runs"
 : >"$out/retries.tsv"
 : >"$out/summary.txt"
 # The cases of the plan, each with the unit its labels.json names: `summarize` joins them into units
-# (evals/units.jq), by those units and by the thread keys each run records in its run.json.
+# (evals/units.jq), by those units and by the thread keys each run records in its run.json. An id
+# holds no tab and a unit holds none either, so one line each says both.
 cases_json="$(for id in "${ids[@]}"; do
-    jq -nc --arg id "$id" --arg unit "${unit_of[$id]:-}" '{id: $id, unit: (if $unit == "" then null else $unit end)}'
-done | jq -sc .)" || die 'cannot read the cases'"'"' units'
+    printf '%s\t%s\n' "$id" "${unit_of[$id]:-}"
+done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t")
+    | {id: .[0], unit: (if .[1] == "" then null else .[1] end)})')" || die 'cannot read the cases'"'"' units'
 printf '%s\n' "${ids[@]}" | jq -Rn --argjson k "$k" --arg engine "$engine" --arg image "${image:-installed}" \
     --arg model "$model" --argjson cases "$cases_json" --argjson judge "$judge_settings" \
     '{ids: [inputs], k: $k, engine: $engine, image: $image, model: $model, cases: $cases, judge: $judge}' >"$out/plan.json"

@@ -32,8 +32,10 @@ def units($cases):
   # Each case holds the keys that join it to another: its unit, and each of its threads.
   ($cases | map({id, keys: ([.unit | select(. != null) | "unit:" + .] + (.threads | map("thread:" + .)))}))
   | reduce .[] as $case ([];
-      (map(select(.keys | any(IN($case.keys[]))))) as $joined
-      | (map(select((.keys | any(IN($case.keys[]))) | not))) as $apart
+      # The case's keys as an object, so each group's keys are looked up, not scanned.
+      ($case.keys | map({key: ., value: true}) | from_entries) as $wanted
+      | (map(select(.keys | any(. as $key | $wanted | has($key))))) as $joined
+      | (map(select((.keys | any(. as $key | $wanted | has($key))) | not))) as $apart
       | $apart + [{members: ([$case.id] + ($joined | map(.members) | add // []) | unique),
                    keys: ($case.keys + ($joined | map(.keys) | add // []) | unique)}])
   | map(select((.members | length) > 1 or (.keys | any(startswith("unit:")))))
