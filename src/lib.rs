@@ -17,6 +17,7 @@ pub mod fetch;
 pub mod fetch_index;
 pub mod git;
 pub mod index;
+pub mod lag;
 pub mod lease;
 pub mod marker;
 pub mod open;

@@ -18,6 +18,7 @@ use crate::delta::{self, Delta};
 use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;
 use crate::fetch_index::{FetchIndex, Opened};
+use crate::lag;
 use crate::lease::{self, Lease};
 use crate::record::Record;
 use crate::redact::one_line;
@@ -58,7 +59,8 @@ pub struct FetchOutcome {
 ///
 /// The fetch index ([`crate::fetch_index`]) is read from the share before the sources run and
 /// written back once the cursors moved. Its standard error names how the index was found, how
-/// long each source ran and whether the index was kept, and ends with how long each phase took.
+/// long each source ran and how far behind its furthest-behind stream is ([`crate::lag`]),
+/// whether the index was kept, and ends with how long each phase took.
 ///
 /// # Errors
 ///
@@ -82,6 +84,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     // nothing staged.
     let mut backfills = backfill::load(&data.backfill())?;
     let staged = windows::stage(&data.windows(), options.window_end)?;
+    let mut lags = load_lags(data);
     let indexing = Instant::now();
     let mut index = open_index(data, state)?;
     let indexed = indexing.elapsed();
@@ -102,11 +105,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let results = run_sources(&prepared, &schemes, source_run)?;
     for ((source, span), (result, elapsed)) in prepared.iter().zip(results) {
         let spec = source.spec;
-        eprintln!(
-            "ctx fetch: source {}: {:.1} s",
-            spec.id,
-            elapsed.as_secs_f64()
-        );
+        report_source(&spec.id, elapsed, &result, &mut lags, options.window_end);
         collected.warnings.extend(span.warning(&spec.id, &result));
         collect_source_result(
             spec,
@@ -162,6 +161,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     if backfills.finish(&published.manifest) {
         backfill::write(&data.backfill(), &backfills)?;
     }
+    keep_lags(data, &lags);
     parts.cursors = cursors_started.elapsed().as_secs_f64();
     let keeping = Instant::now();
     keep_index(index, data, lease.as_ref());
@@ -174,6 +174,24 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         errored,
         cursors,
     })
+}
+
+/// Says how long the source `id` ran, then how far behind its furthest-behind stream is
+/// ([`crate::lag`]), noting how each of its streams ended.
+fn report_source(
+    id: &str,
+    elapsed: std::time::Duration,
+    result: &SourceRun,
+    lags: &mut lag::Lags,
+    window_end: DateTime<Utc>,
+) {
+    eprintln!("ctx fetch: source {id}: {:.1} s", elapsed.as_secs_f64());
+    if let Some(lag) = lags.note(id, &result.outcome.streams, window_end) {
+        eprintln!(
+            "ctx fetch: lag: source {id} {} s (stream {})",
+            lag.seconds, lag.stream
+        );
+    }
 }
 
 /// Opens the fetch index and reads into it the windows it lacks, saying in one line how the
@@ -210,6 +228,30 @@ fn keep_index(index: FetchIndex, data: &DataDir, lease: Option<&Lease>) {
             "ctx fetch: index not kept: {}",
             one_line(&format!("{error:#}"))
         ),
+    }
+}
+
+/// Reads how far behind each stream is ([`crate::lag`]). A file this build cannot read is said
+/// on standard error and fails nothing: the lag is a reading, so each stream's clock starts
+/// again at this window rather than the fetch stopping.
+fn load_lags(data: &DataDir) -> lag::Lags {
+    lag::load(&data.lag()).unwrap_or_else(|error| {
+        eprintln!(
+            "ctx fetch: lag unreadable: {}; each stream's lag counts from this window",
+            one_line(&format!("{error:#}"))
+        );
+        lag::Lags::default()
+    })
+}
+
+/// Writes how far behind each stream is for the next fetch, once the cursors moved. A file not
+/// written leaves the next fetch the readings before this one's, and fails nothing.
+fn keep_lags(data: &DataDir, lags: &lag::Lags) {
+    if let Err(error) = lag::write(&data.lag(), lags) {
+        eprintln!(
+            "ctx fetch: lag not kept: {}",
+            one_line(&format!("{error:#}"))
+        );
     }
 }
 
@@ -576,6 +618,7 @@ fn replay_sources(
         status: StreamStatus::Ok,
         cursor: None,
         error: None,
+        stopped: false,
     };
     let mut by_source = BTreeMap::<&str, Vec<&Record>>::new();
     for sourced in records {

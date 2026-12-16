@@ -22,8 +22,8 @@ use crate::api::matrix::MatrixClient;
 use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::{
-    emit_stream, latest_believable, token_cursor, FetchRequest, Message, Op, TokenCursor,
-    CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
+    emit_stream, emit_stream_with_stop, latest_believable, token_cursor, FetchRequest, Message, Op,
+    TokenCursor, CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
 };
 
 use super::homeserver::{members, Direction, Found, Reader};
@@ -215,7 +215,7 @@ impl Pass<'_, '_> {
             self.first_stopped.get_or_insert_with(|| room.to_owned());
             self.state.unsettle(room);
             let unmoved = self.window.unmoved(cursor);
-            return emit_stream(room, Ok((Vec::new(), Vec::new(), unmoved)), sink);
+            return emit_stream_with_stop(room, Ok((Vec::new(), Vec::new(), unmoved)), true, sink);
         }
         if let Some(cursor) = self.prepass.settled(room, cursor, &self.state) {
             self.state.settle(room, &cursor, self.prepass.newest(room));
@@ -232,7 +232,13 @@ impl Pass<'_, '_> {
                 if read.stopped {
                     self.first_stopped.get_or_insert_with(|| room.to_owned());
                 }
-                emit_stream(room, Ok((read.warnings, read.records, read.cursor)), sink)
+                let short = read.short;
+                emit_stream_with_stop(
+                    room,
+                    Ok((read.warnings, read.records, read.cursor)),
+                    short,
+                    sink,
+                )
             }
             Err(error) => {
                 self.state.unsettle(room);
@@ -254,6 +260,7 @@ impl Pass<'_, '_> {
             cursor: window.unmoved(cursor),
             complete: false,
             stopped,
+            short: stopped,
         };
         let facts = if let Some(facts) = self.prepass.facts.get(room) {
             facts.clone()
@@ -536,6 +543,10 @@ struct RoomRead {
     complete: bool,
     /// The run stopped while reading it.
     stopped: bool,
+    /// The read ended before the window end: the run stopped, or the room had its
+    /// [`ROOM_PAGES`] pages or [`ROOM_LOOKUPS`] lookups this run. An event sent after the
+    /// window end is no such end: the room was read to the window's end.
+    short: bool,
 }
 
 /// Where a room's read stands.
@@ -1053,6 +1064,7 @@ impl Walk<'_, '_> {
             warnings: self.warnings,
             cursor,
             stopped: self.halt == Some(Halt::Stopped),
+            short: !self.reached_end && self.halt != Some(Halt::Held),
         }
     }
 }

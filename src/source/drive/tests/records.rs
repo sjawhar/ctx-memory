@@ -180,6 +180,7 @@ fn an_export_refused_for_the_caller_stops_the_stream() -> Result<()> {
             status: StreamStatus::Error,
             cursor: None,
             error,
+            ..
         } if stream == STREAM_CHANGES => error.clone(),
         _ => None,
     });

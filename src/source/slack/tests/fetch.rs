@@ -1183,9 +1183,50 @@ fn a_long_gap_in_a_channel_is_read_one_slice_at_a_time() -> Result<()> {
         stream_cursor(&messages, &channel),
         Some(slice_end.to_rfc3339_opts(SecondsFormat::Secs, true))
     );
+    // The slice ends before the window end, so the channel stopped short of it.
+    assert_eq!(stream_stopped(&messages, &channel), Some(true));
+    // So the fetch counts its lag on from the last window it read to its end.
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, end - Duration::hours(6))?
+            .map(|lag| lag.seconds),
+        Some(21_600)
+    );
     assert_eq!(
         *api.history_calls.borrow(),
         vec![(channel.clone(), start - Duration::hours(48), slice_end)]
+    );
+    Ok(())
+}
+
+/// Control for the slice above: a channel read through the window end is 0 s behind, however
+/// long ago it last was.
+#[test]
+fn a_channel_read_through_the_window_end_is_not_behind() -> Result<()> {
+    let root = scratch("slack-not-behind")?;
+    let end = at("2026-10-25T18:00:00Z")?;
+    let channel = "C0EXAMPLE01".to_owned();
+    let recent = slack_ts(end - Duration::hours(1));
+    let mut api = FakeSlackApi::default();
+    api.histories.insert(
+        channel.clone(),
+        vec![json!({"ts": recent, "text": "recent", "user": "U0EXAMPLE9"})],
+    );
+    let mut request = fetch_request(&root, end, vec![channel.clone()], Vec::new());
+    request.cursors.insert(
+        channel.clone(),
+        (end - Duration::hours(2)).to_rfc3339_opts(SecondsFormat::Secs, true),
+    );
+    let messages = fetch_messages(&request, &api)?;
+    std::fs::remove_dir_all(&root)?;
+
+    assert!(records(&messages)
+        .iter()
+        .any(|record| record.pointer.ends_with(&recent)));
+    assert_eq!(stream_stopped(&messages, &channel), Some(false));
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, end - Duration::hours(6))?
+            .map(|lag| lag.seconds),
+        Some(0)
     );
     Ok(())
 }

@@ -349,6 +349,49 @@ fn a_stream_the_budget_held_is_read_by_the_next_run_at_the_same_budget() -> Resu
     Ok(())
 }
 
+/// A stream the run's budget stopped ends `stopped`, so the fetch counts its lag on; the
+/// streams the run read to the window end do not, and neither does the held stream once a run
+/// reads it to its end.
+#[test]
+fn a_stream_the_budget_held_ends_stopped_and_one_read_to_its_end_does_not() -> Result<()> {
+    let first_repo = repo("example-org", "first");
+    let second_repo = repo("example-org", "second");
+    let held_repo = repo("example-org", "held");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(
+            1,
+            vec![first_repo.clone(), second_repo.clone(), held_repo.clone()],
+        )]),
+        ..FakeGithub::default()
+    };
+    for subject in [&first_repo, &second_repo, &held_repo] {
+        quiet(&fake, subject);
+    }
+    let cursors = [&first_repo, &second_repo, &held_repo]
+        .into_iter()
+        .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+        .collect();
+    let first_request = request(cursors)?;
+    let first = run(&fake, &first_request, &config(vec![1], 4, 2000))?;
+    let second = run(
+        &fake,
+        &next_request(&first_request, &first)?,
+        &config(vec![1], 4, 2000),
+    )?;
+
+    assert!(
+        first.warnings.iter().any(|warning| warning.message
+            == "github:example-org/held: the run's request budget ran out; its cursor is held for the next fetch"),
+        "{:?}",
+        first.warnings
+    );
+    assert!(stopped_of(&first, &stream_id(&held_repo))?);
+    assert!(!stopped_of(&first, &stream_id(&first_repo))?);
+    assert!(!stopped_of(&first, &stream_id(&second_repo))?);
+    assert!(!stopped_of(&second, &stream_id(&held_repo))?);
+    Ok(())
+}
+
 #[test]
 fn a_run_starts_at_the_repository_the_last_run_held() -> Result<()> {
     // Every repository changes between the runs, so the pre-pass saves no request: only
@@ -687,6 +730,8 @@ fn a_review_held_past_the_window_is_stored_by_the_next_run_whatever_graphql_says
         cursor_of(&first, &stream_id(&subject))?.as_deref(),
         Some(WINDOW_END)
     );
+    // A review held past the window end is no stop: the stream read to the window's end.
+    assert!(!stopped_of(&first, &stream_id(&subject))?);
 
     let second = run(
         &fake,

@@ -637,6 +637,47 @@ fn a_rest_stop_logs_unread_for_each_held_stream_only_under_the_rule() -> Result<
     Ok(())
 }
 
+/// A stream GitHub's throttle stopped, and each stream the run held after it, ends `stopped`:
+/// none of them read to the window end.
+#[test]
+fn a_throttled_run_ends_each_stream_it_held_stopped() -> Result<()> {
+    let first = repo("example-org", "first");
+    let second = repo("example-org", "second");
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![first.clone(), second.clone()])]),
+        ..FakeGithub::default()
+    };
+    for subject in [&first, &second] {
+        quiet(&fake, subject);
+    }
+    fake.page(
+        &issues_url(&api_base(), &first, SINCE),
+        Page {
+            kind: PageKind::Throttled(Throttled {
+                status: 403,
+                retry_after: Some(Duration::ZERO),
+                remaining: Some(4000),
+                resource: None,
+            }),
+            ..Page::default()
+        },
+    );
+    let request = request(BTreeMap::from([
+        (stream_id(&first), CURSOR.to_owned()),
+        (stream_id(&second), CURSOR.to_owned()),
+    ]))?;
+    let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
+
+    for subject in [&first, &second] {
+        assert_eq!(
+            cursor_of(&outcome, &stream_id(subject))?.as_deref(),
+            Some(CURSOR)
+        );
+        assert!(stopped_of(&outcome, &stream_id(subject))?);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_fact_query_stop_logs_throttled_for_each_held_stream() -> Result<()> {
     let unread = stopped_read(true, true)?;

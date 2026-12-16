@@ -3,6 +3,8 @@
 //! checks drive the real client against a fake GitHub so the request GitHub would receive is
 //! asserted, not assumed.
 
+#[path = "../support/echo_env.rs"]
+mod echo_env;
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -11,6 +13,7 @@ mod client_contract;
 mod cursors_and_commits;
 mod fetch_eligibility;
 mod fixtures;
+mod lag;
 mod no_loss;
 mod pagination;
 mod public_repositories;

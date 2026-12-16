@@ -454,6 +454,16 @@ pub(super) fn stream_cursor(messages: &[Message], channel: &str) -> Option<Strin
     })
 }
 
+/// Whether `channel`'s end says it stopped before it read to the window end.
+pub(super) fn stream_stopped(messages: &[Message], channel: &str) -> Option<bool> {
+    messages.iter().find_map(|message| match message {
+        Message::StreamEnd {
+            stream, stopped, ..
+        } if stream == channel => Some(*stopped),
+        _ => None,
+    })
+}
+
 pub(super) fn write_index(root: &Path, index: &ThreadIndex) -> Result<()> {
     let state = root.join("state");
     std::fs::create_dir_all(&state)?;
@@ -600,6 +610,7 @@ pub(super) fn assert_successful_window(messages: &[Message], stream: &str) -> Re
         status,
         cursor,
         error,
+        stopped,
         ..
     }] = ends.as_slice()
     else {
@@ -608,5 +619,7 @@ pub(super) fn assert_successful_window(messages: &[Message], stream: &str) -> Re
     assert_eq!(*status, StreamStatus::Ok, "{messages:?}");
     assert_eq!(cursor.as_deref(), Some("2026-10-25T18:00:00Z"));
     assert!(error.is_none(), "{messages:?}");
+    // The window was read to its end.
+    assert!(!stopped, "{messages:?}");
     Ok(())
 }

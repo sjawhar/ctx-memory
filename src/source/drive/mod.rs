@@ -38,7 +38,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::content_net::{ContentNet, NetLists};
-use super::{emit_stream, Message, Request, Source};
+use super::{Message, Request, Source};
 use api::GoogleDriveApi;
 use fetch::{emit_fetch_hello, emit_resolve_hello, fetch_with_api};
 

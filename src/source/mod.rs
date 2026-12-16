@@ -146,6 +146,12 @@ pub enum Message {
         cursor: Option<String>,
         #[serde(default)]
         error: Option<String>,
+        /// Whether a successful stream stopped before it read to the window end, as a stream
+        /// whose request budget ran out does. Absent means it read to its end, so a source
+        /// that never stops short leaves it out, and a stream that read to its end is written
+        /// without it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
 }
 
@@ -510,7 +516,8 @@ fn timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|timestamp| timestamp.with_timezone(&Utc))
 }
 
-/// Emits a fetch stream's warnings, then its records, then its terminal `StreamEnd`.
+/// Emits a fetch stream's warnings, then its records, then its terminal `StreamEnd`, for a
+/// stream that reads to the window end whenever it succeeds.
 ///
 /// On success the stream ends `Ok` at `cursor`; on failure it ends `Error` with the cause and
 /// no cursor, so a failing stream does not advance its position.
@@ -521,6 +528,21 @@ fn timestamp(value: &str) -> Option<DateTime<Utc>> {
 pub fn emit_stream(
     stream: &str,
     collected: Result<(Vec<String>, Vec<Record>, String)>,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    emit_stream_with_stop(stream, collected, false, sink)
+}
+
+/// Emits a fetch stream as [`emit_stream`] does, and marks its successful end `stopped` when
+/// the stream stopped before it read to the window end.
+///
+/// # Errors
+///
+/// Returns an error when the sink cannot accept a message.
+pub fn emit_stream_with_stop(
+    stream: &str,
+    collected: Result<(Vec<String>, Vec<Record>, String)>,
+    stopped: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     match collected {
@@ -539,6 +561,7 @@ pub fn emit_stream(
                 status: StreamStatus::Ok,
                 cursor: Some(cursor),
                 error: None,
+                stopped,
             })
         }
         Err(error) => sink(Message::StreamEnd {
@@ -546,6 +569,7 @@ pub fn emit_stream(
             status: StreamStatus::Error,
             cursor: None,
             error: Some(format!("{error:#}")),
+            stopped: false,
         }),
     }
 }
@@ -572,6 +596,9 @@ pub struct StreamResult {
     pub status: StreamStatus,
     pub cursor: Option<String>,
     pub error: Option<String>,
+    /// Whether the stream ended `Ok` but stopped before it read to the window end.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// The validated records, stream results, and warnings from one source execution.
@@ -647,7 +674,8 @@ impl<'a> Session<'a> {
                 status,
                 cursor,
                 error,
-            } => self.accept_stream_end(stream, status, cursor, error),
+                stopped,
+            } => self.accept_stream_end(stream, status, cursor, error, stopped),
         }
     }
 
@@ -744,6 +772,7 @@ impl<'a> Session<'a> {
                         status: StreamStatus::Error,
                         cursor: None,
                         error: Some("record emitted after stream_end".to_owned()),
+                        stopped: false,
                     },
                 );
                 bail!(
@@ -769,6 +798,7 @@ impl<'a> Session<'a> {
         status: StreamStatus,
         cursor: Option<String>,
         error: Option<String>,
+        stopped: bool,
     ) -> Result<Accepted> {
         if !matches!(self.request, Request::Fetch(_)) {
             bail!("resolve sources must not emit stream_end");
@@ -784,6 +814,7 @@ impl<'a> Session<'a> {
                     status: StreamStatus::Error,
                     cursor: None,
                     error: Some(error.clone()),
+                    stopped: false,
                 },
             );
             bail!("{error}");
@@ -801,6 +832,8 @@ impl<'a> Session<'a> {
                 status,
                 cursor,
                 error,
+                // A failed stream did not read to its end whatever it says.
+                stopped: stopped && status == StreamStatus::Ok,
             },
         );
         Ok(Accepted::StreamEnd)
@@ -818,6 +851,7 @@ impl<'a> Session<'a> {
                         status: StreamStatus::Error,
                         cursor: None,
                         error: Some(error.to_owned()),
+                        stopped: false,
                     },
                 );
             }
@@ -923,6 +957,7 @@ mod tests {
             status: StreamStatus::Error,
             cursor: Some("unexpected".to_owned()),
             error: Some("failed".to_owned()),
+            stopped: false,
         });
         let error = rejected.err().context("errored stream accepted a cursor")?;
         let outcome = session.finish(Err(error));
@@ -947,6 +982,7 @@ mod tests {
             status: StreamStatus::Ok,
             cursor: Some("cursor".to_owned()),
             error: None,
+            stopped: false,
         })?;
         let rejected = session.accept(Message::Record(Box::new(record()?)));
         let error = rejected
@@ -960,6 +996,44 @@ mod tests {
             .context("failed stream is recorded")?;
         assert_eq!(stream.status, StreamStatus::Error);
         assert_eq!(stream.cursor, None);
+        Ok(())
+    }
+
+    /// A `stream_end` with no `stopped` read to its end, as every source written before the
+    /// field did; one with `"stopped": true` stopped short. A stream that read to its end is
+    /// written without the field, so its wire form is the one protocol 1 always had.
+    #[test]
+    fn a_stream_end_read_to_its_end_unless_it_says_it_stopped() -> Result<()> {
+        let request = request()?;
+        let schemes = Schemes::new(["echo".to_owned()]);
+        for (line, stopped) in [
+            (
+                r#"{"type":"stream_end","stream":"C0EXAMPLE01","status":"ok","cursor":"c"}"#,
+                false,
+            ),
+            (
+                r#"{"type":"stream_end","stream":"C0EXAMPLE01","status":"ok","cursor":"c","stopped":true}"#,
+                true,
+            ),
+        ] {
+            let message: Message = serde_json::from_str(line)?;
+            let written = serde_json::to_value(&message)?;
+            assert_eq!(
+                written.get("stopped"),
+                stopped.then_some(&serde_json::Value::Bool(true)),
+                "{written}"
+            );
+            let mut session = Session::new(&request, &schemes);
+            session.accept(hello())?;
+            session.accept(message)?;
+            let outcome = session.finish(Ok(()));
+            let stream = outcome
+                .streams
+                .get("C0EXAMPLE01")
+                .context("the stream ended")?;
+            assert_eq!(stream.status, StreamStatus::Ok);
+            assert_eq!(stream.stopped, stopped, "{line}");
+        }
         Ok(())
     }
 

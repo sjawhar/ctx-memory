@@ -109,6 +109,7 @@ pub(super) fn stream_ends(
                 status,
                 cursor,
                 error,
+                ..
             } => Some((stream.clone(), *status, cursor.clone(), error.clone())),
             _ => None,
         })

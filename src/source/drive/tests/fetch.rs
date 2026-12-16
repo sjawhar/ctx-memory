@@ -109,6 +109,8 @@ fn drive_holds_the_meet_cursor_when_the_folder_is_missing() -> Result<()> {
         stream_cursor(&messages, STREAM_MEET),
         Some("2026-10-24T09:00:00Z".to_owned())
     );
+    // Nothing of the window was read: the stream did not read to its end.
+    assert_eq!(stream_stopped(&messages, STREAM_MEET), Some(true));
     let warnings = warnings(&messages);
     let warning = warnings.first().context("the missing folder warns")?;
     assert!(warning.contains("Google Meet"), "{warning}");
@@ -230,6 +232,16 @@ fn drive_without_a_cursor_takes_a_start_page_token_before_listing() -> Result<()
         stream_cursor(&messages, STREAM_CHANGES),
         Some("token-1@2026-10-25T18:00:00Z".to_owned())
     );
+    // The listing reached the window end.
+    assert_eq!(stream_stopped(&messages, STREAM_CHANGES), Some(false));
+    // Control: a stream that read to the window end is 0 s behind.
+    let six_hours_before =
+        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
+            .map(|lag| lag.seconds),
+        Some(0)
+    );
     Ok(())
 }
 
@@ -256,6 +268,9 @@ fn drive_holds_the_cursor_for_a_file_newer_than_the_window() -> Result<()> {
         stream_cursor(&messages, STREAM_CHANGES),
         Some("token-1".to_owned())
     );
+    // A file after the window end belongs to the next window; the stream read to this one's
+    // end.
+    assert_eq!(stream_stopped(&messages, STREAM_CHANGES), Some(false));
     Ok(())
 }
 
@@ -530,6 +545,15 @@ fn a_long_changes_feed_is_read_a_bounded_number_of_files_at_a_time() -> Result<(
         stream_cursor(&messages, STREAM_CHANGES),
         Some(format!("page-{}", MAX_CHANGED_FILES / 100))
     );
+    assert_eq!(stream_stopped(&messages, STREAM_CHANGES), Some(true));
+    // So the fetch counts its lag on from the last window it read to its end.
+    let six_hours_before =
+        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
+            .map(|lag| lag.seconds),
+        Some(21_600)
+    );
     assert!(!api
         .calls
         .borrow()
@@ -602,6 +626,7 @@ fn a_first_fetch_with_a_long_backfill_lists_one_slice_at_a_time() -> Result<()> 
         stream_cursor(&messages, STREAM_CHANGES),
         Some("2026-10-02T18:00:00Z#token-1".to_owned())
     );
+    assert_eq!(stream_stopped(&messages, STREAM_CHANGES), Some(true));
     let calls = api.calls.borrow();
     assert_eq!(
         calls.first().map(String::as_str),
@@ -783,6 +808,7 @@ fn a_long_gap_in_the_meet_folder_is_read_one_slice_at_a_time() -> Result<()> {
         stream_cursor(&messages, STREAM_MEET),
         Some("2026-10-12T18:00:00Z".to_owned())
     );
+    assert_eq!(stream_stopped(&messages, STREAM_MEET), Some(true));
     assert!(
             api.calls.borrow().iter().any(|call| call.ends_with(
                 "modifiedTime > '2026-10-05T18:00:00Z' and modifiedTime <= '2026-10-12T18:00:00Z' and trashed = false"

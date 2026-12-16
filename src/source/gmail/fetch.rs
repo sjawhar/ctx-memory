@@ -266,6 +266,9 @@ struct Collected {
     cursor: String,
     /// Messages dated later than any clock has reached, which this window stores at its end.
     skewed: BTreeSet<String>,
+    /// Whether the read stopped before the window end: a history walk that reached
+    /// `MAX_HISTORY_MESSAGES`, or a listing whose slice ends before the window does.
+    stopped: bool,
 }
 
 pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
@@ -291,7 +294,7 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
                 Ok(record)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((records, collected.cursor))
+        Ok((records, collected.cursor, collected.stopped))
     });
     for warning in warnings {
         sink(Message::Warning {
@@ -300,7 +303,7 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
         })?;
     }
     match result {
-        Ok((records, cursor)) => {
+        Ok((records, cursor, stopped)) => {
             for record in records {
                 sink(Message::Record(Box::new(record)))?;
             }
@@ -309,6 +312,7 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
                 status: StreamStatus::Ok,
                 cursor: Some(cursor),
                 error: None,
+                stopped,
             })
         }
         Err(error) => sink(Message::StreamEnd {
@@ -316,6 +320,7 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
             status: StreamStatus::Error,
             cursor: None,
             error: Some(format!("{error:#}")),
+            stopped: false,
         }),
     }
 }
@@ -436,6 +441,7 @@ fn collect_from_history<C: GmailApi + ?Sized>(
                 messages,
                 cursor: start.resume_at(last_complete),
                 skewed,
+                stopped: true,
             });
         }
         let mut batch = Vec::new();
@@ -468,6 +474,7 @@ fn collect_from_history<C: GmailApi + ?Sized>(
                 messages,
                 cursor: start.resume_at(last_complete),
                 skewed,
+                stopped: false,
             });
         }
         messages.extend(batch);
@@ -484,6 +491,7 @@ fn collect_from_history<C: GmailApi + ?Sized>(
         messages,
         cursor: token_cursor(history.latest.as_deref().unwrap_or(start.id), window_end),
         skewed,
+        stopped: false,
     })
 }
 
@@ -572,6 +580,7 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
             messages: listed.messages,
             cursor: slice_cursor(Some(began), end, &next),
             skewed: listed.skewed,
+            stopped: true,
         });
     }
     let listed = fetch_messages(
@@ -595,6 +604,7 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
         messages: listed.messages,
         cursor,
         skewed: listed.skewed,
+        stopped: false,
     })
 }
 

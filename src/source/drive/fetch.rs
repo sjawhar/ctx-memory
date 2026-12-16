@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::record::Record;
 use crate::source::{
-    slice_cursor, slice_end, token_cursor, window_start, FetchRequest, Message, Op, ResolveRequest,
-    SliceCursor, TokenCursor, MAX_SLICE_DAYS, PROTOCOL_VERSION,
+    emit_stream_with_stop, slice_cursor, slice_end, token_cursor, window_start, FetchRequest,
+    Message, Op, ResolveRequest, SliceCursor, TokenCursor, MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, Hit};
@@ -86,6 +86,10 @@ struct Collected {
     withheld_revisions: BTreeSet<(String, String)>,
     warnings: Vec<String>,
     cursor: String,
+    /// Whether the read stopped before the window end: the changes feed at
+    /// `MAX_CHANGED_FILES`, a listing whose slice ends before the window does, or a Meet stream
+    /// that found no folder to read.
+    stopped: bool,
     /// The addresses holding a permission on each shared drive this stream asked about, or
     /// `None` when Drive refused to list them: each drive is asked once a stream.
     drive_members: BTreeMap<String, Option<Vec<String>>>,
@@ -311,27 +315,30 @@ pub(super) fn fetch_with_api<C: DriveApi + ?Sized>(
             .filter_map(|collected| collected.as_mut().ok()),
     );
     if let Some(collected) = user {
-        super::emit_stream(
-            STREAM_CHANGES,
-            collected.map(|c| (c.warnings, c.records, c.cursor)),
-            sink,
-        )?;
+        emit(STREAM_CHANGES, collected, sink)?;
     }
     if let Some(collected) = meet {
-        super::emit_stream(
-            STREAM_MEET,
-            collected.map(|c| (c.warnings, c.records, c.cursor)),
-            sink,
-        )?;
+        emit(STREAM_MEET, collected, sink)?;
     }
     for (feed, collected) in shared {
-        super::emit_stream(
-            &feed.stream,
-            collected.map(|c| (c.warnings, c.records, c.cursor)),
-            sink,
-        )?;
+        emit(&feed.stream, collected, sink)?;
     }
     Ok(())
+}
+
+/// Emits one stream, marked `stopped` when its read stopped before the window end.
+fn emit(
+    stream: &str,
+    collected: Result<Collected>,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    let stopped = collected.as_ref().is_ok_and(|read| read.stopped);
+    emit_stream_with_stop(
+        stream,
+        collected.map(|read| (read.warnings, read.records, read.cursor)),
+        stopped,
+        sink,
+    )
 }
 
 fn keep_in_window_then_newest_revisions<'a>(collections: impl Iterator<Item = &'a mut Collected>) {
@@ -518,6 +525,7 @@ fn follow_changes<C: DriveApi + ?Sized>(
                 "more than {MAX_CHANGED_FILES} Drive files changed since the last fetch; the next fetch reads on from where this one stopped"
             ));
             collected.cursor = resume_at(&page_token);
+            collected.stopped = true;
             return Ok(Some(collected));
         }
     }
@@ -560,6 +568,7 @@ fn list_changes<C: DriveApi + ?Sized>(
             end.to_rfc3339_opts(SecondsFormat::Secs, true)
         ));
         collected.cursor = slice_cursor(None, end, &token);
+        collected.stopped = true;
         api.files(feed.corpus, &window_query(start, end))?
     } else {
         collected.cursor = token_cursor(&token, request.window_end);
@@ -625,6 +634,7 @@ fn collect_meet<C: DriveApi + ?Sized>(
             .get(STREAM_MEET)
             .cloned()
             .unwrap_or_else(|| start.to_rfc3339_opts(SecondsFormat::Secs, true));
+        collected.stopped = true;
         collected.warnings.push(format!(
             "no Drive folder named {:?}; no Meet transcripts or notes were fetched, and the cursor is held for the next fetch",
             config.meet_folder
@@ -651,6 +661,7 @@ fn collect_meet<C: DriveApi + ?Sized>(
         }
     }
     if end < request.window_end {
+        collected.stopped = true;
         collected.warnings.push(format!(
             "the Meet folder is stored through {}, more than {MAX_SLICE_DAYS} days before the window end; this fetch lists it through {} and the next lists on from there",
             start.to_rfc3339_opts(SecondsFormat::Secs, true),

@@ -623,12 +623,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         let mut reader = Reader::new(api, *installation, governor);
         if let Some(reason) = reader.stop_reason() {
             state.unsettle(&stream);
-            super::emit_stream(
-                &stream,
-                held_after_limit(repo, request, rule.is_some(), reason, None)
-                    .map(|collected| reported(collected, out.log)),
-                out.sink,
-            )?;
+            let held = held_after_limit(repo, request, rule.is_some(), reason, None);
+            emit_repository(&stream, held, false, out)?;
             continue;
         }
         let watched = watched_items(&mut facts, &stream);
@@ -645,7 +641,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             } else {
                 state.settle(&stream, &collected.cursor);
             }
-            super::emit_stream(&stream, Ok(reported(collected, out.log)), out.sink)?;
+            emit_repository(&stream, Ok(collected), false, out)?;
             continue;
         }
         let fresh = if reading == Some(*installation) {
@@ -669,11 +665,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             matches!(facts, Facts::Held),
             &mut first_stopped,
         );
-        super::emit_stream(
-            &stream,
-            collected.map(|collected| reported(collected, out.log)),
-            out.sink,
-        )?;
+        emit_repository(&stream, collected, matches!(facts, Facts::Held), out)?;
     }
     state.first = first_stopped.or(unplanned);
     finish_source_run(
@@ -748,6 +740,25 @@ fn mark_stream_state(
         }
         Err(_) => state.unsettle(stream),
     }
+}
+
+/// Emits a repository's stream. It stopped before it read to the window end when its reads
+/// stopped ([`Collected::stop`]: the run's budget, GitHub's rate limit or throttle), or when it
+/// holds its cursor because its item facts cannot be read (`facts_held`). An item held past the
+/// window end is no stop: the stream read to the window's end.
+fn emit_repository(
+    stream: &str,
+    collected: Result<Collected>,
+    facts_held: bool,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    let stopped = facts_held || collected.as_ref().is_ok_and(|read| read.stop.is_some());
+    super::emit_stream_with_stop(
+        stream,
+        collected.map(|collected| reported(collected, out.log)),
+        stopped,
+        out.sink,
+    )
 }
 
 /// What a stream's reads return to the source, each pending review request they found and
