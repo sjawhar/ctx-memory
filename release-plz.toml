@@ -1,0 +1,20 @@
+# release-plz (https://release-plz.dev) keeps one release pull request open on main and tags the
+# release when that pull request merges; .github/workflows/release-plz.yml runs it, and
+# README.md, "Releases", says how a release is cut.
+[workspace]
+# The crate is on no registry: release-plz reads the version released last from the v* tags,
+# never from crates.io, and publishes nothing. git_only = true implies that; publish = false
+# says it too, so no later change to git_only can turn a cargo publish on.
+git_only = true
+publish = false
+# A release is tagged only when its release pull request merges, never on any other push to main.
+release_always = false
+# The tag release.yml builds from, as every release before release-plz was named.
+git_tag_name = "v{{ version }}"
+# release.yml makes the GitHub release, with its archives, checksums and attestations, and its
+# notes are GitHub's generated notes, as before; release-plz writes no release and no changelog.
+git_release_enable = false
+changelog_update = false
+# The library is the binary's own code, not an API anyone builds against, so cargo-semver-checks
+# has nothing to tell a release.
+semver_check = false

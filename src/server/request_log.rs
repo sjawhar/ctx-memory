@@ -33,7 +33,7 @@ use serde::Serialize;
 
 use super::identity::Caller;
 use crate::protocol::{
-    DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
+    DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE,
 };
 use crate::redact::one_line;
 use crate::session_id;
@@ -73,6 +73,9 @@ struct Facts {
     /// The write was deferred, by a rollout's handover or a remote that kept failing its push:
     /// `503` with `Retry-After`, nothing wrong with this server.
     deferred: bool,
+    /// The answer is `/v1/ready`'s `503` while this copy still builds its index: a copy starting
+    /// as it should, nothing wrong with this server.
+    starting: bool,
     /// When the request reached the server, before anything identified its caller: `None`
     /// only for a note no request carries.
     arrived: Option<Instant>,
@@ -82,6 +85,12 @@ struct Facts {
 /// warning: `503` with `Retry-After`, nothing wrong with this server.
 #[derive(Clone, Copy, Debug)]
 pub struct Deferred;
+
+/// Put on `/v1/ready`'s `503` while this copy still builds its index, so its line files it as a
+/// warning: a copy starting as it should, nothing wrong with this server. A startup probe asks
+/// it at every start, and an alert on server errors would otherwise fire at each one.
+#[derive(Clone, Copy, Debug)]
+pub struct Starting;
 
 impl Note {
     /// The caller, once identified.
@@ -139,6 +148,11 @@ impl Note {
     /// The write was deferred rather than failed.
     fn deferred(&self) {
         self.facts().deferred = true;
+    }
+
+    /// The answer is a copy still starting.
+    fn starting(&self) {
+        self.facts().starting = true;
     }
 
     /// When the request reached the server, before its caller was identified: a write's
@@ -206,6 +220,9 @@ pub async fn log(State(door): State<Door>, mut request: Request, next: Next) -> 
     if response.extensions().get::<Deferred>().is_some() {
         pending.note.deferred();
     }
+    if response.extensions().get::<Starting>().is_some() {
+        pending.note.starting();
+    }
     pending.log(Some((response.status(), bytes)));
     response
 }
@@ -245,6 +262,7 @@ fn route_command(path: &str) -> Option<&'static str> {
     match path {
         "/healthz" => Some("healthz"),
         PROTOCOL_ROUTE => Some("protocol"),
+        READY_ROUTE => Some("ready"),
         PUT_ROUTE | PUT_BATCH_ROUTE => Some("record put"),
         DELETE_ROUTE => Some("record rm"),
         MARKER_ROUTE => Some("marker advance"),
@@ -264,7 +282,7 @@ fn line<'facts>(
     Line {
         time: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         severity: match status {
-            Some(_) if facts.deferred => "WARNING",
+            Some(_) if facts.deferred || facts.starting => "WARNING",
             Some(status) => severity(status),
             None => "WARNING",
         },
@@ -669,6 +687,43 @@ mod tests {
             line.get("severity"),
             Some(&serde_json::json!("WARNING")),
             "a handover is no server error"
+        );
+    }
+
+    /// `/v1/ready` is logged as `ready`, and its `503` while the copy still builds its index is a
+    /// warning with the status's class, not a server error: a startup probe asks it at every
+    /// start. The same `503` without the mark is filed as any other server error.
+    #[test]
+    fn a_ready_probe_of_a_starting_copy_is_a_warning() {
+        assert_eq!(route_command(READY_ROUTE), Some("ready"));
+        let starting = Note::default();
+        starting.starting();
+        let unavailable = Some((StatusCode::SERVICE_UNAVAILABLE, None));
+        let marked = printed(&line(
+            Door::IdentityToken,
+            &facts(&starting),
+            Some("ready"),
+            unavailable,
+            0,
+        ));
+        let unmarked = printed(&line(
+            Door::IdentityToken,
+            &facts(&Note::default()),
+            Some("ready"),
+            unavailable,
+            0,
+        ));
+        for (field, value) in [
+            ("command", serde_json::json!("ready")),
+            ("result", serde_json::json!("unavailable")),
+            ("severity", serde_json::json!("WARNING")),
+        ] {
+            assert_eq!(marked.get(field), Some(&value), "{marked}");
+        }
+        assert_eq!(
+            unmarked.get("severity"),
+            Some(&serde_json::json!("ERROR")),
+            "{unmarked}"
         );
     }
 }

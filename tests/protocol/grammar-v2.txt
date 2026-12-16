@@ -1,0 +1,434 @@
+# The grammar /v1/command takes. README.md, "Protocol versions", says how to change it.
+word cite: runs
+word delta: runs
+word dossier: runs
+word eligible: runs
+word marker: runs
+word open: runs
+word pending: runs
+word record: runs
+word resolve: runs
+word rules: runs
+word search: runs
+word sweep: runs
+word thread: runs
+word <any other>: refused
+word <none>: refused
+global --content-net: flag
+global --json: flag
+global --memory: one value, <MEMORY>, num_args 1
+command cite
+command cite verify
+  arg <FILES>: positional 1, values, repeatable, <FILES>, num_args 1..
+  arg --live: flag
+command delta
+  arg --threads: flag
+  arg --window: one value, <WINDOW>, num_args 1
+  arg --write: flag
+command dossier
+  arg <ENTITY>: positional 1, one value, <ENTITY>, num_args 1, required
+command eligible
+  arg --check: flag
+  arg --expect-kept: one value, <FILE>, num_args 1
+  arg --expect-ready: one value, <FILE>, num_args 1
+  arg --from: one value, <FROM>, num_args 1
+  arg --only: one value, <ONLY>, num_args 1, one of dropped|kept|unknown
+  arg --requests: one value, <FILE>, num_args 1
+  arg --rows: one value, <FILE>, num_args 1
+  arg --until: one value, <UNTIL>, num_args 1
+  arg --window: one value, <WINDOW>, num_args 1
+command marker
+command marker advance
+  arg <WINDOW>: positional 1, one value, <WINDOW>, num_args 1, required
+command marker page
+  arg <WINDOW>: positional 1, one value, <WINDOW>, num_args 1, required
+  arg <ENDS_AT>: positional 2, one value, <ENDS_AT>, num_args 1, required
+command marker show
+command open
+  arg --linked: values, repeatable, <FIELD=VALUE[,VALUE…]>, num_args 1
+  arg --overdue: flag
+  arg --owner: values, repeatable, <NAME>, num_args 1, split at ','
+  arg --threads: flag
+  arg --waiting-on: values, repeatable, <NAME>, num_args 1, split at ','
+command pending
+  arg --limit: one value, <LIMIT>, num_args 1
+  arg --threads: flag
+command record
+command record put
+  arg <PATH>: positional 1, one value, <PATH>, num_args 1
+  arg <SOURCE>: positional 2, one value, <SOURCE>, num_args 1, default -
+  arg --batch: one value, <SOURCE>, num_args 1
+  arg --expect-sha256: one value, <HEX|absent>, num_args 1
+command record rm
+  arg <PATH>: positional 1, one value, <PATH>, num_args 1, required
+command record show
+  arg <PATH>: positional 1, one value, <PATH>, num_args 1, required
+command resolve
+  arg <POINTERS>: positional 1, values, repeatable, <POINTERS>, num_args 1..
+  arg --newest: one value, <N>, num_args 1
+  arg --thread: flag
+command rules
+command search
+  arg <QUERY>: positional 1, one value, <QUERY>, num_args 1, required
+  arg --limit: one value, <LIMIT>, num_args 1, default 8
+  arg --verbatim: flag
+command sweep
+command thread
+  arg <POINTERS>: positional 1, values, repeatable, <POINTERS>, num_args 1..
+  arg --record: values, repeatable, <PATH>, num_args 1
+probe cite verify: cite verify -> runs
+probe cite verify <FILES>: cite verify x -> runs
+probe cite verify --content-net: cite verify --content-net -> runs
+probe cite verify --json: cite verify --json -> runs
+probe cite verify --live: cite verify --live -> runs
+probe cite verify --memory: cite verify --memory x -> refused, parsed as forward
+pair cite verify <FILES> --content-net: cite verify --content-net x -> runs
+pair cite verify <FILES> --json: cite verify --json x -> runs
+pair cite verify <FILES> --live: cite verify --live x -> runs
+pair cite verify <FILES> --memory: cite verify --memory x x -> refused, parsed as forward
+pair cite verify --content-net --json: cite verify --content-net --json -> runs
+pair cite verify --content-net --live: cite verify --content-net --live -> runs
+pair cite verify --content-net --memory: cite verify --content-net --memory x -> refused, parsed as forward
+pair cite verify --json --live: cite verify --json --live -> runs
+pair cite verify --json --memory: cite verify --json --memory x -> refused, parsed as forward
+pair cite verify --live --memory: cite verify --live --memory x -> refused, parsed as forward
+values cite verify --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values cite verify <FILES>: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe delta: delta -> runs
+probe delta --content-net: delta --content-net -> runs
+probe delta --json: delta --json -> runs
+probe delta --memory: delta --memory x -> refused, parsed as forward
+probe delta --threads: delta --threads -> runs
+probe delta --window: delta --window x -> runs
+probe delta --write: delta --write -> refused, parsed as local
+pair delta --content-net --json: delta --content-net --json -> runs
+pair delta --content-net --memory: delta --content-net --memory x -> refused, parsed as forward
+pair delta --content-net --threads: delta --content-net --threads -> runs
+pair delta --content-net --window: delta --content-net --window x -> runs
+pair delta --content-net --write: delta --content-net --write -> refused, parsed as local
+pair delta --json --memory: delta --json --memory x -> refused, parsed as forward
+pair delta --json --threads: delta --json --threads -> runs
+pair delta --json --window: delta --json --window x -> runs
+pair delta --json --write: delta --json --write -> refused, parsed as local
+pair delta --memory --threads: delta --memory x --threads -> refused, parsed as forward
+pair delta --memory --window: delta --memory x --window x -> refused, parsed as forward
+pair delta --memory --write: delta --memory x --write -> refused, parsed as local
+pair delta --threads --window: delta --threads --window x -> runs
+pair delta --threads --write: no argv parses
+pair delta --window --write: delta --window x --write -> refused, parsed as local
+values delta --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values delta --window: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe dossier: dossier x -> runs
+probe dossier --content-net: dossier --content-net x -> runs
+probe dossier --json: dossier --json x -> runs
+probe dossier --memory: dossier --memory x x -> refused, parsed as forward
+pair dossier --content-net --json: dossier --content-net --json x -> runs
+pair dossier --content-net --memory: dossier --content-net --memory x x -> refused, parsed as forward
+pair dossier --json --memory: dossier --json --memory x x -> refused, parsed as forward
+values dossier --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values dossier <ENTITY>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe eligible: eligible --from x -> runs
+probe eligible --check: eligible --check --from x -> refused, parsed as local
+probe eligible --content-net: eligible --content-net --from x -> runs
+probe eligible --expect-kept: eligible --expect-kept x --check --from x -> refused, parsed as local
+probe eligible --expect-ready: eligible --expect-ready x --check --from x -> refused, parsed as local
+probe eligible --from: eligible --from x -> runs
+probe eligible --json: eligible --json --from x -> runs
+probe eligible --memory: eligible --memory x --from x -> refused, parsed as forward
+probe eligible --only: eligible --only dropped --from dropped -> runs
+probe eligible --requests: eligible --requests x --check --from x -> refused, parsed as local
+probe eligible --rows: eligible --rows x --check --from x -> refused, parsed as local
+probe eligible --until: eligible --until x --from x -> runs
+probe eligible --window: eligible --window x -> runs
+pair eligible --check --content-net: eligible --check --content-net --from x -> refused, parsed as local
+pair eligible --check --expect-kept: eligible --check --expect-kept x --from x -> refused, parsed as local
+pair eligible --check --expect-ready: eligible --check --expect-ready x --from x -> refused, parsed as local
+pair eligible --check --from: eligible --check --from x -> refused, parsed as local
+pair eligible --check --json: eligible --check --json --from x -> refused, parsed as local
+pair eligible --check --memory: eligible --check --memory x --from x -> refused, parsed as local
+pair eligible --check --only: eligible --check --only dropped --from dropped -> refused, parsed as local
+pair eligible --check --requests: eligible --check --requests x --from x -> refused, parsed as local
+pair eligible --check --rows: eligible --check --rows x --from x -> refused, parsed as local
+pair eligible --check --until: eligible --check --until x --from x -> refused, parsed as local
+pair eligible --check --window: eligible --check --window x -> refused, parsed as local
+pair eligible --content-net --expect-kept: eligible --content-net --expect-kept x --check --from x -> refused, parsed as local
+pair eligible --content-net --expect-ready: eligible --content-net --expect-ready x --check --from x -> refused, parsed as local
+pair eligible --content-net --from: eligible --content-net --from x -> runs
+pair eligible --content-net --json: eligible --content-net --json --from x -> runs
+pair eligible --content-net --memory: eligible --content-net --memory x --from x -> refused, parsed as forward
+pair eligible --content-net --only: eligible --content-net --only dropped --from dropped -> runs
+pair eligible --content-net --requests: eligible --content-net --requests x --check --from x -> refused, parsed as local
+pair eligible --content-net --rows: eligible --content-net --rows x --check --from x -> refused, parsed as local
+pair eligible --content-net --until: eligible --content-net --until x --from x -> runs
+pair eligible --content-net --window: eligible --content-net --window x -> runs
+pair eligible --expect-kept --expect-ready: eligible --expect-kept x --expect-ready x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --from: eligible --expect-kept x --from x --check -> refused, parsed as local
+pair eligible --expect-kept --json: eligible --expect-kept x --json --check --from x -> refused, parsed as local
+pair eligible --expect-kept --memory: eligible --expect-kept x --memory x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --only: eligible --expect-kept dropped --only dropped --check --from dropped -> refused, parsed as local
+pair eligible --expect-kept --requests: eligible --expect-kept x --requests x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --rows: eligible --expect-kept x --rows x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --until: eligible --expect-kept x --until x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --window: eligible --expect-kept x --window x --check -> refused, parsed as local
+pair eligible --expect-ready --from: eligible --expect-ready x --from x --check -> refused, parsed as local
+pair eligible --expect-ready --json: eligible --expect-ready x --json --check --from x -> refused, parsed as local
+pair eligible --expect-ready --memory: eligible --expect-ready x --memory x --check --from x -> refused, parsed as local
+pair eligible --expect-ready --only: eligible --expect-ready dropped --only dropped --check --from dropped -> refused, parsed as local
+pair eligible --expect-ready --requests: eligible --expect-ready x --requests x --check --from x -> refused, parsed as local
+pair eligible --expect-ready --rows: eligible --expect-ready x --rows x --check --from x -> refused, parsed as local
+pair eligible --expect-ready --until: eligible --expect-ready x --until x --check --from x -> refused, parsed as local
+pair eligible --expect-ready --window: eligible --expect-ready x --window x --check -> refused, parsed as local
+pair eligible --from --json: eligible --from x --json -> runs
+pair eligible --from --memory: eligible --from x --memory x -> refused, parsed as forward
+pair eligible --from --only: eligible --from dropped --only dropped -> runs
+pair eligible --from --requests: eligible --from x --requests x --check -> refused, parsed as local
+pair eligible --from --rows: eligible --from x --rows x --check -> refused, parsed as local
+pair eligible --from --until: eligible --from x --until x -> runs
+pair eligible --from --window: no argv parses
+pair eligible --json --memory: eligible --json --memory x --from x -> refused, parsed as forward
+pair eligible --json --only: eligible --json --only dropped --from dropped -> runs
+pair eligible --json --requests: eligible --json --requests x --check --from x -> refused, parsed as local
+pair eligible --json --rows: eligible --json --rows x --check --from x -> refused, parsed as local
+pair eligible --json --until: eligible --json --until x --from x -> runs
+pair eligible --json --window: eligible --json --window x -> runs
+pair eligible --memory --only: eligible --memory dropped --only dropped --from dropped -> refused, parsed as forward
+pair eligible --memory --requests: eligible --memory x --requests x --check --from x -> refused, parsed as local
+pair eligible --memory --rows: eligible --memory x --rows x --check --from x -> refused, parsed as local
+pair eligible --memory --until: eligible --memory x --until x --from x -> refused, parsed as forward
+pair eligible --memory --window: eligible --memory x --window x -> refused, parsed as forward
+pair eligible --only --requests: eligible --only dropped --requests dropped --check --from dropped -> refused, parsed as local
+pair eligible --only --rows: eligible --only dropped --rows dropped --check --from dropped -> refused, parsed as local
+pair eligible --only --until: eligible --only dropped --until dropped --from dropped -> runs
+pair eligible --only --window: eligible --only dropped --window dropped -> runs
+pair eligible --requests --rows: eligible --requests x --rows x --check --from x -> refused, parsed as local
+pair eligible --requests --until: eligible --requests x --until x --check --from x -> refused, parsed as local
+pair eligible --requests --window: eligible --requests x --window x --check -> refused, parsed as local
+pair eligible --rows --until: eligible --rows x --until x --check --from x -> refused, parsed as local
+pair eligible --rows --window: eligible --rows x --window x --check -> refused, parsed as local
+pair eligible --until --window: no argv parses
+values eligible --expect-kept: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --expect-ready: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --from: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --only: "dropped" "kept" "unknown"
+values eligible --requests: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --rows: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --until: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --window: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe marker advance: marker advance x -> refused, parsed as marker-advance
+probe marker advance --content-net: marker advance --content-net x -> refused, parsed as marker-advance
+probe marker advance --json: marker advance --json x -> refused, parsed as marker-advance
+probe marker advance --memory: marker advance --memory x x -> refused, parsed as marker-advance
+pair marker advance --content-net --json: marker advance --content-net --json x -> refused, parsed as marker-advance
+pair marker advance --content-net --memory: marker advance --content-net --memory x x -> refused, parsed as marker-advance
+pair marker advance --json --memory: marker advance --json --memory x x -> refused, parsed as marker-advance
+values marker advance --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker advance <WINDOW>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe marker page: marker page x x -> refused, parsed as marker-page
+probe marker page --content-net: marker page --content-net x x -> refused, parsed as marker-page
+probe marker page --json: marker page --json x x -> refused, parsed as marker-page
+probe marker page --memory: marker page --memory x x x -> refused, parsed as marker-page
+pair marker page --content-net --json: marker page --content-net --json x x -> refused, parsed as marker-page
+pair marker page --content-net --memory: marker page --content-net --memory x x x -> refused, parsed as marker-page
+pair marker page --json --memory: marker page --json --memory x x x -> refused, parsed as marker-page
+values marker page --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker page <ENDS_AT>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker page <WINDOW>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe marker show: marker show -> runs
+probe marker show --content-net: marker show --content-net -> runs
+probe marker show --json: marker show --json -> runs
+probe marker show --memory: marker show --memory x -> refused, parsed as forward
+pair marker show --content-net --json: marker show --content-net --json -> runs
+pair marker show --content-net --memory: marker show --content-net --memory x -> refused, parsed as forward
+pair marker show --json --memory: marker show --json --memory x -> refused, parsed as forward
+values marker show --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe open: open -> runs
+probe open --content-net: open --content-net -> runs
+probe open --json: open --json -> runs
+probe open --linked: open --linked x=y -> runs
+probe open --memory: open --memory x -> refused, parsed as forward
+probe open --overdue: open --overdue -> runs
+probe open --owner: open --owner x -> runs
+probe open --threads: open --threads -> runs
+probe open --waiting-on: open --waiting-on x -> runs
+pair open --content-net --json: open --content-net --json -> runs
+pair open --content-net --linked: open --content-net --linked x=y -> runs
+pair open --content-net --memory: open --content-net --memory x -> refused, parsed as forward
+pair open --content-net --overdue: open --content-net --overdue -> runs
+pair open --content-net --owner: open --content-net --owner x -> runs
+pair open --content-net --threads: open --content-net --threads -> runs
+pair open --content-net --waiting-on: open --content-net --waiting-on x -> runs
+pair open --json --linked: open --json --linked x=y -> runs
+pair open --json --memory: open --json --memory x -> refused, parsed as forward
+pair open --json --overdue: open --json --overdue -> runs
+pair open --json --owner: open --json --owner x -> runs
+pair open --json --threads: open --json --threads -> runs
+pair open --json --waiting-on: open --json --waiting-on x -> runs
+pair open --linked --memory: open --linked x=y --memory x=y -> refused, parsed as forward
+pair open --linked --overdue: open --linked x=y --overdue -> runs
+pair open --linked --owner: open --linked x=y --owner x=y -> runs
+pair open --linked --threads: open --linked x=y --threads -> runs
+pair open --linked --waiting-on: open --linked x=y --waiting-on x=y -> runs
+pair open --memory --overdue: open --memory x --overdue -> refused, parsed as forward
+pair open --memory --owner: open --memory x --owner x -> refused, parsed as forward
+pair open --memory --threads: open --memory x --threads -> refused, parsed as forward
+pair open --memory --waiting-on: open --memory x --waiting-on x -> refused, parsed as forward
+pair open --overdue --owner: open --overdue --owner x -> runs
+pair open --overdue --threads: open --overdue --threads -> runs
+pair open --overdue --waiting-on: open --overdue --waiting-on x -> runs
+pair open --owner --threads: open --owner x --threads -> runs
+pair open --owner --waiting-on: open --owner x --waiting-on x -> runs
+pair open --threads --waiting-on: open --threads --waiting-on x -> runs
+values open --linked: "x=y"
+values open --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values open --owner: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values open --waiting-on: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe pending: pending -> runs
+probe pending --content-net: pending --content-net -> runs
+probe pending --json: pending --json -> runs
+probe pending --limit: pending --limit 1 -> runs
+probe pending --memory: pending --memory x -> refused, parsed as forward
+probe pending --threads: pending --threads -> runs
+pair pending --content-net --json: pending --content-net --json -> runs
+pair pending --content-net --limit: pending --content-net --limit 1 -> runs
+pair pending --content-net --memory: pending --content-net --memory x -> refused, parsed as forward
+pair pending --content-net --threads: pending --content-net --threads -> runs
+pair pending --json --limit: pending --json --limit 1 -> runs
+pair pending --json --memory: pending --json --memory x -> refused, parsed as forward
+pair pending --json --threads: pending --json --threads -> runs
+pair pending --limit --memory: pending --limit 1 --memory 1 -> refused, parsed as forward
+pair pending --limit --threads: pending --limit 1 --threads -> runs
+pair pending --memory --threads: pending --memory x --threads -> refused, parsed as forward
+values pending --limit: "0" "1" "1000000"
+values pending --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe record put: record put x -> refused, parsed as put
+probe record put <PATH>: record put x -> refused, parsed as put
+probe record put <SOURCE>: record put x x -> refused, parsed as put
+probe record put --batch: record put --batch x -> refused, parsed as put-batch
+probe record put --content-net: record put --content-net x -> refused, parsed as put
+probe record put --expect-sha256: record put --expect-sha256 absent absent -> refused, parsed as put
+probe record put --json: record put --json x -> refused, parsed as put
+probe record put --memory: record put --memory x x -> refused, parsed as put
+pair record put <PATH> <SOURCE>: record put x x -> refused, parsed as put
+pair record put <PATH> --batch: no argv parses
+pair record put <PATH> --content-net: record put --content-net x -> refused, parsed as put
+pair record put <PATH> --expect-sha256: record put --expect-sha256 absent absent -> refused, parsed as put
+pair record put <PATH> --json: record put --json x -> refused, parsed as put
+pair record put <PATH> --memory: record put --memory x x -> refused, parsed as put
+pair record put <SOURCE> --batch: no argv parses
+pair record put <SOURCE> --content-net: record put --content-net x x -> refused, parsed as put
+pair record put <SOURCE> --expect-sha256: record put --expect-sha256 absent absent absent -> refused, parsed as put
+pair record put <SOURCE> --json: record put --json x x -> refused, parsed as put
+pair record put <SOURCE> --memory: record put --memory x x x -> refused, parsed as put
+pair record put --batch --content-net: record put --batch x --content-net -> refused, parsed as put-batch
+pair record put --batch --expect-sha256: no argv parses
+pair record put --batch --json: record put --batch x --json -> refused, parsed as put-batch
+pair record put --batch --memory: record put --batch x --memory x -> refused, parsed as put-batch
+pair record put --content-net --expect-sha256: record put --content-net --expect-sha256 absent absent -> refused, parsed as put
+pair record put --content-net --json: record put --content-net --json x -> refused, parsed as put
+pair record put --content-net --memory: record put --content-net --memory x x -> refused, parsed as put
+pair record put --expect-sha256 --json: record put --expect-sha256 absent --json absent -> refused, parsed as put
+pair record put --expect-sha256 --memory: record put --expect-sha256 absent --memory absent absent -> refused, parsed as put
+pair record put --json --memory: record put --json --memory x x -> refused, parsed as put
+values record put --batch: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put --expect-sha256: "absent"
+values record put --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put <PATH>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put <SOURCE>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe record rm: record rm x -> refused, parsed as rm
+probe record rm --content-net: record rm --content-net x -> refused, parsed as rm
+probe record rm --json: record rm --json x -> refused, parsed as rm
+probe record rm --memory: record rm --memory x x -> refused, parsed as rm
+pair record rm --content-net --json: record rm --content-net --json x -> refused, parsed as rm
+pair record rm --content-net --memory: record rm --content-net --memory x x -> refused, parsed as rm
+pair record rm --json --memory: record rm --json --memory x x -> refused, parsed as rm
+values record rm --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record rm <PATH>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe record show: record show x -> runs
+probe record show --content-net: record show --content-net x -> runs
+probe record show --json: record show --json x -> runs
+probe record show --memory: record show --memory x x -> refused, parsed as forward
+pair record show --content-net --json: record show --content-net --json x -> runs
+pair record show --content-net --memory: record show --content-net --memory x x -> refused, parsed as forward
+pair record show --json --memory: record show --json --memory x x -> refused, parsed as forward
+values record show --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record show <PATH>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe resolve: resolve -> runs
+probe resolve <POINTERS>: resolve x -> runs
+probe resolve --content-net: resolve --content-net -> runs
+probe resolve --json: resolve --json -> runs
+probe resolve --memory: resolve --memory x -> refused, parsed as forward
+probe resolve --newest: resolve --newest 1 --thread -> runs
+probe resolve --thread: resolve --thread -> runs
+pair resolve <POINTERS> --content-net: resolve --content-net x -> runs
+pair resolve <POINTERS> --json: resolve --json x -> runs
+pair resolve <POINTERS> --memory: resolve --memory x x -> refused, parsed as forward
+pair resolve <POINTERS> --newest: resolve --newest 1 --thread 1 -> runs
+pair resolve <POINTERS> --thread: resolve --thread x -> runs
+pair resolve --content-net --json: resolve --content-net --json -> runs
+pair resolve --content-net --memory: resolve --content-net --memory x -> refused, parsed as forward
+pair resolve --content-net --newest: resolve --content-net --newest 1 --thread -> runs
+pair resolve --content-net --thread: resolve --content-net --thread -> runs
+pair resolve --json --memory: resolve --json --memory x -> refused, parsed as forward
+pair resolve --json --newest: resolve --json --newest 1 --thread -> runs
+pair resolve --json --thread: resolve --json --thread -> runs
+pair resolve --memory --newest: resolve --memory 1 --newest 1 --thread -> refused, parsed as forward
+pair resolve --memory --thread: resolve --memory x --thread -> refused, parsed as forward
+pair resolve --newest --thread: resolve --newest 1 --thread -> runs
+values resolve --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values resolve --newest: "1" "1000000"
+values resolve <POINTERS>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe rules: rules -> runs
+probe rules --content-net: rules --content-net -> runs
+probe rules --json: rules --json -> runs
+probe rules --memory: rules --memory x -> refused, parsed as forward
+pair rules --content-net --json: rules --content-net --json -> runs
+pair rules --content-net --memory: rules --content-net --memory x -> refused, parsed as forward
+pair rules --json --memory: rules --json --memory x -> refused, parsed as forward
+values rules --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe search: search x -> runs
+probe search --content-net: search --content-net x -> runs
+probe search --json: search --json x -> runs
+probe search --limit: search --limit 1 1 -> runs
+probe search --memory: search --memory x x -> refused, parsed as forward
+probe search --verbatim: search --verbatim x -> runs
+pair search --content-net --json: search --content-net --json x -> runs
+pair search --content-net --limit: search --content-net --limit 1 1 -> runs
+pair search --content-net --memory: search --content-net --memory x x -> refused, parsed as forward
+pair search --content-net --verbatim: search --content-net --verbatim x -> runs
+pair search --json --limit: search --json --limit 1 1 -> runs
+pair search --json --memory: search --json --memory x x -> refused, parsed as forward
+pair search --json --verbatim: search --json --verbatim x -> runs
+pair search --limit --memory: search --limit 1 --memory 1 1 -> refused, parsed as forward
+pair search --limit --verbatim: search --limit 1 --verbatim 1 -> runs
+pair search --memory --verbatim: search --memory x --verbatim x -> refused, parsed as forward
+values search --limit: "0" "1" "1000000"
+values search --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values search <QUERY>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe sweep: sweep -> runs
+probe sweep --content-net: sweep --content-net -> runs
+probe sweep --json: sweep --json -> runs
+probe sweep --memory: sweep --memory x -> refused, parsed as forward
+pair sweep --content-net --json: sweep --content-net --json -> runs
+pair sweep --content-net --memory: sweep --content-net --memory x -> refused, parsed as forward
+pair sweep --json --memory: sweep --json --memory x -> refused, parsed as forward
+values sweep --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe thread: thread -> runs
+probe thread <POINTERS>: thread x -> runs
+probe thread --content-net: thread --content-net -> runs
+probe thread --json: thread --json -> runs
+probe thread --memory: thread --memory x -> refused, parsed as forward
+probe thread --record: thread --record x -> runs
+pair thread <POINTERS> --content-net: thread --content-net x -> runs
+pair thread <POINTERS> --json: thread --json x -> runs
+pair thread <POINTERS> --memory: thread --memory x x -> refused, parsed as forward
+pair thread <POINTERS> --record: thread --record x x -> runs
+pair thread --content-net --json: thread --content-net --json -> runs
+pair thread --content-net --memory: thread --content-net --memory x -> refused, parsed as forward
+pair thread --content-net --record: thread --content-net --record x -> runs
+pair thread --json --memory: thread --json --memory x -> refused, parsed as forward
+pair thread --json --record: thread --json --record x -> runs
+pair thread --memory --record: thread --memory x --record x -> refused, parsed as forward
+values thread --memory: "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values thread --record: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values thread <POINTERS>: "" "0" "1" "1000000" "18446744073709551616" "/x" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
