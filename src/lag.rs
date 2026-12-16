@@ -16,14 +16,11 @@
 //!
 //! - A stream with no entry starts its clock at the first window this file sees it read in,
 //!   whether or not it read to its end there.
-//! - A source keeps the entries of only the streams it reported in its latest run; a source
-//!   that reported none, as one that failed before it named its streams, keeps its entries,
-//!   and its lag is read from them. A source the fetch did not run keeps its entries.
+//! - A source keeps the entries of only the streams it reported in its latest run. A source
+//!   that failed before it named its streams keeps its entries, and its lag is read from them;
+//!   one that ran without error and named no stream has none, and its entries are forgotten. A
+//!   source the fetch did not run keeps its entries.
 //! - A stream's lag is whole seconds, from its entry to the window end, and never below 0.
-//!
-//! Each fetch prints one line for each source it ran, naming its stream with the largest lag,
-//! the first by name among equals: `ctx fetch: lag: source <id> <s> s (stream <name>)`. A
-//! source with no stream, reported or kept, has no stream to name and prints none.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,7 +31,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
-use crate::source::{StreamResult, StreamStatus};
+use crate::source::{SourceOutcome, StreamResult, StreamStatus};
 
 /// The end of the newest window in which each stream of each source read to its end.
 ///
@@ -63,6 +60,21 @@ pub struct Lag {
 }
 
 impl Lags {
+    /// Notes a source's run as [`Lags::note`] does, after forgetting the source's entries when
+    /// the run ended without error and named no stream: the source has no stream now, as when
+    /// the deployment excludes its every repository, so none of its old streams is behind.
+    pub fn note_run(
+        &mut self,
+        source: &str,
+        outcome: &SourceOutcome,
+        window_end: DateTime<Utc>,
+    ) -> Option<Lag> {
+        if outcome.streams.is_empty() && outcome.error.is_none() {
+            self.sources.remove(source);
+        }
+        self.note(source, &outcome.streams, window_end)
+    }
+
     /// Notes how each of the `streams` `source` reported ended in a fetch whose window ends at
     /// `window_end`, by the rules of [this module](self), and returns its stream with the
     /// largest lag, or `None` when the source has no stream to name.
@@ -374,6 +386,39 @@ mod tests {
             None
         );
         assert!(!lags.sources.contains_key("empty"));
+        Ok(())
+    }
+
+    /// A run that failed before it named its streams keeps the source's entries; one that ran
+    /// without error and named none forgets them, so its old streams name no lag.
+    #[test]
+    fn a_run_that_names_no_stream_forgets_the_source_unless_it_failed() -> Result<()> {
+        let run = |error: Option<&str>| SourceOutcome {
+            records: Vec::new(),
+            streams: BTreeMap::new(),
+            warnings: Vec::new(),
+            verbatim: None,
+            error: error.map(str::to_owned),
+        };
+        let mut lags = Lags::default();
+        lags.note(
+            "github",
+            &ended(&[("a", "ok")]),
+            at("2026-10-27T00:00:00Z")?,
+        );
+        assert_eq!(
+            lags.note_run(
+                "github",
+                &run(Some("no hello")),
+                at("2026-10-27T01:00:00Z")?
+            ),
+            lag("a", 3_600)
+        );
+        assert_eq!(
+            lags.note_run("github", &run(None), at("2026-10-27T02:00:00Z")?),
+            None
+        );
+        assert!(!lags.sources.contains_key("github"));
         Ok(())
     }
 

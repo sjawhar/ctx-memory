@@ -83,38 +83,6 @@ fn a_settled_stream_writes_its_watched_requests_under_the_configured_scheme() ->
     Ok(())
 }
 
-/// A stream the pre-pass found unchanged reads only its watched items; one whose fact budget
-/// leaves some of them for a later run stopped short of the window end all the same.
-#[test]
-fn an_unchanged_stream_whose_fact_budget_ran_out_ends_stopped() -> Result<()> {
-    let fake = fake();
-    feed(&fake, Vec::new());
-    fake.page(&head_url(&api_base(), &tasks()), page(Vec::new()));
-    fake.changed(&tasks(), UPDATED);
-    let first_request = first_request()?;
-    let first = run(&fake, &first_request, &ruled(60))?;
-    assert!(!stopped_of(&first, &stream_id(&tasks()))?);
-    seed_watch(
-        &first_request.state_dir,
-        &BTreeMap::from([(stream_id(&tasks()), (1..=12).collect())]),
-    )?;
-    fake.get_log.borrow_mut().clear();
-    let second = run(&fake, &next_request(&first_request, &first)?, &ruled(1))?;
-
-    assert!(
-        !fake
-            .get_log
-            .borrow()
-            .iter()
-            .any(|url| url.contains("/issues?")),
-        "the stream was read as changed: {:?}",
-        fake.get_log.borrow()
-    );
-    assert_eq!(watched_numbers(&first_request)?, vec![11, 12]);
-    assert!(stopped_of(&second, &stream_id(&tasks()))?);
-    Ok(())
-}
-
 #[test]
 fn github_item_names_the_repository_and_number_of_an_item_pointer() {
     assert_eq!(

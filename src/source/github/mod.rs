@@ -645,7 +645,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             } else {
                 state.settle(&stream, &collected.cursor);
             }
-            emit_repository(&stream, Ok(collected), false, out)?;
+            emit_repository(&stream, Ok(collected), matches!(facts, Facts::Held), out)?;
             continue;
         }
         let fresh = if reading == Some(*installation) {

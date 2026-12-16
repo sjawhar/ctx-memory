@@ -103,9 +103,11 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         .collect::<Result<Vec<_>>>()?;
     check_lease(lease.as_ref(), "fetching the sources")?;
     let results = run_sources(&prepared, &schemes, source_run)?;
+    let mut behind = Vec::new();
     for ((source, span), (result, elapsed)) in prepared.iter().zip(results) {
         let spec = source.spec;
-        report_source(&spec.id, elapsed, &result, &mut lags, options.window_end);
+        let lag = report_source(&spec.id, elapsed, &result, &mut lags, options.window_end);
+        behind.extend(lag.map(|lag| (spec.id.as_str(), lag)));
         collected.warnings.extend(span.warning(&spec.id, &result));
         collect_source_result(
             spec,
@@ -161,7 +163,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     if backfills.finish(&published.manifest) {
         backfill::write(&data.backfill(), &backfills)?;
     }
-    keep_lags(data, &lags);
+    keep_lags(data, &lags, &behind);
     parts.cursors = cursors_started.elapsed().as_secs_f64();
     let keeping = Instant::now();
     keep_index(index, data, lease.as_ref());
@@ -176,22 +178,18 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     })
 }
 
-/// Says how long the source `id` ran, then how far behind its furthest-behind stream is
-/// ([`crate::lag`]), noting how each of its streams ended.
+/// Says how long the source `id` ran, notes how each of its streams ended ([`crate::lag`]),
+/// and returns its stream with the largest lag, which the fetch says once its window is
+/// published.
 fn report_source(
     id: &str,
     elapsed: std::time::Duration,
     result: &SourceRun,
     lags: &mut lag::Lags,
     window_end: DateTime<Utc>,
-) {
+) -> Option<lag::Lag> {
     eprintln!("ctx fetch: source {id}: {:.1} s", elapsed.as_secs_f64());
-    if let Some(lag) = lags.note(id, &result.outcome.streams, window_end) {
-        eprintln!(
-            "ctx fetch: lag: source {id} {} s (stream {})",
-            lag.seconds, lag.stream
-        );
-    }
+    lags.note_run(id, &result.outcome, window_end)
 }
 
 /// Opens the fetch index and reads into it the windows it lacks, saying in one line how the
@@ -244,13 +242,21 @@ fn load_lags(data: &DataDir) -> lag::Lags {
     })
 }
 
-/// Writes how far behind each stream is for the next fetch, once the cursors moved. A file not
-/// written leaves the next fetch the readings before this one's, and fails nothing.
-fn keep_lags(data: &DataDir, lags: &lag::Lags) {
+/// Writes how far behind each stream is for the next fetch, once the cursors moved, then says
+/// each source's lag in `behind`, in the order the sources ran: a fetch that publishes no window
+/// says none, as it writes no timing line. A file not written leaves the next fetch the readings
+/// before this one's, and fails nothing.
+fn keep_lags(data: &DataDir, lags: &lag::Lags, behind: &[(&str, lag::Lag)]) {
     if let Err(error) = lag::write(&data.lag(), lags) {
         eprintln!(
             "ctx fetch: lag not kept: {}",
             one_line(&format!("{error:#}"))
+        );
+    }
+    for (source, lag) in behind {
+        eprintln!(
+            "ctx fetch: lag: source {source} {} s (stream {})",
+            lag.seconds, lag.stream
         );
     }
 }

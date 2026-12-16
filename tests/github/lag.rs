@@ -1,5 +1,5 @@
-//! `ctx fetch` says, for each source, how far behind its furthest-behind stream is: one line,
-//! right after the line that says how long the source ran.
+//! `ctx fetch` says, for each source, how far behind its furthest-behind stream is: one line a
+//! source, once its window is published.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,18 @@ use super::fixtures::{busy_comment, busy_issue, scratch, Busy, BUSY_STREAM};
 /// `api`, of two sources: the echo fixture, whose two streams read to their end every run, and
 /// GitHub, which may spend `budget` requests when one is given.
 fn fetch(api: SocketAddr, root: &Path, window_end: &str, budget: Option<u32>) -> Result<Output> {
+    fetch_with(api, root, window_end, budget, &[], &[])
+}
+
+/// [`fetch`], with `arguments` after `fetch` and `environment` set.
+fn fetch_with(
+    api: SocketAddr,
+    root: &Path,
+    window_end: &str,
+    budget: Option<u32>,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Result<Output> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree).with_context(|| format!("creating {}", tree.display()))?;
     let budget = budget.map_or_else(String::new, |budget| format!("request_budget = {budget}\n"));
@@ -39,6 +51,7 @@ fn fetch(api: SocketAddr, root: &Path, window_end: &str, budget: Option<u32>) ->
         .arg("--memory")
         .arg(&tree)
         .args(["fetch", "--window-end", window_end])
+        .args(arguments)
         .env("PATH", format!("{}:{path}", fixtures.display()))
         .env("CTX_STATE_DIR", root.join("state"))
         .env("CTX_DATA_DIR", root.join("data"))
@@ -60,6 +73,7 @@ fn fetch(api: SocketAddr, root: &Path, window_end: &str, budget: Option<u32>) ->
         command.env_remove(name);
     }
     crate::echo_env::clear_echo_environment(&mut command);
+    command.envs(environment.iter().copied());
     command.output().context("running ctx fetch")
 }
 
@@ -87,30 +101,27 @@ fn window_warnings(root: &Path, output: &Output) -> Result<Vec<String>> {
         }))
 }
 
-/// Each source's lag line, and whether it comes right after the line that says how long the
-/// source ran.
+/// Each source's lag line, and whether it comes once the window is published: after the line
+/// that says how long the last source ran, and before the fetch's timing line.
 fn lag_lines(output: &Output) -> Vec<(String, bool)> {
     let lines: Vec<&str> = std::str::from_utf8(&output.stderr)
         .unwrap_or_default()
         .lines()
         .collect();
+    let last_source = lines
+        .iter()
+        .rposition(|line| line.starts_with("ctx fetch: source "));
+    let timing = lines
+        .iter()
+        .position(|line| line.starts_with("ctx fetch: timing: "));
     lines
         .iter()
         .enumerate()
-        .filter_map(|(at, line)| {
-            let source = line
-                .strip_prefix("ctx fetch: lag: source ")?
-                .split(' ')
-                .next()?;
-            let after_its_time = at
-                .checked_sub(1)
-                .and_then(|before| lines.get(before))
-                .is_some_and(|before| {
-                    before
-                        .strip_prefix(&format!("ctx fetch: source {source}: "))
-                        .is_some_and(|seconds| seconds.ends_with(" s") && !seconds.contains(';'))
-                });
-            Some(((*line).to_owned(), after_its_time))
+        .filter(|(_, line)| line.starts_with("ctx fetch: lag: source "))
+        .map(|(at, line)| {
+            let published = last_source.is_some_and(|source| source < at)
+                && timing.is_some_and(|timing| at < timing);
+            ((*line).to_owned(), published)
         })
         .collect()
 }
@@ -181,5 +192,53 @@ fn the_fetch_prints_each_sources_largest_lag() -> Result<()> {
             vec![echo, line("github", 0, BUSY_STREAM)],
         ]
     );
+    Ok(())
+}
+
+/// A source that ran without error and named no stream has none now: its entries leave
+/// `lag.json` and it prints no line, so a repository the deployment excludes by id is never
+/// named, and a line over the alert's bound does not stay there for good. Control: before the
+/// exclusion, the line names the repository at 0 s.
+#[test]
+fn a_source_that_names_no_stream_forgets_its_streams() -> Result<()> {
+    let (api, _) = Busy {
+        issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+        ..Busy::default()
+    }
+    .serve()?;
+    let root = scratch("lag-forgets")?;
+    let excluding = [("CTX_GITHUB_EXCLUDE_REPOSITORY_IDS", "9000000001")];
+    let read = fetch(api, &root, "2026-10-27T00:00:00Z", None)?;
+    let mut excluded = Vec::new();
+    for window_end in ["2026-10-27T01:00:00Z", "2026-10-27T03:00:00Z"] {
+        let output = fetch_with(api, &root, window_end, None, &["--content-net"], &excluding)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        excluded.push(lag_lines(&output));
+    }
+    let kept: Value = serde_json::from_slice(&std::fs::read(root.join("data/lag.json"))?)?;
+
+    let line = |source: &str, stream: &str| {
+        (
+            format!("ctx fetch: lag: source {source} 0 s (stream {stream})"),
+            true,
+        )
+    };
+    assert_eq!(
+        lag_lines(&read),
+        [line("echo", "C0EXAMPLE01"), line("github", BUSY_STREAM)]
+    );
+    assert_eq!(
+        excluded,
+        [
+            vec![line("echo", "C0EXAMPLE01")],
+            vec![line("echo", "C0EXAMPLE01")]
+        ]
+    );
+    assert_eq!(kept.pointer("/sources/github"), None, "{kept}");
+    assert!(!kept.to_string().contains("example-org/busy"), "{kept}");
     Ok(())
 }
