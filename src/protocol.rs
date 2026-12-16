@@ -83,6 +83,13 @@ pub const HEALTH_ROUTE: &str = "/healthz";
 /// names none.
 pub const PROTOCOL_ROUTE: &str = "/v1/protocol";
 
+/// The route that answers whether this copy is ready: `200` once the record index build it
+/// starts as it comes up is over, done or failed, which is what every request waits for, and
+/// `503` until then, to any caller. A deployment's startup probe reads it, so no caller reaches
+/// a copy whose every request would still wait for that build. No client asks it, so adding it
+/// changed no protocol version.
+pub const READY_ROUTE: &str = "/v1/ready";
+
 /// The route that runs one allowlisted read command.
 pub const COMMAND_ROUTE: &str = "/v1/command";
 /// The route that writes one record.

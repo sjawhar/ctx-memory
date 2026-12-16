@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# scripts/release-pr-status, with GITHUB_REPOSITORY, GITHUB_SERVER_URL, BRANCH and SHA in its
+# environment (GitHub sets the first two in every job; GH_TOKEN is gh's).
+#
+# Starts ci.yml on the release pull request's branch, waits for its run on SHA, and sets that
+# run's result on SHA as the commit status `test`, which main requires. GitHub counts a check from
+# a job only when its run was started by push, pull_request or a few other events, never by
+# workflow_dispatch, and the workflow's token starts none of the others; the token may set a
+# commit status (GitHub's "Troubleshooting required status checks" names both). The dispatch
+# answers with no run id: the run is the newest run by hand of ci.yml on SHA, once GitHub lists it.
+# .github/workflows/release-plz.yml's job release-pr calls it; tests/release_pr_status.rs tests it.
+#
+# Each gh call that fails is tried again, so one failed call neither leaves `test` at the state
+# before it nor ends the script: the run list every 10 s, 30 times; the run every 30 s, 180 times
+# (90 minutes); each status POST every 10 s, 5 times. Exit 0 when ci.yml passed and `test` says
+# so; 1 when it failed, never appeared, did not end, or `test` could not be set; 2 when an input
+# is missing or malformed. The retries need `set -e`'s exits around them, so the script sets it.
+set -euo pipefail
+
+repo=${GITHUB_REPOSITORY-} server=${GITHUB_SERVER_URL-} branch=${BRANCH-} sha=${SHA-}
+if ! [[ $repo =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ && $server =~ ^https:// && -n $branch && $branch != -* && $sha =~ ^[0-9a-f]{40}$ ]]; then
+    echo 'release-pr-status: GITHUB_REPOSITORY, GITHUB_SERVER_URL, BRANCH and SHA must name a repository, an https server, a branch and a commit' >&2
+    exit 2
+fi
+
+# status <state> <description> [url]: sets the commit status `test` on SHA.
+status() {
+    local fields=(-f state="$1" -f context=test -f description="$2")
+    if [ -n "${3-}" ]; then
+        fields+=(-f target_url="$3")
+    fi
+    for _ in $(seq 5); do
+        if gh api --method POST "repos/$repo/statuses/$sha" "${fields[@]}" >/dev/null; then
+            return 0
+        fi
+        sleep 10
+    done
+    echo "the commit status test could not be set to $1 on $sha" >&2
+    return 1
+}
+
+gh workflow run ci.yml --repo "$repo" --ref "$branch"
+id=''
+for _ in $(seq 30); do
+    if found="$(gh run list --repo "$repo" --workflow ci.yml --branch "$branch" \
+        --event workflow_dispatch --limit 20 --json databaseId,headSha \
+        --jq "map(select(.headSha == \"$sha\")) | .[0].databaseId // empty")"; then
+        id=$found
+    fi
+    if [ -n "$id" ]; then
+        break
+    fi
+    sleep 10
+done
+if [ -z "$id" ]; then
+    status error "ci.yml was started on this commit, but no run of it appeared"
+    echo "no run of ci.yml appeared on $branch at $sha" >&2
+    exit 1
+fi
+url="$server/$repo/actions/runs/$id"
+status pending "ci.yml is running on this commit" "$url"
+echo "ci.yml runs on $branch at $sha: $url"
+state='' conclusion=''
+for _ in $(seq 180); do
+    if answer="$(gh run view "$id" --repo "$repo" \
+        --json status,conclusion --jq '"\(.status) \(.conclusion)"')"; then
+        read -r state conclusion <<<"$answer"
+        if [ "$state" = completed ]; then
+            break
+        fi
+    fi
+    sleep 30
+done
+case "$state/$conclusion" in
+    completed/success) status success "ci.yml passed on this commit" "$url" ;;
+    completed/*)
+        status failure "ci.yml ended $conclusion on this commit" "$url"
+        exit 1
+        ;;
+    *)
+        status error "ci.yml had not ended after 90 minutes" "$url"
+        exit 1
+        ;;
+esac
+echo "test: ci.yml ended $conclusion on $sha"

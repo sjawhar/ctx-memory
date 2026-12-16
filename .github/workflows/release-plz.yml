@@ -1,0 +1,165 @@
+name: release-plz
+# Each push to main runs release-plz (release-plz.toml). The release-pr job keeps one release
+# pull request open: from the Conventional Commits since the last v* tag, release-plz moves the
+# version in Cargo.toml and Cargo.lock, and this workflow moves package.json's to match. The
+# release job acts on the push that merges that pull request: release-plz tags v<version> on the
+# commit it releases (the pull request's last commit after a merge commit, the commit on main
+# after a squash or a rebase), and this workflow starts release.yml on the tag, which builds,
+# publishes and attests the release as it does a tag pushed by hand. A release is the merge of
+# release-plz's pull request; no other push to main releases anything.
+#
+# Both jobs use the workflow's own token and no other credential. A tag that token pushes starts
+# no workflow, and a pull request it opens or updates starts its pull_request runs only once a
+# person approves them. So this workflow starts by hand (workflow_dispatch) ci.yml on the release
+# pull request's head and release.yml on the tag. GitHub never counts a check from a run started
+# by hand toward a required check, so the release-pr job waits for that ci.yml run and sets its
+# result on the head commit as the commit status `test`, the check main requires. The token can
+# open a pull request only while the repository's setting "Allow GitHub Actions to create and
+# approve pull requests" is on.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  # No concurrency group: a run waiting for a group is replaced by a newer one, and a replaced
+  # release job would skip its release for good (release-plz.dev/docs/github/quickstart,
+  # "Concurrency"). Each push's job runs, and tags only when its own commit is the merge of a
+  # release pull request (release_always = false), so two of them never tag one release.
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write creates the tag; pull-requests: read finds the pull request the pushed
+      # commit merged; actions: write starts release.yml.
+      contents: write
+      pull-requests: read
+      actions: write
+    steps:
+      # release-plz reads every v* tag and the history since the last one, through the GitHub
+      # API with the token it is given, so the checkout keeps no credential in git's config.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # release-plz reads the package with cargo. rustup installs the toolchain
+      # rust-toolchain.toml names, as ci.yml does; --no-self-update keeps the runner's rustup.
+      - name: Install the Rust of rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+      - name: Tag the release a merged release pull request names
+        id: release-plz
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+          version: 0.5.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      # A tag the workflow's token pushed starts no workflow, so release.yml is started here, on
+      # the tag itself: its attestations then name refs/tags/v<version>, the ref images.yml and
+      # every consumer check. A run by hand on any other ref is refused by release.yml.
+      - name: Start release.yml on each tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          tags="$(printf '%s' "$RELEASES" | jq -r '(. // [])[] | .tag')"
+          for tag in $tags; do
+            case "$tag" in
+              v[0-9]*) ;;
+              *) echo "release-plz released $tag, which is no v<version> tag" >&2; exit 1 ;;
+            esac
+            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+            echo "started release.yml on $tag"
+          done
+
+  # After the push's release job, so a release pull request that just merged is tagged before
+  # release-plz reads the tags for the next one. One run at a time; a run waiting here that a
+  # newer one replaces leaves nothing undone. Each run checks out main as it is when the run
+  # starts, not the push that started it, so a run that starts after a newer push's never builds
+  # the release branch from older history.
+  release-pr:
+    needs: release
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-plz-release-pr
+      cancel-in-progress: false
+    permissions:
+      # contents: write pushes the release branch and the package.json commit; pull-requests:
+      # write opens and updates the pull request; actions: write starts ci.yml on it and reads
+      # that run; statuses: write sets `test` on its head.
+      contents: write
+      pull-requests: write
+      actions: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the Rust of rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+      - name: Open or update the release pull request
+        id: release-plz
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+          version: 0.5.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      # release.yml refuses a tag whose package.json names another version than Cargo.toml, and
+      # omp reports package.json's version as the plugin's. release-plz moves Cargo.toml and
+      # Cargo.lock only, and writes its branch again from main on each run, so each run sets
+      # package.json's version line on the branch release-plz left, in a commit of its own, and
+      # changes nothing else in the file. git reaches GitHub with the token as a header in its
+      # environment, never in its config or on a command line, as ci.yml's download step does.
+      - name: package.json names the release pull request's version
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.release-plz.outputs.pr }}
+        run: |
+          branch="$(printf '%s' "$PR" | jq -r '.head_branch // empty')"
+          if [ -z "$branch" ]; then
+            echo "release-plz left no release pull request"
+            exit 0
+          fi
+          basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+          git switch --detach "origin/$branch"
+          crate="$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          package="$(jq -r .version package.json)"
+          if [ -z "$crate" ]; then
+            echo "Cargo.toml on $branch names no [package] version" >&2
+            exit 1
+          fi
+          if [ "$crate" = "$package" ]; then
+            echo "package.json on $branch already names version $crate"
+          else
+            sed -i "s/^  \"version\": \"${package//./\\.}\",\$/  \"version\": \"$crate\",/" package.json
+            test "$(jq -r .version package.json)" = "$crate"
+            test "$(git diff --numstat -- package.json)" = "$(printf '1\t1\tpackage.json')"
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit --quiet -m "chore: package.json names version $crate" -- package.json
+            git push --quiet origin "HEAD:refs/heads/$branch"
+            echo "package.json on $branch now names version $crate"
+          fi
+          printf 'branch=%s\nsha=%s\n' "$branch" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # The check main requires is `test`, which a run started by hand never satisfies, so ci.yml
+      # is started by hand on the branch's head and its result is set on that commit as the
+      # commit status `test` (scripts/release-pr-status says how, and why).
+      - name: Run ci.yml on the release pull request's head and report it as `test`
+        if: steps.package.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.package.outputs.branch }}
+          SHA: ${{ steps.package.outputs.sha }}
+        run: scripts/release-pr-status
