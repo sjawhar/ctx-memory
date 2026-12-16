@@ -6,6 +6,7 @@
 
 pub mod command;
 pub mod context;
+pub mod grammar;
 pub mod identity;
 pub mod request_log;
 pub mod write;

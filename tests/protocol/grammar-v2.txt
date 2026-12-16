@@ -1,0 +1,223 @@
+# The grammar /v1/command takes, as ctx_memory::server::grammar::remote_grammar renders it. tests/protocol_grammar.rs says how to change it.
+word cite: runs
+word delta: runs
+word dossier: runs
+word eligible: runs
+word marker: runs
+word open: runs
+word pending: runs
+word record: runs
+word resolve: runs
+word rules: runs
+word search: runs
+word sweep: runs
+word thread: runs
+word <any other>: refused
+word <none>: refused
+global --content-net: flag
+global --json: flag
+global --memory: one value, <MEMORY>, num_args 1
+command cite
+command cite verify
+  arg <FILES>: positional 1, values, repeatable, <FILES>, num_args 1..
+  arg --live: flag
+command delta
+  arg --threads: flag
+  arg --window: one value, <WINDOW>, num_args 1
+  arg --write: flag
+command dossier
+  arg <ENTITY>: positional 1, one value, <ENTITY>, num_args 1, required
+command eligible
+  arg --check: flag
+  arg --expect-kept: one value, <FILE>, num_args 1
+  arg --expect-ready: one value, <FILE>, num_args 1
+  arg --from: one value, <FROM>, num_args 1
+  arg --only: one value, <ONLY>, num_args 1, one of dropped|kept|unknown
+  arg --requests: one value, <FILE>, num_args 1
+  arg --rows: one value, <FILE>, num_args 1
+  arg --until: one value, <UNTIL>, num_args 1
+  arg --window: one value, <WINDOW>, num_args 1
+command marker
+command marker advance
+  arg <WINDOW>: positional 1, one value, <WINDOW>, num_args 1, required
+command marker page
+  arg <WINDOW>: positional 1, one value, <WINDOW>, num_args 1, required
+  arg <ENDS_AT>: positional 2, one value, <ENDS_AT>, num_args 1, required
+command marker show
+command open
+  arg --linked: values, repeatable, <FIELD=VALUE[,VALUE…]>, num_args 1
+  arg --overdue: flag
+  arg --owner: values, repeatable, <NAME>, num_args 1, split at ','
+  arg --threads: flag
+  arg --waiting-on: values, repeatable, <NAME>, num_args 1, split at ','
+command pending
+  arg --limit: one value, <LIMIT>, num_args 1
+  arg --threads: flag
+command record
+command record put
+  arg <PATH>: positional 1, one value, <PATH>, num_args 1
+  arg <SOURCE>: positional 2, one value, <SOURCE>, num_args 1, default -
+  arg --batch: one value, <SOURCE>, num_args 1
+  arg --expect-sha256: one value, <HEX|absent>, num_args 1
+command record rm
+  arg <PATH>: positional 1, one value, <PATH>, num_args 1, required
+command record show
+  arg <PATH>: positional 1, one value, <PATH>, num_args 1, required
+command resolve
+  arg <POINTERS>: positional 1, values, repeatable, <POINTERS>, num_args 1..
+  arg --newest: one value, <N>, num_args 1
+  arg --thread: flag
+command rules
+command search
+  arg <QUERY>: positional 1, one value, <QUERY>, num_args 1, required
+  arg --limit: one value, <LIMIT>, num_args 1, default 8
+  arg --verbatim: flag
+command sweep
+command thread
+  arg <POINTERS>: positional 1, values, repeatable, <POINTERS>, num_args 1..
+  arg --record: values, repeatable, <PATH>, num_args 1
+probe cite verify: cite verify -> runs
+probe cite verify <FILES>: cite verify x -> runs
+probe cite verify --live: cite verify --live -> runs
+pair cite verify <FILES> --live: cite verify --live x -> runs
+values cite verify <FILES>: "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe delta: delta -> runs
+probe delta --threads: delta --threads -> runs
+probe delta --window: delta --window x -> runs
+probe delta --write: delta --write -> refused, parsed as local
+pair delta --threads --window: delta --threads --window x -> runs
+pair delta --threads --write: no argv parses
+pair delta --window --write: delta --window x --write -> refused, parsed as local
+values delta --window: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe dossier: dossier x -> runs
+values dossier <ENTITY>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe eligible: eligible --from x -> runs
+probe eligible --check: eligible --check --from x -> refused, parsed as local
+probe eligible --expect-kept: eligible --expect-kept x --check --from x -> refused, parsed as local
+probe eligible --expect-ready: eligible --expect-ready x --check --from x -> refused, parsed as local
+probe eligible --from: eligible --from x -> runs
+probe eligible --only: eligible --only dropped --from dropped -> runs
+probe eligible --requests: eligible --requests x --check --from x -> refused, parsed as local
+probe eligible --rows: eligible --rows x --check --from x -> refused, parsed as local
+probe eligible --until: eligible --until x --from x -> runs
+probe eligible --window: eligible --window x -> runs
+pair eligible --check --expect-kept: eligible --check --expect-kept x --from x -> refused, parsed as local
+pair eligible --check --expect-ready: eligible --check --expect-ready x --from x -> refused, parsed as local
+pair eligible --check --from: eligible --check --from x -> refused, parsed as local
+pair eligible --check --only: eligible --check --only dropped --from dropped -> refused, parsed as local
+pair eligible --check --requests: eligible --check --requests x --from x -> refused, parsed as local
+pair eligible --check --rows: eligible --check --rows x --from x -> refused, parsed as local
+pair eligible --check --until: eligible --check --until x --from x -> refused, parsed as local
+pair eligible --check --window: eligible --check --window x -> refused, parsed as local
+pair eligible --expect-kept --expect-ready: eligible --expect-kept x --expect-ready x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --from: eligible --expect-kept x --from x --check -> refused, parsed as local
+pair eligible --expect-kept --only: eligible --expect-kept dropped --only dropped --check --from dropped -> refused, parsed as local
+pair eligible --expect-kept --requests: eligible --expect-kept x --requests x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --rows: eligible --expect-kept x --rows x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --until: eligible --expect-kept x --until x --check --from x -> refused, parsed as local
+pair eligible --expect-kept --window: eligible --expect-kept x --window x --check -> refused, parsed as local
+pair eligible --expect-ready --from: eligible --expect-ready x --from x --check -> refused, parsed as local
+pair eligible --expect-ready --only: eligible --expect-ready dropped --only dropped --check --from dropped -> refused, parsed as local
+pair eligible --expect-ready --requests: eligible --expect-ready x --requests x --check --from x -> refused, parsed as local
+pair eligible --expect-ready --rows: eligible --expect-ready x --rows x --check --from x -> refused, parsed as local
+pair eligible --expect-ready --until: eligible --expect-ready x --until x --check --from x -> refused, parsed as local
+pair eligible --expect-ready --window: eligible --expect-ready x --window x --check -> refused, parsed as local
+pair eligible --from --only: eligible --from dropped --only dropped -> runs
+pair eligible --from --requests: eligible --from x --requests x --check -> refused, parsed as local
+pair eligible --from --rows: eligible --from x --rows x --check -> refused, parsed as local
+pair eligible --from --until: eligible --from x --until x -> runs
+pair eligible --from --window: no argv parses
+pair eligible --only --requests: eligible --only dropped --requests dropped --check --from dropped -> refused, parsed as local
+pair eligible --only --rows: eligible --only dropped --rows dropped --check --from dropped -> refused, parsed as local
+pair eligible --only --until: eligible --only dropped --until dropped --from dropped -> runs
+pair eligible --only --window: eligible --only dropped --window dropped -> runs
+pair eligible --requests --rows: eligible --requests x --rows x --check --from x -> refused, parsed as local
+pair eligible --requests --until: eligible --requests x --until x --check --from x -> refused, parsed as local
+pair eligible --requests --window: eligible --requests x --window x --check -> refused, parsed as local
+pair eligible --rows --until: eligible --rows x --until x --check --from x -> refused, parsed as local
+pair eligible --rows --window: eligible --rows x --window x --check -> refused, parsed as local
+pair eligible --until --window: no argv parses
+values eligible --expect-kept: "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --expect-ready: "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --from: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --only: "dropped" "kept" "unknown"
+values eligible --requests: "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --rows: "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --until: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values eligible --window: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe marker advance: marker advance x -> refused, parsed as marker-advance
+values marker advance <WINDOW>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe marker page: marker page x x -> refused, parsed as marker-page
+values marker page <ENDS_AT>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values marker page <WINDOW>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe marker show: marker show -> runs
+probe open: open -> runs
+probe open --linked: open --linked x=y -> runs
+probe open --overdue: open --overdue -> runs
+probe open --owner: open --owner x -> runs
+probe open --threads: open --threads -> runs
+probe open --waiting-on: open --waiting-on x -> runs
+pair open --linked --overdue: open --linked x=y --overdue -> runs
+pair open --linked --owner: open --linked x=y --owner x=y -> runs
+pair open --linked --threads: open --linked x=y --threads -> runs
+pair open --linked --waiting-on: open --linked x=y --waiting-on x=y -> runs
+pair open --overdue --owner: open --overdue --owner x -> runs
+pair open --overdue --threads: open --overdue --threads -> runs
+pair open --overdue --waiting-on: open --overdue --waiting-on x -> runs
+pair open --owner --threads: open --owner x --threads -> runs
+pair open --owner --waiting-on: open --owner x --waiting-on x -> runs
+pair open --threads --waiting-on: open --threads --waiting-on x -> runs
+values open --linked: "x=y"
+values open --owner: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values open --waiting-on: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe pending: pending -> runs
+probe pending --limit: pending --limit 1 -> runs
+probe pending --threads: pending --threads -> runs
+pair pending --limit --threads: pending --limit 1 --threads -> runs
+values pending --limit: "0" "1"
+probe record put: record put x -> refused, parsed as put
+probe record put <PATH>: record put x -> refused, parsed as put
+probe record put <SOURCE>: record put x x -> refused, parsed as put
+probe record put --batch: record put --batch x -> refused, parsed as put-batch
+probe record put --expect-sha256: record put --expect-sha256 absent absent -> refused, parsed as put
+pair record put <PATH> <SOURCE>: record put x x -> refused, parsed as put
+pair record put <PATH> --batch: no argv parses
+pair record put <PATH> --expect-sha256: record put --expect-sha256 absent absent -> refused, parsed as put
+pair record put <SOURCE> --batch: no argv parses
+pair record put <SOURCE> --expect-sha256: record put --expect-sha256 absent absent absent -> refused, parsed as put
+pair record put --batch --expect-sha256: no argv parses
+values record put --batch: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put --expect-sha256: "absent"
+values record put <PATH>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values record put <SOURCE>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe record rm: record rm x -> refused, parsed as rm
+values record rm <PATH>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe record show: record show x -> runs
+values record show <PATH>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe resolve: resolve -> runs
+probe resolve <POINTERS>: resolve x -> runs
+probe resolve --newest: resolve --newest 1 --thread -> runs
+probe resolve --thread: resolve --thread -> runs
+pair resolve <POINTERS> --newest: resolve --newest 1 --thread 1 -> runs
+pair resolve <POINTERS> --thread: resolve --thread x -> runs
+pair resolve --newest --thread: resolve --newest 1 --thread -> runs
+values resolve --newest: "1"
+values resolve <POINTERS>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe rules: rules -> runs
+probe search: search x -> runs
+probe search --limit: search --limit 1 1 -> runs
+probe search --verbatim: search --verbatim x -> runs
+pair search --limit --verbatim: search --limit 1 --verbatim 1 -> runs
+values search --limit: "0" "1"
+values search <QUERY>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe sweep: sweep -> runs
+probe thread: thread -> runs
+probe thread <POINTERS>: thread x -> runs
+probe thread --record: thread --record x -> runs
+pair thread <POINTERS> --record: thread --record x x -> runs
+values thread --record: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+values thread <POINTERS>: "" "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
+probe global --content-net: cite verify --content-net -> runs
+probe global --json: cite verify --json -> runs
+probe global --memory: cite verify --memory x -> refused, parsed as forward
+values global --memory: "0" "1" "a,b" "absent" "x" "x=y" "2026-01-01T00:00:00Z"
