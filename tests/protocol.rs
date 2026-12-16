@@ -10,7 +10,8 @@ use ctx_memory::protocol::{
     Draft, Finding, MarkerRequest, MarkerResponse, PageRequest, PageResponse, PutBatchRequest,
     PutRequest, RecordFile, Refused, Stale, CHANGED_SINCE, CHANGE_ROUTE, COMMAND_ROUTE,
     DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, PAGED_SINCE,
-    PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, STALE_RECORD, VERSION, VERSION_HEADER,
+    PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD, VERSION,
+    VERSION_HEADER,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -185,6 +186,16 @@ fn the_protocol_route_is_pinned_and_is_a_path_cloud_run_passes_on() {
     assert_eq!(PROTOCOL_ROUTE, "/v1/protocol");
     assert!(!PROTOCOL_ROUTE.ends_with('z'));
     assert!(!PROTOCOL_ROUTE.starts_with("/_ah/"));
+}
+
+/// The ready route is what a deployment's startup probe asks, so its path is pinned, and it must
+/// reach the server on Cloud Run as the protocol route does: no `z` at its end, and outside
+/// `/_ah/`.
+#[test]
+fn the_ready_route_is_pinned_and_is_a_path_cloud_run_passes_on() {
+    assert_eq!(READY_ROUTE, "/v1/ready");
+    assert!(!READY_ROUTE.ends_with('z'));
+    assert!(!READY_ROUTE.starts_with("/_ah/"));
 }
 
 /// The batch route is newer than the shared module: its path and body are pinned so a client

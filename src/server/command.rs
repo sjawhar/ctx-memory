@@ -446,6 +446,11 @@ pub(super) fn error_response(shared: &Shared, status: StatusCode, message: &str)
     (status, Json(json!({ "error": shared.hide_paths(message) }))).into_response()
 }
 
+/// The grammar this file's allowlist and the CLI let a remote caller send, kept for each protocol
+/// version: a test-only module, since nothing but its snapshot check renders it.
+#[cfg(test)]
+mod grammar;
+
 #[cfg(test)]
 mod tests {
     use super::{allowed, command_name};

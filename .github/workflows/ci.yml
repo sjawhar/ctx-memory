@@ -1,7 +1,12 @@
 name: ci
 # A pull request runs this workflow on its own; the release workflow calls it for the tagged
-# commit before it publishes anything.
-on: { pull_request: {}, workflow_call: {} }
+# commit before it publishes anything. release-plz.yml starts it by hand (workflow_dispatch) on
+# the head of the release pull request it opens: the workflow's token opens that pull request,
+# and a pull request that token opens or pushes to starts its pull_request runs only once a
+# person approves them. GitHub counts no check from a run started by hand toward a required
+# check, so release-plz.yml waits for the run and sets its result on that commit as the commit
+# status `test`, the check main requires.
+on: { pull_request: {}, workflow_call: {}, workflow_dispatch: {} }
 permissions:
   contents: read
 
@@ -113,5 +118,6 @@ jobs:
       # session's privileges is security-relevant, so they are checked like the Rust is: the
       # entrypoint, the library it sources from runner/lib, the trial and its report; so are the
       # driver that runs the eligibility check on a copy of the data directory, the one that reads
-      # how long the fetch job's runs take, and the script that reads and checks the Rust version.
-      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/replay-probe scripts/build-static-ctx scripts/remote-smoke.sh scripts/sweep-runs probes/replay/run.sh probes/replay/check.sh probes/replay/claims.sh probes/replay/claims-control.sh
+      # how long the fetch job's runs take, the script that reads and checks the Rust version, and
+      # the one that sets a release pull request's `test` status.
+      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/replay-probe scripts/build-static-ctx scripts/remote-smoke.sh scripts/sweep-runs scripts/release-pr-status probes/replay/run.sh probes/replay/check.sh probes/replay/claims.sh probes/replay/claims-control.sh
