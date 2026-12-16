@@ -297,6 +297,25 @@ Unknown commands use the same convention: `ctx report ...` runs `ctx-report` fro
 
 Two agent skills ship with the package: [skills/ctx-memory/SKILL.md](skills/ctx-memory/SKILL.md) is the reading and writing protocol, and [skills/ctx-memory-ingest/SKILL.md](skills/ctx-memory-ingest/SKILL.md) is the ingest cycle. The reasoning behind their rules is in [docs/method.md](docs/method.md).
 
+## The Postgres database
+
+ctx is moving its records from a git tree to a Postgres database of record, with the tree kept as a Markdown mirror. This release holds the database's schema and the commands that set it up; no other command reads or writes the database yet.
+
+- [`migrations/`](migrations) holds the schema as numbered migrations. `ctx db migrate` applies the ones a database lacks, each once and in its own transaction, and refuses a migration that was applied with other text: a change to the schema is a new migration.
+- The migrations make six group roles that sign in to nothing: `ctx_writer` (the server), `ctx_fetcher` (the fetch), `ctx_syncer` (the mirror job, which may write records of origin `reviewed` and `entities` and those records' links and citations, but no other record or its links and citations, and files only of its own kinds of revision, configuration copies and entity changes), `ctx_reader`, and `ctx_replayer` and `ctx_restorer`, which a load, a replay or a restore holds beside another role. `ctx db migrate --grant <role>=<user>` makes a database user a member of a role and `--revoke <role>=<user>` takes the membership away, with no error when there is none, so the repository names no account; a group role is never made a member of another. The grants and revokes of one run are made together or not at all.
+- `ctx db status` prints the schema version, the graph's revision, the record counts and the fence, then a line for each user that signs in and holds the rights of a group role, directly, through another role or by `SET ROLE`, with those roles.
+
+Both read `CTX_DATABASE_URL`, a `postgres://` URL; `CTX_DATABASE_PASSWORD`, unset or `google-metadata`, which signs in with an access token from Google's metadata server, as Cloud SQL's IAM sign-in takes it, minted for each new connection; and `CTX_DATABASE_CA`, the PEM text of the certificate authority the server's certificate must chain to. With `CTX_DATABASE_CA` set every connection is TLS, and the certificate's name is not checked, as libpq's `verify-ca` does not check it; set but empty, it is refused, never read as no TLS. The URL's `sslmode=verify-ca` or `verify-full`, and `sslmode=require` without `CTX_DATABASE_CA`, are refused, since the certificate check comes from `CTX_DATABASE_CA`; a metadata token is sent only with `CTX_DATABASE_CA` set or to a database on the same machine, such as a local proxy; and a password's `@` must be written `%40`.
+
+The database's tests run against the test Postgres of [`tests/pg/Dockerfile`](tests/pg/Dockerfile): PostgreSQL 17 with pgvector and pg_textsearch, and TLS from a certificate authority of its own. [`scripts/test-pg`](scripts/test-pg) builds and starts it and prints the two variables the tests read, one `NAME=value` line each, which CI appends to `$GITHUB_ENV` and a shell exports:
+
+```bash
+while IFS= read -r setting; do export "$setting"; done < <(scripts/test-pg)
+env -u CTX_SERVER cargo test --test db_migrate
+```
+
+Without `CTX_TEST_DATABASE_URL` a Postgres test prints `skipped: CTX_TEST_DATABASE_URL is unset` and passes, but under `CI` it fails, and CI starts the test Postgres before the tests. The script names its container on standard error; `docker stop` it when done.
+
 ## The Rust version
 
 [`rust-toolchain.toml`](rust-toolchain.toml) is the one place the Rust version is named. rustup reads it for every `cargo` run in a checkout, unless `cargo +<toolchain>`, `RUSTUP_TOOLCHAIN` or a `rustup override` for the directory names another (`rustup show active-toolchain` says which is in use and why); CI installs what it names, and the release workflow builds every target with it. [`scripts/rust-version`](scripts/rust-version) prints the file's version, and `scripts/rust-version check`, which CI runs, fails when a workflow names another version or a channel such as `stable`, gives `cargo +` or a rustup command a toolchain from a variable, pins a `rust` image by digest anywhere but `RUST_ALPINE`, uses a musl image with a Rust of its own (`clux/muslrust`, `messense/rust-musl-cross`), or uses an action whose name has a word starting with `rust` or `toolchain` (other than `Swatinem/rust-cache`); its header lists what it reads as naming a version. The Linux release builds run inside the `rust` Alpine image that `RUST_ALPINE` in [`.github/workflows/release.yml`](.github/workflows/release.yml) pins by digest, and the release workflow fails when that image's Rust is not the file's version.
