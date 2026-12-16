@@ -238,12 +238,22 @@ before any run.
 
 All intervals are two-sided 95% Clopper–Pearson. The per-run interval treats the runs as
 independent; runs of one case are not, so that interval is narrower than the truth. Cases are not
-independent either when they share a thread or a record. `run` joins them into one unit two ways,
-and a unit is a group the two join: cases that name one `unit` in their labels.json are of one
-unit, and so are cases whose threads.txt share a pointer, whether or not they name a unit. A case
-joined to no other, and naming no unit, is a unit of its own. A unit passes when every run of
-every case in it passed, and the units line is pass^k over units, which are independent. C-eval's
-line, over cases, stays last.
+independent either when they share a thread or a record. The summary joins them into one unit two
+ways, and a unit is a group the two join: cases that name one `unit` in their labels.json are of
+one unit, and so are cases that read one thread, whether or not they name a unit. A case joined to
+no other, and naming no unit, is a unit of its own. A unit passes when every run of every case in
+it passed, and the units line is pass^k over units, which are independent. C-eval's line, over
+cases, stays last.
+
+Two cases read one thread when a thread key is in both. A replay run records in its run.json
+`requested` the key `ctx thread` gave each pointer the case lists, so two cases that list
+different messages of one thread are of one unit, though no pointer of theirs is the same. Those
+keys are read from the runs, since a case is summarised only once it has run; runs of one case
+that disagree contribute their keys together. The windows engine records no `requested`, and
+neither does a case no run directory covers: such a case is joined by the pointers its
+threads.txt lists instead. The join (`evals/units.jq`) runs once over the cases of every out
+directory the summary covers, so one run and the same runs summarised as shards give one units
+line.
 
 `--max-cost` stops every run once the turn costs in all the runs' job logs, retried attempts'
 included, sum to more than it. A turn with no cost, or a cost below 0, also stops them, since the
@@ -279,9 +289,9 @@ Each case's `labels.json` must be an object whose `source` and `labeller` are no
 and whose `unit`, when it names one, is a non-empty string on one line.
 The out directory must be empty. An exclusive claim prevents two evals from writing to it together.
 
-`<out>/plan.json` holds the cases, k, engine, image and model the run was asked for, `units` (each
-case of a unit with the unit's name, a case joined to no other and naming none left out) and
-`judge` (the judge's settings, null when the eval
+`<out>/plan.json` holds the cases, k, engine, image and model the run was asked for, `cases` (each
+case with the `unit` its labels.json names, null when it names none, and the `threads` its
+threads.txt lists) and `judge` (the judge's settings, null when the eval
 calibrated no judge), `<out>/runs.tsv` one line a run, `case, run, outcome, cost, turns, turns with no cost,
 threads, wall seconds, exit, judge cost, judge calls` (the run's whole cost, its threads beside
 it), and `<out>/retries.tsv` one line for each retried attempt, `case, run, try, cost, turns, turns

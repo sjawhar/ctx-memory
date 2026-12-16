@@ -459,14 +459,23 @@ fn a_run_json_or_end_line_not_as_run_case_writes_it_has_no_verdict() -> Result<(
     Ok(())
 }
 
+/// The `cases` of a plan.json for `ids`: each case names no unit and reads a thread of its own, so
+/// `summarize` counts each as a unit of its own.
+fn planned_cases(ids: &[&str]) -> Value {
+    ids.iter()
+        .map(|id| json!({"id": id, "unit": null, "threads": [format!("echo:THREAD/{id}")]}))
+        .collect()
+}
+
 #[test]
 fn the_summary_is_pass_k_with_its_clopper_pearson_interval_last() -> Result<()> {
     let root = support::scratch("eval-summary")?;
     let out = root.join("out");
     fs::create_dir_all(&out)?;
     let plan = |ids: &[&str], k: u32| {
-        json!({"ids": ids, "k": k, "engine": "replay", "image": "installed", "model": ""})
-            .to_string()
+        json!({"ids": ids, "k": k, "engine": "replay", "image": "installed", "model": "",
+               "cases": planned_cases(ids)})
+        .to_string()
     };
     fs::write(out.join("plan.json"), plan(&["a", "b", "c"], 2))?;
     // case, run, outcome, cost, turns, turns with no cost, threads, wall seconds, exit
@@ -533,7 +542,9 @@ fn the_summary_is_pass_k_with_its_clopper_pearson_interval_last() -> Result<()> 
 fn split_out_directories_agree_on_image_and_model_and_hold_readable_lines() -> Result<()> {
     let root = support::scratch("eval-summary-split")?;
     let plan = |ids: &[&str], image: &str, model: &str, k: Value| {
-        json!({"ids": ids, "k": k, "engine": "replay", "image": image, "model": model}).to_string()
+        json!({"ids": ids, "k": k, "engine": "replay", "image": image, "model": model,
+               "cases": planned_cases(ids)})
+        .to_string()
     };
     let runs = |id: &str, cost: &str| {
         format!("{id}\t1\tpass\t{cost}\t3\t0\t1\t10\t0\n{id}\t2\tpass\t0.5\t3\t0\t1\t10\t0\n")
@@ -749,11 +760,18 @@ if [ -n "${STUB_RESULTS:-}" ]; then
         awk -v dir="$CTX_DATA_DIR/agent-sessions" '{file = dir "/stub-" NR ".result.json"; print > file; close(file)}'
 elif [ "${1:-}" = replay ] && [ "${STUB_NO_RESULT:-0}" != 1 ]; then
     mkdir -p "$CTX_DATA_DIR/agent-sessions"
-    jq -Rn --arg session "$CTX_EXECUTION" --arg skip "${STUB_SKIP_THREADS:-0}" '
+    # The worker finishes the thread keys the server names for its pointers, as a real session
+    # reports them (runner/lib/sessions.sh), so a pointer to a message counts as its thread.
+    threads_file="$2"
+    set -- thread --json
+    while IFS= read -r pointer; do [ -z "$pointer" ] || set -- "$@" "$pointer"; done <"$threads_file"
+    keys="$(ctx "$@" 2>/dev/null | jq -c '[.data.threads[].thread_key | strings] | unique')" || keys=''
+    jq -Rn --arg session "$CTX_EXECUTION" --arg skip "${STUB_SKIP_THREADS:-0}" --argjson keys "${keys:-[]}" '
         [inputs | select(length > 0)] as $threads
+        | (if ($keys | length) > 0 then $keys else $threads end) as $finished
         | {session: $session, kind: "worker", threads: $threads,
-           done: (if $skip == "1" then [] else [$threads[] | {thread: ., dispositions: []}] end),
-           status: 0, cost: 0.01, turns: 1}' "$2" >"$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.result.json"
+           done: (if $skip == "1" then [] else [$finished[] | {thread: ., dispositions: []}] end),
+           status: 0, cost: 0.01, turns: 1}' "$threads_file" >"$CTX_DATA_DIR/agent-sessions/$CTX_EXECUTION.result.json"
 fi
 # STUB_EXIT: the call's exit status, every call's or, with STUB_EXIT_CYCLE, that call's only.
 if [ -n "${STUB_EXIT:-}" ] && { [ -z "${STUB_EXIT_CYCLE:-}" ] || [ "$STUB_EXIT_CYCLE" = "$CLOUD_RUN_TASK_ATTEMPT" ]; }; then
@@ -2741,7 +2759,9 @@ fn a_wildcard_group_sees_a_record_the_run_deleted() -> Result<()> {
 
 /// An out directory's plan.json as `scripts/eval run` writes it.
 fn plan_json(ids: &[&str], k: u32, engine: &str) -> String {
-    json!({"ids": ids, "k": k, "engine": engine, "image": "installed", "model": ""}).to_string()
+    json!({"ids": ids, "k": k, "engine": engine, "image": "installed", "model": "",
+           "cases": planned_cases(ids)})
+    .to_string()
 }
 
 /// An out directory holds exactly the runs its plan asks for, each once. One that holds as many
@@ -3378,16 +3398,20 @@ fn claims_run_left(rig: &Rig, model: &ModelStandIn) -> Result<()> {
         (calibration.get("agreed"), calibration.get("n")),
         (Some(&json!(2)), Some(&json!(2)))
     );
-    // Every case reads the probe case's thread, so the two that name u-proofs join the rest into
-    // that one unit.
+    // The plan holds each case's own unit, and every case reads the probe case's thread, so the
+    // two that name u-proofs join the rest into that one unit.
     let plan: Value = serde_json::from_slice(&fs::read(out.join("plan.json"))?)?;
-    let units = plan
-        .get("units")
-        .and_then(Value::as_object)
-        .context("units")?;
-    assert_eq!(units.len(), 9, "{plan}");
-    assert!(
-        units.values().all(|unit| unit == &json!("u-proofs")),
+    let cases = plan
+        .get("cases")
+        .and_then(Value::as_array)
+        .context("cases")?;
+    assert_eq!(cases.len(), 9, "{plan}");
+    assert_eq!(
+        cases
+            .iter()
+            .filter(|case| case.get("unit") == Some(&json!("u-proofs")))
+            .count(),
+        2,
         "{plan}"
     );
     assert_eq!(
@@ -4281,9 +4305,9 @@ fn run_and_score_refuse_a_judge_that_is_not_its_pin() -> Result<()> {
     Ok(())
 }
 
-/// Cases that share a thread are one unit, whether or not their labels.json names one: a thread's
-/// cases are not independent. Two cases of one pointer and no unit are one unit; a third, on its
-/// own thread, is a unit of its own.
+/// Cases that read one thread are one unit, whether or not their labels.json names one: a
+/// thread's cases are not independent. Two cases of one pointer and no unit are one unit; a
+/// third, on its own thread, is a unit of its own. The plan holds each case's own threads.
 #[test]
 fn cases_that_share_a_thread_are_one_unit() -> Result<()> {
     let rig = judge_rig(
@@ -4310,10 +4334,12 @@ fn cases_that_share_a_thread_are_one_unit() -> Result<()> {
     assert_eq!(output.status.code(), Some(0), "{printed}");
     let plan: Value = serde_json::from_slice(&fs::read(rig.root.join("out/plan.json"))?)?;
     assert_eq!(
-        plan.get("units"),
-        Some(
-            &json!({"shared-one": "threads of shared-one", "shared-other": "threads of shared-one"})
-        ),
+        plan.get("cases"),
+        Some(&json!([
+            {"id": "apart", "unit": null, "threads": ["echo:C0EXAMPLE09/900"]},
+            {"id": "shared-one", "unit": null, "threads": ["echo:C0EXAMPLE01/100"]},
+            {"id": "shared-other", "unit": null, "threads": ["echo:C0EXAMPLE01/100"]},
+        ])),
         "{plan}"
     );
     assert!(
@@ -4323,6 +4349,64 @@ fn cases_that_share_a_thread_are_one_unit() -> Result<()> {
     assert_eq!(
         printed.lines().last().unwrap_or_default(),
         "eval: 3 cases, k=1: pass^k 1.000 (95% interval 0.292–1.000), per-run pass rate 1.000"
+    );
+    Ok(())
+}
+
+/// Two cases that list different messages of one thread are one unit: the join reads the thread
+/// key each run recorded (run.json's `requested`), not the pointers the cases list. The probe
+/// case's `/100` and its reply `/101` are of one thread, and no pointer of theirs is the same.
+#[test]
+fn cases_of_one_thread_are_one_unit_though_they_list_other_messages() -> Result<()> {
+    let rig = judge_rig(
+        "eval-units-thread-key",
+        &[
+            ("thread-root", &format!("{RECORD}\texists\tyes\n"), "", None),
+            (
+                "thread-reply",
+                &format!("{RECORD}\texists\tyes\n"),
+                "",
+                None,
+            ),
+        ],
+    )?;
+    fs::write(
+        rig.cases.join("thread-reply/threads.txt"),
+        "echo:C0EXAMPLE01/101\n",
+    )?;
+    let output = rig.run_on("out", "1", "2", free_ports(2)?, &["--max-cost", "5"], &[])?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let out = rig.root.join("out");
+    let plan: Value = serde_json::from_slice(&fs::read(out.join("plan.json"))?)?;
+    let threads: Vec<&Value> = plan
+        .get("cases")
+        .and_then(Value::as_array)
+        .context("cases")?
+        .iter()
+        .map(|case| case.get("threads").unwrap_or(&Value::Null))
+        .collect();
+    assert_eq!(
+        threads,
+        [
+            &json!(["echo:C0EXAMPLE01/101"]),
+            &json!(["echo:C0EXAMPLE01/100"])
+        ],
+        "the cases list different pointers: {plan}"
+    );
+    // Each run recorded the one thread key its pointer names.
+    for id in ["thread-root", "thread-reply"] {
+        let run: Value =
+            serde_json::from_slice(&fs::read(out.join("runs").join(id).join("1/run.json"))?)?;
+        assert_eq!(
+            run.get("requested"),
+            Some(&json!(["echo:C0EXAMPLE01/100"])),
+            "{id}"
+        );
+    }
+    assert!(
+        printed.contains("eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)\n"),
+        "{printed}"
     );
     Ok(())
 }
@@ -4572,8 +4656,10 @@ fn the_units_line_spans_split_out_directories() -> Result<()> {
     fs::create_dir_all(&first)?;
     fs::create_dir_all(&other)?;
     let judge = json!({"model": "claude-opus-5-5", "prompt_sha256": "8fb826b2847f0000", "min_agreement": 0.5});
-    let plan = |ids: &[&str], units: &Value| {
-        json!({"ids": ids, "k": 1, "engine": "replay", "image": "installed", "model": "", "units": units,
+    // Each case of a shard holds its own unit and threads; the summary joins them.
+    let plan = |cases: &Value| {
+        json!({"ids": cases.as_array().map(|cases| cases.iter().map(|case| case["id"].clone()).collect::<Vec<_>>()),
+               "k": 1, "engine": "replay", "image": "installed", "model": "", "cases": cases,
                "judge": judge})
         .to_string()
     };
@@ -4584,7 +4670,8 @@ fn the_units_line_spans_split_out_directories() -> Result<()> {
     };
     fs::write(
         first.join("plan.json"),
-        plan(&["a", "b"], &json!({"a": "u1"})),
+        plan(&json!([{"id": "a", "unit": "u1", "threads": ["T/1"]},
+                     {"id": "b", "unit": null, "threads": ["T/2"]}])),
     )?;
     fs::write(
         first.join("runs.tsv"),
@@ -4597,7 +4684,8 @@ fn the_units_line_spans_split_out_directories() -> Result<()> {
     )?;
     fs::write(
         other.join("plan.json"),
-        plan(&["c", "d"], &json!({"c": "u1"})),
+        plan(&json!([{"id": "c", "unit": "u1", "threads": ["T/3"]},
+                     {"id": "d", "unit": null, "threads": ["T/4"]}])),
     )?;
     fs::write(
         other.join("runs.tsv"),
@@ -4658,6 +4746,99 @@ fn the_units_line_spans_split_out_directories() -> Result<()> {
         fs::write(other.join("calibration.json"), written)?;
         refused_with(&summarize()?, want);
     }
+    Ok(())
+}
+
+/// An out directory of `cases`, each `(id, unit, threads)`, with one passing run of each: a plan
+/// and a runs.tsv as `run` writes them, which `summarize` reads.
+fn out_of_cases(
+    root: &Path,
+    name: &str,
+    cases: &[(&str, Option<&str>, &[&str])],
+) -> Result<PathBuf> {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir)?;
+    let planned: Vec<Value> = cases
+        .iter()
+        .map(|(id, unit, threads)| json!({"id": id, "unit": unit, "threads": threads}))
+        .collect();
+    let ids: Vec<&str> = cases.iter().map(|(id, _, _)| *id).collect();
+    fs::write(
+        dir.join("plan.json"),
+        json!({"ids": ids, "k": 1, "engine": "replay", "image": "installed", "model": "",
+               "cases": planned, "judge": null})
+        .to_string(),
+    )?;
+    let mut runs = String::new();
+    for id in ids {
+        writeln!(runs, "{id}\t1\tpass\t0.5\t3\t0\t1\t10\t0")?;
+    }
+    fs::write(dir.join("runs.tsv"), runs)?;
+    Ok(dir)
+}
+
+/// The units line of `summarize` over out directories `dirs`.
+fn units_line(root: &Path, dirs: &[PathBuf]) -> Result<String> {
+    let mut command = eval(root, root);
+    command.arg("summarize");
+    for dir in dirs {
+        command.arg(dir);
+    }
+    let output = command.output()?;
+    anyhow::ensure!(output.status.success(), "{}", text(&output));
+    String::from_utf8(output.stdout)?
+        .lines()
+        .find(|line| line.contains(" units, k="))
+        .map(str::to_owned)
+        .context("a units line")
+}
+
+/// One run and the same runs summarised as shards give one units line: the join runs over the
+/// cases of every out directory at once, so a thread two shards share joins their cases, and a
+/// unit one shard's case names joins a case of another that names it too.
+#[test]
+fn one_run_and_its_shards_give_the_same_units_line() -> Result<()> {
+    let root = support::scratch("eval-units-shards")?;
+    // a and c read one thread and name different units; b names a's unit and g names c's, so all
+    // four are of one unit, beside the one d and e read together.
+    let cases: [(&str, Option<&str>, &[&str]); 6] = [
+        ("a", Some("u1"), &["T/1"]),
+        ("c", Some("u2"), &["T/1"]),
+        ("b", Some("u1"), &["T/2"]),
+        ("g", Some("u2"), &["T/3"]),
+        ("d", None, &["T/4"]),
+        ("e", None, &["T/4"]),
+    ];
+    let whole = out_of_cases(&root, "whole", &cases)?;
+    let first = out_of_cases(&root, "first", &cases[..2])?;
+    let other = out_of_cases(&root, "other", &cases[2..])?;
+    let one_run = units_line(&root, &[whole])?;
+    assert_eq!(
+        one_run,
+        "eval: 2 units, k=1: pass^k 1.000 (95% interval 0.158–1.000)"
+    );
+    assert_eq!(units_line(&root, &[first, other])?, one_run);
+    Ok(())
+}
+
+/// A case that reads the threads of two groups joins them: a reads T/1, b reads T/2, and c reads
+/// both, so the three are one unit.
+#[test]
+fn a_case_of_two_threads_joins_their_groups() -> Result<()> {
+    let root = support::scratch("eval-units-link")?;
+    let dir = out_of_cases(
+        &root,
+        "out",
+        &[
+            ("a", None, &["T/1"]),
+            ("b", None, &["T/2"]),
+            ("c", None, &["T/1", "T/2"]),
+        ],
+    )?;
+    assert_eq!(
+        units_line(&root, &[dir])?,
+        "eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)"
+    );
     Ok(())
 }
 
@@ -4955,7 +5136,10 @@ fn judge_regression_units_keep_spaces_and_reject_tabs_before_summarizing() -> Re
     let out = root.join("out");
     fs::create_dir(&out)?;
     let mut plan = json!({"ids": ["a", "b", "c"], "k": 1, "engine": "replay",
-        "image": "installed", "model": "", "units": {"a": "one unit", "b": "one unit", "c": "one"}});
+        "image": "installed", "model": "", "judge": null,
+        "cases": [{"id": "a", "unit": "one unit", "threads": []},
+                  {"id": "b", "unit": "one unit", "threads": []},
+                  {"id": "c", "unit": "one", "threads": []}]});
     fs::write(out.join("plan.json"), plan.to_string())?;
     fs::write(
         out.join("runs.tsv"),
@@ -4968,7 +5152,7 @@ fn judge_regression_units_keep_spaces_and_reject_tabs_before_summarizing() -> Re
         "{}",
         text(&output)
     );
-    *plan.pointer_mut("/units/a").context("unit a")? = json!("one\tunit");
+    *plan.pointer_mut("/cases/0/unit").context("unit a")? = json!("one\tunit");
     fs::write(out.join("plan.json"), plan.to_string())?;
     let output = eval(&root, &root).arg("summarize").arg(&out).output()?;
     assert!(!output.status.success(), "{}", text(&output));
