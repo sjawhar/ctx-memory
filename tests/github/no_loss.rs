@@ -443,12 +443,20 @@ pub(super) fn run_configured(
         windows,
         cursors: read_json(&root.join("data/cursors.json"))?,
         backfill: read_json(&root.join("data/backfill.json"))?,
-        github_state: read_json(&root.join("data/sources/github/state.json"))?,
+        github_state: historical_state(&root.join("data/sources/github/state.json"))?,
         github_watch: read_json(&root.join("data/sources/github/watch.json"))?,
         stderr,
     };
     let max = served.max_in_flight.load(Ordering::SeqCst);
     Ok((observed, max, snapshots, requests))
+}
+
+fn historical_state(path: &Path) -> Result<Value> {
+    let mut state = read_json(path)?;
+    if let Some(fields) = state.as_object_mut() {
+        fields.remove("ids");
+    }
+    Ok(state)
 }
 fn pointers(window: &WindowSeen) -> Vec<&str> {
     window

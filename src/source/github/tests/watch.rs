@@ -229,10 +229,15 @@ fn an_item_listed_while_the_watch_file_is_unreadable_is_read_once_it_is_readable
         Some(CURSOR),
         "the stream holds its cursor"
     );
+    assert!(
+        stopped_of(&unread, &stream_id(&tasks()))?,
+        "a stream that holds its cursor while facts cannot be read did not read to its end"
+    );
 
     std::fs::remove_file(&path)?;
     let readable = run(&fake, &next_request(&first, &unread)?, &ruled(60))?;
     let requests = labelled(&readable, "review-request");
+    assert!(!stopped_of(&readable, &stream_id(&tasks()))?);
     assert_eq!(requests.len(), 1, "{:?}", readable.warnings);
     assert!(
         requests

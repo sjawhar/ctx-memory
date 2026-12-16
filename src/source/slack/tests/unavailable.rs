@@ -45,6 +45,7 @@ fn discovered_fetch(request: FetchRequest, api: &FakeSlackApi) -> Result<SourceO
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: streams.clone(),
+        unlisted: false,
     })?;
     let Request::Fetch(fetch) = &request else {
         bail!("expected fetch");

@@ -818,9 +818,24 @@ fn a_stopped_seed_is_retried_next_run_without_moving_cursors() -> Result<()> {
         !log.contains(&format!("seeded 0 open review request(s) of {PUBLIC}")),
         "{log}"
     );
+    // Every stream keeps its cursor. The run could not list the repositories, so it ends each
+    // stream its cursors name held, its cursor unchanged, and the fetch notes that window
+    // beside it; only the cursors themselves must stay as they were.
+    let cursor_values = |bytes: &[u8]| -> Result<Vec<(String, Value)>> {
+        let cursors: Value = serde_json::from_slice(bytes)?;
+        let streams = cursors
+            .pointer("/sources/github")
+            .and_then(Value::as_object)
+            .context("the GitHub source has cursors")?;
+        Ok(streams
+            .iter()
+            .map(|(stream, entry)| (stream.clone(), entry["cursor"].clone()))
+            .collect())
+    };
+    let cursors_after = std::fs::read(root.join("data/cursors.json"))?;
     assert_eq!(
-        std::fs::read(root.join("data/cursors.json"))?,
-        cursors_before
+        cursor_values(&cursors_after)?,
+        cursor_values(&cursors_before)?
     );
     assert_eq!(watched(&root)?.get(&format!("github:{PUBLIC}")), None);
     let requests = served

@@ -211,3 +211,13 @@ pub(super) fn stream_cursor(messages: &[Message], wanted: &str) -> Option<String
         _ => None,
     })
 }
+
+/// Whether stream `wanted`'s end says it stopped before it read to the window end.
+pub(super) fn stream_stopped(messages: &[Message], wanted: &str) -> Option<bool> {
+    messages.iter().find_map(|message| match message {
+        Message::StreamEnd {
+            stream, stopped, ..
+        } if stream == wanted => Some(*stopped),
+        _ => None,
+    })
+}

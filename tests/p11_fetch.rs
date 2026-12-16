@@ -827,6 +827,220 @@ fn a_failed_index_write_back_still_publishes_and_a_fresh_fetch_catches_up() -> R
     Ok(())
 }
 
+/// A `lag.json` this build cannot read costs the lag readings, not the fetch: the fetch says so
+/// in one line, publishes its window, and writes the file again from this window on.
+#[test]
+fn an_unreadable_lag_file_is_said_in_one_line_and_written_again() -> Result<()> {
+    let root = scratch("lag-unreadable")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    fs::create_dir_all(&data)?;
+    fs::write(data.join("lag.json"), "{not json")?;
+    let fetched = shared_fetch(
+        &tree,
+        &root.join("state"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let lines = fetch_lines(&fetched);
+    let written: Value = serde_json::from_slice(&fs::read(data.join("lag.json"))?)?;
+    remove_scratch(&root)?;
+
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("ctx fetch: lag unreadable: "))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(
+        written,
+        serde_json::json!({"version": 1, "sources": {"echo": {
+            "C0EXAMPLE01": "2026-10-25T18:00:00Z",
+            "C0EXAMPLE02": "2026-10-25T18:00:00Z",
+        }}})
+    );
+    Ok(())
+}
+
+/// A `lag.json` the fetch cannot write fails nothing: the window is published and the fetch
+/// says in one line that the lag was not kept.
+#[test]
+fn a_lag_file_that_cannot_be_written_fails_nothing() -> Result<()> {
+    let root = scratch("lag-unwritable")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    fs::create_dir_all(data.join("lag.json"))?;
+    let fetched = shared_fetch(
+        &tree,
+        &root.join("state"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let published = window_id(&fetched)?;
+    let complete = data
+        .join("windows")
+        .join(&published)
+        .join("manifest.json")
+        .is_file();
+    let lines = fetch_lines(&fetched);
+    remove_scratch(&root)?;
+
+    assert!(complete, "the window was not published");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("ctx fetch: lag not kept: "))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+/// The lag lines of a fetch's standard error.
+fn lag_lines(output: &Output) -> Vec<String> {
+    fetch_lines(output)
+        .into_iter()
+        .filter(|line| line.starts_with("ctx fetch: lag: "))
+        .collect()
+}
+
+/// A source whose stream fails, or which fails as a whole, still prints its line, and the line
+/// grows from the last window in which the stream read to its end: a failure holds a stream
+/// back as a stop does. One fetch reads both streams; the next fails one of them; the third
+/// fails the source before it says hello, so the run vouches for no stream list and its line
+/// names no stream, though its configuration names both.
+#[test]
+fn a_failing_source_says_how_far_behind_it_falls() -> Result<()> {
+    let root = scratch("lag-failing")?;
+    let tree = tree(&root)?;
+    let state = root.join("state");
+    let mut lines = Vec::new();
+    for (window_end, knob) in [
+        ("2026-10-25T18:00:00Z", None),
+        (
+            "2026-10-25T19:00:00Z",
+            Some(("ECHO_FAIL_STREAM", "C0EXAMPLE02")),
+        ),
+        ("2026-10-25T21:00:00Z", Some(("ECHO_EXIT", "1"))),
+    ] {
+        let output = command(&tree, &state)?
+            .envs(knob)
+            .args(["fetch", "--window-end", window_end])
+            .output()
+            .context("running ctx fetch")?;
+        lines.push(lag_lines(&output));
+    }
+    remove_scratch(&root)?;
+
+    assert_eq!(
+        lines,
+        [
+            vec!["ctx fetch: lag: source echo 0 s (stream C0EXAMPLE01)".to_owned()],
+            vec!["ctx fetch: lag: source echo 3600 s (stream C0EXAMPLE02)".to_owned()],
+            vec!["ctx fetch: lag: source echo 10800 s (stream unlisted)".to_owned()],
+        ]
+    );
+    Ok(())
+}
+
+/// A hello that lists its streams vouches for them even when it also says `unlisted`: the list
+/// wins over a flag that contradicts it, so the lag the run shows is not hidden. The echo source
+/// ends C0EXAMPLE02 stopped in each run, so its lag grows from the first run's window end.
+#[test]
+fn a_hello_that_lists_its_streams_vouches_for_them_though_it_says_unlisted() -> Result<()> {
+    let root = scratch("lag-unlisted-listed")?;
+    let tree = tree(&root)?;
+    let state = root.join("state");
+    let mut lines = Vec::new();
+    for window_end in ["2026-10-25T18:00:00Z", "2026-10-25T21:00:00Z"] {
+        let output = command(&tree, &state)?
+            .env("ECHO_HELLO_UNLISTED", "1")
+            .env("ECHO_STOP_STREAM", "C0EXAMPLE02")
+            .args(["fetch", "--window-end", window_end])
+            .output()
+            .context("running ctx fetch")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        lines.push(lag_lines(&output));
+    }
+    remove_scratch(&root)?;
+
+    assert_eq!(
+        lines,
+        [
+            vec!["ctx fetch: lag: source echo 0 s (stream C0EXAMPLE01)".to_owned()],
+            vec!["ctx fetch: lag: source echo 10800 s (stream C0EXAMPLE02)".to_owned()],
+        ]
+    );
+    Ok(())
+}
+
+/// A fetch that publishes no window prints no lag line and leaves `lag.json` as the last
+/// published window left it: the lag counts only windows the ingest can read. The second
+/// fetch stops at publishing, because a window of its own id appears while its source runs.
+#[test]
+fn a_fetch_that_publishes_no_window_says_no_lag_and_keeps_the_lag_file() -> Result<()> {
+    let root = scratch("lag-unpublished")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    shared_fetch(
+        &tree,
+        &root.join("first"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let kept = fs::read(data.join("lag.json"))?;
+    let request = root.join("request.json");
+    let go = root.join("go");
+    let fetch = command(&tree, &root.join("second"))?
+        .env("CTX_DATA_DIR", &data)
+        .env("ECHO_REQUEST_OUT", &request)
+        .env("ECHO_WAIT_FOR", &go)
+        .args(["fetch", "--window-end", "2026-10-25T22:00:00Z"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("starting ctx fetch")?;
+    wait_for_file(&request)?;
+    let windows = data.join("windows");
+    let staged = fs::read_dir(&windows)?
+        .filter_map(Result::ok)
+        .find_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_prefix(".tmp-").map(str::to_owned)
+        })
+        .context("the fetch staged a window")?;
+    fs::create_dir(windows.join(&staged))?;
+    fs::write(&go, "")?;
+    let output = fetch.wait_with_output().context("waiting for ctx fetch")?;
+    let after = fs::read(data.join("lag.json"))?;
+    remove_scratch(&root)?;
+
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(output.status.code(), Some(0), "{said}");
+    assert!(said.contains("already exists"), "{said}");
+    assert_eq!(
+        String::from_utf8_lossy(&after),
+        String::from_utf8_lossy(&kept),
+        "lag.json moved with no window published"
+    );
+    assert_eq!(lag_lines(&output), Vec::<String>::new(), "{said}");
+    Ok(())
+}
+
 #[test]
 fn a_damaged_kept_index_is_rebuilt() -> Result<()> {
     let root = scratch("index-damaged")?;

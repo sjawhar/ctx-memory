@@ -461,6 +461,8 @@ fn a_closed_pull_request_leaves_the_watch_list() -> Result<()> {
     assert!(labelled(&outcome, "review-request").is_empty());
     assert_eq!(fake.fact_queries(), 1);
     assert_eq!(watched_numbers(&first)?, Vec::<u64>::new());
+    // Control: every watched item's facts were read, so the stream read to its end.
+    assert!(!stopped_of(&outcome, &stream_id(&tasks()))?);
     Ok(())
 }
 
@@ -484,6 +486,8 @@ fn a_spent_facts_budget_leaves_the_rest_in_the_watch_list() -> Result<()> {
         ),
         "{warned:?}"
     );
+    // Items 11 and 12 wait on the watch list for a later run: the stream stopped short.
+    assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
     Ok(())
 }
 
@@ -505,6 +509,7 @@ fn an_unanswered_fact_query_keeps_its_items_in_the_watch_list() -> Result<()> {
         ),
         "{warned:?}"
     );
+    assert!(stopped_of(&outcome, &stream_id(&tasks()))?);
     Ok(())
 }
 

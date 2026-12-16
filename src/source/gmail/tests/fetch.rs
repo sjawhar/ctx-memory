@@ -31,6 +31,17 @@ fn gmail_uses_history_id_cursor() -> Result<()> {
             Some("1000@2026-10-25T18:00:00Z".to_owned())
         ))
     );
+    // The walk read every change Gmail named: the stream read to the window end.
+    assert_eq!(stopped(&messages), Some(false));
+    // Control: a stream that read to the window end is 0 s behind, however long ago it last
+    // did.
+    let six_hours_before =
+        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
+            .map(|lag| lag.seconds),
+        Some(0)
+    );
     assert_eq!(
         api.calls.into_inner(),
         vec!["history 850", "messages get aaaaaaaaaaaaaaaa"]
@@ -130,6 +141,9 @@ fn gmail_holds_the_cursor_for_a_message_newer_than_the_window() -> Result<()> {
         stream_end(&messages),
         Some((StreamStatus::Ok, Some("850".to_owned())))
     );
+    // A message after the window end belongs to the next window; the stream read to this
+    // window's end.
+    assert_eq!(stopped(&messages), Some(false));
     Ok(())
 }
 
@@ -463,6 +477,16 @@ fn gmail_lists_a_long_gap_one_slice_at_a_time() -> Result<()> {
             Some("2026-10-01T00:00:00Z/2026-10-08T00:00:00Z#4242".to_owned())
         ))
     );
+    // The slice ends before the window end, so the stream stopped short of it.
+    assert_eq!(stopped(&messages), Some(true));
+    // So the fetch counts its lag on from the last window it read to its end.
+    let six_hours_before =
+        DateTime::parse_from_rfc3339("2026-10-25T12:00:00Z")?.with_timezone(&Utc);
+    assert_eq!(
+        crate::lag::testing::lag_after(&request, &messages, six_hours_before)?
+            .map(|lag| lag.seconds),
+        Some(21_600)
+    );
     let calls = api.calls.into_inner();
     assert_eq!(calls.first().map(String::as_str), Some("profile"));
     assert!(
@@ -698,6 +722,7 @@ fn gmail_walks_a_long_history_a_bounded_number_of_messages_at_a_time() -> Result
             ))
         ))
     );
+    assert_eq!(stopped(&messages), Some(true));
     let last = ids.last().context("the history names messages")?;
     assert!(!api.calls.borrow().contains(&format!("messages get {last}")));
     Ok(())

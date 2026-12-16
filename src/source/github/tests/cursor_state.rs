@@ -687,6 +687,8 @@ fn a_review_held_past_the_window_is_stored_by_the_next_run_whatever_graphql_says
         cursor_of(&first, &stream_id(&subject))?.as_deref(),
         Some(WINDOW_END)
     );
+    // A review held past the window end is no stop: the stream read to the window's end.
+    assert!(!stopped_of(&first, &stream_id(&subject))?);
 
     let second = run(
         &fake,

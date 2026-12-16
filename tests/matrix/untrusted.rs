@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::fixtures::{
     cursor_at, cursors, every_stream_ok, homeserver, ms, paths, pointer, records, remove, scratch,
-    texts, warnings, Fetch, ALICE, BOB, BOOKS, CODES, FAMILY,
+    stopped, texts, warnings, Fetch, ALICE, BOB, BOOKS, CODES, FAMILY,
 };
 
 const MALLORY: &str = "@mallory:example.org";
@@ -255,6 +255,8 @@ fn the_lookups_an_edit_flood_asks_for_are_cached_and_capped_per_room() -> Result
         "{:?}",
         warnings(&second)
     );
+    // The lookups stopped the room short of the window end.
+    assert_eq!(stopped(&second).get(FAMILY), Some(&true));
 
     let third = Fetch::new(&server, &dir)
         .with("sync", json!("off"))
@@ -265,6 +267,7 @@ fn the_lookups_an_edit_flood_asks_for_are_cached_and_capped_per_room() -> Result
         texts(&third),
         [(pointer(FAMILY, &after), "After the flood".to_owned())]
     );
+    assert_eq!(stopped(&third).get(FAMILY), Some(&false));
     Ok(())
 }
 

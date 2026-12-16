@@ -594,6 +594,16 @@ pub(super) fn cursor_of(outcome: &SourceOutcome, stream: &str) -> Result<Option<
     Ok(result.cursor.clone())
 }
 
+/// Whether `stream`'s successful end says it stopped before it read to the window end.
+pub(super) fn stopped_of(outcome: &SourceOutcome, stream: &str) -> Result<bool> {
+    let result = outcome
+        .streams
+        .get(stream)
+        .context("the repository has a stream result")?;
+    assert_eq!(result.status, StreamStatus::Ok, "{:?}", result.error);
+    Ok(result.stopped)
+}
+
 /// A repository whose issues listing is empty under both window starts the tests use, and
 /// whose default branch has no commit.
 pub(super) fn quiet(fake: &FakeGithub, subject: &Repo) {
@@ -634,6 +644,8 @@ fn request_scratch_lives_until_the_last_request_is_dropped() -> Result<()> {
             warnings: Vec::new(),
             verbatim: None,
             error: None,
+            unlisted: false,
+            hello: true,
         },
     )?;
     drop(first);

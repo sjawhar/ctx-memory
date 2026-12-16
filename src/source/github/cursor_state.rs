@@ -20,7 +20,8 @@ pub(super) const STATE_FILE: &str = "state.json";
 /// answered `304` on a later run. The file is deleted on sight.
 pub(super) const OLD_ETAGS_FILE: &str = "etags.json";
 
-/// What one run leaves the next, in [`STATE_FILE`].
+/// What one run leaves the next, in [`STATE_FILE`]. A field this build does not know is
+/// ignored, so an earlier build reads a file a later one wrote.
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct State {
     /// The stream the last run stopped at, which the next run reads first.
@@ -33,6 +34,11 @@ pub(super) struct State {
     /// stopped, or failed is read through REST, so nothing it listed waits on a later change.
     #[serde(default)]
     pub(super) settled: BTreeMap<String, String>,
+    /// Each repository stream's GitHub id, as the last listing that named it gave it. While a
+    /// listing is refused, a run tells by it which of the streams its cursors name the
+    /// deployment excludes by id ([`super::unreached_streams`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) ids: BTreeMap<String, u64>,
 }
 
 impl State {
@@ -82,6 +88,7 @@ impl State {
     pub(super) fn retain(&mut self, streams: &[String]) {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();
         self.settled.retain(|stream, _| planned.contains(&**stream));
+        self.ids.retain(|stream, _| planned.contains(&**stream));
     }
 
     pub(super) fn save(&self, dir: &Path) -> Result<()> {

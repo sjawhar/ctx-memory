@@ -129,6 +129,12 @@ pub enum Message {
         verbatim: bool,
         #[serde(default)]
         streams: Vec<String>,
+        /// Whether the source could list none of its streams this run, as when GitHub refuses
+        /// every repository listing and no listing recorded an id: `streams` is then empty for
+        /// want of an answer, not because the source has none. Absent means `streams` is the
+        /// source's own list, so a source that always lists its streams leaves it out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unlisted: bool,
     },
     /// Delivers one normalized record.
     Record(Box<Record>),
@@ -146,6 +152,12 @@ pub enum Message {
         cursor: Option<String>,
         #[serde(default)]
         error: Option<String>,
+        /// Whether a successful stream stopped before it read to the window end, as a stream
+        /// whose request budget ran out does. Absent means it read to its end, so a source
+        /// that never stops short leaves it out, and a stream that read to its end is written
+        /// without it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
 }
 
@@ -510,7 +522,8 @@ fn timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|timestamp| timestamp.with_timezone(&Utc))
 }
 
-/// Emits a fetch stream's warnings, then its records, then its terminal `StreamEnd`.
+/// Emits a fetch stream's warnings, then its records, then its terminal `StreamEnd`, for a
+/// stream that reads to the window end whenever it succeeds.
 ///
 /// On success the stream ends `Ok` at `cursor`; on failure it ends `Error` with the cause and
 /// no cursor, so a failing stream does not advance its position.
@@ -521,6 +534,21 @@ fn timestamp(value: &str) -> Option<DateTime<Utc>> {
 pub fn emit_stream(
     stream: &str,
     collected: Result<(Vec<String>, Vec<Record>, String)>,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    emit_stream_with_stop(stream, collected, false, sink)
+}
+
+/// Emits a fetch stream as [`emit_stream`] does, and marks its successful end `stopped` when
+/// the stream stopped before it read to the window end.
+///
+/// # Errors
+///
+/// Returns an error when the sink cannot accept a message.
+pub fn emit_stream_with_stop(
+    stream: &str,
+    collected: Result<(Vec<String>, Vec<Record>, String)>,
+    stopped: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     match collected {
@@ -539,6 +567,7 @@ pub fn emit_stream(
                 status: StreamStatus::Ok,
                 cursor: Some(cursor),
                 error: None,
+                stopped,
             })
         }
         Err(error) => sink(Message::StreamEnd {
@@ -546,6 +575,7 @@ pub fn emit_stream(
             status: StreamStatus::Error,
             cursor: None,
             error: Some(format!("{error:#}")),
+            stopped: false,
         }),
     }
 }
@@ -572,6 +602,9 @@ pub struct StreamResult {
     pub status: StreamStatus,
     pub cursor: Option<String>,
     pub error: Option<String>,
+    /// Whether the stream ended `Ok` but stopped before it read to the window end.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// The validated records, stream results, and warnings from one source execution.
@@ -582,6 +615,14 @@ pub struct SourceOutcome {
     pub warnings: Vec<SourceWarning>,
     pub verbatim: Option<bool>,
     pub error: Option<String>,
+    /// Whether the source's hello said it could list none of its streams this run: the fetch
+    /// keeps counting their lag ([`crate::lag`]). It fails nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
+    /// Whether the source sent its hello. A run without one vouches for no stream list, whatever
+    /// streams the session marked failed for it ([`crate::lag`]).
+    #[serde(skip)]
+    pub hello: bool,
 }
 
 impl SourceOutcome {
@@ -604,6 +645,7 @@ pub struct Session<'a> {
     planned: BTreeSet<String>,
     hello: bool,
     verbatim: Option<bool>,
+    unlisted: bool,
     records: Vec<Record>,
     streams: BTreeMap<String, StreamResult>,
     warnings: Vec<SourceWarning>,
@@ -620,6 +662,7 @@ impl<'a> Session<'a> {
             planned: candidate_streams(request),
             hello: false,
             verbatim: None,
+            unlisted: false,
             records: Vec::new(),
             streams: BTreeMap::new(),
             warnings: Vec::new(),
@@ -647,7 +690,8 @@ impl<'a> Session<'a> {
                 status,
                 cursor,
                 error,
-            } => self.accept_stream_end(stream, status, cursor, error),
+                stopped,
+            } => self.accept_stream_end(stream, status, cursor, error, stopped),
         }
     }
 
@@ -664,6 +708,8 @@ impl<'a> Session<'a> {
                 warnings: self.warnings,
                 verbatim: None,
                 error: Some(error),
+                unlisted: false,
+                hello: false,
             };
         }
         if let Some(error) = run_error.as_deref() {
@@ -677,6 +723,8 @@ impl<'a> Session<'a> {
             warnings: self.warnings,
             verbatim: self.verbatim,
             error: run_error,
+            unlisted: self.unlisted,
+            hello: true,
         }
     }
 
@@ -687,6 +735,7 @@ impl<'a> Session<'a> {
             ops,
             verbatim,
             streams,
+            unlisted,
         } = message
         else {
             bail!("source must emit hello before other messages");
@@ -708,6 +757,7 @@ impl<'a> Session<'a> {
         }
         self.hello = true;
         self.verbatim = Some(verbatim);
+        self.unlisted = unlisted;
         Ok(Accepted::Hello)
     }
 
@@ -744,6 +794,7 @@ impl<'a> Session<'a> {
                         status: StreamStatus::Error,
                         cursor: None,
                         error: Some("record emitted after stream_end".to_owned()),
+                        stopped: false,
                     },
                 );
                 bail!(
@@ -769,6 +820,7 @@ impl<'a> Session<'a> {
         status: StreamStatus,
         cursor: Option<String>,
         error: Option<String>,
+        stopped: bool,
     ) -> Result<Accepted> {
         if !matches!(self.request, Request::Fetch(_)) {
             bail!("resolve sources must not emit stream_end");
@@ -784,6 +836,7 @@ impl<'a> Session<'a> {
                     status: StreamStatus::Error,
                     cursor: None,
                     error: Some(error.clone()),
+                    stopped: false,
                 },
             );
             bail!("{error}");
@@ -801,6 +854,7 @@ impl<'a> Session<'a> {
                 status,
                 cursor,
                 error,
+                stopped: stopped && status == StreamStatus::Ok,
             },
         );
         Ok(Accepted::StreamEnd)
@@ -818,6 +872,7 @@ impl<'a> Session<'a> {
                         status: StreamStatus::Error,
                         cursor: None,
                         error: Some(error.to_owned()),
+                        stopped: false,
                     },
                 );
             }
@@ -848,136 +903,4 @@ fn candidate_streams(request: &Request) -> BTreeSet<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use anyhow::{Context as _, Result};
-    use chrono::{TimeZone as _, Utc};
-
-    use super::{
-        FetchRequest, Message, Op, Request, Session, SourceRef, StreamStatus, PROTOCOL_VERSION,
-    };
-    use crate::pointer::Schemes;
-    use crate::record::Record;
-
-    fn request() -> Result<Request> {
-        let window_end = Utc
-            .timestamp_opt(1_700_000_000, 0)
-            .single()
-            .context("constructing test timestamp")?;
-        Ok(Request::Fetch(FetchRequest {
-            protocol: PROTOCOL_VERSION,
-            source: SourceRef {
-                id: "echo".to_owned(),
-                kind: "echo".to_owned(),
-                scheme: "echo".to_owned(),
-            },
-            config: serde_json::json!({ "streams": ["C0EXAMPLE01"] }),
-            window_end,
-            backfill_hours: 24,
-            cursors: std::collections::BTreeMap::default(),
-            discovered: Vec::new(),
-            state_dir: std::env::temp_dir(),
-            exclude: Vec::new(),
-        }))
-    }
-
-    fn hello() -> Message {
-        Message::Hello {
-            protocol: PROTOCOL_VERSION,
-            scheme: "echo".to_owned(),
-            ops: vec![Op::Fetch],
-            verbatim: true,
-            streams: vec!["C0EXAMPLE01".to_owned()],
-        }
-    }
-
-    fn record() -> Result<Record> {
-        let ts = Utc
-            .timestamp_opt(1_699_999_999, 0)
-            .single()
-            .context("constructing record timestamp")?;
-        Ok(Record {
-            pointer: "echo:C0EXAMPLE01/record".to_owned(),
-            stream: "C0EXAMPLE01".to_owned(),
-            ts,
-            label: None,
-            author: None,
-            author_id: None,
-            thread: None,
-            title: None,
-            url: None,
-            text: "record".to_owned(),
-            aliases: Vec::new(),
-            context: false,
-            raw: serde_json::Value::Null,
-        })
-    }
-
-    #[test]
-    fn errored_stream_end_cannot_propose_a_cursor() -> Result<()> {
-        let request = request()?;
-        let schemes = Schemes::new(["echo".to_owned()]);
-        let mut session = Session::new(&request, &schemes);
-        session.accept(hello())?;
-        let rejected = session.accept(Message::StreamEnd {
-            stream: "C0EXAMPLE01".to_owned(),
-            status: StreamStatus::Error,
-            cursor: Some("unexpected".to_owned()),
-            error: Some("failed".to_owned()),
-        });
-        let error = rejected.err().context("errored stream accepted a cursor")?;
-        let outcome = session.finish(Err(error));
-
-        let stream = outcome
-            .streams
-            .get("C0EXAMPLE01")
-            .context("failed stream is recorded")?;
-        assert_eq!(stream.status, StreamStatus::Error);
-        assert_eq!(stream.cursor, None);
-        Ok(())
-    }
-
-    #[test]
-    fn records_after_stream_end_fail_the_stream() -> Result<()> {
-        let request = request()?;
-        let schemes = Schemes::new(["echo".to_owned()]);
-        let mut session = Session::new(&request, &schemes);
-        session.accept(hello())?;
-        session.accept(Message::StreamEnd {
-            stream: "C0EXAMPLE01".to_owned(),
-            status: StreamStatus::Ok,
-            cursor: Some("cursor".to_owned()),
-            error: None,
-        })?;
-        let rejected = session.accept(Message::Record(Box::new(record()?)));
-        let error = rejected
-            .err()
-            .context("record after stream end was accepted")?;
-        let outcome = session.finish(Err(error));
-
-        let stream = outcome
-            .streams
-            .get("C0EXAMPLE01")
-            .context("failed stream is recorded")?;
-        assert_eq!(stream.status, StreamStatus::Error);
-        assert_eq!(stream.cursor, None);
-        Ok(())
-    }
-
-    /// Every answer quotes a record's pointer whole, so a source may not name one, or a
-    /// thread, longer than `MAX_POINTER_BYTES`.
-    #[test]
-    fn a_pointer_longer_than_the_bound_is_refused() -> Result<()> {
-        let request = request()?;
-        let schemes = Schemes::new(["echo".to_owned()]);
-        let mut session = Session::new(&request, &schemes);
-        session.accept(hello())?;
-        let mut long = record()?;
-        long.pointer = format!("echo:C0EXAMPLE01/{}", "x".repeat(super::MAX_POINTER_BYTES));
-        let mut threaded = record()?;
-        threaded.thread = Some(long.pointer.clone());
-        assert!(session.accept(Message::Record(Box::new(long))).is_err());
-        assert!(session.accept(Message::Record(Box::new(threaded))).is_err());
-        assert!(session.accept(Message::Record(Box::new(record()?))).is_ok());
-        Ok(())
-    }
-}
+mod tests;

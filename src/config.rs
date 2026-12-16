@@ -475,6 +475,13 @@ impl DataDir {
         self.root.join("backfill.json")
     }
 
+    /// The end of the newest window in which each source's streams read to their end
+    /// ([`crate::lag`]).
+    #[must_use]
+    pub fn lag(&self) -> PathBuf {
+        self.root.join("lag.json")
+    }
+
     /// The origin windows `ctx fetch --replay` has replayed of the cohort file named `cohort`
     /// ([`crate::replay`]).
     #[must_use]

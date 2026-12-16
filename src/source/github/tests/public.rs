@@ -290,7 +290,8 @@ fn a_public_repository_github_does_not_answer_is_read_by_the_next_fetch() -> Res
 }
 
 /// The content net applies to a public repository as to an installed one: one whose id the
-/// deployment excludes is withheld, and nothing of it is read.
+/// deployment excludes is withheld, and nothing of it is read. Its List-ID is not declared, so
+/// the job log names it and that List-ID, and the run's warnings do not.
 #[test]
 fn a_public_repository_the_deployment_excludes_by_id_is_withheld() -> Result<()> {
     let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
@@ -310,12 +311,28 @@ fn a_public_repository_the_deployment_excludes_by_id_is_withheld() -> Result<()>
         .borrow()
         .iter()
         .all(|url| !url.contains(UPSTREAM)));
+    let logged = crate::source::content_net::tests::take_logged();
     assert_eq!(
-        crate::source::content_net::tests::take_logged(),
-        [format!(
+        logged.first(),
+        Some(&format!(
             r#"{{"event":"withheld","reason":"private-repository-id","pointer":"{}"}}"#,
             stream_id(&upstream())
-        )]
+        ))
+    );
+    assert!(
+        logged.get(1).is_some_and(|line| line.starts_with(
+            "github: repository 2002, which the deployment excludes by id, is example-upstream/tasks now;"
+        )),
+        "{logged:?}"
+    );
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .all(|warning| !warning.message.contains("example-upstream/tasks")),
+        "{:?}",
+        outcome.warnings
     );
     Ok(())
 }

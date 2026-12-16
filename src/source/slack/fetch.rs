@@ -204,6 +204,7 @@ pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: streams.clone(),
+        unlisted: false,
     })?;
     for warning in warnings {
         sink(Message::Warning {
@@ -224,6 +225,7 @@ pub(super) fn emit_resolve_hello(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 
@@ -430,7 +432,11 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     names.sent(&record);
                     sink(Message::Record(Box::new(record)))?;
                 }
-                ends.push(successful_channel_end(channel, end));
+                ends.push(successful_channel_end(
+                    channel,
+                    end,
+                    span.end < span.window_end,
+                ));
             }
             Err(error) if unavailable_discovered_channel(&error, channel, config) => {
                 let end = channel_cursor(request.window_end);
@@ -445,7 +451,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     through: ReadThrough::NotFound,
                 };
                 archive_reads.push((channel.clone(), not_found, request.window_end));
-                ends.push(successful_channel_end(channel, end));
+                ends.push(successful_channel_end(channel, end, false));
             }
             Err(error) => {
                 ends.push(Message::StreamEnd {
@@ -453,6 +459,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                     status: StreamStatus::Error,
                     cursor: None,
                     error: Some(format!("{error:#}")),
+                    stopped: false,
                 });
             }
         }
@@ -574,12 +581,13 @@ fn channel_cursor(at: DateTime<Utc>) -> String {
         .to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
-fn successful_channel_end(channel: &str, cursor: String) -> Message {
+fn successful_channel_end(channel: &str, cursor: String, stopped: bool) -> Message {
     Message::StreamEnd {
         stream: channel.to_owned(),
         status: StreamStatus::Ok,
         cursor: Some(cursor),
         error: None,
+        stopped,
     }
 }
 

@@ -240,6 +240,7 @@ fn emit_fetch_hello(
         ops: vec![Op::Fetch],
         verbatim: false,
         streams: config.calendars.clone(),
+        unlisted: false,
     })
 }
 
@@ -253,6 +254,7 @@ fn emit_resolve_hello(
         ops: vec![Op::Fetch],
         verbatim: false,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 

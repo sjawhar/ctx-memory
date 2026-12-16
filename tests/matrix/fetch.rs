@@ -7,9 +7,9 @@ use ctx_memory::source::StreamStatus;
 use serde_json::json;
 
 use crate::fixtures::{
-    at, cursor_at, cursors, ends, homeserver, ms, paths, planned, pointer, records, remove,
-    room_reads, scratch, texts, touched, untouched, warnings, Fetch, ALICE, BANK, BOB, BOOKS,
-    CODES, FAMILY,
+    at, cursor_at, cursors, ends, homeserver, lag_after, ms, paths, planned, pointer, records,
+    remove, room_reads, scratch, stopped, texts, touched, untouched, warnings, Fetch, ALICE, BANK,
+    BOB, BOOKS, CODES, FAMILY, WINDOW_END,
 };
 use crate::support::fake_matrix::{query, FakeMatrix};
 
@@ -68,6 +68,11 @@ fn a_first_fetch_reads_the_backfill_window_and_names_the_newest_event() -> Resul
     assert_eq!(
         cursors(&messages).get(FAMILY),
         Some(&cursor_at(&newest, -60)?)
+    );
+    // The room was read to its end.
+    assert_eq!(
+        stopped(&messages),
+        BTreeMap::from([(FAMILY.to_owned(), false)])
     );
     Ok(())
 }
@@ -181,6 +186,13 @@ fn a_room_further_behind_than_the_budget_moves_its_cursor_every_run() -> Result<
         "{:?}",
         warnings(&first)
     );
+    // The budget stopped the room short of the window end.
+    assert_eq!(stopped(&first), BTreeMap::from([(FAMILY.to_owned(), true)]));
+    // So the fetch counts its lag on from the last window it read to its end.
+    assert_eq!(
+        lag_after(&first, WINDOW_END, "2026-10-25T12:00:00Z")?,
+        Some(21_600)
+    );
     position = cursors(&first);
 
     let second = Fetch::new(&server, &dir)
@@ -204,6 +216,15 @@ fn a_room_further_behind_than_the_budget_moves_its_cursor_every_run() -> Result<
     assert_eq!(
         cursors(&third).get(FAMILY),
         Some(&cursor_at(last, -500 + 249)?)
+    );
+    assert_eq!(
+        stopped(&third),
+        BTreeMap::from([(FAMILY.to_owned(), false)])
+    );
+    // Control: read to the window end, the room is 0 s behind.
+    assert_eq!(
+        lag_after(&third, WINDOW_END, "2026-10-25T12:00:00Z")?,
+        Some(0)
     );
     Ok(())
 }
@@ -240,6 +261,11 @@ fn one_run_reads_at_most_fifty_pages_of_a_room_and_the_rest_of_the_rooms_too() -
     assert!(warnings(&first)
         .iter()
         .any(|warning| warning.contains("50 pages")));
+    // Fifty pages stopped the busy room short of the window end; the other was read to its end.
+    assert_eq!(
+        stopped(&first),
+        BTreeMap::from([(BOOKS.to_owned(), false), (FAMILY.to_owned(), true)])
+    );
 
     let second = Fetch::new(&server, &dir)
         .with("sync", json!("off"))
@@ -247,6 +273,10 @@ fn one_run_reads_at_most_fifty_pages_of_a_room_and_the_rest_of_the_rooms_too() -
         .run()?;
     remove(&dir)?;
     assert_eq!(family(&second), 50);
+    assert_eq!(
+        stopped(&second),
+        BTreeMap::from([(BOOKS.to_owned(), false), (FAMILY.to_owned(), false)])
+    );
     Ok(())
 }
 
@@ -753,6 +783,12 @@ fn an_event_after_the_window_end_waits_and_holds_what_follows_it() -> Result<()>
         [(pointer(FAMILY, &early), "Before the window end".to_owned())]
     );
     assert_eq!(cursors(&first).get(FAMILY), Some(&cursor_at(&early, -60)?));
+    // An event after the window end belongs to the next window: the room read to this one's
+    // end.
+    assert_eq!(
+        stopped(&first),
+        BTreeMap::from([(FAMILY.to_owned(), false)])
+    );
 
     let second = Fetch::new(&server, &dir)
         .with("sync", json!("off"))

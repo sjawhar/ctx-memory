@@ -9,9 +9,9 @@ use serde_json::Value;
 use crate::api::client;
 use crate::api::google::{self, Google};
 use crate::source::{
-    latest_believable, slice_cursor, slice_end, token_cursor, window_start, FetchRequest, Message,
-    Op, ResolveRequest, SliceCursor, StreamStatus, TokenCursor, CLOCK_SKEW_MARGIN, MAX_SLICE_DAYS,
-    PROTOCOL_VERSION,
+    emit_stream_with_stop, latest_believable, slice_cursor, slice_end, token_cursor, window_start,
+    FetchRequest, Message, Op, ResolveRequest, SliceCursor, TokenCursor, CLOCK_SKEW_MARGIN,
+    MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, ContentNet, Hit};
@@ -244,6 +244,7 @@ pub(super) fn emit_fetch_hello(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: vec![STREAM.to_owned()],
+        unlisted: false,
     })
 }
 
@@ -257,6 +258,7 @@ pub(super) fn emit_resolve_hello(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 
@@ -266,6 +268,9 @@ struct Collected {
     cursor: String,
     /// Messages dated later than any clock has reached, which this window stores at its end.
     skewed: BTreeSet<String>,
+    /// Whether the read stopped before the window end: a history walk that reached
+    /// `MAX_HISTORY_MESSAGES`, or a listing whose slice ends before the window does.
+    stopped: bool,
 }
 
 pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
@@ -291,7 +296,7 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
                 Ok(record)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((records, collected.cursor))
+        Ok((records, collected.cursor, collected.stopped))
     });
     for warning in warnings {
         sink(Message::Warning {
@@ -299,25 +304,9 @@ pub(super) fn fetch_with_api<C: GmailApi + ?Sized>(
             message: warning,
         })?;
     }
-    match result {
-        Ok((records, cursor)) => {
-            for record in records {
-                sink(Message::Record(Box::new(record)))?;
-            }
-            sink(Message::StreamEnd {
-                stream: STREAM.to_owned(),
-                status: StreamStatus::Ok,
-                cursor: Some(cursor),
-                error: None,
-            })
-        }
-        Err(error) => sink(Message::StreamEnd {
-            stream: STREAM.to_owned(),
-            status: StreamStatus::Error,
-            cursor: None,
-            error: Some(format!("{error:#}")),
-        }),
-    }
+    let stopped = result.as_ref().is_ok_and(|(_, _, stopped)| *stopped);
+    let collected = result.map(|(records, cursor, _)| (Vec::new(), records, cursor));
+    emit_stream_with_stop(STREAM, collected, stopped, sink)
 }
 
 /// Collects the messages of one fetch: by history when the cursor names a history ID, else by
@@ -436,6 +425,7 @@ fn collect_from_history<C: GmailApi + ?Sized>(
                 messages,
                 cursor: start.resume_at(last_complete),
                 skewed,
+                stopped: true,
             });
         }
         let mut batch = Vec::new();
@@ -468,6 +458,7 @@ fn collect_from_history<C: GmailApi + ?Sized>(
                 messages,
                 cursor: start.resume_at(last_complete),
                 skewed,
+                stopped: false,
             });
         }
         messages.extend(batch);
@@ -484,6 +475,7 @@ fn collect_from_history<C: GmailApi + ?Sized>(
         messages,
         cursor: token_cursor(history.latest.as_deref().unwrap_or(start.id), window_end),
         skewed,
+        stopped: false,
     })
 }
 
@@ -572,6 +564,7 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
             messages: listed.messages,
             cursor: slice_cursor(Some(began), end, &next),
             skewed: listed.skewed,
+            stopped: true,
         });
     }
     let listed = fetch_messages(
@@ -595,6 +588,7 @@ fn collect_from_listing<C: GmailApi + ?Sized>(
         messages: listed.messages,
         cursor,
         skewed: listed.skewed,
+        stopped: false,
     })
 }
 
