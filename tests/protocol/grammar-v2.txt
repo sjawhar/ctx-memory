@@ -1,4 +1,4 @@
-# The grammar /v1/command takes, as ctx_memory::server::grammar::remote_grammar renders it. tests/protocol_grammar.rs says how to change it.
+# The grammar /v1/command takes. README.md, "Protocol versions", says how to change it.
 word cite: runs
 word delta: runs
 word dossier: runs

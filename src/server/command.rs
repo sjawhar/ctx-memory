@@ -27,8 +27,8 @@ use crate::tree::Doc;
 /// Whether one of them runs is [`cli::Command::remote`]'s answer for the parsed command; this
 /// list is what turns a first word no remote caller may use into a refusal before clap is
 /// asked, rather than clap's usage error. `record` is here for `record show`: `record put` and
-/// `record rm` parse as writes and are refused. [`super::grammar`] renders what it lets through.
-pub(super) const ALLOWED: &[&str] = &[
+/// `record rm` parse as writes and are refused.
+const ALLOWED: &[&str] = &[
     "rules", "sweep", "search", "dossier", "open", "resolve", "cite", "delta", "marker", "pending",
     "record", "eligible", "thread",
 ];
@@ -354,8 +354,8 @@ pub(super) fn check_health(context: &Context) -> anyhow::Result<Health> {
 /// The name alone does not decide it. A caller the server admits holds no write lease and
 /// owns none of the files a write touches, so only a command [`cli::Command::remote`] calls a
 /// read runs here: `delta` reads, `delta --write` replaces the newest window's files and is
-/// refused. [`super::grammar`] renders what it answers.
-pub(super) fn allowed(argv: &[String], parsed: Option<&cli::Cli>) -> Result<(), String> {
+/// refused.
+fn allowed(argv: &[String], parsed: Option<&cli::Cli>) -> Result<(), String> {
     if argv.is_empty() {
         return Err("argv is empty".to_owned());
     }
@@ -413,6 +413,11 @@ fn command_name(argv: &[String]) -> Option<&str> {
 pub(super) fn error_response(shared: &Shared, status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": shared.hide_paths(message) }))).into_response()
 }
+
+/// The grammar this file's allowlist and the CLI let a remote caller send, kept for each protocol
+/// version: a test-only module, since nothing but its snapshot check renders it.
+#[cfg(test)]
+mod grammar;
 
 #[cfg(test)]
 mod tests {
