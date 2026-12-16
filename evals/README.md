@@ -250,7 +250,10 @@ its run.json `thread_keys` the key `ctx thread` gave each pointer the case lists
 list different messages of one thread are of one unit, though no pointer of theirs is the same.
 `ctx thread` names a key for every pointer it answers for, so a run whose `ctx thread` fails or
 names no key has no verdict, under either engine, and is tried once more: the image's ctx must
-have `thread`, as every release from v0.4.6 on does. The summary reads the keys from each planned
+have `thread`, as every release from v0.4.6 on does. A pointer whose thread the case's own windows
+hold no message of is keyed as itself, with no stored message: that case is built wrong, since it
+would be joined by that pointer alone and scored though the engine saw nothing, so its run has no
+verdict either, naming the pointer. The summary reads the keys from each planned
 run's directory, in every out directory it covers; runs of one case that disagree contribute their
 keys together. A planned run whose directory holds no run.json with `thread_keys`, as a shard
 copied without its `runs/` would, stops the summary with no line printed, naming the case and the

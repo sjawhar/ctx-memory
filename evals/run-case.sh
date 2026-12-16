@@ -27,7 +27,8 @@
 #                replay's workers were given; undone the requested threads no worker finished
 # It exits 0 once those files are written, whatever the runner did (run.json's exit and left say
 # that), and 3 when it could not set the run up, read the state it decides by or read its end
-# state, which is no verdict on the engine.
+# state, which is no verdict on the engine. A case whose own windows hold no message of a pointer
+# its threads.txt names is built wrong, and exits 3 too.
 #
 # The engine is the runner's own. `replay` runs `run-cycle.sh replay <threads.txt>`, the thread
 # ingest over the case's threads, and then `run-cycle.sh review` while a review waits, at most
@@ -167,12 +168,20 @@ pending_windows() {
 # (runner/lib/threads.sh, read_replay_threads), whatever the engine: the summary joins by them the
 # cases that read one thread, though they list different messages of it (evals/units.jq). ctx names
 # a key for every pointer it answers for, so a `ctx thread` that fails or names none, under either
-# engine, is no verdict: the case's units could not be known. The keys are the threads a replay
-# must finish; the windows engine finishes no thread of its own, so it only records them.
+# engine, is no verdict: the case's units could not be known. A pointer whose thread the case's
+# windows do not hold is keyed as itself, with no stored message, which is a case built wrong: it
+# would be joined by that pointer alone, and its end state scored though the engine saw nothing, so
+# it is no verdict either. The keys are the threads a replay must finish; the windows engine
+# finishes no thread of its own, so it only records them.
 set -- thread --json
 while IFS= read -r pointer; do set -- "$@" "$pointer"; done <"$threads"
 thread_answer="$(ctx "$@" 2>/dev/null)" ||
     fail_setup 'ctx thread failed, so the thread keys of the case'"'"'s pointers are unknown'
+unstored="$(printf '%s' "$thread_answer" |
+    jq -r '[.data.threads[]? | select((.stored_messages | numbers) == 0) | .input | strings] | join(", ")' 2>/dev/null)" ||
+    fail_setup 'cannot read the threads ctx thread names for the case'"'"'s pointers'
+[ -z "$unstored" ] ||
+    fail_setup "the case's data holds no message of the thread(s) of: $unstored"
 thread_keys="$(printf '%s' "$thread_answer" |
     jq -ce '[.data.threads[]?.thread_key | strings] | unique | select(length > 0)' 2>/dev/null)" ||
     fail_setup 'ctx thread names no thread for the case'"'"'s pointers'

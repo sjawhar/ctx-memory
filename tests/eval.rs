@@ -2640,10 +2640,12 @@ fn windows_cycles_pass_once_drained_count_page_progress_and_stop_after_five() ->
 #[test]
 fn a_thread_no_worker_finished_stays_undone_whoever_else_reports_it() -> Result<()> {
     let rig = Rig::new("eval-sessions")?;
+    // Three threads of the case's own data: a pointer its windows hold no message of has no
+    // verdict, so the threads a session reports are these.
     let [first, second, third] = [
         "echo:C0EXAMPLE01/100",
-        "echo:C0EXAMPLE01/200",
-        "echo:C0EXAMPLE01/300",
+        "echo:C0EXAMPLE02/300",
+        "echo:C0EXAMPLE03/500",
     ];
     fs::write(
         rig.cases.join(CASE).join("threads.txt"),
@@ -4347,18 +4349,18 @@ fn cases_that_share_a_thread_are_one_unit() -> Result<()> {
             ("apart", &format!("{RECORD}\texists\tyes\n"), "", None),
         ],
     )?;
-    // The two read the probe case's thread, as judge_rig's copies do; the third reads another, and
-    // a comment line is no pointer.
+    // The two read the probe case's thread, as judge_rig's copies do; the third reads another of
+    // the case's own threads, and a comment line is no pointer.
     fs::write(
         rig.cases.join("apart/threads.txt"),
-        "# a thread no other case reads\necho:C0EXAMPLE09/900\n",
+        "# a thread no other case reads\necho:C0EXAMPLE02/300\n",
     )?;
     let output = rig.run_on("out", "1", "3", free_ports(3)?, &["--max-cost", "5"], &[])?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
     let out = rig.root.join("out");
     for (id, key) in [
-        ("apart", "echo:C0EXAMPLE09/900"),
+        ("apart", "echo:C0EXAMPLE02/300"),
         ("shared-one", "echo:C0EXAMPLE01/100"),
         ("shared-other", "echo:C0EXAMPLE01/100"),
     ] {
@@ -4518,6 +4520,62 @@ fn a_failed_ctx_thread_leaves_a_windows_run_no_verdict() -> Result<()> {
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
     let why = "exit 3: eval-run: ctx thread failed, so the thread keys of the case's pointers are unknown";
+    for line in [
+        format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
+        format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
+    ] {
+        assert!(printed.contains(&line), "{line}: {printed}");
+    }
+    assert!(!printed.contains("pass^k"), "{printed}");
+    assert_eq!(rig.calls(), "", "no runner started: {printed}");
+    Ok(())
+}
+
+/// A case whose threads.txt names a pointer its own data holds no message of is built wrong: ctx
+/// keys such a pointer as itself and stores no message of it, so the case would be joined by that
+/// pointer alone, and its end state scored though the engine saw nothing. The run has no verdict,
+/// is tried once more, and the eval stops incomplete.
+#[test]
+fn a_pointer_the_cases_data_lacks_leaves_the_run_no_verdict() -> Result<()> {
+    let rig = Rig::new("eval-unstored-pointer")?;
+    // The probe's data holds no message of this thread, as `ctx thread` shows: it answers with the
+    // pointer as its own key and no stored message.
+    fs::write(
+        rig.cases.join(CASE).join("threads.txt"),
+        "echo:C0EXAMPLE01/100\necho:NOPE/1\n",
+    )?;
+    let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    let why = "exit 3: eval-run: the case's data holds no message of the thread(s) of: echo:NOPE/1";
+    for line in [
+        format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
+        format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
+    ] {
+        assert!(printed.contains(&line), "{line}: {printed}");
+    }
+    assert!(!printed.contains("pass^k"), "{printed}");
+    assert_eq!(rig.calls(), "", "no runner started: {printed}");
+    Ok(())
+}
+
+/// An answer that names no key at all leaves the run no verdict, before the engine runs: a ctx
+/// whose `thread` answers with an empty thread list stands in for one that names none.
+#[test]
+fn an_answer_naming_no_thread_leaves_the_run_no_verdict() -> Result<()> {
+    let rig = Rig::new("eval-keyless-thread")?;
+    fs::rename(rig.bin.join("ctx"), rig.bin.join("ctx-rig"))?;
+    support::write_executable(
+        &rig.bin.join("ctx"),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n*' thread '*) echo '{{\"data\":{{\"threads\":[]}}}}'; exit 0 ;;\nesac\nexec '{}' \"$@\"\n",
+            rig.bin.join("ctx-rig").display()
+        ),
+    )?;
+    let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    let why = "exit 3: eval-run: ctx thread names no thread for the case's pointers";
     for line in [
         format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
         format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
