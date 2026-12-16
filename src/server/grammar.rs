@@ -87,7 +87,7 @@ pub fn remote_grammar() -> String {
         .collect();
     let mut leaves = Vec::new();
     for command in subcommands(&root) {
-        if first_word(command.get_name()) == "runs" {
+        if first_word_runs(command.get_name()) {
             tree(
                 &mut lines,
                 &mut leaves,
@@ -137,9 +137,9 @@ fn without_env(command: clap::Command) -> clap::Command {
         .mut_subcommands(without_env)
 }
 
-/// What the allowlist check answers for `word` alone, before clap is asked.
-fn first_word(word: &str) -> &'static str {
-    verdict(&allowed(&[word.to_owned()], None))
+/// Whether the allowlist check lets `word` alone run, before clap is asked.
+fn first_word_runs(word: &str) -> bool {
+    allowed(&[word.to_owned()], None).is_ok()
 }
 
 /// The `word` lines. A first word the allowlist refuses is refused before clap reads it, as
@@ -150,7 +150,7 @@ fn words(lines: &mut Vec<String>, root: &clap::Command) {
         .into_iter()
         .map(clap::Command::get_name)
         .collect();
-    for name in known.iter().filter(|name| first_word(name) == "runs") {
+    for name in known.iter().filter(|name| first_word_runs(name)) {
         lines.push(format!("word {name}: runs"));
     }
     let mut unknown: Vec<&str> = ALLOWED
@@ -160,14 +160,14 @@ fn words(lines: &mut Vec<String>, root: &clap::Command) {
         .collect();
     unknown.sort_unstable();
     for name in unknown {
-        let answer = first_word(name);
+        let answer = verdict(&allowed(&[name.to_owned()], None));
         lines.push(format!(
             "word {name}: {answer} (clap knows no such command)"
         ));
     }
     lines.push(format!(
         "word <any other>: {}",
-        first_word("no-such-command")
+        verdict(&allowed(&["no-such-command".to_owned()], None))
     ));
     lines.push(format!("word <none>: {}", verdict(&allowed(&[], None))));
 }
@@ -511,10 +511,10 @@ fn shortest<'command>(
         );
     }
     for added in &helpers {
+        let mut given = required.clone();
+        given.extend(targets.iter().copied());
+        given.extend(added.iter().copied());
         for value in values {
-            let mut given = required.clone();
-            given.extend(targets.iter().copied());
-            given.extend(added.iter().copied());
             let argv = assemble(path, declared, &given, value, None);
             if let Some(parsed) = parser.parse(&argv) {
                 return Some(Found {
@@ -582,14 +582,11 @@ fn tokens(arg: &Arg, value: &str) -> Vec<String> {
     let count = arg
         .get_num_args()
         .map_or(1, |range| range.min_values().max(1));
-    let values = std::iter::repeat_n(value.to_owned(), count);
-    let name = arg
-        .get_long()
-        .map(|long| format!("--{long}"))
-        .or_else(|| arg.get_short().map(|short| format!("-{short}")));
-    let Some(name) = name else {
+    let values = std::iter::repeat_n(value, count).map(str::to_owned);
+    if arg.is_positional() {
         return values.collect();
-    };
+    }
+    let name = label(arg);
     if !arg.get_action().takes_values() {
         return vec![name];
     }

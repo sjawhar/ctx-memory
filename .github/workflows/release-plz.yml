@@ -167,12 +167,23 @@ jobs:
           BRANCH: ${{ steps.package.outputs.branch }}
           SHA: ${{ steps.package.outputs.sha }}
         run: |
+          # status <state> <description> [url]: sets the commit status `test`. A POST that fails is
+          # tried again, up to 5 times 10 s apart, as the reads below are, so one failed call
+          # neither leaves `test` at the state before it nor ends the step at once; 5 failed POSTs
+          # end the step with exit 1.
           status() {
             local fields=(-f state="$1" -f context=test -f description="$2")
             if [ -n "${3-}" ]; then
               fields+=(-f target_url="$3")
             fi
-            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" "${fields[@]}" > /dev/null
+            for _ in $(seq 5); do
+              if gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" "${fields[@]}" > /dev/null; then
+                return 0
+              fi
+              sleep 10
+            done
+            echo "the commit status test could not be set to $1 on $SHA" >&2
+            return 1
           }
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
           # A gh call that fails in either loop below is tried again at the next turn, not taken
