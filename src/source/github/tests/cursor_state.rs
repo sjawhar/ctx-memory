@@ -392,6 +392,65 @@ fn a_stream_the_budget_held_ends_stopped_and_one_read_to_its_end_does_not() -> R
     Ok(())
 }
 
+/// While GitHub refuses an installation's repository listing, the run cannot tell which of the
+/// streams its cursors name are that installation's: each one no listing reached is declared,
+/// ends `ok` with its cursor unchanged and `stopped`, so the fetch's lag keeps counting from the
+/// last window it read to its end instead of dropping it and starting again at 0. Two
+/// installations, the second refused in the second and third runs.
+#[test]
+fn a_repository_of_a_refused_installation_stays_behind_until_its_listing_returns() -> Result<()> {
+    let first = repo("example-org", "first");
+    let refused = repo("example-org", "refused");
+    let repos = BTreeMap::from([(1, vec![first.clone()]), (2, vec![refused.clone()])]);
+    let listed = FakeGithub {
+        repos: repos.clone(),
+        ..FakeGithub::default()
+    };
+    let throttled = FakeGithub {
+        repos,
+        throttled: BTreeSet::from([2]),
+        ..FakeGithub::default()
+    };
+    for fake in [&listed, &throttled] {
+        quiet(fake, &first);
+        quiet(fake, &refused);
+    }
+    for since in [LATER_END, "2026-10-27T01:15:00Z"] {
+        throttled.page(&issues_url(&api_base(), &first, since), page(Vec::new()));
+    }
+    let config = config(vec![1, 2], 600, 2000);
+    let cursors = [&first, &refused]
+        .into_iter()
+        .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+        .collect();
+    let mut lags = crate::lag::Lags::default();
+
+    let read_request = request(cursors)?;
+    let read = run(&listed, &read_request, &config)?;
+    let held_cursor = cursor_of(&read, &stream_id(&refused))?;
+    lags.note("github", &read.streams, read_request.window_end);
+    let mut refused_request = next_request(&read_request, &read)?;
+    let mut behind = Vec::new();
+    for _ in 0..2 {
+        let outcome = run(&throttled, &refused_request, &config)?;
+        assert_eq!(cursor_of(&outcome, &stream_id(&refused))?, held_cursor);
+        assert!(stopped_of(&outcome, &stream_id(&refused))?);
+        assert!(!stopped_of(&outcome, &stream_id(&first))?);
+        behind.push(lags.note("github", &outcome.streams, refused_request.window_end));
+        refused_request = next_request(&refused_request, &outcome)?;
+        refused_request.window_end = at("2026-10-27T01:15:00Z")?;
+    }
+
+    let lag = |seconds| {
+        Some(crate::lag::Lag {
+            stream: stream_id(&refused),
+            seconds,
+        })
+    };
+    assert_eq!(behind, [lag(900), lag(4_500)]);
+    Ok(())
+}
+
 #[test]
 fn a_run_starts_at_the_repository_the_last_run_held() -> Result<()> {
     // Every repository changes between the runs, so the pre-pass saves no request: only

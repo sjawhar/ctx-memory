@@ -97,6 +97,9 @@ pub(super) struct Followed {
     pub(super) warnings: Vec<String>,
     pub(super) unread: Vec<Unread>,
     pub(super) requests: Vec<RequestLine>,
+    /// Whether the fact budget, or a fact query GitHub did not answer, left an item's facts
+    /// unread: it waits on the watch list for a later run, so its stream stopped short.
+    pub(super) held: bool,
 }
 
 /// Reads the facts of `numbers`, then of each item the watch list holds for the repository
@@ -214,6 +217,7 @@ pub(super) fn follow_items<C: GithubApi + ?Sized>(
             followed.facts.insert(*number, item);
         }
     }
+    followed.held = unread > 0 || unanswered > 0;
     fact_warnings(&mut followed, &stream, gaps, unread, unanswered);
     followed
 }

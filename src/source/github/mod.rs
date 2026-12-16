@@ -587,7 +587,8 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         governor,
     )?;
     let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
-    emit_fetch_hello(request, &streams, out.sink)?;
+    let unreached = unreached_streams(request, any_throttled, &streams, &withheld);
+    hello_declaring(request, &streams, &unreached, out.sink)?;
     warn(out.sink, listing_warnings)?;
 
     let (mut state, warnings) = State::load(&request.state_dir)?;
@@ -667,6 +668,10 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         );
         emit_repository(&stream, collected, matches!(facts, Facts::Held), out)?;
     }
+    for (stream, cursor) in unreached {
+        let held = Ok((Vec::new(), Vec::new(), cursor));
+        super::emit_stream_with_stop(&stream, held, true, out.sink)?;
+    }
     state.first = first_stopped.or(unplanned);
     finish_source_run(
         state,
@@ -676,6 +681,47 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         facts,
         &request.state_dir,
     )
+}
+
+/// The fetch's hello: the streams of the repositories the listings reached, then those of
+/// `unreached` ([`unreached_streams`]).
+fn hello_declaring(
+    request: &FetchRequest,
+    streams: &[String],
+    unreached: &[(String, String)],
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    let declared: Vec<String> = streams
+        .iter()
+        .chain(unreached.iter().map(|(stream, _)| stream))
+        .cloned()
+        .collect();
+    emit_fetch_hello(request, &declared, sink)
+}
+
+/// The streams this run's cursors name that no listing reached while GitHub refused an
+/// installation's listing or gave no answer on a public repository (`any_throttled`), with
+/// their cursors, leaving out those the deployment withholds. Any of them can be a repository
+/// the run could not list: each is declared and ends with its cursor unchanged and `stopped`,
+/// as one the run could not read, so the fetch keeps counting its lag rather than forget it.
+/// Once every listing answers, a stream no listing names is one the app no longer reads, and
+/// none is declared.
+fn unreached_streams(
+    request: &FetchRequest,
+    any_throttled: bool,
+    streams: &[String],
+    withheld: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    if !any_throttled {
+        return Vec::new();
+    }
+    let listed: BTreeSet<&String> = streams.iter().collect();
+    request
+        .cursors
+        .iter()
+        .filter(|(stream, _)| !listed.contains(stream) && !withheld.contains(*stream))
+        .map(|(stream, cursor)| (stream.clone(), cursor.clone()))
+        .collect()
 }
 
 /// The deployment's exclusions and, under the eligibility rule, every commit under the source's
@@ -743,16 +789,21 @@ fn mark_stream_state(
 }
 
 /// Emits a repository's stream. It stopped before it read to the window end when its reads
-/// stopped ([`Collected::stop`]: the run's budget, GitHub's rate limit or throttle), or when it
-/// holds its cursor because its item facts cannot be read (`facts_held`). An item held past the
-/// window end is no stop: the stream read to the window's end.
+/// stopped ([`Collected::stop`]: the run's budget, GitHub's rate limit or throttle), when the
+/// fact budget or an unanswered fact query left a watched item's facts for a later run
+/// ([`Collected::facts_left`]), or when it holds its cursor because its item facts cannot be
+/// read (`facts_held`). An item held past the window end is no stop: the stream read to the
+/// window's end.
 fn emit_repository(
     stream: &str,
     collected: Result<Collected>,
     facts_held: bool,
     out: &mut Out<'_>,
 ) -> Result<()> {
-    let stopped = facts_held || collected.as_ref().is_ok_and(|read| read.stop.is_some());
+    let stopped = facts_held
+        || collected
+            .as_ref()
+            .is_ok_and(|read| read.stop.is_some() || read.facts_left);
     super::emit_stream_with_stop(
         stream,
         collected.map(|collected| reported(collected, out.log)),
@@ -823,6 +874,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
         warnings: followed.warnings,
         unread: followed.unread,
         requests: followed.requests,
+        facts_left: followed.held,
         ..Collected::new(cursor)
     }
 }

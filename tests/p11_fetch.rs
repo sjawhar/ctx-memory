@@ -827,6 +827,80 @@ fn a_failed_index_write_back_still_publishes_and_a_fresh_fetch_catches_up() -> R
     Ok(())
 }
 
+/// A `lag.json` this build cannot read costs the lag readings, not the fetch: the fetch says so
+/// in one line, publishes its window, and writes the file again from this window on.
+#[test]
+fn an_unreadable_lag_file_is_said_in_one_line_and_written_again() -> Result<()> {
+    let root = scratch("lag-unreadable")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    fs::create_dir_all(&data)?;
+    fs::write(data.join("lag.json"), "{not json")?;
+    let fetched = shared_fetch(
+        &tree,
+        &root.join("state"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let lines = fetch_lines(&fetched);
+    let written: Value = serde_json::from_slice(&fs::read(data.join("lag.json"))?)?;
+    remove_scratch(&root)?;
+
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("ctx fetch: lag unreadable: "))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(
+        written,
+        serde_json::json!({"version": 1, "sources": {"echo": {
+            "C0EXAMPLE01": "2026-10-25T18:00:00Z",
+            "C0EXAMPLE02": "2026-10-25T18:00:00Z",
+        }}})
+    );
+    Ok(())
+}
+
+/// A `lag.json` the fetch cannot write fails nothing: the window is published and the fetch
+/// says in one line that the lag was not kept.
+#[test]
+fn a_lag_file_that_cannot_be_written_fails_nothing() -> Result<()> {
+    let root = scratch("lag-unwritable")?;
+    let tree = tree(&root)?;
+    let data = root.join("data");
+    fs::create_dir_all(data.join("lag.json"))?;
+    let fetched = shared_fetch(
+        &tree,
+        &root.join("state"),
+        &data,
+        "2026-10-25T18:00:00Z",
+        &[],
+    )?;
+    let published = window_id(&fetched)?;
+    let complete = data
+        .join("windows")
+        .join(&published)
+        .join("manifest.json")
+        .is_file();
+    let lines = fetch_lines(&fetched);
+    remove_scratch(&root)?;
+
+    assert!(complete, "the window was not published");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("ctx fetch: lag not kept: "))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_damaged_kept_index_is_rebuilt() -> Result<()> {
     let root = scratch("index-damaged")?;

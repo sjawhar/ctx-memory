@@ -36,6 +36,9 @@ pub(super) struct Collected {
     /// What became of each pending review request the stream's fact reads found.
     pub(super) requests: Vec<RequestLine>,
     pub(super) held: usize,
+    /// Whether the fact budget, or a fact query GitHub did not answer, left a watched item's
+    /// facts for a later run ([`super::facts::Followed::held`]).
+    pub(super) facts_left: bool,
     pub(super) cursor: String,
     /// Why the stream stopped before it read everything it planned, when it did.
     pub(super) stop: Option<Stop>,
@@ -50,6 +53,7 @@ impl Collected {
             unread: Vec::new(),
             requests: Vec::new(),
             held: 0,
+            facts_left: false,
             cursor,
             stop: None,
         }
@@ -160,6 +164,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
         collected.warnings.extend(followed.warnings);
         collected.unread.extend(followed.unread);
         collected.requests.extend(followed.requests);
+        collected.facts_left = followed.held;
     }
     if let Some(stop) = stop {
         // The feed resumes after the last issue the run finished. An issue changed after the
