@@ -129,6 +129,12 @@ pub enum Message {
         verbatim: bool,
         #[serde(default)]
         streams: Vec<String>,
+        /// Whether the source could list none of its streams this run, as when GitHub refuses
+        /// every repository listing and no listing recorded an id: `streams` is then empty for
+        /// want of an answer, not because the source has none. Absent means `streams` is the
+        /// source's own list, so a source that always lists its streams leaves it out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unlisted: bool,
     },
     /// Delivers one normalized record.
     Record(Box<Record>),
@@ -609,6 +615,14 @@ pub struct SourceOutcome {
     pub warnings: Vec<SourceWarning>,
     pub verbatim: Option<bool>,
     pub error: Option<String>,
+    /// Whether the source's hello said it could list none of its streams this run: the fetch
+    /// keeps counting their lag ([`crate::lag`]). It fails nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
+    /// Whether the source sent its hello. A run without one vouches for no stream list, whatever
+    /// streams the session marked failed for it ([`crate::lag`]).
+    #[serde(skip)]
+    pub hello: bool,
 }
 
 impl SourceOutcome {
@@ -631,6 +645,7 @@ pub struct Session<'a> {
     planned: BTreeSet<String>,
     hello: bool,
     verbatim: Option<bool>,
+    unlisted: bool,
     records: Vec<Record>,
     streams: BTreeMap<String, StreamResult>,
     warnings: Vec<SourceWarning>,
@@ -647,6 +662,7 @@ impl<'a> Session<'a> {
             planned: candidate_streams(request),
             hello: false,
             verbatim: None,
+            unlisted: false,
             records: Vec::new(),
             streams: BTreeMap::new(),
             warnings: Vec::new(),
@@ -692,6 +708,8 @@ impl<'a> Session<'a> {
                 warnings: self.warnings,
                 verbatim: None,
                 error: Some(error),
+                unlisted: false,
+                hello: false,
             };
         }
         if let Some(error) = run_error.as_deref() {
@@ -705,6 +723,8 @@ impl<'a> Session<'a> {
             warnings: self.warnings,
             verbatim: self.verbatim,
             error: run_error,
+            unlisted: self.unlisted,
+            hello: true,
         }
     }
 
@@ -715,6 +735,7 @@ impl<'a> Session<'a> {
             ops,
             verbatim,
             streams,
+            unlisted,
         } = message
         else {
             bail!("source must emit hello before other messages");
@@ -736,6 +757,7 @@ impl<'a> Session<'a> {
         }
         self.hello = true;
         self.verbatim = Some(verbatim);
+        self.unlisted = unlisted;
         Ok(Accepted::Hello)
     }
 

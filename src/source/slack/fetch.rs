@@ -204,6 +204,7 @@ pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: streams.clone(),
+        unlisted: false,
     })?;
     for warning in warnings {
         sink(Message::Warning {
@@ -224,6 +225,7 @@ pub(super) fn emit_resolve_hello(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 

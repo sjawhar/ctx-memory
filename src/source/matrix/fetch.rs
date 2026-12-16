@@ -180,6 +180,7 @@ fn hello(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: planned.to_vec(),
+        unlisted: false,
     })?;
     for message in warnings {
         sink(Message::Warning {

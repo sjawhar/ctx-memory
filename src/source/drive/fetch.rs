@@ -63,6 +63,7 @@ pub(super) fn emit_fetch_hello(
         ops: vec![Op::Fetch],
         verbatim: true,
         streams: fetch_streams(config),
+        unlisted: false,
     })
 }
 
@@ -76,6 +77,7 @@ pub(super) fn emit_resolve_hello(
         ops: vec![Op::Fetch],
         verbatim: false,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 

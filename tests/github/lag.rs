@@ -77,18 +77,20 @@ fn fetch_with(
     command.output().context("running ctx fetch")
 }
 
-/// The warnings of the window a [`fetch`] under `root` published, read from its manifest.
-fn window_warnings(root: &Path, output: &Output) -> Result<Vec<String>> {
+/// The manifest of the window a [`fetch`] under `root` published, as its file holds it.
+fn manifest_text(root: &Path, output: &Output) -> Result<String> {
     let printed: Value = serde_json::from_slice(&output.stdout).context("decoding fetch output")?;
     let window = printed
         .pointer("/data/window")
         .and_then(Value::as_str)
         .context("the fetch names its window")?;
     let manifest: PathBuf = root.join("data/windows").join(window).join("manifest.json");
-    let manifest: Value = serde_json::from_str(
-        &std::fs::read_to_string(&manifest)
-            .with_context(|| format!("reading {}", manifest.display()))?,
-    )?;
+    std::fs::read_to_string(&manifest).with_context(|| format!("reading {}", manifest.display()))
+}
+
+/// The warnings of the window a [`fetch`] under `root` published, read from its manifest.
+fn window_warnings(root: &Path, output: &Output) -> Result<Vec<String>> {
+    let manifest: Value = serde_json::from_str(&manifest_text(root, output)?)?;
     Ok(manifest
         .get("warnings")
         .and_then(Value::as_array)
@@ -240,5 +242,283 @@ fn a_source_that_names_no_stream_forgets_its_streams() -> Result<()> {
     );
     assert_eq!(kept.pointer("/sources/github"), None, "{kept}");
     assert!(!kept.to_string().contains("example-org/busy"), "{kept}");
+    Ok(())
+}
+
+/// Takes the repository ids out of the GitHub state under `root`, as a state an earlier build
+/// wrote holds none.
+fn forget_repository_ids(root: &Path) -> Result<()> {
+    let path = root.join("data/sources/github/state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    state
+        .as_object_mut()
+        .context("the GitHub state is an object")?
+        .remove("ids")
+        .context("the GitHub state recorded the repository's id")?;
+    std::fs::write(&path, serde_json::to_vec_pretty(&state)?)?;
+    Ok(())
+}
+
+/// A source that could list none of its streams, as GitHub when it refuses every repository
+/// listing and no listing recorded an id, keeps its streams and their clocks: its line gives the
+/// age of its oldest stream under no stream's name, grows while the listings stay refused, and
+/// names the stream again, its clock never restarted, once a listing answers and a budget of one
+/// request holds it. A refusal changes neither the fetch's exit status nor its manifest's.
+#[test]
+fn a_source_whose_every_listing_is_refused_keeps_counting_under_no_name() -> Result<()> {
+    let (api, busy) = Busy {
+        issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+        comments: [(1, vec![busy_comment(11, "2026-10-26T12:30:00Z")])].into(),
+        ..Busy::default()
+    }
+    .serve()?;
+    let root = scratch("lag-refused")?;
+    let mut lags = vec![lag_lines(&fetch(api, &root, "2026-10-27T00:00:00Z", None)?)];
+    forget_repository_ids(&root)?;
+    busy.lock()
+        .map_err(|_| anyhow!("the GitHub was poisoned"))?
+        .refuse_listing = true;
+    let mut statuses = Vec::new();
+    for window_end in ["2026-10-27T01:00:00Z", "2026-10-27T03:00:00Z"] {
+        let output = fetch(api, &root, window_end, None)?;
+        let manifest: Value = serde_json::from_str(&manifest_text(&root, &output)?)?;
+        statuses.push((output.status.code(), manifest.get("exit_status").cloned()));
+        lags.push(lag_lines(&output));
+    }
+    {
+        let mut busy = busy
+            .lock()
+            .map_err(|_| anyhow!("the GitHub was poisoned"))?;
+        busy.refuse_listing = false;
+        // An issue that changed while the listings were refused: a follow-up the budget leaves.
+        busy.issues.push(busy_issue(2, "2026-10-27T00:30:00Z"));
+        busy.comments
+            .insert(2, vec![busy_comment(21, "2026-10-27T00:40:00Z")]);
+    }
+    lags.push(lag_lines(&fetch(
+        api,
+        &root,
+        "2026-10-27T04:00:00Z",
+        Some(1),
+    )?));
+
+    assert_eq!(
+        statuses,
+        [(Some(0), Some(json!("ok"))), (Some(0), Some(json!("ok")))],
+        "a refusal changed the fetch's exit status"
+    );
+    let line = |source: &str, seconds: u32, stream: &str| {
+        (
+            format!("ctx fetch: lag: source {source} {seconds} s (stream {stream})"),
+            true,
+        )
+    };
+    let echo = line("echo", 0, "C0EXAMPLE01");
+    assert_eq!(
+        lags,
+        [
+            vec![echo.clone(), line("github", 0, BUSY_STREAM)],
+            vec![echo.clone(), line("github", 3_600, "unlisted")],
+            vec![echo.clone(), line("github", 10_800, "unlisted")],
+            vec![echo, line("github", 14_400, BUSY_STREAM)],
+        ]
+    );
+    Ok(())
+}
+
+/// A repository the deployment excludes by id is never named while every listing is refused,
+/// though `lag.json` still holds it from before its exclusion: the source's line, its manifest
+/// and its output name no stream. Control: before the exclusion, the line names it.
+#[test]
+fn an_excluded_repository_is_never_named_while_every_listing_is_refused() -> Result<()> {
+    let (api, busy) = Busy {
+        issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+        ..Busy::default()
+    }
+    .serve()?;
+    let root = scratch("lag-refused-excluded")?;
+    let read = fetch(api, &root, "2026-10-27T00:00:00Z", None)?;
+    busy.lock()
+        .map_err(|_| anyhow!("the GitHub was poisoned"))?
+        .refuse_listing = true;
+    let excluding = [("CTX_GITHUB_EXCLUDE_REPOSITORY_IDS", "9000000001")];
+    let refused = fetch_with(
+        api,
+        &root,
+        "2026-10-27T01:00:00Z",
+        None,
+        &["--content-net"],
+        &excluding,
+    )?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let manifest = manifest_text(&root, &refused)?;
+    let kept = std::fs::read_to_string(root.join("data/lag.json"))?;
+
+    let line = |source: &str, seconds: u32, stream: &str| {
+        (
+            format!("ctx fetch: lag: source {source} {seconds} s (stream {stream})"),
+            true,
+        )
+    };
+    assert_eq!(
+        lag_lines(&read),
+        [
+            line("echo", 0, "C0EXAMPLE01"),
+            line("github", 0, BUSY_STREAM)
+        ]
+    );
+    assert!(!said.contains("example-org/busy"), "{said}");
+    assert!(!manifest.contains("example-org/busy"), "{manifest}");
+    assert!(kept.contains(BUSY_STREAM), "lag.json kept no clock: {kept}");
+    assert_eq!(
+        lag_lines(&refused),
+        [
+            line("echo", 0, "C0EXAMPLE01"),
+            line("github", 3_600, "unlisted")
+        ]
+    );
+    Ok(())
+}
+
+/// A run that fails before it names its streams keeps their clocks, as a refused listing does,
+/// and names no stream either: a repository the deployment excluded since the last run that
+/// listed it is never named, though `lag.json` still holds it. The GitHub source fails here
+/// minting its installation token. Control: before the exclusion, the line names it.
+#[test]
+fn a_run_that_fails_before_it_names_its_streams_names_none() -> Result<()> {
+    let (api, busy) = Busy {
+        issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+        ..Busy::default()
+    }
+    .serve()?;
+    let root = scratch("lag-failed-excluded")?;
+    let read = fetch(api, &root, "2026-10-27T00:00:00Z", None)?;
+    busy.lock()
+        .map_err(|_| anyhow!("the GitHub was poisoned"))?
+        .fail_tokens = true;
+    let excluding = [("CTX_GITHUB_EXCLUDE_REPOSITORY_IDS", "9000000001")];
+    let failed = fetch_with(
+        api,
+        &root,
+        "2026-10-27T01:00:00Z",
+        None,
+        &["--content-net"],
+        &excluding,
+    )?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let manifest = manifest_text(&root, &failed)?;
+    let kept = std::fs::read_to_string(root.join("data/lag.json"))?;
+
+    let line = |source: &str, seconds: u32, stream: &str| {
+        (
+            format!("ctx fetch: lag: source {source} {seconds} s (stream {stream})"),
+            true,
+        )
+    };
+    assert_eq!(
+        lag_lines(&read),
+        [
+            line("echo", 0, "C0EXAMPLE01"),
+            line("github", 0, BUSY_STREAM)
+        ]
+    );
+    assert!(
+        manifest.contains(r#""exit_status": "error""#),
+        "the GitHub source did not fail: {manifest}"
+    );
+    assert!(!said.contains("example-org/busy"), "{said}");
+    assert!(!manifest.contains("example-org/busy"), "{manifest}");
+    assert!(kept.contains(BUSY_STREAM), "lag.json kept no clock: {kept}");
+    assert_eq!(
+        lag_lines(&failed),
+        [
+            line("echo", 0, "C0EXAMPLE01"),
+            line("github", 3_600, "unlisted")
+        ]
+    );
+    Ok(())
+}
+
+/// A run whose hello named no stream and which then failed vouches for no stream list: it keeps
+/// the source's entries and their clocks and names no stream, so a repository the deployment
+/// excluded since the last run that listed it is never named. Here GitHub lists the repository,
+/// the deployment excludes it by id and its mail by List-ID, the hello names nothing, and the
+/// state file, a directory now, cannot be read. Control: before the exclusion, the line names
+/// it.
+#[test]
+fn an_empty_hello_then_a_failure_names_no_stream() -> Result<()> {
+    let (api, _) = Busy {
+        issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+        ..Busy::default()
+    }
+    .serve()?;
+    let root = scratch("lag-empty-hello-failed")?;
+    let read = fetch(api, &root, "2026-10-27T00:00:00Z", None)?;
+    let state = root.join("data/sources/github/state.json");
+    std::fs::remove_file(&state)?;
+    std::fs::create_dir(&state)?;
+    let excluding = [
+        ("CTX_GITHUB_EXCLUDE_REPOSITORY_IDS", "9000000001"),
+        ("CTX_GMAIL_EXCLUDE_LIST_IDS", "busy.example-org.github.com"),
+    ];
+    let failed = fetch_with(
+        api,
+        &root,
+        "2026-10-27T03:00:00Z",
+        None,
+        &["--content-net"],
+        &excluding,
+    )?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let manifest = manifest_text(&root, &failed)?;
+    let kept = std::fs::read_to_string(root.join("data/lag.json"))?;
+
+    let line = |source: &str, seconds: u32, stream: &str| {
+        (
+            format!("ctx fetch: lag: source {source} {seconds} s (stream {stream})"),
+            true,
+        )
+    };
+    assert_eq!(
+        lag_lines(&read),
+        [
+            line("echo", 0, "C0EXAMPLE01"),
+            line("github", 0, BUSY_STREAM)
+        ]
+    );
+    assert!(
+        manifest.contains(r#""exit_status": "error""#),
+        "the GitHub source did not fail: {manifest}"
+    );
+    // The content-net log names each repository the exclusion drops, by design, so the
+    // deployment can see the drop; no other line may.
+    let named: Vec<&str> = said
+        .lines()
+        .filter(|line| {
+            line.contains("example-org/busy") && !line.starts_with(r#"{"event":"withheld","#)
+        })
+        .collect();
+    assert_eq!(named, Vec::<&str>::new(), "{said}");
+    assert!(!manifest.contains("example-org/busy"), "{manifest}");
+    assert!(kept.contains(BUSY_STREAM), "lag.json kept no clock: {kept}");
+    assert_eq!(
+        lag_lines(&failed),
+        [
+            line("echo", 0, "C0EXAMPLE01"),
+            line("github", 10_800, "unlisted")
+        ]
+    );
     Ok(())
 }

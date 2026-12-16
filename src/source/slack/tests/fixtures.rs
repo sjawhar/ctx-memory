@@ -387,6 +387,7 @@ pub(super) fn fetch_messages<C: SlackApi + ?Sized>(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: streams.clone(),
+        unlisted: false,
     }];
     fetch_with_api(
         request,

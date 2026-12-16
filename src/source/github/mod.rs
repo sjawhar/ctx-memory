@@ -334,20 +334,6 @@ fn excluded(config: &GithubConfig) -> Result<Excluded> {
     Ok(Excluded { ids, list_ids })
 }
 
-fn emit_fetch_hello(
-    request: &FetchRequest,
-    streams: Vec<String>,
-    sink: &mut dyn FnMut(Message) -> Result<()>,
-) -> Result<()> {
-    sink(Message::Hello {
-        protocol: PROTOCOL_VERSION,
-        scheme: request.source.scheme.clone(),
-        ops: vec![Op::Fetch],
-        verbatim: true,
-        streams,
-    })
-}
-
 fn emit_resolve_hello(
     request: &ResolveRequest,
     sink: &mut dyn FnMut(Message) -> Result<()>,
@@ -358,6 +344,7 @@ fn emit_resolve_hello(
         ops: vec![Op::Fetch],
         verbatim: false,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 
@@ -590,7 +577,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     let loaded = State::load(&request.state_dir);
     let known = loaded.as_ref().ok().map(|(state, _)| &state.ids);
     let unreached = unreached_streams(request, any_throttled, &streams, known, &excluded.ids);
-    hello_declaring(request, &streams, &unreached, out.sink)?;
+    hello_declaring(request, &streams, &unreached, any_throttled, out.sink)?;
     warn(out.sink, listing_warnings)?;
 
     let (mut state, warnings) = loaded?;
@@ -696,11 +683,14 @@ fn note_ids(state: &mut State, repos: &[(u64, Repo)], excluded: &BTreeSet<u64>) 
 }
 
 /// The fetch's hello: the streams of the repositories the listings reached, then those of
-/// `unreached` ([`unreached_streams`]).
+/// `unreached` ([`unreached_streams`]). When a listing was refused (`any_throttled`) and the run
+/// can name no stream, the hello says the streams are unlisted: the run could not tell which
+/// they are, so the fetch keeps counting their lag rather than forget them, and names none.
 fn hello_declaring(
     request: &FetchRequest,
     streams: &[String],
     unreached: &[(String, String)],
+    any_throttled: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let declared: Vec<String> = streams
@@ -708,7 +698,14 @@ fn hello_declaring(
         .chain(unreached.iter().map(|(stream, _)| stream))
         .cloned()
         .collect();
-    emit_fetch_hello(request, declared, sink)
+    sink(Message::Hello {
+        protocol: PROTOCOL_VERSION,
+        scheme: request.source.scheme.clone(),
+        ops: vec![Op::Fetch],
+        verbatim: true,
+        unlisted: any_throttled && declared.is_empty(),
+        streams: declared,
+    })
 }
 
 /// The streams this run's cursors name that no listing reached while GitHub refused an

@@ -236,6 +236,12 @@ pub(super) struct Busy {
     pub(super) requests: Vec<String>,
     /// How many installation tokens were minted.
     pub(super) minted: usize,
+    /// Whether the repository listing is refused, as GitHub refuses it on a spent rate limit:
+    /// `403` with `x-ratelimit-remaining: 0`.
+    pub(super) refuse_listing: bool,
+    /// Whether minting an installation token fails, so the GitHub source fails before it names
+    /// its streams.
+    pub(super) fail_tokens: bool,
 }
 
 impl Busy {
@@ -264,6 +270,9 @@ impl Busy {
 
     fn answer(&mut self, request: &Recorded) -> Result<Response> {
         let path = request.path.as_str();
+        if path == "/app/installations/1000002/access_tokens" && self.fail_tokens {
+            return Ok(Response::json(404, r#"{"message":"Not Found"}"#));
+        }
         if path == "/app/installations/1000002/access_tokens" {
             self.minted += 1;
             let token = format!("ghs_run{}", self.minted);
@@ -271,6 +280,12 @@ impl Busy {
                 201,
                 json!({ "token": token, "expires_at": "2099-01-01T00:00:00Z" }).to_string(),
             ));
+        }
+        if path == "/installation/repositories" && self.refuse_listing {
+            return Ok(
+                Response::json(403, r#"{"message":"API rate limit exceeded"}"#)
+                    .header("x-ratelimit-remaining", "0"),
+            );
         }
         if path == "/installation/repositories" {
             return Ok(Response::json(

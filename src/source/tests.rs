@@ -38,6 +38,7 @@ fn hello() -> Message {
         ops: vec![Op::Fetch],
         verbatim: true,
         streams: vec!["C0EXAMPLE01".to_owned()],
+        unlisted: false,
     }
 }
 
@@ -169,5 +170,40 @@ fn a_pointer_longer_than_the_bound_is_refused() -> Result<()> {
     assert!(session.accept(Message::Record(Box::new(long))).is_err());
     assert!(session.accept(Message::Record(Box::new(threaded))).is_err());
     assert!(session.accept(Message::Record(Box::new(record()?))).is_ok());
+    Ok(())
+}
+
+/// A `hello` with no `unlisted` lists the source's streams, as every source written before the
+/// field did; one with `"unlisted": true` says the source could list none of them, which the
+/// outcome carries while its stream list stays empty and nothing fails. A hello that listed its
+/// streams is written without the field.
+#[test]
+fn a_hello_lists_its_streams_unless_it_says_they_are_unlisted() -> Result<()> {
+    let request = request()?;
+    let schemes = Schemes::new(["echo".to_owned()]);
+    for (line, unlisted) in [
+        (
+            r#"{"type":"hello","protocol":1,"scheme":"echo","ops":["fetch"],"verbatim":true,"streams":[]}"#,
+            false,
+        ),
+        (
+            r#"{"type":"hello","protocol":1,"scheme":"echo","ops":["fetch"],"verbatim":true,"streams":[],"unlisted":true}"#,
+            true,
+        ),
+    ] {
+        let message: Message = serde_json::from_str(line)?;
+        let written = serde_json::to_value(&message)?;
+        assert_eq!(
+            written.get("unlisted"),
+            unlisted.then_some(&serde_json::Value::Bool(true)),
+            "{written}"
+        );
+        let mut session = Session::new(&request, &schemes);
+        session.accept(message)?;
+        let outcome = session.finish(Ok(()));
+        assert_eq!(outcome.unlisted, unlisted, "{line}");
+        assert!(outcome.streams.is_empty());
+        assert!(!outcome.has_errors(), "{:?}", outcome.error);
+    }
     Ok(())
 }

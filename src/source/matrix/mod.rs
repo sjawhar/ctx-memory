@@ -65,6 +65,7 @@ impl Source for MatrixSource {
                     ops: vec![Op::Fetch, Op::Resolve],
                     verbatim: true,
                     streams: Vec::new(),
+                    unlisted: false,
                 })?;
                 if request.pointers.is_empty() {
                     return Ok(());

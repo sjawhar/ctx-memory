@@ -244,6 +244,7 @@ pub(super) fn emit_fetch_hello(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: vec![STREAM.to_owned()],
+        unlisted: false,
     })
 }
 
@@ -257,6 +258,7 @@ pub(super) fn emit_resolve_hello(
         ops: vec![Op::Fetch, Op::Resolve],
         verbatim: true,
         streams: Vec::new(),
+        unlisted: false,
     })
 }
 

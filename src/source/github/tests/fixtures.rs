@@ -644,6 +644,8 @@ fn request_scratch_lives_until_the_last_request_is_dropped() -> Result<()> {
             warnings: Vec::new(),
             verbatim: None,
             error: None,
+            unlisted: false,
+            hello: true,
         },
     )?;
     drop(first);

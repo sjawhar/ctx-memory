@@ -195,6 +195,62 @@ fn a_refused_installation_never_declares_a_repository_the_deployment_excludes() 
     Ok(())
 }
 
+/// A run whose every listing GitHub refused, with no repository id recorded, can name none of
+/// its streams: its hello says they are unlisted, so the fetch keeps counting their lag, and the
+/// run fails nothing. Controls: a run that lists one installation names that one's streams, and
+/// a refused run that knows a repository's id names that repository.
+#[test]
+fn a_run_that_can_list_no_repository_says_its_streams_are_unlisted() -> Result<()> {
+    let first = Repo {
+        id: 1,
+        ..repo("example-org", "first")
+    };
+    let second = Repo {
+        id: 2,
+        ..repo("example-org", "second")
+    };
+    let repos = BTreeMap::from([(1, vec![first.clone()]), (2, vec![second.clone()])]);
+    let every = FakeGithub {
+        repos: repos.clone(),
+        throttled: BTreeSet::from([1, 2]),
+        ..FakeGithub::default()
+    };
+    let one = FakeGithub {
+        repos,
+        throttled: BTreeSet::from([2]),
+        ..FakeGithub::default()
+    };
+    for fake in [&every, &one] {
+        quiet(fake, &first);
+        quiet(fake, &second);
+    }
+    let request = request(
+        [&first, &second]
+            .into_iter()
+            .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+            .collect(),
+    )?;
+    let config = config(vec![1, 2], 600, 2000);
+    let refused = run(&every, &request, &config)?;
+    let partly = run(&one, &request, &config)?;
+    let known = run(&every, &next_request(&request, &partly)?, &config)?;
+
+    assert!(refused.unlisted);
+    assert!(refused.streams.is_empty());
+    assert!(!refused.has_errors(), "{:?}", refused.error);
+    assert!(!partly.unlisted);
+    assert_eq!(
+        partly.streams.keys().collect::<Vec<_>>(),
+        [&stream_id(&first)]
+    );
+    assert!(!known.unlisted);
+    assert_eq!(
+        known.streams.keys().collect::<Vec<_>>(),
+        [&stream_id(&first)]
+    );
+    Ok(())
+}
+
 /// A stream the pre-pass found unchanged reads only its watched items; one whose fact budget
 /// leaves some of them for a later run stopped short of the window end all the same.
 #[test]

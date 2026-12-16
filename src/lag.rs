@@ -16,10 +16,16 @@
 //!
 //! - A stream with no entry starts its clock at the first window this file sees it read in,
 //!   whether or not it read to its end there.
-//! - A source keeps the entries of only the streams it reported in its latest run. A source
-//!   that failed before it named its streams keeps its entries, and its lag is read from them;
-//!   one that ran without error and named no stream has none, and its entries are forgotten. A
-//!   source the fetch did not run keeps its entries.
+//! - A run whose hello listed its streams keeps the entries of only the streams it reported. A
+//!   run whose hello named no stream and that ended without error has none: the source's
+//!   entries are forgotten, as when the deployment excludes its every repository. Any other run
+//!   cannot vouch for its stream list: one that failed before its hello, one whose hello named
+//!   no stream and that then failed, and one that could list none of its streams
+//!   ([`SourceOutcome::unlisted`], as GitHub when it refuses every repository listing and no
+//!   listing recorded an id). It keeps the source's entries, and their clocks count on. Its lag
+//!   is its oldest stream's, under [`UNLISTED`] rather than that stream's name: the oldest may
+//!   be a repository the deployment has excluded since. A source the fetch did not run keeps its
+//!   entries.
 //! - A stream's lag is whole seconds, from its entry to the window end, and never below 0.
 
 use std::collections::BTreeMap;
@@ -59,20 +65,35 @@ pub struct Lag {
     pub seconds: i64,
 }
 
+/// The stream a lag names when its source's run could not vouch for its stream list
+/// ([`Lags::note_run`]).
+pub const UNLISTED: &str = "unlisted";
+
 impl Lags {
-    /// Notes a source's run as [`Lags::note`] does, after forgetting the source's entries when
-    /// the run ended without error and named no stream: the source has no stream now, as when
-    /// the deployment excludes its every repository, so none of its old streams is behind.
+    /// Notes a source's run by the rules of [this module](self). A run whose hello listed its
+    /// streams is noted as [`Lags::note`] notes it. One whose hello named no stream and that
+    /// ended without error forgets the source's entries. Any other run cannot vouch for its
+    /// stream list: it leaves the source's entries as they are, so their clocks count on, and
+    /// returns its oldest stream's lag under [`UNLISTED`].
     pub fn note_run(
         &mut self,
         source: &str,
         outcome: &SourceOutcome,
         window_end: DateTime<Utc>,
     ) -> Option<Lag> {
-        if outcome.streams.is_empty() && outcome.error.is_none() {
-            self.sources.remove(source);
+        // A run vouches for its stream list only when its hello listed it.
+        let vouched = outcome.hello && !outcome.unlisted;
+        if vouched && !outcome.streams.is_empty() {
+            return self.note(source, &outcome.streams, window_end);
         }
-        self.note(source, &outcome.streams, window_end)
+        if vouched && outcome.error.is_none() {
+            self.sources.remove(source);
+            return None;
+        }
+        self.largest(source, window_end).map(|(_, seconds)| Lag {
+            stream: UNLISTED.to_owned(),
+            seconds,
+        })
     }
 
     /// Notes how each of the `streams` `source` reported ended in a fetch whose window ends at
@@ -102,6 +123,16 @@ impl Lags {
                 }
             }
         }
+        self.largest(source, window_end)
+            .map(|(stream, seconds)| Lag {
+                stream: stream.clone(),
+                seconds,
+            })
+    }
+
+    /// The source's stream with the largest lag at `window_end`, the first by name among
+    /// equals, and that lag in whole seconds.
+    fn largest(&self, source: &str, window_end: DateTime<Utc>) -> Option<(&String, i64)> {
         let mut largest: Option<(&String, i64)> = None;
         for (stream, through) in self.sources.get(source)? {
             let seconds = (window_end - *through).num_seconds().max(0);
@@ -109,10 +140,7 @@ impl Lags {
                 largest = Some((stream, seconds));
             }
         }
-        largest.map(|(stream, seconds)| Lag {
-            stream: stream.clone(),
-            seconds,
-        })
+        largest
     }
 }
 
@@ -187,6 +215,7 @@ pub(crate) mod testing {
                         _ => None,
                     })
                     .collect(),
+                unlisted: false,
             })?;
         }
         for message in messages {
@@ -389,8 +418,9 @@ mod tests {
         Ok(())
     }
 
-    /// A run that failed before it named its streams keeps the source's entries; one that ran
-    /// without error and named none forgets them, so its old streams name no lag.
+    /// A run that failed before it named its streams keeps the source's entries, and its lag is
+    /// its oldest stream's under no stream's name; one that ran without error and named none
+    /// forgets them, so its old streams name no lag.
     #[test]
     fn a_run_that_names_no_stream_forgets_the_source_unless_it_failed() -> Result<()> {
         let run = |error: Option<&str>| SourceOutcome {
@@ -399,6 +429,8 @@ mod tests {
             warnings: Vec::new(),
             verbatim: None,
             error: error.map(str::to_owned),
+            unlisted: false,
+            hello: error.is_none(),
         };
         let mut lags = Lags::default();
         lags.note(
@@ -412,13 +444,95 @@ mod tests {
                 &run(Some("no hello")),
                 at("2026-10-27T01:00:00Z")?
             ),
-            lag("a", 3_600)
+            lag(UNLISTED, 3_600)
         );
         assert_eq!(
             lags.note_run("github", &run(None), at("2026-10-27T02:00:00Z")?),
             None
         );
         assert!(!lags.sources.contains_key("github"));
+        Ok(())
+    }
+
+    /// A run that could list none of its streams keeps the source's entries and their clocks,
+    /// and its lag is its oldest stream's under no stream's name; the next run that names its
+    /// streams counts on from the same entries.
+    #[test]
+    fn an_unlisted_run_keeps_the_source_and_names_no_stream() -> Result<()> {
+        let unlisted = SourceOutcome {
+            records: Vec::new(),
+            streams: BTreeMap::new(),
+            warnings: Vec::new(),
+            verbatim: Some(true),
+            error: None,
+            unlisted: true,
+            hello: true,
+        };
+        let mut lags = Lags::default();
+        lags.note(
+            "github",
+            &ended(&[("a", "ok"), ("b", "ok")]),
+            at("2026-10-27T00:00:00Z")?,
+        );
+        lags.note(
+            "github",
+            &ended(&[("a", "ok"), ("b", "stopped")]),
+            at("2026-10-27T01:00:00Z")?,
+        );
+        assert_eq!(
+            lags.note_run("github", &unlisted, at("2026-10-27T02:00:00Z")?),
+            lag(UNLISTED, 7_200)
+        );
+        assert_eq!(
+            lags.note_run("github", &unlisted, at("2026-10-27T03:00:00Z")?),
+            lag(UNLISTED, 10_800)
+        );
+        assert_eq!(
+            lags.note(
+                "github",
+                &ended(&[("a", "ok"), ("b", "stopped")]),
+                at("2026-10-27T04:00:00Z")?
+            ),
+            lag("b", 14_400)
+        );
+        // A source with no entry has no clock to read.
+        assert_eq!(
+            lags.note_run("empty", &unlisted, at("2026-10-27T04:00:00Z")?),
+            None
+        );
+        Ok(())
+    }
+
+    /// Only a hello vouches for a stream list. A run without one names no stream, though the
+    /// session marked its configured streams failed, and leaves the source's entries as they
+    /// were; a run whose hello listed its streams and that then failed names them.
+    #[test]
+    fn a_run_vouches_for_its_streams_only_when_its_hello_listed_them() -> Result<()> {
+        let failed = |hello: bool| SourceOutcome {
+            records: Vec::new(),
+            streams: ended(&[("a", "error"), ("b", "error")]),
+            warnings: Vec::new(),
+            verbatim: None,
+            error: Some("failed".to_owned()),
+            unlisted: false,
+            hello,
+        };
+        let mut lags = Lags::default();
+        lags.note(
+            "echo",
+            &ended(&[("a", "ok"), ("b", "ok"), ("c", "ok")]),
+            at("2026-10-27T00:00:00Z")?,
+        );
+        let before = lags.clone();
+        assert_eq!(
+            lags.note_run("echo", &failed(false), at("2026-10-27T01:00:00Z")?),
+            lag(UNLISTED, 3_600)
+        );
+        assert_eq!(lags, before, "a run without a hello moved the entries");
+        assert_eq!(
+            lags.note_run("echo", &failed(true), at("2026-10-27T02:00:00Z")?),
+            lag("a", 7_200)
+        );
         Ok(())
     }
 

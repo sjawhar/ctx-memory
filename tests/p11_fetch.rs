@@ -912,7 +912,8 @@ fn lag_lines(output: &Output) -> Vec<String> {
 /// A source whose stream fails, or which fails as a whole, still prints its line, and the line
 /// grows from the last window in which the stream read to its end: a failure holds a stream
 /// back as a stop does. One fetch reads both streams; the next fails one of them; the third
-/// fails the source before it says hello.
+/// fails the source before it says hello, so the run vouches for no stream list and its line
+/// names no stream, though its configuration names both.
 #[test]
 fn a_failing_source_says_how_far_behind_it_falls() -> Result<()> {
     let root = scratch("lag-failing")?;
@@ -941,7 +942,7 @@ fn a_failing_source_says_how_far_behind_it_falls() -> Result<()> {
         [
             vec!["ctx fetch: lag: source echo 0 s (stream C0EXAMPLE01)".to_owned()],
             vec!["ctx fetch: lag: source echo 3600 s (stream C0EXAMPLE02)".to_owned()],
-            vec!["ctx fetch: lag: source echo 10800 s (stream C0EXAMPLE02)".to_owned()],
+            vec!["ctx fetch: lag: source echo 10800 s (stream unlisted)".to_owned()],
         ]
     );
     Ok(())
