@@ -389,8 +389,8 @@ fn a_young_message_holds_back_waiting_reviews_too() -> Result<()> {
 
 /// A minimum that is not a whole number of seconds from 0 to 86,400, written without a leading
 /// zero, refuses the cycle with a line naming the variable, before it takes the lease, rather
-/// than batching by a number nobody meant or not batching at all. The control: in the same rig, a
-/// well-formed minimum, the largest among them, is not refused.
+/// than batching by a number nobody meant or not batching at all. The control: in the same rig,
+/// well-formed minimums of every length the pattern takes, up to the largest, are not refused.
 #[test]
 fn a_malformed_minimum_refuses_the_cycle() -> Result<()> {
     let rig = CycleRig::new("batching-malformed")?;
@@ -412,7 +412,7 @@ fn a_malformed_minimum_refuses_the_cycle() -> Result<()> {
                 "CTX_BATCH_MIN_AGE_SECONDS={value:?}: the cycle took its lease before it refused"
             );
         }
-        for value in ["0", "2700", "86400"] {
+        for value in ["0", "1", "45", "600", "2700", "86400"] {
             let out = rig
                 .command()?
                 .env("CTX_BATCH_MIN_AGE_SECONDS", value)
