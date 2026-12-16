@@ -1,7 +1,12 @@
 name: ci
 # A pull request runs this workflow on its own; the release workflow calls it for the tagged
-# commit before it publishes anything.
-on: { pull_request: {}, workflow_call: {} }
+# commit before it publishes anything. release-plz.yml starts it by hand (workflow_dispatch) on
+# the head of the release pull request it opens: the workflow's token opens that pull request,
+# and a pull request that token opens or pushes to starts its pull_request runs only once a
+# person approves them. GitHub counts no check from a run started by hand toward a required
+# check, so release-plz.yml waits for the run and sets its result on that commit as the commit
+# status `test`, the check main requires.
+on: { pull_request: {}, workflow_call: {}, workflow_dispatch: {} }
 permissions:
   contents: read
 
