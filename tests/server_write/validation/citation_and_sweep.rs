@@ -208,8 +208,9 @@ fn put_with_unverifiable_quote_is_422_when_source_verbatim_is_stale() -> Result<
 
     // Build the server's store before any source is known: the share is still empty, so the
     // store holds no verbatim declaration for the echo source. `cite verify` builds the record
-    // store without executing the source, which the server does not have on its PATH.
-    let built = server.command(&["cite", "verify"])?;
+    // store without executing the source, which the server does not have on its PATH; a remote
+    // verify names the records it checks.
+    let built = server.command(&["cite", "verify", "index.md"])?;
     assert_eq!(built.field("exit_code")?, &json!(0));
 
     // The fetch job now writes the echo source's window and its `sources.json` verbatim

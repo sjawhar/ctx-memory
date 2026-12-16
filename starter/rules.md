@@ -12,6 +12,6 @@ title: Tree rules
 - For an absence, record what was searched and where the fact would normally live; absence from the tree is not evidence of absence elsewhere.
 - Give open decisions, commitments, and questions a `revisit_by` or `due` date. List in `waiting_on` the people a cited source asks to answer or decide, and in `tracked_by` the addresses of the items that track the record elsewhere.
 - Keep raw source material available so citations continue to resolve.
-- Run `ctx sweep` and `ctx cite verify` before committing tree changes.
+- At a shell, `ctx sweep` lists the tree's findings and `ctx cite verify <paths>` checks quotes; the ctx server refuses a write that adds a structural finding or a broken quote, and, when started with `--cite-audit-hour <0-23>`, audits every quote each night.
 
 Use `ctx open`, `ctx search`, and `ctx dossier` to inspect current state. [[index]] contains sample records only.

@@ -16,8 +16,9 @@ use axum::{Extension, Json};
 use super::command::error_response;
 use super::identity::Allowed;
 use super::request_log::Note;
-use super::Listener;
+use super::{dropped, Deadline, Listener};
 use crate::context_source::{self, Refused, Scope, WindowContext};
+use crate::protocol::{CONTEXT_ROUTE, SCOPED_CONTEXT_ROUTE};
 use crate::redact::one_line;
 
 /// How a request for a window's context ends, once the caller is known.
@@ -25,6 +26,8 @@ enum Ended {
     Answered(WindowContext),
     Forbidden(String),
     Refused(Refused),
+    /// Its deadline passed while it waited for the tree, so it read nothing.
+    Expired,
 }
 
 /// What a caller may narrow a call to: what is left of its cycle's subjects and seconds.
@@ -61,6 +64,7 @@ pub async fn window_context(
         Scope::Window(window),
         asked.limits(),
         headers,
+        CONTEXT_ROUTE,
     )
     .await
 }
@@ -84,15 +88,26 @@ pub async fn scoped_context(
             )
         }
     };
-    serve_context(listener, note, scope, asked.limits(), headers).await
+    serve_context(
+        listener,
+        note,
+        scope,
+        asked.limits(),
+        headers,
+        SCOPED_CONTEXT_ROUTE,
+    )
+    .await
 }
 
+/// Answers a request for the context of `scope`; `route` names it in the line of a request
+/// whose deadline passed.
 async fn serve_context(
     listener: Listener,
     note: Note,
     scope: Scope,
     limits: context_source::Limits,
     headers: HeaderMap,
+    route: &'static str,
 ) -> Response {
     let label = scope.label();
     let shared = &listener.shared;
@@ -104,12 +119,26 @@ async fn serve_context(
         }
     };
     note.caller(&caller);
+    let arrived = note.arrived().unwrap_or_else(std::time::Instant::now);
+    let deadline = match Deadline::of(&headers, arrived) {
+        Ok(deadline) => deadline,
+        Err(why) => return error_response(shared, StatusCode::BAD_REQUEST, &why),
+    };
+    // Scoped preparation reads the record index too. Wait without the tree, as commands and
+    // writes do, then drop a request whose client gave up during that wait.
+    shared.index_ready().await;
+    if deadline.is_some_and(Deadline::passed) {
+        return dropped(shared, route);
+    }
     let running = Arc::clone(shared);
     let ended = tokio::task::spawn_blocking(move || -> anyhow::Result<Ended> {
         // The tree is held only to read the configuration and the window: the program runs
         // without it, so a slow context source holds up no other request.
         let prepared = {
             let context = running.tree()?;
+            if deadline.is_some_and(Deadline::passed) {
+                return Ok(Ended::Expired);
+            }
             if let Some(source) = &context.config.context_source {
                 if !Allowed::callers(&source.callers)?.admits(&caller.email) {
                     return Ok(Ended::Forbidden(caller.email));
@@ -130,6 +159,7 @@ async fn serve_context(
     })
     .await;
     match ended {
+        Ok(Ok(Ended::Expired)) => dropped(shared, route),
         Ok(Ok(Ended::Answered(answer))) => (StatusCode::OK, Json(answer)).into_response(),
         Ok(Ok(Ended::Forbidden(email))) => error_response(
             shared,

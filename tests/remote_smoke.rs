@@ -66,11 +66,15 @@ fn the_write_smoke_passes_against_a_server_that_refuses_orphans() -> Result<()> 
         "{stdout}"
     );
     assert!(
+        stdout.contains("gap — "),
+        "the lone removal was not refused: {stdout}"
+    );
+    assert!(
         !files.lines().any(|path| path.starts_with("smoke/")),
         "{files}"
     );
     let paths = paths?;
-    assert_eq!(paths.len(), 4, "{paths:?}");
+    assert_eq!(paths.len(), 3, "{paths:?}");
     let first = paths.first().context("pair commit")?;
     assert_eq!(first.len(), 2, "{first:?}");
     let primary = first
@@ -89,8 +93,8 @@ fn the_write_smoke_passes_against_a_server_that_refuses_orphans() -> Result<()> 
     let pair = format!("{stem}-pair.md");
     assert_eq!(first, &[pair.clone(), primary.clone()]);
     assert_eq!(paths.get(1), Some(&vec![primary.clone()]));
-    assert_eq!(paths.get(2), Some(&vec![primary.clone()]));
-    assert_eq!(paths.get(3), Some(&vec![pair]));
+    // The pair links only itself, so it goes in one change: one commit removes both.
+    assert_eq!(paths.get(2), Some(&vec![pair, primary.clone()]));
     Ok(())
 }
 #[test]

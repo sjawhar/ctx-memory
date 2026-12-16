@@ -376,10 +376,37 @@ pub enum RecordCommand {
         #[arg(long, value_name = "SOURCE", conflicts_with_all = ["path", "source"])]
         batch: Option<String>,
     },
-    /// Remove a record.
+    /// Remove a record. With `--expect-sha256`, the removal is one change: the record goes, with
+    /// each `--rm`, and each `--put` is written, in one commit checked as a whole, so a record a
+    /// page links goes together with the page's put that takes the link out, and records that
+    /// link only each other go together.
     Rm {
         /// Tree-relative path of the record.
         path: String,
+        /// The `sha256` `ctx record show --json` gave for the record this removes. The server
+        /// refuses the change as `stale_record` when the record no longer is what was read.
+        #[arg(long, value_name = "HEX", value_parser = parse_removed_sha256)]
+        expect_sha256: Option<String>,
+        /// Another record removed in the same change: its path and the `sha256` `ctx record show
+        /// --json` gave for it. Repeat it for each record.
+        #[arg(
+            long = "rm",
+            num_args = 2,
+            value_names = ["PATH", "HEX"],
+            requires = "expect_sha256"
+        )]
+        also_rm: Vec<String>,
+        /// A record written in the same commit as the removal, such as the page that linked the
+        /// removed record: its path, the file that holds its whole text (`-` for standard input,
+        /// once), and the `sha256` `ctx record show --json` gave for the text it replaces, or
+        /// `absent` for a new record. Repeat it for each record.
+        #[arg(
+            long,
+            num_args = 3,
+            value_names = ["PATH", "FILE", "HEX|absent"],
+            requires = "expect_sha256"
+        )]
+        put: Vec<String>,
     },
 }
 
@@ -549,9 +576,30 @@ impl Command {
                 source,
                 expect_sha256: expect_sha256.as_deref(),
             },
+            // clap requires `--expect-sha256` for each `--rm` and `--put`, so a removal without
+            // it names nothing else.
             Self::Record {
-                command: RecordCommand::Rm { path },
+                command:
+                    RecordCommand::Rm {
+                        path,
+                        expect_sha256: None,
+                        ..
+                    },
             } => Remote::Rm { path },
+            Self::Record {
+                command:
+                    RecordCommand::Rm {
+                        path,
+                        expect_sha256: Some(expect_sha256),
+                        also_rm,
+                        put,
+                    },
+            } => Remote::Change {
+                path,
+                expect_sha256,
+                also_rm,
+                puts: put,
+            },
             Self::Marker {
                 command: MarkerCommand::Advance { window },
             } => Remote::MarkerAdvance { window },
@@ -614,6 +662,15 @@ pub enum Remote<'a> {
     PutBatch { source: &'a str },
     /// `record rm`: `/v1/records/delete`.
     Rm { path: &'a str },
+    /// `record rm --expect-sha256`: one change to `/v1/records/change`, which removes `path`,
+    /// whose record held the text of hash `expect_sha256`, removes `also_rm`, each `[path,
+    /// hash]` in turn, and writes `puts`, each `[path, file, hash]` in turn.
+    Change {
+        path: &'a str,
+        expect_sha256: &'a str,
+        also_rm: &'a [String],
+        puts: &'a [String],
+    },
     /// `marker advance`: `/v1/marker/advance`, under the server's write lease.
     MarkerAdvance { window: &'a str },
     /// `marker page`: `/v1/marker/page`, under the server's write lease.
@@ -1617,6 +1674,19 @@ fn parse_expect_sha256(value: &str) -> std::result::Result<String, String> {
         "neither 64 lowercase hexadecimal digits nor `{ABSENT}`: name the sha256 \
          `ctx record show --json` gave for the record, or `{ABSENT}` when there was none"
     ))
+}
+
+/// `record rm --expect-sha256`: the hash of the record it removes, which holds text, so a
+/// [`names_a_record_state`] hash and never [`ABSENT`], as the server takes it.
+fn parse_removed_sha256(value: &str) -> std::result::Result<String, String> {
+    if value != ABSENT && names_a_record_state(value) {
+        return Ok(value.to_owned());
+    }
+    Err(
+        "not 64 lowercase hexadecimal digits: name the sha256 `ctx record show --json` gave \
+         for the record it removes"
+            .to_owned(),
+    )
 }
 
 fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Result<()> {

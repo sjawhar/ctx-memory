@@ -6,9 +6,10 @@ use anyhow::Result;
 use chrono::{TimeZone, Utc};
 use ctx_memory::marker::{Marker, Page, PageMessage};
 use ctx_memory::protocol::{
-    sha256_hex, Captured, CommandRequest, Committed, DeleteRequest, Draft, Finding, MarkerRequest,
-    MarkerResponse, PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused,
-    Stale, COMMAND_ROUTE, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, PAGED_SINCE,
+    sha256_hex, Captured, ChangeRequest, CommandRequest, Committed, DeleteFile, DeleteRequest,
+    Draft, Finding, MarkerRequest, MarkerResponse, PageRequest, PageResponse, PutBatchRequest,
+    PutRequest, RecordFile, Refused, Stale, CHANGED_SINCE, CHANGE_ROUTE, COMMAND_ROUTE,
+    DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, PAGED_SINCE,
     PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD, VERSION,
     VERSION_HEADER,
 };
@@ -76,11 +77,47 @@ fn the_protocol_version_and_where_it_travels_are_pinned() {
 }
 
 /// Protocol 2 is the record put guard: a client sends `expect_sha256` only to a server of
-/// protocol 2 or later, since an older one would write the record without checking it.
+/// protocol 2 or later, since an older one would write the record without checking it. Protocol
+/// 3 adds one change, `/v1/records/change`, which a client sends only to a server of protocol 3
+/// or later, since an older one has no such route.
 #[test]
-fn the_protocol_is_2_since_the_record_put_guard() {
-    assert_eq!(VERSION, 2);
+fn the_protocol_is_3_since_one_change() {
+    assert_eq!(VERSION, 3);
     assert_eq!(GUARDED_SINCE, 2);
+    assert_eq!(CHANGED_SINCE, 3);
+    assert_eq!(CHANGE_ROUTE, "/v1/records/change");
+    assert_eq!(DEADLINE_HEADER, "X-Ctx-Deadline-Ms");
+}
+
+/// A change keeps its bytes: each delete with its hash and path, each put as a batch's record,
+/// and the session; one with no session reads as none.
+#[test]
+fn a_change_request_keeps_its_bytes() -> Result<()> {
+    let hash = sha256_hex(b"the record");
+    let old = json!({
+        "deletes": [{"expect_sha256": hash, "path": "decisions/gone.md"}],
+        "puts": [{"path": "projects/p.md", "content": "body", "expect_sha256": hash}],
+        "session": "session-7",
+    })
+    .to_string();
+    same_bytes(
+        &ChangeRequest {
+            deletes: vec![DeleteFile {
+                expect_sha256: hash.clone(),
+                path: "decisions/gone.md".to_owned(),
+            }],
+            puts: vec![RecordFile {
+                path: "projects/p.md".to_owned(),
+                content: "body".to_owned(),
+                expect_sha256: Some(hash.clone()),
+            }],
+            session: Some("session-7".to_owned()),
+        },
+        &old,
+    )?;
+    let bare: ChangeRequest = serde_json::from_str(r#"{"deletes":[],"puts":[]}"#)?;
+    assert_eq!(bare.session, None);
+    Ok(())
 }
 
 /// A put carries `expect_sha256` only when its writer names one, so an unguarded put keeps the

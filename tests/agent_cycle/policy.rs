@@ -1,11 +1,11 @@
-//! What the cycle's session may run: its flags, its shell policy and its prompt.
+//! What the cycle's session may run: its flags, its policy and its prompt.
 
 use std::collections::BTreeSet;
 use std::process::Command;
 
 use anyhow::{bail, ensure, Context as _, Result};
 use clap::error::ErrorKind;
-use ctx_memory::cli::{parse_argv, Cli, Command as CtxCommand, Remote};
+use ctx_memory::cli::{parse_argv, Cli};
 use serde_json::Value;
 
 use crate::fixtures::{
@@ -17,47 +17,24 @@ fn policy() -> Result<Value> {
     serde_saphyr::from_str(&runner("policy.yml")?).context("parsing runner/policy.yml")
 }
 
-/// The policy's bash rules, as `(pattern, approval)`.
-fn bash_rules(policy: &Value) -> Result<Vec<(String, String)>> {
-    let patterns = policy
-        .pointer("/bash/patterns")
-        .and_then(Value::as_array)
-        .context("the policy has no bash.patterns list, so every command keeps the exec tier")?;
-    patterns
-        .iter()
-        .map(|rule| {
-            let pattern = rule.get("match").and_then(Value::as_str);
-            let approval = rule.get("approval").and_then(Value::as_str);
-            match (pattern, approval) {
-                (Some(pattern), Some(approval)) => Ok((pattern.to_owned(), approval.to_owned())),
-                _ => bail!("a bash rule lacks a match or an approval: {rule}"),
-            }
-        })
-        .collect()
-}
-
-fn allowed_patterns(policy: &Value) -> Result<Vec<String>> {
-    Ok(bash_rules(policy)?
-        .into_iter()
-        .filter(|(_, approval)| approval == "allow")
-        .map(|(pattern, _)| pattern)
-        .collect())
-}
-
-/// Whether omp's bash `allow` rule `pattern` admits `command`, decided the way omp decides
-/// it at the release `runner/omp.lock` pins
-/// (`packages/coding-agent/src/tools/bash.ts:254-290,316-320`): a run of whitespace counts
-/// as one space in both, `*` matches any run of characters, and the pattern has to cover
-/// the whole command. omp also refuses an allow to a command that holds a shell control
-/// character; no command checked here holds one.
-fn admits(pattern: &str, command: &str) -> Result<bool> {
-    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let expression = normalize(pattern)
-        .split('*')
-        .map(regex::escape)
-        .collect::<Vec<_>>()
-        .join(".*");
-    Ok(regex::Regex::new(&format!("^{expression}$"))?.is_match(&normalize(command)))
+/// The tools `run-cycle.sh` hands the session in `--tools`: the flag on a line of its own in the
+/// session's command, not a comment that names the flag. Fails unless the list holds the record
+/// tools, so a check against it cannot pass on a list it never read.
+fn held_tools() -> Result<Vec<String>> {
+    let script = runner_code()?;
+    let held: Vec<String> = regex::Regex::new(r"(?m)^\s*--tools ([a-z_]+(?:,[a-z_]+)*) \\$")?
+        .captures(&script)
+        .and_then(|captures| captures.get(1))
+        .context("run-cycle.sh passes no --tools")?
+        .as_str()
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    ensure!(
+        held.iter().any(|tool| tool == "ctx_record_put"),
+        "the --tools list read is not the session's: {held:?}"
+    );
+    Ok(held)
 }
 
 /// Parses `words` as ctx's arguments, adding a placeholder for each required argument a
@@ -101,11 +78,11 @@ fn the_cycle_holds_only_the_tools_it_needs() -> Result<()> {
     let script = runner_code()?;
     assert!(
         script.contains(
-            "--tools bash,read,grep,glob,todo,ctx_record_put,ctx_record_rm,ctx_rules,\
+            "--tools read,grep,glob,todo,ctx_record_put,ctx_record_rm,ctx_rules,\
              ctx_record_show,ctx_resolve,ctx_open,ctx_pending,ctx_search,ctx_dossier"
         ),
-        "the cycle does not pass the tool allowlist; a session that can spawn subagents, \
-         evaluate code or reach the network is not bounded by the shell policy"
+        "the cycle does not pass the tool allowlist; a session that can run a shell, spawn \
+         subagents, evaluate code or reach the network is not bounded by its policy"
     );
     Ok(())
 }
@@ -139,180 +116,126 @@ fn no_answer_a_read_tool_returns_is_spilled() -> Result<()> {
     Ok(())
 }
 
+/// The session has no shell. Every read of the graph runs through a `ctx_*` tool, which returns
+/// ctx's answer whole where the shell kept 50 KB of it, and the server checks every write
+/// against the whole tree, so no `ctx` command is left for a shell: `bash` is not among the
+/// session's tools and the policy admits no shell command, while its off-switches stay, so a
+/// later change that offers bash again starts from them. `read` returns a long file as a page,
+/// not an outline. None of the five prompts `shell_rule` reaches names a shell command, `ctx
+/// sweep` or `ctx cite verify`, and each says the session has no shell.
 #[test]
-fn the_shell_runs_ctx_and_nothing_else() -> Result<()> {
+fn the_session_has_no_shell() -> Result<()> {
     let policy = policy()?;
-    let rules = bash_rules(&policy)?;
-    assert!(
-        !rules.is_empty(),
-        "the policy has no bash rules, so every command keeps the exec tier"
+    let held = held_tools()?;
+    ensure!(
+        !held.iter().any(|tool| tool == "bash"),
+        "--tools hands the session bash: {held:?}"
     );
-    for (pattern, approval) in &rules {
-        assert!(
-            approval != "allow" || pattern == "ctx" || pattern.starts_with("ctx "),
-            "the policy allows {pattern}, which is not a ctx command"
+    ensure!(
+        policy.pointer("/bash/patterns").is_none(),
+        "the policy still lowers shell commands to the write tier: {:?}",
+        policy.pointer("/bash/patterns")
+    );
+    for (pointer, off) in [
+        ("/bash/autoBackground/enabled", Value::Bool(false)),
+        ("/async/enabled", Value::Bool(false)),
+        ("/launch/enabled", Value::Bool(false)),
+        ("/bash/direnv", Value::String("off".to_owned())),
+        ("/read/summarize/enabled", Value::Bool(false)),
+    ] {
+        ensure!(
+            policy.pointer(pointer) == Some(&off),
+            "the policy does not set {pointer} to {off}: {:?}",
+            policy.pointer(pointer)
         );
     }
-    assert!(
-        rules.iter().any(|(_, approval)| approval == "allow"),
-        "the policy allows no command, so the cycle cannot run ctx"
-    );
     for denied in ["eval", "task", "browser", "web_search"] {
-        assert_eq!(
+        ensure!(
             policy
                 .pointer(&format!("/tools/approval/{denied}"))
-                .and_then(Value::as_str),
-            Some("deny"),
+                .and_then(Value::as_str)
+                == Some("deny"),
             "the policy does not deny the {denied} tool"
         );
     }
-    Ok(())
-}
-
-/// Each read a `ctx_*` tool runs is refused at the shell, and `ctx sweep` and `ctx cite verify`
-/// are admitted. Its control: the pattern a read once had admits its probe, so the probes can
-/// match a pattern.
-fn the_shell_refuses_each_read_and_admits_the_checks(allowed: &[String]) -> Result<()> {
-    ensure!(
-        admits("ctx record show *", "ctx record show decisions/x.md --json")?,
-        "the read probes below cannot match a pattern, so their refusal proves nothing"
-    );
-    let read_probes = [
-        "ctx rules",
-        "ctx rules --json",
-        "ctx record show decisions/x.md --json",
-        "ctx resolve --thread a --json",
-        "ctx resolve echo:C0EXAMPLE01/1",
-        "ctx open --owner Ada --json",
-        "ctx pending --json",
-        "ctx search x --limit 0",
-        "ctx dossier Ada",
-    ];
-    for probe in read_probes {
-        for pattern in allowed {
+    // Any `ctx <subcommand>` a prompt names is a command for a shell the session does not have.
+    let command = regex::Regex::new(
+        r"\bctx (marker|record|sweep|cite|search|resolve|pending|open|rules|dossier|protocol)\b",
+    )?;
+    for (prompt, what) in five_prompts()? {
+        ensure!(
+            prompt.contains("You have no shell"),
+            "the {what} prompt does not say the session has no shell: {prompt}"
+        );
+        if let Some(named) = command.find(&prompt) {
+            bail!(
+                "the {what} prompt names `{}`, a shell command, though the session has no \
+                 shell: {prompt}",
+                named.as_str()
+            );
+        }
+        for unwanted in [
+            "shell call",
+            "At the shell",
+            "Tool \"bash\"",
+            "verify the records",
+        ] {
             ensure!(
-                !admits(pattern, probe)?,
-                "the allow `{pattern}` admits `{probe}`, a read its ctx_* tool runs"
+                !prompt.contains(unwanted),
+                "the {what} prompt says {unwanted:?}, though the session has no shell: {prompt}"
             );
         }
     }
-    for kept in ["ctx sweep", "ctx cite verify decisions/x.md"] {
-        let mut admitted = false;
-        for pattern in allowed {
-            admitted |= admits(pattern, kept)?;
-        }
-        ensure!(
-            admitted,
-            "the policy refuses `{kept}`, which the cycle runs"
-        );
-    }
     Ok(())
 }
 
-/// `ctx <name>` runs `ctx-<name>`, so a rule that admits any first word admits any program a
-/// name can spell. Each allow names one built-in subcommand that the server answers, and a
-/// wildcard stands only for that subcommand's arguments. The shell runs no read: each read runs
-/// through its `ctx_*` tool, which returns ctx's answer whole, where the shell would cut it.
+/// The prompts of a cycle, a maintenance pass, a thread worker, the cross-thread step and a
+/// review, each as `run-cycle.sh` builds it, with what it is.
+fn five_prompts() -> Result<Vec<(String, &'static str)>> {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    Ok(vec![
+        (
+            run_prompt_function(
+                "CTX_DATA_DIR=/data; nonce=\"$1\"; context_prompt=; cycle_prompt; printf %s \"$prompt\"",
+                &[nonce],
+            )?,
+            "cycle",
+        ),
+        (
+            maintenance_prompt("waiting-on", nonce, "/data/a.c1.records.json", None)?,
+            "maintenance pass",
+        ),
+        (
+            run_prompt_function(
+                "worker_prompt /data/a.threads.json /data/a.context.json \"$1\"; printf %s \"$prompt\"",
+                &[nonce],
+            )?,
+            "worker",
+        ),
+        (
+            run_prompt_function(
+                "cross_prompt /data/a.round.json \"$1\"; printf %s \"$prompt\"",
+                &[nonce],
+            )?,
+            "cross-thread",
+        ),
+        (
+            run_prompt_function(
+                "review_prompt /data/a.r1v1 \"$1\"; printf %s \"$prompt\"",
+                &[nonce],
+            )?,
+            "review",
+        ),
+    ])
+}
+
+/// Every `ctx_*` tool the skills name is one the session holds, and the ingest skills name no
+/// `ctx` command for a session to run: an ingest session has no shell. The record writes they
+/// name are what `ctx_record_put` and `ctx_record_rm` run, never a command of the session's
+/// own. The general skill, read outside the ingest too, names commands for a person at a
+/// shell; each read it names maps to a tool the session holds.
 #[test]
-fn the_shell_admits_only_the_ctx_subcommands_the_cycle_needs() -> Result<()> {
-    let allowed = allowed_patterns(&policy()?)?;
-    let mut subcommands = BTreeSet::new();
-    for pattern in &allowed {
-        let words: Vec<&str> = pattern.split_whitespace().collect();
-        let literal = match words.split_last() {
-            Some((&"*", rest)) => rest,
-            _ => words.as_slice(),
-        };
-        ensure!(
-            literal.len() >= 2,
-            "the allow `{pattern}` admits any first word, so it runs any ctx-<name> program"
-        );
-        ensure!(
-            literal.first() == Some(&"ctx"),
-            "the allow `{pattern}` is not a ctx command"
-        );
-        ensure!(
-            literal.iter().all(|word| !word.contains('*')),
-            "the allow `{pattern}` has a wildcard inside its command words, so it admits \
-             another command, an external subcommand among them"
-        );
-        let (cli, _) = parse_filled(literal.get(1..).unwrap_or_default())?;
-        ensure!(
-            !matches!(cli.command, CtxCommand::External(_)),
-            "the allow `{pattern}` names no built-in subcommand, so it runs a ctx-<name> program"
-        );
-        ensure!(
-            cli.command.remote() != Remote::Local,
-            "the allow `{pattern}` admits a command that runs on the cycle's own machine"
-        );
-        subcommands.insert(cli.command.name());
-    }
-    let expected: BTreeSet<String> = ["cite verify", "sweep"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        subcommands, expected,
-        "the policy admits a different set of subcommands than the cycle needs"
-    );
-    the_shell_refuses_each_read_and_admits_the_checks(&allowed)?;
-    // The runner moves the marker once the session has ended, past what the disposition ledger
-    // covers; a session's own move would pass messages no ledger line covers.
-    for probe in [
-        "ctx marker advance 20261101T010000Z-0001",
-        "ctx marker page 20261101T010000Z-0001 'echo:C0EXAMPLE01/1'",
-    ] {
-        for pattern in &allowed {
-            ensure!(
-                !admits(pattern, probe)?,
-                "the allow `{pattern}` admits `{probe}`, a move only the runner makes"
-            );
-        }
-    }
-
-    for probe in [
-        "ctx a/../../../bin/sh /workspace/x.sh",
-        "ctx a/../../../usr/local/bin/omp -p --approval-mode yolo go",
-        "ctx hello",
-        "ctx fetch",
-        "ctx delta --write",
-        "ctx state path",
-        "ctx cursor show",
-        "ctx source run slack",
-        "ctx serve",
-        "ctx slack login",
-        "ctx slack manifest",
-    ] {
-        let words: Vec<&str> = probe.split_whitespace().skip(1).collect();
-        let (cli, _) = parse_filled(&words)?;
-        ensure!(
-            cli.command.remote() == Remote::Local,
-            "the probe `{probe}` is not a local command, so it proves nothing here"
-        );
-        for pattern in &allowed {
-            ensure!(
-                !admits(pattern, probe)?,
-                "the allow `{pattern}` admits `{probe}`"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// A narrower policy must not starve the cycle: every `ctx` command the skills tell it to
-/// run at the shell gets through, and every `ctx_*` tool they name is one the session holds.
-/// Two kinds of `ctx` command must not get through:
-/// - the record writes: both skills name `ctx record put <path>` and `ctx record rm <path>`, the
-///   ingest skill as what its record tools run and the general skill for sessions that have a
-///   shell write, but the cycle writes only through `ctx_record_put` and `ctx_record_rm`, which
-///   run ctx with no shell. `ctx record put <path> <file>` would read any file the session's
-///   user can read into a record;
-/// - the reads a `ctx_*` tool runs: the shell cuts a long answer, and the tool returns it whole
-///   or refuses it. Only the general skill names them, for sessions with a shell; an ingest
-///   session runs each through its tool.
-#[test]
-fn the_shell_admits_every_ctx_command_the_skills_name() -> Result<()> {
-    let allowed = allowed_patterns(&policy()?)?;
+fn the_skills_name_only_tools_the_session_holds() -> Result<()> {
     let placeholder = regex::Regex::new("<[^>]*>")?;
     let expected_hash = regex::Regex::new("(--expect-sha256[ =])<[^>]*>")?;
     let tool_span = regex::Regex::new("^ctx_[a-z_]+$")?;
@@ -325,28 +248,21 @@ fn the_shell_admits_every_ctx_command_the_skills_name() -> Result<()> {
         ("search", "ctx_search"),
         ("dossier", "ctx_dossier"),
     ];
-    let script = runner_code()?;
-    let held: BTreeSet<&str> = regex::Regex::new("--tools (bash[a-z_,]*)")?
-        .captures(&script)
-        .and_then(|captures| captures.get(1))
-        .context("run-cycle.sh passes no --tools")?
-        .as_str()
-        .split(',')
-        .collect();
+    let held = held_tools()?;
     let extension = runner("ctx-record.ts")?;
     let registered: BTreeSet<&str> = extension
         .split("name: \"")
         .skip(1)
         .filter_map(|rest| rest.split_once('"').map(|(name, _)| name))
         .collect();
-    let mut checked = 0;
+    let holds = |tool: &str| held.iter().any(|name| name == tool) && registered.contains(tool);
     let mut writes = 0;
     let mut tools = BTreeSet::new();
     for (skill, text) in session_instructions()? {
         for span in text.split('`').skip(1).step_by(2) {
             if tool_span.is_match(span) {
                 ensure!(
-                    held.contains(span) && registered.contains(span),
+                    holds(span),
                     "{skill} names the tool `{span}`, which the session does not hold: \
                      --tools holds {held:?} and ctx-record.ts registers {registered:?}"
                 );
@@ -357,58 +273,40 @@ fn the_shell_admits_every_ctx_command_the_skills_name() -> Result<()> {
                 continue;
             };
             // `1` parses wherever a placeholder stands: a path, an id or a count. The hash a
-            // write names is the exception: ctx takes only a sha256 or `absent` there.
-            let filled = expected_hash.replace_all(command, "${1}absent");
+            // write names is the exception: ctx takes only a sha256 there (or, for a put,
+            // `absent`), so a sha256 of 64 zeros stands in.
+            let filled = expected_hash.replace_all(
+                command,
+                "${1}0000000000000000000000000000000000000000000000000000000000000000",
+            );
             let filled = placeholder.replace_all(&filled, "1");
             let words: Vec<&str> = filled
                 .split_whitespace()
                 .map(|word| word.trim_matches('"'))
                 .collect();
-            let (cli, argv) = parse_filled(&words)?;
-            let line = format!("ctx {}", argv.join(" "));
-            let mut admitted = false;
-            for pattern in &allowed {
-                admitted |= admits(pattern, &line)?;
-            }
+            let (cli, _) = parse_filled(&words)?;
             let name = cli.command.name();
             if matches!(name.as_str(), "record put" | "record rm") {
-                ensure!(
-                    !admitted,
-                    "the policy admits `ctx {command}` (run as `{line}`) at the shell, where \
-                     the cycle writes only through its record tools"
-                );
                 writes += 1;
                 continue;
             }
+            ensure!(
+                skill == "ctx-memory/SKILL.md",
+                "{skill} names `ctx {command}`, a command for a shell, which an ingest session \
+                 does not have"
+            );
             if let Some((_, tool)) = read_tools.iter().find(|(read, _)| *read == name) {
                 ensure!(
-                    skill == "ctx-memory/SKILL.md",
-                    "{skill} names the read `ctx {command}` in its shell form; an ingest session \
-                     runs it with `{tool}`"
-                );
-                ensure!(
-                    !admitted,
-                    "the policy admits `ctx {command}` (run as `{line}`) at the shell, where \
-                     the cycle reads only through `{tool}`"
-                );
-                ensure!(
-                    held.contains(tool) && registered.contains(tool),
+                    holds(tool),
                     "`ctx {command}` maps to `{tool}`, which the session does not hold"
                 );
-                continue;
             }
-            ensure!(
-                admitted,
-                "the policy refuses `ctx {command}` (run as `{line}`), which {skill} tells the \
-                 cycle to run"
-            );
-            checked += 1;
         }
     }
     ensure!(
-        checked >= 2 && writes >= 2 && tools.len() >= 7,
-        "the skills name only {checked} shell commands, {writes} record writes and the tools \
-         {tools:?}, so this check reads nothing"
+        writes >= 2 && tools.len() >= 7,
+        "the skills name only {writes} record writes and the tools {tools:?}, so this check \
+         reads nothing"
     );
     Ok(())
 }
@@ -622,50 +520,6 @@ fn a_maintenance_prompt_names_its_instructions_and_the_nonce() -> Result<()> {
             prompt.contains(wanted),
             "the revisit chunk's prompt does not say {wanted:?}: {prompt}"
         );
-    }
-    Ok(())
-}
-
-/// The policy refuses every shell call that is not one plain `ctx` command, and omp then tells
-/// the session only `Tool "bash" requires approval but no interactive UI available`. A session
-/// read that as a shell it could not use and stopped, after two piped `ctx` calls were refused,
-/// with its windows unread and the job a success. The rule is in the ingest skill, but the
-/// prompt is the one instruction that reaches the session above everything it reads, so each
-/// prompt the runner builds states it: one `ctx` command alone per shell call, with no pipe,
-/// redirection, `;`, `&&` or `||`, and what that refusal means and what to do instead.
-#[test]
-fn each_prompt_states_the_one_command_rule_and_what_its_refusal_means() -> Result<()> {
-    let nonce = "0123456789abcdef0123456789abcdef";
-    let cycle = run_prompt_function(
-        "CTX_DATA_DIR=/data; nonce=\"$1\"; context_prompt=; cycle_prompt; printf %s \"$prompt\"",
-        &[nonce],
-    )?;
-    let pass = maintenance_prompt("waiting-on", nonce, "/data/a.c1.records.json", None)?;
-    let worker = run_prompt_function(
-        "worker_prompt /data/a.threads.json /data/a.context.json \"$1\"; printf %s \"$prompt\"",
-        &[nonce],
-    )?;
-    for (prompt, what) in [
-        (&cycle, "cycle"),
-        (&pass, "maintenance pass"),
-        (&worker, "worker"),
-    ] {
-        for wanted in [
-            "one ctx command alone per shell call",
-            "no pipe (|)",
-            "2>",
-            "&&",
-            "||",
-            "Tool \"bash\" requires approval but no interactive UI available",
-            "the shell still works",
-            "run each ctx command again on its own",
-            "run a read with its tool",
-        ] {
-            ensure!(
-                prompt.contains(wanted),
-                "the {what} prompt does not say {wanted:?}: {prompt}"
-            );
-        }
     }
     Ok(())
 }

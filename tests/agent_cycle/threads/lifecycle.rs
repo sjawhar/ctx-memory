@@ -906,14 +906,14 @@ run_threads"#
 }
 
 /// A termination signal can also arrive inside the cross-thread step before its session starts:
-/// during `ctx rules`, during the round sweep that finds a problem, or after a first cross-thread
-/// session a model error ended and before its retry. No cross-thread session starts after it,
-/// and the round moves no marker.
+/// during `ctx rules`, during the round sweep, whether it finds a problem or none, or after a
+/// first cross-thread session a model error ended and before its retry. No cross-thread session
+/// starts after it, and the round moves no marker.
 #[test]
 fn a_termination_before_a_cross_thread_session_starts_no_cross_thread_session() -> Result<()> {
     let definitions = script_function("terminate_sessions")?;
     let note = json!({"notes":[{"thread":"A","record":"decisions/x.md","pointer":"echo:C0EXAMPLE01/1","change":"settle"}]});
-    for during in ["rules", "sweep", "retry"] {
+    for during in ["rules", "sweep", "clean sweep", "retry"] {
         let h = Harness::new("thread-termination-before-cross")?;
         h.put(
             "pending",
@@ -921,7 +921,7 @@ fn a_termination_before_a_cross_thread_session_starts_no_cross_thread_session() 
         )?;
         let answers = match during {
             "rules" => json!([note, {"written":["decisions/x.md"]}]),
-            "sweep" => json!([{}, {"written":["decisions/x.md"]}]),
+            "sweep" | "clean sweep" => json!([{}, {"written":["decisions/x.md"]}]),
             _ => json!([note, {"stop":"error"}, {"written":["decisions/x.md"]}]),
         };
         h.put("answers", &answers)?;
@@ -931,13 +931,16 @@ fn a_termination_before_a_cross_thread_session_starts_no_cross_thread_session() 
                 "#!/bin/sh\ncase \"$1\" in *.r1x) ;; *) exit 0 ;; esac\n: > \"$TEST_ROOT/termed\"\nprintf 'TERM\\n' >> \"$TEST_ROOT/calls\"\nkill -TERM \"$RUNNER_PID\"\n",
             )?;
         }
+        // The step the signal arrives in, and whether the sweep finds a problem.
+        let at = during.trim_start_matches("clean ");
+        let finds = during == "sweep";
         let body = format!(
             r#"{definitions}
 RUNNER_PID=$$; export RUNNER_PID
 running_sessions=
 trap terminate_sessions TERM INT HUP
 term_once() {{
-    if [ "$1" = {during} ] && [ ! -f "$TEST_ROOT/termed" ]; then
+    if [ "$1" = {at} ] && [ ! -f "$TEST_ROOT/termed" ]; then
         : > "$TEST_ROOT/termed"; printf 'TERM\n' >> "$TEST_ROOT/calls"; kill -TERM "$RUNNER_PID"
     fi
 }}
@@ -949,7 +952,7 @@ ctx() {{
     'rules '*) term_once rules; echo '{{"data":{{"cycle_log":null}}}}' ;;
     sweep*)
         term_once sweep
-        if [ {during} = sweep ]; then echo '{{"data":{{"findings":["planted"]}}}}'; return 1; fi ;;
+        if [ {finds} = true ]; then echo '{{"data":{{"findings":["planted"]}}}}'; return 1; fi ;;
     *'marker show'*) cat "$TEST_ROOT/marker" ;;
     'marker advance '*) jq -n --arg w "$3" '{{data:{{marker:{{window:$w}}}}}}' > "$TEST_ROOT/marker" ;;
     'record show '*) printf '%s\n' '{{"data":{{}}}}' ;;

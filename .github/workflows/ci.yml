@@ -110,8 +110,8 @@ jobs:
         run: |
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E env CTX_TEST_THROWAWAY_MACHINE=1 $PWD/scripts/test-runner" \
             cargo test --locked --test agent_cycle -- --ignored as_root
-      # The starter tree is what a new tree is copied from, so it must pass both checks its own
-      # rules page asks for: the sweep, and cite verify, which exits 1 on a claim it cannot check.
+      # The starter tree is what a new tree is copied from, so it must pass both checks its rules
+      # page names for a shell: the sweep, and cite verify, which exits 1 on a claim it cannot check.
       - run: cargo run --locked -- --memory starter sweep
       - run: cargo run --locked -- --memory starter cite verify
       # The ingest runner ships shell scripts, and what they do with the model key and the

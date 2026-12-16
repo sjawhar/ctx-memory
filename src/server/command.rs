@@ -12,7 +12,7 @@ use clap::CommandFactory as _;
 use serde_json::json;
 
 use super::request_log::Note;
-use super::{window_count, Following, Listener, Shared};
+use super::{dropped, window_count, Deadline, Following, Listener, Shared};
 use crate::cli::{self, Remote};
 use crate::context::Context;
 use crate::git::Repo;
@@ -71,6 +71,11 @@ pub async fn command(
             return error_response(shared, StatusCode::UNAUTHORIZED, &format!("{error:#}"))
         }
     }
+    let arrived = note.arrived().unwrap_or_else(std::time::Instant::now);
+    let deadline = match Deadline::of(&headers, arrived) {
+        Ok(deadline) => deadline,
+        Err(why) => return error_response(shared, StatusCode::BAD_REQUEST, &why),
+    };
     let request: CommandRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(error) => {
@@ -90,21 +95,29 @@ pub async fn command(
     // The index this copy builds as it comes up is read by `resolve`, `cite verify` and the
     // mentions an answer carries, and a command that took the tree and then waited for that
     // build would hold it, so every later command waited too. The wait is here instead,
-    // before the tree is taken.
+    // before the tree is taken. A command whose deadline passed in either wait is dropped:
+    // its caller has given up on it.
     shared.index_ready().await;
+    if deadline.is_some_and(Deadline::passed) {
+        return dropped(shared, protocol::COMMAND_ROUTE);
+    }
     let running = Arc::clone(shared);
     let captured = tokio::task::spawn_blocking(move || {
         let context = running.tree()?;
-        anyhow::Ok(run_captured(&request.argv, request.drafts, &context))
+        if deadline.is_some_and(Deadline::passed) {
+            return anyhow::Ok(None);
+        }
+        anyhow::Ok(Some(run_captured(&request.argv, request.drafts, &context)))
     })
     .await;
     match captured {
+        Ok(Ok(None)) => dropped(shared, protocol::COMMAND_ROUTE),
         // What the command printed can quote the server's own paths, in an error or in its
         // output alike, so both streams go out with those named by their placeholders. The one
         // exception is what a `record show` that succeeded printed: that is a record of the
         // tree, which a cycle writes back whole, so a placeholder in it would change the
         // record. It names nothing the tree does not already hold.
-        Ok(Ok(captured)) => {
+        Ok(Ok(Some(captured))) => {
             note.exit_code(captured.exit_code);
             (
                 StatusCode::OK,
@@ -150,7 +163,7 @@ fn describe(argv: &[String], parsed: Option<&cli::Cli>, note: &Note) {
                         | cli::RecordCommand::Put {
                             path: Some(path), ..
                         }
-                        | cli::RecordCommand::Rm { path },
+                        | cli::RecordCommand::Rm { path, .. },
                 } => note.path(path),
                 _ => {}
             }
@@ -345,6 +358,11 @@ pub(super) fn check_health(context: &Context) -> anyhow::Result<Health> {
     })
 }
 
+/// What a remote caller whose `cite verify` names no file is answered, with `400`.
+const WHOLE_TREE_VERIFY: &str = "cite verify with no file checks every record and holds this \
+                                 server's tree for minutes; name the records to check: ctx cite \
+                                 verify <path>…";
+
 /// Checks a command is one a remote caller may run, before the tree is touched. `parsed` is
 /// what clap made of `argv`, when it parses.
 ///
@@ -370,15 +388,30 @@ fn allowed(argv: &[String], parsed: Option<&cli::Cli>) -> Result<(), String> {
         return Ok(());
     };
     match parsed.command.remote() {
+        // A verify that names no file checks every record and holds the one tree lock every
+        // command, write and follow pass takes for minutes, while the server already checks the
+        // quotes of each record a write changes. The whole-tree check is the server's own
+        // nightly audit (`ctx serve --cite-audit-hour`).
+        Remote::Forward
+            if matches!(
+                &parsed.command,
+                cli::Command::Cite {
+                    command: cli::CiteCommand::Verify { files, .. }
+                } if files.is_empty()
+            ) =>
+        {
+            Err(WHOLE_TREE_VERIFY.to_owned())
+        }
         Remote::Forward => Ok(()),
         Remote::Put { .. }
         | Remote::PutBatch { .. }
         | Remote::Rm { .. }
+        | Remote::Change { .. }
         | Remote::MarkerAdvance { .. }
         | Remote::MarkerPage { .. } => Err(format!(
             "{} writes, and has its own endpoint: records go to /v1/records/put, \
-             /v1/records/put-batch and /v1/records/delete, the marker to /v1/marker/advance \
-             and a page of the window after it to /v1/marker/page",
+             /v1/records/put-batch, /v1/records/delete and /v1/records/change, the marker to \
+             /v1/marker/advance and a page of the window after it to /v1/marker/page",
             parsed.command.name()
         )),
         Remote::Context { .. } => Err(
@@ -422,9 +455,43 @@ mod grammar;
 #[cfg(test)]
 mod tests {
     use super::{allowed, command_name};
+    use crate::cli;
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// `allowed` for `words`, parsed as the server parses a request.
+    fn answer(words: &[&str]) -> Result<(), String> {
+        let argv = argv(words);
+        allowed(&argv, cli::parse_argv(&argv).ok().as_ref())
+    }
+
+    /// A `cite verify` that names no file checks every record and holds the tree for minutes,
+    /// so a remote caller is refused it and told to name the records; one that names a file
+    /// runs as before.
+    #[test]
+    fn a_remote_cite_verify_naming_no_file_is_refused() {
+        for words in [
+            &["cite", "verify"][..],
+            &["--json", "cite", "verify"],
+            &["cite", "verify", "--json"],
+            &["cite", "verify", "--live"],
+            &["cite", "verify", "--"],
+        ] {
+            let refusal = answer(words)
+                .err()
+                .unwrap_or_else(|| format!("{words:?} was allowed"));
+            assert!(
+                refusal.contains("cite verify") && refusal.contains("ctx cite verify <path>"),
+                "{words:?}: the refusal does not name cite verify and ask for paths: {refusal}"
+            );
+        }
+        assert_eq!(answer(&["cite", "verify", "decisions/x.md"]), Ok(()));
+        assert_eq!(
+            answer(&["--json", "cite", "verify", "--", "decisions/x.md"]),
+            Ok(())
+        );
     }
 
     /// A word after `--` is the command's own, never a flag: a search for `--memory=x` is a

@@ -656,6 +656,7 @@ fn remote_class(remote: Remote<'_>) -> &'static str {
         Remote::Put { .. } => "put",
         Remote::PutBatch { .. } => "put-batch",
         Remote::Rm { .. } => "rm",
+        Remote::Change { .. } => "change",
         Remote::MarkerAdvance { .. } => "marker-advance",
         Remote::MarkerPage { .. } => "marker-page",
         Remote::Context { .. } => "context",

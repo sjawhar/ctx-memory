@@ -13,7 +13,7 @@ page: the window's `page.worked` oldest messages are done already, this page end
 `page.through` of its `new_messages`, and its `listed_pointers` are this page's messages.
 
 1. Work the page as you would a window: read the records of the messages the delta lists, by
-   their pointers, a few at a time, then write and verify their records.
+   their pointers, a few at a time, then write their records.
 2. Give each pointer of the page's `listed_pointers` a disposition in your last line, as the
    `skill://ctx-memory-ingest/references/dispositions.md` says, and end the windows-mode
    procedure. Do not read the next page in this cycle.

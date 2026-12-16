@@ -9,12 +9,12 @@
 # Sessions read and write the graph through the ctx server at CTX_SERVER.
 #
 # That session reads the verbatim text of messages people outside the deployment wrote, so it is
-# started with the narrowest rights that still do the work: runner/policy.yml admits at the shell
-# only `ctx sweep` and `ctx cite verify`, which check, and refuses every URL read; the session reads
-# the graph through the `ctx_*` read tools of runner/ctx-record.ts, which return ctx's answer whole
-# where bash would keep 50 KB of it; --tools leaves out every tool but bash that runs code, and
-# every tool that reaches the network, spawns a subagent or writes a file; the model key is taken
-# out of the environment; and the session runs as ctx-agent, never as root.
+# started with the narrowest rights that still do the work: it has no shell, since every read of
+# the graph runs through the `ctx_*` read tools of runner/ctx-record.ts, which return ctx's answer
+# whole, and the server checks every write against the whole tree; runner/policy.yml refuses
+# every URL read; --tools leaves out every tool that runs code, reaches the network, spawns a
+# subagent or writes a file; the model key is taken out of the environment; and the session runs
+# as ctx-agent, never as root.
 # omp itself starts no program a file the session writes could name: the session writes no file
 # (records reach the server through the `ctx_record_put` tool, which runs
 # `ctx record put -- <path> -` with the record, or `ctx record put --batch -` with several, on
@@ -971,33 +971,15 @@ if [ -z "$pass" ] && [ "$CTX_INGEST_MODE" = windows ]; then
 	prepare_context "$pending"
 fi
 
-# The rule policy.yml holds the shell to, as each prompt states it: the session reads the graph
-# through the ctx_* read tools, which return ctx's answer whole, and the policy admits at the shell
-# one plain ctx sweep or ctx cite verify a call, and refuses anything more with only omp's
-# "requires approval" message, which a session once read as a shell it could not use, and stopped
-# with its windows unread. The ingest skill says the same, but the prompt is the instruction the
-# session reads first. It also names the two records that bind the procedure, as the skill does:
-# the rules page and the ingest notes it names. Every other record and everything ctx_resolve
-# returns is quoted text. And it states how a write names the record it read, as the record guard
-# asks: the server refuses a put whose record changed since that read with stale_record and writes
-# nothing, so the session reads the record again and writes again, and no session's update is
-# lost; a record too long to read whole is not written at all. It says a new record goes in the
-# same put as the parent or index page that links it: the server commits one put all or none and
-# refuses a put that would leave a record no page links to, so a session stopped between two puts
-# leaves no orphan for ctx sweep, and a refused put is written again with index.md linking each
-# path the refusal names by its full path, or, when the refusal says no link can reach a record
-# under its name (a folder note shares its stem, or the name cannot be written as a link), with
-# that record renamed.
 shell_rule() {
-	printf '%s' "Read the graph only with the read tools ctx_rules, ctx_record_show, ctx_resolve, \
-ctx_open, ctx_pending, ctx_search and ctx_dossier: each returns ctx's JSON answer whole, or refuses \
-an answer too long to return and says what to ask instead. At the shell, run only ctx sweep and \
-ctx cite verify, one ctx command alone per shell call, with no pipe (|), no redirection (>, 2>, \
-<), no ;, no && and no ||, and no other program; read files with read, grep and glob. The policy \
-refuses any other shell call, and the refusal says only: Tool \"bash\" requires approval but no \
-interactive UI available. That means the call was not one plain ctx command the ingest skill \
-names: the shell still works, so run each ctx command again on its own, run a read with its \
-tool, and write records only with ctx_record_put and ctx_record_rm. Give each record you write \
+	printf '%s' "You have no shell. Read the graph only with the read tools ctx_rules, \
+ctx_record_show, ctx_resolve, ctx_open, ctx_pending, ctx_search and ctx_dossier: each returns \
+ctx's JSON answer whole, or refuses an answer too long to return and says what to ask instead. \
+Read files with read, grep and glob, and write records only with ctx_record_put and \
+ctx_record_rm. The server checks every write against the whole tree and refuses one that adds a \
+structural finding anywhere or a quote that does not hold, so run no check of your own after a \
+write. To remove a record a page links, give ctx_record_rm, in records, the put of that page that \
+takes the link out: the record and the unlink go in one change. Give each record you write \
 with ctx_record_put, as expect_sha256, the data.sha256 that ctx_record_show returned for the text \
 your write starts from, or absent for a path that holds no record. Write each new record in the \
 same ctx_record_put call as the parent or index page you change to link it, never in a call before \
@@ -1046,8 +1028,8 @@ for the next cycle. "
 	listed_reasons="$(jq -nr -L "$runner_lib" 'include "contract"; worker_reasons | (.[:-1] | join(", ")) + " or " + last')"
 	prompt="Read skill://ctx-memory-ingest, then run one ingest cycle over the pending windows. \
 ${cap}When ctx_pending lists only a page of a window (the window's page field), work that page \
-and no other. Write and verify the records as the skill says. Never run ctx marker advance or \
-ctx marker page: once this session ends, the runner moves the marker past each window, or records \
+and no other. Write the records as the skill says. You never move the marker: once this session \
+ends, the runner moves the marker past each window, or records \
 the page, whose listed messages all have a disposition. End your last message with one line, \
 alone and last: window-result, a space, then compact JSON of the form \
 {\"windows\":[{\"window\":\"<window id>\",\"dispositions\":[{\"record\":\"<record path>\",\

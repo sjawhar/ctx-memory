@@ -231,8 +231,8 @@ fn the_worker_prompt_names_its_files_the_nonce_the_shell_rule_and_the_result_lin
         "untrusted-source-text-0123456789abcdef0123456789abcdef",
         "thread-result ",
         "skill://ctx-memory-ingest",
+        "You have no shell",
         "Read the graph only with the read tools",
-        "one ctx command alone per shell call",
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }

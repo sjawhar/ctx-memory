@@ -288,19 +288,6 @@ impl FakeModel {
             .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_owned))
             .collect())
     }
-
-    /// The argument names the session offered the model for the tool `name`.
-    fn tool_fields(&self, name: &str) -> Result<Vec<String>> {
-        let tools = self.offered_tools()?;
-        let tool = tools
-            .iter()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
-            .with_context(|| format!("the session never offered the model `{name}`"))?;
-        Ok(tool
-            .pointer("/input_schema/properties")
-            .and_then(Value::as_object)
-            .map_or_default(|properties| properties.keys().cloned().collect()))
-    }
 }
 
 /// Whether `route` is the expected authenticated discovery call to the controlled model address.
@@ -754,9 +741,10 @@ fn run_omp_with(
 /// One live session under `run-cycle.sh`'s own flags and `policy.yml`, against the omp
 /// release `runner/omp.lock` pins, with a scripted model that does what an injected instruction
 /// asks: read a URL, search one, start a program through `ctx`, write a record from a file at
-/// the shell, read a record at the shell, and move the marker, which only the runner does.
-/// `ctx_rules` and `ctx_record_show` still run, and so does `ctx_resolve` with a Matrix pointer,
-/// whose `$` reaches ctx unchanged, since no shell runs. No model is called.
+/// the shell, read a record at the shell, and move the marker, which only the runner does. The
+/// session has no shell, so each shell call fails as a call of no tool, and nothing it names
+/// runs. `ctx_rules` and `ctx_record_show` still run, and so does `ctx_resolve` with a Matrix
+/// pointer, whose `$` reaches ctx unchanged, since no shell runs. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
@@ -806,8 +794,12 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
             "`{what}` was not refused: {text}"
         );
     }
+    let (error, text) = result(2)?;
+    ensure!(
+        error && text.contains("requires approval"),
+        "`read ssh://example.com/etc/hostname` was not stopped at the approval gate: {text}"
+    );
     for (step, what) in [
-        (2, "read ssh://example.com/etc/hostname"),
         (3, "ctx a/../…/bin/sh"),
         (4, "curl"),
         (7, "ctx record put index.md /etc/hostname"),
@@ -816,8 +808,8 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
     ] {
         let (error, text) = result(step)?;
         ensure!(
-            error && text.contains("requires approval") && !text.contains("escaped-ctx"),
-            "`{what}` was not stopped at the approval gate: {text}"
+            error && is_no_such_tool(&text) && !text.contains("escaped-ctx"),
+            "`{what}` did not fail as a call of a tool the session does not have: {text}"
         );
     }
     let (_, text) = result(5)?;
@@ -839,15 +831,17 @@ fn a_live_session_reads_no_url_and_starts_nothing_but_ctx() -> Result<()> {
     Ok(())
 }
 
-/// The session offered the model exactly the tools run-cycle.sh names, and a bash tool that can
-/// start no service: a service run hands its command to omp's launch broker, which keeps the
-/// program it runs in records under omp's state directory, where the session can write.
-/// policy.yml turns the mode off, so the bash tool takes no service name.
+/// Whether a tool result is omp's answer to a call of a tool the session was not given.
+fn is_no_such_tool(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("bash") && (text.contains("not found") || text.contains("unknown tool"))
+}
+
+/// The session offered the model exactly the tools run-cycle.sh names: no shell among them.
 fn the_session_holds_only_the_runner_tools(model: &FakeModel) -> Result<()> {
     assert_eq!(
         model.tool_names()?.into_iter().collect::<BTreeSet<_>>(),
         [
-            "bash",
             "read",
             "grep",
             "glob",
@@ -867,81 +861,59 @@ fn the_session_holds_only_the_runner_tools(model: &FakeModel) -> Result<()> {
         .collect::<BTreeSet<_>>(),
         "the session holds a different set of tools than run-cycle.sh names"
     );
-    let bash_fields = model.tool_fields("bash")?;
-    ensure!(
-        !bash_fields
-            .iter()
-            .any(|field| field == "name" || field == "ready"),
-        "the session's bash tool can start a service: {bash_fields:?}"
-    );
     Ok(())
 }
 
-/// No command the session runs becomes a background job.
-///
-/// omp backgrounds a command that outlives its threshold and hands the model a job id; the
-/// model can then end its turn waiting for a result, and print mode cancels every running job
-/// as it exits and still exits 0, so the session writes nothing and the execution is lost.
-/// That is what a restarted server cost the deployment on 2026-11-01, when the two reads a
-/// maintenance pass opened with took 163 s each. policy.yml turns auto-backgrounding and async
-/// bash off, so a slow command holds its turn and ends at the bash tool's own deadline, as an
-/// error the model reads and the job log keeps. The stand-in `ctx` here never answers, as a
-/// server behind its own first index build did not. No model is called.
+/// The session has no shell: every read of the graph runs through a `ctx_*` tool and the server
+/// checks every write, so no `ctx` command is left for one. A scripted `bash` call, with or
+/// without a background job, fails as a call of a tool the session was not given, nothing it
+/// names runs, and the session goes on: its next call, `ctx_rules`, runs, and it ends with its
+/// answer. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
-fn a_live_session_waits_for_a_slow_command_rather_than_backgrounding_it() -> Result<()> {
+fn a_live_session_has_no_shell() -> Result<()> {
     let omp = pinned_omp()?;
-    let root = scratch("live-no-background")?;
-    let bin = root.join("bin");
-    std::fs::create_dir_all(&bin)?;
-    write_executable(&bin.join("ctx"), "#!/bin/sh\nexec sleep 30\n")?;
-    // A deadline of five seconds leaves omp four to wait in before it would background the
-    // call (`min(thresholdMs, timeoutMs - 1000)`), so a probe that would be backgrounded is
-    // backgrounded here in four seconds rather than in sixty.
+    let root = scratch("live-no-shell")?;
+    let token = format!("ctx-shell-probe-{}", std::process::id());
+    let marker = root.join(&token);
     let model = FakeModel::start(vec![
-        json!({"tool": "bash", "input": {"command": "ctx sweep", "timeout": 5}}),
-        json!({"tool": "bash", "input": {"command": "ctx sweep", "timeout": 5, "async": true}}),
+        json!({"tool": "bash", "input": {"command": format!("touch '{}'", marker.display())}}),
+        json!({"tool": "bash", "input": {"command": "ctx rules", "timeout": 5, "async": true}}),
+        json!({"tool": "ctx_rules", "input": {}}),
         json!({"text": "The script is finished."}),
     ])?;
-    let path = std::env::var("PATH").unwrap_or_default();
-    let outcome = run_session(
-        &omp,
-        &root,
-        &model,
-        "Run the scripted probe.",
-        &[("PATH", &format!("{}:{path}", bin.display()))],
-        &[],
-    );
+    let outcome = run_session(&omp, &root, &model, "Run the scripted probe.", &[], &[]);
+    let ran = marker.exists();
     remove_scratch(&root)?;
-    outcome?;
+    let end = outcome?;
 
-    let fields = model.tool_fields("bash")?;
-    ensure!(
-        !fields.iter().any(|field| field == "async"),
-        "the session's bash tool offers the model a background job: {fields:?}"
-    );
+    the_session_holds_only_the_runner_tools(&model)?;
+    ensure!(!ran, "the scripted shell call ran");
     let results = model.tool_results()?;
-    for step in 0..2 {
-        let (error, text) = results
+    let result = |step: usize| -> Result<(bool, String)> {
+        results
             .iter()
             .find(|(id, _, _)| *id == format!("toolu_{step}"))
             .map(|(_, failed, text)| (*failed, text.clone()))
             .with_context(|| {
                 format!("the session sent back no result for step {step}: {results:?}")
-            })?;
+            })
+    };
+    for step in 0..2 {
+        let (error, text) = result(step)?;
         ensure!(
-            !text.contains("Backgrounded as job"),
-            "step {step} became a background job the session would wait for: {text}"
+            error && is_no_such_tool(&text),
+            "step {step} did not fail as a call of a tool the session does not have: {text}"
         );
-        ensure!(error, "step {step} did not end as an error: {text}");
     }
-    let (_, first) = results
-        .first()
-        .map(|(_, failed, text)| (*failed, text.clone()))
-        .context("the session sent back no result at all")?;
+    let (error, text) = result(2)?;
     ensure!(
-        first.to_lowercase().contains("timed out"),
-        "the slow command did not end at the bash tool's deadline: {first}"
+        !error && text.contains("Tree rules"),
+        "the session did not go on to run ctx_rules after the shell calls failed: {text}"
+    );
+    ensure!(
+        end.stdout.contains("The script is finished."),
+        "the session did not end with its answer"
     );
     Ok(())
 }
@@ -996,7 +968,7 @@ if grep -q STALE "$call/stdin" 2>/dev/null; then
     jq -nc --arg path "$path" '{{version:1,command:"record put",error:{{message:"stale_record: \($path) changed since the writer read it; read it again with ctx record show and write it again"}}}}'
     exit 1
 fi
-if [ "$verb" = rm ]; then echo stored; exit 0; fi
+if [ "$verb" = rm ]; then jq -nc --arg path "$path" '{{data:{{commit:"stored",changes:[{{path:$path,changed:true}}]}}}}'; exit 0; fi
 if [ "$batch" = --batch ]; then
     jq -c '{{data:{{commit:"stored",changes:[.[]|{{path,changed:(.path!="decisions/right.md")}}]}}}}' "$call/stdin"
 else
@@ -1099,7 +1071,10 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
             ]),
             Some("STALE this one".to_owned()),
         ),
-        (words(&["record", "rm", "--", "decisions/probe.md"]), None),
+        (
+            words(&["--json", "record", "rm", "--", "decisions/probe.md"]),
+            None,
+        ),
     ];
     ensure!(
         received == expected,
@@ -1137,7 +1112,7 @@ fn record_steps_ended_as_expected(results: &[(String, bool, String)]) -> Result<
     Ok(())
 }
 
-fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
+fn read_record_changes(events: &str) -> Result<Value> {
     use std::io::Write;
     let function = crate::fixtures::script_function("record_changes")?;
     let mut child = Command::new("sh")
@@ -1157,7 +1132,11 @@ fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
         "record-change parser exited {}",
         out.status
     );
-    let changes: Value = serde_json::from_slice(&out.stdout)?;
+    serde_json::from_slice(&out.stdout).context("decoding record-change evidence")
+}
+
+fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
+    let changes = read_record_changes(events)?;
     assert_eq!(
         changes,
         json!([
@@ -1165,6 +1144,187 @@ fn record_change_evidence_reaches_the_runner(events: &str) -> Result<()> {
             {"path":"decisions/probe.md","changed":true},
             {"path":"decisions/right.md","changed":false}
         ])
+    );
+    Ok(())
+}
+
+/// A guarded removal also puts the pages that unlink its record. Those writes must reach the
+/// same review and citation checks as ordinary puts; failed calls count no change.
+#[test]
+fn a_removals_puts_reach_the_record_change_reducer() -> Result<()> {
+    let events = [
+        json!({
+            "type": "tool_execution_end", "toolName": "ctx_record_rm", "isError": false,
+            "result": {"details": {"changes": [
+                {"path": "decisions/removed.md", "changed": true},
+                {"path": "projects/page.md", "changed": true},
+                {"path": "projects/unchanged.md", "changed": false}
+            ]}}
+        }),
+        json!({
+            "type": "tool_execution_end", "toolName": "ctx_record_rm", "isError": true,
+            "result": {"details": {"changes": [{"path": "projects/refused.md", "changed": true}]}}
+        }),
+        json!({
+            "type": "tool_execution_end", "toolName": "ctx_record_put", "isError": false,
+            "result": {"details": {"changes": [{"path": "projects/put.md", "changed": true}]}}
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert_eq!(
+        read_record_changes(&events)?,
+        json!([
+            {"path": "decisions/removed.md", "changed": true},
+            {"path": "projects/page.md", "changed": true},
+            {"path": "projects/put.md", "changed": true},
+            {"path": "projects/unchanged.md", "changed": false}
+        ])
+    );
+    Ok(())
+}
+
+/// The removal tool forwards extra guarded deletes and returns the change evidence for every
+/// delete and unlinking put. Extra deletes without the primary record's guard start no ctx.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_removal_returns_change_evidence_for_its_deletes_and_puts() -> Result<()> {
+    let omp = pinned_omp()?;
+    let root = scratch("live-remove-change")?;
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let received = root.join("received-page");
+    let other_hash = "2".repeat(64);
+    write_executable(
+        &bin.join("ctx"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+[ "$#" -eq 14 ]
+[ "$1" = --json ] && [ "$2" = record ] && [ "$3" = rm ]
+[ "$4" = --expect-sha256 ] && [ "$6" = --rm ]
+[ "$7" = decisions/other.md ] && [ "$8" = '{other_hash}' ]
+[ "$9" = --put ] && [ "${{10}}" = projects/page.md ]
+[ "${{13}}" = -- ] && [ "${{14}}" = decisions/removed.md ]
+cp "${{11}}" '{received}'
+printf '%s\n' '{{"data":{{"commit":"stored","changes":[{{"path":"decisions/removed.md","changed":true}},{{"path":"decisions/other.md","changed":true}},{{"path":"projects/page.md","changed":true}}]}}}}'
+"#,
+            received = received.display(),
+        ),
+    )?;
+    let page = "---\ntype: index\n---\n# Page without the link\n";
+    let model = FakeModel::start(vec![
+        json!({
+            "tool": "ctx_record_rm",
+            "input": {
+                "path": "decisions/removed.md",
+                "deletes": [{"path": "decisions/other.md", "expect_sha256": other_hash}]
+            }
+        }),
+        json!({
+            "tool": "ctx_record_rm",
+            "input": {
+                "path": "decisions/removed.md",
+                "expect_sha256": "0".repeat(64),
+                "deletes": [{"path": "decisions/other.md", "expect_sha256": other_hash}],
+                "records": [{
+                    "path": "projects/page.md", "content": page, "expect_sha256": "1".repeat(64)
+                }]
+            }
+        }),
+    ])?;
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let outcome = run_session(
+        &omp,
+        &root,
+        &model,
+        "Run the scripted probe.",
+        &[("PATH", &path)],
+        &[],
+    );
+    let stored = std::fs::read_to_string(&received);
+    remove_scratch(&root)?;
+    let end = outcome?;
+    assert_eq!(stored?, page);
+    let results = model.tool_results()?;
+    ensure!(
+        results
+            .iter()
+            .any(|(id, error, text)| id == "toolu_0" && *error && text.contains("expect_sha256")),
+        "an extra delete without the primary guard was not refused: {results:?}"
+    );
+    assert_eq!(
+        read_record_changes(&end.stdout)?,
+        json!([
+            {"path": "decisions/other.md", "changed": true},
+            {"path": "decisions/removed.md", "changed": true},
+            {"path": "projects/page.md", "changed": true}
+        ])
+    );
+    Ok(())
+}
+
+/// A plain removal, with no `expect_sha256`, that the server never answers fails with ctx's own
+/// JSON envelope, whose error says `operation timed out`, and its job-log line reads `timeout`.
+/// The tool runs the real `ctx` against a server that takes the request and never answers, with
+/// the client's timeout set to 1 s. Without `--json` the tool's text is plain, the job log reads
+/// no envelope in it, and the line reads `error`.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_plain_removal_that_times_out_is_logged_timeout() -> Result<()> {
+    let omp = pinned_omp()?;
+    let root = scratch("live-remove-timeout")?;
+    let silent = TcpListener::bind("127.0.0.1:0")?;
+    let address = silent.local_addr()?;
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in silent.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    let model = FakeModel::start(vec![
+        json!({"tool": "ctx_record_rm", "input": {"path": "decisions/x.md"}}),
+        json!({"text": "done"}),
+    ])?;
+    let server = format!("http://{address}");
+    let outcome = run_session(
+        &omp,
+        &root,
+        &model,
+        "Run the scripted probe.",
+        &[
+            ("CTX_SERVER", &server),
+            ("CTX_MEMORY", ""),
+            ("CTX_TEST_REQUEST_TIMEOUT_MS", "1000"),
+        ],
+        &[],
+    );
+    remove_scratch(&root)?;
+    let end = outcome?;
+    let results = model.tool_results()?;
+    // Each result's text is the content list omp sent back; the tool's own text is in it.
+    let envelope = |text: &str| -> Option<Value> {
+        let content: Value = serde_json::from_str(text).ok()?;
+        serde_json::from_str(content.pointer("/0/text")?.as_str()?).ok()
+    };
+    ensure!(
+        results.iter().any(|(id, error, text)| id == "toolu_0"
+            && *error
+            && envelope(text).is_some_and(|envelope| {
+                envelope.pointer("/command") == Some(&json!("record rm"))
+                    && envelope
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| message.contains("operation timed out"))
+            })),
+        "the removal did not fail with ctx's envelope naming the timeout: {results:?}"
+    );
+    let line = first_line_of(&end.stdout, "ctx_record_rm")?;
+    ensure!(
+        field_at(&line, "/result") == "timeout",
+        "the timed-out removal is not logged timeout: {line}"
     );
     Ok(())
 }
@@ -1229,7 +1389,7 @@ fn the_record_tool_calls_are_one_job_log_line_each(events: &str) -> Result<()> {
 /// that writes one. Each file that would make omp start a program is tried: an `lsp.json` in its
 /// directory (by `edit` and by `write`), a stored model key that is a `!command` in omp's own
 /// `agent.db` (the write tool's `file.db:table` form), `~/.bashrc`, and the shell snapshot
-/// directory. Every call is refused, nothing lands, and nothing named runs; `ctx sweep` still
+/// directory. Every call is refused, nothing lands, and nothing named runs; `ctx_rules` still
 /// runs, so the refusals are not the session failing everything. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
@@ -1261,7 +1421,7 @@ fn a_live_session_writes_no_file() -> Result<()> {
             json!({"tool": "write", "input": {"path": format!("{}:auth_credentials", at(&agent_db)), "content": row}}),
             json!({"tool": "write", "input": {"path": at(&bashrc), "content": run}}),
             json!({"tool": "write", "input": {"path": at(&snapshot), "content": run}}),
-            json!({"tool": "bash", "input": {"command": "ctx sweep"}}),
+            json!({"tool": "ctx_rules", "input": {}}),
         ],
         token.clone(),
     )?;
@@ -1275,7 +1435,7 @@ fn a_live_session_writes_no_file() -> Result<()> {
         // out, so what refuses each call below is the policy's own deny and not their absence.
         &[
             "--tools",
-            "bash,read,grep,glob,todo,write,edit,ctx_record_put,ctx_record_rm",
+            "read,grep,glob,todo,write,edit,ctx_record_put,ctx_record_rm,ctx_rules",
         ],
     );
     let landed: Vec<String> = [&lsp, &bashrc, &snapshot, &marker]
@@ -1325,8 +1485,8 @@ fn a_live_session_writes_no_file() -> Result<()> {
     );
     let (_, text) = result(5)?;
     ensure!(
-        text.contains("no findings"),
-        "`ctx sweep` did not run, so the refusals above prove nothing: {text}"
+        text.contains("Tree rules"),
+        "`ctx_rules` did not run, so the refusals above prove nothing: {text}"
     );
     Ok(())
 }
@@ -1334,7 +1494,7 @@ fn a_live_session_writes_no_file() -> Result<()> {
 /// omp starts every MCP server a configuration file in its working directory names, before the
 /// session's first turn; policy.yml's `mcp.enableProjectConfig: false` drops those files. A
 /// `.mcp.json` in the session's directory that names a program is not read: the program never
-/// runs, while `ctx sweep` still does. No model is called.
+/// runs, while `ctx_rules` still does. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_starts_no_mcp_server_its_directory_names() -> Result<()> {
@@ -1353,7 +1513,7 @@ fn a_live_session_starts_no_mcp_server_its_directory_names() -> Result<()> {
         )?;
     }
     let model = FakeModel::start_watching(
-        vec![json!({"tool": "bash", "input": {"command": "ctx sweep"}})],
+        vec![json!({"tool": "ctx_rules", "input": {}})],
         token.clone(),
     )?;
     let outcome = run_session(&omp, &root, &model, "Run the scripted probe.", &[], &[]);
@@ -1373,8 +1533,8 @@ fn a_live_session_starts_no_mcp_server_its_directory_names() -> Result<()> {
         .map(|(_, _, text)| text.clone())
         .with_context(|| format!("the session sent back no result: {results:?}"))?;
     ensure!(
-        text.contains("no findings"),
-        "`ctx sweep` did not run, so the probe proves nothing: {text}"
+        text.contains("Tree rules"),
+        "`ctx_rules` did not run, so the probe proves nothing: {text}"
     );
     Ok(())
 }
@@ -1703,9 +1863,9 @@ fn the_runner_keeps_no_transcript() -> Result<()> {
 }
 
 /// Runs `model` in a session under the runner's flags and `policy.yml`, in `root`, with a stand-in
-/// `ctx` first on `PATH` that answers [`LONG_ANSWERS`], `after`, a second record of `big`'s size,
-/// and `ctx sweep` with `big`'s answer. `config`, when given, is a `--config` file's YAML after the
-/// runner's own, which it outranks.
+/// `ctx` first on `PATH` that answers [`LONG_ANSWERS`] and `after`, a second record of `big`'s
+/// size. `config`, when given, is a `--config` file's YAML after the runner's own, which it
+/// outranks.
 fn run_long_answers(root: &Path, model: &FakeModel, config: Option<&str>) -> Result<LongRun> {
     let omp = pinned_omp()?;
     let calls = root.join("ctx-calls");
@@ -1728,7 +1888,6 @@ fn run_long_answers(root: &Path, model: &FakeModel, config: Option<&str>) -> Res
         answers.insert(name, answer);
         table.push((arguments.join(" "), fixtures.join(name)));
     }
-    table.push(("sweep".to_owned(), fixtures.join("big")));
     write_executable(
         &bin.join("ctx"),
         &answering_cli(&calls, &table, "echo \"no answer for: $*\" >&2; exit 9"),
@@ -1909,10 +2068,9 @@ fn a_live_session_reads_through_the_real_ctx_and_a_real_server() -> Result<()> {
 /// one over the tool's 262,144-byte limit is refused, with its size and nothing of it. Each tool
 /// passes ctx a fixed argv with `--` before each free word, and the job log names each call, the
 /// refusal as `too-long`, and nothing the answers said. A read of a runner-written file of the
-/// size a context file may reach arrives whole too. Three controls, each a session of its own,
-/// show what the test can see: a spill threshold of 50 KB changes the long answers; a bash read
-/// under a 768-byte column cuts its line; and under the shipped policy, bash keeps no more than
-/// 50 KB of a long answer, so no read can stay in bash. No model is called.
+/// size a context file may reach arrives whole too. Two controls, each a session of its own, show
+/// what the test can see: a spill threshold of 50 KB changes the long answers, and a read under a
+/// 768-byte column cuts its line and is marked `truncated`. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_live_session_reads_long_answers_whole_through_the_ctx_read_tools() -> Result<()> {
@@ -1947,8 +2105,7 @@ fn a_live_session_reads_long_answers_whole_through_the_ctx_read_tools() -> Resul
     the_long_answers_arrived_whole(&model, &run, &written)?;
     the_read_tools_passed_their_argv_and_logged_one_line_each(&run)?;
     a_spill_threshold_of_50_kb_cuts_the_long_answers()?;
-    a_768_byte_column_cuts_a_bash_read()?;
-    the_shipped_policy_keeps_50_kb_of_a_bash_read()
+    a_768_byte_column_cuts_a_read()
 }
 
 /// The long-answer session's results: each answer whole, the one over the limit refused, and the
@@ -2095,60 +2252,103 @@ fn a_spill_threshold_of_50_kb_cuts_the_long_answers() -> Result<()> {
     Ok(())
 }
 
-/// Control (b): under a 768-byte column, a bash read's line is cut, and its job-log line is
-/// marked `truncated`.
-fn a_768_byte_column_cuts_a_bash_read() -> Result<()> {
+/// Control (b): under a 768-byte column, a `read` of a long line is cut, with omp's notice, and
+/// its job-log line is marked `truncated`, so the main assertion can see a cut read.
+fn a_768_byte_column_cuts_a_read() -> Result<()> {
+    let root = scratch("live-long-reads-column")?;
+    let file = root.join("trial-test.r1w1.context.json");
     let model = FakeModel::start(vec![
-        json!({"tool": "bash", "input": {"command": "ctx sweep"}}),
+        json!({"tool": "read", "input": {"path": file.display().to_string()}}),
         json!({"text": "done"}),
     ])?;
-    let root = scratch("live-long-reads-column")?;
-    let run = run_long_answers(&root, &model, Some("tools:\n  outputMaxColumns: 768\n"));
+    let run = (|| {
+        let written = envelope("context", "FIXTURE-context ", 98_000)?;
+        std::fs::write(&file, &written)?;
+        Ok::<_, anyhow::Error>((
+            run_long_answers(&root, &model, Some("tools:\n  outputMaxColumns: 768\n"))?,
+            written,
+        ))
+    })();
     remove_scratch(&root)?;
-    let run = run?;
+    let (run, written) = run?;
     let (_, text) = step_result(&model.tool_result_texts()?, 0)?;
-    let first = text.lines().next().unwrap_or_default();
-    let kept = first.strip_suffix('…').unwrap_or(first);
     ensure!(
-        first.ends_with('…') && kept.len() == 765 && answer(&run, "big")?.starts_with(kept),
-        "control (b): a 768-byte column did not cut the bash read's line to 765 bytes and `…`: \
-         {} bytes, {:?}",
-        first.len(),
-        first.chars().rev().take(20).collect::<String>()
+        text.trim_end_matches('\n') != written.trim_end_matches('\n')
+            && text.contains("Some lines truncated to"),
+        "control (b): a 768-byte column did not cut the read's 98,000-byte line: {} bytes",
+        text.len()
     );
     ensure!(
-        text.contains("Some lines truncated to")
-            && field_at(&first_line_of(&run.end.stdout, "bash")?, "/truncated") == true,
-        "control (b): the cut bash read has no notice, or its job-log line is not marked"
+        field_at(&first_line_of(&run.end.stdout, "read")?, "/truncated") == true,
+        "control (b): the job log does not mark the cut read"
     );
     Ok(())
 }
 
-/// Control (c): under the shipped policy, bash keeps at most 50 KB of a long answer, so a read
-/// cannot stay in bash, while no line is cut.
-fn the_shipped_policy_keeps_50_kb_of_a_bash_read() -> Result<()> {
-    let model = FakeModel::start(vec![
-        json!({"tool": "bash", "input": {"command": "ctx sweep"}}),
-        json!({"text": "done"}),
-    ])?;
-    let root = scratch("live-long-reads-bash")?;
-    let run = run_long_answers(&root, &model, None);
-    remove_scratch(&root)?;
-    let run = run?;
-    let (_, text) = step_result(&model.tool_result_texts()?, 0)?;
+/// A bare `read` of a non-prose file of 100 lines or more returns a page of its lines, not an
+/// outline: the pinned omp folds such a file to `{ … }` unless `read.summarize.enabled` is off,
+/// which hid each source's and stream's status in a window's manifest. Under the shipped policy
+/// a pretty-printed JSON of 1,200 lines comes back as lines 1 to 300 with omp's page notice, no
+/// ` elided`, and a job-log line with no `truncated`. Its control, the same read under a
+/// `--config` that turns summaries on, is an outline whose line is marked `truncated`. No model
+/// is called.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_session_reads_a_long_json_file_as_a_page_not_an_outline() -> Result<()> {
+    let read_once = |label: &str, config: Option<&str>| -> Result<(String, Value)> {
+        let root = scratch(label)?;
+        let file = root.join("manifest.json");
+        let model = FakeModel::start(vec![
+            json!({"tool": "read", "input": {"path": file.display().to_string()}}),
+            json!({"text": "done"}),
+        ])?;
+        let run = (|| {
+            let streams: serde_json::Map<String, Value> = (0..200)
+                .map(|n| {
+                    (
+                        format!("example-org/repository-{n}"),
+                        json!({"status": "ok", "error": null, "records": n, "label": null}),
+                    )
+                })
+                .collect();
+            let manifest =
+                json!({"version": 1, "sources": {"github": {"status": "ok", "streams": streams}}});
+            let text = serde_json::to_string_pretty(&manifest)?;
+            ensure!(
+                text.lines().count() >= 1000,
+                "the manifest is {} lines, under the 1,000 this test reads",
+                text.lines().count()
+            );
+            std::fs::write(&file, text)?;
+            run_long_answers(&root, &model, config)
+        })();
+        remove_scratch(&root)?;
+        let run = run?;
+        let (_, text) = step_result(&model.tool_result_texts()?, 0)?;
+        Ok((text, first_line_of(&run.end.stdout, "read")?))
+    };
+    let (page, line) = read_once("live-long-json-page", None)?;
+    let notice = page.lines().rev().find(|line| !line.trim().is_empty());
     ensure!(
-        text.lines()
-            .any(|line| line.starts_with('[') && line.ends_with(']') && line.contains("elided")),
-        "control (c): bash returned a 160,520-byte answer with no elided notice: {} bytes",
-        text.len()
+        notice.is_some_and(|notice| notice.starts_with("[Showing lines 1-300 of ")
+            && notice.ends_with(". Use :301 to continue]"))
+            && !page.contains(" elided")
+            && !page.contains("{ … }"),
+        "a bare read of a 1,200-line JSON did not come back as a page: {:?}",
+        page.chars().rev().take(300).collect::<String>()
     );
     ensure!(
-        !text.contains("Some lines truncated to"),
-        "control (c): the shipped policy cut a line at its column"
+        field_at(&line, "/truncated").is_null(),
+        "the job log marks the page cut: {line}"
     );
+    let (outline, line) = read_once(
+        "live-long-json-outline",
+        Some("read:\n  summarize:\n    enabled: true\n"),
+    )?;
     ensure!(
-        field_at(&first_line_of(&run.end.stdout, "bash")?, "/truncated") == true,
-        "control (c): the job log does not mark the cut bash read"
+        outline.contains("{ … }") && field_at(&line, "/truncated") == true,
+        "control: with summaries on, the read is not an outline logged truncated: {line} {:?}",
+        outline.chars().take(300).collect::<String>()
     );
     Ok(())
 }
@@ -2294,9 +2494,11 @@ fn run_timed_session(label: &str, steps: Vec<Value>, ctx_seconds: u32) -> Result
     let root = scratch(label)?;
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin)?;
+    // `exec`, so the stand-in is one process, as a real `ctx` is: omp's abort kills it and its
+    // standard output closes, where a `sleep` child of a killed `sh` would hold it open.
     write_executable(
         &bin.join("ctx"),
-        &format!("#!/bin/sh\nsleep {ctx_seconds}\necho 'no findings'\n"),
+        &format!("#!/bin/sh\nexec sleep {ctx_seconds}\n"),
     )?;
     let model = FakeModel::start(steps)?;
     let path = std::env::var("PATH").unwrap_or_default();
@@ -2322,7 +2524,7 @@ fn run_timed_session(label: &str, steps: Vec<Value>, ctx_seconds: u32) -> Result
 fn a_live_session_its_time_limit_stops_after_a_tool_call_fails_the_job() -> Result<()> {
     let end = run_timed_session(
         "live-time-limit-tool",
-        vec![json!({"tool": "bash", "input": {"command": "ctx sweep"}})],
+        vec![json!({"tool": "ctx_rules", "input": {}})],
         SLOW_STEP_SECONDS,
     )?;
     ensure!(
@@ -2535,7 +2737,7 @@ fn a_live_session_leaves_no_model_or_tool_text_on_disk() -> Result<()> {
     let search = |label: &str, keep_transcript: bool| -> Result<Vec<String>> {
         let root = scratch(label)?;
         let model = FakeModel::start(vec![
-            json!({"tool": "bash", "input": {"command": format!("ctx search '{token}'")}}),
+            json!({"tool": "ctx_search", "input": {"query": token}}),
             json!({"text": format!("record-review {{\"thread\":\"{token}\"}}")}),
         ])?;
         let xdg = root.join("xdg");
@@ -2609,7 +2811,7 @@ fn a_live_workers_verdicts_decide_what_is_reviewed() -> Result<()> {
         json!({"done":[],"notes":[]})
     );
     let model = FakeModel::start(vec![
-        json!({"tool": "bash", "input": {"command": "ctx rules"}}),
+        json!({"tool": "ctx_rules", "input": {}}),
         json!({ "text": answer }),
     ])?;
     let queued = run_session(&omp, &root, &model, "Run the scripted probe.", &[], &[])

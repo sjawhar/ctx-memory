@@ -1247,8 +1247,12 @@ fn replay_and_unchanged_rounds_write_no_cycle_log_but_a_changed_round_does() -> 
     Ok(())
 }
 
+/// A round with no notes and no changed record sweeps the tree. A finding there starts no
+/// session: the server refuses every write that adds a finding, so one the sweep finds was in the
+/// tree before and no session could see or fix it. The round goes on to the cite gate and moves
+/// the marker, findings or not.
 #[test]
-fn a_worker_only_round_sweeps_and_a_finding_starts_repair_before_any_marker_move() -> Result<()> {
+fn a_worker_only_round_sweeps_and_a_finding_starts_no_session() -> Result<()> {
     for finding in [true, false] {
         let h = Harness::new("thread-worker-sweep")?;
         h.put(
@@ -1258,25 +1262,34 @@ fn a_worker_only_round_sweeps_and_a_finding_starts_repair_before_any_marker_move
         if finding {
             h.put("sweep-fails", &json!(true))?;
         }
-        h.put("answers", &json!([{},{"text":"repair did not finish"}]))?;
+        h.put(
+            "answers",
+            &json!([{},{"text":"a session the round should not start"}]),
+        )?;
         let out = h.run("run_thread_round 1")?;
-        assert_eq!(
+        assert!(
             out.status.success(),
-            !finding,
-            "{}",
+            "finding={finding}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(h.calls().contains("sweep"), "{}", h.calls());
-        assert_eq!(h.calls().contains("start trial-test.r1x"), finding);
-        assert_eq!(h.calls().contains("marker advance w1"), !finding);
+        assert!(
+            !h.calls().contains("start trial-test.r1x"),
+            "finding={finding}: the round started a session: {}",
+            h.calls()
+        );
+        assert!(
+            h.calls().contains("marker advance w1"),
+            "finding={finding}: {}",
+            h.calls()
+        );
     }
     Ok(())
 }
 
 /// The job log holds no record text: a round sweep that finds problems is logged as one line that
 /// counts each kind of finding, never as the sweep's answer, whose negative findings quote the
-/// record (a real answer's shape below). The cross-thread step still starts, and its session runs
-/// the sweep itself.
+/// record (a real answer's shape below). No session starts for them.
 #[test]
 fn a_failed_round_sweep_logs_its_finding_counts_and_no_record_text() -> Result<()> {
     let h = Harness::new("thread-sweep-privacy")?;
@@ -1293,7 +1306,10 @@ fn a_failed_round_sweep_logs_its_finding_counts_and_no_record_text() -> Result<(
             "rules_wrong_type":false,"rules_oversize":null,"ingest_notes_invalid":null,
             "schema_violations":[],"frontmatter_invalid":[]}}),
     )?;
-    h.put("answers", &json!([{},{"text":"repair did not finish"}]))?;
+    h.put(
+        "answers",
+        &json!([{},{"text":"a session the round should not start"}]),
+    )?;
     let out = h.run("run_thread_round 1")?;
     let log = format!(
         "{}{}",
@@ -1305,11 +1321,14 @@ fn a_failed_round_sweep_logs_its_finding_counts_and_no_record_text() -> Result<(
         "the job log holds the sweep's record text: {log}"
     );
     assert!(
-        log.lines().any(|line| line
-            == "run-cycle: round sweep found problems (negatives 1, orphans 2); starting the cross-thread step"),
+        log.lines().any(|line| {
+            line
+            == "run-cycle: round sweep found problems (negatives 1, orphans 2); no session repairs \
+                them: the server refuses any write that adds one"
+        }),
         "the job log does not count the sweep's findings: {log}"
     );
-    assert!(h.calls().contains("start trial-test.r1x"), "{}", h.calls());
+    assert!(!h.calls().contains("start trial-test.r1x"), "{}", h.calls());
     Ok(())
 }
 

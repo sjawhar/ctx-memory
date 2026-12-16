@@ -4,13 +4,13 @@
 //! The tree is loaded once and kept behind a lock, so a query costs a search rather than a
 //! tree load, and a write cannot race another write.
 
+mod audit;
 pub mod command;
 pub mod context;
 pub mod identity;
 pub mod request_log;
 pub mod write;
 
-use std::collections::HashSet;
 use std::future::IntoFuture as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -113,20 +113,90 @@ pub struct ServeArgs {
     /// `write deferred:`, not `write failed:`, while this copy has never held the lease.
     #[arg(long, value_name = "SECONDS", default_value_t = 300)]
     pub handover: u64,
+
+    /// The UTC hour, 0 to 23, at which this copy checks every quote of every record once a day,
+    /// in batches of 200 records that each hold the tree for themselves alone, and prints
+    /// `cite audit: <n> quotes, <b> broken`, with a `cite audit: broken <path>: <pointer>` line
+    /// before it for each quote that does not hold and each claim nothing could check, counted in
+    /// `<b>` too. Unset, no audit runs. A remote `cite verify`
+    /// must name its records, so this is the one whole-tree check of quotes a server makes.
+    #[arg(long, value_name = "HOUR", value_parser = clap::value_parser!(u8).range(0..=23))]
+    pub cite_audit_hour: Option<u8>,
 }
 
 // A full commit hash fixes the tree and ctx.toml for a clean clone. Tree::load also reads
 // ignore rules outside the commit, such as parent .gitignore files, the global gitignore and
 // .git/info/exclude; changing those between writes can make the cached set differ from a load.
-type OrphanCache = Mutex<Option<(String, Arc<HashSet<String>>)>>;
+type FindingsCache = Mutex<Option<(String, Arc<write::validation::Structure>)>>;
 
-/// Everything the request handlers share: one loaded tree behind one lock, the orphan set cached
-/// by commit, the write lease this copy holds, the last health check, which a probe answers from
-/// while the tree is busy, how the follow loop is doing, whether the disk holds what a failed
-/// rollback left, and the server's own directories, which no answer names.
+/// When the client of one request stops waiting for its answer: the moment the request reached
+/// this server, on this server's own clock, plus the milliseconds the client names in
+/// [`protocol::DEADLINE_HEADER`].
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline(std::time::Instant);
+
+impl Deadline {
+    /// The deadline `headers` name, counted from `arrived`, when the request reached the server;
+    /// `None` when they name none.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the request names no one deadline, which the caller is answered with.
+    pub fn of(
+        headers: &HeaderMap,
+        arrived: std::time::Instant,
+    ) -> std::result::Result<Option<Self>, String> {
+        let header = protocol::DEADLINE_HEADER;
+        let mut named = headers.get_all(header).iter();
+        let Some(value) = named.next() else {
+            return Ok(None);
+        };
+        if named.next().is_some() {
+            return Err(format!("the request names more than one {header} header"));
+        }
+        let milliseconds: u64 = value
+            .to_str()
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .ok_or_else(|| format!("{header} is not milliseconds, a whole number"))?;
+        Ok(arrived
+            .checked_add(Duration::from_millis(milliseconds))
+            .map(Self))
+    }
+
+    /// Whether the deadline has passed.
+    #[must_use]
+    pub fn passed(self) -> bool {
+        std::time::Instant::now() >= self.0
+    }
+}
+
+/// The answer to a request whose deadline passed before the server started it: `504`, nothing
+/// done, and one line on standard error, `request dropped: <route> 504 <why>`. It is not
+/// `write failed:`, which an alert matches: the server is not at fault, its caller gave up.
+pub fn dropped(shared: &Shared, route: &str) -> Response {
+    eprintln!(
+        "{}",
+        one_line(&format!(
+            "request dropped: {route} 504 {}",
+            protocol::DEADLINE_PASSED
+        ))
+    );
+    command::error_response(
+        shared,
+        StatusCode::GATEWAY_TIMEOUT,
+        protocol::DEADLINE_PASSED,
+    )
+}
+
+/// Everything the request handlers share: one loaded tree behind one lock, the structural
+/// findings of the tree a write starts from, cached by commit, the write lease this copy holds,
+/// the last health check, which a probe answers from while the tree is busy, how the follow loop
+/// is doing, whether the disk holds what a failed rollback left, and the server's own
+/// directories, which no answer names.
 pub struct Shared {
     context: Mutex<Context>,
-    orphan_cache: OrphanCache,
+    findings_cache: FindingsCache,
     lease: Mutex<WriteLease>,
     health: Mutex<command::Health>,
     following: Mutex<Following>,
@@ -270,7 +340,7 @@ impl Shared {
         let places = Places::of(&context);
         Ok(Self {
             context: Mutex::new(context),
-            orphan_cache: Mutex::new(None),
+            findings_cache: Mutex::new(None),
             lease: Mutex::new(WriteLease {
                 held: None,
                 taken: false,
@@ -677,6 +747,9 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
         servers.push(serve_door(sink, "local-listen", address, identity, &shared, &stop).await?);
     }
     let following = follow(Arc::clone(&shared), arguments.pull_interval);
+    let audit = arguments
+        .cite_audit_hour
+        .map(|hour| audit::schedule(Arc::clone(&shared), hour));
     let signalled = tokio::spawn(async move {
         match terminated().await {
             Ok(()) => drop(stop.send(true)),
@@ -692,6 +765,9 @@ async fn run(context: Context, arguments: &ServeArgs, sink: &mut Sink<'_>) -> Re
     }
     signalled.abort();
     following.abort();
+    if let Some(audit) = audit {
+        audit.abort();
+    }
     // Every connection is closed, so the lease this copy holds is given up here: the copy that
     // replaces it writes at once instead of waiting out the takeover window. A write whose
     // caller hung up may still be running, and the release waits for it. The release talks to
@@ -1077,6 +1153,7 @@ fn router(shared: Arc<Shared>, identity: Identity) -> Router {
         .route(protocol::PUT_ROUTE, post(write::put))
         .route(protocol::PUT_BATCH_ROUTE, post(write::put_batch))
         .route(protocol::DELETE_ROUTE, post(write::delete))
+        .route(protocol::CHANGE_ROUTE, post(write::change))
         .route(protocol::MARKER_ROUTE, post(write::marker_advance))
         .route(protocol::PAGE_ROUTE, post(write::marker_page))
         .route(protocol::CONTEXT_ROUTE, get(context::window_context))
@@ -1642,6 +1719,218 @@ mod tests {
         Ok(())
     }
 
+    /// Serves `shared` at the local door on a loopback port, on a runtime of its own, which the
+    /// caller keeps for as long as it sends requests.
+    fn serving(shared: Arc<Shared>) -> Result<(std::net::SocketAddr, tokio::runtime::Runtime)> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let bound = std::net::TcpListener::bind("127.0.0.1:0")?;
+        bound.set_nonblocking(true)?;
+        let address = bound.local_addr()?;
+        let caller = super::identity::local("Ada <ada@example.com>")?;
+        let router = super::router(shared, super::Identity::Local(Arc::new(caller)));
+        let _guard = runtime.enter();
+        let listener = tokio::net::TcpListener::from_std(bound)?;
+        runtime.spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok((address, runtime))
+    }
+
+    /// A clone of a bare remote under `root`, whose `main` holds a tree with a rules page that
+    /// links `index.md`.
+    fn served_clone(root: &std::path::Path) -> Result<std::path::PathBuf> {
+        let git = |directory: &std::path::Path, args: &[&str]| -> Result<()> {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(directory)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        std::fs::create_dir_all(root)?;
+        git(
+            root,
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                "remote.git",
+            ],
+        )?;
+        git(root, &["clone", "--quiet", "remote.git", "tree"])?;
+        let tree = root.join("tree");
+        let id = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("deadline");
+        std::fs::write(
+            tree.join("ctx.toml"),
+            format!("version = 1\nid = \"{id}\"\n"),
+        )?;
+        std::fs::write(
+            tree.join("rules.md"),
+            "---\ntype: rules\n---\n# Rules\n\n[[index]]\n",
+        )?;
+        std::fs::write(tree.join("index.md"), "---\ntype: index\n---\n# Index\n")?;
+        git(&tree, &["add", "."])?;
+        git(&tree, &["commit", "--quiet", "-m", "seed"])?;
+        git(&tree, &["push", "--quiet", "-u", "origin", "main"])?;
+        Ok(tree)
+    }
+
+    /// The milliseconds a client still waits, `seconds` from when it sends, as it names them in
+    /// its deadline header.
+    fn deadline_in(seconds: u64) -> String {
+        (seconds * 1000).to_string()
+    }
+
+    /// Sends `body` to `route` at `address`, or a `GET` of `route` when there is no body, on a
+    /// thread of its own, speaking protocol 3 as a client of this release does and naming
+    /// `deadline` when it is given; the handle answers the status.
+    fn send(
+        address: std::net::SocketAddr,
+        route: &'static str,
+        body: Option<serde_json::Value>,
+        deadline: Option<String>,
+    ) -> std::thread::JoinHandle<Result<u16>> {
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()?;
+            let url = format!("http://{address}{route}");
+            let mut request = match body {
+                Some(body) => client.post(url).json(&body),
+                None => client.get(url),
+            };
+            request = request.header("X-Ctx-Protocol", "3");
+            if let Some(deadline) = deadline {
+                request = request.header("X-Ctx-Deadline-Ms", deadline);
+            }
+            Ok(request.send()?.status().as_u16())
+        })
+    }
+
+    /// What each request of [`waits_then_answers`] was answered, as `(what, status)`.
+    type Answers = Vec<(&'static str, u16)>;
+
+    /// Sends a read, a write, a context read, a marker advance and a page record that each wait
+    /// for the tree a holder keeps longer than the deadline `named` gives them, and a read and
+    /// a context read that wait for an index build that ends after it, and answers each status.
+    fn waits_then_answers(label: &str, named: bool) -> Result<Answers> {
+        let root =
+            std::env::temp_dir().join(format!("ctx-deadline-{label}-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        let answers = (|| -> Result<Answers> {
+            let tree = served_clone(&root)?;
+            let shared = Arc::new(Shared::new(Context::open_isolated(
+                &tree,
+                &root.join("state"),
+            )?)?);
+            let (address, _runtime) = serving(Arc::clone(&shared))?;
+            let deadline = || named.then(|| deadline_in(1));
+            let mut answers = Vec::new();
+
+            // A command and a context read wait for the index build past their deadlines.
+            let read = send(
+                address,
+                "/v1/command",
+                Some(serde_json::json!({"argv": ["rules"]})),
+                deadline(),
+            );
+            let context = send(address, "/v1/context?record=index.md", None, deadline());
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            shared.index_done();
+            answers.push(("a read waiting for the index", joined(read)?));
+            answers.push(("a context read waiting for the index", joined(context)?));
+
+            // A read, a write, a context read, a marker advance and a page record that wait for
+            // the tree, which a holder keeps past their deadline.
+            let holder = shared.tree()?;
+            let read = send(
+                address,
+                "/v1/command",
+                Some(serde_json::json!({"argv": ["rules"]})),
+                deadline(),
+            );
+            let write = send(
+                address,
+                "/v1/records/put",
+                Some(serde_json::json!({
+                    "content": "---\ntype: index\n---\n# Index, again\n",
+                    "path": "index.md",
+                    "session": "deadline",
+                })),
+                deadline(),
+            );
+            let context = send(address, "/v1/context?record=index.md", None, deadline());
+            let window = "20260102T000000Z-0000";
+            let advance = send(
+                address,
+                "/v1/marker/advance",
+                Some(serde_json::json!({"window": window, "session": "deadline"})),
+                deadline(),
+            );
+            let page = send(
+                address,
+                "/v1/marker/page",
+                Some(serde_json::json!({
+                    "ends_at": "echo:C0EXAMPLE01/record",
+                    "session": "deadline",
+                    "window": window,
+                })),
+                deadline(),
+            );
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(holder);
+            answers.push(("a read waiting for the tree", joined(read)?));
+            answers.push(("a write waiting for the tree", joined(write)?));
+            answers.push(("a context read waiting for the tree", joined(context)?));
+            answers.push(("a marker advance waiting for the tree", joined(advance)?));
+            answers.push(("a page record waiting for the tree", joined(page)?));
+            Ok(answers)
+        })();
+        std::fs::remove_dir_all(&root)?;
+        answers
+    }
+
+    fn joined(handle: std::thread::JoinHandle<Result<u16>>) -> Result<u16> {
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("a request thread panicked"))?
+    }
+
+    /// A request whose deadline passes while it waits for the index build, or for the tree a
+    /// write holds, is answered `504` and does nothing: its caller has given up on it.
+    #[test]
+    fn a_request_whose_deadline_passes_while_it_waits_for_the_lock_is_answered_504() -> Result<()> {
+        let answers = waits_then_answers("passed", true)?;
+        assert_eq!(
+            answers,
+            [
+                ("a read waiting for the index", 504),
+                ("a context read waiting for the index", 504),
+                ("a read waiting for the tree", 504),
+                ("a write waiting for the tree", 504),
+                ("a context read waiting for the tree", 504),
+                ("a marker advance waiting for the tree", 504),
+                ("a page record waiting for the tree", 504),
+            ]
+        );
+        Ok(())
+    }
+
     /// `/v1/ready` answers `503` while the index build this copy started as it came up is still
     /// running, and `200` once it is over: a deployment's startup probe reads it, so no caller
     /// reaches a copy whose every request would wait out that build. It is asked through the
@@ -1709,6 +1998,27 @@ mod tests {
         assert!(
             !marked_built,
             "the 200 of a ready copy is marked as starting"
+        );
+        Ok(())
+    }
+
+    /// Control: the same requests with no deadline are served as before, once the build ends
+    /// and the tree is free. The marker routes reach their own check of the window, which this
+    /// tree does not hold, and answer it `400`: served, not dropped.
+    #[test]
+    fn a_request_with_no_deadline_is_served_as_before() -> Result<()> {
+        let answers = waits_then_answers("none", false)?;
+        assert_eq!(
+            answers,
+            [
+                ("a read waiting for the index", 200),
+                ("a context read waiting for the index", 200),
+                ("a read waiting for the tree", 200),
+                ("a write waiting for the tree", 200),
+                ("a context read waiting for the tree", 200),
+                ("a marker advance waiting for the tree", 400),
+                ("a page record waiting for the tree", 400),
+            ]
         );
         Ok(())
     }

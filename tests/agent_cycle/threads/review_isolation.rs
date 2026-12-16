@@ -4,7 +4,7 @@
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 
-use super::review::{review_assignment, worker_with_review};
+use super::review::review_assignment;
 use crate::thread_fixtures::{answer, field, thread, Harness};
 
 #[test]
@@ -57,13 +57,15 @@ fn a_closed_path_is_not_expanded_as_a_shell_glob() -> Result<()> {
 fn review_prompt_names_only_its_inputs_not_the_worker_verdict() -> Result<()> {
     let h = Harness::new("review-prompt")?;
     review_assignment(&h, &["decisions/x.md"])?;
+    // The worker leaves a note for another record, so the round runs its cross step, and the
+    // review's place before it is checked too.
+    let line = json!({"thread":"A","record":"decisions/x.md","verdict":"unchanged","reason":"current","evidence":["echo:C0EXAMPLE01/1"]});
+    let result = json!({"done":[{"thread":"A","dispositions":[{"reason":"nothing-new","pointers":["A/0"]}]}],
+        "notes":[{"thread":"A","record":"decisions/other.md","pointer":"echo:C0EXAMPLE01/1","change":"update"}]});
     h.put(
         "answers",
-        &json!([worker_with_review("unchanged", "current")]),
+        &json!([{"text":format!("record-review {line}\nthread-result {result}")}, {}, {}]),
     )?;
-    // A sweep that finds a problem makes the round run its cross step, so the review's place
-    // before it is checked too.
-    std::fs::write(h.root.join("sweep-fails"), "true")?;
     let out = h.run("run_thread_round 1")?;
     ensure!(
         out.status.success(),
