@@ -83,13 +83,8 @@ jobs:
             export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
             retry git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
           )
-      # The Postgres tests (tests/db_migrate.rs) run against the test Postgres of
-      # tests/pg/Dockerfile, which scripts/test-pg builds and starts on a free port; the two
-      # variables it prints reach every later step through $GITHUB_ENV.
       - name: Start the test Postgres
         run: scripts/test-pg >> "$GITHUB_ENV"
-      # Locally a Postgres test with no database skips. Here the job fails first when the
-      # variables are empty, so no Postgres test passes in CI by skipping.
       - name: The Postgres tests have their database
         run: |
           if [ -z "${CTX_TEST_DATABASE_URL:-}" ] || [ ! -s "${CTX_TEST_DATABASE_CA_FILE:-}" ]; then

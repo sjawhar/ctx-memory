@@ -20,8 +20,6 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 base64 = "0.23.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
-# The connection pool of the Postgres store: deadpool's own, so the manager that opens each
-# connection can mint its password first and name a failure to do so (src/db/mod.rs).
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
 encoding_rs = "0.8"
 fs2 = "0.4"
@@ -48,8 +46,6 @@ unicode-normalization = "0.1"
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
-# The vector type of the embedding cache, which only the database tests write until the store
-# itself does.
 pgvector = { version = "0.4.2", features = ["postgres"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "query", "rustls"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

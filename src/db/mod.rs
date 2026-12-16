@@ -44,20 +44,14 @@ pub const ROLES: [&str; 6] = [
 /// changes that derivation raises it, and `ctx db status` counts the rows written below it.
 pub const DERIVE_VERSION: i32 = 1;
 
-/// The most connections one process holds.
 const MAX_CONNECTIONS: usize = 8;
 
-/// How long a new connection may take to reach the server, unless the URL sets
-/// `connect_timeout`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a new connection may take to be ready, its password and TLS handshake included.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a caller waits for a connection when all of them are in use.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a pool that closes waits for its connections to leave the server.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// Where a connection's password comes from.
@@ -98,7 +92,6 @@ pub struct Db {
     pool: Pool<Manager>,
     handle: Handle,
     address: String,
-    /// The runtime this pool made for itself, when no runtime was current at [`Db::connect`].
     runtime: Option<Runtime>,
 }
 
@@ -108,7 +101,7 @@ impl Drop for Db {
         // goodbye to the server and ends. A thread that may block waits for that, briefly; on a
         // runtime that keeps running the drivers end by themselves.
         self.pool.close();
-        let drivers = self.pool.manager().drivers();
+        let drivers = self.pool.manager().take_drivers();
         if Handle::try_current().is_err() {
             self.handle.block_on(async {
                 let _ = tokio::time::timeout(SHUTDOWN_WAIT, async {
@@ -187,8 +180,6 @@ impl Db {
             "ctx db: the database URL asks for sslmode=require; set CTX_DATABASE_CA to the \
              authority the server's certificate must chain to"
         );
-        // An access token signs in as this process's identity everywhere it reaches, so it goes
-        // only over TLS, or to this machine, where a local proxy carries it on.
         ensure!(
             password != Password::GoogleMetadata || ca_pem.is_some() || on_this_machine(&config),
             "ctx db: a metadata token (CTX_DATABASE_PASSWORD google-metadata) needs \
@@ -202,7 +193,7 @@ impl Db {
         let tls = match ca_pem {
             Some(pem) => {
                 config.ssl_mode(SslMode::Require);
-                Some(trusting(pem).with_context(|| format!("ctx db: connect {address}"))?)
+                Some(chain_only_tls(pem).with_context(|| format!("ctx db: connect {address}"))?)
             }
             None => None,
         };
@@ -269,14 +260,12 @@ impl Db {
             .map_err(pool_error)
             .with_context(|| format!("ctx db: connect {}", self.address))?;
         f(&mut Client {
-            client: &mut connection.client,
+            client: &mut connection,
             handle: &self.handle,
         })
     }
 }
 
-/// The pool of at most [`MAX_CONNECTIONS`] connections `manager` opens, which waits at most
-/// [`CREATE_TIMEOUT`] for a connection to open and [`WAIT_TIMEOUT`] for one to be free.
 fn pool(manager: Manager) -> Result<Pool<Manager>> {
     Pool::builder(manager)
         .max_size(MAX_CONNECTIONS)
@@ -287,8 +276,6 @@ fn pool(manager: Manager) -> Result<Pool<Manager>> {
         .context("ctx db: building the connection pool")
 }
 
-/// Whether every server `config` names, and every address it gives them, is on this machine:
-/// a Unix socket, `localhost` or a loopback address.
 fn on_this_machine(config: &tokio_postgres::Config) -> bool {
     let loopback = |name: &str| {
         name == "localhost"
@@ -309,7 +296,6 @@ fn on_this_machine(config: &tokio_postgres::Config) -> bool {
             .all(std::net::IpAddr::is_loopback)
 }
 
-/// The host and port of the first server `config` names.
 fn address_of(config: &tokio_postgres::Config) -> String {
     let port = config.get_ports().first().copied().unwrap_or(5432);
     match config.get_hosts().first() {
@@ -321,7 +307,6 @@ fn address_of(config: &tokio_postgres::Config) -> String {
     }
 }
 
-/// The value of the environment variable `name`, or `None` when it is unset.
 fn setting(name: &str) -> Result<Option<String>> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
@@ -330,7 +315,6 @@ fn setting(name: &str) -> Result<Option<String>> {
     }
 }
 
-/// What a pool error says, without deadpool's own words around a failed connection's error.
 fn pool_error(error: PoolError<anyhow::Error>) -> anyhow::Error {
     match error {
         PoolError::Backend(error) => error,
@@ -342,8 +326,7 @@ fn pool_error(error: PoolError<anyhow::Error>) -> anyhow::Error {
     }
 }
 
-/// A TLS connector that trusts the certificates of `pem` and checks the chain, not the name.
-fn trusting(pem: &str) -> Result<MakeRustlsConnect> {
+fn chain_only_tls(pem: &str) -> Result<MakeRustlsConnect> {
     let mut roots = rustls::RootCertStore::empty();
     for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {
         roots
@@ -364,8 +347,6 @@ fn trusting(pem: &str) -> Result<MakeRustlsConnect> {
     Ok(MakeRustlsConnect::new(config))
 }
 
-/// Checks that the server's certificate chains to a trusted authority, and not the name it
-/// gives: libpq's `verify-ca`.
 #[derive(Debug)]
 struct ChainOnly(Arc<WebPkiServerVerifier>);
 
@@ -416,8 +397,6 @@ impl ServerCertVerifier for ChainOnly {
     }
 }
 
-/// Opens each connection of the pool, with a password minted for it when the metadata server
-/// gives it, and keeps the task that drives each one until it ends.
 struct Manager {
     config: tokio_postgres::Config,
     password: Password,
@@ -426,8 +405,7 @@ struct Manager {
 }
 
 impl Manager {
-    /// The drivers of connections not yet ended, taken out of the manager.
-    fn drivers(&self) -> Vec<JoinHandle<()>> {
+    fn take_drivers(&self) -> Vec<JoinHandle<()>> {
         self.drivers
             .lock()
             .map(|mut drivers| std::mem::take(&mut *drivers))
@@ -442,17 +420,13 @@ impl Manager {
     }
 }
 
-/// One open connection. Dropping it drops its client, on which the task that drives the
-/// connection tells the server it is leaving and ends.
-struct Connection {
-    client: tokio_postgres::Client,
-}
-
+/// Each pooled connection is the driver's client: dropping it is what tells the task that drives
+/// the connection to say goodbye to the server and end.
 impl managed::Manager for Manager {
-    type Type = Connection;
+    type Type = tokio_postgres::Client;
     type Error = anyhow::Error;
 
-    async fn create(&self) -> Result<Connection> {
+    async fn create(&self) -> Result<tokio_postgres::Client> {
         let mut config = self.config.clone();
         if self.password == Password::GoogleMetadata {
             let token = tokio::task::spawn_blocking(credentials::metadata_token)
@@ -470,19 +444,18 @@ impl managed::Manager for Manager {
             (client, tokio::spawn(async move { drop(connection.await) }))
         };
         self.keep(driver);
-        Ok(Connection { client })
+        Ok(client)
     }
 
     async fn recycle(
         &self,
-        connection: &mut Connection,
+        client: &mut tokio_postgres::Client,
         _: &Metrics,
     ) -> RecycleResult<anyhow::Error> {
-        if connection.client.is_closed() {
+        if client.is_closed() {
             return Err(RecycleError::message("the connection closed"));
         }
-        connection
-            .client
+        client
             .simple_query("")
             .await
             .map(drop)
@@ -502,7 +475,6 @@ pub struct Transaction<'a> {
     handle: &'a Handle,
 }
 
-/// The blocking calls [`Client`] and [`Transaction`] share.
 macro_rules! blocking_calls {
     ($field:ident) => {
         /// Runs one or more statements separated by semicolons, with no parameters.
@@ -611,8 +583,7 @@ pub struct Member {
     pub roles: Vec<String>,
 }
 
-/// The oldest schema `ctx db status` reads: it reads the tables of migrations 1 and 2.
-const STATUS_SCHEMA: i32 = 2;
+const MIN_STATUS_SCHEMA: i32 = 2;
 
 /// Reads the schema version, the graph's revision, the record counts, the fence and each
 /// sign-in's group roles, in one snapshot.
@@ -648,9 +619,9 @@ pub fn status(db: &Db) -> Result<Status> {
             db.address()
         );
         ensure!(
-            schema >= STATUS_SCHEMA,
+            schema >= MIN_STATUS_SCHEMA,
             "ctx db: the database at {} holds ctx schema {schema}; ctx db status reads schema \
-             {STATUS_SCHEMA} or later, which ctx db migrate makes",
+             {MIN_STATUS_SCHEMA} or later, which ctx db migrate makes",
             db.address()
         );
         let revision: Option<i64> = transaction
@@ -664,7 +635,6 @@ pub fn status(db: &Db) -> Result<Status> {
         let source_records: i64 = transaction
             .query_one("SELECT count(*) FROM source_record", &[])?
             .try_get(0)?;
-        // No row, and a row whose fenced_by is NULL, both read as no fence.
         let fenced_by: Option<String> = transaction
             .query_opt("SELECT fenced_by FROM config_state", &[])?
             .map(|row| row.try_get::<_, Option<String>>(0))

@@ -20,8 +20,6 @@ pub struct Migration {
     pub sql: String,
 }
 
-/// The migrations this release holds, in order. Each file of `migrations/` is here, and a test
-/// fails when one is missing.
 const EMBEDDED: [(u32, &str, &str); 4] = [
     (
         1,
@@ -45,7 +43,6 @@ const EMBEDDED: [(u32, &str, &str); 4] = [
     ),
 ];
 
-/// The table `ctx db migrate` keeps its record in, made before the first migration.
 const LEDGER: &str = "CREATE TABLE IF NOT EXISTS schema_migration (
   version     int PRIMARY KEY,
   sha256      text NOT NULL,
@@ -158,14 +155,13 @@ pub fn migrate_with(
         let mut transaction = client.transaction()?;
         lock(&mut transaction)?;
         transaction.batch_execute(LEDGER)?;
-        refuse_changed(&mut transaction, migrations)?;
+        applied_unchanged(&mut transaction, migrations)?;
         transaction.commit()?;
 
         for migration in migrations {
             let mut transaction = client.transaction()?;
             lock(&mut transaction)?;
-            // Another migrate may have applied it while this one waited for the lock.
-            if refuse_changed(&mut transaction, std::slice::from_ref(migration))? {
+            if applied_unchanged(&mut transaction, std::slice::from_ref(migration))? {
                 continue;
             }
             transaction.batch_execute(&migration.sql).with_context(|| {
@@ -181,7 +177,6 @@ pub fn migrate_with(
             transaction.commit()?;
         }
 
-        // Membership edits succeed together, and cannot interleave with another migrate here.
         let mut transaction = client.transaction()?;
         lock(&mut transaction)?;
         for (role, user) in grants {
@@ -205,9 +200,7 @@ pub fn migrate_with(
     })
 }
 
-/// Fails when a migration of `migrations` was applied with other text; returns whether every
-/// one of them was applied.
-fn refuse_changed(
+fn applied_unchanged(
     transaction: &mut super::Transaction<'_>,
     migrations: &[Migration],
 ) -> Result<bool> {
@@ -236,8 +229,6 @@ fn refuse_changed(
     Ok(all_applied)
 }
 
-/// Takes `role` from `user`, as each role that granted it, and checks that nothing is left.
-/// A user that holds no such membership, or does not exist, is no error.
 fn revoke(client: &mut super::Transaction<'_>, role: &str, user: &str) -> Result<()> {
     let members = "SELECT g.rolname::text FROM pg_auth_members m
                      JOIN pg_roles r ON r.oid = m.roleid
@@ -265,7 +256,6 @@ fn revoke(client: &mut super::Transaction<'_>, role: &str, user: &str) -> Result
     Ok(())
 }
 
-/// A quoted SQL identifier.
 fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
