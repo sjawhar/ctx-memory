@@ -348,6 +348,28 @@ impl FakeHttp {
         Ok(())
     }
 
+    /// Adds one more held answer for `path`, used after the answers already queued: the reply
+    /// is written only once `held` has passed since its request arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the shared state is poisoned.
+    pub fn then_held_json(
+        &self,
+        path: &str,
+        held: std::time::Duration,
+        status: u16,
+        body: &str,
+    ) -> Result<()> {
+        let mut shared = self.lock()?;
+        shared
+            .routes
+            .entry(path.to_owned())
+            .or_default()
+            .push(Answer::Held(held, canned(status, &[], body)));
+        Ok(())
+    }
+
     /// Adds one more answer with headers for `path`, used after the answers already queued.
     ///
     /// # Errors

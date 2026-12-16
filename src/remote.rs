@@ -327,11 +327,13 @@ impl Client {
                 return Ok(Written::ServerTooOld(server));
             }
         }
+        let read_with;
         let resend = if records.iter().all(|record| record.expect_sha256.is_some()) {
             Resend::Again
         } else {
+            read_with = reads_of(records.iter().map(|record| record.path.as_str()));
             Resend::Never {
-                read_with: "ctx record show <path> for each record in the batch",
+                read_with: &read_with,
             }
         };
         self.write(
@@ -393,11 +395,18 @@ impl Client {
         if let Some(server) = self.too_old_for(protocol::CHANGED_SINCE)? {
             return Ok(Written::TooOldForChange(server));
         }
+        let read_with;
         let resend = if puts.iter().all(|record| record.expect_sha256.is_some()) {
             Resend::Again
         } else {
+            read_with = reads_of(
+                deletes
+                    .iter()
+                    .map(|delete| delete.path.as_str())
+                    .chain(puts.iter().map(|record| record.path.as_str())),
+            );
             Resend::Never {
-                read_with: "ctx record show <path> for each record in the change",
+                read_with: &read_with,
             }
         };
         self.write(
@@ -571,7 +580,7 @@ impl Client {
         body: &impl Serialize,
         resend: Resend<'_>,
     ) -> Result<(reqwest::StatusCode, Value)> {
-        let (status, _, value) = self.exchange(path, body, resend)?;
+        let (status, _, value) = self.exchange(path, body, resend, &mut 0)?;
         Ok((status, value))
     }
 
@@ -585,7 +594,8 @@ impl Client {
     /// commit. So the write is sent again after that pause and is applied once at most. The
     /// pauses a write waits add up to at most [`DEFERRAL_BOUND`]: a pause that would take it past
     /// that is not waited, and the write fails, saying why. Each try still has the client's own
-    /// request timeout, and what follows a timeout is `resend`'s.
+    /// request timeout, and what follows a timeout is `resend`'s: the resends a request may make
+    /// after a timeout are counted once across every try between deferrals.
     fn answer_write(
         &self,
         path: &str,
@@ -593,8 +603,9 @@ impl Client {
         resend: Resend<'_>,
     ) -> Result<(reqwest::StatusCode, Value)> {
         let started = Instant::now();
+        let mut sent_again = 0;
         loop {
-            let (status, pause, value) = self.exchange(path, body, resend)?;
+            let (status, pause, value) = self.exchange(path, body, resend, &mut sent_again)?;
             let Some(pause) = pause else {
                 return Ok((status, value));
             };
@@ -627,18 +638,19 @@ impl Client {
     /// Sends one `POST` and reads its answer: its status, the pause a deferral asks for
     /// ([`deferral_pause`]) and its body as JSON. A request that gets no answer — a timeout, a
     /// connection error, or a body the connection cut off after the status — is sent again as
-    /// `resend` says: the identical request at most [`RESENDS`] more times, each with a line on
-    /// standard error, or never, with an error that says the write may still be applied.
+    /// `resend` says: the identical request until `sent_again`, the resends this request has
+    /// made so far, reaches [`RESENDS`], each with a line on standard error, or never, with an
+    /// error that says the write may still be applied. Both lines name reqwest's whole cause
+    /// chain, `operation timed out` included, which the job log reads.
     fn exchange(
         &self,
         path: &str,
         body: &impl Serialize,
         resend: Resend<'_>,
+        sent_again: &mut u32,
     ) -> Result<(reqwest::StatusCode, Option<Duration>, Value)> {
         let url = format!("{}{path}", self.base);
-        let mut sent = 0;
         loop {
-            sent += 1;
             // Whether the failure came while reading a body whose status had arrived: the
             // answer was lost, whatever kind of error reqwest names for it.
             let (failure, cut) = match self.carrying(self.http.post(&url).json(body)).send() {
@@ -653,21 +665,27 @@ impl Client {
                 Err(failure) => (failure, false),
             };
             let lost = cut || unanswered(&failure);
+            let timed_out = failure.is_timeout();
+            let connecting = failure.is_connect();
+            // reqwest's own `Display` names only the request; its cause, such as `operation timed
+            // out`, is in the chain.
+            let failure = anyhow::Error::new(failure);
             match resend {
-                Resend::Again if sent <= RESENDS && lost => {
+                Resend::Again if *sent_again < RESENDS && lost => {
+                    *sent_again += 1;
                     // A closed standard error must not stop the request, which `eprintln!`
                     // would do.
                     let _ = writeln!(
                         std::io::stderr(),
                         "{}",
                         redact::one_line(&format!(
-                            "ctx: {path}: {failure}; sending the same request again ({sent} of \
-                             {RESENDS})"
+                            "ctx: {path}: {failure:#}; sending the same request again \
+                             ({sent_again} of {RESENDS})"
                         ))
                     );
                 }
-                Resend::Never { read_with } if lost && !failure.is_connect() => {
-                    let what = if failure.is_timeout() {
+                Resend::Never { read_with } if lost && !connecting => {
+                    let what = if timed_out {
                         format!(
                             "the server did not answer within {} s",
                             self.timeout.as_secs()
@@ -677,10 +695,10 @@ impl Client {
                     };
                     bail!(
                         "asking {url}: {what}, so this write may still be applied: read with \
-                         `{read_with}` before sending it again ({failure})"
+                         `{read_with}` before sending it again ({failure:#})"
                     );
                 }
-                _ => return Err(anyhow::Error::new(failure).context(format!("asking {url}"))),
+                _ => return Err(failure.context(format!("asking {url}"))),
             }
         }
     }
@@ -695,6 +713,16 @@ fn unanswered(failure: &reqwest::Error) -> bool {
             || failure.is_connect()
             || failure.is_request()
             || failure.is_body())
+}
+
+/// The reads that show whether a write of `paths` landed, one `ctx record show <path>` for each,
+/// as a never-resent write's error names them: separated so that each sits in its own backticks
+/// there.
+fn reads_of<'a>(paths: impl Iterator<Item = &'a str>) -> String {
+    paths
+        .map(|path| format!("ctx record show {path}"))
+        .collect::<Vec<_>>()
+        .join("`, `")
 }
 
 /// The longest a write waits in all for a server copy that defers it while it takes the write

@@ -246,7 +246,10 @@ pub struct Committed {
     pub changes: Vec<RecordChange>,
 }
 
-/// Whether one successfully written record changed its content.
+/// Whether one successfully written record changed its content. `kept` names why the server
+/// kept the stored text rather than the text sent (`equivalent`, `unicode-spelling`), or
+/// `sent-again` for a write sent again after it had landed: the record already held what it
+/// writes, so nothing was committed, and it reads `changed` because this write changed it.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct RecordChange {
     pub path: String,

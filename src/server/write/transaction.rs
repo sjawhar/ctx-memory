@@ -530,7 +530,7 @@ fn attempt(
         *tree = candidate;
         return Ok(Applied::Committed(Committed {
             commit: before.to_owned(),
-            changes: record_content_changes(edits, ""),
+            changes: sent_again_changes(edits, &held),
         }));
     }
 
@@ -740,6 +740,31 @@ fn record_content_changes(edits: &[Edit<'_>], diff: &str) -> Vec<RecordChange> {
         })
         .collect()
 }
+
+/// The change evidence of a write that committed nothing because each file already is what it
+/// leaves. A record whose writer read a text other than the one it now holds was changed by
+/// this very write, sent before and answered too late: it reads `changed`, marked
+/// `sent-again`, as the first answer would have, since the runner counts the records a session
+/// changed from this evidence. A record that already held the text its writer read and writes
+/// was not changed, and says so.
+fn sent_again_changes(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<RecordChange> {
+    let mut changes = record_content_changes(edits, "");
+    for ((change, edit), held) in changes.iter_mut().zip(edits).zip(held) {
+        let read_another = edit.expect.is_some_and(|expect| {
+            held.as_deref()
+                .map_or_else(|| ABSENT.to_owned(), sha256_hex)
+                != expect
+        });
+        if read_another {
+            change.changed = true;
+            change.kept.push(SENT_AGAIN.to_owned());
+        }
+    }
+    changes
+}
+
+/// What a record's change evidence names in `kept` when a resend found it already written.
+const SENT_AGAIN: &str = "sent-again";
 
 /// The message of the commit that publishes a write. Its subject names the one record it
 /// changes, or how many records a batch puts, which the body lists; the session is the last

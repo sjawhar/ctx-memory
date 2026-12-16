@@ -7,6 +7,7 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -73,6 +74,7 @@ fn run_client(args: &[&str], input: Option<&str>, environment: &[(&str, &str)]) 
         "all_proxy",
         "NO_PROXY",
         "no_proxy",
+        "CTX_TEST_REQUEST_TIMEOUT_MS",
     ] {
         command.env_remove(name);
     }
@@ -1564,11 +1566,12 @@ fn a_put_that_times_out_is_sent_again_and_answered_as_written() -> Result<()> {
     assert_eq!(client.exit_code, 0, "{}", client.stderr);
     assert_eq!(server.hits("/v1/records/put")?, 2, "{}", client.stderr);
     assert_eq!(client.stdout, "c0ffee decisions/cadence.md\n");
+    // The line names reqwest's own cause, not only the request it failed.
     assert_eq!(
         client
             .stderr
             .lines()
-            .filter(|line| line.contains(SENT_AGAIN_AFTER))
+            .filter(|line| line.contains(SENT_AGAIN_AFTER) && line.contains("operation timed out"))
             .count(),
         1,
         "{}",
@@ -1686,6 +1689,178 @@ fn an_unguarded_put_with_a_lost_answer_is_not_sent_again() -> Result<()> {
             client.stderr
         );
     }
+    Ok(())
+}
+
+/// An unguarded batch that loses its answer is not sent again, and the error names each
+/// record's own read, `ctx record show <path>` for each path the batch names, never a
+/// placeholder. (A change from `ctx record rm` always names each put's hash, so it is sent
+/// again instead; its error names its paths the same way.)
+#[test]
+fn an_unguarded_batch_that_times_out_names_each_records_read() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    let route = "/v1/records/put-batch";
+    let committed = json!({"commit": "c0ffee"}).to_string();
+    server.held_json(route, HELD, 200, &committed)?;
+    server.then_json(route, 200, &committed)?;
+    let batch = json!([
+        {"path": "decisions/a.md", "content": "a"},
+        {"path": "decisions/b.md", "content": "b", "expect_sha256": "absent"},
+    ])
+    .to_string();
+    let client = run_client(
+        &["record", "put", "--batch", "-"],
+        Some(&batch),
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+    )?;
+
+    assert_ne!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
+    assert_eq!(server.hits(route)?, 1, "{}", client.stderr);
+    assert!(
+        client.stderr.contains("so this write may still be applied"),
+        "{}",
+        client.stderr
+    );
+    for path in ["decisions/a.md", "decisions/b.md"] {
+        assert!(
+            client.stderr.contains(&format!("ctx record show {path}")),
+            "the error does not name {path}'s read: {}",
+            client.stderr
+        );
+    }
+    assert!(!client.stderr.contains("<path>"), "{}", client.stderr);
+    Ok(())
+}
+
+/// A guarded change that times out is sent again, as it is, and answered as written.
+#[test]
+fn a_guarded_change_that_times_out_is_sent_again() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    let route = "/v1/records/change";
+    let committed = json!({"commit": "c0ffee"}).to_string();
+    server.held_json(route, HELD, 200, &committed)?;
+    server.then_json(route, 200, &committed)?;
+    let page = support::scratch("remote-change-resent")?;
+    let file = page.join("p.md");
+    std::fs::write(&file, "---\ntype: index\n---\n# Page\n")?;
+    let file_text = file.to_str().context("a UTF-8 path")?.to_owned();
+    let hash = sha256("the record");
+    let page_hash = sha256("the page as it was read");
+    let outcome = run_client(
+        &[
+            "record",
+            "rm",
+            "decisions/gone.md",
+            "--expect-sha256",
+            &hash,
+            "--put",
+            "projects/p.md",
+            &file_text,
+            &page_hash,
+        ],
+        None,
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+    );
+    support::remove_scratch(&page)?;
+    let client = outcome?;
+
+    assert_eq!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
+    assert_eq!(server.hits(route)?, 2, "{}", client.stderr);
+    assert_eq!(
+        client.stdout,
+        "c0ffee decisions/gone.md\nc0ffee projects/p.md\n"
+    );
+    let bodies: Vec<String> = server
+        .requests()?
+        .into_iter()
+        .filter(|request| request.path == route)
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(
+        bodies.first(),
+        bodies.get(1),
+        "the second send was not the same change"
+    );
+    Ok(())
+}
+
+/// A page record that times out is not sent again: its error says it may still be applied and
+/// names `ctx marker show`, the read that shows whether it was.
+#[test]
+fn a_page_record_that_times_out_is_not_sent_again() -> Result<()> {
+    let server = FakeHttp::start()?;
+    let route = "/v1/marker/page";
+    let page = recorded_page();
+    server.held_json(route, HELD, 200, &page)?;
+    server.then_json(route, 200, &page)?;
+    let client = run_client(
+        &[
+            "marker",
+            "page",
+            "20260102T000000Z-0000",
+            "echo:C0EXAMPLE01/record",
+        ],
+        None,
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+    )?;
+
+    assert_ne!(client.exit_code, 0, "{}", client.stdout);
+    assert_eq!(server.hits(route)?, 1, "{}", client.stderr);
+    assert!(
+        !client.stderr.contains(SENT_AGAIN_AFTER),
+        "{}",
+        client.stderr
+    );
+    for words in ["so this write may still be applied", "ctx marker show"] {
+        assert!(client.stderr.contains(words), "{words}: {}", client.stderr);
+    }
+    Ok(())
+}
+
+/// "At most twice" counts the request, not each try between two deferrals: a guarded put that
+/// times out, is sent again and deferred, then times out twice more, is sent four times in
+/// all, with two lines that say it was sent again, and fails.
+#[test]
+fn a_write_is_sent_again_at_most_twice_across_deferrals() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    let route = "/v1/records/put";
+    let committed = json!({"commit": "c0ffee"}).to_string();
+    server.held_json(route, HELD, 200, &committed)?;
+    server.then_json_with_headers(
+        route,
+        503,
+        &[("Retry-After", "1")],
+        &json!({"error": "a server is handing its write lease over"}).to_string(),
+    )?;
+    server.then_held_json(route, HELD, 200, &committed)?;
+    let client = run_client(
+        &[
+            "record",
+            "put",
+            "decisions/cadence.md",
+            "-",
+            "--expect-sha256",
+            "absent",
+        ],
+        Some("a record"),
+        &[("CTX_SERVER", &server.url("")), SHORT_TIMEOUT],
+    )?;
+
+    assert_ne!(client.exit_code, 0, "{}{}", client.stdout, client.stderr);
+    assert_eq!(server.hits(route)?, 4, "{}", client.stderr);
+    assert_eq!(
+        client
+            .stderr
+            .lines()
+            .filter(|line| line.contains(SENT_AGAIN_AFTER))
+            .count(),
+        2,
+        "{}",
+        client.stderr
+    );
     Ok(())
 }
 
@@ -1837,7 +2012,8 @@ fn a_delete_whose_answer_is_cut_off_says_it_may_still_be_applied() -> Result<()>
 
 /// A delete names no hash of what it removes, so one sent again could remove a record written
 /// at that path since: a delete that times out is not sent again, and its error says the
-/// delete may still be applied and to read the record before sending it again.
+/// delete may still be applied, to read the record before sending it again, and reqwest's own
+/// cause, `operation timed out`, which the job log reads as a timeout.
 #[test]
 fn a_delete_that_times_out_is_not_sent_again() -> Result<()> {
     let server = FakeHttp::start()?;
@@ -1860,8 +2036,9 @@ fn a_delete_that_times_out_is_not_sent_again() -> Result<()> {
     );
     for words in [
         "so this write may still be applied",
-        "ctx record show",
+        "ctx record show decisions/cadence.md",
         "before sending it again",
+        "operation timed out",
     ] {
         assert!(
             client.stderr.contains(words),
@@ -1934,37 +2111,59 @@ fn advanced_marker() -> String {
 
 /// Every request names in `X-Ctx-Deadline` the unix milliseconds at which the client stops
 /// waiting for it, its 120 s timeout from when it was sent, so the server can drop one nobody
-/// waits for: a read, a write and the asks for the server's protocol alike.
+/// waits for: every route the client sends to, reads, writes, the context reads and both asks
+/// for the server's protocol alike.
 #[test]
 fn every_request_carries_its_deadline() -> Result<()> {
+    let committed = json!({ "commit": "c0ffee" }).to_string();
     let server = FakeHttp::start()?;
     server.json("/v1/command", 200, &answered())?;
-    server.json(
+    for route in [
         "/v1/records/put",
-        200,
-        &json!({ "commit": "c0ffee" }).to_string(),
-    )?;
+        "/v1/records/put-batch",
+        "/v1/records/delete",
+        "/v1/records/change",
+    ] {
+        server.json(route, 200, &committed)?;
+    }
+    server.json("/v1/marker/advance", 200, &advanced_marker())?;
+    server.json("/v1/marker/page", 200, &recorded_page())?;
     server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    // A second server names no protocol at `/v1/protocol`, so `ctx protocol` asks `/healthz`.
+    let old = FakeHttp::start()?;
+    old.json_with_headers("/healthz", 200, &[("X-Ctx-Protocol", "1")], "{\"ok\":true}")?;
     let now = || -> Result<u128> {
         Ok(std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis())
     };
     let before = now()?;
-    let read = search(&[("CTX_SERVER", &server.url(""))])?;
-    let write = run_client(
-        &["record", "put", "decisions/cadence.md", "-"],
-        Some("a record"),
-        &[("CTX_SERVER", &server.url(""))],
-    )?;
-    let asked = run_client(&["protocol"], None, &[("CTX_SERVER", &server.url(""))])?;
+    send_to_every_route(&server, &old)?;
     let after = now()?;
 
-    for client in [&read, &write, &asked] {
-        assert_eq!(client.exit_code, 0, "{}", client.stderr);
+    let mut requests = server.requests()?;
+    requests.extend(old.requests()?);
+    let paths: BTreeSet<String> = requests
+        .iter()
+        .map(|request| request.path.clone())
+        .collect();
+    for route in [
+        "/v1/command",
+        "/v1/records/put",
+        "/v1/records/put-batch",
+        "/v1/records/delete",
+        "/v1/records/change",
+        "/v1/marker/advance",
+        "/v1/marker/page",
+        "/v1/protocol",
+        "/healthz",
+        "/v1/context",
+    ] {
+        assert!(
+            paths.contains(route),
+            "no request reached {route}: {paths:?}"
+        );
     }
-    let requests = server.requests()?;
-    assert_eq!(requests.len(), 3, "{requests:?}");
     for request in requests {
         let deadline: u128 = request
             .headers
@@ -1979,6 +2178,90 @@ fn every_request_carries_its_deadline() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Runs, as a client of `server`, one command for each route the client sends to, each of
+/// which must succeed, then a context read, whose answer is not one the test builds, and asks
+/// `old` for its protocol, which `old` names only at `/healthz`.
+fn send_to_every_route(server: &FakeHttp, old: &FakeHttp) -> Result<()> {
+    let page = support::scratch("remote-deadline-change")?;
+    let file = page.join("p.md");
+    std::fs::write(&file, "---\ntype: index\n---\n# Page\n")?;
+    let file_text = file.to_str().context("a UTF-8 path")?.to_owned();
+    let hash = sha256("the record");
+    let batch =
+        json!([{"path": "decisions/a.md", "content": "a", "expect_sha256": "absent"}]).to_string();
+    let here = [("CTX_SERVER", server.url(""))];
+    let at = borrowed(&here);
+    let commands: [(&[&str], Option<&str>); 7] = [
+        (
+            &["record", "put", "decisions/cadence.md", "-"],
+            Some("a record"),
+        ),
+        (&["record", "put", "--batch", "-"], Some(&batch)),
+        (&["record", "rm", "decisions/a.md"], None),
+        (
+            &[
+                "record",
+                "rm",
+                "decisions/gone.md",
+                "--expect-sha256",
+                &hash,
+                "--put",
+                "projects/p.md",
+                &file_text,
+                "absent",
+            ],
+            None,
+        ),
+        (&["marker", "advance", "20260102T000000Z-0000"], None),
+        (
+            &[
+                "marker",
+                "page",
+                "20260102T000000Z-0000",
+                "echo:C0EXAMPLE01/record",
+            ],
+            None,
+        ),
+        (&["protocol"], None),
+    ];
+    let outcome = (|| -> Result<()> {
+        let read = search(&at)?;
+        assert_eq!(read.exit_code, 0, "search: {}", read.stderr);
+        for (args, input) in commands {
+            let client = run_client(args, input, &at)?;
+            assert_eq!(client.exit_code, 0, "{args:?}: {}", client.stderr);
+        }
+        let there = [("CTX_SERVER", old.url(""))];
+        let asked = run_client(&["protocol"], None, &borrowed(&there))?;
+        assert_eq!(asked.exit_code, 0, "protocol, old: {}", asked.stderr);
+        run_client(&["context", "--record", "decisions/x.md"], None, &at)?;
+        Ok(())
+    })();
+    support::remove_scratch(&page)?;
+    outcome
+}
+
+/// `environment` as the borrowed pairs [`run_client`] takes.
+fn borrowed<'a>(environment: &'a [(&'a str, String)]) -> Vec<(&'a str, &'a str)> {
+    environment
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect()
+}
+
+/// A server's answer to a page record, in the shape the client reads.
+fn recorded_page() -> String {
+    json!({"page": {
+        "version": 1,
+        "window": "20260102T000000Z-0000",
+        "worked": 1,
+        "last": {"ts": "2026-01-01T23:00:00Z", "pointer": "echo:C0EXAMPLE01/record"},
+        "recorded_at": "2026-01-02T01:00:00Z",
+        "by": "ada@example.com (s)",
+    }})
+    .to_string()
 }
 
 /// A put in a change names the hash of the text it replaces, as every other write does, so

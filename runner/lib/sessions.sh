@@ -234,9 +234,12 @@ summarize_events() {
 						| listed("refusals"; 50))
 				elif $record_tool and ($text | test("(^|\n)(Error: )?refused ")) then
 					{result: "refused"} + ([$text | split("\n")[] | finding_kind] | listed("refusals"; 50))
-				# ctx gave up waiting for the server, reqwest saying so: the request may still have
-				# run, which no exit code tells apart from a record that is not there.
-				elif (.toolName | type == "string" and startswith("ctx_")) and ($text | contains("operation timed out")) then
+				# ctx gave up waiting for the server, reqwest saying so in the error ctx itself
+				# printed, the error.message of its envelope: the request may still have run,
+				# which no exit code tells apart from a record that is not there. Text a read
+				# quotes from a source can hold the same words, so nothing else is read for them.
+				elif (.toolName | type == "string" and startswith("ctx_"))
+					and any($text | envelope | .error | objects | .message | strings; contains("operation timed out")) then
 					{result: "timeout"}
 				elif (.result.details.exitCode? | type) == "number" then {result: "exit-\(.result.details.exitCode)"}
 				elif .result.details.timedOut? == true then {result: "timeout"}

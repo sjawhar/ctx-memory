@@ -116,7 +116,8 @@ pub struct ServeArgs {
     /// The UTC hour, 0 to 23, at which this copy checks every quote of every record once a day,
     /// in batches of 200 records that each hold the tree for themselves alone, and prints
     /// `cite audit: <n> quotes, <b> broken`, with a `cite audit: broken <path>: <pointer>` line
-    /// before it for each quote that does not hold. Unset, no audit runs. A remote `cite verify`
+    /// before it for each quote that does not hold and each claim nothing could check, counted in
+    /// `<b>` too. Unset, no audit runs. A remote `cite verify`
     /// must name its records, so this is the one whole-tree check of quotes a server makes.
     #[arg(long, value_name = "HOUR", value_parser = clap::value_parser!(u8).range(0..=23))]
     pub cite_audit_hour: Option<u8>,

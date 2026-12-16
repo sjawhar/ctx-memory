@@ -306,8 +306,9 @@ fn change_body() -> Value {
 }
 
 /// A change sent again after it landed, as a client sends it after a timeout, finds each file
-/// already as it leaves it: it is answered as written, with the commit it landed in, and makes
-/// no second commit.
+/// already as it leaves it: it is answered as written, with the commit it landed in, makes no
+/// second commit, and reports each record as changed, marked `sent-again`, as the first answer
+/// would have: the write did change them, and the runner reads that evidence.
 #[test]
 fn a_change_sent_again_after_it_landed_is_answered_as_written() -> Result<()> {
     let tree = linked_chain("whole-change-again")?;
@@ -323,6 +324,68 @@ fn a_change_sent_again_after_it_landed_is_answered_as_written() -> Result<()> {
     assert_eq!(again.status, 200, "{}", again.body);
     assert_eq!(again.text("commit")?, landed);
     assert_eq!(after, landed, "the change sent again made a second commit");
+    assert_eq!(
+        again.field("changes")?,
+        &json!([
+            {"path": "decisions/kept.md", "changed": true, "kept": ["sent-again"]},
+            {"path": "projects/p.md", "changed": true, "kept": ["sent-again"]},
+        ]),
+        "{}",
+        again.body
+    );
+    Ok(())
+}
+
+/// A guarded put sent again after it landed reports its record as changed, marked
+/// `sent-again`. Its control, in the same test: a guarded put of the text the record already
+/// holds, naming that text's hash, changed nothing and says so, unmarked.
+#[test]
+fn a_guarded_put_sent_again_reports_its_change_and_an_unchanged_put_does_not() -> Result<()> {
+    let tree = linked_chain("whole-put-again")?;
+    let server = Server::start(&tree, &[])?;
+    let edited = format!("{}\nAn edit.\n", good_record());
+    let body = json!({
+        "path": "decisions/kept.md",
+        "content": edited,
+        "expect_sha256": sha256(&good_record()),
+        "session": "put-again",
+    });
+    let first = server.post_as("ada@example.com", PUT, &body)?;
+    let again = server.post_as("ada@example.com", PUT, &body)?;
+    let unchanged = server.post_as(
+        "ada@example.com",
+        PUT,
+        &json!({
+            "path": "decisions/kept.md",
+            "content": edited,
+            "expect_sha256": sha256(&edited),
+            "session": "put-unchanged",
+        }),
+    )?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(
+        first.field("changes")?,
+        &json!([{"path": "decisions/kept.md", "changed": true}]),
+        "{}",
+        first.body
+    );
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.text("commit")?, first.text("commit")?);
+    assert_eq!(
+        again.field("changes")?,
+        &json!([{"path": "decisions/kept.md", "changed": true, "kept": ["sent-again"]}]),
+        "{}",
+        again.body
+    );
+    assert_eq!(unchanged.status, 200, "control: {}", unchanged.body);
+    assert_eq!(
+        unchanged.field("changes")?,
+        &json!([{"path": "decisions/kept.md", "changed": false}]),
+        "control: {}",
+        unchanged.body
+    );
     Ok(())
 }
 
