@@ -301,6 +301,132 @@ fn the_protocol_route_names_the_version_at_either_door_without_an_identity() -> 
     Ok(())
 }
 
+/// `/v1/ready` answers at either door to a caller that names no identity, as `/v1/protocol`
+/// does: a deployment's startup probe reads it and carries no token. This server binds its
+/// listeners once its index build is over, so it answers `200`; the request log names it
+/// `ready`. The `503` of a copy still building is the next test's.
+#[test]
+fn the_ready_route_answers_at_either_door_without_an_identity() -> Result<()> {
+    let tree = fixture_tree("server-ready-route")?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let mut server = ingress_server(&tree, &keys)?;
+    let start = chrono::Utc::now();
+    let tailnet = server.get(server.tailnet_address()?, "/v1/ready", &[])?;
+    let ingress = server.get(server.ingress_address()?, "/v1/ready", &[])?;
+    let printed = server.stop_and_read_stdout()?;
+    let window = (start, chrono::Utc::now());
+    drop(server);
+    remove_fixture(&tree)?;
+
+    for (door, reply) in [("tailnet", &tailnet), ("identity-token", &ingress)] {
+        assert_eq!(reply.status, 200, "{door}: {}", reply.body);
+        assert_eq!(
+            reply.body,
+            json!({ "ready": true, "protocol": 2 }),
+            "{door}"
+        );
+        assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
+    }
+    let lines = request_lines(&printed)?;
+    let [at_tailnet, at_ingress] = lines.as_slice() else {
+        anyhow::bail!("not one line per request: {}", printed.join("\n"));
+    };
+    for (line, door, reply) in [
+        (at_tailnet, "tailnet", &tailnet),
+        (at_ingress, "identity-token", &ingress),
+    ] {
+        let expected = json!({
+            "severity": "INFO", "door": door, "caller": null, "command": "ready",
+            "result": "ok", "status": 200, "response_bytes": reply.bytes,
+        });
+        assert_logged(line, &expected, window)?;
+    }
+    Ok(())
+}
+
+/// A copy whose index build is still running answers `/v1/ready` `503`, files that answer in
+/// the request log as a warning rather than a server error, and answers `200` once the build is
+/// over. The server starts with `--index-wait 0`, so it binds while it builds, and its state
+/// directory holds no index, as a container's does, so it rebuilds the index from the share. The
+/// test holds the store's write lock, which the rebuild's last step, the copy into the store,
+/// waits for (`PUBLISH_PATIENCE`, 60 s) rather than fail, and lets it go after the first probe.
+#[test]
+fn ready_answers_503_while_the_index_build_runs_and_200_after() -> Result<()> {
+    let tree = fixture_tree("server-ready-building")?;
+    support::write_source_tree(&tree)?;
+    support::fetch_window(&tree)?;
+    let paths = ctx_local(&tree, &["--json", "state", "path"])?;
+    ensure!(
+        paths.exit_code == 0,
+        "ctx state path failed: {}",
+        paths.stderr
+    );
+    let paths: Value = serde_json::from_str(&paths.stdout)?;
+    let state = paths
+        .pointer("/data/state_dir")
+        .and_then(Value::as_str)
+        .context("ctx state path named no state_dir")?;
+    let store = paths
+        .pointer("/data/store")
+        .and_then(Value::as_str)
+        .context("ctx state path named no store")?;
+    std::fs::remove_dir_all(state)?;
+    std::fs::create_dir_all(state)?;
+    let holder = rusqlite::Connection::open(store)?;
+    holder.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")?;
+    let mut server = Server::start(&tree, &["--index-wait", "0"])?;
+    let address = server.tailnet_address()?;
+    let start = chrono::Utc::now();
+    let building = server.get(address, "/v1/ready", &[]);
+    holder.execute_batch("ROLLBACK")?;
+    drop(holder);
+    // The build is free now; it ends within moments, and the probe says so when it does.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let built = loop {
+        let reply = server.get(address, "/v1/ready", &[])?;
+        if reply.status != 503 || std::time::Instant::now() >= deadline {
+            break reply;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let printed = server.stop_and_read_stdout()?;
+    let window = (start, chrono::Utc::now());
+    drop(server);
+    remove_fixture(&tree)?;
+    let building = building?;
+
+    assert_eq!(
+        building.status, 503,
+        "while the build is held: {}",
+        building.body
+    );
+    assert_eq!(building.body, json!({ "ready": false, "protocol": 2 }));
+    assert_eq!(building.protocol.as_deref(), Some(PROTOCOL));
+    assert_eq!(built.status, 200, "once the build is free: {}", built.body);
+    assert_eq!(built.body, json!({ "ready": true, "protocol": 2 }));
+    let lines = request_lines(&printed)?;
+    let [first, .., last] = lines.as_slice() else {
+        anyhow::bail!("fewer than two request lines: {}", printed.join("\n"));
+    };
+    assert_logged(
+        first,
+        &json!({
+            "severity": "WARNING", "door": "tailnet", "caller": null, "command": "ready",
+            "result": "unavailable", "status": 503, "response_bytes": building.bytes,
+        }),
+        window,
+    )?;
+    assert_logged(
+        last,
+        &json!({
+            "severity": "INFO", "door": "tailnet", "caller": null, "command": "ready",
+            "result": "ok", "status": 200, "response_bytes": built.bytes,
+        }),
+        window,
+    )?;
+    Ok(())
+}
+
 const AUDIENCE: &str = "https://ctx-memory.example.run.app";
 
 /// Who the test server answers: the people of the company and its agent service accounts.

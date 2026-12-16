@@ -23,10 +23,11 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use serde_json::json;
 use tokio::net::TcpListener;
 
 use crate::config::{DataDir, StateDir};
@@ -332,6 +333,13 @@ impl Shared {
                 return;
             }
         }
+    }
+
+    /// Whether the index build this copy started as it came up is over, however it went, as it
+    /// is at this moment: [`Shared::index_ready`] without the wait.
+    #[must_use]
+    pub fn index_built(&self) -> bool {
+        *self.index.borrow()
     }
 
     /// Says the index build is over, however it went.
@@ -1065,6 +1073,7 @@ fn router(shared: Arc<Shared>, identity: Identity) -> Router {
     let routes = Router::new()
         .route(protocol::HEALTH_ROUTE, get(command::healthz))
         .route(protocol::PROTOCOL_ROUTE, get(command::protocol_version))
+        .route(protocol::READY_ROUTE, get(ready))
         .route(protocol::COMMAND_ROUTE, post(command::command))
         .route(protocol::PUT_ROUTE, post(write::put))
         .route(protocol::PUT_BATCH_ROUTE, post(write::put_batch))
@@ -1085,6 +1094,31 @@ fn router(shared: Arc<Shared>, identity: Identity) -> Router {
     routes
         .layer(axum::middleware::from_fn_with_state(door, request_log::log))
         .layer(axum::middleware::map_response(name_protocol))
+}
+
+/// Answers `GET /v1/ready` ([`protocol::READY_ROUTE`]): `200` with `{"ready": true}` once the
+/// index build this copy started as it came up is over, done or failed, and `503` with
+/// `{"ready": false}` until then, each body with `protocol`, the version the server speaks. Over
+/// is what [`Shared::index_ready`] waits for, so a copy that answers `200` has no request
+/// waiting on that build.
+///
+/// A deployment's startup probe reads it, and a probe carries no token, so like `/healthz` it
+/// takes no identity and touches no tree. It never waits: it reads whether the build is over at
+/// that moment ([`Shared::index_built`]). The `503` is a copy starting as it should, so the
+/// request log files it as a warning ([`request_log::Starting`]), not as a server error.
+async fn ready(State(listener): State<Listener>) -> Response {
+    let ready = listener.shared.index_built();
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = json!({ "ready": ready, "protocol": protocol::VERSION });
+    let mut response = (status, Json(body)).into_response();
+    if !ready {
+        response.extensions_mut().insert(request_log::Starting);
+    }
+    response
 }
 
 /// Names this server's protocol version on an answer, in [`protocol::VERSION_HEADER`]: every
@@ -1200,13 +1234,20 @@ pub fn window_count(context: &Context) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::IntoFuture as _;
     use std::sync::Arc;
 
     use anyhow::Result;
+    use axum::extract::State;
+    use serde_json::{json, Value};
 
-    use super::{dirs_of, follow_once, panic_line, Places, Shared};
+    use super::request_log::Starting;
+    use super::{
+        dirs_of, follow_once, panic_line, ready, router, Identity, Listener, Places, Shared,
+    };
     use crate::context::Context;
     use crate::pointer::Pointer;
+    use crate::protocol;
     use crate::store::Store;
 
     /// A panic's report is one line whatever its message holds, names where the panic
@@ -1600,5 +1641,94 @@ mod tests {
             "a build that finished with nobody listening left every later request waiting"
         );
         Ok(())
+    }
+
+    /// `/v1/ready` answers `503` while the index build this copy started as it came up is still
+    /// running, and `200` once it is over: a deployment's startup probe reads it, so no caller
+    /// reaches a copy whose every request would wait out that build. It is asked through the
+    /// listener's whole router with no identity, as a probe asks, and names the protocol version
+    /// as every answer does. Only the `503` carries the mark that files its request log line as
+    /// a warning ([`super::request_log::Starting`]). The build is ended here by
+    /// [`Shared::index_done`], which the real build calls however it went, so nothing in the test
+    /// waits on time.
+    #[tokio::test]
+    async fn ready_answers_503_until_the_index_build_is_over_and_200_after() -> Result<()> {
+        let id = format!("ctx-ready-{}", std::process::id());
+        let root = std::env::temp_dir().join(&id);
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(
+            root.join("ctx.toml"),
+            format!("version = 1\nid = \"{id}\"\n"),
+        )?;
+        std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
+        let shared = Arc::new(Shared::new(Context::open_isolated(
+            &root,
+            &root.join("state"),
+        )?)?);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/v1/ready", listener.local_addr()?);
+        let routes = router(Arc::clone(&shared), Identity::Tailscale(None));
+        let serving = tokio::spawn(axum::serve(listener, routes).into_future());
+        // The probe must never wait for the build, so a request that waits fails the test
+        // instead of hanging it: nothing else would end the build it waits for.
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        let probe = Listener {
+            shared: Arc::clone(&shared),
+            identity: Identity::Tailscale(None),
+        };
+        let marked =
+            |response: axum::response::Response| response.extensions().get::<Starting>().is_some();
+        let building = ask_ready(&client, &url).await;
+        let marked_building = marked(ready(State(probe.clone())).await);
+        shared.index_done();
+        let built = ask_ready(&client, &url).await;
+        let marked_built = marked(ready(State(probe)).await);
+        serving.abort();
+        std::fs::remove_dir_all(&root)?;
+
+        let version = protocol::VERSION.to_string();
+        let (status, named, body) = building?;
+        assert_eq!(status, 503, "while the index builds: {body}");
+        assert_eq!(
+            body,
+            json!({ "ready": false, "protocol": protocol::VERSION })
+        );
+        assert_eq!(named.as_deref(), Some(version.as_str()));
+        let (status, named, body) = built?;
+        assert_eq!(status, 200, "once the build is over: {body}");
+        assert_eq!(
+            body,
+            json!({ "ready": true, "protocol": protocol::VERSION })
+        );
+        assert_eq!(named.as_deref(), Some(version.as_str()));
+        assert!(
+            marked_building,
+            "the 503 of a starting copy is not marked as starting"
+        );
+        assert!(
+            !marked_built,
+            "the 200 of a ready copy is marked as starting"
+        );
+        Ok(())
+    }
+
+    /// One `GET` of `url`: its status, the protocol version its header names, and its body, as
+    /// JSON when it is JSON and as text otherwise.
+    async fn ask_ready(
+        client: &reqwest::Client,
+        url: &str,
+    ) -> Result<(u16, Option<String>, Value)> {
+        let response = client.get(url).send().await?;
+        let status = response.status().as_u16();
+        let named = response
+            .headers()
+            .get(protocol::VERSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let text = response.text().await?;
+        let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        Ok((status, named, body))
     }
 }
