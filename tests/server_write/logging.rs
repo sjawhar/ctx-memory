@@ -511,6 +511,96 @@ fn a_caller_that_hangs_up_has_an_unanswered_line_and_its_failure_is_still_said()
     Ok(())
 }
 
+/// A write whose caller hung up while it waited for the tree, and whose deadline passed meanwhile,
+/// has its `unanswered` line at `WARNING`, at the moment the caller hung up; once it gets the
+/// tree it does nothing and says so with `request dropped:` on standard error, never `write
+/// failed:`. The first write holds the tree through a push the remote's hook holds until the
+/// test has hung up the second caller and its deadline has passed.
+#[test]
+fn a_write_dropped_after_its_caller_hung_up_is_logged_unanswered_at_warning() -> Result<()> {
+    use std::io::Write as _;
+    let tree = fixture_clone("log-dropped-hang-up")?;
+    fetch_window(&tree)?;
+    let root = tree.parent().context("the fixture has a root")?;
+    let log = root.join("serve.log");
+    let bare = remote_of(&tree)?;
+    let (reached, release) = (root.join("push-reached"), root.join("push-released"));
+    install_hook(
+        &bare,
+        "pre-receive",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 1200 ]; do \
+             sleep 0.1; i=$((i + 1)); done\nexit 0\n",
+            reached.display(),
+            release.display()
+        ),
+    )?;
+    let mut server = Logged::start(&tree, &["--pull-interval", "3600"], &log)?;
+    let send = |path: &str, deadline: Option<u128>| -> Result<std::net::TcpStream> {
+        let body = put_body(path, &good_record(), "s").to_string();
+        let mut caller = std::net::TcpStream::connect(server.tailnet)?;
+        let deadline = deadline.map_or_else(String::new, |at| format!("X-Ctx-Deadline: {at}\r\n"));
+        write!(
+            caller,
+            "POST /v1/records/put HTTP/1.1\r\nHost: ctx\r\nTailscale-User-Login: ada@example.com\r\n\
+             Content-Type: application/json\r\n{deadline}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+        Ok(caller)
+    };
+    // The first write holds the tree while its push is held. Both paths are ones the fixture's
+    // seed page links, so neither write adds an orphan.
+    let holder = send("decisions/slow.md", None)?;
+    let pushing = within(120, || Ok(reached.exists().then_some(())));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let deadline = Duration::from_secs(2);
+    let waiting = send("decisions/late.md", Some((now + deadline).as_millis()))?;
+    // The second write waits for the tree; its caller hangs up, and its deadline passes.
+    std::thread::sleep(Duration::from_millis(500));
+    waiting.shutdown(std::net::Shutdown::Both)?;
+    drop(waiting);
+    let line = server.next_line();
+    std::thread::sleep(deadline);
+    std::fs::write(&release, "")?;
+    let dropped = within(120, || {
+        Ok(std::fs::read_to_string(&log)?
+            .lines()
+            .any(|line| line.starts_with("request dropped: /v1/records/put 504 "))
+            .then_some(()))
+    });
+    let rest = server.stop_and_read_request_log()?;
+    drop(holder);
+    drop(server);
+    let stderr = std::fs::read_to_string(&log)?;
+    let listing = support::git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
+    remove_fixture(&tree)?;
+
+    pushing.context("the first write never reached its push")?;
+    let line = line?;
+    for (field, value) in [
+        ("result", json!("unanswered")),
+        ("status", Value::Null),
+        ("severity", json!("WARNING")),
+        ("command", json!("record put")),
+        ("path", json!("decisions/late.md")),
+    ] {
+        assert_eq!(line.get(field), Some(&value), "{line}");
+    }
+    dropped.with_context(|| format!("no request dropped: line for the late write: {stderr}"))?;
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("write failed:")),
+        "{stderr}"
+    );
+    assert!(
+        rest.iter()
+            .all(|line| line.get("path") != Some(&json!("decisions/late.md"))),
+        "more than one line for the dropped write: {rest:?}"
+    );
+    assert!(listing.contains("decisions/slow.md"), "{listing}");
+    assert!(!listing.contains("decisions/late.md"), "{listing}");
+    Ok(())
+}
+
 /// A caller's text cannot forge another line, or act on whoever reads the log. A refused path
 /// is quoted in its `write failed:` line, so a path holding a newline and the heartbeat's
 /// words, or an escape sequence, stays inside that one line, with its control characters
