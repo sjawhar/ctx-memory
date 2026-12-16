@@ -29,7 +29,18 @@ use crate::marker;
 /// - 2: a record put may name the hash of the record its writer read ([`PutRequest`]'s and
 ///   [`RecordFile`]'s `expect_sha256`), and a put whose record changed since is answered `409`
 ///   with a [`Stale`] body.
-pub const VERSION: u32 = 2;
+/// - 3: [`CHANGE_ROUTE`] deletes records and puts records in one commit ([`ChangeRequest`]), so
+///   a record a page links goes together with the page's put that takes the link out.
+pub const VERSION: u32 = 3;
+
+/// The header in which a request names its deadline: the unix milliseconds at which its client
+/// stops waiting for the answer, its request timeout from when it sent it. A server drops a
+/// request whose deadline passed before it started it, answering `504` and doing nothing; a
+/// server older than the header reads none, so it changes no protocol version.
+pub const DEADLINE_HEADER: &str = "X-Ctx-Deadline";
+
+/// What a server answers, with `504`, a request whose deadline passed before it started it.
+pub const DEADLINE_PASSED: &str = "deadline passed before the server started this request";
 
 /// The header that carries the protocol version, in a request the client's and in an answer
 /// the server's. A request without it is from a client of protocol 0.
@@ -44,6 +55,10 @@ pub const PAGED_SINCE: u32 = 1;
 /// field as one it does not know and writes the record unchecked, so a client sends a guarded
 /// put only to a server of this protocol or later.
 pub const GUARDED_SINCE: u32 = 2;
+
+/// The oldest server protocol that takes [`CHANGE_ROUTE`]. An older server has no such route,
+/// so a client sends a change only to a server of this protocol or later.
+pub const CHANGED_SINCE: u32 = 3;
 
 /// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
 /// stale if a record is there.
@@ -91,6 +106,8 @@ pub const PUT_ROUTE: &str = "/v1/records/put";
 pub const PUT_BATCH_ROUTE: &str = "/v1/records/put-batch";
 /// The route that removes one record.
 pub const DELETE_ROUTE: &str = "/v1/records/delete";
+/// The route that deletes records and puts records in one commit.
+pub const CHANGE_ROUTE: &str = "/v1/records/change";
 /// The route that moves the agent marker.
 pub const MARKER_ROUTE: &str = "/v1/marker/advance";
 /// The route that records a page of the window after the marker.
@@ -172,6 +189,26 @@ pub struct DeleteRequest {
     pub path: String,
     #[serde(default)]
     pub session: Option<String>,
+}
+
+/// The body of [`CHANGE_ROUTE`]: records deleted and records put, checked together against the
+/// tree they leave and committed in one commit or not at all. Each delete names the hash of the
+/// record its writer read, so a change sent again after it landed finds each file as it leaves
+/// it and is answered as written.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ChangeRequest {
+    pub deletes: Vec<DeleteFile>,
+    pub puts: Vec<RecordFile>,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+/// One record a change deletes: its tree path and the [`sha256_hex`] of the record its writer
+/// read, which the server refuses the change as [`Stale`] when the record no longer is.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeleteFile {
+    pub expect_sha256: String,
+    pub path: String,
 }
 
 /// The body of [`MARKER_ROUTE`].

@@ -220,20 +220,22 @@ fn push_rejected_by_newer_main_rebases_once() -> Result<()> {
     Ok(())
 }
 
+/// The delete route removes a record and commits: the record here is one nothing links, merged
+/// before the server started, so its removal adds no finding.
 #[test]
 fn delete_removes_the_record_and_commits() -> Result<()> {
     let tree = fixture_clone("write-delete")?;
     fetch_window(&tree)?;
+    std::fs::create_dir_all(tree.join("decisions"))?;
+    std::fs::write(tree.join("decisions/unlinked-gone.md"), good_record())?;
+    git(&tree, &["add", "decisions/unlinked-gone.md"])?;
+    commit(&tree, "a record nothing links")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
     let server = Server::start(&tree, &[])?;
-    let created = server.post_as(
-        "ada@example.com",
-        "/v1/records/put",
-        &put_body("decisions/gone.md", &good_record(), "session-d"),
-    )?;
     let reply = server.post_as(
         "ada@example.com",
         "/v1/records/delete",
-        &json!({ "path": "decisions/gone.md", "session": "session-e" }),
+        &json!({ "path": "decisions/unlinked-gone.md", "session": "session-e" }),
     )?;
     drop(server);
     let bare = remote_of(&tree)?;
@@ -241,12 +243,13 @@ fn delete_removes_the_record_and_commits() -> Result<()> {
     let listing = git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
     remove_fixture(&tree)?;
 
-    assert_eq!(created.status, 200, "unexpected body: {}", created.body);
     assert_eq!(reply.status, 200, "unexpected body: {}", reply.body);
     assert_eq!(reply.text("commit")?, head);
-    assert_eq!(subject, "delete decisions/gone.md");
+    assert_eq!(subject, "delete decisions/unlinked-gone.md");
     assert!(
-        !listing.lines().any(|name| name == "decisions/gone.md"),
+        !listing
+            .lines()
+            .any(|name| name == "decisions/unlinked-gone.md"),
         "the record is still on the remote: {listing}"
     );
     Ok(())

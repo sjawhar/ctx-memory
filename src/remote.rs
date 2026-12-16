@@ -19,10 +19,10 @@ use crate::credentials;
 use crate::marker;
 use crate::output::{self, Outcome, Sink};
 use crate::protocol::{
-    self, Captured, CommandRequest, Committed, DeleteRequest, Draft, MarkerRequest, MarkerResponse,
-    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, Stale, ABSENT,
-    COMMAND_ROUTE, DELETE_ROUTE, MARKER_ROUTE, PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
-    STALE_RECORD,
+    self, Captured, ChangeRequest, CommandRequest, Committed, DeleteFile, DeleteRequest, Draft,
+    MarkerRequest, MarkerResponse, PageRequest, PageResponse, PutBatchRequest, PutRequest,
+    RecordFile, Refused, Stale, ABSENT, CHANGE_ROUTE, COMMAND_ROUTE, DELETE_ROUTE, MARKER_ROUTE,
+    PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, STALE_RECORD,
 };
 use crate::redact;
 use crate::session_id;
@@ -72,6 +72,41 @@ pub struct Client {
     http: reqwest::blocking::Client,
     token: Option<String>,
     session: Option<String>,
+    /// How long the client waits for each answer: its request timeout ([`request_timeout`]).
+    timeout: Duration,
+}
+
+/// How long a client waits for one answer before it gives up: 120 s. A debug build, which only
+/// the tests run, takes `CTX_TEST_REQUEST_TIMEOUT_MS` in its place, so a test of a timeout
+/// takes a second rather than two minutes; a release build reads no such setting.
+fn request_timeout() -> Duration {
+    let standard = Duration::from_secs(120);
+    if !cfg!(debug_assertions) {
+        return standard;
+    }
+    std::env::var("CTX_TEST_REQUEST_TIMEOUT_MS")
+        .ok()
+        .and_then(|milliseconds| milliseconds.trim().parse().ok())
+        .map_or(standard, Duration::from_millis)
+}
+
+/// How many times, at most, the client sends a request again after a timeout or a connection
+/// error, when sending it again is safe ([`Resend::Again`]).
+const RESENDS: u32 = 2;
+
+/// What the client does when a request gets no answer: a timeout or a connection error.
+#[derive(Clone, Copy)]
+enum Resend<'a> {
+    /// It sends the identical request again, at most [`RESENDS`] times: the request means the
+    /// same however often it arrives. A read changes nothing; a fully guarded put or change
+    /// whose files already hold what it writes is answered as written, and cannot overwrite a
+    /// later write; an advance to a window named by its id moves the marker there or nowhere.
+    Again,
+    /// It never sends it again, and says the write may still be applied and to read with
+    /// `read_with` before sending it again: an unguarded put or delete can replace a later
+    /// write, a page record could pass a page, and `marker advance newest` is resolved when
+    /// the server runs it.
+    Never { read_with: &'a str },
 }
 
 impl Client {
@@ -102,8 +137,9 @@ impl Client {
             protocol::VERSION_HEADER,
             reqwest::header::HeaderValue::from(protocol::VERSION),
         );
+        let timeout = request_timeout();
         let mut builder = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(timeout)
             .default_headers(speaks)
             .redirect(same_origin_redirects(origin.clone()));
         if origin.starts_with("http://") {
@@ -119,6 +155,7 @@ impl Client {
             session: session
                 .filter(|session| session_id::fits(session))
                 .map(str::to_owned),
+            timeout,
         })
     }
 
@@ -189,14 +226,32 @@ impl Client {
         Ok((status, named))
     }
 
-    /// A `GET` of `path` on the server, carrying the caller's identity token and session.
+    /// A `GET` of `path` on the server, carrying the caller's identity token, session and
+    /// deadline ([`Client::carrying`]).
     fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
-        let mut request = self.http.get(format!("{}{path}", self.base));
+        self.carrying(self.http.get(format!("{}{path}", self.base)))
+    }
+
+    /// `request` with the caller's identity token and session, and its deadline in
+    /// [`protocol::DEADLINE_HEADER`]: the unix milliseconds at which this client stops waiting
+    /// for the answer, its request timeout from now, so the server drops the request if it has
+    /// not started it by then. Each request names its own, a request sent again too.
+    fn carrying(
+        &self,
+        mut request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
         if let Some(session) = &self.session {
             request = request.header(session_id::HEADER, session);
+        }
+        let deadline = std::time::SystemTime::now()
+            .checked_add(self.timeout)
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_millis());
+        if let Some(deadline) = deadline {
+            request = request.header(protocol::DEADLINE_HEADER, deadline.to_string());
         }
         request
     }
@@ -234,10 +289,19 @@ impl Client {
         session: &str,
     ) -> Result<Written> {
         if expect_sha256.is_some() {
-            if let Some(server) = self.too_old_for_the_guard()? {
+            if let Some(server) = self.too_old_for(protocol::GUARDED_SINCE)? {
                 return Ok(Written::ServerTooOld(server));
             }
         }
+        let read_with;
+        let resend = if expect_sha256.is_some() {
+            Resend::Again
+        } else {
+            read_with = format!("ctx record show {path}");
+            Resend::Never {
+                read_with: &read_with,
+            }
+        };
         self.write(
             PUT_ROUTE,
             &PutRequest {
@@ -246,6 +310,7 @@ impl Client {
                 expect_sha256: expect_sha256.map(str::to_owned),
                 session: Some(session.to_owned()),
             },
+            resend,
         )
     }
 
@@ -258,28 +323,39 @@ impl Client {
     /// other than a check finding or a stale record.
     pub fn put_batch(&self, records: Vec<RecordFile>, session: &str) -> Result<Written> {
         if records.iter().any(|record| record.expect_sha256.is_some()) {
-            if let Some(server) = self.too_old_for_the_guard()? {
+            if let Some(server) = self.too_old_for(protocol::GUARDED_SINCE)? {
                 return Ok(Written::ServerTooOld(server));
             }
         }
+        let resend = if records.iter().all(|record| record.expect_sha256.is_some()) {
+            Resend::Again
+        } else {
+            Resend::Never {
+                read_with: "ctx record show <path> for each record in the batch",
+            }
+        };
         self.write(
             PUT_BATCH_ROUTE,
             &PutBatchRequest {
                 records,
                 session: Some(session.to_owned()),
             },
+            resend,
         )
     }
 
-    /// The protocol the server speaks when it is older than [`protocol::GUARDED_SINCE`], and so
-    /// would take `expect_sha256` for a field it does not know and write the record unchecked;
-    /// `None` when it checks it.
-    fn too_old_for_the_guard(&self) -> Result<Option<u32>> {
+    /// The protocol the server speaks when it is older than `since`, and so would misread or
+    /// not have what the request needs: `expect_sha256`, which a server older than
+    /// [`protocol::GUARDED_SINCE`] takes for a field it does not know and writes the record
+    /// unchecked, or [`protocol::CHANGE_ROUTE`], which a server older than
+    /// [`protocol::CHANGED_SINCE`] does not have. `None` when the server is new enough.
+    fn too_old_for(&self, since: u32) -> Result<Option<u32>> {
         let server = self.protocol()?;
-        Ok((server < protocol::GUARDED_SINCE).then_some(server))
+        Ok((server < since).then_some(server))
     }
 
-    /// Removes one record through the server.
+    /// Removes one record through the server. A delete names no hash of what it removes, so
+    /// one that gets no answer is never sent again ([`Resend::Never`]).
     ///
     /// # Errors
     ///
@@ -292,14 +368,55 @@ impl Client {
                 path: path.to_owned(),
                 session: Some(session.to_owned()),
             },
+            Resend::Never {
+                read_with: &format!("ctx record show {path}"),
+            },
+        )
+    }
+
+    /// Removes records and writes records through the server in one commit, or none of it,
+    /// checked as one change: a record a page links goes together with the page's put that takes
+    /// the link out. Each delete names the hash of the record its writer read. The change is
+    /// sent again after a timeout only when each put names its expected hash too
+    /// ([`Resend::Again`]); it is sent only to a server that takes it ([`protocol::CHANGED_SINCE`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server cannot be reached or the write fails for a reason
+    /// other than a check finding or a stale record.
+    pub fn change(
+        &self,
+        deletes: Vec<DeleteFile>,
+        puts: Vec<RecordFile>,
+        session: &str,
+    ) -> Result<Written> {
+        if let Some(server) = self.too_old_for(protocol::CHANGED_SINCE)? {
+            return Ok(Written::TooOldForChange(server));
+        }
+        let resend = if puts.iter().all(|record| record.expect_sha256.is_some()) {
+            Resend::Again
+        } else {
+            Resend::Never {
+                read_with: "ctx record show <path> for each record in the change",
+            }
+        };
+        self.write(
+            CHANGE_ROUTE,
+            &ChangeRequest {
+                deletes,
+                puts,
+                session: Some(session.to_owned()),
+            },
+            resend,
         )
     }
 
     /// Moves the agent marker through the server.
     ///
     /// An advance to a window named by its id is sent again while the server defers it, as a
-    /// record write is. An advance to `newest` is not: `newest` is resolved when the server
-    /// moves the marker, and a window completed during the pause would be passed over unread.
+    /// record write is, and after a timeout. An advance to `newest` is not: `newest` is resolved
+    /// when the server moves the marker, and a window completed during the pause would be
+    /// passed over unread.
     ///
     /// # Errors
     ///
@@ -310,9 +427,15 @@ impl Client {
             session: Some(session.to_owned()),
         };
         let (status, value) = if window == "newest" {
-            self.answer(MARKER_ROUTE, &request)?
+            self.answer(
+                MARKER_ROUTE,
+                &request,
+                Resend::Never {
+                    read_with: "ctx marker show",
+                },
+            )?
         } else {
-            self.answer_write(MARKER_ROUTE, &request)?
+            self.answer_write(MARKER_ROUTE, &request, Resend::Again)?
         };
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
@@ -326,6 +449,7 @@ impl Client {
     ///
     /// It is sent again while the server defers it, as a record write is: it names its window
     /// and the message its page ends with, and the same page recorded twice is recorded once.
+    /// One that gets no answer is not sent again ([`Resend::Never`]).
     ///
     /// # Errors
     ///
@@ -336,7 +460,13 @@ impl Client {
             session: Some(session.to_owned()),
             window: window.to_owned(),
         };
-        let (status, value) = self.answer_write(PAGE_ROUTE, &request)?;
+        let (status, value) = self.answer_write(
+            PAGE_ROUTE,
+            &request,
+            Resend::Never {
+                read_with: "ctx marker show",
+            },
+        )?;
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
         }
@@ -393,8 +523,8 @@ impl Client {
         serde_json::from_value(value).context("decoding the context the server answered with")
     }
 
-    fn write(&self, path: &str, body: &impl Serialize) -> Result<Written> {
-        let (status, value) = self.answer_write(path, body)?;
+    fn write(&self, path: &str, body: &impl Serialize, resend: Resend<'_>) -> Result<Written> {
+        let (status, value) = self.answer_write(path, body, resend)?;
         if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             // A refusal carries the findings that refused the write. Without them the caller
             // has nothing to act on, and the answer is not a refusal this client knows.
@@ -422,7 +552,8 @@ impl Client {
     }
 
     fn post(&self, path: &str, body: &impl Serialize) -> Result<Value> {
-        let (status, value) = self.answer(path, body)?;
+        // `/v1/command` carries reads only, so one sent twice changes nothing.
+        let (status, value) = self.answer(path, body, Resend::Again)?;
         if !status.is_success() {
             bail!("{}", error_text(status, &value));
         }
@@ -434,9 +565,14 @@ impl Client {
     /// The status is read first. Cloud Run, a load balancer or a proxy can answer in place of
     /// the server, in text or HTML, and the status is the part of such an answer a caller can
     /// act on: it is reported with the start of the body.
-    fn answer(&self, path: &str, body: &impl Serialize) -> Result<(reqwest::StatusCode, Value)> {
-        let response = self.send(path, body)?;
-        read_answer(path, response)
+    fn answer(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        resend: Resend<'_>,
+    ) -> Result<(reqwest::StatusCode, Value)> {
+        let (status, _, value) = self.exchange(path, body, resend)?;
+        Ok((status, value))
     }
 
     /// Sends one write and reads the answer, sending it again while the server defers it.
@@ -449,17 +585,16 @@ impl Client {
     /// commit. So the write is sent again after that pause and is applied once at most. The
     /// pauses a write waits add up to at most [`DEFERRAL_BOUND`]: a pause that would take it past
     /// that is not waited, and the write fails, saying why. Each try still has the client's own
-    /// request timeout.
+    /// request timeout, and what follows a timeout is `resend`'s.
     fn answer_write(
         &self,
         path: &str,
         body: &impl Serialize,
+        resend: Resend<'_>,
     ) -> Result<(reqwest::StatusCode, Value)> {
         let started = Instant::now();
         loop {
-            let response = self.send(path, body)?;
-            let pause = deferral_pause(&response);
-            let (status, value) = read_answer(path, response)?;
+            let (status, pause, value) = self.exchange(path, body, resend)?;
             let Some(pause) = pause else {
                 return Ok((status, value));
             };
@@ -489,18 +624,77 @@ impl Client {
         }
     }
 
-    fn send(&self, path: &str, body: &impl Serialize) -> Result<reqwest::blocking::Response> {
-        let mut request = self.http.post(format!("{}{path}", self.base)).json(body);
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+    /// Sends one `POST` and reads its answer: its status, the pause a deferral asks for
+    /// ([`deferral_pause`]) and its body as JSON. A request that gets no answer — a timeout, a
+    /// connection error, or a body the connection cut off after the status — is sent again as
+    /// `resend` says: the identical request at most [`RESENDS`] more times, each with a line on
+    /// standard error, or never, with an error that says the write may still be applied.
+    fn exchange(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        resend: Resend<'_>,
+    ) -> Result<(reqwest::StatusCode, Option<Duration>, Value)> {
+        let url = format!("{}{path}", self.base);
+        let mut sent = 0;
+        loop {
+            sent += 1;
+            // Whether the failure came while reading a body whose status had arrived: the
+            // answer was lost, whatever kind of error reqwest names for it.
+            let (failure, cut) = match self.carrying(self.http.post(&url).json(body)).send() {
+                Ok(response) => {
+                    let status = response.status();
+                    let pause = deferral_pause(&response);
+                    match response.text() {
+                        Ok(text) => return Ok((status, pause, answer_body(path, status, &text)?)),
+                        Err(failure) => (failure, true),
+                    }
+                }
+                Err(failure) => (failure, false),
+            };
+            let lost = cut || unanswered(&failure);
+            match resend {
+                Resend::Again if sent <= RESENDS && lost => {
+                    // A closed standard error must not stop the request, which `eprintln!`
+                    // would do.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{}",
+                        redact::one_line(&format!(
+                            "ctx: {path}: {failure}; sending the same request again ({sent} of \
+                             {RESENDS})"
+                        ))
+                    );
+                }
+                Resend::Never { read_with } if lost && !failure.is_connect() => {
+                    let what = if failure.is_timeout() {
+                        format!(
+                            "the server did not answer within {} s",
+                            self.timeout.as_secs()
+                        )
+                    } else {
+                        "the connection ended before the server's answer was read".to_owned()
+                    };
+                    bail!(
+                        "asking {url}: {what}, so this write may still be applied: read with \
+                         `{read_with}` before sending it again ({failure})"
+                    );
+                }
+                _ => return Err(anyhow::Error::new(failure).context(format!("asking {url}"))),
+            }
         }
-        if let Some(session) = &self.session {
-            request = request.header(session_id::HEADER, session);
-        }
-        request
-            .send()
-            .with_context(|| format!("asking {}{path}", self.base))
     }
+}
+
+/// Whether a request got no answer: it timed out, or its connection failed or ended before the
+/// answer was read. A redirect the client refused is no such failure, nor is a request it could
+/// not build.
+fn unanswered(failure: &reqwest::Error) -> bool {
+    !failure.is_redirect()
+        && (failure.is_timeout()
+            || failure.is_connect()
+            || failure.is_request()
+            || failure.is_body())
 }
 
 /// The longest a write waits in all for a server copy that defers it while it takes the write
@@ -526,17 +720,10 @@ fn deferral_pause(response: &reqwest::blocking::Response) -> Option<Duration> {
     Some(Duration::from_secs(seconds.max(1)))
 }
 
-/// Reads an answer: its status, and its body as JSON, or why it is not JSON.
-fn read_answer(
-    path: &str,
-    response: reqwest::blocking::Response,
-) -> Result<(reqwest::StatusCode, Value)> {
-    let status = response.status();
-    let text = response
-        .text()
-        .with_context(|| format!("reading the answer to {path} ({status})"))?;
-    if let Ok(value) = serde_json::from_str(&text) {
-        return Ok((status, value));
+/// The body of an answer as JSON, or why it is not JSON.
+fn answer_body(path: &str, status: reqwest::StatusCode, text: &str) -> Result<Value> {
+    if let Ok(value) = serde_json::from_str(text) {
+        return Ok(value);
     }
     let start: String = text.trim().chars().take(200).collect();
     bail!("the server answered {status} to {path}, not in JSON: {start}")
@@ -552,6 +739,9 @@ pub enum Written {
     /// The write guards a record and the server speaks this protocol, older than
     /// [`protocol::GUARDED_SINCE`], so it was not sent.
     ServerTooOld(u32),
+    /// The write is one change and the server speaks this protocol, older than
+    /// [`protocol::CHANGED_SINCE`], so it was not sent.
+    TooOldForChange(u32),
 }
 
 /// Why a guarded write was not sent to a server of protocol `server`.
@@ -560,6 +750,15 @@ fn too_old(server: u32) -> String {
         "server too old for expect_sha256: it speaks protocol {server}, the guard needs {}; \
          nothing was written",
         protocol::GUARDED_SINCE
+    )
+}
+
+/// Why a change was not sent to a server of protocol `server`.
+fn too_old_for_change(server: u32) -> String {
+    format!(
+        "server too old for one change: it speaks protocol {server}, one change needs {}; \
+         nothing was written",
+        protocol::CHANGED_SINCE
     )
 }
 
@@ -614,7 +813,10 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
         // configured.
         if matches!(
             route,
-            Remote::Put { .. } | Remote::PutBatch { .. } | Remote::Rm { .. }
+            Remote::Put { .. }
+                | Remote::PutBatch { .. }
+                | Remote::Rm { .. }
+                | Remote::Change { .. }
         ) {
             bail!("no ctx server is configured; set CTX_SERVER or server in the user config");
         }
@@ -667,11 +869,21 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
             let records = batch_records(source)?;
             let paths: Vec<String> = records.iter().map(|record| record.path.clone()).collect();
             let written = client()?.put_batch(records, &session)?;
-            report_batch(written, cli.json, &paths, sink).map(Some)
+            report_batch(written, cli.json, "record put", &paths, sink).map(Some)
         }
         Remote::Rm { path } => {
             let written = client()?.delete(path, &session)?;
             report_write(written, cli.json, "record rm", path, sink).map(Some)
+        }
+        Remote::Change {
+            path,
+            expect_sha256,
+            also_rm,
+            puts,
+        } => {
+            let (paths, written) =
+                change_through(&client()?, path, expect_sha256, also_rm, puts, &session)?;
+            report_batch(written, cli.json, "record rm", &paths, sink).map(Some)
         }
         Remote::MarkerAdvance { window } => {
             let marker = client()?.marker_advance(window, &session)?;
@@ -697,17 +909,45 @@ pub fn run(cli: &Cli, sink: &mut Sink<'_>) -> Result<Option<Outcome>> {
             let argv = forwarded_argv()?;
             let drafts = local_drafts(&cli.command)?;
             let captured = client()?.command(&argv, &drafts)?;
-            // The server prints source text without control characters and escapes them in
-            // JSON; text from a server that does not is cleaned here too.
-            if cli.json {
-                write!(sink.out, "{}", captured.stdout)?;
-            } else {
-                write!(sink.out, "{}", output::printable(&captured.stdout))?;
-            }
-            write!(sink.err, "{}", output::printable(&captured.stderr))?;
-            Ok(Some(Outcome::Code(captured.exit_code)))
+            report_forwarded(&captured, cli.json, sink).map(Some)
         }
     }
+}
+
+/// Prints what a forwarded command printed, on this process's standard output and error, and
+/// answers its exit code. The server prints source text without control characters and escapes
+/// them in JSON; text from a server that does not is cleaned here too.
+fn report_forwarded(captured: &Captured, json: bool, sink: &mut Sink<'_>) -> Result<Outcome> {
+    if json {
+        write!(sink.out, "{}", captured.stdout)?;
+    } else {
+        write!(sink.out, "{}", output::printable(&captured.stdout))?;
+    }
+    write!(sink.err, "{}", output::printable(&captured.stderr))?;
+    Ok(Outcome::Code(captured.exit_code))
+}
+
+/// Sends `ctx record rm --expect-sha256`'s one change through `client`: the removal of `path`,
+/// with the hash `expect`, and of each `[path, hash]` of `also_rm`, with the put of each `[path,
+/// file, hash]` of `puts` ([`change_deletes`], [`change_puts`]). Answers the paths the change
+/// names, deletes first, and what the server did.
+fn change_through(
+    client: &Client,
+    path: &str,
+    expect: &str,
+    also_rm: &[String],
+    puts: &[String],
+    session: &str,
+) -> Result<(Vec<String>, Written)> {
+    let deletes = change_deletes(path, expect, also_rm)?;
+    let puts = change_puts(puts)?;
+    let paths = deletes
+        .iter()
+        .map(|delete| delete.path.clone())
+        .chain(puts.iter().map(|record| record.path.clone()))
+        .collect();
+    let written = client.change(deletes, puts, session)?;
+    Ok((paths, written))
 }
 
 /// Prints what a marker move the server made answers: the shape a local advance answers with,
@@ -903,6 +1143,71 @@ fn batch_records(source: &str) -> Result<Vec<RecordFile>> {
     Ok(records)
 }
 
+/// The records `ctx record rm --expect-sha256` removes in its change: `path` with the hash
+/// `expect`, then each `[path, hash]` of `also_rm` in turn. A record that is removed names the
+/// hash of the text it holds, so each hash is 64 lowercase hexadecimal digits, refused here
+/// otherwise, before anything is sent.
+fn change_deletes(path: &str, expect: &str, also_rm: &[String]) -> Result<Vec<DeleteFile>> {
+    let mut deletes = vec![(path, expect)];
+    for pair in also_rm.chunks(2) {
+        let [path, hash] = pair else {
+            bail!("--rm takes a path and a hash, two values");
+        };
+        deletes.push((path.as_str(), hash.as_str()));
+    }
+    deletes
+        .into_iter()
+        .map(|(path, hash)| {
+            // A removed record holds text, so its hash is never `absent`.
+            if hash == ABSENT || !protocol::names_a_record_state(hash) {
+                bail!(
+                    "the hash of {} is not 64 lowercase hexadecimal digits: name the sha256 `ctx \
+                     record show --json` gave for the record it removes",
+                    redact::redacted(path)?
+                );
+            }
+            Ok(DeleteFile {
+                expect_sha256: hash.to_owned(),
+                path: path.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The records `ctx record rm --put` writes in its change: each `[path, file, hash]` of `puts`
+/// in turn, its text read from the file (`-` is standard input, once) and its hash, a sha256 or
+/// `absent`, refused here as the server would refuse it, before anything is sent.
+fn change_puts(puts: &[String]) -> Result<Vec<RecordFile>> {
+    let mut records = Vec::with_capacity(puts.len() / 3);
+    let mut read_standard_input = false;
+    for triple in puts.chunks(3) {
+        let [path, file, expect] = triple else {
+            bail!("--put takes a path, a file and a hash, three values");
+        };
+        if file == "-" {
+            if read_standard_input {
+                bail!("only one --put may read its record from standard input (`-`)");
+            }
+            read_standard_input = true;
+        }
+        // The caller's value is not quoted: it is no hash, so it may be anything at all.
+        if !protocol::names_a_record_state(expect) {
+            bail!(
+                "the hash of {} in --put is neither 64 lowercase hexadecimal digits nor \
+                 `{ABSENT}`: name the sha256 `ctx record show --json` gave for the record, or \
+                 `{ABSENT}` when there was none",
+                redact::redacted(path)?
+            );
+        }
+        records.push(RecordFile {
+            content: record_content(file)?,
+            expect_sha256: Some(expect.clone()),
+            path: path.clone(),
+        });
+    }
+    Ok(records)
+}
+
 /// Prints what a write did, and fails the command when the server refused it or did not
 /// write it.
 fn report_write(
@@ -948,14 +1253,19 @@ fn report_write(
         }
         Written::Stale(stale) => report_unwritten(stale.error, json, command, sink),
         Written::ServerTooOld(server) => report_unwritten(too_old(server), json, command, sink),
+        Written::TooOldForChange(server) => {
+            report_unwritten(too_old_for_change(server), json, command, sink)
+        }
     }
 }
 
-/// Prints what a batch write did, and fails the command when the server refused it or did not
-/// write it. Each finding names the record it is about, since a batch has several.
+/// Prints what a write of several records did, a batch's or a change's, under `command`, and
+/// fails the command when the server refused it or did not write it. Each finding names the
+/// record it is about, since such a write has several.
 fn report_batch(
     written: Written,
     json: bool,
+    command: &str,
     paths: &[String],
     sink: &mut Sink<'_>,
 ) -> Result<Outcome> {
@@ -963,7 +1273,7 @@ fn report_batch(
         Written::Committed(committed) => {
             let payload =
                 json!({ "paths": paths, "commit": committed.commit, "changes": committed.changes });
-            output::emit(sink, json, "record put", &payload, |_, out| {
+            output::emit(sink, json, command, &payload, |_, out| {
                 let commit = output::printable(&committed.commit);
                 for path in paths {
                     let path = output::printable(path);
@@ -982,7 +1292,7 @@ fn report_batch(
                 .collect::<Result<Vec<String>>>()?;
             let payload = json!({ "paths": paths, "findings": refused.findings });
             // A finding can quote the record, and the record quotes its sources.
-            output::emit(sink, json, "record put", &payload, |_, out| {
+            output::emit(sink, json, command, &payload, |_, out| {
                 writeln!(out, "refused {} records; none was written", paths.len())?;
                 for finding in &refused.findings {
                     writeln!(
@@ -997,9 +1307,10 @@ fn report_batch(
             })?;
             Ok(Outcome::StructuralDefects)
         }
-        Written::Stale(stale) => report_unwritten(stale.error, json, "record put", sink),
-        Written::ServerTooOld(server) => {
-            report_unwritten(too_old(server), json, "record put", sink)
+        Written::Stale(stale) => report_unwritten(stale.error, json, command, sink),
+        Written::ServerTooOld(server) => report_unwritten(too_old(server), json, command, sink),
+        Written::TooOldForChange(server) => {
+            report_unwritten(too_old_for_change(server), json, command, sink)
         }
     }
 }

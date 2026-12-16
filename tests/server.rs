@@ -230,7 +230,7 @@ fn healthz_reports_the_loaded_tree() -> Result<()> {
 
 /// The protocol version this release's server speaks, pinned as the wire carries it, so a
 /// release that changes it changes these tests too.
-const PROTOCOL: &str = "2";
+const PROTOCOL: &str = "3";
 
 /// The server names its protocol version in `/healthz` and in `X-Ctx-Protocol` on every answer,
 /// a refusal and an unknown path among them, so a deployment and a client can each read it
@@ -248,7 +248,7 @@ fn healthz_and_every_answer_name_the_server_s_protocol_version() -> Result<()> {
     remove_fixture(&tree)?;
 
     assert_eq!(health.status, 200, "{}", health.body);
-    assert_eq!(health.field("protocol")?, &json!(2), "{}", health.body);
+    assert_eq!(health.field("protocol")?, &json!(3), "{}", health.body);
     assert_eq!(anonymous.status, 401, "{}", anonymous.body);
     assert_eq!(unknown.0, 404);
     for (what, status, protocol) in [
@@ -281,7 +281,7 @@ fn the_protocol_route_names_the_version_at_either_door_without_an_identity() -> 
 
     for (door, reply) in [("tailnet", &tailnet), ("identity-token", &ingress)] {
         assert_eq!(reply.status, 200, "{door}: {}", reply.body);
-        assert_eq!(reply.body, json!({ "protocol": 2 }), "{door}");
+        assert_eq!(reply.body, json!({ "protocol": 3 }), "{door}");
         assert_eq!(reply.protocol.as_deref(), Some(PROTOCOL), "{door}");
     }
     let lines = request_lines(&printed)?;
@@ -1279,6 +1279,105 @@ fn the_local_door_logs_each_request_as_the_local_caller() -> Result<()> {
             ],
         ],
         "{printed:?}"
+    );
+    Ok(())
+}
+
+/// A request whose deadline (`X-Ctx-Deadline`) passed before the server started it does
+/// nothing, a write and a read alike: each is answered `504`, its request-log line is `WARNING`
+/// with the result `expired`, and standard error holds one `request dropped:` line for it and
+/// no `write failed:` line, since its caller had given up and the server is not at fault.
+#[test]
+fn a_request_whose_deadline_passed_is_dropped_and_logged_expired() -> Result<()> {
+    let tree = support::fixture_clone("server-deadline-passed")?;
+    let window = support::fetch_window(&tree)?;
+    let bare = support::remote_of(&tree)?;
+    let before = support::git(&bare, &["rev-parse", "main"])?;
+    let marker_before = ctx_local(&tree, &["--json", "marker", "show"])?.stdout;
+    let stderr_path = tree.parent().context("fixture root")?.join("server-stderr");
+    let mut server = Server::start_with_stderr(
+        &tree,
+        &["--pull-interval", "3600"],
+        std::fs::File::create(&stderr_path)?,
+    )?;
+    let address = server.tailnet_address()?;
+    // Unix millisecond 1: long past.
+    let passed = [
+        ("Tailscale-User-Login", "ada@example.com"),
+        ("X-Ctx-Deadline", "1"),
+    ];
+    let write = server.post(
+        address,
+        "/v1/records/put",
+        &json!({"path": "decisions/late.md", "content": support::cited_record(), "session": "late"}),
+        &passed,
+    )?;
+    let read = server.post(address, "/v1/command", &json!({"argv": ["rules"]}), &passed)?;
+    let context = server.get(address, "/v1/context?record=index.md", &passed)?;
+    let advance = server.post(
+        address,
+        "/v1/marker/advance",
+        &json!({"window": window, "session": "late"}),
+        &[
+            ("Tailscale-User-Login", "ada@example.com"),
+            ("X-Ctx-Deadline", "1"),
+            ("X-Ctx-Protocol", PROTOCOL),
+        ],
+    )?;
+    let printed = server.stop_and_read_stdout()?;
+    drop(server);
+    let after = support::git(&bare, &["rev-parse", "main"])?;
+    let marker_after = ctx_local(&tree, &["--json", "marker", "show"])?.stdout;
+    let stderr = std::fs::read_to_string(&stderr_path)?;
+    remove_fixture(&tree)?;
+
+    assert_eq!(
+        [write.status, read.status, context.status, advance.status],
+        [504, 504, 504, 504],
+        "{} {} {} {}",
+        write.body,
+        read.body,
+        context.body,
+        advance.body
+    );
+    assert_eq!(after, before, "a dropped write moved main");
+    assert_eq!(
+        marker_after, marker_before,
+        "a dropped advance moved the marker"
+    );
+    let logged: Vec<[Option<Value>; 3]> = request_lines(&printed)?
+        .iter()
+        .map(|line| ["severity", "command", "result"].map(|field| line.get(field).cloned()))
+        .collect();
+    let expired = |command: &str| ["WARNING", command, "expired"].map(|text| Some(json!(text)));
+    assert_eq!(
+        logged,
+        [
+            expired("record put"),
+            expired("rules"),
+            expired("context"),
+            expired("marker advance"),
+        ],
+        "{printed:?}"
+    );
+    let reason = "504 deadline passed before the server started this request";
+    let dropped: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("request dropped: "))
+        .collect();
+    assert_eq!(
+        dropped,
+        [
+            format!("request dropped: /v1/records/put {reason}"),
+            format!("request dropped: /v1/command {reason}"),
+            format!("request dropped: /v1/context {reason}"),
+            format!("request dropped: /v1/marker/advance {reason}"),
+        ],
+        "{stderr}"
+    );
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("write failed:")),
+        "{stderr}"
     );
     Ok(())
 }

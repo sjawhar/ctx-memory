@@ -68,8 +68,7 @@ Both bind this pass; write neither. Handle a read refused as too long by
    `data.sha256` as `expect_sha256`. Write the records of one item, a kept record and those it
    supersedes, in one call. A write that fails with `stale_record` changed nothing: read that
    record again with `ctx_record_show` and decide again from step 2, at most
-   three times; then report it as not written. Once every write is done, run `ctx sweep`; fix
-   a finding one of your writes caused with another write, and report any other.
+   three times; then report it as not written.
 7. Never remove a record, never mint one, and never move the marker or record a page. Change
    only what steps 4, 4a and 5 name.
 8. Report each record of your chunk as unchanged, closed, updated or superseded, with the

@@ -1,7 +1,8 @@
 /**
  * The ingest cycle's only way to read the graph and to write it: seven omp tools that run one
  * read subcommand of `ctx --json` each, and two that hand records to `ctx record put` on standard
- * input and remove one with `ctx record rm`, so the session needs no tool that writes a file.
+ * input and remove one with `ctx record rm`, with the puts that unlink it, so the session needs no
+ * tool that writes a file.
  * run-cycle.sh loads this module with --trusted-extension from /opt/ctx-memory, which is root's.
  * That flag makes omp load this module and discover no other extension; it does not stop omp
  * discovering custom tools or MCP servers, which the image closes by keeping every place they are
@@ -10,8 +11,7 @@
  * in one is read as an option or as shell.
  *
  * A read returns ctx's JSON answer whole, or refuses one longer than READ_LIMIT_BYTES and returns
- * none of it. omp's bash tool keeps at most 50 KB of an answer and cuts each line at its column
- * limit, and a guarded write built on a cut read would drop what the read lost. A refused answer
+ * none of it: a guarded write built on a cut read would drop what the read lost. A refused answer
  * is never paged: a page of one JSON envelope is not JSON, and two pages can come from two
  * versions of a record that another session wrote between them.
  *
@@ -19,8 +19,14 @@
  * checks against the tree with all of them in it and commits in one commit, so new records that
  * link each other can be written at all. Every write names the hash of the text it read, so a
  * record another session changed meanwhile is refused as stale and read again, and no session's
- * update is lost to another's.
+ * update is lost to another's. A record a page links is removed in one change with that page's
+ * put that takes the link out: removed alone it would leave a link with no record, which the
+ * server refuses.
  */
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 /**
@@ -120,7 +126,7 @@ async function ctx(
 	if (code !== 0) throw new Error(text || `ctx ${args.slice(0, 2).join(" ")} exited ${code}`);
 	const changes: unknown = readChanges ? JSON.parse(stdout)?.data?.changes : undefined;
 	if (readChanges && !Array.isArray(changes)) {
-		throw new Error("ctx record put returned no per-record change evidence");
+		throw new Error(`ctx ${args.slice(0, 2).join(" ")} returned no per-record change evidence`);
 	}
 	return {
 		content: [{ type: "text" as const, text: text || "ok" }],
@@ -128,8 +134,63 @@ async function ctx(
 	};
 }
 
+/** A record a write puts, whole, with the hash of the text it starts from. */
+type RecordFile = { path: string; content: string; expect_sha256: string };
+type RecordDelete = { path: string; expect_sha256: string };
+
+/**
+ * Runs `ctx record rm <path>`, or, with `expect_sha256`, one change that also removes `deletes`
+ * with `--rm <path> <hash>` and puts `records` with `--put <path> <file> <hash>`. Each record's text
+ * goes in a file of a directory only this process can read, removed once ctx has answered.
+ */
+async function removeRecord(
+	path: string,
+	expect: string | undefined,
+	deletes: RecordDelete[],
+	records: RecordFile[],
+	signal: AbortSignal | undefined,
+) {
+	if (expect === undefined) {
+		if (deletes.length > 0 || records.length > 0) {
+			throw new Error("ctx_record_rm needs expect_sha256 with deletes or records");
+		}
+		return ctx(["record", "rm", "--", path], undefined, signal);
+	}
+	const directory = await mkdtemp(join(tmpdir(), "ctx-record-rm-"));
+	try {
+		const removes: string[] = [];
+		for (const record of deletes) {
+			removes.push("--rm", record.path, record.expect_sha256);
+		}
+		const puts: string[] = [];
+		for (const [index, record] of records.entries()) {
+			const file = join(directory, `${index}.md`);
+			await writeFile(file, record.content, { mode: 0o600 });
+			puts.push("--put", record.path, file, record.expect_sha256);
+		}
+		return await ctx(
+			["record", "rm", "--expect-sha256", expect, ...removes, ...puts, "--", path],
+			undefined,
+			signal,
+			true,
+		);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+}
+
 export default function (pi: ExtensionAPI) {
 	const z = pi.zod;
+	const digest = z.string().regex(/^[0-9a-f]{64}$/);
+	const sha256 = z.string().regex(/^([0-9a-f]{64}|absent)$/);
+	const recordFile = z.object({
+		path: z.string().describe("Tree-relative path of the record, such as decisions/renewal.md"),
+		content: z.string().describe("The whole record: frontmatter and body"),
+		expect_sha256: sha256.describe(
+			"data.sha256 that ctx_record_show returned for the text this write starts from, " +
+				"or absent for a path that holds no record",
+		),
+	});
 	pi.registerTool({
 		name: "ctx_record_put",
 		label: "Record put",
@@ -141,22 +202,12 @@ export default function (pi: ExtensionAPI) {
 			"Each names the data.sha256 that ctx_record_show returned for the text it read, or `absent` " +
 			"for a new path. A refused write fails with its findings and changes nothing, for every record " +
 			"it holds; one that fails with stale_record changed since it was read: read it again and write " +
-			"it again. The JSON answer reports whether each record's content changed.",
+			"it again. A put the server does not answer in time is sent again by ctx itself, and a put whose " +
+			"records already hold its text is answered as written. The JSON answer reports whether each " +
+			"record's content changed.",
 		parameters: z.object({
 			records: z
-				.array(
-					z.object({
-						path: z.string().describe("Tree-relative path of the record, such as decisions/renewal.md"),
-						content: z.string().describe("The whole record: frontmatter and body"),
-						expect_sha256: z
-							.string()
-							.regex(/^([0-9a-f]{64}|absent)$/)
-							.describe(
-								"data.sha256 that ctx_record_show returned for the text this write starts from, " +
-									"or absent for a path that holds no record",
-							),
-					}),
-				)
+				.array(recordFile)
 				.min(1)
 				.describe(
 					"The records to write in one commit: one, or each new record with the parent or index page that links it",
@@ -180,13 +231,39 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "ctx_record_rm",
 		label: "Record rm",
-		description: "Remove one record from the graph through the ctx server: `ctx record rm <path>`.",
+		description:
+			"Remove one record from the graph through the ctx server: `ctx record rm <path>`. A record a " +
+			"page links goes in one change with that page's put that takes the link out: give the record's " +
+			"expect_sha256 and, in records, the page's whole text without the link and its data.sha256. " +
+			"Removed alone, it would leave a link with no record, which the server refuses. The change " +
+			"commits all of it or none. To remove records that link only each other, give the extra " +
+			"records in deletes, each with its path and data.sha256, and give expect_sha256 for the " +
+			"primary record too.",
 		parameters: z.object({
 			path: z.string().describe("Tree-relative path of the record"),
+			expect_sha256: digest
+				.optional()
+				.describe("data.sha256 that ctx_record_show returned; needed with deletes or records"),
+			deletes: z
+				.array(
+					z.object({
+						path: z.string().describe("Tree-relative path of another record to remove"),
+						expect_sha256: digest.describe("data.sha256 that ctx_record_show returned for this record"),
+					}),
+				)
+				.max(50)
+				.optional()
+				.describe("Other records to remove in the same change"),
+			records: z
+				.array(recordFile)
+				.max(50)
+				.optional()
+				.describe("The pages to write in the same change, each without its link to the record"),
 		}),
 		approval: "write",
 		loadMode: "essential",
-		execute: (_id, params, signal) => ctx(["record", "rm", "--", params.path], undefined, signal),
+		execute: (_id, params, signal) =>
+			removeRecord(params.path, params.expect_sha256, params.deletes ?? [], params.records ?? [], signal),
 	});
 	const whole =
 		` It returns ctx's JSON answer whole. An answer over ${READ_LIMIT_BYTES} bytes is refused: the tool returns ` +

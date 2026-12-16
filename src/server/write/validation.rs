@@ -13,7 +13,7 @@ use crate::resolve;
 use crate::sweep;
 use crate::tree::{wikilinks, Doc, Resolution, Tree};
 
-use super::{Change, Edit};
+use super::{Change, Edit, Named};
 
 /// The absolute path a write touches, refused when any part of it is a symbolic link.
 ///
@@ -41,25 +41,108 @@ pub(super) fn inside_the_tree(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(absolute)
 }
 
-pub(super) struct Checked {
-    pub findings: Vec<Finding>,
-    pub orphans: Vec<String>,
+/// One structural finding as the write check compares the tree a write leaves with the tree it
+/// starts from. No key holds a candidate list or a line number, so an ambiguous link that gains
+/// a candidate, or an unsourced negative that moves to another line, is the finding it was.
+/// `ctx sweep`'s STALE and UNDATED lists are no structural findings, and its schema,
+/// frontmatter and rules findings are checked otherwise ([`check`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::server) enum Key {
+    Gap { from: String, target: String },
+    Ambiguous { from: String, target: String },
+    Untiered(String),
+    Unquoted(String),
+    Negative { path: String, snippet: String },
+    Orphan(String),
 }
 
+impl From<&sweep::Gap> for Key {
+    fn from(gap: &sweep::Gap) -> Self {
+        Self::Gap {
+            from: gap.from.clone(),
+            target: gap.target.clone(),
+        }
+    }
+}
+
+impl From<&sweep::Ambiguous> for Key {
+    fn from(entry: &sweep::Ambiguous) -> Self {
+        Self::Ambiguous {
+            from: entry.from.clone(),
+            target: entry.target.clone(),
+        }
+    }
+}
+
+impl From<&sweep::Negative> for Key {
+    fn from(negative: &sweep::Negative) -> Self {
+        Self::Negative {
+            path: negative.path.clone(),
+            snippet: negative.snippet.clone(),
+        }
+    }
+}
+
+/// The structural findings of one tree, by [`Key`].
+pub(in crate::server) type Structure = HashSet<Key>;
+
+/// The structural findings `sweep` holds, by [`Key`].
+pub(super) fn structure(sweep: &sweep::Findings) -> Structure {
+    sweep
+        .gaps
+        .iter()
+        .map(Key::from)
+        .chain(sweep.ambiguous.iter().map(Key::from))
+        .chain(sweep.untiered.iter().cloned().map(Key::Untiered))
+        .chain(sweep.unquoted.iter().cloned().map(Key::Unquoted))
+        .chain(sweep.negatives.iter().map(Key::from))
+        .chain(sweep.orphans.iter().cloned().map(Key::Orphan))
+        .collect()
+}
+
+pub(super) struct Checked {
+    pub findings: Vec<Finding>,
+    /// The structural findings of the tree with the write in it: the base of the next write
+    /// once this one is committed.
+    pub structure: Structure,
+}
+
+/// What the tree a write starts from holds: its structural findings, or nothing known, when it
+/// could not load.
 #[derive(Clone, Copy)]
-pub(super) enum OrphanBase<'a> {
-    Known(&'a HashSet<String>),
+pub(super) enum Base<'a> {
+    Known(&'a Structure),
     Unreadable,
 }
 
-/// Every reason the files a write changes would fail `ctx sweep` or `ctx cite verify`.
+impl Base<'_> {
+    /// Whether a finding `key`, about `path`, is the write's own: one the base does not hold.
+    /// When the base could not load nothing tells a new finding from an old one, so the check
+    /// falls back to the absolute one: every finding about a record this write writes is its
+    /// own, and an orphan is when this write adds it, so that a write can repair an unreadable
+    /// record.
+    fn lacks(self, key: &Key, path: &str, edits: &[Edit<'_>], added: &[String]) -> bool {
+        match self {
+            Self::Known(base) => !base.contains(key),
+            Self::Unreadable if matches!(key, Key::Orphan(_)) => {
+                added.iter().any(|added| added == path)
+            }
+            Self::Unreadable => edits.iter().any(|edit| edit.path == path),
+        }
+    }
+}
+
+/// Every reason the change a write makes would fail `ctx sweep` or `ctx cite verify`.
 ///
-/// A put may add no orphan: a record that `ctx sweep` reports under ORPHANS in the tree with
-/// the write in it, and did not report in the tree the write starts from. Both sets come from
-/// the sweep's orphan rule over trees loaded from disk. If the before tree cannot load, only
-/// newly added paths are checked for orphans so an unreadable record can be repaired. A record
-/// and its linking page can go in one batch. A delete is not checked: it adds no record, and
-/// checking it would prevent removing either of two records that link each other.
+/// The change is checked as a whole, a put, a delete or both together: it is refused when the
+/// rules page has a finding, when a record it writes breaks its type's schema or has
+/// frontmatter that does not parse, when the tree with it in holds a structural finding the
+/// tree it starts from (`base`) did not, wherever in the tree that finding is, or when a quote
+/// of a record it writes does not hold. So a delete that leaves a gap in another page, or takes
+/// out a record's last link, is refused; the record and the page's put that unlinks it go in
+/// one change. If the base could not load, every structural finding about a written record
+/// refuses the write, and an orphan only when it is a newly added path (`added`), so an
+/// unreadable record can be repaired.
 ///
 /// The per-path checks match findings by the written paths, so a path the tree does not load
 /// as a record would pass them by finding nothing. A put is therefore refused unless each
@@ -71,7 +154,7 @@ pub(super) enum OrphanBase<'a> {
 pub(super) fn check(
     context: &Context,
     edits: &[Edit<'_>],
-    orphaned_before: Option<OrphanBase<'_>>,
+    base: Base<'_>,
     added: &[String],
 ) -> Result<Checked> {
     let loaded = |path: &str| {
@@ -89,23 +172,21 @@ pub(super) fn check(
     if !unloadable.is_empty() {
         return Ok(Checked {
             findings: unloadable,
-            orphans: Vec::new(),
+            structure: Structure::new(),
         });
     }
     let sweep = sweep::run(&context.tree)?;
     let mut findings = rules_findings(&sweep);
     for edit in edits {
-        findings.extend(structural_findings(&sweep, &edit.path));
+        findings.extend(own_findings(&sweep, &edit.path));
     }
-    if let Some(before) = orphaned_before {
-        findings.extend(orphan_findings(
-            &context.tree,
-            &sweep.orphans,
-            before,
-            edits,
-            added,
-        ));
-    }
+    findings.extend(new_structural_findings(
+        &context.tree,
+        &sweep,
+        base,
+        edits,
+        added,
+    ));
     let written: Vec<&Doc> = context
         .tree
         .docs
@@ -142,23 +223,126 @@ pub(super) fn check(
     }
     Ok(Checked {
         findings,
-        orphans: sweep.orphans,
+        structure: structure(&sweep),
     })
 }
 
-fn orphan_findings(
+/// The structural findings of the tree a write leaves (`sweep`) that `base` does not hold, in
+/// `ctx sweep`'s order, each named by the record it is about.
+fn new_structural_findings(
     tree: &Tree,
-    after: &[String],
-    before: OrphanBase<'_>,
+    sweep: &sweep::Findings,
+    base: Base<'_>,
     edits: &[Edit<'_>],
     added: &[String],
 ) -> Vec<Finding> {
-    after
+    let puts = |path: &str| {
+        edits
+            .iter()
+            .any(|edit| edit.path == path && edit.content.is_some())
+    };
+    let about = |kind: &str, path: &str, detail: String| Finding {
+        kind: kind.to_owned(),
+        path: path.to_owned(),
+        detail,
+    };
+    let mut findings = Vec::new();
+    for gap in &sweep.gaps {
+        if !base.lacks(&Key::from(gap), &gap.from, edits, added) {
+            continue;
+        }
+        let detail = if puts(&gap.from) {
+            format!(
+                "the link {} has no file: write that record in the same call, or link a record \
+                 that exists",
+                gap.target
+            )
+        } else {
+            format!(
+                "the link {target} has no file once this write is in: this write removes the \
+                 record it names. Remove that record in one change with a put of {from} that \
+                 takes the link out (`ctx record rm <path> --expect-sha256 <sha256> --put {from} \
+                 <file> <sha256>`, or `ctx_record_rm` with `records`), or keep the record",
+                target = gap.target,
+                from = gap.from
+            )
+        };
+        findings.push(about("gap", &gap.from, detail));
+    }
+    for entry in &sweep.ambiguous {
+        if !base.lacks(&Key::from(entry), &entry.from, edits, added) {
+            continue;
+        }
+        let matches = format!(
+            "the link {} matches {}",
+            entry.target,
+            entry.candidates.join(", ")
+        );
+        let detail = if puts(&entry.from) {
+            matches
+        } else {
+            format!(
+                "{matches} once this write is in: a record this write adds shares its name. \
+                 Give that record another file name, or put {} in the same call with the link \
+                 by its full path",
+                entry.from
+            )
+        };
+        findings.push(about("ambiguous", &entry.from, detail));
+    }
+    for (kind, detail, items, key) in [
+        (
+            "untiered",
+            "the record declares no authority tier",
+            &sweep.untiered,
+            Key::Untiered as fn(String) -> Key,
+        ),
+        (
+            "unquoted",
+            "the record carries no verbatim quote",
+            &sweep.unquoted,
+            Key::Unquoted,
+        ),
+    ] {
+        for path in items {
+            if base.lacks(&key(path.clone()), path, edits, added) {
+                findings.push(about(kind, path, detail.to_owned()));
+            }
+        }
+    }
+    // A negative-claim finding names its own record and line; it is keyed by its record and its
+    // words, so a negative the base holds stays the base's when an edit moves it.
+    for negative in &sweep.negatives {
+        if base.lacks(&Key::from(negative), &negative.path, edits, added) {
+            findings.push(about(
+                "negative",
+                &negative.path,
+                format!(
+                    "line {}: the record states an absence without naming the source checked",
+                    negative.line
+                ),
+            ));
+        }
+    }
+    let orphaned: Vec<&String> = sweep
+        .orphans
         .iter()
-        .filter(|path| match before {
-            OrphanBase::Known(before) => !before.contains(*path),
-            OrphanBase::Unreadable => added.contains(*path),
-        })
+        .filter(|path| base.lacks(&Key::Orphan((*path).clone()), path, edits, added))
+        .collect();
+    findings.extend(orphan_findings(tree, &orphaned, edits, added));
+    findings
+}
+
+/// One finding for each record of `orphaned`, which the write leaves with no page linking it.
+fn orphan_findings(
+    tree: &Tree,
+    orphaned: &[&String],
+    edits: &[Edit<'_>],
+    added: &[String],
+) -> Vec<Finding> {
+    orphaned
+        .iter()
+        .copied()
         .map(|path| {
             let unreachable = tree.docs.iter().enumerate().find(|(_, doc)| doc.rel == Path::new(path)).and_then(|(position, doc)| {
                 let ordinary = format!("[[{path}]]");
@@ -307,34 +491,17 @@ pub(super) fn in_the_way(root: &Path, path: &str, batch: &[String]) -> Option<Fi
     None
 }
 
-/// What `ctx sweep` found about this one path.
-fn structural_findings(sweep: &sweep::Findings, path: &str) -> Vec<Finding> {
+/// What `ctx sweep` found wrong with this one written record itself: a schema violation or
+/// frontmatter that does not parse. Those refuse the record whether or not the tree held them
+/// before, since the write states the record whole; every other structural finding is checked
+/// against the base ([`new_structural_findings`]).
+fn own_findings(sweep: &sweep::Findings, path: &str) -> Vec<Finding> {
     let about = |kind: &str, detail: String| Finding {
         kind: kind.to_owned(),
         path: path.to_owned(),
         detail,
     };
     let mut findings = Vec::new();
-    for gap in sweep.gaps.iter().filter(|gap| gap.from == path) {
-        findings.push(about(
-            "gap",
-            format!(
-                "the link {} has no file: write that record in the same call, or link a record \
-                 that exists",
-                gap.target
-            ),
-        ));
-    }
-    for ambiguous in sweep.ambiguous.iter().filter(|entry| entry.from == path) {
-        findings.push(about(
-            "ambiguous",
-            format!(
-                "the link {} matches {}",
-                ambiguous.target,
-                ambiguous.candidates.join(", ")
-            ),
-        ));
-    }
     for violation in sweep
         .schema_violations
         .iter()
@@ -354,37 +521,6 @@ fn structural_findings(sweep: &sweep::Findings, path: &str) -> Vec<Finding> {
         .filter(|invalid| invalid.path == path)
     {
         findings.push(about(sweep::FRONTMATTER_INVALID, invalid.error.clone()));
-    }
-    for (kind, detail, items) in [
-        (
-            "untiered",
-            "the record declares no authority tier",
-            &sweep.untiered,
-        ),
-        (
-            "unquoted",
-            "the record carries no verbatim quote",
-            &sweep.unquoted,
-        ),
-    ] {
-        if items.iter().any(|item| item == path) {
-            findings.push(about(kind, detail.to_owned()));
-        }
-    }
-    // A negative-claim finding names its own record and line, so it is matched by path like
-    // the other per-record findings rather than by the text the sweep prints.
-    for negative in sweep
-        .negatives
-        .iter()
-        .filter(|negative| negative.path == path)
-    {
-        findings.push(about(
-            "negative",
-            format!(
-                "line {}: the record states an absence without naming the source checked",
-                negative.line
-            ),
-        ));
     }
     findings
 }
@@ -460,7 +596,7 @@ pub(super) fn ingest_notes_path(context: &Context) -> Option<String> {
 /// every credential taken out of it. A finding about the session names the write's first path.
 pub(super) fn credential_findings(change: &Change, session: &str) -> Result<Vec<Finding>> {
     let mut carried = Vec::new();
-    for (index, (path, content, _)) in change.files().into_iter().enumerate() {
+    for (index, Named { path, content, .. }) in change.files().into_iter().enumerate() {
         let shown = redacted(path)?;
         carried.push((shown.clone(), "the record path", path));
         if index == 0 {

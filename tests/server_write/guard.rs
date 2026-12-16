@@ -730,26 +730,32 @@ fn a_guarded_put_lands_beside_a_merge_of_another_record() -> Result<()> {
 }
 
 /// A writer names the hash of a record another writer has removed since: the record is gone,
-/// so the put is stale, `main` does not move, and no file is made at the path.
+/// so the put is stale, `main` does not move, and no file is made at the path. The record is one
+/// nothing links, merged before the server started, so its removal adds no finding.
 #[test]
 fn a_put_naming_the_hash_of_a_removed_record_is_stale() -> Result<()> {
+    const REMOVED: &str = "decisions/removed-later.md";
     let tree = fixture_clone("guard-removed")?;
     fetch_window(&tree)?;
     let bare = remote_of(&tree)?;
     let read = good_record();
+    std::fs::create_dir_all(tree.join("decisions"))?;
+    std::fs::write(tree.join(REMOVED), &read)?;
+    git(&tree, &["add", REMOVED])?;
+    commit(&tree, "a record nothing links")?;
+    git(&tree, &["push", "--quiet", "origin", "main"])?;
     let server = Server::start(&tree, &[])?;
-    let created = server.post_as("ada@example.com", PUT, &guarded(PATH, &read, "absent"))?;
     let removed = server.post_as(
         "grace@example.com",
         "/v1/records/delete",
-        &json!({ "path": PATH, "session": "session-guard" }),
+        &json!({ "path": REMOVED, "session": "session-guard" }),
     )?;
     let before = git(&bare, &["rev-parse", "main"])?;
     let answer = server.post_as(
         "ada@example.com",
         PUT,
         &guarded(
-            PATH,
+            REMOVED,
             &titled("Written over a removed record"),
             &sha256(&read),
         ),
@@ -757,16 +763,15 @@ fn a_put_naming_the_hash_of_a_removed_record_is_stale() -> Result<()> {
     drop(server);
     let after = git(&bare, &["rev-parse", "main"])?;
     let listing = git(&bare, &["ls-tree", "-r", "--name-only", "main"])?;
-    let on_disk = tree.join(PATH).exists();
+    let on_disk = tree.join(REMOVED).exists();
     remove_fixture(&tree)?;
 
-    assert_eq!(created.status, 200, "unexpected body: {}", created.body);
     assert_eq!(removed.status, 200, "unexpected body: {}", removed.body);
     assert_eq!(answer.status, 409, "unexpected body: {}", answer.body);
     assert_eq!(answer.field("code")?, &json!("stale_record"));
-    assert_eq!(answer.field("paths")?, &json!([PATH]));
+    assert_eq!(answer.field("paths")?, &json!([REMOVED]));
     assert_eq!(after, before, "a stale write moved main");
-    assert!(!listing.lines().any(|name| name == PATH), "{listing}");
+    assert!(!listing.lines().any(|name| name == REMOVED), "{listing}");
     assert!(!on_disk, "the stale write left a file in the clone");
     Ok(())
 }

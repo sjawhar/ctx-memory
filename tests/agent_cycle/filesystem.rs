@@ -2310,7 +2310,7 @@ fn the_whole_runner_works_a_large_window_a_page_a_cycle() -> Result<()> {
         String::from_utf8_lossy(&after_the_last.stderr)
     );
     ensure!(
-        prompt.contains("window-result") && prompt.contains("Never run ctx marker advance"),
+        prompt.contains("window-result") && prompt.contains("You never move the marker"),
         "the prompt does not tell the session to report its dispositions and leave the marker: \
          {prompt}"
     );

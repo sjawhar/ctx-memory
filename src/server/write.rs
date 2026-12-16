@@ -20,13 +20,14 @@ use serde::de::DeserializeOwned;
 use super::command;
 use super::identity::Caller;
 use super::request_log::Note;
-use super::{Listener, Shared};
+use super::{dropped, Deadline, Listener, Shared};
 use crate::context::Context;
 use crate::marker;
 use crate::protocol::{
-    Committed, DeleteRequest, Finding, MarkerRequest, MarkerResponse, PageRequest, PageResponse,
-    PutBatchRequest, PutRequest, RecordFile, Refused, DELETE_ROUTE, MARKER_ROUTE, PAGED_SINCE,
-    PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, VERSION_HEADER,
+    ChangeRequest, Committed, DeleteFile, DeleteRequest, Finding, MarkerRequest, MarkerResponse,
+    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, CHANGE_ROUTE,
+    DELETE_ROUTE, MARKER_ROUTE, PAGED_SINCE, PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
+    VERSION_HEADER,
 };
 use crate::redact::credentials_in;
 
@@ -39,7 +40,8 @@ use self::transaction::{apply, ApplyError};
 mod noop;
 mod response;
 mod transaction;
-mod validation;
+// The server's findings cache names the structure a write is checked against.
+pub(super) mod validation;
 
 /// What one write did.
 enum Applied {
@@ -50,6 +52,8 @@ enum Applied {
     Stale(Vec<String>),
     /// This copy may not write: another copy holds the write lease.
     Unheld(Unheld),
+    /// The request's deadline passed while it waited for the tree, so it did nothing.
+    Expired,
 }
 
 /// What one marker move did: the marker moved or a page was recorded, and this is the answer.
@@ -57,6 +61,8 @@ enum Moved {
     Done(Response),
     /// This copy may not write: another copy holds the write lease.
     Unheld(Unheld),
+    /// The request's deadline passed while it waited for the tree, so it did nothing.
+    Expired,
 }
 
 /// Why a write found it may not take the write lease, before it changed anything.
@@ -93,24 +99,50 @@ enum Change {
     Delete {
         path: String,
     },
+    /// Delete records and write records, in one commit, checked against the tree they leave:
+    /// a record a page links goes together with the page's put that takes the link out.
+    Together {
+        deletes: Vec<DeleteFile>,
+        puts: Vec<RecordFile>,
+    },
+}
+
+/// One file a change names, as its caller wrote it.
+struct Named<'change> {
+    /// The path as the caller wrote it, not yet made a record path.
+    path: &'change str,
+    /// The whole text a put writes there, or `None` for a delete.
+    content: Option<&'change str>,
+    /// The hash its writer expects the file to hold, or `None` when the write guards nothing.
+    expect: Option<&'change str>,
 }
 
 impl Change {
-    /// Each file the change names, as the caller wrote its path, with the whole text a put
-    /// writes there, or `None` for a delete, and the hash its writer expects it to hold.
-    fn files(&self) -> Vec<(&str, Option<&str>, Option<&str>)> {
+    /// Each file the change names, in the order the caller named them.
+    fn files(&self) -> Vec<Named<'_>> {
+        fn put(record: &RecordFile) -> Named<'_> {
+            Named {
+                path: &record.path,
+                content: Some(&record.content),
+                expect: record.expect_sha256.as_deref(),
+            }
+        }
         match self {
-            Self::Put(records) => records
+            Self::Put(records) => records.iter().map(put).collect(),
+            Self::Delete { path } => vec![Named {
+                path,
+                content: None,
+                expect: None,
+            }],
+            Self::Together { deletes, puts } => deletes
                 .iter()
-                .map(|record| {
-                    (
-                        record.path.as_str(),
-                        Some(record.content.as_str()),
-                        record.expect_sha256.as_deref(),
-                    )
+                .map(|delete| Named {
+                    path: &delete.path,
+                    content: None,
+                    expect: Some(&delete.expect_sha256),
                 })
+                .chain(puts.iter().map(put))
                 .collect(),
-            Self::Delete { path } => vec![(path.as_str(), None, None)],
         }
     }
 
@@ -118,6 +150,7 @@ impl Change {
         match self {
             Self::Put(_) => "put",
             Self::Delete { .. } => "delete",
+            Self::Together { .. } => "change",
         }
     }
 }
@@ -141,7 +174,7 @@ pub async fn put(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (caller, request) =
+    let (caller, request, deadline) =
         match admit::<PutRequest>(&listener, PUT_ROUTE, &headers, &body, &note).await {
             Ok(admitted) => admitted,
             Err(refused) => return *refused,
@@ -152,7 +185,16 @@ pub async fn put(
         content: request.content,
         expect_sha256: request.expect_sha256,
     }]);
-    write(listener, caller, PUT_ROUTE, change, request.session, &note).await
+    write(
+        listener,
+        caller,
+        PUT_ROUTE,
+        change,
+        request.session,
+        deadline,
+        &note,
+    )
+    .await
 }
 
 /// Answers `POST /v1/records/put-batch`: several records in one commit, or none of them.
@@ -162,7 +204,7 @@ pub async fn put_batch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (caller, request) =
+    let (caller, request, deadline) =
         match admit::<PutBatchRequest>(&listener, PUT_BATCH_ROUTE, &headers, &body, &note).await {
             Ok(admitted) => admitted,
             Err(refused) => return *refused,
@@ -175,6 +217,7 @@ pub async fn put_batch(
         PUT_BATCH_ROUTE,
         change,
         request.session,
+        deadline,
         &note,
     )
     .await
@@ -187,7 +230,7 @@ pub async fn delete(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (caller, request) =
+    let (caller, request, deadline) =
         match admit::<DeleteRequest>(&listener, DELETE_ROUTE, &headers, &body, &note).await {
             Ok(admitted) => admitted,
             Err(refused) => return *refused,
@@ -200,6 +243,43 @@ pub async fn delete(
         DELETE_ROUTE,
         change,
         request.session,
+        deadline,
+        &note,
+    )
+    .await
+}
+
+/// Answers `POST /v1/records/change`: records deleted and records put in one commit, or none of
+/// them. Each delete names the hash of the record its writer read.
+pub async fn change(
+    State(listener): State<Listener>,
+    Extension(note): Extension<Note>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (caller, request, deadline) =
+        match admit::<ChangeRequest>(&listener, CHANGE_ROUTE, &headers, &body, &note).await {
+            Ok(admitted) => admitted,
+            Err(refused) => return *refused,
+        };
+    note.paths(
+        request
+            .deletes
+            .iter()
+            .map(|delete| delete.path.as_str())
+            .chain(request.puts.iter().map(|record| record.path.as_str())),
+    );
+    let change = Change::Together {
+        deletes: request.deletes,
+        puts: request.puts,
+    };
+    write(
+        listener,
+        caller,
+        CHANGE_ROUTE,
+        change,
+        request.session,
+        deadline,
         &note,
     )
     .await
@@ -224,13 +304,14 @@ pub async fn marker_advance(
 ) -> Response {
     match admit_speaking::<MarkerRequest>(&listener, MARKER_ROUTE, &headers, &body, &note, 0).await
     {
-        Ok((caller, client, MarkerRequest { session, window })) => {
+        Ok((caller, client, MarkerRequest { session, window }, deadline)) => {
             let shared = Arc::clone(&listener.shared);
             move_marker(
                 &listener.shared,
                 caller,
                 MARKER_ROUTE,
                 session,
+                deadline,
                 move |context, by| match marker::advance(context, &window, by) {
                     Ok(marker) => {
                         Ok((StatusCode::OK, Json(MarkerResponse { marker })).into_response())
@@ -279,12 +360,14 @@ pub async fn marker_page(
                 session,
                 window,
             },
+            deadline,
         )) => {
             move_marker(
                 &listener.shared,
                 caller,
                 PAGE_ROUTE,
                 session,
+                deadline,
                 move |context, by| {
                     let page = marker::page(context, &window, &ends_at, by)?;
                     Ok((StatusCode::OK, Json(PageResponse { page })).into_response())
@@ -296,23 +379,25 @@ pub async fn marker_page(
     }
 }
 
-/// How each write route starts: the caller is identified and the body read, or the request is
-/// answered here. The caller goes in `note` for the request log.
+/// How each write route starts: the caller is identified, the deadline it names read and the
+/// body read, or the request is answered here. The caller goes in `note` for the request log.
 async fn admit<Body: DeserializeOwned>(
     listener: &Listener,
     route: &str,
     headers: &HeaderMap,
     body: &[u8],
     note: &Note,
-) -> Result<(Caller, Body), Box<Response>> {
+) -> Result<(Caller, Body, Option<Deadline>), Box<Response>> {
     let caller = identify(listener, route, headers, note).await?;
-    Ok((caller, read_body(&listener.shared, route, body)?))
+    let shared = &listener.shared;
+    let deadline = deadline_of(shared, route, headers)?;
+    Ok((caller, read_body(shared, route, body)?, deadline))
 }
 
 /// [`admit`] for a marker route, whose meaning depends on the protocol version the client
 /// speaks: once the caller is identified, the version it names is read ([`client_protocol`]),
 /// and a client older than `since` is answered `409` before its body is read, since that body
-/// may mean something else to it. Answers the caller, its version and the body.
+/// may mean something else to it. Answers the caller, its version, the body and the deadline.
 async fn admit_speaking<Body: DeserializeOwned>(
     listener: &Listener,
     route: &str,
@@ -320,7 +405,7 @@ async fn admit_speaking<Body: DeserializeOwned>(
     body: &[u8],
     note: &Note,
     since: u32,
-) -> Result<(Caller, u32, Body), Box<Response>> {
+) -> Result<(Caller, u32, Body, Option<Deadline>), Box<Response>> {
     let caller = identify(listener, route, headers, note).await?;
     let shared = &listener.shared;
     let client =
@@ -328,7 +413,18 @@ async fn admit_speaking<Body: DeserializeOwned>(
     if client < since {
         return Err(Box::new(too_old(shared, route, client, route, since)));
     }
-    Ok((caller, client, read_body(shared, route, body)?))
+    let deadline = deadline_of(shared, route, headers)?;
+    Ok((caller, client, read_body(shared, route, body)?, deadline))
+}
+
+/// The deadline a request names ([`Deadline::of`]), or its `400` when it names one that is not
+/// unix milliseconds.
+fn deadline_of(
+    shared: &Shared,
+    route: &str,
+    headers: &HeaderMap,
+) -> Result<Option<Deadline>, Box<Response>> {
+    Deadline::of(headers).map_err(|why| Box::new(bad_request(shared, route, &why)))
 }
 
 /// The caller of one write, or its `401`. The caller goes in `note` for the request log.
@@ -387,12 +483,14 @@ fn client_protocol(headers: &HeaderMap) -> std::result::Result<u32, String> {
 }
 
 /// Moves the marker, or records a page of the window after it, for a caller already
-/// identified: `change` does it on the tree, under the write lease, as `by`.
+/// identified: `change` does it on the tree, under the write lease, as `by`. A request whose
+/// `deadline` passes while it waits for the index or the tree does nothing ([`dropped`]).
 async fn move_marker(
     shared: &Arc<Shared>,
     caller: Caller,
     route: &'static str,
     session: Option<String>,
+    deadline: Option<Deadline>,
     change: impl FnOnce(&Context, &str) -> Result<Response> + Send + 'static,
 ) -> Response {
     // A local move names the session that made it; through the server the marker and the page
@@ -422,12 +520,15 @@ async fn move_marker(
     // A write checks its records, which reads the index this copy builds as it comes up, so
     // it waits for that build here rather than under the tree ([`Shared::index_ready`]).
     shared.index_ready().await;
+    if deadline.is_some_and(Deadline::passed) {
+        return dropped(shared, route);
+    }
     // The answer, and the `write failed:` line of a marker that did not move, are made in the
     // blocking task: hyper drops a request whose caller hung up, not the task, and the line
     // must still come.
     let moving = Arc::clone(shared);
     let answered = tokio::task::spawn_blocking(move || {
-        let moved = held_change(&moving, &by, change);
+        let moved = held_change(&moving, &by, deadline, change);
         answer_move(&moving, route, moved)
     })
     .await;
@@ -436,13 +537,18 @@ async fn move_marker(
     })
 }
 
-/// Runs `change` as `by` under the write lease, once the tree is this request's.
+/// Runs `change` as `by` under the write lease, once the tree is this request's and unless its
+/// `deadline` passed while it waited for the tree.
 fn held_change(
     shared: &Shared,
     by: &str,
+    deadline: Option<Deadline>,
     change: impl FnOnce(&Context, &str) -> Result<Response>,
 ) -> Result<Moved> {
     let context = shared.tree()?;
+    if deadline.is_some_and(Deadline::passed) {
+        return Ok(Moved::Expired);
+    }
     if let Err(error) = shared.hold_lease() {
         return Ok(Moved::Unheld(Unheld::of(shared, &error)));
     }
@@ -454,6 +560,7 @@ fn answer_move(shared: &Shared, route: &str, moved: Result<Moved>) -> Response {
     match moved {
         Ok(Moved::Done(response)) => response,
         Ok(Moved::Unheld(refusal)) => refuse(shared, route, &refusal),
+        Ok(Moved::Expired) => dropped(shared, route),
         Err(error) if error.downcast_ref::<marker::Refused>().is_some() => {
             bad_request(shared, route, &format!("{error:#}"))
         }
@@ -480,13 +587,15 @@ fn session_label(session: Option<&str>) -> Option<String> {
 ///
 /// The answer, its `write failed:` line and the refusal codes `note` carries to the request log
 /// are made in the blocking task: hyper drops a request whose caller hung up, not the task, and
-/// a write that fails after its caller left must still say so where an alert reads it.
+/// a write that fails after its caller left must still say so where an alert reads it. A write
+/// whose deadline passes while it waits for the index or the tree does nothing ([`dropped`]).
 async fn write(
     listener: Listener,
     caller: Caller,
     route: &'static str,
     change: Change,
     session: Option<String>,
+    deadline: Option<Deadline>,
     note: &Note,
 ) -> Response {
     // When the request reached the server, before its caller was identified and before its
@@ -495,11 +604,14 @@ async fn write(
     let started = note.arrived().unwrap_or_else(std::time::Instant::now);
     let shared = &listener.shared;
     shared.index_ready().await;
+    if deadline.is_some_and(Deadline::passed) {
+        return dropped(shared, route);
+    }
     let writing = Arc::clone(shared);
     let session = session_label(session.as_deref()).unwrap_or_else(|| "unknown".to_owned());
     let note = note.clone();
     let answered = tokio::task::spawn_blocking(move || {
-        let applied = apply(&writing, &caller, &change, &session, started);
+        let applied = apply(&writing, &caller, &change, &session, started, deadline);
         answer_write(&writing, route, applied, &note)
     })
     .await;
@@ -540,6 +652,7 @@ fn answer_write(
         Ok(Applied::Conflict(why)) => not_written(shared, route, StatusCode::CONFLICT, &why),
         Ok(Applied::Stale(paths)) => stale(shared, route, paths),
         Ok(Applied::Unheld(refusal)) => refuse(shared, route, &refusal),
+        Ok(Applied::Expired) => dropped(shared, route),
         Err(ApplyError::Caller(error)) => bad_request(shared, route, &format!("{error:#}")),
         Err(ApplyError::Server(error)) => failed(shared, route, &format!("{error:#}")),
         Err(ApplyError::Unheld(error)) => unheld(shared, route, &format!("{error:#}")),

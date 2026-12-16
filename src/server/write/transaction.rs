@@ -13,14 +13,14 @@ use crate::git::{Access, Author, Push, Repo};
 use crate::protocol::{names_a_record_state, sha256_hex, Committed, Finding, RecordChange, ABSENT};
 use crate::redact::one_line;
 use crate::sweep;
-use crate::tree::{record_path, Tree};
+use crate::tree::record_path;
 
-use super::super::{identity::Caller, unpoisoned, OrphanCache};
+use super::super::{identity::Caller, unpoisoned, Deadline, FindingsCache};
 use super::validation::{
     check, credential_findings, in_the_way, ingest_notes_path, inside_the_tree, instruction_file,
-    is_rules_page, too_long, unloaded, OrphanBase,
+    is_rules_page, structure, too_long, unloaded, Base, Structure,
 };
-use super::{Applied, Change, Edit, Shared, Unheld};
+use super::{Applied, Change, Edit, Named, Shared, Unheld};
 
 /// Why one write did not happen.
 ///
@@ -95,13 +95,16 @@ impl From<anyhow::Error> for ApplyError {
 /// has moved, every later write and every follow pass fails on a clone that cannot
 /// fast-forward. So the body of the write runs inside [`attempt`], and anything it leaves
 /// behind is thrown away here before the caller is answered. `started` is when the request
-/// reached the server, which bounds the write's retries ([`RETRY_DEADLINE`]).
+/// reached the server, which bounds the write's retries ([`RETRY_DEADLINE`]). A write whose
+/// `deadline` passed while it waited for the tree is [`Applied::Expired`]: its caller has given
+/// up on it, so it does nothing.
 pub(super) fn apply(
     shared: &Shared,
     caller: &Caller,
     change: &Change,
     session: &str,
     started: Instant,
+    deadline: Option<Deadline>,
 ) -> Result<Applied, ApplyError> {
     // A write that carries a credential is refused before anything is written, so the
     // credential never reaches the clone's disk, let alone the graph repository. It is refused
@@ -115,6 +118,9 @@ pub(super) fn apply(
         return Ok(Applied::Refused(refused));
     }
     let mut tree = shared.tree()?;
+    if deadline.is_some_and(Deadline::passed) {
+        return Ok(Applied::Expired);
+    }
     protect_ingest_notes(&tree, &edits)?;
     // The lease is checked once the tree is this write's, and before the clone is touched: a
     // check made before the wait for the tree could be stale by the time the write starts, and
@@ -229,7 +235,8 @@ fn warn_ingest_notes(context: &Context) -> bool {
 
 /// The files `change` writes, each path made a record path, and the findings that refuse a
 /// path no file can have. A path this server never writes, a batch that names one path twice,
-/// a batch that names none and an expected hash that is no hash are the caller's error.
+/// a batch that names none, an expected hash that is no hash and a delete that expects
+/// [`ABSENT`] are the caller's error.
 fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
     let named = change.files();
     if named.is_empty() {
@@ -239,7 +246,12 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
     }
     let mut edits: Vec<Edit<'_>> = Vec::with_capacity(named.len());
     let mut refused = Vec::new();
-    for (named, content, expect) in named {
+    for Named {
+        path: named,
+        content,
+        expect,
+    } in named
+    {
         let path = record_path(named).map_err(ApplyError::Caller)?;
         // The rules page binds every cycle, so a write that rewrote it would steer every later
         // one. It changes only through a reviewed pull request on GitHub, which the follow loop
@@ -281,6 +293,15 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
                  `{ABSENT}` when there was none"
             )));
         }
+        // A delete removes a record, so the text its writer read is never `absent`: a change
+        // that names it would delete nothing, or be answered as written for a file that was
+        // never there.
+        if content.is_none() && expect == Some(ABSENT) {
+            return Err(ApplyError::Caller(anyhow!(
+                "the expect_sha256 of {path} is `{ABSENT}`, but a delete removes a record: name \
+                 the sha256 `ctx record show --json` gave for the record it removes"
+            )));
+        }
         edits.push(Edit {
             path,
             content: content.map(std::borrow::Cow::Borrowed),
@@ -294,19 +315,12 @@ fn edits(change: &Change) -> Result<(Vec<Edit<'_>>, Vec<Finding>), ApplyError> {
 /// The paths of `edits` whose record is no longer what its writer read, as `held` has it:
 /// a file whose [`sha256_hex`] is not the one expected, a file where
 /// [`ABSENT`] was expected, or no file where a hash was. A request each of whose files already
-/// holds the text it writes is not stale: it is the same write sent again after it landed, and
-/// has nothing left to change. A request that would change any file is checked against every
-/// expectation it names, so a batch that holds one record another writer already wrote is
-/// still refused whole.
+/// holds the text it writes, and of whose deletes no file is left, is not stale: it is the same
+/// write sent again after it landed ([`sent_again`]), and has nothing left to change. A request
+/// that would change any file is checked against every expectation it names, so a batch that
+/// holds one record another writer already wrote is still refused whole.
 fn stale_paths(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<String> {
-    if edits.iter().all(|edit| edit.expect.is_none()) {
-        return Vec::new();
-    }
-    let sent_again = edits
-        .iter()
-        .zip(held)
-        .all(|(edit, held)| held.as_deref() == edit.content.as_deref().map(str::as_bytes));
-    if sent_again {
+    if edits.iter().all(|edit| edit.expect.is_none()) || sent_again(edits, held) {
         return Vec::new();
     }
     edits
@@ -321,6 +335,15 @@ fn stale_paths(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> Vec<String> {
         })
         .map(|(edit, _)| edit.path.clone())
         .collect()
+}
+
+/// Whether every file of `edits` already is what the write leaves, as `held` has it: each put's
+/// file holds its text, and no file is left where a delete removes one.
+fn sent_again(edits: &[Edit<'_>], held: &[Option<Vec<u8>>]) -> bool {
+    edits
+        .iter()
+        .zip(held)
+        .all(|(edit, held)| held.as_deref() == edit.content.as_deref().map(str::as_bytes))
 }
 
 /// [`Applied::Stale`] for each record of `edits` whose writer named the text it read and that
@@ -469,31 +492,29 @@ fn attempt(
     }
     let report_base_error = |error: &anyhow::Error| {
         eprintln!(
-            "orphan base could not load: {}",
+            "write check base could not load: {}",
             one_line(&shared.hide_paths(&format!("{error:#}")))
         );
     };
-    let orphaned_before = if matches!(change, Change::Put(_)) {
-        cached_orphans(&shared.orphan_cache, root, before, &report_base_error)?
-    } else {
-        None
-    };
+    let base = cached_structure(&shared.findings_cache, root, before, &report_base_error)?;
     // A refused repair restores an unreadable base; keep the last readable served snapshot.
-    let base_unreadable = matches!(change, Change::Put(_)) && orphaned_before.is_none();
+    let base_unreadable = base.is_none();
     let added = added_paths(edits, &absolutes);
+    // A change sent again after it landed finds each file as it leaves it: a guarded delete
+    // whose file is already gone has nothing left to remove. An unguarded delete of no file is
+    // still refused by `apply_to_disk`, as it was.
+    let landed = sent_again(edits, &held);
     for (edit, absolute) in edits.iter().zip(&absolutes) {
+        if landed && edit.content.is_none() && edit.expect.is_some() {
+            continue;
+        }
         apply_to_disk(absolute, edit)?;
     }
     let mut candidate = Context::open(root)?;
     let warned_ingest_notes = warn_ingest_notes(&candidate);
     protect_ingest_notes(&candidate, edits)?;
 
-    let baseline = matches!(change, Change::Put(_)).then(|| {
-        orphaned_before
-            .as_deref()
-            .map_or(OrphanBase::Unreadable, OrphanBase::Known)
-    });
-    let checked = check(&candidate, edits, baseline, &added)?;
+    let checked = check(&candidate, edits, base_of(base.as_deref()), &added)?;
     if !checked.findings.is_empty() {
         repo.reset_to(before)?;
         if !base_unreadable {
@@ -501,7 +522,7 @@ fn attempt(
         }
         return Ok(Applied::Refused(checked.findings));
     }
-    let mut candidate_orphans = checked.orphans;
+    let mut candidate_structure = checked.structure;
     // A put that leaves each file as `main` has it — the retry of a write whose answer was
     // lost, or was "unknown" — has nothing to commit: its records are already published, in
     // the commit the clone is on.
@@ -559,30 +580,23 @@ fn attempt(
             return Ok(stale);
         }
         let rebased = repo.head()?;
-        let on_upstream = if matches!(change, Change::Put(_)) {
-            let base = repo.run(&["rev-parse", &upstream])?;
-            cached_orphans_at(
-                &shared.orphan_cache,
-                repo,
-                root,
-                &base,
-                &rebased,
-                &report_base_error,
-            )?
-        } else {
-            None
-        };
+        // The base is the tree the rebase put this write on, so a finding the newer main
+        // brought is not this write's.
+        let base = repo.run(&["rev-parse", &upstream])?;
+        let on_upstream = cached_structure_at(
+            &shared.findings_cache,
+            repo,
+            root,
+            &base,
+            &rebased,
+            &report_base_error,
+        )?;
         candidate = Context::open(root)?;
         if !warned_ingest_notes {
             warn_ingest_notes(&candidate);
         }
         protect_ingest_notes(&candidate, edits)?;
-        let baseline = matches!(change, Change::Put(_)).then(|| {
-            on_upstream
-                .as_deref()
-                .map_or(OrphanBase::Unreadable, OrphanBase::Known)
-        });
-        let checked = check(&candidate, edits, baseline, &added)?;
+        let checked = check(&candidate, edits, base_of(on_upstream.as_deref()), &added)?;
         if !checked.findings.is_empty() {
             // The rebase put this write on a tree it no longer fits. Leave `main` as the
             // remote has it and tell the caller what broke.
@@ -592,7 +606,7 @@ fn attempt(
             }
             return Ok(Applied::Refused(checked.findings));
         }
-        candidate_orphans = checked.orphans;
+        candidate_structure = checked.structure;
         commit = repo.head()?;
         diff = record_diff(repo, "refs/remotes/origin/main")?;
         if let Some(why) = publish(shared, repo, retries)? {
@@ -605,9 +619,9 @@ fn attempt(
         }
     }
     // The candidate is the published commit's tree, including ctx.toml: the write changed only
-    // the files it names, and the clone held nothing else the remote lacks. Its orphan set matches
+    // the files it names, and the clone held nothing else the remote lacks. Its findings match
     // a disk load while the ignore rules outside that commit remain unchanged.
-    remember_orphans(&shared.orphan_cache, &commit, candidate_orphans);
+    remember_structure(&shared.findings_cache, &commit, candidate_structure);
     *tree = candidate;
     Ok(Applied::Committed(Committed {
         commit,
@@ -615,8 +629,10 @@ fn attempt(
     }))
 }
 
-fn orphan_set(tree: &Tree) -> Result<HashSet<String>> {
-    Ok(sweep::orphans(tree)?.into_iter().collect())
+/// The base [`check`] compares a write with: the structural findings of the tree it starts
+/// from, or [`Base::Unreadable`] when that tree did not load.
+fn base_of(structure: Option<&Structure>) -> Base<'_> {
+    structure.map_or(Base::Unreadable, Base::Known)
 }
 
 #[cfg(test)]
@@ -624,16 +640,19 @@ thread_local! {
     static BASE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn cached_orphans(
-    cache: &OrphanCache,
+/// The structural findings of the tree at `commit`, which the clone at `root` holds: from the
+/// cache when it holds that commit's, and otherwise loaded from disk and cached. `None`, after
+/// `report_error`, when the tree does not load.
+fn cached_structure(
+    cache: &FindingsCache,
     root: &Path,
     commit: &str,
     report_error: &impl Fn(&anyhow::Error),
-) -> Result<Option<Arc<HashSet<String>>>> {
+) -> Result<Option<Arc<Structure>>> {
     let mut cached = unpoisoned(cache);
-    if let Some((key, orphans)) = cached.as_ref() {
+    if let Some((key, found)) = cached.as_ref() {
         if key == commit {
-            return Ok(Some(Arc::clone(orphans)));
+            return Ok(Some(Arc::clone(found)));
         }
     }
     let context = match Context::open(root) {
@@ -643,15 +662,16 @@ fn cached_orphans(
             return Ok(None);
         }
     };
-    let orphans = Arc::new(orphan_set(&context.tree)?);
+    let found = Arc::new(structure(&sweep::run(&context.tree)?));
     #[cfg(test)]
     BASE_LOADS.with(|loads| loads.set(loads.get() + 1));
-    *cached = Some((commit.to_owned(), Arc::clone(&orphans)));
-    Ok(Some(orphans))
+    *cached = Some((commit.to_owned(), Arc::clone(&found)));
+    Ok(Some(found))
 }
 
-fn remember_orphans(cache: &OrphanCache, commit: &str, orphans: Vec<String>) {
-    *unpoisoned(cache) = Some((commit.to_owned(), Arc::new(orphans.into_iter().collect())));
+/// Keeps `found`, the structural findings of the tree at `commit`, as the next write's base.
+fn remember_structure(cache: &FindingsCache, commit: &str, found: Structure) {
+    *unpoisoned(cache) = Some((commit.to_owned(), Arc::new(found)));
 }
 
 fn added_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Vec<String> {
@@ -665,22 +685,24 @@ fn added_paths(edits: &[Edit<'_>], absolutes: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-fn cached_orphans_at(
-    cache: &OrphanCache,
+/// [`cached_structure`] for `base`, a commit the clone is not on: the clone goes to it to load
+/// it when the cache does not hold it, and back to `back_to` after.
+fn cached_structure_at(
+    cache: &FindingsCache,
     repo: &Repo,
     root: &Path,
     base: &str,
     back_to: &str,
     report_error: &impl Fn(&anyhow::Error),
-) -> Result<Option<Arc<HashSet<String>>>, ApplyError> {
-    if let Some(orphans) = unpoisoned(cache)
+) -> Result<Option<Arc<Structure>>, ApplyError> {
+    if let Some(found) = unpoisoned(cache)
         .as_ref()
-        .and_then(|(key, orphans)| (key == base).then(|| Arc::clone(orphans)))
+        .and_then(|(key, found)| (key == base).then(|| Arc::clone(found)))
     {
-        return Ok(Some(orphans));
+        return Ok(Some(found));
     }
     repo.reset_to(base)?;
-    let result = cached_orphans(cache, root, base, report_error);
+    let result = cached_structure(cache, root, base, report_error);
     repo.reset_to(back_to)?;
     Ok(result?)
 }
@@ -817,24 +839,30 @@ mod tests {
 
     use anyhow::{Context as _, Result};
 
-    use super::cached_orphans;
+    use super::super::validation::Key;
+    use super::cached_structure;
 
     #[test]
-    fn orphan_cache_reuses_only_the_matching_commit() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("ctx-orphan-cache-{}", std::process::id()));
+    fn the_findings_cache_reuses_only_the_matching_commit() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("ctx-findings-cache-{}", std::process::id()));
         std::fs::create_dir(&root)?;
         std::fs::write(root.join("ctx.toml"), "version = 1\nid = \"cache-test\"\n")?;
         std::fs::write(root.join("rules.md"), "---\ntype: rules\n---\n# Rules\n")?;
-        std::fs::write(root.join("orphan.md"), "# Orphan\n")?;
+        std::fs::write(root.join("orphan.md"), "# Orphan\n\n[[nowhere]]\n")?;
         let cache = Mutex::new(None);
         let ignore_error = |_: &anyhow::Error| {};
         let initial =
-            cached_orphans(&cache, &root, "first", &ignore_error)?.context("initial base")?;
+            cached_structure(&cache, &root, "first", &ignore_error)?.context("initial base")?;
         std::fs::remove_dir_all(&root)?;
-        let same = cached_orphans(&cache, &root, "first", &ignore_error)?.context("cached base")?;
-        let changed = cached_orphans(&cache, &root, "second", &ignore_error)?;
+        let same =
+            cached_structure(&cache, &root, "first", &ignore_error)?.context("cached base")?;
+        let changed = cached_structure(&cache, &root, "second", &ignore_error)?;
 
-        assert!(initial.contains("orphan.md"));
+        assert!(initial.contains(&Key::Orphan("orphan.md".to_owned())));
+        assert!(initial.contains(&Key::Gap {
+            from: "orphan.md".to_owned(),
+            target: "nowhere".to_owned()
+        }));
         assert!(std::sync::Arc::ptr_eq(&initial, &same));
         assert!(
             changed.is_none(),
@@ -843,20 +871,52 @@ mod tests {
         Ok(())
     }
 
+    /// A delete in a change removes a record, so one that expects `absent` is the caller's
+    /// error, refused before the tree is touched. Control: the same change with the record's
+    /// hash is taken, and a put in it that expects `absent` is too.
     #[test]
-    fn two_consecutive_puts_load_the_base_only_once() -> Result<()> {
+    fn a_delete_that_expects_absent_is_refused_and_a_hashed_one_is_taken() -> Result<()> {
+        use super::{edits, ApplyError, Change};
+        use crate::protocol::{DeleteFile, RecordFile, ABSENT};
+
+        let change = |delete: &str| Change::Together {
+            deletes: vec![DeleteFile {
+                expect_sha256: delete.to_owned(),
+                path: "decisions/gone.md".to_owned(),
+            }],
+            puts: vec![RecordFile {
+                content: "---\ntype: index\n---\n# New\n".to_owned(),
+                expect_sha256: Some(ABSENT.to_owned()),
+                path: "decisions/new.md".to_owned(),
+            }],
+        };
+        let refused = match edits(&change(ABSENT)) {
+            Err(ApplyError::Caller(error)) => format!("{error:#}"),
+            Err(_) => anyhow::bail!("a delete expecting absent failed as no caller error"),
+            Ok(_) => anyhow::bail!("a delete expecting absent was taken"),
+        };
+        assert!(refused.contains("a delete removes a record"), "{refused}");
+        let hashed = change(&"0".repeat(64));
+        let (taken, findings) =
+            edits(&hashed).map_err(|_| anyhow::anyhow!("a delete naming a hash was refused"))?;
+        assert_eq!(taken.len(), 2);
+        assert!(findings.is_empty());
+        Ok(())
+    }
+
+    /// Runs `body` on a fresh root in a child of this test process, `test` the test's name,
+    /// whose environment names that root's own state and data directories and no lease bucket:
+    /// the base-load counter is the child's own.
+    fn in_a_child(test: &str, body: fn(&std::path::Path) -> Result<()>) -> Result<()> {
         const CHILD: &str = "CTX_CACHE_TEST_CHILD";
         if let Some(root) = std::env::var_os(CHILD) {
-            return two_puts_in(std::path::Path::new(&root));
+            return body(std::path::Path::new(&root));
         }
-        let root = std::env::temp_dir().join(format!("ctx-cache-puts-{}", std::process::id()));
+        let name = test.rsplit("::").next().unwrap_or(test);
+        let root = std::env::temp_dir().join(format!("ctx-cache-{name}-{}", std::process::id()));
         std::fs::create_dir(&root)?;
         let output = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "server::write::transaction::tests::two_consecutive_puts_load_the_base_only_once",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env(CHILD, &root)
             .env("CTX_STATE_DIR", root.join("state"))
             .env("CTX_DATA_DIR", root.join("data"))
@@ -873,11 +933,9 @@ mod tests {
         Ok(())
     }
 
-    fn two_puts_in(root: &std::path::Path) -> Result<()> {
-        use super::{apply, Applied, Change, Shared, BASE_LOADS};
-        use crate::protocol::RecordFile;
-        use crate::server::identity::{Caller, Via};
-
+    /// A clone of a bare remote under `root` whose `main` holds `ctx.toml`, a rules page that
+    /// links `index.md`, and `files`, served by a [`Shared`](super::Shared).
+    fn seeded(root: &std::path::Path, files: &[(&str, &str)]) -> Result<super::Shared> {
         let git = |directory: &std::path::Path, args: &[&str]| -> Result<()> {
             let output = std::process::Command::new("git")
                 .arg("-C")
@@ -902,10 +960,9 @@ mod tests {
             tree.join("rules.md"),
             "---\ntype: rules\n---\n# Rules\n\n[[index]]\n",
         )?;
-        std::fs::write(
-            tree.join("index.md"),
-            "---\ntype: index\n---\n# Index\n\n[[first]]\n[[second]]\n",
-        )?;
+        for (path, content) in files {
+            std::fs::write(tree.join(path), content)?;
+        }
         git(&tree, &["add", "."])?;
         git(
             &tree,
@@ -923,12 +980,53 @@ mod tests {
             ],
         )?;
         git(&tree, &["push", "--quiet", "-u", "origin", "main"])?;
-        let shared = Shared::new(crate::context::Context::open(&tree)?)?;
-        let caller = Caller {
+        super::Shared::new(crate::context::Context::open(&tree)?)
+    }
+
+    fn ada() -> crate::server::identity::Caller {
+        crate::server::identity::Caller {
             name: "Ada".to_owned(),
             email: "ada@example.com".to_owned(),
-            via: Via::Local,
-        };
+            via: crate::server::identity::Via::Local,
+        }
+    }
+
+    /// Applies `change` and fails unless it committed.
+    fn committed(shared: &super::Shared, change: &super::Change) -> Result<()> {
+        let result = super::apply(
+            shared,
+            &ada(),
+            change,
+            "cache-test",
+            std::time::Instant::now(),
+            None,
+        );
+        anyhow::ensure!(
+            matches!(result, Ok(super::Applied::Committed(_))),
+            "the write did not commit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_consecutive_puts_load_the_base_only_once() -> Result<()> {
+        in_a_child(
+            "server::write::transaction::tests::two_consecutive_puts_load_the_base_only_once",
+            two_puts_in,
+        )
+    }
+
+    fn two_puts_in(root: &std::path::Path) -> Result<()> {
+        use super::{Change, BASE_LOADS};
+        use crate::protocol::RecordFile;
+
+        let shared = seeded(
+            root,
+            &[(
+                "index.md",
+                "---\ntype: index\n---\n# Index\n\n[[first]]\n[[second]]\n",
+            )],
+        )?;
         BASE_LOADS.with(|loads| loads.set(0));
         for path in ["first.md", "second.md"] {
             let change = Change::Put(vec![RecordFile {
@@ -936,26 +1034,64 @@ mod tests {
                 content: "---\ntype: index\n---\n# Record\n".to_owned(),
                 expect_sha256: None,
             }]);
-            let result = apply(
-                &shared,
-                &caller,
-                &change,
-                "cache-test",
-                std::time::Instant::now(),
-            );
-            anyhow::ensure!(
-                matches!(result, Ok(Applied::Committed(_))),
-                "put did not commit"
-            );
+            committed(&shared, &change)?;
         }
         let loads = BASE_LOADS.with(std::cell::Cell::get);
         assert_eq!(loads, 1, "two consecutive puts must load their base once");
         Ok(())
     }
 
+    /// Every write is checked against the findings of the tree it starts from, a delete's too,
+    /// and those findings come from one cache keyed by commit: the delete loads its base once,
+    /// and the put after it reads the findings the delete's commit left, loading nothing.
+    #[test]
+    fn the_base_findings_come_from_the_cache_on_the_second_write() -> Result<()> {
+        in_a_child(
+            "server::write::transaction::tests::the_base_findings_come_from_the_cache_on_the_second_write",
+            delete_then_put_in,
+        )
+    }
+
+    fn delete_then_put_in(root: &std::path::Path) -> Result<()> {
+        use super::{Change, BASE_LOADS};
+        use crate::protocol::RecordFile;
+
+        let shared = seeded(
+            root,
+            &[
+                ("index.md", "---\ntype: index\n---\n# Index\n\n[[first]]\n"),
+                ("first.md", "---\ntype: index\n---\n# First\n"),
+                // Nothing links it, so deleting it leaves no finding behind.
+                ("stray.md", "---\ntype: index\n---\n# Stray\n"),
+            ],
+        )?;
+        BASE_LOADS.with(|loads| loads.set(0));
+        committed(
+            &shared,
+            &Change::Delete {
+                path: "stray.md".to_owned(),
+            },
+        )?;
+        committed(
+            &shared,
+            &Change::Put(vec![RecordFile {
+                path: "first.md".to_owned(),
+                content: "---\ntype: index\n---\n# First, again\n".to_owned(),
+                expect_sha256: None,
+            }]),
+        )?;
+        let loads = BASE_LOADS.with(std::cell::Cell::get);
+        assert_eq!(
+            loads, 1,
+            "the delete must load its base once, and the put after it read the findings the \
+             delete's commit left"
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a production-size tree named by CTX_TIMING_TREE"]
-    fn orphan_cache_warm_and_cold_load_time() -> Result<()> {
+    fn findings_cache_warm_and_cold_load_time() -> Result<()> {
         let root = std::env::var_os("CTX_TIMING_TREE")
             .context("CTX_TIMING_TREE must name the tree to measure")?;
         let root = std::path::Path::new(&root);
@@ -969,11 +1105,11 @@ mod tests {
             let commit = format!("commit-{iteration}");
             let start = std::time::Instant::now();
             let loaded =
-                cached_orphans(&cache, root, &commit, &ignore_error)?.context("cold base")?;
+                cached_structure(&cache, root, &commit, &ignore_error)?.context("cold base")?;
             cold.push(start.elapsed());
             let start = std::time::Instant::now();
             let reused =
-                cached_orphans(&cache, root, &commit, &ignore_error)?.context("warm base")?;
+                cached_structure(&cache, root, &commit, &ignore_error)?.context("warm base")?;
             warm.push(start.elapsed());
             assert!(std::sync::Arc::ptr_eq(&loaded, &reused));
         }

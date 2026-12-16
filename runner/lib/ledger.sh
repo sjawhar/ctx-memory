@@ -10,8 +10,8 @@
 
 # No session moves the marker or records a page: after a cycle's session the runner moves the
 # marker itself, only past what the disposition ledger covers (pass_listed_windows), and a
-# maintenance pass handles no window at all. The policy admits neither command at the session's
-# shell, and this is the check behind that rule: `ctx marker show` prints the marker with the page
+# maintenance pass handles no window at all. A session has no shell and no tool that moves the
+# marker, and this is the check behind that rule: `ctx marker show` prints the marker with the page
 # recorded of the window after it, and is read right before each session or round
 # (read_marker_before) and again once it has ended (check_session_marker for a cycle's session or
 # a thread round). A session that changed either fails the job, and marker_moved keeps it from a

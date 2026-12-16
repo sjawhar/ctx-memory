@@ -89,6 +89,10 @@ pub struct Verification {
     pub unchecked: Vec<Broken>,
     #[serde(skip)]
     pub source_errors: bool,
+    /// Every quote claim read, checked or not: the server's nightly audit reports it. Not part
+    /// of `cite verify --json`, whose answer stays as it was.
+    #[serde(skip)]
+    pub quotes: usize,
 }
 
 /// Resolves `pointers` from the local store, then through each owning source's `resolve`

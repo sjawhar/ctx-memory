@@ -143,7 +143,7 @@ EOF
 
 # After a round of chunk sessions: reads the marker and its page again ($1 says when) and compares
 # each with marker_before, and sets pass_marker_moved when the pass must stop. No session moves
-# the marker or records a page (the policy admits neither command at the session's shell), but
+# the marker or records a page (a session has no shell and no tool that does either), but
 # the ingest runs beside a pass under its own lease, and its runner moves the marker past what its
 # sessions wrote. So a change is judged by its stamp, the server's `by`, `<caller> (<session>)`,
 # the newest stamp of the marker when the marker changed, and of the page when the page changed

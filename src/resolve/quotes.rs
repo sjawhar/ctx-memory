@@ -114,6 +114,7 @@ pub(super) fn verify_quotes(
     // matched to their own entries, in the order `quote_claims` gives them.
     let mut declared_through = 0;
     for claim in claims {
+        verification.quotes += 1;
         let declared = quote_start(document, claim.quote, declared_through);
         if let Some(start) = declared {
             declared_through = start.saturating_add(claim.quote.len());

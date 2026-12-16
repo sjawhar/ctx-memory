@@ -435,6 +435,18 @@ fn write_cases() -> Vec<Case> {
         case("ctx_record_rm", json!({"path": "decisions/old.md"}),
             "ok", json!({"exitCode": 0}), false,
             "INFO", json!({"tool": "ctx_record_rm", "command": "record rm", "paths": ["decisions/old.md"], "result": "ok"})),
+        // A removal with the page put that unlinks it names both paths, and never the page's text.
+        case("ctx_record_rm",
+            json!({"path": "decisions/old.md", "expect_sha256": "0".repeat(64),
+                "records": [{"path": "projects/p.md", "content": "SECRET page", "expect_sha256": "1".repeat(64)}]}),
+            "ok", json!({"exitCode": 0}), false,
+            "INFO", json!({"tool": "ctx_record_rm", "command": "record rm", "paths": ["decisions/old.md", "projects/p.md"], "result": "ok"})),
+        case("ctx_record_rm",
+            json!({"path": "decisions/old.md", "expect_sha256": "0".repeat(64),
+                "deletes": [{"path": "decisions/other.md", "expect_sha256": "2".repeat(64)}],
+                "records": [{"path": "projects/p.md", "content": "SECRET page", "expect_sha256": "1".repeat(64)}]}),
+            "ok", json!({"exitCode": 0}), false,
+            "INFO", json!({"tool": "ctx_record_rm", "command": "record rm", "paths": ["decisions/old.md", "decisions/other.md", "projects/p.md"], "result": "ok"})),
     ]
 }
 
@@ -518,6 +530,67 @@ fn the_job_log_has_one_line_per_tool_call_and_per_turn_and_no_record_text() -> R
     ensure!(
         log.len() == calls.len() + turns.len(),
         "the job log holds lines of other kinds: {text}"
+    );
+    Ok(())
+}
+
+/// A ctx tool whose request the client gave up on says `operation timed out`, reqwest's words,
+/// and its line reads `timeout`, whether the tool is a read that returned ctx's error envelope
+/// with its exit code or a record tool that failed with ctx's text. A `record show` that exited
+/// 2 for a record that is not there still reads `exit-2`: the two were one result before.
+#[test]
+fn a_ctx_tool_whose_request_timed_out_is_logged_timeout() -> Result<()> {
+    let timed_out = "{\"version\":1,\"command\":\"record show\",\"error\":{\"message\":\"asking \
+                     http://127.0.0.1:9/v1/command: error sending request for url \
+                     (http://127.0.0.1:9/v1/command): operation timed out\"}}";
+    let put_timed_out = "Error: {\"version\":1,\"command\":\"record put\",\"error\":{\"message\":\
+                         \"asking http://127.0.0.1:9/v1/records/put: error sending request for \
+                         url (http://127.0.0.1:9/v1/records/put): operation timed out\"}}";
+    let missing = "{\"version\":1,\"command\":\"record show\",\"error\":{\"message\":\"no record \
+                   at decisions/x.md\"}}";
+    let show = json!({"path": "decisions/x.md"});
+    let put = json!({"records": [{"path": "decisions/x.md", "content": "SECRET record"}]});
+    let events = [
+        start("show", "ctx_record_show", &show),
+        end(
+            "show",
+            "ctx_record_show",
+            timed_out,
+            &json!({"exitCode": 2}),
+            true,
+        ),
+        start("put", "ctx_record_put", &put),
+        end("put", "ctx_record_put", put_timed_out, &json!({}), true),
+        start("missing", "ctx_record_show", &show),
+        end(
+            "missing",
+            "ctx_record_show",
+            missing,
+            &json!({"exitCode": 2}),
+            true,
+        ),
+    ];
+    let calls = lines_of(&summarized(&stdout_of(&events))?, "tool_call")?;
+    let paths = json!(["decisions/x.md"]);
+    let expected = vec![
+        tool_line(
+            "WARNING",
+            &json!({"tool": "ctx_record_show", "command": "record show", "paths": paths, "result": "timeout"}),
+        ),
+        tool_line(
+            "WARNING",
+            &json!({"tool": "ctx_record_put", "command": "record put", "paths": paths, "result": "timeout"}),
+        ),
+        tool_line(
+            "WARNING",
+            &json!({"tool": "ctx_record_show", "command": "record show", "paths": paths, "result": "exit-2"}),
+        ),
+    ];
+    ensure!(
+        calls == expected,
+        "the timed-out calls are not logged timeout:\n{}\nexpected:\n{}",
+        serde_json::to_string_pretty(&calls)?,
+        serde_json::to_string_pretty(&expected)?
     );
     Ok(())
 }

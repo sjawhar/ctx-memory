@@ -79,9 +79,7 @@
    the notes the round's earlier cross sessions were given, each with its `ack` (`applied`,
    `declined` with its `reason`, or `none` for one they left unapplied).
    Replay writes no entry. Do not mint pipeline-bookkeeping records.
-8. Run `ctx sweep` last, after all writes. Fix findings caused by the round's writes using
-   guarded writes; sweep again after a fix, and report any other findings.
-9. Report changed, declined and unapplied notes. Immediately before the completion line,
+8. Report changed, declined and unapplied notes. Immediately before the completion line,
    print exactly one compact JSON result line:
 
        cross-thread-result {"applied":[{"thread":"<origin key>","record":"<path>","pointer":"<proving source pointer>","for":"<assigned new pointer>"}],"declined":[{"thread":"<origin key>","record":"<path>","pointer":"<proving source pointer>","reason":"unsupported"}]}
@@ -91,15 +89,14 @@
    exists. Every note holds its origin windows until acknowledged. For a handed-on new
    pointer, all its notes must be acknowledged: one or more applied gives one `record`
    ledger line; all declined gives one `none` line with `handoff-declined:<reasons>`.
-   After every required write, cycle-log update and sweep succeeds, a refusal
+   After every required write and cycle-log update succeeds, a refusal
    `long-reads.md` handles aside, end with this exact
    last line:
 
        cross-thread step complete
 
-Read the graph with the `ctx_*` read tools. At the shell, run one `ctx sweep` or
-`ctx cite verify` per call, without a pipe, redirection, `;`, `&&` or `||`. A shell refusal
-does not remove shell access: split the commands and run each alone, and run a read with
-its tool.
+You have no shell. Read the graph with the `ctx_*` read tools and write with the record tools.
+The server checks every write against the whole tree and refuses one that adds a structural
+finding anywhere, so run no check of your own after a write.
 Closing another thread's record from the context source alone belongs to the separate daily
 revisit pass, never this note protocol.

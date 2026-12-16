@@ -223,10 +223,15 @@ const fn reason(status: u16) -> &'static str {
     }
 }
 
-/// One answer queued for a path: a reply, or a connection closed with no answer at all.
+/// One answer queued for a path: a reply, a reply held back first, or a connection closed with
+/// no answer at all.
 #[derive(Clone)]
 enum Answer {
     Reply(Response),
+    /// The reply, written only once this long has passed since the request arrived: what a
+    /// client sees from a server that is slow to start its request, as one waiting for its
+    /// index or its tree is.
+    Held(std::time::Duration, Response),
     /// The connection closes once the request is read, before any status: what a client sees
     /// when the network drops its request.
     HangUp,
@@ -320,6 +325,29 @@ impl FakeHttp {
         Ok(())
     }
 
+    /// Answers `path` with `body` as JSON only once `held` has passed since the request
+    /// arrived, replacing any earlier answer: a client whose own timeout is shorter gives up
+    /// on it first. Answers added after it with [`FakeHttp::then_json`] answer the next
+    /// requests at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the shared state is poisoned.
+    pub fn held_json(
+        &self,
+        path: &str,
+        held: std::time::Duration,
+        status: u16,
+        body: &str,
+    ) -> Result<()> {
+        let mut shared = self.lock()?;
+        shared.routes.insert(
+            path.to_owned(),
+            vec![Answer::Held(held, canned(status, &[], body))],
+        );
+        Ok(())
+    }
+
     /// Adds one more answer with headers for `path`, used after the answers already queued.
     ///
     /// # Errors
@@ -371,19 +399,26 @@ impl FakeHttp {
 }
 
 /// Records the request and answers with the next answer queued for its path. A hang-up is an
-/// error, on which [`serve`] closes the connection without writing anything.
+/// error, on which [`serve`] closes the connection without writing anything. A held answer is
+/// waited out with the state free, so other requests are answered meanwhile.
 fn answer(shared: &Mutex<Shared>, request: &Recorded) -> Result<Response> {
-    let mut state = shared
-        .lock()
-        .map_err(|_| anyhow!("the fake server's state was poisoned"))?;
-    state.requests.push(request.clone());
-    let queued = match state.routes.get_mut(&request.path) {
-        Some(answers) if answers.len() > 1 => Some(answers.remove(0)),
-        Some(answers) => answers.first().cloned(),
-        None => None,
+    let queued = {
+        let mut state = shared
+            .lock()
+            .map_err(|_| anyhow!("the fake server's state was poisoned"))?;
+        state.requests.push(request.clone());
+        match state.routes.get_mut(&request.path) {
+            Some(answers) if answers.len() > 1 => Some(answers.remove(0)),
+            Some(answers) => answers.first().cloned(),
+            None => None,
+        }
     };
     match queued {
         Some(Answer::Reply(response)) => Ok(response),
+        Some(Answer::Held(held, response)) => {
+            std::thread::sleep(held.saturating_sub(request.at.elapsed()));
+            Ok(response)
+        }
         Some(Answer::HangUp) => Err(anyhow!("hanging up on {}", request.path)),
         None => Ok(Response::json(
             404,

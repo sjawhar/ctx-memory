@@ -4,11 +4,10 @@
    is set, read that path with `ctx_record_show`. Read `ctx_pending`. Handle a read refused
    as too long by `skill://ctx-memory-ingest/references/long-reads.md`.
 2. Handle every window it lists, oldest first; with a window cap, give it `limit: <N>`. When it
-   lists none, say so and stop. Report a stream error to whoever runs the cycle, and in the
-   cycle log of step 7 if there is one. A window with zero `new_messages` has nothing to
+   lists none, say so and stop. A window with zero `new_messages` has nothing to
    record and nothing to report: the runner passes it. When every window this cycle holds is
    empty, report that it found nothing new.
-3. Read each window's `dir`: `manifest.json`, `records.jsonl` (one message per line, with
+3. Read each window's `dir`: `records.jsonl` (one message per line, with
    its `pointer`, `thread`, `ts`, `author` and `text`), `rendered.md` and `delta.md` (the
    records each new message touches; update, supersede or close those instead of minting).
    Work only from the messages `ctx_pending` lists, and read `records.jsonl` by their
@@ -52,9 +51,16 @@
    `ctx_record_put` call as the parent or index page you change to link it, never in a call
    before that page: the call's `records` list holds both, the new record with `absent` and
    the page's whole text with the `data.sha256` you read, or `absent` when the page is new
-   too. New records that link each other go in that call too. The server commits a call all
-   or none and refuses a call that would leave a record no page links to, so a cycle that
-   stops between calls leaves no orphan. Write a call refused for an orphan again with
+   too. New records that link each other go in that call too. To remove a record a page
+   links, give `ctx_record_rm` the record's `expect_sha256` and, in `records`, that page's
+   whole text without the link and its `data.sha256`: the record and the unlink go in one
+   change. To remove more records this session created in that change, list them in
+   `deletes: [{"path": "decisions/extra.md", "expect_sha256": "<its data.sha256>"}]`.
+   Give `expect_sha256` for the primary record too.
+   The server checks every call against the whole tree, commits it all or none, and
+   refuses one that adds a structural finding anywhere: a record no page links to, a link
+   with no record, or any other. So a cycle that stops between calls leaves neither, and you
+   run no check of your own after a write. Write a call refused for an orphan again with
    `index.md` added, as `skill://ctx-memory-ingest/references/thread-writes.md` says.
 
        {"records": [
@@ -62,18 +68,16 @@
          {"path": "projects/parent.md", "content": "<the whole page, now linking [[decisions/new-item]]>", "expect_sha256": "<its data.sha256>"}
        ]}
 
-10. Once every record is written, run `ctx sweep` for the whole tree, fix each structural
-    finding you can with another write, and report the rest to whoever runs the cycle.
-11. End your last message with the `window-result` line in
+10. End your last message with the `window-result` line in
     `skill://ctx-memory-ingest/references/dispositions.md`, which gives
-    every message `ctx_pending` listed a disposition. You never move the marker: never run
-    ctx marker advance or ctx marker page. Once the session has ended, the runner moves the
-    marker past each window, or records the page, whose listed messages all have a
-    disposition. Work a window with a `page` as large-windows.md says.
+    every message `ctx_pending` listed a disposition. You never move the marker: once the
+    session has ended, the runner moves the marker past each window, or records the page,
+    whose listed messages all have a disposition. Work a window with a `page` as
+    large-windows.md says.
 
 
 ## When a cycle fails
 
 The next cycle resumes after the marker: a window this one was partway through is read again,
 and its records are updated, not minted twice. Report a disposition only for a message whose
-records you have written and verified, or that needs none, never to get past a failure.
+records you have written, or that needs none, never to get past a failure.

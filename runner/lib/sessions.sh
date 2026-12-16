@@ -177,7 +177,7 @@ summarize_events() {
 		def call_facts($tool):
 			if $tool == "bash" then shell_call
 			elif $tool == "ctx_record_put" then {command: "record put"} + ([.records[]? | .path? | shown] | listed("paths"; 50))
-			elif $tool == "ctx_record_rm" then {command: "record rm", paths: [.path? | shown]}
+			elif $tool == "ctx_record_rm" then {command: "record rm"} + ([.path?, (.deletes[]? | .path?), (.records[]? | .path?) | shown] | listed("paths"; 50))
 			elif $tool == "ctx_record_show" then {command: "record show", paths: [.path? | shown]}
 			elif $tool == "ctx_resolve" then {command: "resolve"} + ([.pointers[]? | pointer_shown] | listed("pointers"; 50))
 			elif $tool | IN("ctx_rules", "ctx_open", "ctx_pending", "ctx_search", "ctx_dossier") then
@@ -234,6 +234,10 @@ summarize_events() {
 						| listed("refusals"; 50))
 				elif $record_tool and ($text | test("(^|\n)(Error: )?refused ")) then
 					{result: "refused"} + ([$text | split("\n")[] | finding_kind] | listed("refusals"; 50))
+				# ctx gave up waiting for the server, reqwest saying so: the request may still have
+				# run, which no exit code tells apart from a record that is not there.
+				elif (.toolName | type == "string" and startswith("ctx_")) and ($text | contains("operation timed out")) then
+					{result: "timeout"}
 				elif (.result.details.exitCode? | type) == "number" then {result: "exit-\(.result.details.exitCode)"}
 				elif .result.details.timedOut? == true then {result: "timeout"}
 				elif ($text | startswith("Tool \"")) and ($text | contains("requires approval")) then {result: "denied"}
@@ -288,17 +292,19 @@ summarize_events() {
 			.lines[])'
 }
 
-# --approval-mode write with policy.yml: the ctx subcommands the cycle runs are the only programs
-# the session can start, every other command keeps the exec tier and a headless session cannot
-# approve one. --tools loads no tool that runs code, reaches the network, spawns a subagent or
-# writes a file: omp's own state under HOME (agent.db, whose stored keys may be `!commands` it
-# runs) is the session's user's, and omp's approval rules cannot keep a write tool to a directory
-# (tools/approval.ts:366-408 at the pinned release), so the session gets no write tool at all.
+# --approval-mode write with policy.yml: the session starts no program, and a call that needs
+# more than the write tier fails, since a headless session cannot approve one. --tools loads no
+# shell and no tool that runs code, reaches the network, spawns a subagent or writes a file: every
+# read of the graph runs through a ctx tool, and the server checks every write against the whole
+# tree, so no ctx command is left for a shell. omp's own state under HOME (agent.db, whose stored
+# keys may be `!commands` it runs) is the session's user's, and omp's approval rules cannot keep a
+# write tool to a directory (tools/approval.ts:366-408 at the pinned release), so the session gets
+# no write tool at all.
 # --trusted-extension loads runner/ctx-record.ts from root's CTX_RUNNER_ROOT, and no other
-# extension: its two record tools hand records to `ctx record put` on standard input, or a path to
-# `ctx record rm`, with no shell, and they are the cycle's only writes; its seven read tools run
-# one `ctx --json` read each, with no shell, and return the answer whole or refuse it as too long,
-# where bash would keep 50 KB of it.
+# extension: its two record tools hand records to `ctx record put` on standard input, or a path
+# and the records that unlink it to `ctx record rm`, with no shell, and they are the cycle's only
+# writes; its seven read tools run one `ctx --json` read each, with no shell, and return the
+# answer whole or refuse it as too long.
 # --no-lsp: without it, the first write or edit that checks a file reads a language-server
 # config (lsp.json, .omp/lsp.yml, …) from the session's directory and its home, files the session
 # can write, and starts the program it names, outside every approval rule (lsp/writethrough.ts:435,
@@ -356,7 +362,7 @@ $start_dir"
 		--no-title \
 		--approval-mode write \
 		--config "$runner_root/policy.yml" \
-		--tools bash,read,grep,glob,todo,ctx_record_put,ctx_record_rm,ctx_rules,ctx_record_show,ctx_resolve,ctx_open,ctx_pending,ctx_search,ctx_dossier \
+		--tools read,grep,glob,todo,ctx_record_put,ctx_record_rm,ctx_rules,ctx_record_show,ctx_resolve,ctx_open,ctx_pending,ctx_search,ctx_dossier \
 		--trusted-extension "$runner_root/ctx-record.ts" \
 		--no-lsp \
 		--model "$CTX_MODEL" \
