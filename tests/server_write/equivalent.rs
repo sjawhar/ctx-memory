@@ -88,6 +88,9 @@ fn a_changing_put_keeps_the_stored_unicode_spelling_in_the_commit() -> Result<()
     Ok(())
 }
 
+/// A guarded put sent again after its settled write landed is not stale: it commits nothing,
+/// and its record reads `changed`, as the first answer did, marked `sent-again` beside the kind
+/// of settling the retry's own text needed.
 #[test]
 fn a_retried_put_after_its_settled_write_landed_is_not_stale() -> Result<()> {
     let tree = fixture_clone("equivalent-retry")?;
@@ -112,8 +115,10 @@ fn a_retried_put_after_its_settled_write_landed_is_not_stale() -> Result<()> {
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(retry.status, 200, "{}", retry.body);
     assert_eq!(
-        retry.body.pointer("/changes/0/changed"),
-        Some(&json!(false))
+        retry.body.pointer("/changes/0"),
+        Some(&json!({"path": PATH, "changed": true, "kept": ["equivalent", "sent-again"]})),
+        "{}",
+        retry.body
     );
     assert_eq!(before, after);
     Ok(())

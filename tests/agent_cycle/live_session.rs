@@ -968,7 +968,7 @@ if grep -q STALE "$call/stdin" 2>/dev/null; then
     jq -nc --arg path "$path" '{{version:1,command:"record put",error:{{message:"stale_record: \($path) changed since the writer read it; read it again with ctx record show and write it again"}}}}'
     exit 1
 fi
-if [ "$verb" = rm ]; then echo stored; exit 0; fi
+if [ "$verb" = rm ]; then jq -nc --arg path "$path" '{{data:{{commit:"stored",changes:[{{path:$path,changed:true}}]}}}}'; exit 0; fi
 if [ "$batch" = --batch ]; then
     jq -c '{{data:{{commit:"stored",changes:[.[]|{{path,changed:(.path!="decisions/right.md")}}]}}}}' "$call/stdin"
 else
@@ -1071,7 +1071,10 @@ fn a_live_session_writes_records_through_the_ctx_record_tools() -> Result<()> {
             ]),
             Some("STALE this one".to_owned()),
         ),
-        (words(&["record", "rm", "--", "decisions/probe.md"]), None),
+        (
+            words(&["--json", "record", "rm", "--", "decisions/probe.md"]),
+            None,
+        ),
     ];
     ensure!(
         received == expected,
@@ -1259,6 +1262,69 @@ printf '%s\n' '{{"data":{{"commit":"stored","changes":[{{"path":"decisions/remov
             {"path": "decisions/removed.md", "changed": true},
             {"path": "projects/page.md", "changed": true}
         ])
+    );
+    Ok(())
+}
+
+/// A plain removal, with no `expect_sha256`, that the server never answers fails with ctx's own
+/// JSON envelope, whose error says `operation timed out`, and its job-log line reads `timeout`.
+/// The tool runs the real `ctx` against a server that takes the request and never answers, with
+/// the client's timeout set to 1 s. Without `--json` the tool's text is plain, the job log reads
+/// no envelope in it, and the line reads `error`.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_plain_removal_that_times_out_is_logged_timeout() -> Result<()> {
+    let omp = pinned_omp()?;
+    let root = scratch("live-remove-timeout")?;
+    let silent = TcpListener::bind("127.0.0.1:0")?;
+    let address = silent.local_addr()?;
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in silent.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    let model = FakeModel::start(vec![
+        json!({"tool": "ctx_record_rm", "input": {"path": "decisions/x.md"}}),
+        json!({"text": "done"}),
+    ])?;
+    let server = format!("http://{address}");
+    let outcome = run_session(
+        &omp,
+        &root,
+        &model,
+        "Run the scripted probe.",
+        &[
+            ("CTX_SERVER", &server),
+            ("CTX_MEMORY", ""),
+            ("CTX_TEST_REQUEST_TIMEOUT_MS", "1000"),
+        ],
+        &[],
+    );
+    remove_scratch(&root)?;
+    let end = outcome?;
+    let results = model.tool_results()?;
+    // Each result's text is the content list omp sent back; the tool's own text is in it.
+    let envelope = |text: &str| -> Option<Value> {
+        let content: Value = serde_json::from_str(text).ok()?;
+        serde_json::from_str(content.pointer("/0/text")?.as_str()?).ok()
+    };
+    ensure!(
+        results.iter().any(|(id, error, text)| id == "toolu_0"
+            && *error
+            && envelope(text).is_some_and(|envelope| {
+                envelope.pointer("/command") == Some(&json!("record rm"))
+                    && envelope
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .is_some_and(|message| message.contains("operation timed out"))
+            })),
+        "the removal did not fail with ctx's envelope naming the timeout: {results:?}"
+    );
+    let line = first_line_of(&end.stdout, "ctx_record_rm")?;
+    ensure!(
+        field_at(&line, "/result") == "timeout",
+        "the timed-out removal is not logged timeout: {line}"
     );
     Ok(())
 }

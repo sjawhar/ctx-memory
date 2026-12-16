@@ -148,6 +148,9 @@ Each flag reports whether that record's content changed, including mixed batches
 rebased over a concurrent change. An unchanged put retains the existing commit and false
 flags. A change may include `kept: ["equivalent"]` when its settled text matches the stored
 record, or `kept: ["unicode-spelling"]` when a changed record retains stored Unicode spellings.
+A guarded write sent again after it landed commits nothing and answers with the commit that
+holds it; each record whose writer read a text other than the one it now holds reads
+`changed: true`, with `sent-again` in `kept`, as the first answer would have.
 The parsed-value equivalence shortcut requires the YAML values and the tree's typed frontmatter
 views to agree, and is skipped when either frontmatter contains a floating-point number.
 When proposed line swaps change a YAML value, the server checks at most 32 swaps individually;

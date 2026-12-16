@@ -314,6 +314,9 @@ run_cross_steps() {
 		if ! round_sweep="$(ctx sweep --json)"; then
 			echo "run-cycle: round sweep found problems ($(sweep_findings "$round_sweep")); no session repairs them: the server refuses any write that adds one" >&2
 		fi
+		# A termination during the sweep ends the round, as it ends one before any session: the
+		# cite gate of a round with no items would answer at once, and the marker would move.
+		[ -z "${run_terminated-}" ] || return 1
 		cross_stage=gate
 		run_cite_gate "${round_gate_items:-[]}"
 		return $?

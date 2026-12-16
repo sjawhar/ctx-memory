@@ -154,7 +154,9 @@ async function removeRecord(
 		if (deletes.length > 0 || records.length > 0) {
 			throw new Error("ctx_record_rm needs expect_sha256 with deletes or records");
 		}
-		return ctx(["record", "rm", "--", path], undefined, signal);
+		// With --json, as every other write: a failure comes back as ctx's envelope, whose
+		// error.message the job log reads (a timeout among them), and a success with its changes.
+		return ctx(["record", "rm", "--", path], undefined, signal, true);
 	}
 	const directory = await mkdtemp(join(tmpdir(), "ctx-record-rm-"));
 	try {
