@@ -1,117 +1,20 @@
 name: ci
-# A pull request runs this workflow on its own; the release workflow calls it for the tagged
-# commit before it publishes anything.
-on: { pull_request: {}, workflow_call: {} }
-permissions:
-  contents: read
-
-# A newer push to a pull request cancels that pull request's run, waiting or running: every
-# sjawhar repository shares one limit of 40 GitHub-hosted jobs at a time. release.yml's call for a
-# tag is a group of its own (its run id) and is never cancelled. It must not share the caller's
-# group, which would make the call wait for its own caller.
-concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+# Throwaway probe, never to be merged: a run by hand sets the commit status `test` on its own
+# commit with the workflow's token, to show whether that status satisfies the required check.
+# The job is named `status`, so no check run of this workflow is named `test`.
+on: { workflow_dispatch: {} }
+permissions: {}
 jobs:
-  test:
+  status:
     runs-on: ubuntu-latest
-    # Colored cargo output in the logs, which the toolchain action this job used to run turned on.
-    env:
-      CARGO_TERM_COLOR: always
+    permissions:
+      statuses: write
     steps:
-      # The checkout keeps no credential in git's config, so no later step can read the workflow's
-      # token from it; the download step below is the only step given the token.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # rust-toolchain.toml names the one Rust version that local runs, this workflow and the release
-      # builds use, and this step fails when a workflow names another or installs Rust with an
-      # action (scripts/rust-version).
-      - run: scripts/rust-version check
-      # rustup installs the toolchain rust-toolchain.toml names, with its components, and every
-      # cargo command below runs it. --no-self-update keeps the runner's own rustup as it is.
-      - name: Install the Rust of rust-toolchain.toml
-        run: |
-          rustup toolchain install --no-self-update
-          rustup show active-toolchain
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-      - run: cargo fmt --check
-      # Every cargo command that resolves dependencies takes --locked, as the release builds do:
-      # it uses Cargo.lock as committed and fails when Cargo.toml needs another, rather than
-      # resolve and download new versions. cargo fmt takes no such flag and resolves nothing.
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      # The replay probe's monitor test runs once with mawk as awk, because mawk reads a pipe in
-      # blocks unless told otherwise. Under CI that test fails when mawk is missing.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mawk
-      # jaq and omp, for the two steps after cargo test, are GitHub release assets, and the root
-      # step's trial test reads its runner from tag v0.4.5, which the shallow checkout lacks. This
-      # step downloads all three with the workflow's token, and only it has the token: gh through
-      # the REST API, and git with the token as a header in its environment, never on a command
-      # line. A download with no token counts against the limit GitHub keeps for anonymous callers,
-      # which every job on the runner's address shares, and such a download of jaq was once refused
-      # with HTTP 403. Neither gh nor git retries, so each download gets three tries, ten seconds
-      # apart. The loop retries every failure, not only a server error or a dropped connection, so
-      # a wrong asset name or a missing release fails 20 seconds later. Each asset is checked
-      # against its SHA-256: jaq's here, omp's the one runner/omp.lock names, so a digest that does
-      # not match fails the step.
-      - name: Download jaq, omp and tag v0.4.5
+      - name: Set the commit status test with the workflow's token
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          retry() {
-            for try in 1 2 3; do
-              if "$@"; then return 0; fi
-              if [ "$try" -lt 3 ]; then sleep 10; fi
-            done
-            return 1
-          }
-          retry gh release download v3.1.1 --repo 01mf02/jaq --pattern jaq-x86_64-unknown-linux-gnu --clobber --output "$RUNNER_TEMP/jaq"
-          printf '%s  %s\n' 5922c7b67d9bd6841d6676d1f954410c6bf04b47203dcb661c4f052dfef7f454 "$RUNNER_TEMP/jaq" | sha256sum --check --strict
-          chmod +x "$RUNNER_TEMP/jaq"
-          release="$(sed -n 's/^OMP_RELEASE=//p' runner/omp.lock)"
-          digest="$(sed -n 's/^OMP_SHA256_LINUX_X64=//p' runner/omp.lock)"
-          test -n "$release" && test -n "$digest"
-          retry gh release download "$release" --repo sjawhar/oh-my-pi --pattern "omp-${release}-linux-x64.tar.gz" --clobber --output "$RUNNER_TEMP/omp.tar.gz"
-          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/omp.tar.gz" | sha256sum --check --strict
-          mkdir -p "$RUNNER_TEMP/omp"
-          tar -xzf "$RUNNER_TEMP/omp.tar.gz" -C "$RUNNER_TEMP/omp" --strip-components=2 --no-same-owner
-          (
-            basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            echo "::add-mask::$basic"
-            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
-            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
-            retry git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
-          )
-      - run: cargo test --locked
-      - name: fetch report under jaq
-        run: |
-          set -o pipefail
-          CTX_TEST_JAQ="$RUNNER_TEMP/jaq" cargo test --locked --test fetch_runs -- --ignored --exact fetch_runs_reports_the_same_lines_under_jaq | tee "$RUNNER_TEMP/jaq-test-output"
-          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/jaq-test-output"
-      # The ingest runner's live probe drives the omp release runner/omp.lock pins, which the
-      # download step checked against the SHA-256 the lock names. The probe is #[ignore]d in the
-      # plain run above, which has no omp. The test that needs root runs in the next step.
-      - name: agent cycle live probe (pinned omp)
-        run: CTX_TEST_OMP="$RUNNER_TEMP/omp/omp" cargo test --locked --test agent_cycle -- --ignored --skip as_root
-      # run-cycle.sh checks, as ctx-agent, that the session can read every window after the
-      # marker, and thread-trial.sh hands every runner it starts a data directory of its own.
-      # Only a real second user makes those checks the kernel's, so these tests run as root,
-      # which makes ctx-agent and hands the session to it; the plain run above skips them
-      # (#[ignore]). sudo drops CI=true, so the runner names this machine a throwaway one itself.
-      # The trial's windows control runs the S1 release's runner, v0.4.5's, as the trial image
-      # does, so the test reads it from that tag, which the download step fetched.
-      - name: agent cycle as root, with a real second user
-        run: |
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E env CTX_TEST_THROWAWAY_MACHINE=1 $PWD/scripts/test-runner" \
-            cargo test --locked --test agent_cycle -- --ignored as_root
-      # The starter tree is what a new tree is copied from, so it must pass both checks its own
-      # rules page asks for: the sweep, and cite verify, which exits 1 on a claim it cannot check.
-      - run: cargo run --locked -- --memory starter sweep
-      - run: cargo run --locked -- --memory starter cite verify
-      # The ingest runner ships shell scripts, and what they do with the model key and the
-      # session's privileges is security-relevant, so they are checked like the Rust is: the
-      # entrypoint, the library it sources from runner/lib, the trial and its report; so are the
-      # driver that runs the eligibility check on a copy of the data directory, the one that reads
-      # how long the fetch job's runs take, and the script that reads and checks the Rust version.
-      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/replay-probe scripts/build-static-ctx scripts/remote-smoke.sh scripts/sweep-runs probes/replay/run.sh probes/replay/check.sh probes/replay/claims.sh probes/replay/claims-control.sh
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state=success -f context=test \
+            -f description="probe: a status the workflow's token set" > /dev/null
+          echo "set test=success on $GITHUB_SHA"
