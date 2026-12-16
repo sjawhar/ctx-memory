@@ -3578,6 +3578,211 @@ fn a_stale_write_is_read_again_and_written_again_through_the_whole_runner() -> R
     Ok(())
 }
 
+/// The stand-in omp of
+/// [`a_worker_refused_for_an_orphan_writes_again_with_index_and_its_thread_is_done_in_that_round`].
+/// The worker's first `ctx_record_put`, of `decisions/new.md` alone, gets the server's `orphan`
+/// refusal, with the server's detail, in the JSON envelope `ctx --json record put` prints. With
+/// `TEST_FALLBACK` `yes` the worker writes the same record again with `index.md` linking it by
+/// its full path, and that call lands. With `rename` that call is refused too, because a folder
+/// note shares the record's stem, and the record renamed `decisions/new-record.md`, with
+/// `index.md` linking the new name, lands on the third call. A call that lands puts its files in
+/// the tree, as the server would, and the thread is done with the record that landed. With `no`
+/// the worker leaves the thread out of `done` after the refusal.
+const ORPHAN_THEN_INDEX_OMP: &str = r#"#!/bin/sh
+dir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --session-dir ]; then dir="$2"; shift; fi
+    shift
+done
+[ -n "$dir" ] || dir="$CTX_DATA_DIR/agent-sessions/$CTX_SESSION"
+tree="${CTX_DATA_DIR%/data}/tree"
+first='no page links to decisions/new.md once this write is in, so `ctx sweep` would report it under ORPHANS. Write it in the same call as a page that links it by its full path, `[[decisions/new.md]]`: one `ctx record put --batch -` (or one `ctx_record_put` call) that holds decisions/new.md and the whole text of that page, with the `sha256` that `ctx record show --json` gave for it.'
+folder='no page links to decisions/new.md once this write is in, so `ctx sweep` would report it under ORPHANS. The ordinary link to it, `[[decisions/new.md]]`, is ambiguous because a folder note shares its stem: it matches decisions/new.md, decisions/new/index.md. Give decisions/new.md, which this write adds, another file name, change every link to it in this call, and write the call again.'
+alone='[{"path":"decisions/new.md","content":"x","expect_sha256":"absent"}]'
+with_index='[{"path":"decisions/new.md","content":"x","expect_sha256":"absent"},{"path":"index.md","content":"x","expect_sha256":"0000"}]'
+renamed='[{"path":"decisions/new-record.md","content":"x","expect_sha256":"absent"},{"path":"index.md","content":"x","expect_sha256":"0000"}]'
+put() {
+    jq -nc --arg id "$1" --argjson records "$2" '{type:"tool_execution_start",toolCallId:$id,toolName:"ctx_record_put",args:{records:$records}}'
+    jq -nc --arg id "$1" --argjson error "$3" --arg text "$4" --argjson details "$5" '{type:"tool_execution_end",toolCallId:$id,toolName:"ctx_record_put",result:{content:[{type:"text",text:$text}],details:$details},isError:$error}'
+}
+refused() {
+    put "$1" "$2" true "$(jq -nc --argjson records "$2" --arg detail "$3" '{version:1,command:"record put",data:{paths:[$records[].path],findings:[{kind:"orphan",path:"decisions/new.md",detail:$detail}]}}')" '{}'
+}
+landed() {
+    mkdir -p "$tree/decisions"
+    printf '%s\n' '---' 'type: note' '---' '# New item' > "$tree/$3"
+    printf '%s\n' "- [[$3]]" >> "$tree/index.md"
+    put "$1" "$2" false '{"data":{"commit":"c0ffee"}}' "$(jq -nc --argjson records "$2" '{exitCode:0,changes:[$records[]|{path,changed:true}]}')"
+}
+case "$dir" in
+*x)
+    text=$(printf 'cross-thread-result %s\ncross-thread step complete' '{"applied":[],"declined":[]}') ;;
+*)
+    refused first "$alone" "$first"
+    record=
+    case "$TEST_FALLBACK" in
+    yes)
+        landed second "$with_index" decisions/new.md
+        record=decisions/new.md ;;
+    rename)
+        refused second "$with_index" "$folder"
+        landed third "$renamed" decisions/new-record.md
+        record=decisions/new-record.md ;;
+    esac
+    if [ -n "$record" ]; then
+        result=$(jq -c --arg record "$record" '{done:[.threads[]|{thread:.thread_key,dispositions:[{record:$record,pointers:.new_pointers}]}],notes:[]}' "$dir.threads.json")
+    else
+        result='{"done":[],"notes":[]}'
+    fi
+    text="thread-result $result" ;;
+esac
+jq -nc --arg text "$text" '{type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:$text}],usage:{cost:{total:0.1}}}}'
+"#;
+
+/// A worker whose write the server refuses for an orphan writes the same call again with
+/// `index.md` linking the record by its full path, the fallback every procedure gives; when that
+/// call is refused because a folder note shares the record's stem, it writes the call again with
+/// the record renamed. The job log names each refusal `orphan`, and the thread is done in the
+/// round it was refused in: no thread is blocked, the window's ledger lines name the record that
+/// landed, and the marker passes the window. Control: a worker that leaves the thread out of
+/// `done` after the refusal fails it in two rounds of one run, the runner blocks it and names
+/// both sessions, and the marker waits.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one test runs both fallbacks and their control through the whole runner"
+)]
+fn a_worker_refused_for_an_orphan_writes_again_with_index_and_its_thread_is_done_in_that_round(
+) -> Result<()> {
+    for (fallback, record) in [
+        ("yes", Some("decisions/new.md")),
+        ("rename", Some("decisions/new-record.md")),
+        ("no", None),
+    ] {
+        let rig = CycleRig::new("thread-whole-orphan")?;
+        rig.pretend_root()?;
+        let window = real_tree(&rig, 1, 500)?;
+        std::fs::write(
+            rig.root.join("tree/index.md"),
+            "---\ntype: index\n---\n# Index\n",
+        )?;
+        let out = rig.run_through_the_session_with(
+            &std::fs::read_to_string(rig.root.join("real-ctx"))?,
+            ORPHAN_THEN_INDEX_OMP,
+            &[("CTX_INGEST_MODE", "threads"), ("TEST_FALLBACK", fallback)],
+        )?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let puts: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| {
+                line.get("type") == Some(&serde_json::json!("tool_call"))
+                    && line.get("tool") == Some(&serde_json::json!("ctx_record_put"))
+            })
+            .collect();
+        let session_of = |line: &serde_json::Value| {
+            line.get("session")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let outcome = |line: &serde_json::Value| {
+            serde_json::json!({
+                "result": line.get("result"),
+                "refusals": line.get("refusals"),
+                "severity": line.get("severity"),
+            })
+        };
+        let refused = serde_json::json!(
+            {"result": "refused", "refusals": ["orphan"], "severity": "WARNING"}
+        );
+        let landed = serde_json::json!({"result": "ok", "refusals": null, "severity": "INFO"});
+        let lines = share_ledger_lines(&rig, &window)
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let shown = Command::new("sh")
+            .arg(rig.root.join("real-ctx"))
+            .args(["--json", "marker", "show"])
+            .env("CTX_DATA_DIR", &rig.data)
+            .output()?;
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+        let marker = shown.pointer("/data/marker/window").cloned();
+        rig.remove()?;
+        if let Some(record) = record {
+            let worker: Vec<serde_json::Value> = puts
+                .iter()
+                .filter(|line| session_of(line).ends_with("r1w1"))
+                .map(outcome)
+                .collect();
+            let expected = if fallback == "rename" {
+                vec![refused.clone(), refused.clone(), landed]
+            } else {
+                vec![refused.clone(), landed]
+            };
+            ensure!(
+                worker == expected,
+                "{fallback}: the worker's writes are not logged as expected: {worker:?}\n\
+                 expected {expected:?}\n{stdout}"
+            );
+            ensure!(
+                out.status.success()
+                    && stderr.contains("run-cycle: round 1: 1 thread(s) done, 0 not done")
+                    && !stderr.contains("run-cycle: thread blocked:"),
+                "{fallback}: the refused thread was not done in its round ({}):\n{stderr}",
+                out.status
+            );
+            ensure!(
+                !lines.is_empty()
+                    && lines
+                        .iter()
+                        .all(|line| line.get("record") == Some(&serde_json::json!(record)))
+                    && marker == Some(serde_json::json!(window)),
+                "{fallback}: the window's ledger lines do not name {record} or the marker did \
+                 not pass the window (marker {marker:?}): {lines:?}"
+            );
+        } else {
+            let mut sessions: Vec<String> = Vec::new();
+            for line in &puts {
+                let session = session_of(line);
+                ensure!(
+                    outcome(line) == refused,
+                    "control: a write is not logged as an orphan refusal: {line}"
+                );
+                if !sessions.contains(&session) {
+                    sessions.push(session);
+                }
+            }
+            ensure!(
+                sessions.len() == 2,
+                "control: the thread was not tried in two sessions: {sessions:?}\n{stdout}"
+            );
+            let blocked: Vec<&str> = stderr
+                .lines()
+                .filter(|line| line.starts_with("run-cycle: thread blocked: "))
+                .collect();
+            let named = format!(
+                "; the marker waits before that window; sessions {}",
+                sessions.join(", ")
+            );
+            ensure!(
+                !out.status.success()
+                    && blocked.len() == 1
+                    && blocked.iter().all(|line| line.ends_with(&named)),
+                "control: the thread refused twice is not blocked with its sessions named \
+                 ({}, wanted {named:?}):\n{stderr}",
+                out.status
+            );
+            ensure!(
+                lines.is_empty() && marker.is_none(),
+                "control: the blocked thread's window was passed (marker {marker:?}): {lines:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn worker_end_times_are_captured_when_each_child_exits_not_when_results_are_written() -> Result<()>
 {

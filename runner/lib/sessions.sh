@@ -186,7 +186,7 @@ summarize_events() {
 			else {} end;
 		def known_kinds: ["quote", "unchecked", "not-a-record", "credential", "gap", "ambiguous", "schema",
 			"frontmatter-invalid", "untiered", "unquoted", "negative", "rules-missing", "rules-wrong-type",
-			"rules-oversize"];
+			"rules-oversize", "orphan"];
 		# A finding line of the CLI report is "  <kind> — <detail>", or "  <path>: <kind> — <detail>" in
 		# a batch, where the path can hold ": " and " — " itself: the kind is the first word shaped as
 		# a kind that starts the line or follows a ": ", and is followed by " — ". jq reads raw

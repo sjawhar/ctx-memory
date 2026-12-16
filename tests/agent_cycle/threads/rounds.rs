@@ -150,6 +150,43 @@ fn a_thread_that_fails_twice_is_blocked_across_runs_and_its_session_mates_finish
     Ok(())
 }
 
+/// The blocked line names the sessions that failed the thread, as `failed.<key>.sessions` in
+/// the thread state lists them, so an operator, or a reading of the day's logs, can open each
+/// session's job-log lines and transcript from the line alone.
+#[test]
+fn a_blocked_thread_names_the_sessions_that_failed_it() -> Result<()> {
+    let h = Harness::new("thread-blocked-sessions")?;
+    stage_round(&h)?;
+    h.put("answers", &json!([{"stop":"error"},{"stop":"error"},{},{}]))?;
+    let out = h.run(
+        "run_thread_round 1; run_thread_round 2; save_thread_state; test \"$run_failed\" -eq 1",
+    )?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = h.get("data/agent-sessions/thread-state.json")?;
+    let sessions: Vec<&str> = field(&state, "/failed/A/sessions")?
+        .as_array()
+        .context("failed.A.sessions is not a list")?
+        .iter()
+        .map(|session| session.as_str().context("a session is not a string"))
+        .collect::<Result<_>>()?;
+    ensure!(sessions.len() == 2, "{state}");
+    let since = field(&state, "/failed/A/since")?
+        .as_str()
+        .context("failed.A.since is not a string")?;
+    let line = format!(
+        "run-cycle: thread blocked: A in window w1, failed 2 times since {since}; the marker \
+         waits before that window; sessions {}\n",
+        sessions.join(", ")
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(stderr.contains(&line), "no line {line:?} in:\n{stderr}");
+    Ok(())
+}
+
 #[test]
 fn a_blocked_thread_is_named_every_run_and_holds_the_marker() -> Result<()> {
     let h = Harness::new("thread-still-blocked")?;

@@ -532,6 +532,10 @@ type FailedWrite = (Value, String, &'static str, Value);
 /// `{"error": {"message": "stale_record: …"}}`, and one the server's checks refused as
 /// `{"data": {"findings": […]}}`. The text report's forms, which a call without `--json` gets,
 /// stand beside them, and an envelope's other errors.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table lists every form of failed write the job log reads"
+)]
 fn failed_writes() -> Vec<FailedWrite> {
     let put = |paths: &[&str]| {
         let records: Vec<Value> = paths
@@ -574,6 +578,12 @@ fn failed_writes() -> Vec<FailedWrite> {
             {"path": "decisions/right.md", "kind": "schema", "detail": "SECRET"}
         ]
     }})
+    .to_string();
+    let refused_orphan = json!({"data": {"findings": [{
+        "kind": "orphan",
+        "path": "decisions/q.md",
+        "detail": "no page links to decisions/q.md once this write is in"
+    }]}})
     .to_string();
     let stale = |paths: &[&str]| record_put(json!({"paths": paths, "result": "stale"}));
     vec![
@@ -620,6 +630,19 @@ fn failed_writes() -> Vec<FailedWrite> {
             "refused decisions/q.md\n  quote — not in the source: \"SECRET\nstale_record: decisions/q.md changed\"".to_owned(),
             "WARNING",
             record_put(json!({"paths": ["decisions/q.md"], "result": "refused", "refusals": ["quote"]})),
+        ),
+        (
+            put(&["decisions/q.md"]),
+            refused_orphan,
+            "WARNING",
+            record_put(json!({"paths": ["decisions/q.md"], "result": "refused", "refusals": ["orphan"]})),
+        ),
+        (
+            put(&["decisions/q.md"]),
+            "refused decisions/q.md\n  orphan — no page links to decisions/q.md once this write is in"
+                .to_owned(),
+            "WARNING",
+            record_put(json!({"paths": ["decisions/q.md"], "result": "refused", "refusals": ["orphan"]})),
         ),
         (
             put(&["decisions/ok.md"]),

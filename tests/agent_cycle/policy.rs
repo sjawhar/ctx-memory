@@ -722,8 +722,14 @@ fn each_prompt_states_how_a_write_names_its_hash_and_answers_a_stale_one() -> Re
 /// it, never in a call before that page: the server commits one call all or none, so a session
 /// that stops between two calls leaves no orphan for `ctx sweep` to report. The ingest skill
 /// says so, and so does each prompt the runner builds, a cycle's, a maintenance pass's, a
-/// thread worker's and the cross-thread step's, since the prompt reaches the session above
-/// everything it reads.
+/// thread worker's, the cross-thread step's (which the cite gate also runs) and a review's,
+/// since the prompt reaches the session above everything it reads. The server refuses a call
+/// that would leave a record no page links to, so each prompt also gives the one fallback write
+/// for that refusal: the same call again with `index.md` linking each named path by its full
+/// path, and a record renamed when the refusal says no link can reach it under its name. A
+/// review and a maintenance pass write only the records they are given and mint none, so their
+/// prompts say a refused write of theirs keeps the link it took out instead, and adds no
+/// `index.md`; the other prompts do not say so, and `review.md` says it too.
 #[test]
 fn each_prompt_says_a_new_record_goes_in_the_call_that_writes_its_linking_page() -> Result<()> {
     let nonce = "0123456789abcdef0123456789abcdef";
@@ -740,24 +746,63 @@ fn each_prompt_says_a_new_record_goes_in_the_call_that_writes_its_linking_page()
         "cross_prompt /data/a.round.json \"$1\"; printf %s \"$prompt\"",
         &[nonce],
     )?;
+    let review = run_prompt_function(
+        "review_prompt /data/a.r1v1 \"$1\"; printf %s \"$prompt\"",
+        &[nonce],
+    )?;
     for (prompt, what) in [
         (&cycle, "cycle"),
         (&pass, "maintenance pass"),
         (&worker, "worker"),
         (&cross, "cross-thread"),
+        (&review, "review"),
     ] {
         for wanted in [
             "Write each new record in the same ctx_record_put call as the parent or index page you change to link it",
             "never in a call before that page",
             "commits one call all or none",
+            "A write refused for an orphan changed nothing",
+            "give that record another file name",
         ] {
             ensure!(
                 prompt.contains(wanted),
                 "the {what} prompt does not say {wanted:?}: {prompt}"
             );
         }
+        ensure!(
+            prompt.contains(KEEPS_THE_LINK) == writes_only_its_records(what),
+            "the {what} prompt {} the rule {KEEPS_THE_LINK:?}: {prompt}",
+            if writes_only_its_records(what) {
+                "lacks"
+            } else {
+                "carries"
+            }
+        );
     }
+    // The review procedure a review session reads says the same as its prompt, in words that
+    // differ only by markdown's backticks and line breaks.
+    let review_procedure = std::fs::read_to_string(
+        crate::fixtures::repo().join("skills/ctx-memory-ingest/references/review.md"),
+    )?
+    .replace('`', "")
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
+    ensure!(
+        review_procedure.contains(KEEPS_THE_LINK),
+        "review.md does not say {KEEPS_THE_LINK:?}"
+    );
     Ok(())
+}
+
+/// A review's and a maintenance pass's rule for a write refused for an orphan: the write took out
+/// a link, and the session keeps it, adding no `index.md`.
+const KEEPS_THE_LINK: &str =
+    "refused for an orphan took out a link a record needs, so keep that link";
+
+/// The sessions that write only the records they are given and mint none.
+fn writes_only_its_records(what: &str) -> bool {
+    what == "review" || what == "maintenance pass"
 }
 
 /// A session that cannot read the rules page or the ingest notes must not act on rules it never
