@@ -290,19 +290,50 @@ pub(super) fn editing_memberships<T>(f: impl FnOnce() -> T) -> T {
     let _held = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _holder = Holder::enter();
     f()
 }
 
-/// Runs `ctx` with `url` as `CTX_DATABASE_URL` and `environment` beside it. A run that grants
-/// or revokes a membership waits for every other test's membership edits.
+/// The thread that holds the membership lock, if one does.
+static HOLDER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+
+/// Names the current thread as the lock's holder until it is dropped, a panic included.
+struct Holder;
+
+impl Holder {
+    fn enter() -> Self {
+        *HOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::thread::current().id());
+        Self
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        *HOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// The thread that holds the membership lock now, if one does.
+pub(super) fn membership_lock_holder() -> Option<std::thread::ThreadId> {
+    *HOLDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `ctx` with `url` as `CTX_DATABASE_URL` and `environment` beside it. Every `ctx db
+/// migrate` run waits for every other test's membership edits: the command line takes a grant
+/// as `--grant ROLE=USER` or as `--grant=ROLE=USER`, so the lock goes with the command, not
+/// with one spelling of its flags.
 pub(super) fn ctx_with(
     url: &str,
     environment: &[(&str, &str)],
     arguments: &[&str],
 ) -> Result<Output> {
-    let membership = arguments
-        .iter()
-        .any(|argument| *argument == "--grant" || *argument == "--revoke");
+    let membership = arguments.windows(2).any(|pair| pair == ["db", "migrate"]);
     let run = || {
         support::binary()
             .args(arguments)

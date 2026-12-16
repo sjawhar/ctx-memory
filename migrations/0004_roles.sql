@@ -10,11 +10,11 @@
 -- ctx_syncer    the mirror job: reads everything; writes the graph for records of origin
 --               reviewed and entities alone, moves the target of any record's link when a
 --               reviewed change moves its resolution, and writes the reviewed configuration
---               and the mirror's position. It stores no vector: a rule over the records that
---               carry a text's hash would check a claim it makes itself, since it could set
---               that hash on a record of its own, store the vector and take the hash off
---               again in one transaction. The server's fill loop stores the vectors of its
---               records too.
+--               and the mirror's position. It stores no vector and writes no record's vector
+--               hash: a rule over the records that carry a text's hash would check a claim it
+--               makes itself, since it could set that hash on a record of its own, store the
+--               vector and take the hash off again in one transaction. It writes its records
+--               without one, and the server's fill loop embeds them.
 -- ctx_reader    reads everything and writes nothing.
 -- ctx_replayer  what a load and a replay write beside ctx_writer: the reviewed configuration,
 --               but no fence, and the mirror's position.
@@ -60,7 +60,13 @@ GRANT SELECT ON
 GRANT INSERT ON revision, revision_file TO ctx_writer, ctx_syncer;
 GRANT INSERT, UPDATE ON graph_head TO ctx_writer, ctx_syncer;
 GRANT INSERT, UPDATE, DELETE ON record, link, record_cite TO ctx_writer;
-GRANT INSERT, UPDATE, DELETE ON record, record_cite TO ctx_syncer;
+GRANT INSERT, UPDATE, DELETE ON record_cite TO ctx_syncer;
+GRANT DELETE,
+      INSERT (path, raw, sha256, origin, revision_id, derive_version, frontmatter, front_error,
+              tier, s_title, s_quote, s_statement, s_aliases, s_attributes, s_body),
+      UPDATE (path, raw, sha256, origin, revision_id, derive_version, frontmatter, front_error,
+              tier, s_title, s_quote, s_statement, s_aliases, s_attributes, s_body)
+  ON record TO ctx_syncer;
 GRANT INSERT, DELETE, UPDATE (target_id) ON link TO ctx_syncer;
 GRANT USAGE ON SEQUENCE revision_id_seq TO ctx_writer, ctx_syncer;
 

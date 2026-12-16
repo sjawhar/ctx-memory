@@ -10,6 +10,14 @@ use super::harness::{
     rolled_back, TestDb, CONFIG_REVISION, SCHEMA, TABLES,
 };
 
+/// An insert of a reviewed record that carries a vector hash.
+const INSERT_HASHED_RECORD: &str = "INSERT INTO record (path, raw, sha256, origin, revision_id,
+                                       derive_version, frontmatter, s_title, s_quote,
+                                       s_statement, s_aliases, s_attributes, s_body,
+                                       embed_sha256, embed_model)
+  VALUES ('schemas/hashed.json', 'text', '\\x00', 'reviewed', 1, 1, '{}', '', '', '', '', '', '',
+          '\\x0a', 'm')";
+
 /// Every read and write a role could try, each labelled, against the rows [`TestDb::seed`]
 /// writes. Each is a statement the database's owner may run, so a role refused it is refused
 /// for want of a privilege or a policy, never for a mistake in the statement.
@@ -69,6 +77,8 @@ fn surface() -> Vec<(String, String)> {
         ("insert record of origin server", record("notes/surface.md", "server", 1)),
         ("insert record of origin reviewed", record("schemas/surface.json", "reviewed", 1)),
         ("update record", "UPDATE record SET raw = raw WHERE false".to_owned()),
+        ("insert record with a vector hash", INSERT_HASHED_RECORD.to_owned()),
+        ("update record vector hash", "UPDATE record SET embed_sha256 = embed_sha256 WHERE false".to_owned()),
         ("insert link of a reviewed record", link("rules.md", "notes/server.md")),
         ("insert link of a server record", link("notes/server.md", "rules.md")),
         ("update link target", "UPDATE link SET target_id = target_id WHERE false".to_owned()),
@@ -169,6 +179,8 @@ fn may(role: &str) -> Vec<String> {
             "insert record of origin server",
             "insert record of origin reviewed",
             "update record",
+            "insert record with a vector hash",
+            "update record vector hash",
             "delete record",
             "insert link of a reviewed record",
             "insert link of a server record",
@@ -647,19 +659,21 @@ fn ctx_syncer_stores_no_embedding() -> Result<()> {
 
     // The three steps that a policy over the records' hashes would admit: take the hash of a
     // server record's text onto a record of its own, store the vector, and put the hash back,
-    // all in one transaction. It now fails at the insert.
+    // all in one transaction. Both of the first two steps are refused now, the hash for want of
+    // its column and the vector for want of any grant on the vectors.
     let bypass = syncer.blocking(|client| {
         let mut change = client.transaction()?;
-        change.execute(
-            "UPDATE record SET embed_sha256 = '\\x0b' WHERE path = 'rules.md'",
-            &[],
-        )?;
-        Ok(change.execute(&vector_row("\\x0b", "m"), &[]).err())
+        Ok(change
+            .batch_execute(&format!(
+                "UPDATE record SET embed_sha256 = '\\x0b' WHERE path = 'rules.md'; {}",
+                vector_row("\\x0b", "m")
+            ))
+            .err())
     })?;
     let error = bypass.context("the mirror job stored a server record's vector")?;
     ensure!(
         refused_privilege(&error),
-        "the insert failed for another reason"
+        "the steps failed for another reason"
     );
     let stored: Vec<String> = names(&db.admin()?, "SELECT model FROM embedding", &[])?
         .into_iter()
@@ -688,6 +702,54 @@ fn ctx_syncer_stores_no_embedding() -> Result<()> {
     // Control: the server stores a vector, whatever record carries its text.
     let writer = db.as_role("ctx_writer")?;
     assert_eq!(allowed(&writer, &vector_row("\\x0b", "m"))?, 1);
+    Ok(())
+}
+
+/// The vector hash of a record says which text a stored vector belongs to, and only the server
+/// writes it: the mirror job writes its records without one, and the server's fill loop embeds
+/// them.
+#[test]
+fn ctx_syncer_writes_no_vector_hash_on_a_record() -> Result<()> {
+    let Some(mut db) = TestDb::new("ctx_syncer_writes_no_vector_hash_on_a_record")? else {
+        return Ok(());
+    };
+    db.migrate()?;
+    db.seed()?;
+    let syncer = db.as_role("ctx_syncer")?;
+    let set_hash =
+        "UPDATE record SET embed_sha256 = '\\x0a', embed_model = 'm' WHERE path = 'rules.md'";
+    let insert_hashed = INSERT_HASHED_RECORD;
+    // On a record of its own origin, which its row policy admits: refused for the columns.
+    refused(&syncer, set_hash)?;
+    refused(
+        &syncer,
+        "UPDATE record SET embed_model = 'm' WHERE path = 'rules.md'",
+    )?;
+    refused(&syncer, insert_hashed)?;
+    // The rest of the record is still its own to write.
+    assert_eq!(
+        allowed(
+            &syncer,
+            "UPDATE record SET raw = 'new rules' WHERE path = 'rules.md'"
+        )?,
+        1
+    );
+    assert_eq!(
+        allowed(&syncer, &record("schemas/plain.json", "reviewed", 1))?,
+        1
+    );
+
+    // Control: with table wide grants on the record, as before, both writes pass.
+    let mut control = TestDb::new("ctx_syncer_writes_no_vector_hash_on_a_record")?
+        .context("the test server was there a moment ago")?;
+    control.migrate()?;
+    control.seed()?;
+    let loose = control.as_role("ctx_syncer")?;
+    control
+        .admin()?
+        .blocking(|client| client.batch_execute("GRANT INSERT, UPDATE ON record TO ctx_syncer"))?;
+    assert_eq!(allowed(&loose, set_hash)?, 1);
+    assert_eq!(allowed(&loose, insert_hashed)?, 1);
     Ok(())
 }
 
