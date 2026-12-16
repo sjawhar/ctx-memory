@@ -18,11 +18,13 @@
 #                path the end state lacks has exists false; a markdown record ctx cannot read
 #                there exits 3
 #   results.jsonl the runner's session results (kind, threads, done, status, cost, turns)
-#   run.json     {engine, exit, cycles, started, ended, base, head, left, port, threads, requested,
-#                assigned, undone}: left is the work the engine left with no progress, or null;
-#                threads the case's pointers; requested the thread keys the server names for them
-#                (replay only); assigned the threads the replay's workers were given; undone the
-#                requested threads no worker finished
+#   run.json     {engine, exit, cycles, started, ended, base, head, left, port, threads,
+#                thread_keys, requested, assigned, undone}: left is the work the engine left with
+#                no progress, or null; threads the number of the case's pointers; thread_keys the
+#                thread keys the server names for them, whatever the engine, by which the summary
+#                joins the cases of one thread (evals/units.jq); requested those keys again for a
+#                replay, which must finish them, and none for windows; assigned the threads the
+#                replay's workers were given; undone the requested threads no worker finished
 # It exits 0 once those files are written, whatever the runner did (run.json's exit and left say
 # that), and 3 when it could not set the run up, read the state it decides by or read its end
 # state, which is no verdict on the engine.
@@ -161,15 +163,21 @@ pending_windows() {
     printf '%s' "$pending_answer" | jq -e '.data.windows | arrays | length' ||
         fail_setup 'cannot read the windows ctx pending lists'
 }
-# The threads a replay must finish: the keys the server names for the case's pointers, as
-# run-cycle.sh's replay reads them (runner/lib/threads.sh, read_replay_threads). A case whose
-# pointers name no thread here has no verdict.
+# The thread keys the server names for the case's pointers, as run-cycle.sh's replay reads them
+# (runner/lib/threads.sh, read_replay_threads), whatever the engine: the summary joins by them the
+# cases that read one thread, though they list different messages of it (evals/units.jq). They are
+# the threads a replay must finish, and a replay whose pointers name no thread here has no verdict;
+# the windows engine finishes no thread of its own, so it only records them.
+set -- thread --json
+while IFS= read -r pointer; do set -- "$@" "$pointer"; done <"$threads"
+thread_answer="$(ctx "$@" 2>/dev/null)" || thread_answer=''
+thread_keys="$(printf '%s' "$thread_answer" | jq -c '[.data.threads[]?.thread_key | strings] | unique' 2>/dev/null)" ||
+    thread_keys='[]'
+[ -n "$thread_keys" ] || thread_keys='[]'
 requested='[]'
 if [ "$engine" = replay ]; then
-    set -- thread --json
-    while IFS= read -r pointer; do set -- "$@" "$pointer"; done <"$threads"
-    requested="$(ctx "$@" 2>/dev/null | jq -ce '[.data.threads[].thread_key | strings] | unique | select(length > 0)')" ||
-        fail_setup 'ctx thread names no thread for the case'"'"'s pointers'
+    [ "$thread_keys" != '[]' ] || fail_setup 'ctx thread names no thread for the case'"'"'s pointers'
+    requested="$thread_keys"
 fi
 left=''
 case "$engine" in
@@ -281,8 +289,9 @@ work="$(jq -sc --argjson requested "$requested" '
 jq -nc --arg engine "$engine" --argjson exit "$status" --argjson cycles "$cycles" \
     --argjson started "$started" --argjson ended "$ended" --arg base "$base" --arg head "$head" \
     --arg left "$left" --argjson port "$port" --argjson work "$work" --argjson given "$threads_given" \
-    --argjson requested "$requested" \
+    --argjson requested "$requested" --argjson thread_keys "$thread_keys" \
     '{engine: $engine, exit: $exit, cycles: $cycles, started: $started, ended: $ended, base: $base,
       head: $head, left: (if $left == "" then null else $left end), port: $port,
-      threads: $given, requested: $requested, assigned: $work.assigned, undone: $work.undone}' \
+      threads: $given, thread_keys: $thread_keys, requested: $requested, assigned: $work.assigned,
+      undone: $work.undone}' \
     >"$out/run.json"

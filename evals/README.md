@@ -245,15 +245,15 @@ no other, and naming no unit, is a unit of its own. A unit passes when every run
 it passed, and the units line is pass^k over units, which are independent. C-eval's line, over
 cases, stays last.
 
-Two cases read one thread when a thread key is in both. A replay run records in its run.json
-`requested` the key `ctx thread` gave each pointer the case lists, so two cases that list
-different messages of one thread are of one unit, though no pointer of theirs is the same. Those
-keys are read from the runs, since a case is summarised only once it has run; runs of one case
-that disagree contribute their keys together. The windows engine records no `requested`, and
-neither does a case no run directory covers: such a case is joined by the pointers its
-threads.txt lists instead. The join (`evals/units.jq`) runs once over the cases of every out
-directory the summary covers, so one run and the same runs summarised as shards give one units
-line.
+Two cases read one thread when a thread key is in both. Every run, under either engine, records in
+its run.json `thread_keys` the key `ctx thread` gave each pointer the case lists, so two cases that
+list different messages of one thread are of one unit, though no pointer of theirs is the same.
+Those keys are read from the run directories of every out directory the summary covers, since a
+case is summarised only once it has run; runs of one case that disagree contribute their keys
+together. A case whose runs recorded no key, because no run directory holds its run.json or
+`ctx thread` gave a windows run no answer (a replay refuses such a run), is joined by the pointers
+its threads.txt lists. The join (`evals/units.jq`) runs once over the cases of every out directory,
+so one run and the same runs summarised as shards give one units line.
 
 `--max-cost` stops every run once the turn costs in all the runs' job logs, retried attempts'
 included, sum to more than it. A turn with no cost, or a cost below 0, also stops them, since the

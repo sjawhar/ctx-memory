@@ -365,18 +365,21 @@ summarize() {
         }'
     # The units: the join (evals/units.jq) over the cases of every out directory at once, so one
     # run and the same runs summarised as shards answer alike. Each case is joined by the unit its
-    # labels.json names and by the thread keys its runs recorded, or the pointers its threads.txt
-    # lists where no run recorded any. The judge lines go between the per-run line and the units
-    # line.
+    # labels.json names and by the thread keys its runs recorded (run.json's thread_keys, for
+    # either engine), read from the run directories of every out directory. The judge lines go
+    # between the per-run line and the units line.
     cases_json="$(for dir in "$@"; do jq -c '.cases' "$dir/plan.json"; done | jq -sc 'add')" ||
         die 'cannot read the out directories'"'"' cases'
     recorded="$(for dir in "$@"; do
         for file in "$dir"/runs/*/*/run.json; do
             [ -f "$file" ] || continue
             id="${file%/*/run.json}"
-            jq -c --arg id "${id##*/}" '{id: $id, keys: [(.requested // [])[] | strings]}' "$file" || exit 1
+            jq -c --arg id "${id##*/}" --arg file "$file" '
+                if (.thread_keys | type) == "array" and all(.thread_keys[]; type == "string")
+                then {id: $id, keys: .thread_keys}
+                else error("\($file) holds no thread_keys as evals/run-case.sh writes them") end' "$file" || exit 1
         done
-    done | jq -sc .)" || die 'cannot read the threads the runs recorded'
+    done | jq -sc .)" || die 'cannot read the thread keys the runs recorded'
     units_json="$(jq -nc -L "$evals" --argjson cases "$cases_json" --argjson recorded "$recorded" \
         'include "units"; units(with_recorded_threads($cases; $recorded))')" ||
         die 'cannot read the out directories'"'"' cases'

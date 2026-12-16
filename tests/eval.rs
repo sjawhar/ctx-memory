@@ -4398,9 +4398,67 @@ fn cases_of_one_thread_are_one_unit_though_they_list_other_messages() -> Result<
     for id in ["thread-root", "thread-reply"] {
         let run: Value =
             serde_json::from_slice(&fs::read(out.join("runs").join(id).join("1/run.json"))?)?;
+        for field in ["thread_keys", "requested"] {
+            assert_eq!(
+                run.get(field),
+                Some(&json!(["echo:C0EXAMPLE01/100"])),
+                "{id} {field}"
+            );
+        }
+    }
+    assert!(
+        printed.contains("eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)\n"),
+        "{printed}"
+    );
+    Ok(())
+}
+
+/// Under the windows engine too, two cases that list different messages of one thread are one
+/// unit: every run records the thread keys `ctx thread` names for its pointers, though windows
+/// finishes no thread of its own and requests none.
+#[test]
+fn cases_of_one_thread_are_one_unit_under_the_windows_engine() -> Result<()> {
+    let rig = judge_rig(
+        "eval-units-thread-windows",
+        &[
+            ("thread-root", &format!("{RECORD}\texists\tyes\n"), "", None),
+            (
+                "thread-reply",
+                &format!("{RECORD}\texists\tyes\n"),
+                "",
+                None,
+            ),
+        ],
+    )?;
+    fs::write(
+        rig.cases.join("thread-reply/threads.txt"),
+        "echo:C0EXAMPLE01/101\n",
+    )?;
+    let output = rig.run_on(
+        "out",
+        "1",
+        "2",
+        free_ports(2)?,
+        &["--max-cost", "5", "--engine", "windows"],
+        &[("STUB_WRITE", "1"), ("STUB_WINDOWS_SEQ", "0")],
+    )?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let out = rig.root.join("out");
+    for id in ["thread-root", "thread-reply"] {
+        let run: Value =
+            serde_json::from_slice(&fs::read(out.join("runs").join(id).join("1/run.json"))?)?;
         assert_eq!(
-            run.get("requested"),
-            Some(&json!(["echo:C0EXAMPLE01/100"])),
+            (
+                run.get("engine"),
+                run.get("thread_keys"),
+                run.get("requested")
+            ),
+            (
+                Some(&json!("windows")),
+                Some(&json!(["echo:C0EXAMPLE01/100"])),
+                Some(&json!([]))
+            ),
             "{id}"
         );
     }
@@ -4818,6 +4876,37 @@ fn one_run_and_its_shards_give_the_same_units_line() -> Result<()> {
         "eval: 2 units, k=1: pass^k 1.000 (95% interval 0.158–1.000)"
     );
     assert_eq!(units_line(&root, &[first, other])?, one_run);
+    Ok(())
+}
+
+/// The thread keys are read from every shard's run directories, not the first's alone: shard 1
+/// holds the case that lists the probe's `/100` and shard 2 the case that lists its reply `/101`,
+/// and each run recorded the one key both pointers name, so the two are one unit.
+#[test]
+fn every_shard_gives_its_runs_thread_keys() -> Result<()> {
+    let root = support::scratch("eval-units-shard-keys")?;
+    let key = "echo:C0EXAMPLE01/100";
+    let first = out_of_cases(&root, "first", &[("thread-root", None, &[key])])?;
+    let other = out_of_cases(
+        &root,
+        "other",
+        &[("thread-reply", None, &["echo:C0EXAMPLE01/101"])],
+    )?;
+    for (dir, id) in [(&first, "thread-root"), (&other, "thread-reply")] {
+        let run_dir = dir.join("runs").join(id).join("1");
+        fs::create_dir_all(&run_dir)?;
+        fs::write(
+            run_dir.join("run.json"),
+            json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null,
+                   "threads": 1, "thread_keys": [key], "requested": [key], "assigned": 1,
+                   "undone": []})
+            .to_string(),
+        )?;
+    }
+    assert_eq!(
+        units_line(&root, &[first, other])?,
+        "eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)"
+    );
     Ok(())
 }
 

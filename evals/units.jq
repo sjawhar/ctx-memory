@@ -16,12 +16,13 @@ def plan_case:
     and (.threads | type) == "array" and all(.threads[]; type == "string")
   then . else error("plan.json holds a case scripts/eval run does not write: \(.id? // tojson)") end;
 
-# The cases $cases with the thread keys their runs recorded, $recorded, one {id, keys} a run: a
-# replay's run.json `requested` holds the thread key `ctx thread` gave each pointer the case lists,
-# so two cases that list different messages of one thread are joined by that key. The runs of one
-# case contribute their keys together, so runs that disagree are joined by all of them. A case
-# whose runs recorded none keeps the pointers its threads.txt holds: the windows engine records no
-# `requested`, and neither does a case no run directory covers.
+# The cases $cases with the thread keys their runs recorded, $recorded, one {id, keys} a run: each
+# run's run.json `thread_keys` holds the key `ctx thread` gave each pointer the case lists, under
+# either engine, so two cases that list different messages of one thread are joined by that key.
+# The runs of one case contribute their keys together, so runs that disagree are joined by all of
+# them. A case whose runs recorded no key keeps the pointers its threads.txt lists: no run
+# directory holds a run.json for it, or `ctx thread` gave a windows run no answer, which that run
+# records as no key rather than refuse it (ctx names a key for every pointer it answers for).
 def with_recorded_threads($cases; $recorded):
   ($recorded | map(select((.keys | length) > 0)) | group_by(.id)
    | map({key: .[0].id, value: ([.[].keys[]] | unique)}) | from_entries) as $by_id
