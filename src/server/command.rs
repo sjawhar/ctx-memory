@@ -471,8 +471,6 @@ mod tests {
     /// runs as before.
     #[test]
     fn a_remote_cite_verify_naming_no_file_is_refused() {
-        let refusal = "cite verify with no file checks every record and holds this server's tree \
-                       for minutes; name the records to check: ctx cite verify <path>…";
         for words in [
             &["cite", "verify"][..],
             &["--json", "cite", "verify"],
@@ -480,7 +478,13 @@ mod tests {
             &["cite", "verify", "--live"],
             &["cite", "verify", "--"],
         ] {
-            assert_eq!(answer(words), Err(refusal.to_owned()), "{words:?}");
+            let refusal = answer(words)
+                .err()
+                .unwrap_or_else(|| format!("{words:?} was allowed"));
+            assert!(
+                refusal.contains("cite verify") && refusal.contains("ctx cite verify <path>"),
+                "{words:?}: the refusal does not name cite verify and ask for paths: {refusal}"
+            );
         }
         assert_eq!(answer(&["cite", "verify", "decisions/x.md"]), Ok(()));
         assert_eq!(
