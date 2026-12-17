@@ -39,6 +39,16 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// The real `name` on PATH, past the test's own stand-ins.
+fn real_command(name: &str) -> Result<PathBuf> {
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|dir| Path::new(dir).join(name))
+        .find(|candidate| candidate.is_file())
+        .context(format!("{name} on PATH"))
+}
+
 fn text(output: &Output) -> String {
     format!(
         "{}{}",

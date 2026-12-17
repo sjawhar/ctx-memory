@@ -2,7 +2,7 @@
 //! and a stop that ends its calls in flight and keeps its ledger right.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::judge::{judged_pair, ModelStandIn, CLAIM};
 use super::rig::kill_all;
-use super::{repo, support, text};
+use super::{real_command, repo, support, text};
 
 /// One judge process, with file-backed input so even a large record stays off the command line.
 fn judge_process(root: &Path, base: &str, item: &Value) -> Result<Command> {
@@ -84,16 +84,6 @@ fn ledger_entries(ledger: &Path) -> Result<Vec<(String, Value, Value)>> {
             ))
         })
         .collect()
-}
-
-/// The real `name` on PATH, past the test's own stand-ins.
-fn real_command(name: &str) -> Result<PathBuf> {
-    std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .map(|dir| Path::new(dir).join(name))
-        .find(|candidate| candidate.is_file())
-        .context(format!("{name} on PATH"))
 }
 
 #[test]

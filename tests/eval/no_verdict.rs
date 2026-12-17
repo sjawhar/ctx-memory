@@ -9,7 +9,7 @@ use std::process::Command;
 use anyhow::{Context as _, Result};
 
 use super::rig::{tree_hash, Rig, CASE, RECORD};
-use super::{printed_line_holds, refusal_holds, support, text};
+use super::{printed_line_holds, real_command, refusal_holds, support, text};
 
 /// Checks that run 1 of case [`CASE`] had no verdict twice: the line of the attempt tried once more
 /// and the error after the second, each naming `names` with the exit status 3 and then `figures`.
@@ -128,6 +128,27 @@ fn a_symlink_is_refused_whatever_the_scratch_directory_is_named() -> Result<()> 
         &["symlink", "tree/questions/ext"],
         &["3"],
     )?;
+    assert_eq!(rig.calls(), "", "no runner started: {printed}");
+    Ok(())
+}
+
+/// A listing that fails is not a listing of none: a `find` that exits non-zero and prints nothing
+/// while it lists the copy's symlinks, as one without `-printf` would, leaves the run with no
+/// verdict, rather than read as a tree that holds no symlink.
+#[test]
+fn a_symlink_listing_that_fails_leaves_the_run_no_verdict() -> Result<()> {
+    let rig = Rig::new("eval-find-fails")?;
+    support::write_executable(
+        &rig.bin.join("find"),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n*' -type l '*) exit 1 ;;\nesac\nexec '{}' \"$@\"\n",
+            real_command("find")?.display()
+        ),
+    )?;
+    let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    no_verdict_twice(&printed, &["symlinks", "tree"], &[])?;
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
     Ok(())
 }

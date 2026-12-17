@@ -114,10 +114,14 @@ esac
 # The copy's own top is read too: a `tree` or `data` that is itself a link would otherwise be
 # copied as one and written through. Each path found is named under the copy's own name, and no
 # path of the scratch directory reaches a pattern, so a name holding `|` or `[` reads as any other.
+# A find that fails, such as one without -printf, has listed nothing: no verdict either, rather
+# than a copy read as holding no symlink.
 refuse_symlinks() {
     [ ! -L "$1" ] || fail_setup "the case's $2 is a symlink"
-    found="$(find "$1" -mindepth 1 -type l -printf "$2/%P\n" 2>/dev/null | paste -sd, - | sed 's/,/, /g')"
-    [ -z "$found" ] || fail_setup "the case's $2 holds the symlink(s): $found"
+    found="$(find "$1" -mindepth 1 -type l -printf "$2/%P\n")" ||
+        fail_setup "cannot list the symlinks of the case's $2"
+    [ -z "$found" ] ||
+        fail_setup "the case's $2 holds the symlink(s): $(printf '%s\n' "$found" | paste -sd, - | sed 's/,/, /g')"
 }
 refuse_symlinks "$scratch/source" tree
 # A `.git` anywhere in the tree copy, a directory or a gitfile (`gitdir: <path>`), is a repository
