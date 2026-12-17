@@ -36,7 +36,7 @@ fn line_at(log: &str, line: &str) -> Result<usize> {
 }
 
 /// The container path: `--image` builds evals/Dockerfile on the image and runs each run in a
-/// container of what it built, on a network of its own (no `--network host`) given the model
+/// container of what it built, on docker's default bridge (no `--network host`) given the model
 /// gateway's address as the host resolves it, with the case mounted read-only and each setting
 /// passed by name, so no value is on docker's command line. The run is scored, and the container
 /// and the image the eval built are removed.
@@ -160,7 +160,7 @@ fn a_case_path_holding_a_colon_is_mounted_whole() -> Result<()> {
     Ok(())
 }
 
-/// An `--image` run's container cannot reach the host's own loopback from its network, so a
+/// An `--image` run's container cannot reach the host's own loopback from docker's bridge, so a
 /// gateway there is refused before anything is built, as is one the host cannot resolve; the
 /// eval prints one line why and starts nothing.
 #[test]

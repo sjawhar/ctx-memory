@@ -117,7 +117,7 @@ impl Rig {
     }
 
     /// `scripts/eval run` of the rig's cases into `out`, before its --installed or --image. A
-    /// docker rig's runs name [`GATEWAY`] as the model gateway: a container on its own network
+    /// docker rig's runs name [`GATEWAY`] as the model gateway: a container on docker's bridge
     /// cannot reach the host's loopback, where the other rigs' runs name one.
     pub(super) fn command(&self, out: &str, k: &str, jobs: &str, port_base: u16) -> Command {
         let mut command = eval(&self.root, &self.bin);

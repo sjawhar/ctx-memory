@@ -51,9 +51,10 @@
 # is refused. A judge that gives no usable answer for a run's claim leaves the run with no verdict,
 # as a run that could not be set up has.
 #
-# --image builds evals/Dockerfile on the image and runs each run in a container of it, on a
-# network of its own (docker's bridge) given only the model gateway's address, its server on the
-# slot's port inside it (--port-base and up, one a concurrent run). --installed
+# --image builds evals/Dockerfile on the image and runs each run in a container of it, on
+# docker's default bridge network with the model gateway's address added, its server on the
+# slot's port inside it (--port-base and up, one a concurrent run): no process outside the
+# container reaches that server, while its outbound traffic is not limited. --installed
 # runs evals/run-case.sh here, with the runner and ctx on PATH, as inside an image of the runner.
 # --max-cost stops every run once the turns' costs in all the runs' job logs and the judge's calls
 # pass it, as scripts/replay-probe stops its container; a turn or a judge call with no cost counts
@@ -352,12 +353,14 @@ fi
 case "$engine" in replay | windows) ;; *) die "--engine must be replay or windows: '$engine'" ;; esac
 [ -n "${CTX_MODEL_BASE_URL:-}" ] || die 'CTX_MODEL_BASE_URL is required: the runner sends its model calls there'
 [ -n "${ANTHROPIC_API_KEY:-}" ] || die 'ANTHROPIC_API_KEY is required: the key the runner gives its model calls'
-# An --image run's container runs on a network of its own, docker's default bridge, not the
-# host's: no other process on the host can reach the server inside it, and no host port bears on
-# it. The one address the run needs outside is the model gateway's. Its name is resolved here, as
-# the host resolves it (a tailnet name among them, which the bridge's DNS cannot resolve), and each
-# container is given it with --add-host; an IP literal needs none. A loopback address is the
-# host's own, which a container on its own network cannot reach, so it is refused.
+# An --image run's container runs on docker's default bridge, not the host's network: no process
+# on the host or in another container can reach the server inside it, which listens on the
+# container's own loopback, and no host port bears on it. The bridge does not limit the
+# container's outbound traffic. The one address the run needs outside is the model gateway's. Its
+# name is resolved here, as the host resolves it (a tailnet name among them, which the bridge's
+# DNS cannot resolve), and each container is given it with --add-host; an IP literal needs none.
+# A loopback address is the host's own, which a container on the bridge cannot reach, so it is
+# refused.
 gateway_hosts=()
 if [ -n "$image" ]; then
     gateway="${CTX_MODEL_BASE_URL#*://}"
@@ -375,7 +378,7 @@ if [ -n "$image" ]; then
     fi
     case "$address" in
     127.* | 0.0.0.0 | '[::1]' | '[::]')
-        die "CTX_MODEL_BASE_URL's host $gateway is $address, the host's own, which an --image run's container cannot reach from its network"
+        die "CTX_MODEL_BASE_URL's host $gateway is $address, the host's own, which an --image run's container cannot reach from docker's bridge"
         ;;
     esac
 fi
@@ -828,8 +831,8 @@ fi
 
 while :; do
     # Launch into each free slot, while runs wait and nothing stopped the eval: a local run's only
-    # once its port is free on this host, where its server binds; a container's server binds in the
-    # container's own network, where no host port bears on it. A launch returns at once, a
+    # once its port is free on this host, where its server binds; a container's server binds on
+    # the container's own loopback, where no host port bears on it. A launch returns at once, a
     # container's create included, so the cost watch below keeps its pace while the daemon
     # creates a container.
     if [ -z "$stop_reason" ]; then
