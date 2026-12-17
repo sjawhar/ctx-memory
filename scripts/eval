@@ -14,9 +14,9 @@
 # where <judge>, for a judge other than the pinned evals/judge.json, is
 #   --judge <judge.json> --judge-sha256 <its sha256> --prompt-sha256 <its prompt's sha256>
 #
-# `run` prints `eval: case <id> run <k>: pass|fail|gap <reason>` as each run ends, then the
+# `run` prints `eval: case <id> run <k>: pass|fail <reason>` as each run ends, then the
 # summary: the cost line, with the cost a run and the total --max-cost is held to; the per-run
-# pass rate with its interval; the runs the fixture refused, where there are any; the judge's two
+# pass rate with its interval; the runs a write of which the fixture refused, where there are any; the judge's two
 # lines when it was calibrated; pass^k over units and, last, C-eval's summary line:
 #   eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass rate <r>
 # A reader finds each line by its prefix (evals/README.md). It writes the cases, each with the
@@ -141,8 +141,8 @@ judge_cost() {
     fi
 }
 
-# Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`, the outcome `pass`,
-# `fail` or the `gap` of a write the fixture refused (evals/score.jq). The judge's
+# Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`; a write the fixture
+# refused is named in the reason (evals/score.jq). The judge's
 score_run() {
     local report
     local -a judged=(--argjson judge '[]')
@@ -384,13 +384,14 @@ summarize() {
         for dir in "$@"; do [ ! -f "$dir/retries.tsv" ] || sed '/^$/d; s/^/retry\t/' "$dir/retries.tsv"; done
     } | awk -F '\t' -v calibration="$calibration" '
         function bad(file) {print "eval: cannot read a line of " file ": " substr($0, index($0, "\t") + 1) > "/dev/stderr"; failed = 1; exit 1}
-        $1 == "run" && ((NF != 10 && NF != 12) || ($5 != "unknown" && $5 !~ /^[0-9]+([.][0-9]+)?$/) || $6 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ \
-            || (NF == 12 && (($11 != "unknown" && $11 !~ /^[0-9]+([.][0-9]+)?$/) || $12 !~ /^[0-9]+$/))) {bad("runs.tsv")}
+        $1 == "run" && ((NF != 10 && NF != 12 && NF != 13) || ($5 != "unknown" && $5 !~ /^[0-9]+([.][0-9]+)?$/) || $6 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ \
+            || (NF >= 12 && (($11 != "unknown" && $11 !~ /^[0-9]+([.][0-9]+)?$/) || $12 !~ /^[0-9]+$/)) \
+            || (NF == 13 && $13 !~ /^[0-9]+$/)) {bad("runs.tsv")}
         $1 == "retry" && ((NF != 7 && NF != 9) || $5 !~ /^[0-9]+([.][0-9]+)?$/ || $6 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ \
             || (NF == 9 && (($8 != "unknown" && $8 !~ /^[0-9]+([.][0-9]+)?$/) || $9 !~ /^[0-9]+$/))) {bad("retries.tsv")}
         $1 == "retry" {rn++; rs += $5; if ($6 == 0) ru++; if (NF == 9) {if ($8 == "unknown") ju++; else rs += $8}; next}
         $5 == "unknown" {u++} {n++; turns += $6; nocost += $7; if ($5 != "unknown") s += $5}
-        NF == 12 {jc += $12; if ($11 == "unknown") ju++; else js += $11}
+        $1 == "run" && NF >= 12 {jc += $12; if ($11 == "unknown") ju++; else js += $11}
         END {
             if (failed) exit 1
             split(calibration, c, " ")
@@ -402,8 +403,11 @@ summarize() {
         judged="$(judge_lines "$lowest" "$shards")" || die 'cannot read the out directories'"'"' calibrations'
         rm -f -- "$lowest"
     fi
-    printf '%s\n' "$rows" | cut -f 1-3 |
-        awk -F '\t' -v OFS='\t' 'FILENAME == ARGV[1] {unit[$1] = $2; next} {print $1, $2, $3, unit[$1]}' \
+    # Each run with its case's unit and the writes the fixture refused of it; a line written before
+    # that column existed refused none.
+    printf '%s\n' "$rows" |
+        awk -F '\t' -v OFS='\t' '{print $1, $2, $3, (NF >= 12 ? $12 : 0)}' |
+        awk -F '\t' -v OFS='\t' 'FILENAME == ARGV[1] {unit[$1] = $2; next} {print $1, $2, $3, unit[$1], $4}' \
             <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$units_json") - |
         EVAL_JUDGE_LINES="$judged" awk -F '\t' -f "$evals/stats.awk"
 }
@@ -942,7 +946,7 @@ finish_judging() {
 # `judged`, and $4 why), tried once more or counted as an error.
 conclude_run() {
     local id="$1" n="$2" unready="$3" why="$4" dir result outcome reason cost turns nocost wall threads exit_code
-    local cost_line judge_line judge_spent judge_calls judge_unknown
+    local cost_line judge_line judge_spent judge_calls judge_unknown refused
     dir="$out/runs/$id/$n"
     if ! cost_line="$(run_cost "$dir")"; then
         stop_all "cannot read the model cost of case $id run $n"
@@ -982,8 +986,9 @@ conclude_run() {
     wall="$(jq -r '.ended - .started' "$dir/run.json")"
     exit_code="$(jq -r '.exit' "$dir/run.json")"
     threads="$(content_lines "$cases_dir/$id/threads.txt" | wc -l)"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$n" "$outcome" "$cost" "$turns" "$nocost" "$threads" \
-        "$wall" "$exit_code" "$judge_spent" "$judge_calls" >>"$out/runs.tsv"
+    refused="$(jq -r '.gaps | length' "$dir/run.json")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$n" "$outcome" "$cost" "$turns" "$nocost" "$threads" \
+        "$wall" "$exit_code" "$judge_spent" "$judge_calls" "$refused" >>"$out/runs.tsv"
     finished=$((finished + 1))
 }
 

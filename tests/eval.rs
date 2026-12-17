@@ -109,11 +109,11 @@ fn score_files(label: &str, expect: &str, end: &[Value], run: &Value) -> Result<
     Ok(output)
 }
 
-/// A write the server refused for a link to a record the case holds no file for is the fixture's
-/// limit, not the engine's work: the run's outcome is its own, `gap`, named by the record whose
-/// write was refused, whatever the expectations say.
+/// A write the server refused for a link to a record the case holds no file for is named first in
+/// a failing run's reasons, so a reader sees the fixture's limit beside what did not hold; the
+/// outcome is the expectations', as any other run's.
 #[test]
-fn a_refused_write_gives_the_run_its_own_outcome() -> Result<()> {
+fn a_refused_write_is_named_in_the_runs_reasons() -> Result<()> {
     let end = [record(
         "questions/q.md",
         true,
@@ -124,14 +124,14 @@ fn a_refused_write_gives_the_run_its_own_outcome() -> Result<()> {
                      "threads": 1, "requested": ["echo:C1/100"], "gaps": ["questions/q.md"],
                      "assigned": 1, "undone": []});
     let output = score_files(
-        "eval-gap-outcome",
-        "questions/q.md\tstatus\topen\n",
+        "eval-gap-reason",
+        "questions/q.md\tstatus\tanswered\n",
         &end,
         &run,
     )?;
     assert_eq!(
         text(&output),
-        "gap\tfixture gap: questions/q.md; 1 of 1 expectations met\n"
+        "fail\tthe fixture refused 1 write(s) for a link to a record the case holds no file for: questions/q.md (and 1 more); 0 of 1 expectations met\n"
     );
     Ok(())
 }
@@ -1253,12 +1253,12 @@ fn a_case_whose_record_links_outside_itself_takes_the_write() -> Result<()> {
 }
 
 /// A write the server refuses for a link to a record the case holds no file for is the fixture's
-/// limit: run.json names the record, the run's outcome is its own `gap`, and the summary counts
-/// it apart from the engine's passes and fails, so no rate reads it. The refused case's record
-/// asks for a link to a record no file holds, which its starting tree did not hold either; the
-/// other case is answered as any case is.
+/// limit: run.json names the record, the run's reason names the refusal, and the summary counts
+/// such runs beside its rates, which read them as they scored. The refused case's record asks for
+/// a link to a record no file holds, which its starting tree did not hold either, and the case
+/// then fails its own expectation; the other case is answered as any case is.
 #[test]
-fn a_write_the_fixture_refuses_is_counted_apart() -> Result<()> {
+fn a_refused_write_is_named_and_counted_beside_the_rates() -> Result<()> {
     let expect = format!("{RECORD}\tstatus\tanswered\n");
     let rig = judge_rig(
         "eval-fixture-gap",
@@ -1281,19 +1281,42 @@ fn a_write_the_fixture_refuses_is_counted_apart() -> Result<()> {
         serde_json::from_slice(&fs::read(rig.root.join("out/runs/gap-case/1/run.json"))?)?;
     assert_eq!(run.get("gaps"), Some(&json!([RECORD])), "{run}");
     for line in [
-        format!("eval: case gap-case run 1: gap fixture gap: {RECORD}"),
+        // The refused run is scored by its expectations, with the refusal named first.
+        format!("eval: case gap-case run 1: fail the fixture refused 1 write(s) for a link to a record the case holds no file for: {RECORD} (and 1 more); 0 of 1 expectations met\n"),
         "eval: case read-case run 1: pass 1 of 1 expectations met\n".to_owned(),
-        // A run the fixture refused is read by nothing, so no rate counts it or its case.
-        "eval: fixture gaps: 1 runs of 1 cases, left out of every rate\n".to_owned(),
-        "eval: per-run pass rate 1.000 (95% interval 0.025–1.000), 1 of 1 runs\n".to_owned(),
-        "eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)\n".to_owned(),
+        "eval: fixture gaps: 1 runs of 1 cases had a write refused, counted in every rate\n".to_owned(),
+        "eval: per-run pass rate 0.500 (95% interval 0.013–0.987), 1 of 2 runs\n".to_owned(),
+        "eval: 1 units, k=1: pass^k 0.000 (95% interval 0.000–0.975)\n".to_owned(),
     ] {
         assert!(printed.contains(&line), "{line}: {printed}");
     }
     assert_eq!(
         printed.lines().last().unwrap_or_default(),
-        "eval: 1 cases, k=1: pass^k 1.000 (95% interval 0.025–1.000), per-run pass rate 1.000"
+        "eval: 2 cases, k=1: pass^k 0.500 (95% interval 0.013–0.987), per-run pass rate 0.500"
     );
+    Ok(())
+}
+
+/// A run whose write the fixture refused and whose expectations all hold passes: a refusal can
+/// only cost a run that would otherwise pass, so a run that recovered is read as it scored.
+#[test]
+fn a_run_that_recovered_from_a_refusal_passes() -> Result<()> {
+    let end = [record(
+        "questions/q.md",
+        true,
+        &json!({"status": "open"}),
+        &[],
+    )];
+    let run = json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null,
+                     "threads": 1, "requested": ["echo:C1/100"], "gaps": ["questions/q.md"],
+                     "assigned": 1, "undone": []});
+    let output = score_files(
+        "eval-gap-recovered",
+        "questions/q.md\tstatus\topen\n",
+        &end,
+        &run,
+    )?;
+    assert_eq!(text(&output), "pass\t1 of 1 expectations met\n");
     Ok(())
 }
 
@@ -1310,7 +1333,7 @@ fn a_case_tree_with_a_symlink_has_no_verdict() -> Result<()> {
     let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let why = "exit 3: eval-run: the case's tree holds the symlink(s): questions/elsewhere.md";
+    let why = "exit 3: eval-run: the case's tree holds the symlink(s): tree/questions/elsewhere.md";
     for line in [
         format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
         format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
@@ -1318,6 +1341,67 @@ fn a_case_tree_with_a_symlink_has_no_verdict() -> Result<()> {
         assert!(printed.contains(&line), "{line}: {printed}");
     }
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
+    Ok(())
+}
+
+/// The sha256 of every file under `dir`, path by path, so a test can show it unchanged.
+fn tree_hash(dir: &Path) -> Result<String> {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("find . -type f | sort | xargs -r sha256sum")
+        .current_dir(dir)
+        .output()?;
+    anyhow::ensure!(output.status.success(), "{}", text(&output));
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// The case's `tree` or `data` being itself a symlink is refused too, and nothing is written
+/// through it: a `tree` that links to a directory outside the case would otherwise be committed
+/// there (its `.git` written into it), and a window that links out would take the deltas the
+/// harness writes.
+#[test]
+fn a_case_whose_tree_or_data_is_a_link_writes_nothing_through_it() -> Result<()> {
+    for (label, link, target, named) in [
+        ("eval-case-tree-link", "tree", "real-tree", "tree"),
+        (
+            "eval-case-window-link",
+            "data/windows/20261101T010000Z-0000",
+            "real-window",
+            "data/windows/20261101T010000Z-0000",
+        ),
+    ] {
+        let rig = Rig::new(label)?;
+        let case = rig.cases.join(CASE);
+        let outside = rig.root.join(target);
+        // The link's target is a directory of its own, outside the case, named absolutely as a
+        // case built by hand elsewhere would name it.
+        fs::rename(case.join(link), &outside)?;
+        std::os::unix::fs::symlink(&outside, case.join(link))?;
+        let before = tree_hash(&outside)?;
+        let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
+        let printed = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{label}: {printed}");
+        let why = format!(
+            "exit 3: eval-run: the case's {} holds the symlink(s): {named}",
+            named.split('/').next().unwrap_or(named)
+        );
+        assert!(
+            printed.contains(&format!(
+                "eval: case {CASE} run 1: error: could not be set up twice ({why})\n"
+            )),
+            "{label}: {printed}"
+        );
+        assert_eq!(rig.calls(), "", "{label}: no runner started: {printed}");
+        assert!(
+            !outside.join(".git").exists(),
+            "{label}: the harness wrote through the link"
+        );
+        assert_eq!(
+            tree_hash(&outside)?,
+            before,
+            "{label}: the link's target changed"
+        );
+    }
     Ok(())
 }
 
@@ -2664,7 +2748,7 @@ fn a_runner_that_exits_non_zero_fails_its_run_and_is_not_retried() -> Result<()>
     );
     let runs = fs::read_to_string(rig.root.join("out/runs.tsv"))?;
     assert!(
-        runs.starts_with(&format!("{CASE}\t1\tfail\t")) && runs.ends_with("\t1\t0.000000\t0\n"),
+        runs.starts_with(&format!("{CASE}\t1\tfail\t")) && runs.ends_with("\t1\t0.000000\t0\t0\n"),
         "{runs}"
     );
     let windows = rig.run(

@@ -24,8 +24,8 @@
 #                the thread keys the server names for them, whatever the engine, by which the
 #                summary joins the cases of one thread (evals/units.jq); requested those keys again
 #                for a replay, which must finish them, and none for windows; gaps the records whose
-#                write the server refused for a link the case holds no file for, the fixture's
-#                limit, which the scorer reads as the run's own outcome; assigned the threads the
+#                write the server refused for a link the case holds no file for, which the scorer
+#                names in the run's reasons; assigned the threads the
 #                replay's workers were given; undone the requested threads no worker finished
 # It exits 0 once those files are written, whatever the runner did (run.json's exit and left say
 # that), and 3 when it could not set the run up, read the state it decides by or read its end
@@ -108,11 +108,17 @@ esac
 [ "$(printf '%s\n%s\n' "$CTX_VERSION_MIN" "$ctx_version" | sort -V | head -n 1)" = "$CTX_VERSION_MIN" ] ||
     fail_setup "the image's ctx is $ctx_version, older than the $CTX_VERSION_MIN this eval reads results by"
 
-# A case tree is copied, and `cp -R` keeps a symlink a symlink, so a link through one would reach
-# outside the copy: the case directory itself, or any path the symlink names. A case holds its own
-# records and no link out of the copy, so one is a case built wrong and no verdict.
-symlinks="$(find "$scratch/source" -type l -printf '%P\n' 2>/dev/null | paste -sd, - | sed 's/,/, /g')"
-[ -z "$symlinks" ] || fail_setup "the case's tree holds the symlink(s): $symlinks"
+# A case is copied, and `cp -R` keeps a symlink a symlink, so a link through one would reach
+# outside the copy: the case directory itself, or any path the link names. A case holds its own
+# records and windows and no link out of the copy, so one is a case built wrong and no verdict.
+# The copy's own top is read too (`-printf '%p\n'` prints the start point's path, which `%P`
+# leaves empty): a `tree` or `data` that is itself a link would otherwise be copied as one and
+# written through.
+refuse_symlinks() {
+    found="$(find "$1" -type l -printf '%p\n' 2>/dev/null | sed "s|^$1|$2|" | paste -sd, - | sed 's/,/, /g')"
+    [ -z "$found" ] || fail_setup "the case's $2 holds the symlink(s): $found"
+}
+refuse_symlinks "$scratch/source" tree
 
 git -C "$scratch/source" init -q -b main
 git -C "$scratch/source" config user.name 'ctx eval'
@@ -123,6 +129,7 @@ git -C "$scratch/source" commit -qm 'Eval case tree' || fail_setup 'cannot commi
 # The data directory: the case's windows and whatever else its data/ holds, each window with the
 # record delta the fetch would have written beside it.
 cp -R "$case_dir/data" "$scratch/data"
+refuse_symlinks "$scratch/data" data
 # Every ctx call but the runner's reads this copy and no server: an empty CTX_SERVER also sets
 # aside a server a user config names.
 local_ctx() {
@@ -332,7 +339,7 @@ work="$(jq -sc --argjson requested "$requested" '
 # the records it is about leaves out the records they link to, so a correct write that adds such a
 # link is refused. Each line of the log that is JSON says what it refused and for which record;
 # anything else in it, such as the runner's own words, is no refusal. The scorer reads these as
-# the run's own outcome (evals/score.jq).
+# the run's reasons, and the summary counts the runs that had one (evals/score.jq).
 gaps="$(jq -Rsc '[splits("\n") | fromjson?
     | select(.result? == "refused" and (((.refusals // []) | index("gap")) != null))
     | (.path // "(unnamed)") | strings] | unique' "$out/server.log" 2>/dev/null)" || gaps=''

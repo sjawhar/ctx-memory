@@ -37,14 +37,17 @@ verdict rather than a reading of the engine.
 
 A write that adds such a link is still refused, and that is the fixture's limit: the case holds no
 file for the record a correct answer would link, and the harness cannot tell that from an engine
-linking a record production lacks either. `evals/run-case.sh` records each refusal in `run.json`'s
-`gaps`, the scorer gives such a run its own outcome, `gap`, with the reason `fixture gap: <path>`,
-and the summary counts those runs apart: the run, its case, and a unit whose every case was
-refused, are in no rate, and the gaps line says how many were left out.
+linking a record production lacks either, since the server's log names the record written and what
+it refused for, not the link's target. So a refusal can only cost a run that would otherwise
+pass, the same way for every engine, and the eval leaves the bias there rather than drop runs,
+which would favour an engine that links records nobody holds. `evals/run-case.sh` records each
+refusal in `run.json`'s `gaps`, the scorer names them first in the run's reasons, and the summary
+counts the runs and cases that had one beside its rates, which read those runs as they scored.
 
-The case directory itself is only read: the harness copies the tree and serves the copy. A case
-tree that holds a symlink is refused before the copy is committed, since `cp -R` keeps the link
-and a read through it would leave the copy.
+The case directory itself is only read: the harness copies `tree` and `data` and works in the
+copies. A symlink anywhere in either copy, the copy's own top among them, is refused before
+anything is written, since `cp -R` keeps the link and a read or a write through it would leave
+the copy.
 
 ### What expect.txt says
 
@@ -257,10 +260,9 @@ eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass 
 A reader finds each line by its prefix (`eval: cost `, `eval: per-run pass rate `,
 `eval: fixture gaps: `, `eval: judge <model>: agreement `, `eval: judge agreement 95% interval `,
 `eval: <units> units, ` and, last, C-eval's `eval: <cases> cases, `), not by its place: the gaps
-line is there only where the fixture refused a run, the two judge lines only when the eval
+line is there only where the fixture refused a write, the two judge lines only when the eval
 calibrated the judge, and `run` prints those two once more right after the calibration, before
-any run. Every rate is over what the fixture could read, so `<cases>` and `<units>` count the
-cases and units no refusal left out.
+any run. Every run counts in the rates, a run whose write the fixture refused among them.
 
 All intervals are two-sided 95% Clopper–Pearson. The per-run interval treats the runs as
 independent; runs of one case are not, so that interval is narrower than the truth. Cases are not

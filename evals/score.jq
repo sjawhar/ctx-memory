@@ -1,10 +1,9 @@
 # The scorer of one eval run (evals/README.md, "What expect.txt says"): it compares the end state
 # evals/run-case.sh read with the case's expect.txt and answers {outcome, met, total, reasons}.
 # outcome is "pass" when the runner exited 0, left no work (run.json's left) and every expectation
-# holds, "gap" when the server refused a write of the run for a link to a record the case holds no
-# file for (run.json's gaps), which is the fixture's limit and no reading of the engine, else
-# "fail"; reasons says, for each expectation that does not hold, what was wanted and what the end
-# state holds.
+# holds, else "fail"; reasons says, for each expectation that does not hold, what was wanted and
+# what the end state holds, and names the writes the server refused for a link the case holds no
+# file for (run.json's gaps), which can only cost a run that would otherwise pass.
 #
 #   jq -n -L evals --rawfile expect <case>/expect.txt --slurpfile end <run>/end.jsonl \
 #      --slurpfile run <run>/run.json --slurpfile judge <run>/judge.jsonl -f evals/score.jq
@@ -124,12 +123,12 @@ def named: "\(.field) \(.values | join("|"))\(if .claim then " asserting \"\(.cl
       elif $run.undone != [] then ["the engine left \($run.undone | length) of the case's \($run.requested | length) thread(s) undone: \($run.undone | join(", "))"]
       else [] end)
    ) as $runner
-# A write the server refused for a `gap` is the fixture's limit, not the engine's work: the case
-# holds no file for a record the written record links to (evals/run-case.sh). Such a run has its
-# own outcome, counted apart from the engine's passes and fails (evals/stats.awk).
-| {outcome: (if ($run.gaps | length) > 0 then "gap"
-             elif ($reasons | length) == 0 and ($runner | length) == 0 then "pass"
-             else "fail" end),
-   met: $met, total: $total,
-   reasons: (if ($run.gaps | length) > 0 then ["fixture gap: \($run.gaps | join(", "))"] else [] end
-             + $runner + $reasons)}
+# A write the server refused for a `gap` is named in the run's reasons, and the summary counts
+# those runs beside its rates (evals/stats.awk). It is no outcome of its own: the server's log
+# names the record written and the kinds it refused for, not the link's target, so a link to a
+# record production holds, which the case leaves out, reads the same as a link to a record nobody
+# holds, which is the engine's own error. Such a refusal can only cost a run that would otherwise
+# pass, the same way for every engine, so the run is scored by its expectations as any other is.
+| (if ($run.gaps | length) > 0 then ["the fixture refused \($run.gaps | length) write(s) for a link to a record the case holds no file for: \($run.gaps | join(", "))"] else [] end) as $gaps
+| {outcome: (if ($reasons | length) == 0 and ($runner | length) == 0 then "pass" else "fail" end),
+   met: $met, total: $total, reasons: ($gaps + $runner + $reasons)}
