@@ -1811,7 +1811,7 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>> {
 /// The sha256 of probes/replay's tree and data: each file's relative path and bytes, in path
 /// order. The public cases are copies of them, so a change there is a change to every public
 /// case, and this pin makes it one a reviewer sees.
-const PROBE_DIGEST: &str = "8d3c696d02db4bbb892e6aa6bcadfb50e13b26623740f7ffb38c1823a29f84a0";
+const PROBE_DIGEST: &str = "2f3ee5c01cdfcad2b4ee072b45d1ce1efd608e018890f92e157db7ada086c021";
 
 fn probe_digest(probe: &Path) -> Result<String> {
     use sha2::{Digest as _, Sha256};
