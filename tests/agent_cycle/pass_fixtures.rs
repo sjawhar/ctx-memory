@@ -63,6 +63,7 @@ pass="$TEST_PASS"
 nonce=0123456789abcdef0123456789abcdef
 AGENT_USER=ctx-agent
 SESSION_MINUTES=50
+SESSION_STOP_MINUTES=25
 CTX_INGEST_WORKERS=2
 CTX_SESSION="$run_name"
 running_sessions=
@@ -100,6 +101,7 @@ start_session() {
     session_key="${session_dir##*/}"
     session_key="${session_key#"$run_name".}"
     printf '%s\n' "${session_dir##*/}" >> "$TEST_ROOT/starts"
+    printf '%s %s\n' "${session_dir##*/}" "${4-}" >> "$TEST_ROOT/stops"
     jq -nc --arg session "${session_dir##*/}" --arg prompt "$3" '{session:$session,prompt:$prompt}' >> "$TEST_ROOT/prompts"
     session_events="$TEST_ROOT/events-$session_key"
     [ -f "$session_events" ] || session_events="$TEST_ROOT/events-done"

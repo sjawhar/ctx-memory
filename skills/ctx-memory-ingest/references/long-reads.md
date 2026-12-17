@@ -16,8 +16,9 @@ are not the whole history; do not drain the omitted history automatically.
 ## A message read in parts
 
 `ctx_resolve` of one pointer without `thread` returns an answer over its limit in parts.
-Each part is JSON: `{"pointer", "sha256", "part", "parts", "minutes_left", "text"}`. The call
-returns part 1; ask for each other part with the same one pointer, `part: <k>` and that `sha256`. The
+Each part is JSON: `{"pointer", "sha256", "part", "parts", "minutes_left", "stop_at_minutes",
+"text"}`. The call returns part 1; ask for each other part with the same one pointer,
+`part: <k>` and that `sha256`. The
 `text` of parts 1 to `parts`, joined in that order, is ctx's whole JSON answer for the
 message. Read every part before you judge the message. Then write its records and give it
 its disposition, as for any other message.
@@ -28,13 +29,21 @@ Read every part, however many there are: no count of parts is too many to read. 
 whose parts you cannot all read in this session stays waiting: give it no disposition and
 name it in your report, as the message case below says.
 
-`minutes_left` is how many minutes are left before your time limit stops this session. A
-session stopped at its limit ends without its result line, and then none of its
-dispositions is recorded, those of the other messages too. So before you ask for the next
-part, look at the last part's `minutes_left`: when `minutes_left` is under 25, stop reading
-parts. Give that message no disposition, name it in your report, and end with your result
-line. A session needs up to about 25 minutes after its last read to write its records and
-finish.
+`minutes_left` is how many minutes are left before your time limit stops this session,
+read as the part is returned. `stop_at_minutes` is how many a session of your kind needs
+after its last read to write its records and finish. A session stopped at its limit ends
+without its result line, and then none of its dispositions is recorded, those of the other
+messages too. Whenever a part, one you read again included, says `minutes_left` under
+`stop_at_minutes` and you have not finished that message, stop work on it, give it no
+disposition, name it in your report, and end with your result line. When `minutes_left`
+is null, no end time was given; read on.
+
+The tool checks the clock too: a part you ask for, part 1, a later part or one you read
+again, when fewer minutes are left than `stop_at_minutes`, is refused with "<m> minutes
+left, under this session's <s>: stop reading this message's parts, give it no disposition,
+name it in your report, and end with your result line." Do what it says. Work on the
+other messages can take long enough that part 1 had time to spare and a later part does
+not.
 
 One complete read serves the message wherever you need it. When several waiting windows
 list it, give it its disposition in every one of them, and do not read it again for each:

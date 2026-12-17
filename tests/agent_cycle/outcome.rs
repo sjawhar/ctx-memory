@@ -41,6 +41,9 @@ pub(crate) struct Verdict {
     pub(crate) moves: Vec<String>,
     /// The disposition ledger once the runner is done: each window's file by window id.
     pub(crate) ledger: BTreeMap<String, String>,
+    /// The stop threshold each session the runner started was given, in order (`run_session`'s
+    /// fourth argument).
+    pub(crate) stops: Vec<String>,
 }
 
 impl Verdict {
@@ -127,13 +130,17 @@ pub(crate) fn verdict(attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<V
         .position(|line| line.starts_with(MODE_SELECTION))
         .context("run-cycle.sh has no mode selection")?;
     let after_launch = lines.get(selection..).unwrap_or_default().join("\n");
-    let minutes = lines
-        .iter()
-        .find_map(|line| line.strip_prefix("SESSION_MINUTES="))
-        .context("run-cycle.sh sets no SESSION_MINUTES")?;
+    let setting = |name: &str| {
+        lines
+            .iter()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .with_context(|| format!("run-cycle.sh sets no {name}"))
+    };
+    let minutes = setting("SESSION_MINUTES")?;
+    let stop = setting("SESSION_STOP_MINUTES")?;
 
     let dir = scratch("verdict")?;
-    let outcome = run_after_launch(&dir, minutes, &after_launch, attempts, around);
+    let outcome = run_after_launch(&dir, (minutes, stop), &after_launch, attempts, around);
     remove_scratch(&dir)?;
     outcome
 }
@@ -254,9 +261,10 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
 
 /// The stand-in for `run_session`: it leaves the session's events in the capture beside its
 /// transcript directory, its status beside it (or what `status-written-<n>` holds) and its time
-/// limit there as `start_session` keeps it, installs the termination trap `start_session`
-/// installs, marks the session terminated as `terminate_sessions` does when `terminated-<n>` is
-/// there, and sends the runner that signal as the first session ends when `term-session` is there.
+/// limit there as `start_session` keeps it, notes the stop threshold it was given in `stops`,
+/// installs the termination trap `start_session` installs, marks the session terminated as
+/// `terminate_sessions` does when `terminated-<n>` is there, and sends the runner that signal as
+/// the first session ends when `term-session` is there.
 const SESSION_STAND_IN: &str = r#"run_session() {
 	trap terminate_sessions TERM INT HUP
 	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
@@ -268,6 +276,7 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	cp "$VERDICT_DIR/events-$attempt" "$1.events.json"
 	cp "$VERDICT_DIR/status-$attempt" "$1.status"
 	printf '%s\n' "$2" >"$1.minutes"
+	printf '%s\n' "${4-}" >>"$VERDICT_DIR/stops"
 	if [ -f "$VERDICT_DIR/status-written-$attempt" ]; then
 		cp "$VERDICT_DIR/status-written-$attempt" "$1.status"
 	fi
@@ -279,9 +288,11 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	return "$(cat "$VERDICT_DIR/status-$attempt")"
 }"#;
 
+/// Runs `after_launch`, run-cycle.sh's post-session code, with its `SESSION_MINUTES` and
+/// `SESSION_STOP_MINUTES` (`minutes`, `stop`), after staging what `attempts` and `around` set up.
 fn run_after_launch(
     dir: &Path,
-    minutes: &str,
+    (minutes, stop): (&str, &str),
     after_launch: &str,
     attempts: &[Attempt<'_>],
     around: &Around<'_>,
@@ -316,6 +327,7 @@ fn run_after_launch(
 cycle_checked_through={MARKER_BEFORE}
 passed_unreadable=
 SESSION_MINUTES={minutes}
+SESSION_STOP_MINUTES={stop}
 AGENT_USER=ctx-agent
 pass=
 windows=1
@@ -383,6 +395,11 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
             .map(str::to_owned)
             .collect(),
         ledger,
+        stops: std::fs::read_to_string(dir.join("stops"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect(),
     })
 }
 
@@ -928,6 +945,32 @@ fn a_cycle_with_no_final_answer_fails() -> Result<()> {
         &verdict,
         "the model's last message is U+200B, which String.trim() keeps",
     )
+}
+
+/// A windows-mode session, and the fresh session a refused cycle gets, are each given the
+/// windows-mode stop threshold, 25 minutes (`SESSION_STOP_MINUTES` in `run-cycle.sh`), under which
+/// `ctx_resolve`'s parts tell the session to stop reading. Its control: a session given another, or
+/// none, fails the check.
+#[test]
+fn each_windows_session_is_given_its_stop_threshold() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 2 windows.");
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ])?;
+    ensure!(
+        verdict.stops == ["25", "25"],
+        "the cycle's sessions were not each given 25 minutes as their stop threshold: {:?}",
+        verdict.stops
+    );
+    Ok(())
 }
 
 /// A refused cycle still gets its one fresh session, and only a refused one: the retry that

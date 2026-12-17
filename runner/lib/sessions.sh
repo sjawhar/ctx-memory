@@ -328,7 +328,10 @@ summarize_events() {
 # --model: the deployment's CTX_MODEL, one model of the provider in CTX_MODELS_FILE, which omp
 # splits at the first slash and sends as the request's model as that file lists it.
 # Starts session $1, a transcript directory, with time limit $2 in minutes and prompt $3, in the
-# background. Its capture is $1.events.json, and its limit is kept in $1.minutes for
+# background; $4 is the minutes a session of its kind needs after its last read to write its
+# records and finish, under which ctx_resolve's parts tell it to stop reading (none when empty);
+# a session whose own limit is shortened gets half that limit when that is fewer.
+# Its capture is $1.events.json, and its limit is kept in $1.minutes for
 # judge_session; wait_sessions leaves its exit status in $1.status. Sessions keep separate
 # captures and statuses; the caller starts its whole group before waiting.
 # The session's own requests and commits carry its name, the directory's, in CTX_SESSION, which
@@ -342,6 +345,10 @@ start_session() {
 	start_dir="$1"
 	start_minutes="$2"
 	start_prompt="$3"
+	start_stop_minutes="${4-}"
+	if [ -n "$start_stop_minutes" ]; then
+		start_stop_minutes="$(jq -n --argjson stop "$start_stop_minutes" --argjson limit "$start_minutes" '[$stop, $limit / 2] | min')" || return 1
+	fi
 	# The name goes to ctx as CTX_SESSION, which ctx sends as the session's id only when it is at
 	# most 128 characters (src/session_id.rs). The runner's names fit (run-cycle.sh); one that does
 	# not starts nothing, rather than a session whose requests and commits name no session.
@@ -388,11 +395,13 @@ $start_dir"
 		trap '[ -z "$session_child" ] || kill -TERM "$session_child" 2>/dev/null || :' TERM INT HUP
 		export CTX_SESSION="${start_dir##*/}"
 		# The second (since the epoch) at which --max-time stops the session, read before omp starts,
-		# so a little early: ctx_resolve says in each part of a long answer how many minutes are
-		# left, and the session stops reading parts in time to give its result line
-		# (runner/ctx-record.ts, skills/ctx-memory-ingest/references/long-reads.md).
+		# so a little early, and the minutes before it under which the session stops reading parts:
+		# ctx_resolve says both in each part of a long answer, and the session stops reading parts in
+		# time to give its result line (runner/ctx-record.ts,
+		# skills/ctx-memory-ingest/references/long-reads.md).
 		CTX_SESSION_ENDS_AT=$(($(date +%s) + start_minutes * 60))
-		export CTX_SESSION_ENDS_AT
+		CTX_SESSION_STOP_AT_MINUTES="$start_stop_minutes"
+		export CTX_SESSION_ENDS_AT CTX_SESSION_STOP_AT_MINUTES
 		"$@" &
 		session_child=$!
 		child_status=0
@@ -471,10 +480,10 @@ EOF
 	running_sessions="$waiting_others"
 }
 
-# Runs session $1 with time limit $2 and prompt $3 (start_session) and waits for it; answers its
-# exit status.
+# Runs session $1 with time limit $2, prompt $3 and stop threshold $4 (start_session) and waits for
+# it; answers its exit status.
 run_session() {
-	start_session "$1" "$2" "$3" && wait_sessions || return "$?"
+	start_session "$1" "$2" "$3" "${4-}" && wait_sessions || return "$?"
 	return "$(cat "$1.status")"
 }
 

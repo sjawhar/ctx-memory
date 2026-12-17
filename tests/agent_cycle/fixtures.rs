@@ -268,8 +268,8 @@ pub(super) struct PartCall {
 /// The `ctx_resolve` calls that read `answer`, ctx's JSON answer to a resolve of `pointer` alone
 /// less its final newline, in at most `count` parts (fewer when equal cuts of its characters need
 /// fewer), in the shape `runner/ctx-record.ts` returns an answer over its read limit: each part's
-/// text is `{pointer, sha256, part, parts, minutes_left, text}`, `minutes_left` null as for a
-/// session given no end time, the texts joining into `answer`, and its
+/// text is `{pointer, sha256, part, parts, minutes_left, stop_at_minutes, text}`, the two minute
+/// fields null as for a session given no time, the texts joining into `answer`, and its
 /// details `{exitCode, bytes, part, parts, sha256}`. The first part is asked for with the pointer
 /// alone, and each later one with its index and the sha256 of `answer`, part 1 first. The tool
 /// cuts by bytes; any cut joins the same, so this cuts by characters.
@@ -294,7 +294,7 @@ pub(super) fn resolve_parts(pointer: &str, answer: &str, count: usize) -> Vec<Pa
                 json!({"pointers": [pointer], "part": part, "sha256": sha256})
             };
             let text = json!({"pointer": pointer, "sha256": sha256, "part": part, "parts": parts,
-                "minutes_left": null, "text": chunk.iter().collect::<String>()})
+                "minutes_left": null, "stop_at_minutes": null, "text": chunk.iter().collect::<String>()})
             .to_string();
             let details = json!({"exitCode": 0, "bytes": answer.len() + 1, "part": part,
                 "parts": parts, "sha256": sha256});

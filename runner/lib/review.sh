@@ -444,7 +444,7 @@ review_phase() {
 				review_waves=$((review_waves+1))
 				review_wave_minutes="$(printf '%s' "$review_wave_minutes" | jq -c --argjson n "$review_session_minutes" '.+[$n]')"
 			fi
-			start_session "$review_dir" "$review_session_minutes" "$prompt" || return 1
+			start_session "$review_dir" "$review_session_minutes" "$prompt" "$REVIEW_STOP_MINUTES" || return 1
 			review_wave_dirs="$review_wave_dirs$review_dir
 "
 			review_sessions=$((review_sessions+1))

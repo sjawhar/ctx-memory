@@ -329,7 +329,15 @@ fn part_of(results: &[(String, bool, String)], step: usize) -> Result<Value> {
         .map(|fields| fields.keys().map(String::as_str).collect())
         .unwrap_or_default();
     ensure!(
-        keys == BTreeSet::from(["pointer", "sha256", "part", "parts", "minutes_left", "text"]),
+        keys == BTreeSet::from([
+            "pointer",
+            "sha256",
+            "part",
+            "parts",
+            "minutes_left",
+            "stop_at_minutes",
+            "text"
+        ]),
         "step {step} returned a part with other fields: {keys:?}"
     );
     Ok(part)
@@ -906,11 +914,15 @@ fn a_live_session_reads_the_edges_of_the_parts() -> Result<()> {
         the_parts_are_the_answer(results, &steps, pointer, edge_answer(&answers, name)?)
             .with_context(|| format!("the {name} answer"))?;
     }
-    // Control for the minutes a part says the session has left: with no end time given, as here,
-    // the part says none.
+    // Control for the minutes a part says: with no end time or stop threshold given, as here, the
+    // part says neither.
+    let part = part_of(results, 1)?;
     ensure!(
-        part_of(results, 1)?.get("minutes_left") == Some(&Value::Null),
-        "a part said how many minutes were left of a session given no end time"
+        part.get("minutes_left") == Some(&Value::Null)
+            && part.get("stop_at_minutes") == Some(&Value::Null),
+        "a part said minutes of a session given no time: {:?} {:?}",
+        part.get("minutes_left"),
+        part.get("stop_at_minutes")
     );
     for step in [13, 9] {
         let (error, text) = step_result(results, step)?;

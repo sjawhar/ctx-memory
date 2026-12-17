@@ -160,7 +160,7 @@ the last paragraph of that step instead."
 		echo "run-cycle: round $round: cite gate did not start: no time left; $gate_count note(s) stay unacknowledged" >&2
 		return 0
 	fi
-	start_session "$gate_dir" "$gate_minutes" "$prompt" || return 1
+	start_session "$gate_dir" "$gate_minutes" "$prompt" "$GATE_STOP_MINUTES" || return 1
 	note_sessions_add "$gate_failed" "${gate_dir##*/}"
 	cross_uncounted="$(printf '%s\n' "$cross_uncounted" "$gate_failed" | jq -cs -L "$runner_lib" '
 		include "contract"; .[1] as $offered | [.[0][] | . as $note
@@ -440,7 +440,7 @@ run_cross_chunk() {
 			chown 0:0 "$cross_dir.threads.json" && chmod 0644 "$cross_dir.threads.json" || return 1
 		cross_prompt "$round_file" "$nonce"
 		[ -z "${run_terminated-}" ] || return 1
-		start_session "$cross_dir" "$cross_minutes" "$prompt" || return 1
+		start_session "$cross_dir" "$cross_minutes" "$prompt" "$CROSS_STOP_MINUTES" || return 1
 		note_sessions_add "$chunk_notes" "${cross_dir##*/}"
 		chunk_started=true
 		cross_dirs="${cross_dirs:+$cross_dirs

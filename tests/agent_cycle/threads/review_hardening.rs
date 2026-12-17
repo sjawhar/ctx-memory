@@ -317,6 +317,41 @@ fn a_cite_gate_that_fails_after_a_finished_cross_step_says_so() -> Result<()> {
     Ok(())
 }
 
+/// Each kind of thread-mode session is given its own stop threshold, under which `ctx_resolve`'s
+/// parts are refused, as `threads.sh` sets them: a worker 10 minutes, a review 7.5, a cross-thread
+/// chunk 7.5 and a cite gate 6. Its control: a session given another, or none, fails the check.
+#[test]
+fn each_thread_session_kind_is_given_its_stop_threshold() -> Result<()> {
+    let h = Harness::new("thread-stop-thresholds")?;
+    review_assignment(&h, &["decisions/x.md"])?;
+    let changed = json!({"record":"decisions/x.md","verdict":"changed","reason":"settled","evidence":["echo:C0EXAMPLE01/1"]});
+    h.put(
+        "answers",
+        &json!([
+            {"notes":[{"thread":"A","record":"decisions/other.md","pointer":"echo:C0EXAMPLE01/1","change":"update"}]},
+            {"text":format!("review-verdict {changed}")},
+            {},
+            {}
+        ]),
+    )?;
+    let out = h.run("run_thread_round 1 || :")?;
+    let stops = std::fs::read_to_string(h.root.join("stops")).unwrap_or_default();
+    let given: Vec<&str> = stops.lines().collect();
+    for kind in [
+        "trial-test.r1w1 10",
+        "trial-test.r1v1 7.5",
+        "trial-test.r1x 7.5",
+        "trial-test.r1g 6",
+    ] {
+        ensure!(
+            given.contains(&kind),
+            "no session was started as {kind:?}: {given:?}\n{}",
+            stderr(&out)
+        );
+    }
+    Ok(())
+}
+
 /// A closed path may be a file: it is closed when the review user cannot read it, whatever the
 /// directory above it lets that user list.
 #[test]

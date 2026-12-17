@@ -202,26 +202,39 @@ function jsonBytes(character: string): number {
 	return code >= 0xd800 && code <= 0xdfff ? 6 : Buffer.byteLength(character);
 }
 
-/** The most minutes a part says the session has left, so the room a part keeps for them is bounded. */
-const MAX_MINUTES_LEFT = 99999.9;
+/**
+ * The most minutes a part says, of time left or of the stop threshold, so the room a part keeps for
+ * them is bounded.
+ */
+const MAX_MINUTES = 99999.9;
 
 /**
- * The second (since the epoch) at which this session's time limit stops it, as the runner gives it
- * in CTX_SESSION_ENDS_AT (start_session in runner/lib/sessions.sh); undefined when it gives none.
+ * What the runner tells this session of its time (start_session in runner/lib/sessions.sh):
+ * `endsAt`, the second (since the epoch) at which its time limit stops it, from
+ * CTX_SESSION_ENDS_AT, and `stopAt`, the minutes a session of its kind needs after its last read to
+ * write and finish, from CTX_SESSION_STOP_AT_MINUTES; each undefined or null when it gives none.
  */
-function sessionEndsAt(): number | undefined {
+type SessionTime = { readonly endsAt: number | undefined; readonly stopAt: number | null };
+
+/** This session's time, as the runner gives it in the environment. */
+function sessionTime(): SessionTime {
 	const endsAt = Number(env.CTX_SESSION_ENDS_AT);
-	return Number.isFinite(endsAt) && endsAt > 0 ? endsAt : undefined;
+	const stop = env.CTX_SESSION_STOP_AT_MINUTES?.trim() ?? "";
+	const stopAt = Number(stop);
+	return {
+		endsAt: Number.isFinite(endsAt) && endsAt > 0 ? endsAt : undefined,
+		stopAt: stop !== "" && Number.isFinite(stopAt) && stopAt >= 0 ? Math.min(MAX_MINUTES, stopAt) : null,
+	};
 }
 
 /**
  * The minutes left until `endsAt`, the second the session's time limit stops it, read from the
- * clock now, in tenths, from 0 to MAX_MINUTES_LEFT; null when the session was given no end time.
+ * clock now, in tenths, from 0 to MAX_MINUTES; null when the session was given no end time.
  */
 function minutesLeft(endsAt: number | undefined): number | null {
 	if (endsAt === undefined) return null;
 	const tenths = Math.floor((endsAt * 1000 - Date.now()) / 6000);
-	return Math.min(MAX_MINUTES_LEFT, Math.max(0, tenths / 10));
+	return Math.min(MAX_MINUTES, Math.max(0, tenths / 10));
 }
 
 /** A part as ctx_resolve returns it, its fields in the order the session reads them. */
@@ -231,23 +244,24 @@ function partJson(
 	part: number,
 	parts: number,
 	minutes: number | null,
+	stopAt: number | null,
 	text: string,
 ): string {
-	return JSON.stringify({ pointer, sha256, part, parts, minutes_left: minutes, text });
+	return JSON.stringify({ pointer, sha256, part, parts, minutes_left: minutes, stop_at_minutes: stopAt, text });
 }
 
 /**
  * `text`, ctx's answer to a resolve of `pointer` whose sha256 is `sha256`, cut into the texts of
  * parts that are each, as partJson writes them, within READ_LIMIT_BYTES; or undefined when a part's
  * other fields leave less than PART_TEXT_ROOM_BYTES for its text. Each part holds as much as fits,
- * its numbers given room as wide as `text.length` and MAX_MINUTES_LEFT could need, so a part ends a
+ * its numbers given room as wide as `text.length` and MAX_MINUTES could need, so a part ends a
  * few bytes short of the limit. Each text ends at a whole code point, so the texts joined in order
  * are `text`, byte for byte.
  */
 function cutIntoParts(pointer: string, sha256: string, text: string): string[] | undefined {
 	// The bytes of a part whose text is empty, its numbers as wide as any part of `text` can have.
 	const maxEnvelopeBytes = Buffer.byteLength(
-		partJson(pointer, sha256, text.length, text.length, MAX_MINUTES_LEFT, ""),
+		partJson(pointer, sha256, text.length, text.length, MAX_MINUTES, MAX_MINUTES, ""),
 	);
 	const textBudgetBytes = READ_LIMIT_BYTES - maxEnvelopeBytes;
 	if (textBudgetBytes < PART_TEXT_ROOM_BYTES) return undefined;
@@ -282,17 +296,26 @@ type LongAnswer = {
 
 /**
  * Part `part` of `answer`, ctx's answer to a resolve of `pointer`, as ctx_resolve returns it: the
- * part's JSON, which says how many minutes are left until `endsAt`, read as it is returned, with
- * the part, the count and the answer's sha256 in its details too, and an error when ctx's exit was.
+ * part's JSON, which says how many minutes are left until `time.endsAt`, read as it is returned,
+ * and `time.stopAt`, with the part, the count and the answer's sha256 in its details too, and an
+ * error when ctx's exit was.
  */
-function partReply(pointer: string, answer: LongAnswer, part: number, endsAt: number | undefined): ReadResult {
+function partReply(pointer: string, answer: LongAnswer, part: number, time: SessionTime): ReadResult {
 	const piece = answer.texts[part - 1];
 	if (piece === undefined) {
 		throw new Error(
 			`the answer with sha256 ${answer.sha256} has ${answer.texts.length} parts; part ${part} is none of them`,
 		);
 	}
-	const text = partJson(pointer, answer.sha256, part, answer.texts.length, minutesLeft(endsAt), piece);
+	const text = partJson(
+		pointer,
+		answer.sha256,
+		part,
+		answer.texts.length,
+		minutesLeft(time.endsAt),
+		time.stopAt,
+		piece,
+	);
 	if (Buffer.byteLength(text) > READ_LIMIT_BYTES) {
 		throw new Error(`ctx_resolve cut ${pointer}'s answer into a part over ${READ_LIMIT_BYTES} bytes`);
 	}
@@ -316,14 +339,14 @@ function partReply(pointer: string, answer: LongAnswer, part: number, endsAt: nu
  * alone without thread: once a session reads it again that way, whether its answer comes back
  * whole, in parts or not at all, a part of the older answer is refused, and it reads the newer one
  * from part 1. A read of it among other pointers, or of its thread, keeps the answer. Only the
- * KEPT_ANSWERS newest answers are kept. Each part says how many minutes are left until `endsAt`,
- * the second the session's time limit stops it, so a session can stop reading parts in time to
- * give its result line.
+ * KEPT_ANSWERS newest answers are kept. Each part says how many minutes are left before the
+ * session's time limit stops it, and the minutes a session of its kind needs after its last read
+ * (`time`), so a session can stop reading parts in time to give its result line.
  */
 class LongAnswers {
 	readonly #answers = new Map<string, LongAnswer>();
 
-	constructor(readonly endsAt: number | undefined) {}
+	constructor(readonly time: SessionTime) {}
 
 	/** Drops the answer kept for `pointer`, which the session reads again. */
 	forget(pointer: string) {
@@ -331,11 +354,30 @@ class LongAnswers {
 	}
 
 	/**
+	 * Refuses a part when the clock says fewer minutes are left than the session's stop threshold:
+	 * a session that read on would be stopped at its time limit without its result line, and then
+	 * none of its dispositions would be recorded. A session given no end time or no threshold is
+	 * never refused.
+	 */
+	#refuseWhenShortOfTime() {
+		const left = minutesLeft(this.time.endsAt);
+		const stopAt = this.time.stopAt;
+		if (left !== null && stopAt !== null && left < stopAt) {
+			throw new Error(
+				`${left} minutes left, under this session's ${stopAt}: stop reading this message's parts, give it ` +
+					"no disposition, name it in your report, and end with your result line.",
+			);
+		}
+	}
+
+	/**
 	 * Keeps `run`, ctx's answer to a resolve of `pointer` alone, and returns its part 1; or refuses
 	 * it, as a read tool refuses an answer over the limit, when the pointer leaves a part too little
-	 * room for text. The caller dropped the answer kept for `pointer` (forget) before ctx ran.
+	 * room for text, or when too few minutes are left. The caller dropped the answer kept for
+	 * `pointer` (forget) before ctx ran.
 	 */
 	first(pointer: string, run: CtxRun): ReadResult {
+		this.#refuseWhenShortOfTime();
 		const text = answerText(run.stdout);
 		const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
 		const texts = cutIntoParts(pointer, sha256, text);
@@ -352,11 +394,15 @@ class LongAnswers {
 		}
 		const answer: LongAnswer = { sha256, exitCode: run.exitCode, bytes: run.stdout.byteLength, texts };
 		this.#answers.set(pointer, answer);
-		return partReply(pointer, answer, 1, this.endsAt);
+		return partReply(pointer, answer, 1, this.time);
 	}
 
-	/** Part `part` of the answer to `pointer` whose sha256 is `sha256`, which must be kept. */
+	/**
+	 * Part `part` of the answer to `pointer` whose sha256 is `sha256`, which must be kept, unless too
+	 * few minutes are left.
+	 */
 	part(pointer: string, sha256: string, part: number): ReadResult {
+		this.#refuseWhenShortOfTime();
 		const answer = this.#answers.get(pointer);
 		if (answer === undefined || answer.sha256 !== sha256) {
 			throw new Error(
@@ -366,7 +412,7 @@ class LongAnswers {
 					"for each later part with the sha256 that part 1 names.",
 			);
 		}
-		return partReply(pointer, answer, part, this.endsAt);
+		return partReply(pointer, answer, part, this.time);
 	}
 }
 
@@ -447,7 +493,7 @@ export default function (pi: ExtensionAPI) {
 	const z = pi.zod;
 	// Each session is an omp process of its own (run-cycle.sh), which calls this function once, so
 	// the answers kept here are that session's alone.
-	const longAnswers = new LongAnswers(sessionEndsAt());
+	const longAnswers = new LongAnswers(sessionTime());
 	const digest = z.string().regex(/^[0-9a-f]{64}$/);
 	const sha256 = z.string().regex(/^([0-9a-f]{64}|absent)$/);
 	const recordFile = z.object({
@@ -569,10 +615,13 @@ export default function (pi: ExtensionAPI) {
 			"<pointer>…`. With thread, each pointer's whole thread; with newest too, only its newest " +
 			"messages, and omitted_messages counts the rest. It returns ctx's JSON answer whole. An " +
 			`answer over ${READ_LIMIT_BYTES} bytes to one pointer without thread comes back in parts: ` +
-			"each part is JSON, {pointer, sha256, part, parts, minutes_left, text}, and the texts of parts " +
-			"1 to parts, joined in that order, are ctx's whole JSON answer, whose sha256 that is. " +
-			"minutes_left is how many minutes are left before the session's time limit stops it, read as the " +
-			"part is returned (null when the session was given no end time). Ask for each later " +
+			"each part is JSON, {pointer, sha256, part, parts, minutes_left, stop_at_minutes, text}, and the " +
+			"texts of parts 1 to parts, joined in that order, are ctx's whole JSON answer, whose sha256 that " +
+			"is. minutes_left is how many minutes are left before the session's time limit stops it, read as " +
+			"the part is returned; stop_at_minutes is how many a session of its kind needs after its last read " +
+			"to finish; each is null when the session was given none. A part asked for, part 1 or a part " +
+			"read again among them, when fewer minutes are left than stop_at_minutes is refused: stop reading " +
+			"that message's parts, give it no disposition, name it, and end with your result line. Ask for each later " +
 			"part, or a part again, with the same one pointer, part and that sha256: every part comes from " +
 			"the one answer the tool keeps for this session, and ctx is not asked again. Reading the pointer " +
 			"again drops that answer, so a part of it is refused, and the tool keeps only the " +

@@ -1199,13 +1199,35 @@ fn run_session_with_stand_ins(root: &Path) -> Result<Streamed> {
     })
 }
 
-/// The runner tells each session when its time limit ends: `start_session` exports
-/// `CTX_SESSION_ENDS_AT`, the second (since the epoch) at which `--max-time` stops the session, its
-/// start plus its limit, so the read tool can say how many minutes are left. The stand-in omp reads
-/// the clock as it starts; its control: a value that is not the start plus the limit (50 minutes
-/// here), or none, fails the check.
+/// The second a stand-in `date +%s` answers in [`a_session_is_told_when_its_time_limit_ends`].
+const STARTED: u64 = 1_797_480_000;
+
+/// The runner tells each session when its time limit ends and how many minutes it needs after its
+/// last read: `start_session` exports `CTX_SESSION_ENDS_AT`, the second (since the epoch) at which
+/// `--max-time` stops the session, its start, as `date +%s` reads it, plus its limit, and
+/// `CTX_SESSION_STOP_AT_MINUTES`, its fourth argument, or half the session's limit when that is
+/// fewer, so the read tool can say both in each part. A stand-in `date` answers [`STARTED`] to
+/// `+%s`, so the end time is exact: a 50-minute session given 25 is told [`STARTED`] plus 50
+/// minutes and 25; a review cut to 12 minutes and given 7.5 is told [`STARTED`] plus 12 minutes and
+/// 6, half its limit. Its control: no value, or any other, fails the check.
 #[test]
 fn a_session_is_told_when_its_time_limit_ends() -> Result<()> {
+    for (minutes, stop, told) in [(50, "25", "25"), (12, "7.5", "6")] {
+        let expected = format!("{} {told}", STARTED + minutes * 60);
+        let said = told_for(minutes, stop)?;
+        ensure!(
+            said.trim() == expected,
+            "a {minutes}-minute session given {stop} was not told its end and {told} \
+             ({expected}): {said:?}"
+        );
+    }
+    Ok(())
+}
+
+/// What a session started with `run_session` with time limit `minutes` and stop threshold `stop`
+/// finds in its environment, as a stand-in omp writes it: `CTX_SESSION_ENDS_AT` and
+/// `CTX_SESSION_STOP_AT_MINUTES`, separated by a space. `date +%s` answers [`STARTED`].
+fn told_for(minutes: u64, stop: &str) -> Result<String> {
     let root = scratch("job-log-ends-at")?;
     let told = (|| -> Result<String> {
         let bin = root.join("bin");
@@ -1215,10 +1237,17 @@ fn a_session_is_told_when_its_time_limit_ends() -> Result<()> {
             &bin.join("setpriv"),
             "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
         )?;
+        // The stand-in directory is first on PATH; any other `date` call goes to the next one.
+        write_executable(
+            &bin.join("date"),
+            &format!(
+                "#!/bin/sh\nif [ \"$*\" = +%s ]; then echo {STARTED}; exit 0; fi\nPATH=\"${{PATH#*:}}\" exec date \"$@\"\n"
+            ),
+        )?;
         write_executable(
             &bin.join("omp"),
             &format!(
-                "#!/bin/sh\nprintf '%s %s\\n' \"${{CTX_SESSION_ENDS_AT-none}}\" \"$(date +%s)\" > '{told}'\nprintf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[]}}}}'\n",
+                "#!/bin/sh\nprintf '%s %s\\n' \"${{CTX_SESSION_ENDS_AT-none}}\" \"${{CTX_SESSION_STOP_AT_MINUTES-none}}\" > '{told}'\nprintf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[]}}}}'\n",
                 told = root.join("told").display(),
             ),
         )?;
@@ -1235,7 +1264,7 @@ fn a_session_is_told_when_its_time_limit_ends() -> Result<()> {
         .collect::<Result<Vec<_>>>()?
         .join("\n");
         let script = format!(
-            "set -eu\n{lib}\n{classes}\n{summarize}\n{dependencies}\n{run}\nchown() {{ :; }}\nAGENT_USER=ctx-agent\nagent_group=0\nrunner_root=/opt/ctx-memory\nCTX_MODEL=anthropic/example-model\nSESSION_MINUTES=50\nrun_session \"$1/data/agent-sessions/{SESSION}\" \"$SESSION_MINUTES\" 'Run the probe.' >\"$1/job.log\"\n",
+            "set -eu\n{lib}\n{classes}\n{summarize}\n{dependencies}\n{run}\nchown() {{ :; }}\nAGENT_USER=ctx-agent\nagent_group=0\nrunner_root=/opt/ctx-memory\nCTX_MODEL=anthropic/example-model\nrun_session \"$1/data/agent-sessions/{SESSION}\" {minutes} 'Run the probe.' {stop} >\"$1/job.log\"\n",
             lib = runner_lib_setting(),
             classes = script_function("error_class_def")?,
             summarize = script_function("summarize_events")?,
@@ -1250,6 +1279,7 @@ fn a_session_is_told_when_its_time_limit_ends() -> Result<()> {
             .env("PATH", format!("{}:{path}", bin.display()))
             .env("CTX_SESSION", SESSION)
             .env_remove("CTX_SESSION_ENDS_AT")
+            .env_remove("CTX_SESSION_STOP_AT_MINUTES")
             .stdin(Stdio::null())
             .output()
             .context("running run-cycle.sh's run_session")?;
@@ -1261,21 +1291,7 @@ fn a_session_is_told_when_its_time_limit_ends() -> Result<()> {
         Ok(std::fs::read_to_string(root.join("told"))?)
     })();
     remove_scratch(&root)?;
-    let told = told?;
-    let mut words = told.split_whitespace();
-    let (Some(ends_at), Some(started)) = (words.next(), words.next()) else {
-        anyhow::bail!("the stand-in omp wrote no end and start: {told:?}");
-    };
-    let ends_at: i64 = ends_at
-        .parse()
-        .with_context(|| format!("the session was told no end time: {told:?}"))?;
-    let started: i64 = started.parse()?;
-    ensure!(
-        (ends_at - started - 50 * 60).abs() <= 5,
-        "the session's end time is not its start plus its 50-minute limit: ends {ends_at}, \
-         started {started}"
-    );
-    Ok(())
+    told
 }
 
 /// The record tool fails a call with standard output and standard error joined by a newline, and

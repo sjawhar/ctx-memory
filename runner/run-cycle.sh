@@ -206,6 +206,12 @@ MODELS_FILE="$HOME/.omp/agent/models.yml"
 # omp's --max-time (sessions.sh). Another cycle's transcript directory older than this belongs to
 # a session that has ended. Thread mode's limits are threads.sh's.
 SESSION_MINUTES=50
+# The minutes a windows-mode or maintenance session needs after its last read to write its records
+# and finish: ctx_resolve tells the session to stop reading a long message's parts when fewer are
+# left (start_session). From the production job logs: over the 77 windows-mode sessions on the
+# read tools from 2026-12-16 02:42Z to 2026-12-17 08:03Z, a session's last read to its exit took a
+# median 8.2, 95th percentile 22.1 and at most 30.5 minutes.
+SESSION_STOP_MINUTES=25
 
 # The maintenance passes this runner knows, separated by spaces; each has its instructions in the
 # ingest skill's maintenance/<pass>.md.
@@ -1078,7 +1084,7 @@ fi
 echo "run-cycle: $windows pending window(s); starting the ingest session as $AGENT_USER"
 read_marker_before
 status=0
-run_session "$session_dir" "$SESSION_MINUTES" "$prompt" || status=$?
+run_session "$session_dir" "$SESSION_MINUTES" "$prompt" "$SESSION_STOP_MINUTES" || status=$?
 echo "run-cycle: the session exited with status $status; sealing $session_dir"
 verdict="$(judge_session "$session_dir" "")"
 status="$(printf '%s' "$verdict" | jq '.status')"
@@ -1174,7 +1180,7 @@ if [ -n "$retry_reason" ]; then
 			echo "run-cycle: the run received a termination signal; starting no fresh session" >&2
 		else
 			status=0
-			run_session "$session_dir" "$SESSION_MINUTES" "$prompt" || status=$?
+			run_session "$session_dir" "$SESSION_MINUTES" "$prompt" "$SESSION_STOP_MINUTES" || status=$?
 			echo "run-cycle: the second session exited with status $status; sealing $session_dir"
 			verdict="$(judge_session "$session_dir" "")"
 			status="$(printf '%s' "$verdict" | jq '.status')"

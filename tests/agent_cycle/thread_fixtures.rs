@@ -262,6 +262,7 @@ start_session() {
     : > "$session_dir/.started"
     printf '%s\n' "$2" > "$session_dir.minutes"
     printf '%s\n' "start ${session_dir##*/}" >> "$TEST_ROOT/calls"
+    printf '%s %s\n' "${session_dir##*/}" "${4-}" >> "$TEST_ROOT/stops"
     printf '%s\n' "$3" > "$TEST_ROOT/${session_dir##*/}-prompt"
     n=$(cat "$TEST_ROOT/starts" 2>/dev/null || echo 0)
     echo $((n + 1)) > "$TEST_ROOT/starts"
@@ -349,6 +350,10 @@ impl Harness {
             "CROSS_RECORDS_PER_SESSION",
             "MIN_CROSS_MINUTES",
             "MAX_CROSS_CHUNKS",
+            "WORKER_STOP_MINUTES",
+            "REVIEW_STOP_MINUTES",
+            "CROSS_STOP_MINUTES",
+            "GATE_STOP_MINUTES",
         ] {
             let prefix = format!("{name}=");
             let mut assignments = threads.lines().filter(|line| line.starts_with(&prefix));

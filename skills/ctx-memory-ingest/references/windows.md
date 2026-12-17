@@ -12,7 +12,7 @@
    records each new message touches; update, supersede or close those instead of minting).
    Work only from the messages `ctx_pending` lists, and read `records.jsonl` by their
    pointers, a few at a time, never whole. A message is read only when you have read all its
-   text: a message whose text in `rendered.md` runs past the page you read, or a cut line in
+   text: text in `rendered.md` that runs past the page you read, or a cut line in
    `records.jsonl` (`(partial, …)`, `Some lines truncated to`, or `[Line … exceeds … limit]`),
    leaves it unread; read it with `ctx_resolve` using its pointer. An answer too long to return whole
    comes back in parts: work the window's other messages first, then read every part, as
