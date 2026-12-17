@@ -248,17 +248,26 @@ The server container runs on docker's default bridge with the model gateway's ad
 shares its namespace, reaches the gateway at that address; docker takes no `--add-host` on a
 container that joins another's network. The server container publishes no port, so nothing
 outside the pair reaches the server. The two share the case, read-only, and a docker volume
-holding the data directory. The runner writes to the run's directory; the server writes its log
-and its reads of the end state to `<out>/servers/<case>/<k>/`, which the runner's container does
-not mount. `evals/run-case.sh` comes into both, and a provider file into the runner's for an image
-that names none, by read-only mounts. Each runs as root. Neither gets more of the eval's
-environment or machine than its run needs: the runner's container is passed `CTX_MODEL_BASE_URL`
-and `ANTHROPIC_API_KEY` by name, and `CTX_MODEL` and each `--env` setting only when they are
-given; the server's is passed nothing. Neither takes an env file, a docker socket, a home
-directory, a docker config or a credential directory, and the case is mounted read-only; the
-server mounts nothing the runner lacks but its own output directory. Both run with docker's
-defaults, no privilege, added capability, device or host PID, IPC or network namespace, and with
-`NET_RAW` dropped (`--cap-drop NET_RAW`), so neither opens a raw socket. An
+holding the data directory. The runner writes to the run's directory. The server writes its log
+and its reads of the end state to `/out` in its own container's filesystem, which nothing mounts;
+once the server has ended, the eval copies that out of the stopped container (`docker cp`) to
+`<out>/servers/<case>/<k>/`, then removes both containers by the ids their creates answered, on
+any ending of the run. `evals/run-case.sh` comes into both, and a provider file into the runner's
+for an image that names none, by read-only mounts. Neither gets more of the eval's environment or
+machine than its run needs: the runner's container is passed `CTX_MODEL_BASE_URL` and
+`ANTHROPIC_API_KEY` by name, and `CTX_MODEL` and each `--env` setting only when they are given;
+the server's is passed nothing. Neither takes an env file, a docker socket, a home directory, a
+docker config or a credential directory, and the case is mounted read-only; the server mounts
+nothing the runner lacks. Both run with docker's defaults, no privilege, added capability, device
+or host PID, IPC or network namespace, and with `NET_RAW` dropped (`--cap-drop NET_RAW`), so
+neither opens a raw socket.
+
+Each runs as root: the runner must, as `run-cycle.sh` hands its session to `ctx-agent` and refuses
+to start as anyone else, and the server half writes the data volume, which is root's. So what the
+runner writes into the run's directory is root's until the eval ends, when a short-lived container
+of the server image, with no network and only the capabilities `chown` needs, gives everything
+under `<out>/runs/` and `<out>/servers/` back to the user who ran the eval (`chown -R -h`). Where
+it cannot, the eval says so and prints the command that does. An
 `--installed` run runs every half on the eval's own machine, which must then carry git, ctx and the
 runner. In order:
 

@@ -214,6 +214,15 @@ fn only_line(printed: &str) -> Result<&str> {
         .with_context(|| format!("{printed:?} is not one line"))
 }
 
+/// The lines of `printed` in which bash reports a job a signal ended, `<script>: line <n>: <pid>
+/// Killed <command>` or `Terminated`: the shell's notice, which no stop of the eval should print.
+fn job_lines(printed: &str) -> Vec<&str> {
+    printed
+        .lines()
+        .filter(|line| line.contains(" Killed ") || line.contains(" Terminated"))
+        .collect()
+}
+
 /// Checks the line of `printed` for a run that ended, the first that starts with `prefix`
 /// (`eval: case <id> run <n>: pass ` or `fail `), as [`line_holds`] does. It ends with
 /// `expectations met`, so the last two of `figures` are the expectations met and their number.

@@ -9,8 +9,8 @@ use anyhow::{Context as _, Result};
 
 use super::rig::{kill_all, Rig, CASE};
 use super::{
-    figures_after, free_ports, line_holds, line_of, printed_line_holds, some_line_names, support,
-    text,
+    figures_after, free_ports, job_lines, line_holds, line_of, printed_line_holds, some_line_names,
+    support, text,
 };
 
 /// A stop at --max-cost ends every run, a runner that ignores TERM among them, and the eval exits
@@ -39,6 +39,10 @@ fn the_cost_cap_stops_every_run_and_leaves_no_summary() -> Result<()> {
     );
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
+    // The stop prints no shell notice of the runs it ended, though it ended one that ignores
+    // TERM with KILL; its own lines, on standard error, still print.
+    let jobs = job_lines(&printed);
+    assert!(jobs.is_empty(), "the shell's job lines: {jobs:#?}");
     // The stop names the reading it was decided on, one run's turn or both runs', and the cap.
     let stop = line_of(&printed, "eval: stopping: ")?;
     line_holds(stop, "eval: stopping: ", &[], &["3.000000", "1"])

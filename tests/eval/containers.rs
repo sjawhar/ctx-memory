@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use super::rig::{kill_all, Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE, SERVER_IMAGE};
 use super::{
-    eval, figures_after, free_ports, printed_line_holds, real_command, refusal_holds, repo,
-    run_line_holds, support, text,
+    eval, figures_after, free_ports, job_lines, printed_line_holds, real_command, refusal_holds,
+    repo, run_line_holds, support, text,
 };
 
 /// Whether `printed` names a container or a volume as one that may remain.
@@ -131,11 +131,11 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
     let tail = format!(
         "--case /case --out /out --data /data --engine replay --run eval-{CASE}-1 --port {port}"
     );
+    // The server mounts nothing the runner lacks: its /out is its own filesystem's.
     let server_want = format!(
         "--init --name {server} --user 0 --cap-drop NET_RAW --add-host {GATEWAY}:{GATEWAY_ADDRESS} --mount {case} \
-         --mount {data} --mount {script} --mount type=bind,\"source={}\",target=/out \
-         --entrypoint /bin/sh {SERVER_IMAGE} /eval/run-case.sh --role server {tail}",
-        rig.root.join("out/servers").join(CASE).join("1").display(),
+         --mount {data} --mount {script} \
+         --entrypoint /bin/sh {SERVER_IMAGE} /eval/run-case.sh --role server {tail}"
     );
     assert_eq!(
         rig.create_args(&server)?,
@@ -349,14 +349,20 @@ fn the_runner_reaches_no_file_of_the_server_and_none_through_the_run_directory()
         );
     }
     let (server, runner, _) = pair_of(&rig, 1)?;
+    // The server's reads were copied out of its own filesystem, which nothing mounts: its mounts
+    // are all the runner's too, and none of the runner's names the server's copy.
     let own = rig.root.join("out/servers").join(CASE).join("1");
     assert!(own.join("end/paths.tsv").is_file(), "no reads in {own:?}");
+    line_at(&rig.docker_log(), &format!("cp {server}:/out/."))?;
     let own = own.display().to_string();
-    assert!(
-        mounts(&rig, &server)?.contains(&format!("type=bind,\"source={own}\",target=/out")),
-        "the server does not write to its own directory"
-    );
     let runner_mounts = mounts(&rig, &runner)?;
+    let server_mounts = mounts(&rig, &server)?;
+    assert!(
+        server_mounts
+            .iter()
+            .all(|mount| runner_mounts.contains(mount)),
+        "the server mounts what the runner lacks: {server_mounts:?} beside {runner_mounts:?}"
+    );
     assert!(
         runner_mounts.iter().all(|mount| !mount.contains(&own)),
         "the runner mounts the server's directory: {runner_mounts:?}"
@@ -425,29 +431,19 @@ fn neither_container_gets_more_than_its_run_needs() -> Result<()> {
         "type=bind,\"source={}\",target=/eval/run-case.sh,readonly",
         repo().join("evals/run-case.sh").display()
     );
-    let out = |dir: &str| {
-        format!(
-            "type=bind,\"source={}\",target=/out",
-            rig.root
-                .join("out")
-                .join(dir)
-                .join(CASE)
-                .join("1")
-                .display()
-        )
-    };
+    let run_out = format!(
+        "type=bind,\"source={}\",target=/out",
+        rig.root.join("out/runs").join(CASE).join("1").display()
+    );
     let (server_env, server_mounts, server_other) = created_with(&rig, &server)?;
     assert!(server_env.is_empty(), "the server is passed {server_env:?}");
-    assert_eq!(
-        server_mounts,
-        [case.clone(), data.clone(), script.clone(), out("servers")]
-    );
+    assert_eq!(server_mounts, [case.clone(), data.clone(), script.clone()]);
     let (runner_env, runner_mounts, runner_other) = created_with(&rig, &runner)?;
     assert_eq!(runner_env, ["CTX_MODEL_BASE_URL", "ANTHROPIC_API_KEY"]);
     let [rest @ .., models] = runner_mounts.as_slice() else {
         anyhow::bail!("the runner mounts nothing");
     };
-    assert_eq!(rest, [case, data, script, out("runs")]);
+    assert_eq!(rest, [case, data, script, run_out]);
     let home = rig.root.join("home").display().to_string();
     assert!(
         models.starts_with("type=bind,\"source=/")
@@ -483,6 +479,13 @@ fn defaults_hold(
     let at = |pointer: &str| info.pointer(pointer).cloned().unwrap_or(Value::Null);
     let none = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty);
     anyhow::ensure!(at("/HostConfig/Privileged") == json!(false), "privileged");
+    // Root, unprivileged: the runner must start as root, as run-cycle.sh hands its session to
+    // ctx-agent and refuses to start as anyone else, and the server writes the data volume.
+    anyhow::ensure!(
+        at("/Config/User") == json!("0"),
+        "user {}",
+        at("/Config/User")
+    );
     anyhow::ensure!(
         none(&at("/HostConfig/CapAdd")),
         "capabilities added: {}",
@@ -528,7 +531,55 @@ fn defaults_hold(
         "-v binds: {}",
         at("/HostConfig/Binds")
     );
-    let mounted: Vec<(String, String, String, bool)> = at("/HostConfig/Mounts")
+    mounts_hold(&at("/HostConfig/Mounts"), mounts)?;
+    // Docker keeps no order of a container's variables, so they compare sorted.
+    let mut passed: Vec<String> = at("/Config/Env")
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|item| !image_env.contains(item))
+                .filter_map(Value::as_str)
+                .map(|item| item.split('=').next().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    passed.sort();
+    let mut wanted = env.to_vec();
+    wanted.sort_unstable();
+    anyhow::ensure!(
+        passed == wanted,
+        "variables passed: {passed:?}, not {wanted:?}"
+    );
+    Ok(())
+}
+
+/// Checks `docker inspect`'s `HostConfig.Mounts`, `found`, against `mounts`, each `(type, source,
+/// target, read-only)`, a source that starts and ends with `/` matched by its ending.
+fn mounts_hold(found: &Value, mounts: &[(&str, &str, &str, bool)]) -> Result<()> {
+    let mounted = mount_list(found);
+    anyhow::ensure!(
+        mounted.len() == mounts.len(),
+        "mounts {mounted:?}, not {mounts:?}"
+    );
+    for (kind, source, target, read_only) in mounts {
+        anyhow::ensure!(
+            mounted.iter().any(|(k, s, t, r)| k == kind
+                && t == target
+                && r == read_only
+                && if source.starts_with('/') && source.ends_with('/') {
+                    s.ends_with(source.trim_end_matches('/'))
+                } else {
+                    s == source
+                }),
+            "no {kind} mount of {source} at {target} (read-only {read_only}) among {mounted:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `docker inspect`'s `HostConfig.Mounts`, `found`, each as `(type, source, target, read-only)`.
+fn mount_list(found: &Value) -> Vec<(String, String, String, bool)> {
+    found
         .as_array()
         .map(|all| {
             all.iter()
@@ -548,36 +599,7 @@ fn defaults_hold(
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    anyhow::ensure!(
-        mounted.len() == mounts.len(),
-        "mounts {mounted:?}, not {mounts:?}"
-    );
-    for (kind, source, target, read_only) in mounts {
-        anyhow::ensure!(
-            mounted.iter().any(|(k, s, t, r)| k == kind
-                && t == target
-                && r == read_only
-                && if source.starts_with('/') && source.ends_with('/') {
-                    s.ends_with(source.trim_end_matches('/'))
-                } else {
-                    s == source
-                }),
-            "no {kind} mount of {source} at {target} (read-only {read_only}) among {mounted:?}"
-        );
-    }
-    let passed: Vec<String> = at("/Config/Env")
-        .as_array()
-        .map(|all| {
-            all.iter()
-                .filter(|item| !image_env.contains(item))
-                .filter_map(Value::as_str)
-                .map(|item| item.split('=').next().unwrap_or_default().to_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    anyhow::ensure!(passed == env, "variables passed: {passed:?}, not {env:?}");
-    Ok(())
+        .unwrap_or_default()
 }
 
 /// The real docker on PATH, when its daemon answers.
@@ -593,18 +615,21 @@ fn real_docker() -> Option<PathBuf> {
 }
 
 /// One run of [`TINY_IMAGE`] beside itself through the real `docker`, with a credential path in
-/// the eval's environment: what docker made is removed, and the answer is the server container's
-/// name and the `docker inspect` entries of the server and the runner.
-fn inspect_a_real_run(rig: &Rig, docker: &Path) -> Result<(String, Value, Value)> {
-    let output = rig
-        .command("out", "1", "1", free_ports(1)?)
+/// the eval's environment and `env` besides: what docker made is removed before the answer, the
+/// eval's output.
+fn real_run(rig: &Rig, docker: &Path, env: &[(&str, &str)]) -> Result<String> {
+    let mut command = rig.command("out", "1", "1", free_ports(1)?);
+    command
         .args(["--image", TINY_IMAGE, "--server-image", TINY_IMAGE])
         .args(["--max-cost", "5"])
         .env(
             "GOOGLE_APPLICATION_CREDENTIALS",
             rig.root.join("home/credentials.json"),
-        )
-        .output()?;
+        );
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output()?;
     let state = rig.root.join("docker");
     let listed = |file: &str| fs::read_to_string(state.join(file)).unwrap_or_default();
     // What a real docker made goes, before any assertion.
@@ -616,8 +641,15 @@ fn inspect_a_real_run(rig: &Rig, docker: &Path) -> Result<(String, Value, Value)
             .args(["volume", "rm", "-f", volume])
             .output()?;
     }
-    let printed = text(&output);
-    let created = listed("created");
+    Ok(text(&output))
+}
+
+/// [`real_run`], answering the server container's name and the `docker inspect` entries of the
+/// server and the runner.
+fn inspect_a_real_run(rig: &Rig, docker: &Path) -> Result<(String, Value, Value)> {
+    let printed = real_run(rig, docker, &[])?;
+    let state = rig.root.join("docker");
+    let created = fs::read_to_string(state.join("created")).unwrap_or_default();
     let server = created
         .lines()
         .find(|name| name.ends_with(&format!("-{CASE}-1-server")))
@@ -632,6 +664,66 @@ fn inspect_a_real_run(rig: &Rig, docker: &Path) -> Result<(String, Value, Value)
         all.get(0).cloned().context("an empty inspect")
     };
     Ok((server.to_owned(), inspected(server)?, inspected(&runner)?))
+}
+
+/// Every path under `dir`, `dir` itself among them, links not followed.
+fn paths_under(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = vec![dir.to_path_buf()];
+    let mut next = 0;
+    while let Some(path) = found.get(next).cloned() {
+        next += 1;
+        if fs::symlink_metadata(&path)?.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                found.push(entry?.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What the containers write as root into the eval's out directory is given back to the user who
+/// runs the eval, so that user can remove it. Each container runs as root, as the runner must
+/// (run-cycle.sh hands its session to ctx-agent and refuses to start as anyone else) and as the
+/// server writes the data volume. Here a real docker writes a file and a directory as root into
+/// the run directory the runner's container mounts, once it is created; the server's copy comes
+/// out by docker cp. After the eval, every path under the out directory is the user's.
+#[test]
+fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(docker) = real_docker() else {
+        eprintln!("skipped: no docker daemon answers here");
+        return Ok(());
+    };
+    let rig = Rig::with_real_docker("eval-docker-owner", &docker)?;
+    let printed = real_run(&rig, &docker, &[("STUB_ROOT_WRITES", TINY_IMAGE)])?;
+    // Each image is named by its own label, though the two are one image here.
+    for label in ["eval: image ", "eval: server image "] {
+        let line = format!("{label}{TINY_IMAGE} ");
+        assert!(
+            printed.lines().any(|printed| printed.starts_with(&line)),
+            "no line {line:?}:\n{printed}"
+        );
+    }
+    let user = fs::metadata(&rig.root)?.uid();
+    let paths = paths_under(&rig.root.join("out"))?;
+    let planted = paths
+        .iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "root-written"))
+        .count();
+    // Two attempts, each with a run directory, the one a container mounts at /out, with two files.
+    assert_eq!(planted, 4, "the root writes: {paths:#?}\n{printed}");
+    let others: Vec<String> = paths
+        .iter()
+        .filter_map(|path| {
+            let owner = fs::symlink_metadata(path).ok()?.uid();
+            (owner != user).then(|| format!("{} ({owner})", path.display()))
+        })
+        .collect();
+    assert!(
+        others.is_empty(),
+        "not the user's ({user}): {others:#?}\n{printed}"
+    );
+    Ok(())
 }
 
 /// Each container runs with docker's defaults, as a real docker made it, read from its `docker
@@ -665,24 +757,31 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
     )?;
     let case = rig.cases.join(CASE).display().to_string();
     let script = repo().join("evals/run-case.sh").display().to_string();
-    let own = |dir: &str| {
-        rig.root
-            .join("out")
-            .join(dir)
-            .join(CASE)
-            .join("1")
-            .display()
-            .to_string()
-    };
-    let (server_out, run_out) = (own("servers"), own("runs"));
+    let run_out = rig
+        .root
+        .join("out/runs")
+        .join(CASE)
+        .join("1")
+        .display()
+        .to_string();
     let shared = [
         ("bind", case.as_str(), "/case", true),
         ("volume", volume.as_str(), "/data", false),
         ("bind", script.as_str(), "/eval/run-case.sh", true),
     ];
-    let mut server_mounts = shared.to_vec();
-    server_mounts.push(("bind", &server_out, "/out", false));
-    defaults_hold(&server_info, "bridge", &server_mounts, &[], &image_env)
+    // The server mounts nothing the runner lacks, as docker made them.
+    let mounted =
+        |info: &Value| mount_list(info.pointer("/HostConfig/Mounts").unwrap_or(&Value::Null));
+    let (server_has, runner_has) = (mounted(&server_info), mounted(&runner_info));
+    let lacking: Vec<_> = server_has
+        .iter()
+        .filter(|mount| !runner_has.contains(mount))
+        .collect();
+    anyhow::ensure!(
+        lacking.is_empty(),
+        "the server mounts what the runner lacks: {lacking:?}"
+    );
+    defaults_hold(&server_info, "bridge", &shared, &[], &image_env)
         .with_context(|| format!("the server container {server}"))?;
     let server_id = server_info
         .pointer("/Id")
@@ -701,6 +800,43 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
         &image_env,
     )
     .with_context(|| format!("the runner container {runner}"))?;
+    Ok(())
+}
+
+/// No container or volume outlives its run, however the run ends: each container is removed by
+/// the id its create answered once the run has ended. A run whose runner writes nothing fails its
+/// case; a run whose server's /out cannot be copied out of its container has no verdict, twice,
+/// and the eval ends incomplete. (A pass, a stop, a signal and containers the stop cannot remove
+/// have tests of their own.)
+#[test]
+fn no_container_or_volume_outlives_a_failed_run_or_a_refused_copy() -> Result<()> {
+    for (label, env, want) in [
+        ("eval-docker-fail", None, format!("eval: case {CASE} run 1: fail ")),
+        (
+            "eval-docker-cp-refused",
+            Some(("STUB_DOCKER_CP_FAIL", "1")),
+            format!("eval: case {CASE} run 1: error: could not be set up twice (exit 3: eval-run: cannot copy the server's /out out of its container)"),
+        ),
+    ] {
+        let rig = Rig::with_docker(label)?;
+        let output = rig.run_image("out", "1", 1, &["--max-cost", "5"], env.as_slice())?;
+        let (left, volumes, log) = (rig.containers()?, rig.volumes()?, rig.docker_log());
+        rig.remove_containers()?;
+        let printed = text(&output);
+        assert!(
+            printed.lines().any(|line| line.starts_with(&want)),
+            "{label}: no line {want:?}:\n{printed}"
+        );
+        assert!(
+            left.is_empty() && volumes.is_empty(),
+            "{label}: left {left:?} {volumes:?}\n{log}"
+        );
+        assert!(!names_a_remainder(&printed), "{label}: {printed}");
+        let (server, runner, _) = pair_of(&rig, 1)?;
+        for name in [&server, &runner] {
+            line_at(&log, &format!("rm {name} removed"))?;
+        }
+    }
     Ok(())
 }
 
@@ -899,6 +1035,9 @@ fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
         "the eval's output stayed open 60 s after it exited, held by what it left:\n{printed}"
     );
     assert_eq!(status.code(), Some(1), "{printed}");
+    // The stop prints no shell notice of a job it ended; the errors below still print.
+    let jobs = job_lines(&printed);
+    assert!(jobs.is_empty(), "the shell's job lines: {jobs:#?}");
     let (server, runner, volume) = pair_of(&rig, 1)?;
     assert_eq!(
         left,

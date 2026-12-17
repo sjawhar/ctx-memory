@@ -109,15 +109,35 @@ no_git_path() {
     printf '%s\n' "$farm"
 }
 
+# The host path of word $2 in container directory $1: a mount's target, or a path under one, at
+# its host path, the longest target first; /out, or a path under it, that no mount holds, under the
+# container's own root, as a directory of the container's own filesystem; any other word as it is.
+host_word() {
+    local c="$1" word="$2" ctr host found='' length=0
+    while IFS=$'\t' read -r ctr host; do
+        if { [ "$word" = "$ctr" ] || [[ $word == "$ctr"/* ]]; } && [ "${#ctr}" -gt "$length" ]; then
+            found="$host${word#"$ctr"}" length="${#ctr}"
+        fi
+    done <"$c/mounts"
+    if [ -n "$found" ]; then
+        printf '%s' "$found"
+    elif [ "$word" = /out ] || [[ $word == /out/* ]]; then
+        mkdir -p "$c/root/out"
+        printf '%s' "$c/root$word"
+    else
+        printf '%s' "$word"
+    fi
+}
+
 # Runs container $2 (start -a $2) as a session of its own: its entrypoint and command, each word
-# that names a mount's target, or a path under one, put at its host path; its environment, that
-# of each -e beside PATH, HOME, a TMPDIR of its own, TOKIO_WORKER_THREADS, each STUB_ variable this
-# call was given and STUB_CONTAINER, its name. A container in another's network namespace starts
-# only while that one runs. A container of an image whose file says `no git` gets a PATH with no
-# git. The container stays, stopped, until rm -f.
+# put at its host path (host_word); its environment, that of each -e beside PATH, HOME, a TMPDIR of
+# its own, TOKIO_WORKER_THREADS, each STUB_ variable this call was given and STUB_CONTAINER, its
+# name. A container in another's network namespace starts only while that one runs. A container of
+# an image whose file says `no git` gets a PATH with no git. The container stays, stopped, until
+# rm -f.
 start() {
     [ "${1:-}" = -a ] && [ "$#" -eq 2 ] || { echo "docker: start takes -a and a container" >&2; return 125; }
-    local name="$2" c="$state/containers/$2" ctr host pid status=0 i network path="$PATH" git
+    local name="$2" c="$state/containers/$2" pid status=0 i network path="$PATH" git
     local -a argv env stubs
     [ -d "$c" ] || { echo "Error response from daemon: No such container: $name" >&2; return 1; }
     log "start $name"
@@ -128,15 +148,7 @@ start() {
     fi
     mapfile -d '' -t argv <"$c/command"
     mapfile -d '' -t env <"$c/env"
-    while IFS=$'\t' read -r ctr host; do
-        for i in "${!argv[@]}"; do
-            if [ "${argv[$i]}" = "$ctr" ]; then
-                argv[i]="$host"
-            elif [[ ${argv[$i]} == "$ctr"/* ]]; then
-                argv[i]="$host${argv[$i]#"$ctr"}"
-            fi
-        done
-    done < <(awk -F '\t' '{print length($1) "\t" $0}' "$c/mounts" | sort -rn | cut -f2-)
+    for i in "${!argv[@]}"; do argv[i]="$(host_word "$c" "${argv[$i]}")"; done
     if grep -qx 'no git' "$(image_file "$(cat "$c/image")")"; then
         path="$(no_git_path "$c")"
     fi
@@ -155,6 +167,30 @@ start() {
     kill_session "$pid"
     rm -f -- "$c/pid" "$c/starting"
     return "$status"
+}
+
+# exec $1 <command>: the command, each word put at its host path, run here while container $1 runs.
+exec_in() {
+    local name="${1:-}" c="$state/containers/${1:-}" i
+    local -a argv=("${@:2}")
+    [ -s "$c/pid" ] || { echo "Error response from daemon: container $name is not running" >&2; return 1; }
+    for i in "${!argv[@]}"; do argv[i]="$(host_word "$c" "${argv[$i]}")"; done
+    "${argv[@]}"
+}
+
+# cp <container>:<path> <dest>: the path, put at its host path, copied to dest, running or not.
+# STUB_DOCKER_CP_FAIL makes it fail, as a copy out of a container the daemon lost would.
+copy_out() {
+    local name="${1%%:*}" c
+    c="$state/containers/$name"
+    [ -d "$c" ] && [ "$#" -eq 2 ] || { echo "Error response from daemon: No such container: $name" >&2; return 1; }
+    if [ "${STUB_DOCKER_CP_FAIL:-0}" = 1 ]; then
+        log "cp $1 refused"
+        echo "Error response from daemon: cannot copy out of $name" >&2
+        return 1
+    fi
+    log "cp $1"
+    cp -R -- "$(host_word "$c" "${1#*:}")" "$2"
 }
 
 remove() {
@@ -206,6 +242,42 @@ volume() {
     esac
 }
 
+# run --rm, as the eval gives back what its containers wrote: the flags it takes, each --mount's
+# target in the command put at its host path, and the entrypoint run here at once, as this user;
+# the log keeps `run <entrypoint> <host paths>`. It keeps no container.
+run() {
+    local entrypoint='' image='' item host mount
+    local -a mounts=() argv=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+        --rm) shift ;;
+        --user | --network | --cap-drop | --cap-add | --entrypoint | --mount)
+            [ "$#" -ge 2 ] || { echo "docker: $1 needs a value" >&2; return 125; }
+            case "$1" in
+            --entrypoint) entrypoint="$2" ;;
+            --mount)
+                item="$(python3 -c 'import csv, sys
+fields = dict(f.split("=", 1) for f in next(csv.reader([sys.argv[1]])) if "=" in f)
+print(fields["target"] + "\t" + fields["source"])' "$2")" || { echo "docker: invalid --mount: $2" >&2; return 125; }
+                mounts+=("$item")
+                ;;
+            esac
+            shift 2
+            ;;
+        -*) echo "docker: unknown flag: $1" >&2; return 125 ;;
+        *) image="$1"; shift; break ;;
+        esac
+    done
+    [ -n "$entrypoint" ] && [ -f "$(image_file "$image")" ] || { echo "docker: run needs a known image and --entrypoint" >&2; return 125; }
+    for item in "$@"; do
+        host="$item"
+        for mount in "${mounts[@]}"; do [ "$item" != "${mount%%$'\t'*}" ] || host="${mount#*$'\t'}"; done
+        argv+=("$host")
+    done
+    log "run $entrypoint ${argv[*]}"
+    "$entrypoint" "${argv[@]}"
+}
+
 case "${1:-}" in
 image)
     tag="${*: -1}"
@@ -220,6 +292,9 @@ image)
 volume) shift; volume "$@" ;;
 create) shift; create "$@" ;;
 start) shift; start "$@" ;;
+run) shift; run "$@" ;;
+exec) shift; exec_in "$@" ;;
+cp) shift; copy_out "$@" ;;
 rm)
     [ "${2:-}" = -f ] && [ "$#" -eq 3 ] || exit 125
     remove "$3"

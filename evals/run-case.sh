@@ -16,14 +16,15 @@
 #             window's delta, serves the tree on 127.0.0.1:<port> to one --local-caller, and writes
 #             <out>/.server-ready once the server answers; once <out>/.runner-done exists it stops
 #             the server and reads the end state into <out>/end/. Its --out is a directory of its
-#             own, which the runner's container does not mount
+#             container's own filesystem, which it makes and nothing mounts; the eval copies it out
+#             (docker cp) once the container has ended
 #   runner    the runner's half, in a container of the image under test that shares the server
 #             container's network namespace (scripts/eval --image): once the server answers at
 #             http://127.0.0.1:<port> with no token, the engine against it over --data, and the
 #             facts of its work in runner.json, in the run's directory
 #   assemble  the facts the scorer reads, from the run directory's runner.json and the server
-#             half's end/ and server.log in --server-out, on the eval's own machine once both
-#             containers have ended (scripts/eval --image)
+#             half's end/ and server.log, copied to --server-out, on the eval's own machine once
+#             both containers have ended (scripts/eval --image)
 # --data is the data directory both halves share (a docker volume), which `all` keeps in its own
 # scratch. --models-file names the model provider file the runner reads when the image under test
 # names none of its own (CTX_MODELS_FILE). --server-out is where the server half wrote, --out by
@@ -105,6 +106,8 @@ done
 case "$role" in all | server | runner | assemble) ;; *) fail_setup "--role must be all, server, runner or assemble: '$role'" ;; esac
 [ -d "$case_dir/tree" ] && [ -d "$case_dir/data/windows" ] && [ -f "$case_dir/threads.txt" ] &&
     [ -f "$case_dir/expect.txt" ] || fail_setup "cannot read the case $case_dir"
+# The server half's --out is a directory of its own container's filesystem, which nothing mounts.
+[ "$role" != server ] || mkdir -p -- "$out" || fail_setup "cannot make $out"
 [ -d "$out" ] || fail_setup "cannot write to $out"
 case "$engine" in replay | windows) ;; *) fail_setup "--engine must be replay or windows: '$engine'" ;; esac
 case "$port" in '' | *[!0-9]*) fail_setup "--port must be a number: '$port'" ;; esac
