@@ -97,12 +97,14 @@ printf '{"type":"message_end","severity":"INFO","cost":%s}\n' "${STUB_COST:-0.01
 [ -z "${STUB_TOUCH:-}" ] || : >"$STUB_TOUCH"
 # STUB_APPEND_NEWLINE: a file the call adds a line break to, as an edit while the eval runs would.
 [ -z "${STUB_APPEND_NEWLINE:-}" ] || printf '\n' >>"$STUB_APPEND_NEWLINE"
-# STUB_PLANT: a file outside the run, at which the call points a link at each name the eval's
-# assembly writes in the run's directory (found from the job log it writes to), as a runner that
-# means to have the eval write through it would.
+# STUB_PLANT: a file outside the run, at which the call points a link at each name the eval
+# writes in the run's directory once the runner is done (found from the job log it writes to): the
+# assembly's and the judge's. A runner that means to have the eval write through it would.
 if [ -n "${STUB_PLANT:-}" ]; then
     run_dir="$(dirname "$(readlink /proc/$$/fd/1)")"
-    for name in diff.tsv end.jsonl server.log run.json; do ln -sfn "$STUB_PLANT" "$run_dir/$name"; done
+    for name in diff.tsv end.jsonl server.log run.json judge-pairs.jsonl judge.jsonl judge.log judge-calls.jsonl; do
+        ln -sfn "$STUB_PLANT" "$run_dir/$name"
+    done
 fi
 if [ "${STUB_ORPHAN:-0}" = 1 ]; then
     bash -c 'trap "" TERM; printf "%s\n" "$$" >"$1"; exec -a "$1" sleep 600' bash "$STUB_CHILD_PID" &

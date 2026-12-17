@@ -61,6 +61,11 @@ const CTX: &str = include_str!("../fixtures/eval/ctx.sh");
 /// that many seconds, between its `rm-start` line and its end.
 const DOCKER: &str = include_str!("../fixtures/eval/docker.sh");
 
+/// The real docker, `@DOCKER@`, wrapped so that after each create that succeeds it keeps `docker
+/// inspect` of the container as `@STATE@/<name>.json`, and the name in `@STATE@/created`, and the
+/// name of each volume it creates in `@STATE@/volumes`.
+const DOCKER_INSPECTING: &str = include_str!("../fixtures/eval/docker-inspecting.sh");
+
 impl Rig {
     pub(super) fn new(label: &str) -> Result<Self> {
         let root = support::scratch(label)?;
@@ -105,14 +110,36 @@ impl Rig {
                 text,
             )?;
         }
+        rig.resolve_gateway()?;
+        Ok(rig)
+    }
+
+    /// A rig whose PATH holds [`DOCKER_INSPECTING`] over the real docker at `docker`, its state
+    /// under docker/, and a `getent` that resolves [`GATEWAY`].
+    pub(super) fn with_real_docker(label: &str, docker: &Path) -> Result<Self> {
+        let rig = Self::new(label)?;
+        let state = rig.root.join("docker");
+        fs::create_dir_all(&state)?;
         support::write_executable(
-            &rig.bin.join("getent"),
+            &rig.bin.join("docker"),
+            &DOCKER_INSPECTING
+                .replace("@STATE@", &state.to_string_lossy())
+                .replace("@DOCKER@", &docker.to_string_lossy()),
+        )?;
+        rig.resolve_gateway()?;
+        Ok(rig)
+    }
+
+    /// Puts on the rig's PATH a `getent` that resolves [`GATEWAY`] to [`GATEWAY_ADDRESS`], as the
+    /// host resolves a name its containers' DNS cannot, and runs the real one for every other call.
+    fn resolve_gateway(&self) -> Result<()> {
+        support::write_executable(
+            &self.bin.join("getent"),
             &format!(
                 "#!/bin/sh\n[ \"$1 $2\" = 'ahostsv4 {GATEWAY}' ] || exec '{}' \"$@\"\nprintf '%s STREAM {GATEWAY}\\n%s DGRAM\\n' {GATEWAY_ADDRESS} {GATEWAY_ADDRESS}\n",
                 real_command("getent")?.display()
             ),
-        )?;
-        Ok(rig)
+        )
     }
 
     pub(super) fn run(

@@ -164,7 +164,11 @@ by the sha256 of the model endpoint, judge.json, the prompt, the record's text a
 Concurrent callers of one key share a lock, so a judgement made once is not made again. A reason
 is printed on one line. Each run's verdicts are `<run>/judge.jsonl`, one line a record and claim:
 `{path, claim, verdict, reason, cost, calls, cached}`, and each call's cost reaches
-`<run>/judge-calls.jsonl` as the call ends.
+`judge-calls.jsonl` as the call ends. While it judges, the judge writes these, with the pairs it
+answers and its log, to `<out>/judging/<case>/<k>/`, which no runner is given; once it has ended
+they are renamed into the run's directory, which the runner shares, so a link the runner left at
+one of those names is replaced, not written through, and the eval reads no verdict or cost
+through such a link.
 
 A judge change, a new model, prompt or setting, means a new instrument: run the calibration set
 again and read the agreement before trusting its verdicts. The calibration set is JSONL, one item
@@ -251,7 +255,10 @@ that names none, by read-only mounts. Each runs as root. Neither gets more of th
 environment or machine than its run needs: the runner's container is passed `CTX_MODEL_BASE_URL`
 and `ANTHROPIC_API_KEY` by name, and `CTX_MODEL` and each `--env` setting only when they are
 given; the server's is passed nothing. Neither takes an env file, a docker socket, a home
-directory, a docker config or a credential directory, and the case is mounted read-only. An
+directory, a docker config or a credential directory, and the case is mounted read-only; the
+server mounts nothing the runner lacks but its own output directory. Both run with docker's
+defaults, no privilege, added capability, device or host PID, IPC or network namespace, and with
+`NET_RAW` dropped (`--cap-drop NET_RAW`), so neither opens a raw socket. An
 `--installed` run runs every half on the eval's own machine, which must then carry git, ctx and the
 runner. In order:
 

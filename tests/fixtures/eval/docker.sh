@@ -12,7 +12,7 @@ create() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
         --rm | --init) shift ;;
-        --name | --user | --network | --add-host | -e | -v | --mount | --entrypoint)
+        --name | --user | --network | --add-host | -e | -v | --mount | --entrypoint | --cap-drop)
             [ "$#" -ge 2 ] || { echo "docker: $1 needs a value" >&2; return 125; }
             case "$1" in
             --name) name="$2" ;;

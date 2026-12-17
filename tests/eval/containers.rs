@@ -4,14 +4,16 @@
 
 use std::fs;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
+use serde_json::{json, Value};
 
 use super::rig::{kill_all, Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE, SERVER_IMAGE};
 use super::{
-    eval, figures_after, free_ports, printed_line_holds, refusal_holds, repo, run_line_holds,
-    support, text,
+    eval, figures_after, free_ports, printed_line_holds, real_command, refusal_holds, repo,
+    run_line_holds, support, text,
 };
 
 /// Whether `printed` names a container or a volume as one that may remain.
@@ -130,7 +132,7 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
         "--case /case --out /out --data /data --engine replay --run eval-{CASE}-1 --port {port}"
     );
     let server_want = format!(
-        "--init --name {server} --user 0 --add-host {GATEWAY}:{GATEWAY_ADDRESS} --mount {case} \
+        "--init --name {server} --user 0 --cap-drop NET_RAW --add-host {GATEWAY}:{GATEWAY_ADDRESS} --mount {case} \
          --mount {data} --mount {script} --mount type=bind,\"source={}\",target=/out \
          --entrypoint /bin/sh {SERVER_IMAGE} /eval/run-case.sh --role server {tail}",
         rig.root.join("out/servers").join(CASE).join("1").display(),
@@ -146,7 +148,7 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
         .find(|arg| arg.ends_with("/models.yml\",target=/eval/models.yml,readonly"))
         .with_context(|| format!("no provider file mounted: {runner_args:?}"))?;
     let runner_want = format!(
-        "--init --name {runner} --user 0 --network container:{server} -e CTX_MODEL_BASE_URL \
+        "--init --name {runner} --user 0 --cap-drop NET_RAW --network container:{server} -e CTX_MODEL_BASE_URL \
          -e ANTHROPIC_API_KEY -e CTX_CYCLE_MAX_WINDOWS -e STUB_WRITE -e CTX_MODEL --mount {case} \
          --mount {data} --mount {script} --mount type=bind,\"source={}\",target=/out \
          --mount {models} --entrypoint /bin/sh {IMAGE} /eval/run-case.sh --role runner {tail} \
@@ -373,6 +375,13 @@ fn created_with(rig: &Rig, name: &str) -> Result<(Vec<String>, Vec<String>, Vec<
             "--name" | "--user" | "--network" | "--add-host" | "--entrypoint" => {
                 args.next();
             }
+            // NET_RAW dropped is the one capability flag either takes.
+            "--cap-drop" => {
+                let dropped = args.next().unwrap_or_default();
+                if dropped != "NET_RAW" {
+                    other.push(format!("--cap-drop {dropped}"));
+                }
+            }
             "-e" => env.extend(args.next()),
             "--mount" => mounted.extend(args.next()),
             flag if flag.starts_with('-') => other.push(arg),
@@ -450,6 +459,248 @@ fn neither_container_gets_more_than_its_run_needs() -> Result<()> {
         server_other.is_empty() && runner_other.is_empty(),
         "other flags: {server_other:?} {runner_other:?}"
     );
+    Ok(())
+}
+
+/// A tiny image, pinned by digest, that a real docker runs for
+/// [`each_container_runs_with_dockers_defaults_and_no_raw_sockets`]: it holds no ctx, so each run
+/// stops at set-up, once both its containers are created.
+const TINY_IMAGE: &str =
+    "alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc";
+
+/// Checks container `info`, one `docker inspect` entry, against docker's defaults: not
+/// privileged, no capability added and only `NET_RAW` dropped, no device, no host PID or IPC
+/// namespace, network mode `network`, no `-v` bind; its mounts `mounts`, each `(type, source,
+/// target, read-only)` with a source ending in `/` matched by that ending; and, past the image's
+/// own `image_env`, only the variables `env`.
+fn defaults_hold(
+    info: &Value,
+    network: &str,
+    mounts: &[(&str, &str, &str, bool)],
+    env: &[&str],
+    image_env: &[Value],
+) -> Result<()> {
+    let at = |pointer: &str| info.pointer(pointer).cloned().unwrap_or(Value::Null);
+    let none = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty);
+    anyhow::ensure!(at("/HostConfig/Privileged") == json!(false), "privileged");
+    anyhow::ensure!(
+        none(&at("/HostConfig/CapAdd")),
+        "capabilities added: {}",
+        at("/HostConfig/CapAdd")
+    );
+    let dropped: Vec<String> = at("/HostConfig/CapDrop")
+        .as_array()
+        .map(|caps| {
+            caps.iter()
+                .filter_map(Value::as_str)
+                .map(|cap| cap.trim_start_matches("CAP_").to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    anyhow::ensure!(
+        dropped == ["NET_RAW"],
+        "capabilities dropped: {dropped:?}, not NET_RAW alone"
+    );
+    anyhow::ensure!(
+        none(&at("/HostConfig/Devices")),
+        "devices: {}",
+        at("/HostConfig/Devices")
+    );
+    anyhow::ensure!(
+        at("/HostConfig/PidMode") == json!(""),
+        "PID mode {}",
+        at("/HostConfig/PidMode")
+    );
+    let ipc = at("/HostConfig/IpcMode");
+    anyhow::ensure!(
+        ["", "private", "shareable"]
+            .iter()
+            .any(|mode| ipc == json!(mode)),
+        "IPC mode {ipc}"
+    );
+    anyhow::ensure!(
+        at("/HostConfig/NetworkMode") == json!(network),
+        "network mode {}",
+        at("/HostConfig/NetworkMode")
+    );
+    anyhow::ensure!(
+        none(&at("/HostConfig/Binds")),
+        "-v binds: {}",
+        at("/HostConfig/Binds")
+    );
+    let mounted: Vec<(String, String, String, bool)> = at("/HostConfig/Mounts")
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .map(|mount| {
+                    let field = |name: &str| {
+                        mount
+                            .get(name)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    let read_only = mount
+                        .get("ReadOnly")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    (field("Type"), field("Source"), field("Target"), read_only)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    anyhow::ensure!(
+        mounted.len() == mounts.len(),
+        "mounts {mounted:?}, not {mounts:?}"
+    );
+    for (kind, source, target, read_only) in mounts {
+        anyhow::ensure!(
+            mounted.iter().any(|(k, s, t, r)| k == kind
+                && t == target
+                && r == read_only
+                && if source.starts_with('/') && source.ends_with('/') {
+                    s.ends_with(source.trim_end_matches('/'))
+                } else {
+                    s == source
+                }),
+            "no {kind} mount of {source} at {target} (read-only {read_only}) among {mounted:?}"
+        );
+    }
+    let passed: Vec<String> = at("/Config/Env")
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|item| !image_env.contains(item))
+                .filter_map(Value::as_str)
+                .map(|item| item.split('=').next().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    anyhow::ensure!(passed == env, "variables passed: {passed:?}, not {env:?}");
+    Ok(())
+}
+
+/// The real docker on PATH, when its daemon answers.
+fn real_docker() -> Option<PathBuf> {
+    let docker = real_command("docker").ok()?;
+    Command::new(&docker)
+        .arg("info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+        .then_some(docker)
+}
+
+/// One run of [`TINY_IMAGE`] beside itself through the real `docker`, with a credential path in
+/// the eval's environment: what docker made is removed, and the answer is the server container's
+/// name and the `docker inspect` entries of the server and the runner.
+fn inspect_a_real_run(rig: &Rig, docker: &Path) -> Result<(String, Value, Value)> {
+    let output = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args(["--image", TINY_IMAGE, "--server-image", TINY_IMAGE])
+        .args(["--max-cost", "5"])
+        .env(
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            rig.root.join("home/credentials.json"),
+        )
+        .output()?;
+    let state = rig.root.join("docker");
+    let listed = |file: &str| fs::read_to_string(state.join(file)).unwrap_or_default();
+    // What a real docker made goes, before any assertion.
+    for name in listed("created").lines() {
+        Command::new(docker).args(["rm", "-f", name]).output()?;
+    }
+    for volume in listed("volumes").lines() {
+        Command::new(docker)
+            .args(["volume", "rm", "-f", volume])
+            .output()?;
+    }
+    let printed = text(&output);
+    let created = listed("created");
+    let server = created
+        .lines()
+        .find(|name| name.ends_with(&format!("-{CASE}-1-server")))
+        .with_context(|| format!("no server container was created:\n{printed}"))?;
+    let runner = format!(
+        "{}-runner",
+        server.strip_suffix("-server").unwrap_or(server)
+    );
+    let inspected = |name: &str| -> Result<Value> {
+        let all: Value = serde_json::from_slice(&fs::read(state.join(format!("{name}.json")))?)
+            .with_context(|| format!("{name}'s inspect:\n{printed}"))?;
+        all.get(0).cloned().context("an empty inspect")
+    };
+    Ok((server.to_owned(), inspected(server)?, inspected(&runner)?))
+}
+
+/// Each container runs with docker's defaults, as a real docker made it, read from its `docker
+/// inspect`: not privileged, no capability added and `NET_RAW` dropped, no device, no host PID,
+/// IPC or network namespace. The server is on docker's bridge and the runner in the server's
+/// namespace. The server is passed no variable and mounts nothing the runner lacks but its own
+/// output directory; the runner is passed the model route's two variables. A credential path in
+/// the eval's own environment reaches neither. Where no docker daemon answers, the test says so
+/// and passes; CI's test job runs it on GitHub's ubuntu runner, which has docker.
+#[test]
+fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> {
+    let Some(docker) = real_docker() else {
+        eprintln!("skipped: no docker daemon answers here");
+        return Ok(());
+    };
+    let rig = Rig::with_real_docker("eval-docker-inspect", &docker)?;
+    let (server, server_info, runner_info) = inspect_a_real_run(&rig, &docker)?;
+    let stem = server.strip_suffix("-server").unwrap_or(&server);
+    let (runner, volume) = (format!("{stem}-runner"), format!("{stem}-data"));
+    let image_env: Vec<Value> = serde_json::from_slice(
+        &Command::new(&docker)
+            .args([
+                "image",
+                "inspect",
+                "--format",
+                "{{json .Config.Env}}",
+                TINY_IMAGE,
+            ])
+            .output()?
+            .stdout,
+    )?;
+    let case = rig.cases.join(CASE).display().to_string();
+    let script = repo().join("evals/run-case.sh").display().to_string();
+    let own = |dir: &str| {
+        rig.root
+            .join("out")
+            .join(dir)
+            .join(CASE)
+            .join("1")
+            .display()
+            .to_string()
+    };
+    let (server_out, run_out) = (own("servers"), own("runs"));
+    let shared = [
+        ("bind", case.as_str(), "/case", true),
+        ("volume", volume.as_str(), "/data", false),
+        ("bind", script.as_str(), "/eval/run-case.sh", true),
+    ];
+    let mut server_mounts = shared.to_vec();
+    server_mounts.push(("bind", &server_out, "/out", false));
+    defaults_hold(&server_info, "bridge", &server_mounts, &[], &image_env)
+        .with_context(|| format!("the server container {server}"))?;
+    let server_id = server_info
+        .pointer("/Id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut runner_mounts = shared.to_vec();
+    runner_mounts.extend([
+        ("bind", run_out.as_str(), "/out", false),
+        ("bind", "/models.yml/", "/eval/models.yml", true),
+    ]);
+    defaults_hold(
+        &runner_info,
+        &format!("container:{server_id}"),
+        &runner_mounts,
+        &["CTX_MODEL_BASE_URL", "ANTHROPIC_API_KEY"],
+        &image_env,
+    )
+    .with_context(|| format!("the runner container {runner}"))?;
     Ok(())
 }
 

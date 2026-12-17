@@ -23,7 +23,8 @@
 # A reader finds each line by its prefix (evals/README.md). It writes the cases, each with the
 # unit its labels.json names, and k it was asked for to <out>/plan.json, each run's files under
 # <out>/runs/<case>/<k>/ (evals/run-case.sh lists them, run.json with the case's thread keys among
-# them; judge.jsonl holds the judge's verdicts and judge-calls.jsonl each call's cost), one line a
+# them; judge.jsonl holds the judge's verdicts and judge-calls.jsonl each call's cost, written to
+# <out>/judging/<case>/<k>/ while the judge runs and renamed into the run's directory after), one line a
 # run to <out>/runs.tsv, one line a retried attempt to
 # <out>/retries.tsv, and the printed lines to <out>/summary.txt. A run that could not be set up or
 # judged is tried once more; a run that still cannot, or a stop at --max-cost, leaves the eval
@@ -163,11 +164,11 @@ judge_cost() {
 # Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`; a write the fixture
 # refused is named in the reason, of a run that passed as well as one that failed
 # (evals/score.jq). The judge's verdicts are the run's judge.jsonl, empty where the case asked
-# for none.
+# for none; a link at that name is the runner's, not the judge's, so it is not read.
 score_run() {
     local report
     local -a judged=(--argjson judge '[]')
-    [ ! -f "$2/judge.jsonl" ] || judged=(--slurpfile judge "$2/judge.jsonl")
+    [ ! -f "$2/judge.jsonl" ] || [ -L "$2/judge.jsonl" ] || judged=(--slurpfile judge "$2/judge.jsonl")
     report="$(jq -n -L "$evals" --rawfile expect "$1/expect.txt" --slurpfile end "$2/end.jsonl" \
         --slurpfile run "$2/run.json" "${judged[@]}" -f "$evals/score.jq")" || return 1
     # The reason holds the end state's own text, so it is flattened: a line break in it would
@@ -210,10 +211,11 @@ score)
     [ -n "$case_dir" ] && [ -n "$run_dir" ] || usage
     resolve_judge
     # With --judge-calibration, the judge is calibrated first, then answers the run's claims into
-    # its judge.jsonl, which must not exist yet: a run's verdicts are never written over.
+    # its judge.jsonl, which must not exist yet, not even as a link: a run's verdicts are never
+    # written over, nor through a link the runner left. They are made apart and moved into place.
     if [ -n "$calibration" ]; then
         [ -f "$case_dir/expect.txt" ] && [ -f "$run_dir/end.jsonl" ] || die "cannot read $case_dir/expect.txt or $run_dir/end.jsonl"
-        [ ! -e "$run_dir/judge.jsonl" ] ||
+        [ ! -e "$run_dir/judge.jsonl" ] && [ ! -L "$run_dir/judge.jsonl" ] ||
             die "$run_dir already holds judge.jsonl: score it without --judge-calibration, or move judge.jsonl away first"
         settings="$(pinned_judge)" || exit 2
         check_calibration_set "$calibration" "$settings"
@@ -221,8 +223,9 @@ score)
         trap 'rm -rf "$cache"' EXIT
         "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" <"$calibration" >"$cache/calibration.jsonl" || exit 2
         calibration_report "$cache/calibration.jsonl" "$settings" "$cache/calibration.json" || exit 1
-        judge_pairs "$case_dir" "$run_dir" | "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" >"$run_dir/judge.jsonl" ||
+        judge_pairs "$case_dir" "$run_dir" | "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" >"$cache/judge.jsonl" ||
             die "the judge could not answer $run_dir's claims"
+        mv -T "$cache/judge.jsonl" "$run_dir/judge.jsonl" || die "cannot write $run_dir/judge.jsonl"
         unanswered="$(unjudged "$run_dir/judge.jsonl")" || die "cannot read $run_dir/judge.jsonl"
         [ -z "$unanswered" ] || { echo "eval: no verdict: the judge gave no usable answer for $unanswered" >&2; exit 1; }
     fi
@@ -849,11 +852,15 @@ start_run() {
         shared=(--mount "$(bind_mount "$cases_dir/$id" /case readonly)"
             --mount "type=volume,source=$volume,target=/data"
             --mount "$(bind_mount "$evals/run-case.sh" /eval/run-case.sh readonly)")
-        server_args=(--init --name "$server" --user 0 "${gateway_hosts[@]}" "${shared[@]}"
+        # Each container takes docker's defaults, no privilege, added capability, device or host
+        # namespace, with NET_RAW dropped (no raw sockets). The server is passed no variable and
+        # mounts nothing the runner lacks but its own output directory; its network is its own
+        # namespace on docker's bridge, which the runner joins.
+        server_args=(--init --name "$server" --user 0 --cap-drop NET_RAW "${gateway_hosts[@]}" "${shared[@]}"
             --mount "$(bind_mount "$server_dir" /out)"
             --entrypoint /bin/sh "$server_image" /eval/run-case.sh --role server --case /case --out /out
             --data /data --engine "$engine" --run "$name" --port "$port")
-        runner_args=(--init --name "$runner" --user 0 --network "container:$server" "${env_args[@]}"
+        runner_args=(--init --name "$runner" --user 0 --cap-drop NET_RAW --network "container:$server" "${env_args[@]}"
             "${shared[@]}" --mount "$(bind_mount "$dir" /out)"
             --mount "$(bind_mount "$eval_files/models.yml" /eval/models.yml readonly)"
             --entrypoint /bin/sh "$image" /eval/run-case.sh --role runner --case /case --out /out
@@ -948,13 +955,15 @@ next=0 errors=0 stop_reason='' finished=0 blocked=0
 
 # What the eval has spent so far, `<sum> <turns with no cost> <judge calls with no cost>`: the turn
 # costs in every run's job log, the tries that could not be set up or judged among them, and every
-# judge call's, the calibration's among them, as judge.sh publishes each one as it ends.
+# judge call's, the calibration's among them, as judge.sh publishes each one as it ends: in the
+# judging's own directory while it judges, in the run directory once placed there. A ledger name
+# in a run directory that is a link is the runner's, never the judge's, and is not read.
 observed_cost() {
     local file
     local -a logs=() ledgers=()
     for file in "$out"/runs/*/*/run.log; do [ ! -f "$file" ] || logs+=("$file"); done
-    for file in "$out"/runs/*/*/judge-calls.jsonl "$out/calibration-calls.jsonl"; do
-        [ ! -f "$file" ] || ledgers+=("$file")
+    for file in "$out"/judging/*/*/judge-calls.jsonl "$out"/runs/*/*/judge-calls.jsonl "$out/calibration-calls.jsonl"; do
+        [ ! -f "$file" ] || [ -L "$file" ] || ledgers+=("$file")
     done
     {
         if [ "${#logs[@]}" -gt 0 ]; then
@@ -1016,24 +1025,42 @@ finish_run() {
 
 # Case $1's run $2 ended with exit status $3, and nothing it left behind runs. A run whose case
 # has a claim goes to the judge, in the background, so the cost watch goes on while it judges; any
-# other run is concluded now.
+# other run is concluded now. The judging writes its files (judge-pairs.jsonl, judge.jsonl,
+# judge.log, judge-calls.jsonl) into a directory of its own, <out>/judging/<case>/<run>/, which no
+# runner is given: the run directory is the runner's too, which may have left a link at one of
+# those names that a write would go through. place_judging renames them into the run directory
+# once the judging has ended.
 run_swept() {
-    local id="$1" n="$2" status="$3" dir="$out/runs/$1/$2"
+    local id="$1" n="$2" status="$3" dir="$out/runs/$1/$2" own="$out/judging/$1/$2"
     [ -z "$stop_reason" ] || return 0
     if [ "$status" -ne 0 ] || [ ! -f "$dir/run.json" ] || [ ! -f "$dir/end.jsonl" ]; then
         conclude_run "$id" "$n" 'set up' "exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
     elif [ -n "${judged_case[$id]:-}" ]; then
-        if ! judge_pairs "$cases_dir/$id" "$dir" >"$dir/judge-pairs.jsonl" 2>"$dir/judge.log"; then
-            conclude_run "$id" "$n" judged "cannot list the claims to judge: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
+        mkdir -p "$own"
+        if ! judge_pairs "$cases_dir/$id" "$dir" >"$own/judge-pairs.jsonl" 2>"$own/judge.log"; then
+            place_judging "$id" "$n" || :
+            conclude_run "$id" "$n" judged "cannot list the claims to judge: $(tail -n 1 "$dir/judge.log" 2>/dev/null || tail -n 1 "$own/judge.log" 2>/dev/null)"
             return 0
         fi
-        start_session "$dir/.judge-sentinel" "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" \
-            --cache "$out/judge-cache" --ledger "$dir/judge-calls.jsonl" \
-            <"$dir/judge-pairs.jsonl" >"$dir/judge.jsonl" 2>>"$dir/judge.log"
+        start_session "$own/.judge-sentinel" "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" \
+            --cache "$out/judge-cache" --ledger "$own/judge-calls.jsonl" \
+            <"$own/judge-pairs.jsonl" >"$own/judge.jsonl" 2>>"$own/judge.log"
         judge_of[$!]="$id $n"
     else
         conclude_run "$id" "$n" '' ''
     fi
+}
+
+# Renames case $1's run $2's judging files from the judging's own directory into the run
+# directory, each replacing what the name held there rather than write through it (mv -T), and
+# removes that directory once it is empty of them. A name the rename cannot take, such as one the
+# runner made a directory, leaves its file where it was and returns 1.
+place_judging() {
+    local own="$out/judging/$1/$2" file
+    for file in judge-pairs.jsonl judge.jsonl judge.log judge-calls.jsonl; do
+        [ ! -e "$own/$file" ] || mv -fT -- "$own/$file" "$out/runs/$1/$2/$file" 2>/dev/null || return 1
+    done
+    rm -rf -- "$own"
 }
 
 # A judging's process ended: case and run `${judge_of[$1]}`, exit status $2. What it left behind
@@ -1046,11 +1073,14 @@ finish_judging() {
     sweep_session "$pid" "judging $pid $status $id $n"
 }
 
-# Case $1's run $2's judging ended with exit status $3, and nothing it left behind runs.
+# Case $1's run $2's judging ended with exit status $3, and nothing it left behind runs: its files
+# go into the run directory, and the run is concluded.
 judging_swept() {
     local id="$1" n="$2" status="$3" dir="$out/runs/$1/$2" unanswered
     [ -z "$stop_reason" ] || return 0
-    if [ "$status" -ne 0 ]; then
+    if ! place_judging "$id" "$n"; then
+        conclude_run "$id" "$n" judged "cannot put the judge's files into $dir, where the run left a name it cannot take"
+    elif [ "$status" -ne 0 ]; then
         conclude_run "$id" "$n" judged "the judge could not run: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
     elif ! unanswered="$(unjudged "$dir/judge.jsonl")"; then
         conclude_run "$id" "$n" judged 'cannot read the judge'"'"'s verdicts'
@@ -1065,14 +1095,23 @@ judging_swept() {
 # `judged`, and $4 why), tried once more or counted as an error.
 conclude_run() {
     local id="$1" n="$2" unready="$3" why="$4" dir result outcome reason cost turns nocost wall threads exit_code
-    local cost_line judge_line judge_spent judge_calls judge_unknown refused
-    dir="$out/runs/$id/$n"
+    local cost_line judge_line judge_spent judge_calls judge_unknown refused ledger own failed item
+    dir="$out/runs/$id/$n" own="$out/judging/$id/$n"
     if ! cost_line="$(run_cost "$dir")"; then
         stop_all "cannot read the model cost of case $id run $n"
         return 0
     fi
     read -r cost turns nocost <<<"$cost_line"
-    if ! judge_line="$(judge_cost "$dir/judge-calls.jsonl")"; then
+    # The judge's ledger, for a case with a claim: in the run directory, or in the judging's own
+    # when it could not be put there. Another run has none, and a link at its name is the
+    # runner's, whatever it names.
+    ledger=''
+    if [ -n "${judged_case[$id]:-}" ]; then
+        ledger="$dir/judge-calls.jsonl"
+        [ ! -f "$own/judge-calls.jsonl" ] || ledger="$own/judge-calls.jsonl"
+        [ ! -L "$ledger" ] || ledger=''
+    fi
+    if ! judge_line="$(judge_cost "$ledger")"; then
         stop_all "cannot read the judge cost of case $id run $n"
         return 0
     fi
@@ -1086,8 +1125,9 @@ conclude_run() {
             "$judge_spent" "$judge_calls" >>"$out/retries.tsv"
         if [ "${tries[$id/$n]}" -lt 2 ]; then
             warn "eval: case $id run $n: could not be $unready ($why); trying once more"
-            mv "$dir" "$dir.failed-${tries[$id/$n]}"
-            [ ! -d "$out/servers/$id/$n" ] || mv "$out/servers/$id/$n" "$out/servers/$id/$n.failed-${tries[$id/$n]}"
+            failed="failed-${tries[$id/$n]}"
+            mv "$dir" "$dir.$failed"
+            for item in "$out/servers/$id/$n" "$own"; do [ ! -d "$item" ] || mv "$item" "$item.$failed"; done
             queue+=("$id $n")
             return 0
         fi
