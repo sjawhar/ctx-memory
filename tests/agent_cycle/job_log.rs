@@ -1199,6 +1199,85 @@ fn run_session_with_stand_ins(root: &Path) -> Result<Streamed> {
     })
 }
 
+/// The runner tells each session when its time limit ends: `start_session` exports
+/// `CTX_SESSION_ENDS_AT`, the second (since the epoch) at which `--max-time` stops the session, its
+/// start plus its limit, so the read tool can say how many minutes are left. The stand-in omp reads
+/// the clock as it starts; its control: a value that is not the start plus the limit (50 minutes
+/// here), or none, fails the check.
+#[test]
+fn a_session_is_told_when_its_time_limit_ends() -> Result<()> {
+    let root = scratch("job-log-ends-at")?;
+    let told = (|| -> Result<String> {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::create_dir_all(root.join("data/agent-sessions"))?;
+        write_executable(
+            &bin.join("setpriv"),
+            "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+        )?;
+        write_executable(
+            &bin.join("omp"),
+            &format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"${{CTX_SESSION_ENDS_AT-none}}\" \"$(date +%s)\" > '{told}'\nprintf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[]}}}}'\n",
+                told = root.join("told").display(),
+            ),
+        )?;
+        let dependencies = [
+            "start_session",
+            "wait_session_process",
+            "wait_sessions",
+            "seal_session",
+            "terminate_sessions",
+            "seal_opened_sessions",
+        ]
+        .iter()
+        .map(|name| script_function(name))
+        .collect::<Result<Vec<_>>>()?
+        .join("\n");
+        let script = format!(
+            "set -eu\n{lib}\n{classes}\n{summarize}\n{dependencies}\n{run}\nchown() {{ :; }}\nAGENT_USER=ctx-agent\nagent_group=0\nrunner_root=/opt/ctx-memory\nCTX_MODEL=anthropic/example-model\nSESSION_MINUTES=50\nrun_session \"$1/data/agent-sessions/{SESSION}\" \"$SESSION_MINUTES\" 'Run the probe.' >\"$1/job.log\"\n",
+            lib = runner_lib_setting(),
+            classes = script_function("error_class_def")?,
+            summarize = script_function("summarize_events")?,
+            run = script_function("run_session")?,
+        );
+        let path = std::env::var("PATH").unwrap_or_default();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("run-session")
+            .arg(&root)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .env("CTX_SESSION", SESSION)
+            .env_remove("CTX_SESSION_ENDS_AT")
+            .stdin(Stdio::null())
+            .output()
+            .context("running run-cycle.sh's run_session")?;
+        ensure!(
+            output.status.success(),
+            "run_session failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(std::fs::read_to_string(root.join("told"))?)
+    })();
+    remove_scratch(&root)?;
+    let told = told?;
+    let mut words = told.split_whitespace();
+    let (Some(ends_at), Some(started)) = (words.next(), words.next()) else {
+        anyhow::bail!("the stand-in omp wrote no end and start: {told:?}");
+    };
+    let ends_at: i64 = ends_at
+        .parse()
+        .with_context(|| format!("the session was told no end time: {told:?}"))?;
+    let started: i64 = started.parse()?;
+    ensure!(
+        (ends_at - started - 50 * 60).abs() <= 5,
+        "the session's end time is not its start plus its 50-minute limit: ends {ends_at}, \
+         started {started}"
+    );
+    Ok(())
+}
+
 /// The record tool fails a call with standard output and standard error joined by a newline, and
 /// `ctx` writes a line on standard error each time the server defers a write (src/remote.rs,
 /// `answer_write`: `ctx: <route>: the server answered 503 …; sending it again in <n> s`). A stale

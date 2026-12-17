@@ -215,15 +215,16 @@ def results_of: [objects | .data | objects | .results | arrays] | first;
 # The results of `.`, a resolve's JSON answer. Null when `.` is no JSON answer with results.
 def resolve_results: answer_object | results_of;
 # ctx_resolve returns an answer over the read limit to one pointer in parts (runner/ctx-record.ts):
-# each part's answer is the JSON {pointer, sha256, part, parts, text}, and the texts of parts 1 to
-# `parts`, joined in that order, are ctx's answer. `.` is an answer's object (answer_object) or
-# null; null when it is no such part.
+# each part's answer is the JSON {pointer, sha256, part, parts, minutes_left, text}, and the texts of
+# parts 1 to `parts`, joined in that order, are ctx's answer. `.` is an answer's object
+# (answer_object) or null; null when it is no such part.
 def part_of:
   [objects
-   | select(keys == ["part", "parts", "pointer", "sha256", "text"]
+   | select(keys == ["minutes_left", "part", "parts", "pointer", "sha256", "text"]
        and (.sha256 | type == "string" and sha256_shaped)
        and (.part | type == "number" and . == floor and . >= 1)
        and (.parts | type == "number" and . == floor and . >= 1)
+       and (.minutes_left | type | IN("number", "null"))
        and .part <= .parts and (.text | type) == "string")]
   | first;
 # A resolve's pointers come from the JSON results of an answer omp did not cut, its first line.

@@ -387,6 +387,12 @@ $start_dir"
 		session_child=
 		trap '[ -z "$session_child" ] || kill -TERM "$session_child" 2>/dev/null || :' TERM INT HUP
 		export CTX_SESSION="${start_dir##*/}"
+		# The second (since the epoch) at which --max-time stops the session, read before omp starts,
+		# so a little early: ctx_resolve says in each part of a long answer how many minutes are
+		# left, and the session stops reading parts in time to give its result line
+		# (runner/ctx-record.ts, skills/ctx-memory-ingest/references/long-reads.md).
+		CTX_SESSION_ENDS_AT=$(($(date +%s) + start_minutes * 60))
+		export CTX_SESSION_ENDS_AT
 		"$@" &
 		session_child=$!
 		child_status=0

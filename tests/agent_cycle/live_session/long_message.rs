@@ -9,6 +9,10 @@ use sha2::{Digest as _, Sha256};
 use super::*;
 use crate::outcome::{listed_pointer, verdict, Around, FIRST_PENDING, MARKER_BEFORE};
 
+/// How many minutes a part says the session has left, and a session that stops reading parts for
+/// lack of them: their own suite.
+mod time_left;
+
 /// The most a read tool returns, in bytes (`READ_LIMIT_BYTES` in `runner/ctx-record.ts`).
 const LIMIT: usize = 262_144;
 
@@ -188,6 +192,17 @@ fn run_scripted(
     fixtures: &[(String, String)],
     cli: impl FnOnce(&Path, &Path, &Path) -> String,
 ) -> Result<ScriptedRun> {
+    run_scripted_with(label, steps, fixtures, &[], cli)
+}
+
+/// [`run_scripted`], with the session's environment holding `env` too.
+fn run_scripted_with(
+    label: &str,
+    steps: Vec<Value>,
+    fixtures: &[(String, String)],
+    env: &[(&str, &str)],
+    cli: impl FnOnce(&Path, &Path, &Path) -> String,
+) -> Result<ScriptedRun> {
     let omp = pinned_omp()?;
     // The parts take more than the example model's 200,000-token window, so omp compacts the
     // session, which drops tool results from what it sends: the model is answered in the order of
@@ -206,12 +221,15 @@ fn run_scripted(
         }
         write_executable(&bin.join("ctx"), &cli(&calls, &root, &files))?;
         let path = std::env::var("PATH").unwrap_or_default();
+        let path = format!("{}:{path}", bin.display());
+        let mut environment = vec![("PATH", path.as_str())];
+        environment.extend_from_slice(env);
         let end = run_session(
             &omp,
             &root,
             &model,
             "Run the scripted probe.",
-            &[("PATH", &format!("{}:{path}", bin.display()))],
+            &environment,
             &[],
         )?;
         let calls = calls_received(&calls)
@@ -293,8 +311,8 @@ fn the_answers_take_the_parts_the_script_reads(pointer: &str, answers: &Answers)
 }
 
 /// One part as the session read it: its JSON, parsed, checked to be within the limit and to hold
-/// only a part's fields. A character cut in two would leave a lone surrogate, which no JSON parser
-/// here reads.
+/// only a part's fields, the minutes the session has left among them. A character cut in two would
+/// leave a lone surrogate, which no JSON parser here reads.
 fn part_of(results: &[(String, bool, String)], step: usize) -> Result<Value> {
     let (error, text) = step_result(results, step)?;
     ensure!(
@@ -311,7 +329,7 @@ fn part_of(results: &[(String, bool, String)], step: usize) -> Result<Value> {
         .map(|fields| fields.keys().map(String::as_str).collect())
         .unwrap_or_default();
     ensure!(
-        keys == BTreeSet::from(["pointer", "sha256", "part", "parts", "text"]),
+        keys == BTreeSet::from(["pointer", "sha256", "part", "parts", "minutes_left", "text"]),
         "step {step} returned a part with other fields: {keys:?}"
     );
     Ok(part)
@@ -888,6 +906,12 @@ fn a_live_session_reads_the_edges_of_the_parts() -> Result<()> {
         the_parts_are_the_answer(results, &steps, pointer, edge_answer(&answers, name)?)
             .with_context(|| format!("the {name} answer"))?;
     }
+    // Control for the minutes a part says the session has left: with no end time given, as here,
+    // the part says none.
+    ensure!(
+        part_of(results, 1)?.get("minutes_left") == Some(&Value::Null),
+        "a part said how many minutes were left of a session given no end time"
+    );
     for step in [13, 9] {
         let (error, text) = step_result(results, step)?;
         ensure!(

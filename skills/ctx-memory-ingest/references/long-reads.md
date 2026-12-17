@@ -16,8 +16,8 @@ are not the whole history; do not drain the omitted history automatically.
 ## A message read in parts
 
 `ctx_resolve` of one pointer without `thread` returns an answer over its limit in parts.
-Each part is JSON: `{"pointer", "sha256", "part", "parts", "text"}`. The call returns part
-1; ask for each other part with the same one pointer, `part: <k>` and that `sha256`. The
+Each part is JSON: `{"pointer", "sha256", "part", "parts", "minutes_left", "text"}`. The call
+returns part 1; ask for each other part with the same one pointer, `part: <k>` and that `sha256`. The
 `text` of parts 1 to `parts`, joined in that order, is ctx's whole JSON answer for the
 message. Read every part before you judge the message. Then write its records and give it
 its disposition, as for any other message.
@@ -27,6 +27,14 @@ Then read a long message's parts, so a long read cannot leave the rest of the wi
 Read every part, however many there are: no count of parts is too many to read. A message
 whose parts you cannot all read in this session stays waiting: give it no disposition and
 name it in your report, as the message case below says.
+
+`minutes_left` is how many minutes are left before your time limit stops this session. A
+session stopped at its limit ends without its result line, and then none of its
+dispositions is recorded, those of the other messages too. So before you ask for the next
+part, look at the last part's `minutes_left`: when `minutes_left` is under 25, stop reading
+parts. Give that message no disposition, name it in your report, and end with your result
+line. A session needs up to about 25 minutes after its last read to write its records and
+finish.
 
 One complete read serves the message wherever you need it. When several waiting windows
 list it, give it its disposition in every one of them, and do not read it again for each:
