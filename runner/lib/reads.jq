@@ -206,17 +206,20 @@ def failed_pointers:
    | {pointer: ((.pointer // .input) | if pointer then . else "(withheld)" end),
       error: (.error | if IN("not found", "invalid or unregistered pointer") then . else "(withheld)" end)}];
 # The JSON object on the first line of `.`, an answer: ctx writes its JSON answer on one line, and
-# omp may add a notice after it, so the first line is parsed. Empty when that line is no JSON object.
-def answer_object: split("\n")[0] | try fromjson catch null | objects;
+# omp may add a notice after it, so the first line is parsed. Null when that line is no JSON object.
+def answer_object: [split("\n")[0] | try fromjson catch null | objects] | first;
+# The results of `.`, an answer's object (answer_object) or null. Null when it has no results.
+def results_of: [objects | .data | objects | .results | arrays] | first;
 # The results of `.`, a resolve's JSON answer. Null when `.` is no JSON answer with results.
-def resolve_results: [answer_object | .data | objects | .results | arrays] | first;
+def resolve_results: answer_object | results_of;
 # ctx_resolve returns an answer over the read limit to one pointer in parts (runner/ctx-record.ts):
 # each part's answer is the JSON {pointer, sha256, part, parts, text}, and the texts of parts 1 to
-# `parts`, joined in that order, are ctx's answer. Null when `.` is no such part.
-def answer_part:
-  [answer_object
+# `parts`, joined in that order, are ctx's answer. `.` is an answer's object (answer_object) or
+# null; null when it is no such part.
+def part_of:
+  [objects
    | select(keys == ["part", "parts", "pointer", "sha256", "text"]
-       and (.sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+       and (.sha256 | type == "string" and sha256_shaped)
        and (.part | type == "number" and . == floor and . >= 1)
        and (.parts | type == "number" and . == floor and . >= 1)
        and .part <= .parts and (.text | type) == "string")]
@@ -226,7 +229,7 @@ def answer_part:
 # sees that whole answer, so such a resolve is `partial`: the records of its results with no error
 # are read, and each failed pointer is listed under its error. An answer to a call that asked for
 # JSON (a read tool, or `--json`) that is no JSON is `unparsed` and reads nothing. A part of a
-# ctx_resolve answer (`answer_part`) is `part` and reads nothing itself; `reads` keeps its text, and
+# ctx_resolve answer (`part_of`) is `part` and reads nothing itself; `reads` keeps its text, and
 # the call that completes the answer reads it (`joined_row`). A text answer of a
 # resolve of pointers that exited 0 reads each pointer argument its text holds, since ctx prints
 # each pointer it answers; one that leaves any of them unnamed is no answer to what was asked: it
@@ -248,10 +251,11 @@ def command_row($call; $end; $session; $hashes):
   # ctx's text answer prints each message's pointer (src/record.rs), so a text answer reads only
   # the pointer arguments it holds, and names a thread only when it holds the pointer it asked.
   | [$arguments[] | . as $argument | select($answer | contains($argument))] as $named
+  | (if $resolve and $asked_json then $answer | answer_object else null end) as $object
   | (if $resolve and ($facts.tool // false) and ($is_thread | not)
        and ($outcome == "ok" or ($outcome | startswith("exit-")))
-     then $answer | answer_part else null end) as $part
-  | (if $resolve and $asked_json then $answer | resolve_results else null end) as $results
+     then $object | part_of else null end) as $part
+  | ($object | results_of) as $results
   | (if ($resolve | not) then $outcome
      elif $part != null then "part"
      elif ($outcome | startswith("exit-")) and $results != null then "partial"
@@ -328,12 +332,22 @@ def input_row($call; $end; $session; $input_files):
 def row($call; $end; $session; $hashes; $input_files):
   if $call.facts.input != null then input_row($call; $end; $session; $input_files)
   else command_row($call; $end; $session; $hashes) end;
+# Keeps the text of `$row`'s part of an answer read in parts by the answer's sha256 and count of
+# parts, so parts of two answers never join, and sets `.lines` to the row to print: once every part
+# of the answer is read, in any order, the row of the call that read the last of them reads the
+# answer they join into.
+def collect_part($row):
+  ($row | del(.joining)) as $line
+  | $row.joining as $part
+  | "\($part.sha256)/\($part.parts)" as $key
+  | .parts[$key] = ((.parts[$key] // [range(0; $part.parts) | null]) | .[$part.part - 1] = $part.text)
+  | .parts[$key] as $texts
+  | if all($texts[]; type == "string") then
+      .lines = [$line | joined_row($texts | join(""); $part.outcome)] | del(.parts[$key])
+    else .lines = [$line] end;
 # One row per call, paired by toolCallId when its end arrives; a call with no end is unfinished.
 # $input_files names the session's input files: {dir, index}, the directory the runner wrote them
 # to and its index.json, or null for none. (A parameter named `$inputs` would hide jq's `inputs`.)
-# The text of each part of an answer read in parts is kept by the answer's sha256 and count of
-# parts, so parts of two answers never join, until the session has read every part of it, in any
-# order: the row of the call that read the last of them reads the answer they join into.
 def reads($session; $hashes; $input_files):
   foreach ((inputs | fromjson? | objects), null) as $event ({calls: {}, lines: [], parts: {}};
     .lines = []
@@ -347,19 +361,8 @@ def reads($session; $hashes; $input_files):
         ($event.toolCallId | tostring) as $id
         | if .calls[$id] == null then . else
             row(.calls[$id]; $event; $session; $hashes; $input_files) as $row
-            | ($row | del(.joining)) as $line
             | del(.calls[$id])
-            | if $row.joining == null then .lines = [$line]
-              else
-                $row.joining as $part
-                | "\($part.sha256)/\($part.parts)" as $key
-                | .parts[$key] = ((.parts[$key] // [range(0; $part.parts) | null])
-                    | .[$part.part - 1] = $part.text)
-                | .parts[$key] as $texts
-                | if all($texts[]; type == "string") then
-                    .lines = [$line | joined_row($texts | join(""); $part.outcome)] | del(.parts[$key])
-                  else .lines = [$line] end
-              end
+            | if $row.joining == null then .lines = [$row] else collect_part($row) end
           end
       else . end;
     .lines[]);

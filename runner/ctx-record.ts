@@ -189,10 +189,16 @@ const ASCII_JSON_BYTES = Array.from(
 	(_, code) => JSON.stringify(String.fromCharCode(code)).length - 2,
 );
 
-/** The bytes `character`, one code point, takes inside a JSON string as JSON.stringify writes it. */
+/**
+ * The bytes `character`, one code point, takes inside a JSON string as JSON.stringify writes it:
+ * ASCII_JSON_BYTES for an ASCII character, 6 for a lone surrogate, which it escapes as `\uXXXX`,
+ * and the UTF-8 bytes of any other character, which it writes as it is.
+ */
 function jsonBytes(character: string): number {
 	const code = character.codePointAt(0) ?? 0;
-	return ASCII_JSON_BYTES[code] ?? Buffer.byteLength(JSON.stringify(character)) - 2;
+	const ascii = ASCII_JSON_BYTES[code];
+	if (ascii !== undefined) return ascii;
+	return code >= 0xd800 && code <= 0xdfff ? 6 : Buffer.byteLength(character);
 }
 
 /**
@@ -205,18 +211,18 @@ function jsonBytes(character: string): number {
  */
 function cutIntoParts(pointer: string, sha256: string, text: string): string[] | undefined {
 	// The bytes of a part whose text is empty, its numbers as wide as any part of `text` can have.
-	const frame = Buffer.byteLength(
+	const maxEnvelopeBytes = Buffer.byteLength(
 		JSON.stringify({ pointer, sha256, part: text.length, parts: text.length, text: "" }),
 	);
-	const room = READ_LIMIT_BYTES - frame;
-	if (room < PART_TEXT_ROOM_BYTES) return undefined;
+	const textBudgetBytes = READ_LIMIT_BYTES - maxEnvelopeBytes;
+	if (textBudgetBytes < PART_TEXT_ROOM_BYTES) return undefined;
 	const texts: string[] = [];
 	let start = 0;
 	let end = 0;
 	let used = 0;
 	for (const character of text) {
 		const size = jsonBytes(character);
-		if (used + size > room) {
+		if (used + size > textBudgetBytes) {
 			texts.push(text.slice(start, end));
 			start = end;
 			used = 0;
