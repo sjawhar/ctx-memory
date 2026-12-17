@@ -89,13 +89,17 @@ parsed="$(jq -er '
 mapfile -t parsed <<<"$parsed"
 settings="${parsed[0]}" prompt="${parsed[1]}" pinned="${parsed[2]}"
 case "$prompt" in /*) ;; *) prompt="$repo/$prompt" ;; esac
+# The prompt, read once as judge.json is: the sha256 checked, every cache key and every request
+# hold the same bytes, whatever happens to the file meanwhile.
 [ -f "$prompt" ] || die "cannot read the judge prompt $prompt"
-sum="$(sha256sum <"$prompt")" || die "cannot read the judge prompt $prompt"
+prompt_text="$(cat -- "$prompt" && printf x)" || die "cannot read the judge prompt $prompt"
+prompt_text="${prompt_text%x}"
+sum="$(printf '%s' "$prompt_text" | sha256sum)"
 sum="${sum%% *}"
 [ "$sum" = "$pinned" ] ||
     die "the judge prompt $prompt has sha256 $sum, not the $pinned that $judge_file pins: a prompt change is a judge change, so pin its sha256 there and run the calibration set again"
 # The prompt holds the instructions alone: the record and the claim are never put in it.
-grep -Fq -e '{{record}}' -e '{{claim}}' "$prompt" &&
+[[ $prompt_text != *'{{record}}'* && $prompt_text != *'{{claim}}'* ]] ||
     die "the judge prompt $prompt holds {{record}} or {{claim}}: it is the system prompt, and the record and the claim go in the user turn as data"
 if [ -n "$check" ]; then
     printf '%s\n' "$settings"
@@ -191,7 +195,7 @@ keys=()
 while IFS= read -r -d '' canonical; do
     sum="$(printf '%s' "$canonical" | sha256sum)"
     keys+=("${sum%% *}")
-done < <(jq -j --arg base "$base" --arg judge "$judge_text" --rawfile prompt "$prompt" \
+done < <(jq -j --arg base "$base" --arg judge "$judge_text" --arg prompt "$prompt_text" \
     '[$base, $judge, $prompt, .text, .claim] | tojson + "\u0000"' "$work/items.jsonl")
 [ "${#keys[@]}" -eq "$n" ] || die 'cannot key the items to judge'
 
@@ -260,7 +264,7 @@ judge_one() {
     fi
     # The instructions are the system prompt; the record and the claim are data, one JSON object
     # of two strings in the user turn.
-    jq -nc --slurpfile item "$work/item-$key.json" --rawfile prompt "$prompt" --argjson settings "$settings" '
+    jq -nc --slurpfile item "$work/item-$key.json" --arg prompt "$prompt_text" --argjson settings "$settings" '
         $item[0] as $i
         | {model: $settings.model, max_tokens: $settings.max_tokens, temperature: $settings.temperature,
            system: $prompt,

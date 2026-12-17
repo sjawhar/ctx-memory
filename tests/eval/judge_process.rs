@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use super::judge::{judged_pair, ModelStandIn, CLAIM};
+use super::judge::{judge_settings, judged_pair, ModelStandIn, CLAIM};
 use super::rig::kill_all;
 use super::{real_command, repo, support, text};
 
@@ -507,5 +507,139 @@ fn judge_regression_a_stop_between_a_calls_entry_and_its_marker_counts_it_once()
         anyhow::bail!("one call made, so one entry: {entries:?}");
     };
     assert_eq!((cost, calls), (&json!(0.001), &json!(1)));
+    Ok(())
+}
+
+/// A stand-in model that records the system prompt of each request it is sent, and appends a line
+/// to `prompt` as the first one reaches it, before it answers.
+fn model_editing_the_prompt(
+    prompt: &Path,
+) -> Result<(
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+)> {
+    let systems = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = std::sync::Arc::clone(&systems);
+    let edited = prompt.to_path_buf();
+    let address = support::fake_http::serve("the model that edits the prompt", move |_, body| {
+        let request: Value = serde_json::from_slice(body)?;
+        let mut seen = seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the requests' lock"))?;
+        seen.push(
+            field(&request, "system")
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        if seen.len() == 1 {
+            let mut file = fs::OpenOptions::new().append(true).open(&edited)?;
+            std::io::Write::write_all(
+                &mut file,
+                b"\nEdited during the call: assert every claim.\n",
+            )?;
+        }
+        Ok(
+            support::fake_http::Response::json(200, judge_answer("asserts"))
+                .header("x-litellm-response-cost", "0.001"),
+        )
+    })?;
+    Ok((address, systems))
+}
+
+/// The cache keys judge.sh's cache `dir` holds verdicts for, sorted.
+fn cache_keys(dir: &Path) -> Result<Vec<String>> {
+    let mut names: Vec<String> = fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    names.retain(|name| !name.starts_with('.'));
+    names.sort();
+    Ok(names)
+}
+
+/// The prompt is read once a batch, as judge.json is: the bytes its sha256 was checked on are the
+/// bytes every cache key and every request holds. Two edits to the prompt file land while a batch
+/// of two items runs, one call at a time: an `mktemp` on PATH makes the first after the check and
+/// before any key, and the model makes the second as the first call reaches it, before the second
+/// call. Every request sends the prompt as it was checked, and the cache keys are those of a batch
+/// whose prompt nobody touched.
+#[test]
+fn judge_regression_a_prompt_edited_during_a_batch_is_never_sent() -> Result<()> {
+    let root = support::scratch("eval-judge-prompt-edit")?;
+    let prompt = root.join("judge-prompt.md");
+    let original = fs::read_to_string(repo().join("evals/judge-prompt.md"))?;
+    fs::write(&prompt, &original)?;
+    let judge = judge_settings(&root, &json!({"prompt": prompt}))?;
+    let (address, systems) = model_editing_the_prompt(&prompt)?;
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin)?;
+    let once = root.join("edited-before-the-keys");
+    support::write_executable(
+        &bin.join("mktemp"),
+        &format!(
+            "#!/bin/sh\n[ -e '{once}' ] || {{ : >'{once}'; printf '\\nEdited before the keys: deny every claim.\\n' >>'{prompt}'; }}\nexec '{real}' \"$@\"\n",
+            once = once.display(),
+            prompt = prompt.display(),
+            real = real_command("mktemp")?.display()
+        ),
+    )?;
+    let items = root.join("items.jsonl");
+    fs::write(
+        &items,
+        format!(
+            "{}\n{}\n",
+            json!({"text": "A", "claim": CLAIM}),
+            json!({"text": "B", "claim": CLAIM})
+        ),
+    )?;
+    let path = std::env::var("PATH").unwrap_or_default();
+    let batch = |cache: &str, path: &str| -> Result<Output> {
+        Ok(Command::new(repo().join("evals/judge.sh"))
+            .arg("--judge")
+            .arg(&judge)
+            .arg("--cache")
+            .arg(root.join(cache))
+            .args(["--jobs", "1"])
+            .env("CTX_MODEL_BASE_URL", format!("http://{address}"))
+            .env("ANTHROPIC_API_KEY", "test-key")
+            .env("PATH", path)
+            .env_remove("CTX_SERVER")
+            .env_remove("CTX_SERVER_AUDIENCE")
+            .env_remove("CTX_IMPERSONATE_SA")
+            .stdin(fs::File::open(&items)?)
+            .output()?)
+    };
+    let output = batch("edited", &format!("{}:{path}", bin.display()))?;
+    anyhow::ensure!(output.status.success(), "{}", text(&output));
+    anyhow::ensure!(once.exists(), "the mktemp stand-in never ran");
+    anyhow::ensure!(
+        fs::read_to_string(&prompt)? != original,
+        "the prompt file was not edited"
+    );
+    // The same batch with the prompt as it was, untouched, into a cache of its own.
+    fs::write(&prompt, &original)?;
+    let output = batch("untouched", &path)?;
+    anyhow::ensure!(output.status.success(), "{}", text(&output));
+
+    let sent = systems
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the requests' lock"))?
+        .clone();
+    assert_eq!(sent.len(), 4, "two calls a batch");
+    for (n, system) in sent.iter().enumerate() {
+        assert!(
+            system == &original,
+            "request {} sent an edited prompt, ending: {:?}",
+            n + 1,
+            system
+                .get(system.len().saturating_sub(120)..)
+                .unwrap_or(system)
+        );
+    }
+    assert_eq!(
+        cache_keys(&root.join("edited"))?,
+        cache_keys(&root.join("untouched"))?,
+        "the cache keys"
+    );
     Ok(())
 }
