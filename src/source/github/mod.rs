@@ -621,8 +621,8 @@ struct Planned {
     listing_unread: Vec<Unread>,
     /// The streams of `repos`.
     streams: Vec<String>,
-    /// The streams the run could not list, with their cursors ([`unreached_streams`]).
-    unreached: Vec<(String, String)>,
+    /// The streams the run could not list ([`unreached_streams`]).
+    unreached: Vec<String>,
     state: State,
 }
 
@@ -809,12 +809,12 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
 fn hold_unreached(
     request: &FetchRequest,
     exclusion: &Exclusion,
-    unreached: Vec<(String, String)>,
+    unreached: Vec<String>,
     state: &mut State,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     let scheme = request.source.scheme.as_str();
-    for (stream, _) in unreached {
+    for stream in unreached {
         let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let repository = stream.strip_prefix("github:").unwrap_or(&stream).to_owned();
         let given = collect::Given::read(request, &stream, kept, |number| {
@@ -869,15 +869,11 @@ fn note_ids(
 fn hello_declaring(
     request: &FetchRequest,
     streams: &[String],
-    unreached: &[(String, String)],
+    unreached: &[String],
     any_throttled: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
-    let declared: Vec<String> = streams
-        .iter()
-        .chain(unreached.iter().map(|(stream, _)| stream))
-        .cloned()
-        .collect();
+    let declared: Vec<String> = streams.iter().chain(unreached).cloned().collect();
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
@@ -889,8 +885,8 @@ fn hello_declaring(
 }
 
 /// The streams this run's cursors name that no listing reached while GitHub refused an
-/// installation's listing or gave no answer on a public repository (`any_throttled`), with
-/// their cursors. Any of them can be a repository the run could not list: each is declared and
+/// installation's listing or gave no answer on a public repository (`any_throttled`). Any of
+/// them can be a repository the run could not list: each is declared and
 /// ends with its cursor unchanged and `stopped`, as one the run could not read, so the fetch
 /// keeps counting its lag rather than forget it. Only a stream whose id an earlier listing
 /// recorded in the state (`known`) is declared, and only when the deployment does not exclude
@@ -907,7 +903,7 @@ fn unreached_streams(
     known: Option<&BTreeMap<String, u64>>,
     excluded: &BTreeSet<u64>,
     patterns: &Patterns,
-) -> Vec<(String, String)> {
+) -> Vec<String> {
     let Some(known) = known.filter(|_| any_throttled) else {
         return Vec::new();
     };
@@ -922,7 +918,7 @@ fn unreached_streams(
                 .strip_prefix("github:")
                 .is_some_and(|repository| patterns.exclude_whole(repository))
         })
-        .map(|(stream, cursor)| (stream.clone(), cursor.clone()))
+        .map(|(stream, _)| stream.clone())
         .collect()
 }
 

@@ -309,10 +309,7 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
 fn rescheme(mut warning: Warning, scheme: &str) -> Warning {
     warning.about = warning
         .about
-        .map(|about| match about.strip_prefix("slack:") {
-            Some(rest) => format!("{scheme}:{rest}"),
-            None => about,
-        });
+        .map(|about| super::records::rescheme(&about, scheme));
     warning
 }
 

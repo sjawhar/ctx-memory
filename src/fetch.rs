@@ -891,7 +891,7 @@ fn collect_source_result(
             stream_manifest(
                 stream,
                 outcome,
-                stream_errors.remove(stream).flatten(),
+                stream_errors.remove(stream),
                 &cursors,
                 &discovered,
                 records.iter(),

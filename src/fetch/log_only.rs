@@ -32,10 +32,11 @@ pub(super) const STREAM_FAILED: &str = "the stream failed; the fetch's standard 
 /// What the window says of a source that failed.
 pub(super) const SOURCE_FAILED: &str = "the source failed; the fetch's standard error says why";
 
-/// What the window says of a source's run: its warnings, each stream's error and its own.
+/// What the window says of a source's run: its warnings, the error of each stream that failed,
+/// and its own.
 pub(super) struct Settled {
     pub(super) window: Vec<String>,
-    pub(super) stream_errors: BTreeMap<String, Option<String>>,
+    pub(super) stream_errors: BTreeMap<String, String>,
     pub(super) source_error: Option<String>,
 }
 
@@ -59,9 +60,9 @@ pub(super) fn settle(
     );
     let stream_errors = streams
         .iter()
-        .map(|(stream, outcome)| {
+        .filter_map(|(stream, outcome)| {
             let said_error = said.error(source, Some(stream), outcome.error.as_deref(), error);
-            (stream.clone(), said_error)
+            said_error.map(|said_error| (stream.clone(), said_error))
         })
         .collect();
     let source_error = said.error(source, None, error, None);
