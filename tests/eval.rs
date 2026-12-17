@@ -4431,7 +4431,14 @@ fn the_judge_files_are_pinned_in_scripts_eval() -> Result<()> {
     fs::create_dir_all(copy.join("scripts"))?;
     fs::create_dir_all(copy.join("evals"))?;
     fs::copy(repo().join("scripts/eval"), copy.join("scripts/eval"))?;
-    for file in ["judge.sh", "judge.json", "judge-prompt.md", "stats.awk"] {
+    for file in [
+        "judge.sh",
+        "judge.json",
+        "judge-prompt.md",
+        "stats.awk",
+        "calibration.sh",
+        "summary.sh",
+    ] {
         fs::copy(
             repo().join("evals").join(file),
             copy.join("evals").join(file),

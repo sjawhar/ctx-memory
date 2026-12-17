@@ -69,6 +69,13 @@ evals="$repo/evals"
 die() { echo "eval: $*" >&2; exit 2; }
 usage() { sed -n '6,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
+# The judge's calibration and the summary, each in a file of its own (evals/calibration.sh,
+# evals/summary.sh); command dispatch and the run's lifecycle are this file's.
+# shellcheck source-path=SCRIPTDIR source=../evals/calibration.sh
+. "$evals/calibration.sh"
+# shellcheck source-path=SCRIPTDIR source=../evals/summary.sh
+. "$evals/summary.sh"
+
 # The judge the eval uses unless --judge names another: evals/judge.json and the prompt it names,
 # each pinned by its sha256. A change to either is a judge change: pin its new sha256 here, in the
 # same commit, and run the calibration set again.
@@ -160,85 +167,6 @@ score_run() {
         | gsub("[\r\n]+"; " ")'
 }
 
-# Stops the eval unless file $1 is a calibration set of the judge whose settings are $2: one item
-# a line, {id, case, claim, text, label}, each id once, each claim a sentence on one line without
-# a tab, and each label asserts, denies or absent; and one that a judge giving one verdict to every
-# item fails. A judge that always asserts agrees with the asserts items, one that never asserts
-# with the rest, so neither share may reach the min_agreement the settings pin.
-check_calibration_set() {
-    local problem
-    [ -f "$1" ] || die "cannot read the calibration set $1"
-    problem="$(jq -Rrn --argjson settings "$2" '
-        [inputs] | to_entries | map(select(.value | test("^[[:space:]]*$") | not)) as $lines
-        | ($lines | map(.value | try fromjson catch null)) as $items
-        | ($items | length) as $n
-        | ([$items[] | select(.label? == "asserts")] | length) as $asserts
-        | $settings.min_agreement as $min
-        | if ($lines | length) == 0 then "holds no item"
-          else first(($lines[] | (.key + 1) as $n | .value | (try fromjson catch null) as $item
-                | select(($item | type) != "object"
-                    or any($item.id, $item.case, $item.claim, $item.text, $item.label; type != "string")
-                    or ($item.id | test("^[^\t\r\n]*[^[:space:]][^\t\r\n]*$") | not)
-                    or ($item.claim | test("^[^\t\r\n]*[^[:space:]][^\t\r\n]*$") | not)
-                    or ($item.label | IN("asserts", "denies", "absent") | not))
-                | "line \($n) is not {id, case, claim, text, label}, with an id and a claim each on one line, and a label of asserts, denies or absent: \(.[0:200])"),
-              ($items | map(.id) | group_by(.)[] | select(length > 1) | "names item \(.[0]) twice"),
-              (if $asserts / $n >= $min then "lets a judge that always asserts agree with \($asserts) of its \($n) items, at or above the min_agreement \($min) the judge pins: it needs more items labelled denies or absent" else empty end),
-              (if ($n - $asserts) / $n >= $min then "lets a judge that never asserts agree with \($n - $asserts) of its \($n) items, at or above the min_agreement \($min) the judge pins: it needs more items labelled asserts" else empty end)
-              ) // "" end' "$1")" ||
-        die "cannot read the calibration set $1"
-    [ -z "$problem" ] || die "the calibration set $1 $problem"
-}
-
-# The two judge lines of calibration summary $1 (calibration.json): the agreement, as C-eval
-# names it, and its interval, prompt and cost. When $2, the number of calibrations summarised, is
-# more than one, the interval line says its cost is the one shard's whose agreement it shows.
-judge_lines() {
-    local fields model sha agreed n cost lo hi
-    fields="$(jq -r '[.model, .prompt_sha256[0:12], .agreed, .n, .cost] | @tsv' "$1")" || return 1
-    IFS=$'\t' read -r model sha agreed n cost <<<"$fields"
-    read -r lo hi < <(awk -v x="$agreed" -v n="$n" -f "$evals/stats.awk" </dev/null) || return 1
-    awk -v model="$model" -v sha="$sha" -v a="$agreed" -v n="$n" -v cost="$cost" -v lo="$lo" -v hi="$hi" \
-        -v shards="${2:-1}" 'BEGIN {
-        printf "eval: judge %s: agreement %.3f on %d labelled assertions and denials\n", model, a / n, n
-        printf "eval: judge agreement 95%% interval %s\342\200\223%s, prompt %s, calibration $%.6f%s\n", lo, hi, sha, cost, (shards > 1 ? " in the shard of lowest agreement" : "")
-    }'
-}
-
-# The judge's calibration report: the verdicts $1 the judge (settings $2) gave a calibration set.
-# Agreement is binary: a verdict agrees with its label when both are asserts or neither is, so an
-# absent label counts as a denial. It prints a line for each item that disagrees, writes the
-# summary $3 (calibration.json: model, prompt_sha256, agreed, n, cost, calls, min_agreement), and
-# prints the two judge lines. It answers 1 when an item has no verdict or a call no cost, so the
-# calibration is incomplete, and 3 when the agreement is below judge.json's min_agreement.
-calibration_report() {
-    local counts n agree none cost calls unknown
-    jq -r 'if .verdict == null then "eval: judge calibration \(.id): no verdict: \(.reason)"
-        elif (.verdict == "asserts") != (.label == "asserts") then "eval: judge calibration \(.id): want \(.label), got \(.verdict)"
-        else empty end' "$1" || return 2
-    counts="$(jq -rs '"\(length) \(map(select(.verdict != null and ((.verdict == "asserts") == (.label == "asserts")))) | length) \(map(select(.verdict == null)) | length)"' "$1")" ||
-        return 2
-    read -r n agree none <<<"$counts"
-    counts="$(judge_cost "$1")" || return 2
-    read -r cost calls unknown <<<"$counts"
-    if [ "$none" -gt 0 ]; then
-        echo "eval: judge calibration incomplete: $none of $n items have no verdict, so no agreement"
-        return 1
-    fi
-    if [ "$unknown" -gt 0 ]; then
-        echo "eval: judge calibration incomplete: the calls of $unknown items carried no cost, so its cost is unknown"
-        return 1
-    fi
-    jq -n --argjson settings "$2" --argjson agreed "$agree" --argjson n "$n" --argjson cost "$cost" --argjson calls "$calls" \
-        '{model: $settings.model, prompt_sha256: $settings.prompt_sha256, agreed: $agreed, n: $n, cost: $cost,
-          calls: $calls, min_agreement: $settings.min_agreement}' >"$3" || return 2
-    judge_lines "$3" || return 2
-    if ! jq -e '.agreed / .n >= .min_agreement' "$3" >/dev/null; then
-        jq -r '"eval: judge calibration failed: agreement \(.agreed) of \(.n) is below the min_agreement \(.min_agreement) judge.json pins, so its verdicts cannot score a run"' "$3"
-        return 3
-    fi
-}
-
 # The pairs the judge answers for case directory $1's run directory $2 (evals/expect.jq,
 # claim_pairs), one JSON object a line.
 judge_pairs() {
@@ -249,168 +177,6 @@ judge_pairs() {
 # The first pair of verdicts file $1 the judge gave no verdict, `<path>: <why>`, or nothing.
 unjudged() {
     jq -rn 'first(inputs | select(.verdict == null) | "\(.path): \(.reason)") // empty' "$1"
-}
-
-# The cost line and the summary lines of out directories $@, once each holds every run its
-# plan.json asked for, once, and the plans agree on k, the engine, the image, the model and the
-# judge and share no case. A plan.json, runs.tsv or retries.tsv line that is not as `run` writes it
-# stops it. A case is in one plan, so in one unit. Each directory whose plan names a judge holds
-# its calibration.json, of that judge, with the min_agreement it pins and an agreement at or above
-# it; the calibrations of all the directories ran one model and one prompt, and the judge lines are
-# those of the lowest agreement among them. With more than one, the cost line sums them "across N
-# shards" and the interval line gives the one shard's cost. Each planned run's directory holds its
-# run.json, with the thread keys by which its case is joined into units.
-summarize() {
-    local dir rows problem calibrations calibration lowest judged shards cases_json recorded units_json file id n
-    for dir in "$@"; do
-        [ -f "$dir/plan.json" ] && [ -f "$dir/runs.tsv" ] || die "$dir has no plan.json or runs.tsv: not an out directory of scripts/eval run"
-    done
-    if ! problem="$(for dir in "$@"; do jq -c --rawfile runs "$dir/runs.tsv" --arg dir "$dir" '
-            if (.ids | type) == "array" and all(.ids[]; type == "string")
-                and (.k | type) == "number" and .k >= 1 and .k == (.k | floor)
-                and (.engine | IN("replay", "windows")) and all(.image, .model; type == "string")
-                and ((.cases | type) == "array") and ((.cases | map(.id) | sort) == (.ids | sort))
-                and (.judge == null or (.judge | type) == "object")
-            then {dir: $dir, ids, k, engine, image, model, judge,
-                  rows: [$runs | split("\n")[] | select(length > 0) | split("\t") | {id: .[0], n: .[1]}]}
-            else error("\($dir)/plan.json is not as scripts/eval run writes it") end' "$dir/plan.json" || exit 1
-        done | jq -rs '
-            # Runs, each `<case>\t<run>`, as a refusal names them.
-            def named: map(sub("\t"; " run ")) | join(", ");
-            ([.[].k] | unique) as $ks | ([.[].engine] | unique) as $engines
-            | ([.[].image] | unique) as $images | ([.[].model] | unique) as $models
-            | ([.[].judge | select(. != null)] | unique) as $judges
-            | ([.[].ids[]] | group_by(.) | map(select(length > 1) | .[0])) as $twice
-            | if ($ks | length) != 1 then "the out directories ask for different k: \($ks | map(tostring) | join(", "))"
-              elif ($engines | length) != 1 then "the out directories ran different engines: \($engines | join(", "))"
-              elif ($images | length) != 1 then "the out directories ran different images: \($images | join(", "))"
-              elif ($models | length) != 1 then "the out directories ran different models: \($models | map(if . == "" then "(named by the image)" else . end) | join(", "))"
-              elif ($judges | length) > 1 then "the out directories ran different judges: \($judges | map("\(.model) (prompt \(.prompt_sha256 // "" | .[0:12]))") | join(", "))"
-              elif ($twice | length) > 0 then "a case is in more than one out directory: \($twice | join(" "))"
-              else first(.[] | . as $d
-                | ([$d.ids[] as $id | range(1; $d.k + 1) | "\($id)\t\(.)"] | sort) as $want
-                | ([$d.rows[] | "\(.id)\t\(.n)"] | sort) as $got
-                | select($want != $got)
-                # As many runs as the plan asks for can still be the wrong ones: name what differs.
-                | ($got | group_by(.) | map(select(length > 1) | .[0])) as $twice
-                | "\($d.dir) does not hold each run its plan.json asks for (\($d.ids | length) cases, k=\($d.k)) once: \([
-                    if ($want - $got) != [] then "it lacks \($want - $got | named)" else empty end,
-                    if ($got - $want) != [] then "its plan does not ask for \($got - $want | named)" else empty end,
-                    if $twice != [] then "it holds \($twice | named) twice" else empty end
-                  ] | join("; "))"
-                ) // "" end')"; then
-        die 'cannot read the out directories'"'"' plan.json and runs.tsv'
-    fi
-    [ -z "$problem" ] || die "$problem"
-    rows="$(for dir in "$@"; do cat "$dir/runs.tsv"; done | sed '/^$/d')"
-    [ -n "$rows" ] || die 'no run to summarise'
-    # Each out directory's calibration of the judge, as `run` saved it: of the judge its plan
-    # names, with the min_agreement that judge pins, and at or above it. A plan that names a judge
-    # calibrated one. A calibration it refuses is a line {problem}, which stops it with one plain
-    # line; one it cannot read at all stops it as unreadable.
-    calibrations="$(for dir in "$@"; do
-        judged="$(jq -r '.judge != null' "$dir/plan.json")" || exit 1
-        if [ -f "$dir/calibration.json" ]; then
-            jq -c --arg dir "$dir" --slurpfile plan "$dir/plan.json" '
-                $plan[0].judge as $judge
-                | if type == "object" and all(.model, .prompt_sha256; type == "string")
-                    and all(.agreed, .n, .cost, .calls, .min_agreement; type == "number") and .n > 0 and .agreed >= 0 and .agreed <= .n
-                    and .min_agreement >= 0 and .min_agreement <= 1
-                then if $judge == null then {problem: "\($dir)/calibration.json calibrated a judge its plan.json does not name"}
-                     elif $judge.model != .model or $judge.prompt_sha256 != .prompt_sha256 then
-                       {problem: "\($dir)/calibration.json calibrated \(.model) (prompt \(.prompt_sha256[0:12])), not the judge its plan.json names"}
-                     elif $judge.min_agreement != .min_agreement then
-                       {problem: "\($dir)/calibration.json holds min_agreement \(.min_agreement), not the \($judge.min_agreement) its plan.json'"'"'s judge pins"}
-                     elif .agreed / .n < .min_agreement then
-                       {problem: "\($dir)/calibration.json agreed with \(.agreed) of \(.n) items (\(.agreed / .n * 1000 | round / 1000)), below the min_agreement \(.min_agreement) its judge pins, so its verdicts cannot score a run"}
-                     else {dir: $dir} + . end
-                else {problem: "\($dir)/calibration.json is not as scripts/eval run writes it"} end' "$dir/calibration.json" || exit 1
-        elif [ "$judged" = true ]; then
-            jq -nc --arg dir "$dir" \
-                '{problem: "\($dir) names a judge but holds no calibration.json, so how far its judge agreed with labels is unknown"}'
-        fi
-    done)" || die 'cannot read the out directories'"'"' calibrations'
-    problem="$(printf '%s\n' "$calibrations" | jq -rs 'first(.[] | .problem // empty) // ""')" ||
-        die 'cannot read the out directories'"'"' calibrations'
-    [ -z "$problem" ] || die "$problem"
-    calibration='0 0 0' lowest='' shards=0
-    if [ -n "$calibrations" ]; then
-        problem="$(printf '%s\n' "$calibrations" | jq -rs '
-            ([.[].model] | unique) as $models | ([.[].prompt_sha256] | unique) as $prompts
-            | if ($models | length) > 1 then "the out directories calibrated different judge models: \($models | join(", "))"
-              elif ($prompts | length) > 1 then "the out directories calibrated different judge prompts: \($prompts | map(.[0:12]) | join(", "))"
-              else "" end')" || die 'cannot read the out directories'"'"' calibrations'
-        [ -z "$problem" ] || die "$problem"
-        calibration="$(printf '%s\n' "$calibrations" | jq -rs '"\(map(.cost) | add) \(map(.calls) | add) \(length)"')" ||
-            die 'cannot read the out directories'"'"' calibrations'
-        shards="${calibration##* }"
-        lowest="$(mktemp)"
-        printf '%s\n' "$calibrations" | jq -s 'min_by(.agreed / .n)' >"$lowest" ||
-            die 'cannot read the out directories'"'"' calibrations'
-    fi
-    # The thread keys of each planned run: run.json's thread_keys, as evals/run-case.sh writes them
-    # under either engine, a non-empty list of strings. A planned run whose directory holds no such
-    # run.json stops it, naming the case and the run, since its case's units are unknown: summarise
-    # again with each run's directory, from an image whose ctx has `thread`.
-    recorded="$(for dir in "$@"; do
-        jq -r --arg dir "$dir" '.k as $k | .ids[] as $id | range(1; $k + 1) | "\($dir)\t\($id)\t\(.)"' \
-            "$dir/plan.json" || exit 1
-    done | while IFS=$'\t' read -r dir id n; do
-        file="$dir/runs/$id/$n/run.json"
-        if [ ! -f "$file" ]; then
-            jq -nc --arg why "case $id run $n: $dir/runs/$id/$n holds no run.json, so its thread keys, and so the units, are unknown: summarise with each run's directory" \
-                '{problem: $why}'
-        else
-            jq -c --arg id "$id" --arg why "case $id run $n: $file holds no thread_keys as evals/run-case.sh writes them, so its thread keys, and so the units, are unknown" '
-                if type == "object" and (.thread_keys | type) == "array" and (.thread_keys | length) > 0
-                    and all(.thread_keys[]; type == "string")
-                then {id: $id, keys: .thread_keys} else {problem: $why} end' "$file" 2>/dev/null ||
-                jq -nc --arg why "case $id run $n: cannot read $file, so its thread keys, and so the units, are unknown" '{problem: $why}'
-        fi
-    done | jq -sc .)" || die 'cannot read the thread keys the runs recorded'
-    problem="$(jq -r 'first(.[] | .problem // empty) // ""' <<<"$recorded")" ||
-        die 'cannot read the thread keys the runs recorded'
-    [ -z "$problem" ] || die "$problem"
-    # The units: the join (evals/units.jq) over the cases of every out directory at once, so one
-    # run and the same runs summarised as shards answer alike. Each case is joined by the unit its
-    # labels.json names and by the thread keys its runs recorded.
-    cases_json="$(for dir in "$@"; do jq -c '.cases' "$dir/plan.json"; done | jq -sc 'add')" ||
-        die 'cannot read the out directories'"'"' cases'
-    units_json="$(jq -nc -L "$evals" --argjson cases "$cases_json" --argjson recorded "$recorded" \
-        'include "units"; units(with_thread_keys($cases; $recorded))')" ||
-        die 'cannot read the out directories'"'"' cases'
-    # runs.tsv's and retries.tsv's judge columns trail the others: a line written before the judge
-    # existed lacks them, and spent nothing on it.
-    {
-        printf '%s\n' "$rows" | sed 's/^/run\t/'
-        for dir in "$@"; do [ ! -f "$dir/retries.tsv" ] || sed '/^$/d; s/^/retry\t/' "$dir/retries.tsv"; done
-    } | awk -F '\t' -v calibration="$calibration" '
-        function bad(file) {print "eval: cannot read a line of " file ": " substr($0, index($0, "\t") + 1) > "/dev/stderr"; failed = 1; exit 1}
-        $1 == "run" && ((NF != 10 && NF != 12 && NF != 13) || ($5 != "unknown" && $5 !~ /^[0-9]+([.][0-9]+)?$/) || $6 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ \
-            || (NF >= 12 && (($11 != "unknown" && $11 !~ /^[0-9]+([.][0-9]+)?$/) || $12 !~ /^[0-9]+$/)) \
-            || (NF == 13 && $13 !~ /^[0-9]+$/)) {bad("runs.tsv")}
-        $1 == "retry" && ((NF != 7 && NF != 9) || $5 !~ /^[0-9]+([.][0-9]+)?$/ || $6 !~ /^[0-9]+$/ || $7 !~ /^[0-9]+$/ \
-            || (NF == 9 && (($8 != "unknown" && $8 !~ /^[0-9]+([.][0-9]+)?$/) || $9 !~ /^[0-9]+$/))) {bad("retries.tsv")}
-        $1 == "retry" {rn++; rs += $5; if ($6 == 0) ru++; if (NF == 9) {if ($8 == "unknown") ju++; else rs += $8}; next}
-        $5 == "unknown" {u++} {n++; turns += $6; nocost += $7; if ($5 != "unknown") s += $5}
-        $1 == "run" && NF >= 12 {jc += $12; if ($11 == "unknown") ju++; else js += $11}
-        END {
-            if (failed) exit 1
-            split(calibration, c, " ")
-            printf "eval: cost $%.6f over %d runs ($%.6f a run), %d turns, %d turns with no cost, %d runs with no cost line; judge $%.6f in %d calls%s, $%.6f a run (calibration $%.6f in %d calls%s); $%.6f more in %d retried attempts, %d with no cost line; total $%.6f\n", s, n, s / n, turns, nocost, u + 0, js, jc + 0, (ju ? sprintf(", %d judgements with no cost", ju) : ""), js / n, c[1], c[2], (c[3] > 1 ? sprintf(" across %d shards", c[3]) : ""), rs, rn + 0, ru + 0, s + js + c[1] + rs
-        }'
-    # The judge lines go between the per-run line and the units line.
-    judged=''
-    if [ -n "$lowest" ]; then
-        judged="$(judge_lines "$lowest" "$shards")" || die 'cannot read the out directories'"'"' calibrations'
-        rm -f -- "$lowest"
-    fi
-    # Each run with its case's unit and the writes the fixture refused of it; a line written before
-    # that column existed refused none.
-    printf '%s\n' "$rows" |
-        awk -F '\t' -v OFS='\t' 'FILENAME == ARGV[1] {unit[$1] = $2; next} {print $1, $2, $3, unit[$1], (NF >= 12 ? $12 : 0)}' \
-            <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$units_json") - |
-        EVAL_JUDGE_LINES="$judged" awk -F '\t' -f "$evals/stats.awk"
 }
 
 cmd="${1:-}"
