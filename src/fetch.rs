@@ -78,7 +78,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let exclusion = Exclusion::configured(&context.config)?;
     seed::requested(context, data, options, &mut source_run, &exclusion)?;
     let eligibility = Eligibility::configured(&context.config)?;
-    let cursors = load_cursors(data)?;
+    let given = load_cursors(data)?;
     // Read before the window is staged, so a file this build cannot read stops the fetch with
     // nothing staged.
     let mut backfills = backfill::load(&data.backfill())?;
@@ -96,7 +96,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let prepared = reads
         .into_iter()
         .map(|(spec, span)| {
-            prepare_source(&context.tree, data, spec, &span, &cursors, &exclusion)
+            prepare_source(&context.tree, data, spec, &span, &given, &exclusion)
                 .map(|prepared| (prepared, span))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -158,8 +158,9 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     // its own, so the next fetch re-reads only what this one did not store.
     check_lease(lease.as_ref(), "moving the cursors")?;
     let cursors = cursor::advance(&data.cursors(), &published.window.id, &published.manifest)?;
-    // A source whose backfill reads are all stored reads the configured backfill next time.
-    if backfills.finish(&published.manifest) {
+    // A source whose backfill reads are all stored reads the configured backfill next time: a
+    // stream given a cursor read none.
+    if backfills.finish(&published.manifest, &given) {
         backfill::write(&data.backfill(), &backfills)?;
     }
     keep_lags(data, &lags, &behind);

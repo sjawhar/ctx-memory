@@ -703,22 +703,28 @@ share_writable() {
 
 # What of the fetch's own state the session's user can reach, one path a line: the cursors, the
 # lags and each file of the sources' state, which can name what the deployment excludes and which
-# no session reads (docs/deployment.md). A file, or a link to a file, that user can read is
-# `readable <path>`; a directory it can enter but not list is `unlisted <path>`, since the state's
-# file names are fixed and it could open one there by name. A directory it can neither enter nor
-# list hides what is in it, so it is not walked, as `runner/lib/review.sh` walks a review's
-# paths. A file a fetch replaces while the walk runs is passed over. A walk that fails returns
-# its status.
+# no session reads (docs/deployment.md). It walks them as `runner/lib/review.sh` walks a review's
+# paths. A file, or a link to a file, that user can read is `readable <path>`. A directory it can
+# enter but not list is `unlisted <path>`, and a link to a directory it can enter is
+# `linked <path>`, since the state's file names are fixed and it could open one there by name. A
+# directory or file of its own (`$agent_uid`, from the passwd database) that it shut is
+# `owned <path>`, since it could open it again as its owner. A directory of another user's it can
+# neither enter nor list hides what is in it, so it is not walked. A file a fetch replaces while
+# the walk runs is passed over. A walk that fails returns its status.
 fetch_state_readable() {
-	for file in "$CTX_DATA_DIR/cursors.json" "$CTX_DATA_DIR/lag.json"; do
-		if [ -e "$file" ] && as_agent_user /usr/bin/test -r "$file"; then
-			printf 'readable %s\n' "$file"
+	set --
+	for state in "$CTX_DATA_DIR/cursors.json" "$CTX_DATA_DIR/lag.json" "$CTX_DATA_DIR/sources"; do
+		if [ -e "$state" ] || [ -L "$state" ]; then
+			set -- "$@" "$state"
 		fi
 	done
-	[ -d "$CTX_DATA_DIR/sources" ] || return 0
-	as_agent_user env LC_ALL=C find "$CTX_DATA_DIR/sources" -ignore_readdir_race \
+	[ "$#" -gt 0 ] || return 0
+	as_agent_user env LC_ALL=C find "$@" -ignore_readdir_race \
+		\( -uid "$agent_uid" \( \( -type d \( ! -readable -o ! -executable \) \) -o \( -type f ! -readable \) \) \
+			-printf 'owned %p\n' -prune \) -o \
 		\( -type d ! -executable -prune \) -o \
 		\( -type d ! -readable -printf 'unlisted %p\n' -prune \) -o \
+		\( -type l -xtype d -executable -printf 'linked %p\n' \) -o \
 		\( \( -type f -o -type l -xtype f \) -readable -printf 'readable %p\n' \)
 }
 
@@ -790,20 +796,27 @@ fi
 # The fetch's own state: the cursors, the lags and the sources' state, which can name what the
 # deployment excludes and which no session reads. The fetch writes each for its own user alone
 # and closes one an earlier build left open (src/fetch.rs, close_own_state), so a file of it the
-# session's user can read, or a directory of it that user can enter but not list, starts no
-# session. The check above proved this script can hand a command to that user, so a file it
-# reports unreadable is one that user cannot read.
-if ! reachable="$(fetch_state_readable)"; then
-	refuse "could not check what $AGENT_USER can read of the fetch's state under $CTX_DATA_DIR"
-fi
-readable="$(printf '%s\n' "$reachable" | sed -n 's/^readable //p')"
-if [ -n "$readable" ]; then
-	refuse "$AGENT_USER can read the fetch's own state: $(printf '%s\n' "$readable" | sort -u | tr '\n' ' ')"
-fi
-unlisted="$(printf '%s\n' "$reachable" | sed -n 's/^unlisted //p')"
-if [ -n "$unlisted" ]; then
-	refuse "$AGENT_USER can enter but not list $(printf '%s\n' "$unlisted" | sort -u | tr '\n' ' ')of the fetch's own state, so it can open a file there by name"
-fi
+# session's user can read, or could open by name or as its owner, starts no session. The check
+# above proved this script can hand a command to that user, so a file it reports unreadable is
+# one that user cannot read.
+refuse_reachable_state() {
+	if ! reachable="$(fetch_state_readable)"; then
+		refuse "could not check what $AGENT_USER can read of the fetch's state under $CTX_DATA_DIR"
+	fi
+	readable="$(printf '%s\n' "$reachable" | sed -n 's/^readable //p')"
+	if [ -n "$readable" ]; then
+		refuse "$AGENT_USER can read the fetch's own state: $(printf '%s\n' "$readable" | sort -u | tr '\n' ' ')"
+	fi
+	unlisted="$(printf '%s\n' "$reachable" | sed -n 's/^unlisted //p;s/^linked //p')"
+	if [ -n "$unlisted" ]; then
+		refuse "$AGENT_USER can open by name what it cannot list in $(printf '%s\n' "$unlisted" | sort -u | tr '\n' ' ')of the fetch's own state"
+	fi
+	owned="$(printf '%s\n' "$reachable" | sed -n 's/^owned //p')"
+	if [ -n "$owned" ]; then
+		refuse "$AGENT_USER owns $(printf '%s\n' "$owned" | sort -u | tr '\n' ' ')of the fetch's own state, closed to it, and could open it again"
+	fi
+}
+refuse_reachable_state
 # Nothing on the share but the session's own transcript directory is the session's to write.
 if ! writable="$(share_writable)"; then
 	refuse "could not check what $AGENT_USER can write under $CTX_DATA_DIR"

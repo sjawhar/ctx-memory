@@ -42,31 +42,28 @@ pub(super) struct Listed {
 }
 
 /// The deployment's pointer patterns, as they fall on a repository's pointers under the source's
-/// pointer scheme. GitHub names a repository the same in any case, so the patterns and the name
-/// are compared lowercased, as [`public::placed`] compares names.
+/// pointer scheme, which is a GitHub source's: GitHub names a repository the same in any case,
+/// so a pattern names its pointers in any case ([`Exclusion::with_github_schemes`]), as
+/// [`public::placed`] compares names.
 pub(super) struct Patterns {
-    folded: Exclusion,
+    exclusion: Exclusion,
     scheme: String,
 }
 
 impl Patterns {
-    /// The patterns of `exclusion`, under `scheme`.
-    pub(super) fn new(exclusion: &Exclusion, scheme: &str) -> Result<Self> {
-        let folded = exclusion
-            .patterns()
-            .iter()
-            .map(|pattern| pattern.to_ascii_lowercase())
-            .collect::<Vec<_>>();
+    /// The patterns of `request`, under its scheme.
+    pub(super) fn new(request: &FetchRequest) -> Result<Self> {
+        let scheme = request.source.scheme.clone();
         Ok(Self {
-            folded: Exclusion::new(&folded)?,
-            scheme: scheme.to_ascii_lowercase(),
+            exclusion: Exclusion::new(&request.exclude)?.with_github_schemes([scheme.clone()]),
+            scheme,
         })
     }
 
     /// No patterns.
     pub(super) fn none() -> Self {
         Self {
-            folded: Exclusion::default(),
+            exclusion: Exclusion::default(),
             scheme: "github".to_owned(),
         }
     }
@@ -75,9 +72,8 @@ impl Patterns {
     /// issues and pull requests (`#`) and each of its commits (`@`). Such a repository is not
     /// read, and nothing the run says names it.
     pub(super) fn exclude_whole(&self, repository: &str) -> bool {
-        let repository = repository.to_ascii_lowercase();
         ['#', '@'].iter().all(|mark| {
-            self.folded
+            self.exclusion
                 .covers(&format!("{}:{repository}{mark}", self.scheme))
         })
     }
@@ -246,7 +242,7 @@ pub(super) fn plan<C: GithubApi + ?Sized>(
     sink: &mut dyn FnMut(Message) -> Result<()>,
     governor: &mut Governor,
 ) -> Result<Planned> {
-    let patterns = Patterns::new(&Exclusion::new(&request.exclude)?, &request.source.scheme)?;
+    let patterns = Patterns::new(request)?;
     let Listed {
         repos,
         withheld,

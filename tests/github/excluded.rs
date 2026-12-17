@@ -282,3 +282,44 @@ fn the_manifest_holds_no_excluded_issue_in_the_cursor_a_fetch_used() -> Result<(
     }
     Ok(())
 }
+
+/// A stream given a cursor reads no backfill, whether or not this build can read the cursor, so
+/// the fetch forgets the source's backfill start once the window is published: a cursor the
+/// window does not hold, because what it names cannot be told, still counts as the one the
+/// stream was given. Control: a cursor this build reads clears the start too.
+#[test]
+fn an_unreadable_cursor_does_not_hold_the_backfill_start() -> Result<()> {
+    for (label, given) in [
+        (
+            "readable",
+            "feed=2026-10-26T12:00:00Z,issue=1@2026-10-01T00:00:00Z",
+        ),
+        (
+            "unreadable",
+            "feed=2026-10-26T12:00:00Z,newfield=1@2026-10-01T00:00:00Z",
+        ),
+    ] {
+        let (api, _) = Busy {
+            issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+            ..Busy::default()
+        }
+        .serve()?;
+        let root = scratch(&format!("backfill-start-{label}"))?;
+        std::fs::create_dir_all(root.join("data"))?;
+        std::fs::write(
+            root.join("data/cursors.json"),
+            serde_json::json!({"version": 1, "sources": {"github": {"github:example-org/busy": {
+                "cursor": given, "window": "20261026T000000Z-0000"}}}})
+            .to_string(),
+        )?;
+        let output = fetch_with(api, &root, "2026-10-27T00:00:00Z", Some(1), &[], &[])?;
+        let backfill: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("data/backfill.json"))?)?;
+        assert!(
+            backfill.pointer("/sources/github").is_none(),
+            "{label}: {backfill}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}

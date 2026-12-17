@@ -272,17 +272,26 @@ pub fn scheme(spec: &SourceConfig) -> Result<String> {
 ///
 /// Returns an error when a configured source has no assigned scheme.
 pub fn configured_schemes(sources: &[SourceConfig]) -> Result<Schemes> {
-    let mut schemes = Vec::new();
-    let mut github = Vec::new();
-    for source in sources {
-        let configured = scheme(source)?;
-        if source.kind == "github" {
-            github.push(configured);
-        } else {
-            schemes.push(configured);
-        }
-    }
-    Ok(Schemes::new(schemes).with_github_grammar(github))
+    let schemes = sources
+        .iter()
+        .filter(|source| source.kind != "github")
+        .map(scheme)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Schemes::new(schemes).with_github_grammar(github_schemes(sources)?))
+}
+
+/// The pointer scheme of each configured GitHub source, whatever it is called: the schemes whose
+/// pointers name a repository GitHub names in any case ([`crate::exclude::Exclusion`]).
+///
+/// # Errors
+///
+/// Returns an error when a GitHub source has no assigned scheme.
+pub fn github_schemes(sources: &[SourceConfig]) -> Result<Vec<String>> {
+    sources
+        .iter()
+        .filter(|source| source.kind == "github")
+        .map(scheme)
+        .collect()
 }
 
 /// Serializes source-specific settings for the wire request.

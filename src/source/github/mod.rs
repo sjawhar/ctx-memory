@@ -556,10 +556,12 @@ pub(crate) fn cursor_in_window(
 }
 
 /// The deployment's exclusions and, under the eligibility rule, every commit under the source's
-/// scheme, which the rule leaves unread.
+/// scheme, which the rule leaves unread. The source's scheme is a GitHub source's, so its
+/// pointers are named in any case ([`Exclusion::with_github_schemes`]).
 fn rule_exclusion(request: &FetchRequest, ruled: bool) -> Result<Exclusion> {
     let commits = ruled.then(|| format!("{}:*@*", request.source.scheme));
-    Exclusion::from_parts(&request.exclude, commits.as_deref())
+    Ok(Exclusion::from_parts(&request.exclude, commits.as_deref())?
+        .with_github_schemes([request.source.scheme.clone()]))
 }
 
 fn watched_items(facts: &mut Facts<'_>, stream: &str) -> Vec<u64> {

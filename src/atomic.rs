@@ -1,7 +1,10 @@
-//! Durable whole-file replacement.
+//! Durable whole-file replacement, and closing files to every user but their owner.
 
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::Write as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -102,56 +105,162 @@ fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 
 /// Closes `path`, or each file under it when it is a directory, to every user but its owner, as
 /// [`write_private`] writes one, and answers each it could not close with why. Directories stay
-/// as they are, so a user that may list one learns no more than the names of its files. A link
-/// is not followed, and a path that is not there is nothing to close.
+/// as they are, so a user that may list one learns no more than the names of its files. A path
+/// that is not there, or that is a link, is nothing to close.
+///
+/// Each component under `path` is opened relative to its parent's descriptor and never through
+/// a link ([`open_at`] with `O_NOFOLLOW`), and a file's mode is changed through its own
+/// descriptor once `fstat` says it is a regular file ([`close_file_at`]). So a directory or a
+/// file swapped for a link while the walk runs closes nothing the link names, and one swapped
+/// for a FIFO is opened without waiting on a writer and left as it is.
 #[must_use]
 pub fn close_to_others(path: &Path) -> Vec<(PathBuf, std::io::Error)> {
     let mut failed = Vec::new();
-    close_under(path, &mut failed);
+    let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+        return failed;
+    };
+    match open_at(libc::AT_FDCWD, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK) {
+        Ok(opened) => close_opened(opened, path, &mut failed),
+        Err(error) if not_there_or_a_link(&error) => {}
+        Err(error) => failed.push((path.to_owned(), error)),
+    }
     failed
 }
 
-fn close_under(path: &Path, failed: &mut Vec<(PathBuf, std::io::Error)>) {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+/// Closes `opened`, which is `path`, to every user but its owner: each file under it, when it
+/// is a directory, and itself when it is a regular file.
+fn close_opened(opened: OwnedFd, path: &Path, failed: &mut Vec<(PathBuf, std::io::Error)>) {
+    let file = fs::File::from(opened);
+    match file.metadata() {
+        Ok(metadata) if metadata.is_dir() => close_under(&OwnedFd::from(file), path, failed),
+        Ok(metadata) if metadata.is_file() => {
+            if let Err(error) = close_file(&file, metadata.permissions().mode()) {
+                failed.push((path.to_owned(), error));
+            }
+        }
+        Ok(_) => {}
+        Err(error) => failed.push((path.to_owned(), error)),
+    }
+}
+
+/// Closes each file under the directory `dir`, which is `path`, to every user but its owner.
+fn close_under(dir: &OwnedFd, path: &Path, failed: &mut Vec<(PathBuf, std::io::Error)>) {
+    let entries = match entries(dir) {
+        Ok(entries) => entries,
         Err(error) => {
             failed.push((path.to_owned(), error));
             return;
         }
     };
-    if metadata.is_dir() {
-        match fs::read_dir(path) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => close_under(&entry.path(), failed),
-                        Err(error) => failed.push((path.to_owned(), error)),
-                    }
-                }
+    for (name, kind) in entries {
+        let child = path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        let closed = match kind {
+            libc::DT_DIR => open_directory_at(dir.as_raw_fd(), &name)
+                .map(|opened| close_under(&opened, &child, failed)),
+            libc::DT_REG => close_file_at(dir.as_raw_fd(), &name).map(|_| ()),
+            // A file system that gives no kind: what opens decides.
+            libc::DT_UNKNOWN => {
+                open_at(dir.as_raw_fd(), &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .map(|opened| close_opened(opened, &child, failed))
             }
-            Err(error) => failed.push((path.to_owned(), error)),
-        }
-    } else if metadata.is_file() {
-        let mode = metadata.permissions().mode();
-        if mode & 0o077 != 0 {
-            if let Err(error) = close_file(path, mode) {
-                failed.push((path.to_owned(), error));
-            }
+            // A link, a FIFO, a socket or a device names no file of this state to close.
+            _ => continue,
+        };
+        match closed {
+            Ok(()) => {}
+            Err(error) if not_there_or_a_link(&error) => {}
+            Err(error) => failed.push((child, error)),
         }
     }
 }
 
-/// Closes the file at `path`, whose mode is `mode`, to every user but its owner, through a
-/// descriptor opened without following a link: a link put in its place between the read of its
-/// mode and this call is opened as the link it is, not as whatever it names, so a user who can
-/// write the directory cannot have the owner of this process change another file's mode.
-fn close_file(path: &Path, mode: u32) -> std::io::Result<()> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(mode & 0o7700))
+/// Opens the directory `name` names under the directory `dir`, without following a link.
+fn open_directory_at(dir: RawFd, name: &CStr) -> std::io::Result<OwnedFd> {
+    open_at(dir, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+}
+
+/// Closes the file `name` names under the directory `dir` to every user but its owner, and
+/// answers whether it changed its mode: it opens it without following a link and without
+/// waiting on a FIFO's writer, and changes the mode of what it opened only when `fstat` says
+/// that is a regular file.
+fn close_file_at(dir: RawFd, name: &CStr) -> std::io::Result<bool> {
+    let file = fs::File::from(open_at(dir, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    close_file(&file, metadata.permissions().mode())
+}
+
+/// Closes the regular file `file`, whose mode is `mode`, to every user but its owner, through
+/// its own descriptor; answers whether it changed the mode.
+fn close_file(file: &fs::File, mode: u32) -> std::io::Result<bool> {
+    let open_to_others = mode & 0o077 != 0;
+    if open_to_others {
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o7700))?;
+    }
+    Ok(open_to_others)
+}
+
+/// Opens `name` read-only relative to the directory `dir` (or the working directory, for
+/// `AT_FDCWD`), with `flags` beside `O_RDONLY | O_CLOEXEC`.
+fn open_at(dir: RawFd, name: &CStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    // `name` is a NUL-terminated string that outlives the call.
+    let descriptor =
+        unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_RDONLY | libc::O_CLOEXEC) };
+    if descriptor == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `descriptor` is the descriptor `openat` just opened, which nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+/// Whether `error` says an entry is not there, or is no longer what it was listed as: a link
+/// `O_NOFOLLOW` would not follow (`ELOOP`), or anything but a directory where one was listed
+/// (`ENOTDIR`, which Linux answers for a link opened with `O_DIRECTORY | O_NOFOLLOW`).
+fn not_there_or_a_link(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+}
+
+/// The names in the directory `dir` but `.` and `..`, each with the kind `readdir` gives it.
+fn entries(dir: &OwnedFd) -> std::io::Result<Vec<(CString, u8)>> {
+    // `dir` is an open descriptor this call does not close; `fdopendir` takes this copy of it.
+    let copy = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if copy == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // `copy` is a descriptor of a directory this call owns.
+    let stream = unsafe { libc::fdopendir(copy) };
+    if stream.is_null() {
+        let error = std::io::Error::last_os_error();
+        // `fdopendir` failed, so `copy` is still this call's to close.
+        unsafe { libc::close(copy) };
+        return Err(error);
+    }
+    let mut names = Vec::new();
+    let read = loop {
+        // `readdir` answers null both at the end and on an error; only errno tells them apart.
+        unsafe { *libc::__errno_location() = 0 };
+        // `stream` is the open stream `fdopendir` gave.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            let error = std::io::Error::last_os_error();
+            break if error.raw_os_error() == Some(0) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        // `entry` is the entry `readdir` gave, valid until the next call on `stream`.
+        let (name, kind) = unsafe { (CStr::from_ptr((*entry).d_name.as_ptr()), (*entry).d_type) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push((name.to_owned(), kind));
+        }
+    };
+    // `stream` is the stream `fdopendir` gave; closing it closes `copy`.
+    unsafe { libc::closedir(stream) };
+    read.map(|()| names)
 }
 
 #[cfg(test)]
@@ -160,7 +269,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
 
-    use super::{close_to_others, write_private};
+    use super::{close_file_at, close_to_others, open_directory_at, write_private};
 
     use anyhow::{Context as _, Result};
 
@@ -195,6 +304,108 @@ mod tests {
 
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(modes, (0o600, 0o644));
+        Ok(())
+    }
+
+    /// A scratch directory for one test, open as a descriptor the walk would hold.
+    fn scratch(label: &str) -> Result<(std::path::PathBuf, fs::File)> {
+        let root = std::env::temp_dir().join(format!("ctx-atomic-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("state"))?;
+        let state = fs::File::open(root.join("state"))?;
+        Ok((root, state))
+    }
+
+    /// The walk holds a directory's descriptor and opens each entry it listed by name. An entry
+    /// listed as a file and swapped for a link to a file elsewhere before it is opened, the race
+    /// this checks deterministically by opening the link itself, closes nothing: the open does
+    /// not follow the link. Control: the same file opened by its own name is closed.
+    #[test]
+    fn a_file_swapped_for_a_link_after_the_listing_closes_nothing_it_names() -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let (root, state) = scratch("file-swap")?;
+        let elsewhere = root.join("elsewhere.json");
+        write_private(&elsewhere, b"{}\n")?;
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o644))?;
+        std::os::unix::fs::symlink(&elsewhere, root.join("state/swapped.json"))?;
+        std::os::unix::fs::symlink(&elsewhere, root.join("own.json"))?;
+
+        let swapped = close_file_at(state.as_raw_fd(), c"swapped.json");
+        let swapped_mode = mode(&elsewhere)?;
+        let own = close_file_at(fs::File::open(&root)?.as_raw_fd(), c"elsewhere.json");
+        let own_mode = mode(&elsewhere)?;
+        let _ = fs::remove_dir_all(&root);
+
+        let error = swapped.err().context("a link was opened")?;
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP), "{error}");
+        assert_eq!(swapped_mode, 0o644);
+        assert!(own?);
+        assert_eq!(own_mode, 0o600);
+        Ok(())
+    }
+
+    /// A directory listed under the state and swapped for a link to a directory elsewhere
+    /// before the walk enters it, the race this checks by opening the link itself, is not
+    /// entered: the open does not follow the link, so no file the link reaches is closed.
+    /// Control: the directory the link names opens by its own name.
+    #[test]
+    fn a_directory_swapped_for_a_link_after_the_listing_is_not_entered() -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let (root, state) = scratch("directory-swap")?;
+        fs::create_dir_all(root.join("elsewhere"))?;
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("state/swapped"))?;
+
+        let swapped = open_directory_at(state.as_raw_fd(), c"swapped");
+        let own = open_directory_at(fs::File::open(&root)?.as_raw_fd(), c"elsewhere");
+        let _ = fs::remove_dir_all(&root);
+
+        let error = swapped.err().context("a link to a directory was opened")?;
+        assert!(
+            matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "{error}"
+        );
+        assert!(own.is_ok(), "{own:?}");
+        Ok(())
+    }
+
+    /// An entry listed as a file and swapped for a FIFO before it is opened, the race this
+    /// checks by opening a FIFO by name, is opened without waiting on a writer, and its mode is
+    /// left as it is: only a regular file is closed. Control: a regular file is closed.
+    #[test]
+    fn a_file_swapped_for_a_fifo_is_neither_waited_on_nor_closed() -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let (root, state) = scratch("fifo-swap")?;
+        let fifo = root.join("state/swapped.json");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
+        // `path` is a NUL-terminated string that outlives the call.
+        anyhow::ensure!(
+            unsafe { libc::mkfifo(path.as_ptr(), 0o644) } == 0,
+            "making a FIFO: {}",
+            std::io::Error::last_os_error()
+        );
+        fs::set_permissions(&fifo, fs::Permissions::from_mode(0o644))?;
+        let plain = root.join("state/plain.json");
+        write_private(&plain, b"{}\n")?;
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644))?;
+
+        let descriptor = state.as_raw_fd();
+        let (done, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ =
+                done.send(close_file_at(descriptor, c"swapped.json").map_err(|e| e.to_string()));
+        });
+        let swapped = answered.recv_timeout(std::time::Duration::from_secs(5));
+        let fifo_mode = mode(&fifo)?;
+        let closed = close_file_at(descriptor, c"plain.json");
+        let plain_mode = mode(&plain)?;
+        drop(state);
+        let _ = fs::remove_dir_all(&root);
+
+        let swapped = swapped.context("opening the FIFO waited on a writer")?;
+        assert_eq!(swapped, Ok(false));
+        assert_eq!(fifo_mode, 0o644);
+        assert!(closed?);
+        assert_eq!(plain_mode, 0o600);
         Ok(())
     }
 }
