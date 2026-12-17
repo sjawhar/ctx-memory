@@ -31,21 +31,23 @@ def known_flag:
      "--limit", "--verbatim", "--linked", "--overdue", "--owner", "--threads", "--waiting-on",
      "--max-subjects", "--seconds", "--pointers", "--path", "--query", "--entity", "--part",
      "--sha256");
-# 64 hex digits, all digits or all letters too, are a sha256: kept only right after `--sha256`,
-# where a part's call names the answer it reads, and withheld anywhere else, where they may be a
-# secret a message held.
+# 64 hex digits, all digits or all letters too, are a sha256: kept only right after `--sha256` on
+# a call that returned a part of the answer it names, and withheld anywhere else, where they may
+# be a secret a message held.
 def sha256_shaped: test("^[0-9a-f]{64}$");
 def safe_arg:
   if sha256_shaped then "(withheld)"
   elif known_flag or test("^[0-9]+$") or pointer or record_path then .
   else "(withheld)" end;
 # A person's name is kept only after `--owner` or `--waiting-on`, and a sha256 only after
-# `--sha256`: anywhere else they may be a message's words.
-def safe_args:
+# `--sha256` when it is `$part_sha256`, the sha256 of the part the call returned (null for none):
+# anywhere else they may be a message's words, and a refused part call's value is the session's own.
+def safe_args($part_sha256):
   . as $words
   | [range(0; length) as $i
      | $words[$i] as $word
-     | if $i > 0 and $words[$i-1] == "--sha256" and ($word | sha256_shaped) then $word
+     | if $i > 0 and $words[$i-1] == "--sha256" and $part_sha256 != null and $word == $part_sha256
+       then $word
        elif $word | sha256_shaped then "(withheld)"
        elif $i > 0 and ($words[$i-1] | IN("--owner", "--waiting-on"))
           and ($word | test("^[A-Za-z][A-Za-z .'-]{0,63}$"))
@@ -271,7 +273,7 @@ def command_row($call; $end; $session; $hashes):
      else $outcome end) as $result
   | ($result | IN("ok", "partial")) as $read
   | {session: $session, call: $call.id, command: $facts.command,
-     args: (if $facts.command == "search" then $facts.words | search_args($hashes) else $facts.words | safe_args end),
+     args: (if $facts.command == "search" then $facts.words | search_args($hashes) else $facts.words | safe_args($part.sha256) end),
      result: $result,
      pointers: (if ($resolve | not) or (($read or $result == "unnamed") | not) then []
        elif $results != null then ($results | returned_pointers)

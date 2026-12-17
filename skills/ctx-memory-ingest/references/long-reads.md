@@ -22,6 +22,12 @@ Each part is JSON: `{"pointer", "sha256", "part", "parts", "text"}`. The call re
 message. Read every part before you judge the message. Then write its records and give it
 its disposition, as for any other message.
 
+Work a window's other messages first: write their records and settle their dispositions.
+Then read a long message's parts, so a long read cannot leave the rest of the window undone.
+Read every part, however many there are: no count of parts is too many to read. A message
+whose parts you cannot all read in this session stays waiting: give it no disposition and
+name it in your report, as the message case below says.
+
 One complete read serves the message wherever you need it. When several waiting windows
 list it, give it its disposition in every one of them, and do not read it again for each:
 a second read fills your context with the same parts and may return a newer version.

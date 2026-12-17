@@ -278,10 +278,11 @@ function partReply(answer: LongAnswer, part: number): ReadResult {
 /**
  * The answers over READ_LIMIT_BYTES to a resolve of one pointer that this session read, each kept
  * whole under its pointer with the sha256 of its text, so every part the session asks for comes
- * from the answer it names. A pointer keeps only the answer of its newest read: once a session
- * reads a message again, whether its answer comes back whole or in parts, a part of the older
- * answer is refused, and it reads the newer one from part 1. Only the KEPT_ANSWERS newest answers
- * are kept.
+ * from the answer it names. A pointer keeps only the answer of its newest read of that pointer
+ * alone without thread: once a session reads it again that way, whether its answer comes back
+ * whole, in parts or not at all, a part of the older answer is refused, and it reads the newer one
+ * from part 1. A read of it among other pointers, or of its thread, keeps the answer. Only the
+ * KEPT_ANSWERS newest answers are kept.
  */
 class LongAnswers {
 	readonly #answers = new Map<string, LongAnswer>();
