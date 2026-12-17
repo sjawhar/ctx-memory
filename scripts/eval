@@ -51,8 +51,9 @@
 # is refused. A judge that gives no usable answer for a run's claim leaves the run with no verdict,
 # as a run that could not be set up has.
 #
-# --image builds evals/Dockerfile on the image and runs each run in a container of it, on the
-# host's network, with its own server port (--port-base and up, one a concurrent run). --installed
+# --image builds evals/Dockerfile on the image and runs each run in a container of it, on a
+# network of its own (docker's bridge) given only the model gateway's address, its server on the
+# slot's port inside it (--port-base and up, one a concurrent run). --installed
 # runs evals/run-case.sh here, with the runner and ctx on PATH, as inside an image of the runner.
 # --max-cost stops every run once the turns' costs in all the runs' job logs and the judge's calls
 # pass it, as scripts/replay-probe stops its container; a turn or a judge call with no cost counts
@@ -351,6 +352,33 @@ fi
 case "$engine" in replay | windows) ;; *) die "--engine must be replay or windows: '$engine'" ;; esac
 [ -n "${CTX_MODEL_BASE_URL:-}" ] || die 'CTX_MODEL_BASE_URL is required: the runner sends its model calls there'
 [ -n "${ANTHROPIC_API_KEY:-}" ] || die 'ANTHROPIC_API_KEY is required: the key the runner gives its model calls'
+# An --image run's container runs on a network of its own, docker's default bridge, not the
+# host's: no other process on the host can reach the server inside it, and no host port bears on
+# it. The one address the run needs outside is the model gateway's. Its name is resolved here, as
+# the host resolves it (a tailnet name among them, which the bridge's DNS cannot resolve), and each
+# container is given it with --add-host; an IP literal needs none. A loopback address is the
+# host's own, which a container on its own network cannot reach, so it is refused.
+gateway_hosts=()
+if [ -n "$image" ]; then
+    gateway="${CTX_MODEL_BASE_URL#*://}"
+    gateway="${gateway%%/*}"
+    gateway="${gateway##*@}"
+    case "$gateway" in
+    \[*) gateway="${gateway%%]*}]" ;;
+    *) gateway="${gateway%:*}" ;;
+    esac
+    address="$gateway"
+    if ! [[ $gateway =~ ^[0-9.]+$ || $gateway == \[*\] ]]; then
+        address="$(getent ahostsv4 "$gateway" | awk 'NR == 1 {print $1}')" || address=''
+        [ -n "$address" ] || die "cannot resolve $gateway, CTX_MODEL_BASE_URL's host, for the --image runs' containers"
+        gateway_hosts=(--add-host "$gateway:$address")
+    fi
+    case "$address" in
+    127.* | 0.0.0.0 | '[::1]' | '[::]')
+        die "CTX_MODEL_BASE_URL's host $gateway is $address, the host's own, which an --image run's container cannot reach from its network"
+        ;;
+    esac
+fi
 [ -d "$cases_dir" ] || die "cannot read --cases $cases_dir"
 cases_dir="$(CDPATH='' cd -- "$cases_dir" && pwd)"
 
@@ -571,8 +599,8 @@ start_run() {
         # Each setting reaches the container by name, from docker's own environment, so no value
         # is on a command line another user of the machine can read.
         for item in "${settings[@]}"; do env_args+=(-e "${item%%=*}"); done
-        env "${settings[@]}" setsid docker create --rm --init --name "ctx-eval-$suffix-$id-$n" --user 0 --network host \
-            "${env_args[@]}" -v "$cases_dir/$id:/case:ro" -v "$dir:/out" "$image_built" \
+        env "${settings[@]}" setsid docker create --rm --init --name "ctx-eval-$suffix-$id-$n" --user 0 \
+            "${gateway_hosts[@]}" "${env_args[@]}" -v "$cases_dir/$id:/case:ro" -v "$dir:/out" "$image_built" \
             ctx-eval-run-case --case /case --out /out --engine "$engine" --run "$name" --port "$port" \
             >"$dir/harness.log" 2>&1 &
         create_of[$!]="$id $n $slot"
@@ -791,16 +819,18 @@ if [ -n "$calibration" ]; then
 fi
 
 while :; do
-    # Launch into each free slot whose port is free, while runs wait and nothing stopped the eval.
-    # A launch returns at once, a container's create included, so the cost watch below keeps its
-    # pace while the daemon creates a container.
+    # Launch into each free slot, while runs wait and nothing stopped the eval: a local run's only
+    # once its port is free on this host, where its server binds; a container's server binds in the
+    # container's own network, where no host port bears on it. A launch returns at once, a
+    # container's create included, so the cost watch below keeps its pace while the daemon
+    # creates a container.
     if [ -z "$stop_reason" ]; then
         for ((slot = 0; slot < jobs; slot++)); do
             [ "$next" -lt "${#queue[@]}" ] || break
             [ -z "${slot_busy[$slot]:-}" ] || continue
             port=$((port_base + slot))
-            port_state=0
-            port_taken "$port" || port_state=$?
+            port_state=1
+            [ -n "$image" ] || { port_state=0; port_taken "$port" || port_state=$?; }
             if [ "$port_state" -eq 2 ]; then
                 stop_reason="ss could not list port $port's listeners"
                 break

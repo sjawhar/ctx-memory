@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
 
-use super::rig::{kill_all, Rig, CASE, IMAGE};
-use super::{figures_after, free_ports, printed_line_holds, repo, support, text};
+use super::rig::{kill_all, Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE};
+use super::{figures_after, free_ports, printed_line_holds, refusal_holds, repo, support, text};
 
 /// Whether `printed` names a container or an image the eval built as one that may remain.
 fn names_a_remainder(printed: &str) -> bool {
@@ -33,9 +33,10 @@ fn line_at(log: &str, line: &str) -> Result<usize> {
 }
 
 /// The container path: `--image` builds evals/Dockerfile on the image and runs each run in a
-/// container of what it built, on the host's network, with the case mounted read-only and each
-/// setting passed by name, so no value is on docker's command line. The run is scored, and the
-/// container and the image the eval built are removed.
+/// container of what it built, on a network of its own (no `--network host`) given the model
+/// gateway's address as the host resolves it, with the case mounted read-only and each setting
+/// passed by name, so no value is on docker's command line. The run is scored, and the container
+/// and the image the eval built are removed.
 #[test]
 fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-run")?;
@@ -84,7 +85,7 @@ fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() ->
     let built = format!("ctx-eval:{}", suffix_of(name, 1)?);
     // Each argument, a space apart: no scratch path holds a space.
     let want = format!(
-        "--rm --init --name {name} --user 0 --network host -e CTX_MODEL_BASE_URL \
+        "--rm --init --name {name} --user 0 --add-host {GATEWAY}:{GATEWAY_ADDRESS} -e CTX_MODEL_BASE_URL \
          -e ANTHROPIC_API_KEY -e CTX_CYCLE_MAX_WINDOWS -e STUB_WRITE -e CTX_MODEL \
          -v {}:/case:ro -v {}:/out {built} ctx-eval-run-case --case /case --out /out \
          --engine replay --run eval-{CASE}-1 --port {port}",
@@ -96,7 +97,7 @@ fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() ->
     // other beside PATH, HOME and TMPDIR.
     assert_eq!(
         fs::read_to_string(rig.root.join("settings.log"))?,
-        "CTX_MODEL=provider/model-x CTX_MODEL_BASE_URL=http://127.0.0.1:9 ANTHROPIC_API_KEY=test-key CTX_CYCLE_MAX_WINDOWS=7\n"
+        format!("CTX_MODEL=provider/model-x CTX_MODEL_BASE_URL=http://{GATEWAY}:9 ANTHROPIC_API_KEY=test-key CTX_CYCLE_MAX_WINDOWS=7\n")
     );
     let log = rig.docker_log();
     assert!(
@@ -111,6 +112,29 @@ fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() ->
         "{log}"
     );
     assert_eq!(rig.docker_names("images")?, Vec::<String>::new(), "{log}");
+    Ok(())
+}
+
+/// An `--image` run's container cannot reach the host's own loopback from its network, so a
+/// gateway there is refused before anything is built, as is one the host cannot resolve; the
+/// eval prints one line why and starts nothing.
+#[test]
+fn an_image_run_refuses_a_gateway_its_containers_cannot_reach() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-gateway")?;
+    for (url, names) in [
+        ("http://127.0.0.1:9", &["127.0.0.1", "127.0.0.1"][..]),
+        ("http://localhost:9/v1", &["localhost", "127.0.0.1"][..]),
+        ("http://[::1]:9", &["[::1]", "[::1]"][..]),
+        ("http://nowhere.invalid:9", &["nowhere.invalid"][..]),
+    ] {
+        let output = rig
+            .command("out", "1", "1", free_ports(1)?)
+            .args(["--image", IMAGE, "--max-cost", "5"])
+            .env("CTX_MODEL_BASE_URL", url)
+            .output()?;
+        refusal_holds(&output, 2, "eval: ", names, &[]).context(url)?;
+        assert_eq!(rig.docker_log(), "", "{url}: nothing built or run");
+    }
     Ok(())
 }
 

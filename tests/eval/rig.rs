@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use super::{eval, free_ports, repo, support, text};
+use super::{eval, free_ports, real_command, repo, support, text};
 
 /// A case of the replay probe's, copied, with [`RUNNER`] as run-cycle.sh and [`CTX`] as ctx on
 /// the run's PATH: the runner logs its call, prints one model turn's cost and, when `STUB_WRITE`
@@ -24,6 +24,10 @@ pub(super) const CASE: &str = "probe-answered-proofs";
 pub(super) const RECORD: &str = "questions/which-proofs-team-b-takes.md";
 /// The image the container runs name; the stand-in docker builds evals/Dockerfile on it.
 pub(super) const IMAGE: &str = "registry.example/ingest:test";
+/// The model gateway a container run is given: a name the stand-in `getent` of a docker rig
+/// resolves to [`GATEWAY_ADDRESS`], as the host resolves a tailnet name its containers' DNS cannot.
+pub(super) const GATEWAY: &str = "gateway.test";
+pub(super) const GATEWAY_ADDRESS: &str = "192.0.2.7";
 
 /// A stand-in for run-cycle.sh, `@ROOT@` the rig's directory and `@RECORD@` the case's record.
 /// Each call logs its run and arguments to calls.log and the model settings it was given to
@@ -78,7 +82,8 @@ impl Rig {
         Ok(Self { root, cases, bin })
     }
 
-    /// A rig whose PATH holds [`DOCKER`], the stand-in for docker that `--image` runs call.
+    /// A rig whose PATH holds [`DOCKER`], the stand-in for docker that `--image` runs call, and a
+    /// `getent` that resolves [`GATEWAY`]; its runs name that gateway (see [`Rig::command`]).
     pub(super) fn with_docker(label: &str) -> Result<Self> {
         let rig = Self::new(label)?;
         support::write_executable(
@@ -89,6 +94,13 @@ impl Rig {
                     "@RUN_CASE@",
                     &repo().join("evals/run-case.sh").to_string_lossy(),
                 ),
+        )?;
+        support::write_executable(
+            &rig.bin.join("getent"),
+            &format!(
+                "#!/bin/sh\n[ \"$1 $2\" = 'ahostsv4 {GATEWAY}' ] || exec '{}' \"$@\"\nprintf '%s STREAM {GATEWAY}\\n%s DGRAM\\n' {GATEWAY_ADDRESS} {GATEWAY_ADDRESS}\n",
+                real_command("getent")?.display()
+            ),
         )?;
         Ok(rig)
     }
@@ -104,9 +116,14 @@ impl Rig {
         self.run_on(out, k, "1", port, extra, env)
     }
 
-    /// `scripts/eval run` of the rig's cases into `out`, before its --installed or --image.
+    /// `scripts/eval run` of the rig's cases into `out`, before its --installed or --image. A
+    /// docker rig's runs name [`GATEWAY`] as the model gateway: a container on its own network
+    /// cannot reach the host's loopback, where the other rigs' runs name one.
     pub(super) fn command(&self, out: &str, k: &str, jobs: &str, port_base: u16) -> Command {
         let mut command = eval(&self.root, &self.bin);
+        if self.bin.join("docker").is_file() {
+            command.env("CTX_MODEL_BASE_URL", format!("http://{GATEWAY}:9"));
+        }
         command
             .args(["run", "--cases"])
             .arg(&self.cases)
