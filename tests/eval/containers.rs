@@ -3,6 +3,7 @@
 //! volume on a stop or a signal.
 
 use std::fs;
+use std::io::Read;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
@@ -361,6 +362,97 @@ fn the_runner_reaches_no_file_of_the_server_and_none_through_the_run_directory()
     Ok(())
 }
 
+/// What container `name` was created with: the names its `-e` flags pass, its mounts, and each
+/// other flag, which none of the two containers should have.
+fn created_with(rig: &Rig, name: &str) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    let (mut env, mut mounted, mut other) = (Vec::new(), Vec::new(), Vec::new());
+    let mut args = rig.create_args(name)?.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--init" => {}
+            "--name" | "--user" | "--network" | "--add-host" | "--entrypoint" => {
+                args.next();
+            }
+            "-e" => env.extend(args.next()),
+            "--mount" => mounted.extend(args.next()),
+            flag if flag.starts_with('-') => other.push(arg),
+            // The image: what follows is the container's command.
+            _ => break,
+        }
+    }
+    Ok((env, mounted, other))
+}
+
+/// Neither container gets more of the eval's environment, or of its machine, than its run needs.
+/// With no --env and no --model, the runner's create passes only the model route's two variables
+/// (`CTX_SERVER` it sets itself, inside), the server's passes none, and neither takes an env file or
+/// any flag beyond the run's own. Their mounts are the case and evals/run-case.sh, read-only, the
+/// run's data volume and the directory each writes to, and for the runner the provider file,
+/// read-only: no docker socket, home directory, docker config or credential directory. A
+/// credential path and a token in the eval's own environment reach neither.
+#[test]
+fn neither_container_gets_more_than_its_run_needs() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-least")?;
+    let output = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+        .args(["--max-cost", "5"])
+        .env(
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            rig.root.join("home/.config/gcloud/credentials.json"),
+        )
+        .env("GH_TOKEN", "a-token")
+        .output()?;
+    rig.remove_containers()?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let (server, runner, volume) = pair_of(&rig, 1)?;
+    let case = format!(
+        "type=bind,\"source={}\",target=/case,readonly",
+        rig.cases.join(CASE).display()
+    );
+    let data = format!("type=volume,source={volume},target=/data");
+    let script = format!(
+        "type=bind,\"source={}\",target=/eval/run-case.sh,readonly",
+        repo().join("evals/run-case.sh").display()
+    );
+    let out = |dir: &str| {
+        format!(
+            "type=bind,\"source={}\",target=/out",
+            rig.root
+                .join("out")
+                .join(dir)
+                .join(CASE)
+                .join("1")
+                .display()
+        )
+    };
+    let (server_env, server_mounts, server_other) = created_with(&rig, &server)?;
+    assert!(server_env.is_empty(), "the server is passed {server_env:?}");
+    assert_eq!(
+        server_mounts,
+        [case.clone(), data.clone(), script.clone(), out("servers")]
+    );
+    let (runner_env, runner_mounts, runner_other) = created_with(&rig, &runner)?;
+    assert_eq!(runner_env, ["CTX_MODEL_BASE_URL", "ANTHROPIC_API_KEY"]);
+    let [rest @ .., models] = runner_mounts.as_slice() else {
+        anyhow::bail!("the runner mounts nothing");
+    };
+    assert_eq!(rest, [case, data, script, out("runs")]);
+    let home = rig.root.join("home").display().to_string();
+    assert!(
+        models.starts_with("type=bind,\"source=/")
+            && models.ends_with("/models.yml\",target=/eval/models.yml,readonly")
+            && !models.contains(&home),
+        "the runner's provider file: {models}"
+    );
+    assert!(
+        server_other.is_empty() && runner_other.is_empty(),
+        "other flags: {server_other:?} {runner_other:?}"
+    );
+    Ok(())
+}
+
 /// A case directory and an out directory whose paths hold a `:` and a `,` are mounted whole:
 /// docker splits a `-v` value at each `:`, so the eval gives each bind mount as `--mount`, its
 /// source quoted as the CSV field docker reads. The run is scored as any other.
@@ -494,26 +586,41 @@ fn a_cost_stop_removes_each_container_one_still_being_created_among_them() -> Re
 }
 
 /// A container the stop cannot remove is named with the command that removes it, and so is the
-/// data volume it holds in use: the eval does not claim a clean stop it did not make. The eval
-/// returns while those containers still run: nothing of theirs holds its output open, so a reader
-/// of the eval does not wait for them (here the runner sleeps 600 s).
+/// data volume it holds in use: the eval does not claim a clean stop it did not make. The eval's
+/// output closes as the eval exits, though those containers still run: nothing of theirs holds it
+/// open, so a reader of the eval does not wait for them (here they would run on for minutes).
 #[test]
 fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-remains")?;
-    let output = rig.run_image(
-        "out",
-        "1",
-        1,
-        &[
+    let mut eval = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+        .args([
             "--max-cost",
             "1",
             "--env",
             "STUB_COST=1.5",
             "--env",
             "STUB_SLEEP=600",
-        ],
-        &[("STUB_DOCKER_RM_FAIL", "1")],
-    )?;
+        ])
+        .env("STUB_DOCKER_RM_FAIL", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read_all = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut read = String::new();
+            pipe.read_to_string(&mut read).map(|_| read)
+        })
+    };
+    let stdout = read_all(Box::new(eval.stdout.take().context("the eval's output")?));
+    let stderr = read_all(Box::new(eval.stderr.take().context("the eval's errors")?));
+    let status = eval.wait()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !(stdout.is_finished() && stderr.is_finished()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let closed = stdout.is_finished() && stderr.is_finished();
     let left = rig.containers()?;
     let running: Vec<&String> = left
         .iter()
@@ -529,8 +636,18 @@ fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
     rig.remove_containers()?;
     let survivors = rig.survivors()?;
     kill_all(&survivors);
-    let printed = text(&output);
-    assert_eq!(output.status.code(), Some(1), "{printed}");
+    let joined = |reader: std::thread::JoinHandle<std::io::Result<String>>| {
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("a reader of the eval panicked"))?
+            .map_err(anyhow::Error::from)
+    };
+    let printed = format!("{}{}", joined(stdout)?, joined(stderr)?);
+    assert!(
+        closed,
+        "the eval's output stayed open 60 s after it exited, held by what it left:\n{printed}"
+    );
+    assert_eq!(status.code(), Some(1), "{printed}");
     let (server, runner, volume) = pair_of(&rig, 1)?;
     assert_eq!(
         left,

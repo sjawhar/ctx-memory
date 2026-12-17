@@ -247,8 +247,13 @@ outside the pair reaches the server. The two share the case, read-only, and a do
 holding the data directory. The runner writes to the run's directory; the server writes its log
 and its reads of the end state to `<out>/servers/<case>/<k>/`, which the runner's container does
 not mount. `evals/run-case.sh` comes into both, and a provider file into the runner's for an image
-that names none, by read-only mounts. Each runs as root. An `--installed` run runs every half on
-the eval's own machine, which must then carry git, ctx and the runner. In order:
+that names none, by read-only mounts. Each runs as root. Neither gets more of the eval's
+environment or machine than its run needs: the runner's container is passed `CTX_MODEL_BASE_URL`
+and `ANTHROPIC_API_KEY` by name, and `CTX_MODEL` and each `--env` setting only when they are
+given; the server's is passed nothing. Neither takes an env file, a docker socket, a home
+directory, a docker config or a credential directory, and the case is mounted read-only. An
+`--installed` run runs every half on the eval's own machine, which must then carry git, ctx and the
+runner. In order:
 
 1. the server commits a copy of `tree/` and serves it with `ctx serve --local-listen` on loopback,
    over a copy of `data/` whose windows each get the delta the fetch would write;
