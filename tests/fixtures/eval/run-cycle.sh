@@ -30,6 +30,8 @@ fi
 printf '{"type":"message_end","severity":"INFO","cost":%s}\n' "${STUB_COST:-0.01}"
 # STUB_TOUCH: a file the call makes once its turn's cost is in the job log.
 [ -z "${STUB_TOUCH:-}" ] || : >"$STUB_TOUCH"
+# STUB_APPEND_NEWLINE: a file the call adds a line break to, as an edit while the eval runs would.
+[ -z "${STUB_APPEND_NEWLINE:-}" ] || printf '\n' >>"$STUB_APPEND_NEWLINE"
 if [ "${STUB_ORPHAN:-0}" = 1 ]; then
     bash -c 'trap "" TERM; printf "%s\n" "$$" >"$1"; exec -a "$1" sleep 600' bash "$STUB_CHILD_PID" &
 fi

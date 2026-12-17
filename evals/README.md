@@ -121,7 +121,10 @@ it are the sha256 of `evals/judge.json` and of `evals/judge-prompt.md`, and eith
 the eval before any call. So a change to either file is a judge change a reviewer sees in the
 diff, made with its new pin in the same commit. `--judge <file>` names another settings file, and
 then needs its own pins, `--judge-sha256 <sha256 of the file>` and `--prompt-sha256 <sha256 of its
-prompt>`; no judge runs unpinned.
+prompt>`; no judge runs unpinned. The pin holds for the whole eval: `scripts/eval` gives judge.sh
+the judge.json sha256 it pinned on every call, and judge.sh reads judge.json once a batch and
+refuses one that differs, so an edit while the eval runs leaves the runs it would judge with no
+verdict.
 
 The prompt is one fixed text, sent as the call's system prompt. It tells two kinds of claim apart
 by their form. An item claim names what the record tracks ("The record's question is …", "The

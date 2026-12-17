@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # The eval's judge (evals/README.md, "The judge"):
-#   evals/judge.sh --judge <judge.json> --check
-#   evals/judge.sh --judge <judge.json> --cache <dir> [--jobs <n>] [--ledger <file>] <items.jsonl >verdicts.jsonl
+#   evals/judge.sh --judge <judge.json> [--judge-sha256 <hex>] --check
+#   evals/judge.sh --judge <judge.json> [--judge-sha256 <hex>] --cache <dir> [--jobs <n>] [--ledger <file>] <items.jsonl >verdicts.jsonl
 # One pinned model reads a record's whole text and a claim, and answers whether the record asserts
 # the claim, denies it, or leaves it absent.
 #
 # judge.json sets every setting: {model, max_tokens, temperature, prompt, prompt_sha256,
 # price_per_mtok: {input, output}, min_agreement}; a relative prompt path is the repository's. A
 # prompt whose sha256 is not prompt_sha256 is refused, so a prompt change is a judge change a
-# reviewer sees. min_agreement is the share of a calibration set's items whose verdict must agree
-# with their label, asserts against the rest, for scripts/eval to trust the judge. --check prints
-# the settings, compact, once they and the prompt are as they must be.
+# reviewer sees. With --judge-sha256, judge.json itself must have that sha256: scripts/eval gives
+# the one it pinned on every call, so an edit while an eval runs is refused, not used. min_agreement
+# is the share of a calibration set's items whose verdict must agree with their label, asserts
+# against the rest, for scripts/eval to trust the judge. --check prints the settings, compact, once
+# they and the prompt are as they must be.
 #
 # Each input line is an object holding the record's `text` and the `claim`, and any other fields.
 # Each output line, in input order, is that object without `text`, with `verdict` (asserts,
@@ -42,12 +44,13 @@ repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 die() { echo "eval: $*" >&2; exit 2; }
 usage() { sed -n '3,4p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-judge_file='' cache='' jobs=4 check='' ledger=''
+judge_file='' judge_pin='' cache='' jobs=4 check='' ledger=''
 while [ "$#" -gt 0 ]; do
     if [ "$1" = --check ]; then check=1; shift; continue; fi
     [ "$#" -ge 2 ] || usage
     case "$1" in
     --judge) judge_file="$2" ;;
+    --judge-sha256) judge_pin="$2" ;;
     --cache) cache="$2" ;;
     --jobs) jobs="$2" ;;
     --ledger) ledger="$2" ;;
@@ -58,8 +61,18 @@ done
 if [ -z "$judge_file" ] || { [ -z "$check" ] && [ -z "$cache" ]; }; then usage; fi
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive number: '$jobs'"
 
-# The settings, each one set, and nothing else.
+# The settings, read once: the sha256 checked and every read after it are of the same bytes,
+# whatever happens to the file meanwhile. With --judge-sha256, the bytes must be the ones the eval
+# pinned when it began, so an edit while it runs is a judge change it refuses, not one it uses.
 [ -f "$judge_file" ] || die "cannot read the judge settings $judge_file"
+judge_text="$(cat -- "$judge_file" && printf x)" || die "cannot read the judge settings $judge_file"
+judge_text="${judge_text%x}"
+if [ -n "$judge_pin" ]; then
+    sum="$(printf '%s' "$judge_text" | sha256sum)"
+    sum="${sum%% *}"
+    [ "$sum" = "$judge_pin" ] ||
+        die "the judge settings $judge_file have sha256 $sum, not the $judge_pin the eval pinned: a judge change while it runs is refused"
+fi
 parsed="$(jq -er '
     select(type == "object"
         and keys == ["max_tokens", "min_agreement", "model", "price_per_mtok", "prompt", "prompt_sha256", "temperature"]
@@ -71,7 +84,7 @@ parsed="$(jq -er '
         and (.price_per_mtok | type == "object" and keys == ["input", "output"]
              and all(.[]; type == "number" and . >= 0))
         and (.min_agreement | type == "number" and . >= 0 and . <= 1))
-    | tojson, .prompt, .prompt_sha256' "$judge_file" 2>/dev/null)" ||
+    | tojson, .prompt, .prompt_sha256' <<<"$judge_text" 2>/dev/null)" ||
     die "$judge_file is not the judge's settings, each one set: {model, max_tokens, temperature, prompt, prompt_sha256, price_per_mtok: {input, output}, min_agreement}"
 mapfile -t parsed <<<"$parsed"
 settings="${parsed[0]}" prompt="${parsed[1]}" pinned="${parsed[2]}"
@@ -155,7 +168,7 @@ keys=()
 while IFS= read -r -d '' canonical; do
     sum="$(printf '%s' "$canonical" | sha256sum)"
     keys+=("${sum%% *}")
-done < <(jq -j --arg base "$base" --rawfile judge "$judge_file" --rawfile prompt "$prompt" \
+done < <(jq -j --arg base "$base" --arg judge "$judge_text" --rawfile prompt "$prompt" \
     '[$base, $judge, $prompt, .text, .claim] | tojson + "\u0000"' "$work/items.jsonl")
 [ "${#keys[@]}" -eq "$n" ] || die 'cannot key the items to judge'
 

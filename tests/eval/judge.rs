@@ -863,6 +863,51 @@ fn run_and_score_refuse_a_judge_that_is_not_its_pin() -> Result<()> {
     Ok(())
 }
 
+/// The judge is pinned for the whole eval, not only at its start: judge.sh checks each batch's
+/// judge.json against the sha256 scripts/eval pinned. A judge.json that gains a trailing newline
+/// while the eval runs is still one judge.sh would read, its prompt's sha256 unchanged, so only
+/// that pin refuses it: the run's judging has no verdict, twice, and the eval stops incomplete,
+/// with no call about the run's claim.
+#[test]
+fn a_judge_changed_while_the_eval_runs_judges_no_run() -> Result<()> {
+    let claimed = format!("{RECORD}\texists\tyes\t{CLAIM}\n");
+    let rig = judge_rig(
+        "eval-judge-changed",
+        &[("judge-changed", &claimed, &asserting(CLAIM), None)],
+    )?;
+    let model = ModelStandIn::start()?;
+    let set = agreeing_set(&rig.root)?;
+    let judge = judge_settings(&rig.root, &json!({}))?;
+    let pins = judge_args(&judge)?;
+    let mut args = vec![
+        "--max-cost",
+        "5",
+        "--judge-calibration",
+        set.to_str().context("a UTF-8 path")?,
+    ];
+    args.extend(strs(&pins));
+    let output = rig.run(
+        "out",
+        "1",
+        &args,
+        &[
+            ("CTX_MODEL_BASE_URL", &model.url),
+            (
+                "STUB_APPEND_NEWLINE",
+                judge.to_str().context("a UTF-8 path")?,
+            ),
+        ],
+    )?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    let line = line_of(&printed, "eval: case judge-changed run 1: error: ")?;
+    assert!(line.contains("could not be judged twice"), "{line}");
+    let log = fs::read_to_string(rig.root.join("out/runs/judge-changed/1/judge.log"))?;
+    assert!(log.contains(&sha256_file(&judge)?), "{log}");
+    assert_eq!(model.calls_about("scheduler proofs")?, 0, "{printed}");
+    Ok(())
+}
+
 /// The step-1 denial control, end to end: a record that holds the line's lexical terms and says no
 /// source establishes the claim fails the line, where its lexical part alone holds; the same
 /// record stating the claim passes. `score --judge-calibration` calibrates the judge, writes the

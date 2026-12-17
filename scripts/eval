@@ -110,7 +110,7 @@ pinned_judge() {
     sum="$(sha256_of "$judge")" || die "cannot read the judge settings $judge"
     [ "$sum" = "$judge_pin" ] ||
         die "the judge settings $judge have sha256 $sum, not the pinned $judge_pin: a judge change pins its new sha256 (in scripts/eval for evals/judge.json, with --judge-sha256 for another) and runs the calibration set again"
-    settings="$("$evals/judge.sh" --judge "$judge" --check)" || exit 2
+    settings="$("$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --check)" || exit 2
     prompt="$(jq -r .prompt <<<"$settings")" || die "cannot read the judge settings $judge"
     case "$prompt" in /*) ;; *) prompt="$repo/$prompt" ;; esac
     sum="$(sha256_of "$prompt")" || die "cannot read the judge prompt $prompt"
@@ -207,9 +207,9 @@ score)
         check_calibration_set "$calibration" "$settings"
         cache="$(mktemp -d)"
         trap 'rm -rf "$cache"' EXIT
-        "$evals/judge.sh" --judge "$judge" --cache "$cache" <"$calibration" >"$cache/calibration.jsonl" || exit 2
+        "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" <"$calibration" >"$cache/calibration.jsonl" || exit 2
         calibration_report "$cache/calibration.jsonl" "$settings" "$cache/calibration.json" || exit 1
-        judge_pairs "$case_dir" "$run_dir" | "$evals/judge.sh" --judge "$judge" --cache "$cache" >"$run_dir/judge.jsonl" ||
+        judge_pairs "$case_dir" "$run_dir" | "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" >"$run_dir/judge.jsonl" ||
             die "the judge could not answer $run_dir's claims"
         unanswered="$(unjudged "$run_dir/judge.jsonl")" || die "cannot read $run_dir/judge.jsonl"
         [ -z "$unanswered" ] || { echo "eval: no verdict: the judge gave no usable answer for $unanswered" >&2; exit 1; }
@@ -297,7 +297,7 @@ calibrate)
     cache="$(mktemp -d)"
     trap 'rm -rf "$cache"' EXIT
     results="${results:-$cache/calibration.jsonl}"
-    "$evals/judge.sh" --judge "$judge" --cache "$cache" <"$set_file" >"$results" || exit 2
+    "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" <"$set_file" >"$results" || exit 2
     status=0
     calibration_report "$results" "$settings" "$cache/calibration.json" || status=$?
     # Incomplete (1) and below min_agreement (3) both fail the calibration.
@@ -682,7 +682,7 @@ finish_run() {
             conclude_run "$id" "$n" judged "cannot list the claims to judge: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
             return 0
         fi
-        setsid "$evals/judge.sh" --judge "$judge" --cache "$out/judge-cache" --ledger "$dir/judge-calls.jsonl" \
+        setsid "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$out/judge-cache" --ledger "$dir/judge-calls.jsonl" \
             <"$dir/judge-pairs.jsonl" >"$dir/judge.jsonl" 2>>"$dir/judge.log" &
         judge_of[$!]="$id $n"
     else
@@ -763,7 +763,7 @@ conclude_run() {
 # reads each call's cost as it ends, and a calibration that is incomplete, or that agrees less
 # than judge.json's min_agreement, stops the eval before any run.
 if [ -n "$calibration" ]; then
-    setsid "$evals/judge.sh" --judge "$judge" --cache "$out/judge-cache" --ledger "$out/calibration-calls.jsonl" \
+    setsid "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$out/judge-cache" --ledger "$out/calibration-calls.jsonl" \
         <"$calibration" >"$out/calibration.jsonl" 2>"$out/calibration.log" &
     calibrating=$!
     judge_of[$calibrating]=calibration
