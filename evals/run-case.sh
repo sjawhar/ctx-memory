@@ -267,13 +267,18 @@ replay)
     ;;
 windows)
     # The run starts from windows that hold the case's work: ctx pending, as the runner first
-    # reads it, lists a message of each of the case's threads. A thread it lists none of is past
-    # the marker already, so a run that did nothing would leave no window pending for it.
+    # reads it, lists a message of each of the case's threads. A thread a whole answer lists none
+    # of is past the marker already, so a run that did nothing would leave no window pending for
+    # it. Only a whole answer is read so: one that leaves later windows for the next answer, or
+    # lists a window by one page of it, stops at [ingest] page_messages or its byte limit, short
+    # of a thread whose window is pending all the same.
     pending_answer="$(ctx pending --json --threads 2>/dev/null)" ||
         fail_setup 'ctx pending failed, so the windows the run starts from are unknown'
     unlisted="$(printf '%s' "$pending_answer" | jq -r --argjson keys "$thread_keys" '
-        [.data.threads[]?.thread_key | strings] as $listed
-        | [$keys[] | select(. as $key | $listed | index($key) | not)] | join(", ")')" ||
+        if .data.later_windows == 0 and ([.data.windows[]? | select(type == "object" and .page != null)] | length) == 0 then
+            [.data.threads[]?.thread_key | strings] as $listed
+            | [$keys[] | select(. as $key | $listed | index($key) | not)] | join(", ")
+        else "" end')" ||
         fail_setup 'cannot read the threads ctx pending lists'
     [ -z "$unlisted" ] ||
         fail_setup "ctx pending lists no message of the case's thread(s) $unlisted before the first cycle"

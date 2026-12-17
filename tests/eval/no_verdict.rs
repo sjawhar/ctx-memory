@@ -9,7 +9,7 @@ use std::process::Command;
 use anyhow::{Context as _, Result};
 
 use super::rig::{tree_hash, Rig, CASE, RECORD};
-use super::{printed_line_holds, real_command, refusal_holds, support, text};
+use super::{printed_line_holds, real_command, refusal_holds, run_line_holds, support, text};
 
 /// Checks that run 1 of case [`CASE`] had no verdict twice: the line of the attempt tried once more
 /// and the error after the second, each naming `names` with the exit status 3 and then `figures`.
@@ -286,9 +286,10 @@ fn a_case_whose_data_holds_runner_output_has_no_verdict() -> Result<()> {
 }
 
 /// Under the windows engine the run starts only once `ctx pending` lists a message of each of the
-/// case's threads: a pending answer that lists none of them, as one whose marker is already past
-/// them would, leaves the run with no verdict before the runner starts, where a run that then did
-/// nothing would be read as having nothing left to do.
+/// case's threads, when its answer is whole: a whole answer that lists another thread and none of
+/// the case's, as one whose marker is already past them would, leaves the run with no verdict
+/// before the runner starts, where a run that then did nothing would be read as having nothing
+/// left to do.
 #[test]
 fn a_windows_run_whose_pending_lists_none_of_the_cases_threads_has_no_verdict() -> Result<()> {
     let rig = Rig::new("eval-pending-threads")?;
@@ -302,6 +303,36 @@ fn a_windows_run_whose_pending_lists_none_of_the_cases_threads_has_no_verdict() 
     assert_eq!(output.status.code(), Some(1), "{printed}");
     no_verdict_twice(&printed, &["pending", "echo:C0EXAMPLE01/100"], &[])?;
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
+    Ok(())
+}
+
+/// Only a whole `ctx pending` answer is read for the case's threads. The tree's `[ingest]
+/// page_messages = 2` cuts the first answer to the oldest two messages, before the window that
+/// holds the case's thread, and leaves the later windows for the next answer; the thread is
+/// pending all the same. Such a run reaches the runner and is scored as any other.
+#[test]
+fn a_windows_run_whose_first_pending_answer_is_cut_reaches_the_runner() -> Result<()> {
+    let rig = Rig::new("eval-pending-cut")?;
+    let config = rig.cases.join(CASE).join("tree/ctx.toml");
+    let mut settings = fs::read_to_string(&config)?;
+    settings.push_str("\n[ingest]\npage_messages = 2\n");
+    fs::write(&config, settings)?;
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5", "--engine", "windows"],
+        &[("STUB_WRITE", "1"), ("STUB_WINDOWS_SEQ", "0")],
+    )?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    // 2 of 2 expectations met.
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: pass "),
+        &[],
+        &["2", "2"],
+    )?;
+    assert_ne!(rig.calls(), "", "the runner never started: {printed}");
     Ok(())
 }
 

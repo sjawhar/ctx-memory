@@ -87,8 +87,9 @@ were given at least one), the engine left no work, and every line holds. That wo
 the run's own state, so a run that does nothing fails every case: a case whose `data/` holds the
 runner's state (`agent-sessions/`, `marker.json`, `marker-page.json`) is refused, a replay counts
 only the sessions named for its own run (`CTX_EXECUTION`), and a windows run starts only once
-`ctx pending` lists a message of each of the case's threads; each refusal leaves the run with no
-verdict. `evals/score.jq` is the scorer.
+`ctx pending` lists a message of each of the case's threads, when that first answer is whole (no
+later window waits, and no window is listed by one page of it; a cut answer may stop short of a
+pending thread); each refusal leaves the run with no verdict. `evals/score.jq` is the scorer.
 
 A blank line and a line that starts with `#` are no expectation. A line of fewer than three
 columns or more than four (a claim holds no tab), a line holding a carriage return (a file saved
