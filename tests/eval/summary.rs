@@ -139,13 +139,21 @@ fn the_summary_is_pass_k_with_its_clopper_pearson_interval_last() -> Result<()> 
     let [cost, rate, units, cases] = lines.as_slice() else {
         anyhow::bail!("four summary lines: {printed}");
     };
-    cost_holds(
-        cost,
-        &[
-            "2.500000", "6", "0.416667", "14", "0", "1", "0.000000", "0", "0.000000", "0.000000",
-            "0", "0.750000", "2", "1", "3.250000",
-        ],
-    )?;
+    let costs = [
+        "2.500000", "6", "0.416667", "14", "0", "1", "0.000000", "0", "0.000000", "0.000000", "0",
+        "0.750000", "2", "1", "3.250000",
+    ];
+    cost_holds(cost, &costs)?;
+    // A sign is part of its figure: the same line with its cost negative does not hold.
+    let negative = cost.replacen("$2.500000", "$-2.500000", 1);
+    anyhow::ensure!(
+        negative != *cost,
+        "the cost line holds no $2.500000: {cost}"
+    );
+    anyhow::ensure!(
+        cost_holds(&negative, &costs).is_err(),
+        "a negative cost holds as the positive one: {negative}"
+    );
     line_holds(
         rate,
         "eval: per-run pass rate ",

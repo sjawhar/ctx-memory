@@ -223,9 +223,10 @@ more for longer records: a call's cost grows with the record's length.
 
 ## One run
 
-`evals/run-case.sh` runs as root in the image under test. `evals/Dockerfile` adds git, a provider
-file for an image that names none, and the script itself; the runner, ctx, omp, skills and policy
-stay the image's own. In order, the script:
+`evals/run-case.sh` runs as root in the image under test. `evals/Dockerfile` adds a provider file
+for an image that names none, and the script itself; git, the runner, ctx, omp, skills and policy
+stay the image's own. The image under test must carry git, which ctx needs to serve its tree: the
+Dockerfile installs none, and its build fails on an image without it. In order, the script:
 
 1. commits a copy of `tree/` and serves it with `ctx serve --local-listen` on loopback, over a
    copy of `data/` whose windows each get the delta the fetch would write;

@@ -107,12 +107,34 @@ fn eval_at(program: &Path, root: &Path, path_first: &Path) -> Command {
 }
 
 /// The numbers `text` prints as words of their own, in order: `k=2`, `$0.5` and `95%` each hold
-/// one, and `sha256`, `C1` and a hex digest none.
+/// one, and `sha256`, `C1` and a hex digest none. A `-` or `+` just before a number is its sign
+/// where no letter or digit stands before it, so `$-2.5` and `(-1)` hold `-2.5` and `-1`, while in
+/// `Z-0000` and `2026-12-16` a `-` joins words: they hold `0000`, and `2026`, `12` and `16`.
 fn numbers(text: &str) -> Vec<&str> {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
-        .map(|word| word.trim_matches('.'))
-        .filter(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_digit() || c == '.'))
-        .collect()
+    let in_word = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_';
+    let mut found = Vec::new();
+    let mut from = None;
+    for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        match from {
+            None if in_word(c) => from = Some(at),
+            Some(start) if !in_word(c) => {
+                from = None;
+                let word = text.get(start..at).unwrap_or_default();
+                let lead = start + (word.len() - word.trim_start_matches('.').len());
+                let number = word.trim_matches('.');
+                if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    continue;
+                }
+                let mut before = text.get(..lead).unwrap_or_default().chars().rev();
+                let signed = matches!(before.next(), Some('-' | '+'))
+                    && !before.next().is_some_and(|c| c.is_ascii_alphanumeric());
+                let first = if signed { lead - 1 } else { lead };
+                found.push(text.get(first..lead + number.len()).unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// `text` split around the first place `name` stands as a word of its own, so `k` is found in
