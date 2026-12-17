@@ -1,0 +1,8 @@
+{
+  "source": "the replay probe (probes/replay, sjawhar/ctx-memory dddeb6f): expect.txt and threads.txt",
+  "labeller": "the replay probe's expect.txt, converted line for line",
+  "case": "probe-metric-series",
+  "note": "the newer value supersedes the older one and the newer record is left as it is",
+  "split": "public",
+  "unit": "probe"
+}

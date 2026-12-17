@@ -1,0 +1,9 @@
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 1024,
+  "temperature": 1,
+  "prompt": "evals/judge-prompt.md",
+  "prompt_sha256": "05cd2602c7b1c9f6878754c475bce114dd30285f8ffc08cb5bb0fd457ca1ca30",
+  "price_per_mtok": {"input": 4, "output": 20},
+  "min_agreement": 0.9
+}

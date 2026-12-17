@@ -1,0 +1,1112 @@
+#!/usr/bin/env bash
+# The offline eval (evals/README.md): each case's threads through the ingest of the image under
+# test, k runs a case, each scored by its end state against the case's expect.txt, and pass^k with
+# its interval; or recall@N of `ctx search` on a pinned tree.
+#
+#   scripts/eval run --cases <dir> --out <dir> --max-cost <usd> (--image <ref> | --installed)
+#                    [--select <file>] [--k <n>] [--engine replay|windows] [--model <provider/id>]
+#                    [--jobs <n>] [--port-base <n>] [--env NAME=VALUE]...
+#                    [--judge-calibration <set.jsonl>] [<judge>]
+#   scripts/eval summarize <out dir>...
+#   scripts/eval score --case <dir> --run <run dir> [--judge-calibration <set.jsonl>] [<judge>]
+#   scripts/eval calibrate --set <set.jsonl> [--out <file>] [<judge>]
+#   scripts/eval search --queries <tsv> --tree <dir> [--limit <n>] [--ctx <file>]
+# where <judge>, for a judge other than the pinned evals/judge.json, is
+#   --judge <judge.json> --judge-sha256 <its sha256> --prompt-sha256 <its prompt's sha256>
+#
+# `run` prints `eval: case <id> run <k>: pass|fail <reason>` as each run ends, then the
+# summary: the cost line, with the cost a run and the total --max-cost is held to; the per-run
+# pass rate with its interval; the runs a write of which the fixture refused, where there are any; the judge's two
+# lines when it was calibrated; pass^k over units and, last, C-eval's summary line:
+#   eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass rate <r>
+# A reader finds each line by its prefix (evals/README.md). It writes the cases, each with the
+# unit its labels.json names, and k it was asked for to <out>/plan.json, each run's files under
+# <out>/runs/<case>/<k>/ (evals/run-case.sh lists them, run.json with the case's thread keys among
+# them; judge.jsonl holds the judge's verdicts and judge-calls.jsonl each call's cost), one line a
+# run to <out>/runs.tsv, one line a retried attempt to
+# <out>/retries.tsv, and the printed lines to <out>/summary.txt. A run that could not be set up or
+# judged is tried once more; a run that still cannot, or a stop at --max-cost, leaves the eval
+# incomplete: it prints why, what the eval spent in all once every run and judging has ended, and
+# no summary line, and exits 1. An eval with a session it could not sweep, its sentinel gone,
+# prints its summary with an `eval: unswept:` line and exits 1 too. `summarize` prints the summary of
+# several out directories as one eval, as a run split across machines needs; each must hold every
+# run its plan.json asked for, once, with its directory, and the plans one k, one engine, one
+# image, one model and one
+# judge and no case twice. `score` scores one run's files again. `search` prints the ctx it used,
+# one line a query and last
+#   eval: search: <q> queries, recall@<n> <r> (95% interval <lo>–<hi>), <h> of <e> expected records
+#
+# A line's claim, its fourth column, is read by the judge (evals/judge.sh), the model and prompt
+# that judge.json sets, with the record's whole text. The judge's settings file and its prompt are
+# each pinned by their sha256: the default evals/judge.json by JUDGE_SHA256 and PROMPT_SHA256
+# below, another --judge by --judge-sha256 and --prompt-sha256; either mismatch stops the eval
+# before any call. `run` needs
+# --judge-calibration when a case it runs has one: it first runs the judge on that calibration set
+# and prints a line for each item the judge disagrees with, asserts against the rest, then the two
+# judge lines, as `calibrate` does:
+#   eval: judge calibration <id>: want <label>, got <verdict>
+#   eval: judge <model>: agreement <a> on <n> labelled assertions and denials
+#   eval: judge agreement 95% interval <lo>–<hi>, prompt <sha256, 12 hex>, calibration $<cost>
+# A calibration below judge.json's min_agreement, or with an item the judge gave no verdict, stops
+# the eval before any run, and a calibration set that a judge always or never asserting would pass
+# is refused. A judge that gives no usable answer for a run's claim leaves the run with no verdict,
+# as a run that could not be set up has.
+#
+# --image builds evals/Dockerfile on the image and runs each run in a container of it, on
+# docker's default bridge network with the model gateway's address added, its server on the
+# slot's port inside it (--port-base and up, one a concurrent run): no process outside the
+# container reaches that server, while its outbound traffic is not limited. --installed
+# runs evals/run-case.sh here, with the runner and ctx on PATH, as inside an image of the runner.
+# --max-cost stops every run once the turns' costs in all the runs' job logs and the judge's calls
+# pass it, as scripts/replay-probe stops its container; a turn or a judge call with no cost counts
+# as a stop too, since the cap cannot count it. A container create runs beside the cost watch, so
+# a create the daemon holds does not hold the watch. CTX_MODEL_BASE_URL and ANTHROPIC_API_KEY
+# reach the runner, which needs both, and the judge; --model sets CTX_MODEL, else the image's own
+# is used; --env passes more of the runner's settings, such as the CTX_CYCLE_MAX_WINDOWS a
+# deployment sets.
+set -euo pipefail
+
+repo="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+evals="$repo/evals"
+
+die() { echo "eval: $*" >&2; exit 2; }
+usage() { sed -n '6,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# The judge's calibration and the summary, each in a file of its own (evals/calibration.sh,
+# evals/summary.sh); command dispatch and the run's lifecycle are this file's.
+# shellcheck source-path=SCRIPTDIR source=../evals/calibration.sh
+. "$evals/calibration.sh"
+# shellcheck source-path=SCRIPTDIR source=../evals/summary.sh
+. "$evals/summary.sh"
+
+# The judge the eval uses unless --judge names another: evals/judge.json and the prompt it names,
+# each pinned by its sha256. A change to either is a judge change: pin its new sha256 here, in the
+# same commit, and run the calibration set again.
+JUDGE_SHA256=f9c1d015b80092534042c0f319b43ad9b59ee09522cedbf55fb23672149fe419
+PROMPT_SHA256=05cd2602c7b1c9f6878754c475bce114dd30285f8ffc08cb5bb0fd457ca1ca30
+judge='' judge_pin='' prompt_pin=''
+
+# Settles the judge once the arguments are read: the pinned default, or an alternate --judge with
+# both its pins. Pins without --judge would loosen the default's, so they are refused.
+resolve_judge() {
+    if [ -z "$judge" ]; then
+        [ -z "$judge_pin$prompt_pin" ] ||
+            die '--judge-sha256 and --prompt-sha256 pin an alternate --judge; the default judge is pinned in scripts/eval'
+        judge="$evals/judge.json" judge_pin="$JUDGE_SHA256" prompt_pin="$PROMPT_SHA256"
+    elif [ -z "$judge_pin" ] || [ -z "$prompt_pin" ]; then
+        die "an alternate --judge needs --judge-sha256 and --prompt-sha256, the sha256 of $judge and of the prompt it names"
+    fi
+}
+
+# The sha256 of file $1.
+sha256_of() {
+    local sum
+    sum="$(sha256sum <"$1")" || return 1
+    printf '%s\n' "${sum%% *}"
+}
+
+# Prints the judge's settings (evals/judge.sh --check) once its settings file and its prompt have
+# the sha256 resolve_judge pinned; stops the eval otherwise, before any call.
+pinned_judge() {
+    local sum settings prompt
+    [ -f "$judge" ] || die "cannot read the judge settings $judge"
+    sum="$(sha256_of "$judge")" || die "cannot read the judge settings $judge"
+    [ "$sum" = "$judge_pin" ] ||
+        die "the judge settings $judge have sha256 $sum, not the pinned $judge_pin: a judge change pins its new sha256 (in scripts/eval for evals/judge.json, with --judge-sha256 for another) and runs the calibration set again"
+    settings="$("$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --check)" || exit 2
+    prompt="$(jq -r .prompt <<<"$settings")" || die "cannot read the judge settings $judge"
+    case "$prompt" in /*) ;; *) prompt="$repo/$prompt" ;; esac
+    sum="$(sha256_of "$prompt")" || die "cannot read the judge prompt $prompt"
+    [ "$sum" = "$prompt_pin" ] ||
+        die "the judge prompt $prompt has sha256 $sum, not the pinned $prompt_pin: a judge change pins its new sha256 (in scripts/eval for evals/judge.json, with --prompt-sha256 for another) and runs the calibration set again"
+    printf '%s\n' "$settings"
+}
+
+# The lines of file $1 that are neither empty nor comments.
+content_lines() { grep -v '^[[:space:]]*$' "$1" | grep -v '^#' || :; }
+
+# Turn costs of run directory $1's job log: `<sum> <turns> <turns with no cost>`. A cost that is
+# not a number of dollars at or above 0 is no cost, as scripts/replay-probe reads one.
+run_cost() {
+    if [ -f "$1/run.log" ]; then
+        jq -Rr 'fromjson? | objects | select(.type? == "message_end")
+            | (.cost | numbers | select(. >= 0)) // "unknown"' "$1/run.log" |
+            awk '$1 == "unknown" {u++; n++; next} {s += $1; n++} END {printf "%.6f %d %d\n", s, n, u}'
+    else
+        echo '0.000000 0 0'
+    fi
+}
+
+# Judge costs of a judge.jsonl or calibration.jsonl, $1: `<sum> <calls> <lines with no cost>`, as
+# run_cost answers for turns; a file that does not exist holds none. A line whose cost is null
+# holds a call that carried no cost.
+judge_cost() {
+    if [ -f "$1" ]; then
+        jq -r 'if (.calls | type) == "number" and ((.cost | type) == "number" and .cost >= 0) then "\(.cost) \(.calls)"
+            elif (.calls | type) == "number" and .cost == null then "unknown \(.calls)"
+            else error("a judge line without its cost and calls") end' "$1" |
+            awk '$1 == "unknown" {u++; c += $2; next} {s += $1; c += $2} END {printf "%.6f %d %d\n", s, c, u}'
+    else
+        echo '0.000000 0 0'
+    fi
+}
+
+# Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`; a write the fixture
+# refused is named in the reason, of a run that passed as well as one that failed
+# (evals/score.jq). The judge's verdicts are the run's judge.jsonl, empty where the case asked
+# for none.
+score_run() {
+    local report
+    local -a judged=(--argjson judge '[]')
+    [ ! -f "$2/judge.jsonl" ] || judged=(--slurpfile judge "$2/judge.jsonl")
+    report="$(jq -n -L "$evals" --rawfile expect "$1/expect.txt" --slurpfile end "$2/end.jsonl" \
+        --slurpfile run "$2/run.json" "${judged[@]}" -f "$evals/score.jq")" || return 1
+    # The reason holds the end state's own text, so it is flattened: a line break in it would
+    # split the line the eval prints, and could fake another of its lines.
+    printf '%s' "$report" | jq -r '
+        if (.reasons | length) == 0 then "pass\t\(.met) of \(.total) expectations met"
+        else "\(.outcome)\t\(.reasons[0])\(if (.reasons|length) > 1 then " (and \((.reasons|length) - 1) more)" else "" end); \(.met) of \(.total) expectations met"
+        end
+        | gsub("[\r\n]+"; " ")'
+}
+
+# The pairs the judge answers for case directory $1's run directory $2 (evals/expect.jq,
+# claim_pairs), one JSON object a line.
+judge_pairs() {
+    jq -nc -L "$evals" --rawfile expect "$1/expect.txt" --slurpfile end "$2/end.jsonl" \
+        'include "expect"; claim_pairs(expectations($expect); $end | map(end_entry))[]'
+}
+
+# The first pair of verdicts file $1 the judge gave no verdict, `<path>: <why>`, or nothing.
+unjudged() {
+    jq -rn 'first(inputs | select(.verdict == null) | "\(.path): \(.reason)") // empty' "$1"
+}
+
+cmd="${1:-}"
+[ -n "$cmd" ] || usage
+shift
+
+case "$cmd" in
+score)
+    case_dir='' run_dir='' calibration=''
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || usage
+        case "$1" in
+        --case) case_dir="$2" ;; --run) run_dir="$2" ;; --judge-calibration) calibration="$2" ;;
+        --judge) judge="$2" ;; --judge-sha256) judge_pin="$2" ;; --prompt-sha256) prompt_pin="$2" ;;
+        *) usage ;;
+        esac
+        shift 2
+    done
+    [ -n "$case_dir" ] && [ -n "$run_dir" ] || usage
+    resolve_judge
+    # With --judge-calibration, the judge is calibrated first, then answers the run's claims into
+    # its judge.jsonl, which must not exist yet: a run's verdicts are never written over.
+    if [ -n "$calibration" ]; then
+        [ -f "$case_dir/expect.txt" ] && [ -f "$run_dir/end.jsonl" ] || die "cannot read $case_dir/expect.txt or $run_dir/end.jsonl"
+        [ ! -e "$run_dir/judge.jsonl" ] ||
+            die "$run_dir already holds judge.jsonl: score it without --judge-calibration, or move judge.jsonl away first"
+        settings="$(pinned_judge)" || exit 2
+        check_calibration_set "$calibration" "$settings"
+        cache="$(mktemp -d)"
+        trap 'rm -rf "$cache"' EXIT
+        "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" <"$calibration" >"$cache/calibration.jsonl" || exit 2
+        calibration_report "$cache/calibration.jsonl" "$settings" "$cache/calibration.json" || exit 1
+        judge_pairs "$case_dir" "$run_dir" | "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" >"$run_dir/judge.jsonl" ||
+            die "the judge could not answer $run_dir's claims"
+        unanswered="$(unjudged "$run_dir/judge.jsonl")" || die "cannot read $run_dir/judge.jsonl"
+        [ -z "$unanswered" ] || { echo "eval: no verdict: the judge gave no usable answer for $unanswered" >&2; exit 1; }
+    fi
+    score_run "$case_dir" "$run_dir"
+    exit 0
+    ;;
+summarize)
+    [ "$#" -gt 0 ] || usage
+    summarize "$@"
+    exit 0
+    ;;
+search)
+    queries='' tree='' limit=10 ctx_bin=ctx
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || usage
+        case "$1" in
+        --queries) queries="$2" ;; --tree) tree="$2" ;; --limit) limit="$2" ;; --ctx) ctx_bin="$2" ;;
+        *) usage ;;
+        esac
+        shift 2
+    done
+    [ -f "$queries" ] && [ -d "$tree" ] || usage
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || die "--limit must be a positive number: '$limit'"
+    state="$(mktemp -d)"
+    trap 'rm -rf "$state"' EXIT
+    version="$("$ctx_bin" --version 2>/dev/null)" || die "cannot run $ctx_bin --version"
+    # Every record a query expects is one the tree holds, named as ctx's hits name it: relative to
+    # the tree's root, with no `.` or `..` part, and a markdown record `ctx record show` reads. A
+    # path written otherwise, or a typo, would score as a miss.
+    n=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        IFS=$'\t' read -r -a fields <<<"$line"
+        [ "${#fields[@]}" -ge 2 ] || die "query line $n is not <query>\\t<path>[\\t<path>...]: $line"
+        for path in "${fields[@]:1}"; do
+            if [[ $path == /* || $path == */ || $path == *//* || /$path/ == */./* || /$path/ == */../* ]]; then
+                die "query line $n expects $path, which is not a record path as ctx's hits name one: relative to the tree's root, with no empty, . or .. part"
+            fi
+            CTX_SERVER='' CTX_STATE_DIR="$state" "$ctx_bin" --memory "$tree" record show -- "$path" >/dev/null 2>"$state/why" ||
+                die "query line $n expects $path, which is not a record of $tree: $(head -n 1 "$state/why")"
+        done
+    done < <(content_lines "$queries")
+    printf 'eval: search with %s on %s\n' "$version" "$tree"
+    n=0 hits=0 expected=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        IFS=$'\t' read -r -a fields <<<"$line"
+        [ "${#fields[@]}" -ge 2 ] || die "query line $n is not <query>\\t<path>[\\t<path>...]: $line"
+        query="${fields[0]}"
+        # An empty CTX_SERVER reads the tree named here even where a user config names a server.
+        answer="$(CTX_SERVER='' CTX_STATE_DIR="$state" "$ctx_bin" --memory "$tree" --json search --limit "$limit" -- "$query")" ||
+            die "ctx search failed on query $n: $query"
+        found="$(printf '%s' "$answer" | jq -r '.data.hits[].path' | sort -u)" ||
+            die "cannot read ctx search's hits for query $n: $query"
+        h=0
+        for path in "${fields[@]:1}"; do
+            if printf '%s\n' "$found" | grep -Fxq -- "$path"; then h=$((h + 1)); fi
+        done
+        e=$((${#fields[@]} - 1))
+        hits=$((hits + h)) expected=$((expected + e))
+        printf 'eval: search query %d: %d of %d expected records in the top %d: %s\n' "$n" "$h" "$e" "$limit" "$query"
+    done < <(content_lines "$queries")
+    [ "$n" -gt 0 ] || die "$queries holds no query"
+    read -r lo hi < <(awk -v x="$hits" -v n="$expected" -f "$evals/stats.awk" </dev/null)
+    awk -v q="$n" -v l="$limit" -v h="$hits" -v e="$expected" -v lo="$lo" -v hi="$hi" \
+        'BEGIN {printf "eval: search: %d queries, recall@%d %.3f (95%% interval %s\342\200\223%s), %d of %d expected records\n", q, l, h / e, lo, hi, h, e}'
+    exit 0
+    ;;
+calibrate)
+    set_file='' results=''
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || usage
+        case "$1" in
+        --set) set_file="$2" ;; --out) results="$2" ;;
+        --judge) judge="$2" ;; --judge-sha256) judge_pin="$2" ;; --prompt-sha256) prompt_pin="$2" ;;
+        *) usage ;;
+        esac
+        shift 2
+    done
+    [ -n "$set_file" ] || usage
+    resolve_judge
+    settings="$(pinned_judge)" || exit 2
+    check_calibration_set "$set_file" "$settings"
+    cache="$(mktemp -d)"
+    trap 'rm -rf "$cache"' EXIT
+    results="${results:-$cache/calibration.jsonl}"
+    "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$cache" <"$set_file" >"$results" || exit 2
+    status=0
+    calibration_report "$results" "$settings" "$cache/calibration.json" || status=$?
+    # Incomplete (1) and below min_agreement (3) both fail the calibration.
+    [ "$status" -ne 3 ] || status=1
+    exit "$status"
+    ;;
+run) ;;
+*) usage ;;
+esac
+
+cases_dir='' out='' max_cost='' image='' installed='' select_file='' k=3 engine=replay model='' jobs=4 port_base=18181
+calibration=''
+envs=()
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --installed ]; then installed=1; shift; continue; fi
+    [ "$#" -ge 2 ] || usage
+    case "$1" in
+    --cases) cases_dir="$2" ;;
+    --out) out="$2" ;;
+    --max-cost) max_cost="$2" ;;
+    --image) image="$2" ;;
+    --select) select_file="$2" ;;
+    --k) k="$2" ;;
+    --engine) engine="$2" ;;
+    --model) model="$2" ;;
+    --jobs) jobs="$2" ;;
+    --port-base) port_base="$2" ;;
+    --judge) judge="$2" ;;
+    --judge-sha256) judge_pin="$2" ;;
+    --prompt-sha256) prompt_pin="$2" ;;
+    --judge-calibration) calibration="$2" ;;
+    --env)
+        [[ $2 =~ ^[A-Z][A-Z0-9_]*=.*$ ]] || die "--env takes NAME=VALUE: '$2'"
+        envs+=("$2")
+        ;;
+    *) usage ;;
+    esac
+    shift 2
+done
+[ -n "$cases_dir" ] && [ -n "$out" ] || usage
+resolve_judge
+if { [ -n "$image" ] && [ -n "$installed" ]; } || { [ -z "$image" ] && [ -z "$installed" ]; }; then
+    die 'give one of --image <ref> and --installed'
+fi
+if ! [[ $max_cost =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || ! awk -v c="$max_cost" 'BEGIN {exit !(c + 0 > 0)}'; then
+    die "--max-cost must be a positive number of dollars: '$max_cost'"
+fi
+[[ $k =~ ^[1-9][0-9]*$ ]] || die "--k must be a positive number: '$k'"
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive number: '$jobs'"
+[[ $port_base =~ ^[1-9][0-9]*$ ]] && [ "$((port_base + jobs))" -le 65535 ] || die "--port-base must leave --jobs ports below 65536: '$port_base'"
+case "$engine" in replay | windows) ;; *) die "--engine must be replay or windows: '$engine'" ;; esac
+[ -n "${CTX_MODEL_BASE_URL:-}" ] || die 'CTX_MODEL_BASE_URL is required: the runner sends its model calls there'
+[ -n "${ANTHROPIC_API_KEY:-}" ] || die 'ANTHROPIC_API_KEY is required: the key the runner gives its model calls'
+# An --image run's container runs on docker's default bridge, not the host's network: no process
+# on the host or in another container can reach the server inside it, which listens on the
+# container's own loopback, and no host port bears on it. The bridge does not limit the
+# container's outbound traffic. The one address the run needs outside is the model gateway's. Its
+# name is resolved here, as the host resolves it (a tailnet name among them, which the bridge's
+# DNS cannot resolve), and each container is given it with --add-host; an IP literal needs none.
+# A loopback address is the host's own, which a container on the bridge cannot reach, so it is
+# refused.
+gateway_hosts=()
+if [ -n "$image" ]; then
+    gateway="${CTX_MODEL_BASE_URL#*://}"
+    gateway="${gateway%%/*}"
+    gateway="${gateway##*@}"
+    case "$gateway" in
+    \[*) gateway="${gateway%%]*}]" ;;
+    *) gateway="${gateway%:*}" ;;
+    esac
+    address="$gateway"
+    if ! [[ $gateway =~ ^[0-9.]+$ || $gateway == \[*\] ]]; then
+        address="$(getent ahostsv4 "$gateway" | awk 'NR == 1 {print $1}')" || address=''
+        [ -n "$address" ] || die "cannot resolve $gateway, CTX_MODEL_BASE_URL's host, for the --image runs' containers"
+        gateway_hosts=(--add-host "$gateway:$address")
+    fi
+    case "$address" in
+    127.* | 0.0.0.0 | '[::1]' | '[::]')
+        die "CTX_MODEL_BASE_URL's host $gateway is $address, the host's own, which an --image run's container cannot reach from docker's bridge"
+        ;;
+    esac
+fi
+[ -d "$cases_dir" ] || die "cannot read --cases $cases_dir"
+cases_dir="$(CDPATH='' cd -- "$cases_dir" && pwd)"
+
+# The cases: each directory under --cases, or the ones --select lists, one id a line. A case is
+# whole: tree/, data/windows/, threads.txt with a thread, an expect.txt the scorer reads
+# (evals/expect.jq), and labels.json, whose unit, when it names one, is the case's.
+ids=()
+if [ -n "$select_file" ]; then
+    [ -f "$select_file" ] || die "cannot read --select $select_file"
+    while IFS= read -r id; do ids+=("$id"); done < <(content_lines "$select_file")
+else
+    for dir in "$cases_dir"/*/; do
+        [ -d "$dir" ] || continue
+        dir="${dir%/}"
+        ids+=("${dir##*/}")
+    done
+fi
+[ "${#ids[@]}" -gt 0 ] || die "no case to run in $cases_dir"
+declare -A seen_id=() unit_of=() judged_case=()
+judged_cases=()
+for id in "${ids[@]}"; do
+    [[ $id =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "case id '$id' is not lowercase letters, digits and '-', at most 63"
+    [ -z "${seen_id[$id]:-}" ] || die "case $id is listed twice"
+    seen_id[$id]=1
+    dir="$cases_dir/$id"
+    [ -d "$dir/tree" ] && [ -d "$dir/data/windows" ] && [ -f "$dir/labels.json" ] || die "case $id lacks tree/, data/windows/ or labels.json"
+    [ -n "$(content_lines "$dir/threads.txt" 2>/dev/null)" ] || die "case $id has no thread in threads.txt"
+    [ -f "$dir/expect.txt" ] || die "case $id has no expect.txt"
+    expect_read="$(jq -rn -L "$evals" --rawfile expect "$dir/expect.txt" '
+        include "expect";
+        try (expectations($expect) | if any(.[]; .claim != null) then "claims" else "" end) catch "problem: \(.)"')" ||
+        die "cannot read case $id's expect.txt with evals/expect.jq"
+    case "$expect_read" in
+    'problem: '*) die "case $id: ${expect_read#problem: }" ;;
+    claims) judged_cases+=("$id") judged_case[$id]=1 ;;
+    esac
+    labels="$(jq -r '
+        if type != "object" or ([.source, .labeller] | all(type == "string" and test("[^[:space:]]")) | not) then "labels"
+        elif has("unit") and (.unit | type != "string" or (test("^[^\t\r\n]*[^[:space:]][^\t\r\n]*$") | not)) then "unit"
+        else "unit:\(.unit // "")" end' "$dir/labels.json" 2>/dev/null)" || labels=labels
+    case "$labels" in
+    labels) die "case $id: labels.json is not an object naming its source and its labeller, each a non-empty string" ;;
+    unit) die "case $id: labels.json's unit is not a non-empty string on one line" ;;
+    esac
+    [ "$labels" = unit: ] || unit_of[$id]="${labels#unit:}"
+done
+# A case with a claim is scored by the judge, whose agreement with the calibration set's labels is
+# how far its verdicts can be trusted: such a case runs only with that calibration. The plan names
+# the judge whenever the eval calibrates one.
+judge_settings=null
+if [ "${#judged_cases[@]}" -gt 0 ] && [ -z "$calibration" ]; then
+    die "case ${judged_cases[0]} has a claim, so run needs --judge-calibration <file>, the set the judge's agreement with labels is read on"
+fi
+if [ -n "$calibration" ]; then
+    judge_settings="$(pinned_judge)" || exit 2
+    check_calibration_set "$calibration" "$judge_settings"
+fi
+if ! command -v ss >/dev/null || ! ss -H -ltn >/dev/null 2>&1; then
+    die 'ss cannot list the listening ports, so a run could take a port another program holds'
+fi
+# Each local run's, judging's and calibration's session holds a sentinel, GNU tail --pid=<the
+# eval> (start_session), so the eval never reads or ends a session whose number another session
+# may hold; a tail with no --pid, such as BusyBox's, makes none. GNU tail returns at once on a
+# process that has ended. The refusal names the first line tail printed: BusyBox's adds its usage.
+sleep 0 &
+ended=$!
+wait "$ended" 2>/dev/null || :
+if ! tail_said="$(timeout 10 tail --pid="$ended" -f /dev/null 2>&1)"; then
+    tail_said="${tail_said%%$'\n'*}"
+    die "tail --pid=<pid> -f /dev/null does not work here (${tail_said:-it did not return}), and each local session's sentinel is GNU tail --pid"
+fi
+
+mkdir -p -- "$out"
+out="$(CDPATH='' cd -- "$out" && pwd)"
+mkdir -- "$out/.eval-lock" 2>/dev/null || die "--out is already in use: $out"
+trap 'rmdir -- "$out/.eval-lock"' EXIT
+out_contents="$(find "$out" -mindepth 1 -maxdepth 1 ! -name .eval-lock -printf x -quit)" ||
+    die "cannot read --out $out"
+if [ -n "$out_contents" ]; then
+    die "--out must be empty or not exist: $out"
+fi
+mkdir -- "$out/runs"
+: >"$out/runs.tsv"
+: >"$out/retries.tsv"
+: >"$out/summary.txt"
+# The cases of the plan, each with the unit its labels.json names: `summarize` joins them into units
+# (evals/units.jq), by those units and by the thread keys each run records in its run.json. An id
+# holds no tab and a unit holds none either, so one line each says both.
+cases_json="$(for id in "${ids[@]}"; do
+    printf '%s\t%s\n' "$id" "${unit_of[$id]:-}"
+done | jq -Rsc 'split("\n") | map(select(length > 0) | split("\t")
+    | {id: .[0], unit: (if .[1] == "" then null else .[1] end)})')" || die 'cannot read the cases'"'"' units'
+printf '%s\n' "${ids[@]}" | jq -Rn --argjson k "$k" --arg engine "$engine" --arg image "${image:-installed}" \
+    --arg model "$model" --argjson cases "$cases_json" --argjson judge "$judge_settings" \
+    '{ids: [inputs], k: $k, engine: $engine, image: $image, model: $model, cases: $cases, judge: $judge}' >"$out/plan.json"
+# Each line the eval prints goes to summary.txt too: say on standard output, warn on standard error.
+say() { printf '%s\n' "$*" | tee -a "$out/summary.txt"; }
+warn() { printf '%s\n' "$*" | tee -a "$out/summary.txt" >&2; }
+
+suffix="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+image_built=''
+# run_of: each run's process; create_of: each container create still going, `<case> <run> <slot>`;
+# judge_of: each judging's, or the calibration's, process. A local run, a create and a judging each
+# run as a session of their own (setsid), so a stop ends it and everything it started.
+# sentinel_of: the file that names the sentinel of each local run's, judging's or calibration's
+# session (start_session). sweep_of: each sweep of a finished session still going (sweep_session),
+# `run|judging <leader> <status> <case> <run>`, which is concluded once its sweep ends.
+declare -A run_of=() slot_of=() tries=() slot_busy=() judge_of=() create_of=() sentinel_of=() sweep_of=()
+# Whether process $1 still runs: a run that has ended but that this shell has not waited for is a
+# zombie, which kill -0 still finds.
+running() { [ -e "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; }
+# Whether a listener holds port $1 where a run's server binds it, 127.0.0.1: one on that address
+# or on an any-address answers 0; one on another address, such as [::1], leaves it free (1). A
+# listing ss cannot give answers 2: the port's state is unknown.
+port_taken() {
+    local listeners
+    listeners="$(ss -H -ltn "sport = :$1" 2>/dev/null)" || return 2
+    printf '%s\n' "$listeners" | awk '{print $4}' |
+        grep -Eq '^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]):[0-9]+$'
+}
+# Starts "$@" in the background as the leader of a session of its own, its process id in $!, with
+# a sentinel: a process of that session, in a process group of its own and no child of the leader,
+# that ignores HUP, INT and TERM. The kernel gives a session's number, its leader's process id, to
+# no new process while a process of the session lives, so the sentinel keeps that number the
+# session's until the eval's last reading of it, after which end_session ends it. The sentinel is
+# `tail --pid=<the eval>`, so it also ends within a second of the eval, however the eval ends: a
+# KILLed eval leaves none. A sweep still reading the session then stops (kill_members). The
+# sentinel names file $1, which it writes its process id to, in its command line. "$@" starts only
+# once the sentinel runs and still runs a moment later; else the leader exits 3, a run that could
+# not be set up, and nothing runs in the session. Just before "$@" starts, the leader makes the
+# mark $1.started, so a session with no mark is one where nothing ran (kill_members). The leader
+# reads the caller's standard input: a command put in the background with none of its own would
+# read /dev/null.
+start_session() {
+    local file="$1"
+    shift
+    # shellcheck disable=SC2016 # the inner shell expands its own arguments
+    setsid bash -c '
+        (trap "" HUP INT TERM; set -m
+            exec -a "ctx-eval-sentinel $1" tail --pid="$2" -f /dev/null </dev/null >/dev/null 2>&1 &
+            printf "%s\n" "$!" >"$1")
+        sentinel_runs() {
+            local argv0
+            { IFS= read -r -d "" argv0 <"/proc/$(cat -- "$1")/cmdline"; } 2>/dev/null &&
+                [ "$argv0" = "ctx-eval-sentinel $1" ]
+        }
+        waited=0
+        until sentinel_runs "$1"; do
+            if [ "$waited" -ge 300 ]; then
+                echo "eval-session: the sentinel of the session, tail --pid, did not start, so nothing runs in it" >&2
+                exit 3
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        sleep 0.2
+        if ! sentinel_runs "$1"; then
+            echo "eval-session: the sentinel of the session, tail --pid, ended at once, so nothing runs in it" >&2
+            exit 3
+        fi
+        if ! : >"$1.started"; then
+            echo "eval-session: cannot mark the session started, so nothing runs in it" >&2
+            exit 3
+        fi
+        shift 2
+        exec "$@"' bash "$file" "$$" "$@" <&0 &
+    sentinel_of[$!]="$file"
+}
+# The process id of session $1's sentinel while it runs, or nothing: the process its file names,
+# while that process's command line is still the sentinel's, since the kernel gives an ended
+# process's id to another (a zombie's command line is empty).
+sentinel() {
+    local file="${sentinel_of[$1]:-}" pid argv0
+    [ -n "$file" ] || return 0
+    pid="$(cat -- "$file" 2>/dev/null)" || return 0
+    { IFS= read -r -d '' argv0 <"/proc/$pid/cmdline"; } 2>/dev/null || return 0
+    [ "$argv0" != "ctx-eval-sentinel $file" ] || printf '%s\n' "$pid"
+}
+# Ends session $1's sentinel, after the eval's last reading of the session.
+end_session() {
+    local pid
+    pid="$(sentinel "$1")"
+    [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || :
+    [ -z "${sentinel_of[$1]:-}" ] || rm -f -- "${sentinel_of[$1]}" "${sentinel_of[$1]}.started"
+}
+# Session $1's sentinel is gone. Where its leader started its command (the mark start_session
+# makes), this warns that the session, $2's, cannot be read, and records it in <out>/unswept.tsv,
+# `<whose>\t<session>`, which the summary shows and which makes the eval exit 1 (summarize). A
+# session with no mark is one where nothing ran, so nothing of it is left to end.
+sentinel_gone() {
+    [ -e "${sentinel_of[$1]}.started" ] || return 0
+    warn "eval: WARNING: $2: its session $1 cannot be read, its sentinel gone, so the eval ended nothing it left, which may survive and spend what no cost counts"
+    printf '%s\t%s\n' "$2" "$1" >>"$out/unswept.tsv"
+}
+# The processes of local run $1's session, but for its sentinel and its zombies, which have ended.
+# Each local run starts as a session of its own (start_session in start_run), and the runner's
+# children stay in it: `ctx lease run` puts its child in a process group of its own
+# (src/lease/run.rs), which a kill of the run's group would miss, but not in another session. A
+# child that outlives its parent keeps the session, so it is found too. Each process's session is
+# read from its /proc/<pid>/stat, read whole, its process id taken from the file's name: the
+# session is the fourth field after the command name's closing parenthesis, the last one in the
+# file, since a name may hold spaces, parentheses and line breaks, and a line break could otherwise
+# make a name read as another process's line. The files are read as bytes (LC_ALL=C), since a name
+# may be any bytes, which a reading as text could fail to match. ps -e reads more of each process,
+# and took 8 to 53 s on a crowded host where this took 4 to 9.
+session_pids() {
+    local sentinel
+    sentinel="$(sentinel "$1")"
+    printf '%s\n' /proc/[0-9]*/stat | { LC_ALL=C xargs grep -H '' 2>/dev/null || :; } |
+        LC_ALL=C awk -v sid="$1" -v sentinel="$sentinel" '
+            {i = index($0, ":"); last[substr($0, 1, i - 1)] = substr($0, i + 1)}
+            END {
+                for (file in last) {
+                    rest = last[file]
+                    if (!sub(/^.*\) /, "", rest)) continue
+                    split(rest, f, " ")
+                    split(file, p, "/")
+                    if (f[1] != "Z" && f[4] == sid && p[3] != sentinel) print p[3]
+                }
+            }'
+}
+# KILLs every process of session $1, $2's, but its sentinel, and reads the session again until a
+# reading finds none: a process forked while the session was being read is in the next reading,
+# not that one. A reading counts only while the sentinel runs from before it to after it, since
+# with the sentinel gone the number read may be another session's. Once it is gone the session is
+# neither read nor ended further, since a KILL could then end another session's processes, and
+# the eval warns where anything ran in it (sentinel_gone). After 20 readings that each found a
+# process, it warns which are left.
+kill_members() {
+    local guarded='' members left rounds=0
+    [ -z "${sentinel_of[$1]:-}" ] || guarded=1
+    while :; do
+        if [ -n "$guarded" ] && [ -z "$(sentinel "$1")" ]; then
+            sentinel_gone "$1" "$2"
+            return 0
+        fi
+        members="$(session_pids "$1")"
+        if [ -n "$guarded" ] && [ -z "$(sentinel "$1")" ]; then
+            sentinel_gone "$1" "$2"
+            return 0
+        fi
+        [ -n "$members" ] || return 0
+        if [ "$rounds" -ge 20 ]; then
+            warn "eval: $2: its session $1 still holds $(printf '%s\n' "$members" | paste -sd' ' -) after 20 readings"
+            return 0
+        fi
+        for left in $members; do kill -KILL "$left" 2>/dev/null || :; done
+        rounds=$((rounds + 1))
+    done
+}
+# Ends what finished session $1 left behind, a lease's child among them, in the background, so the
+# cost watch goes on while every process's session is read; its sentinel goes last, so the number
+# read is the session's throughout. The sweep ignores HUP, INT and TERM: a signal to the eval's
+# process group ends the eval, whose cleanup waits for the sweep, and must not end the sweep. $2 is
+# the run or judging the eval concludes once the sweep ends (sweep_of), `run|judging <leader>
+# <status> <case> <run>`.
+sweep_session() {
+    local leader="$1" kind id n
+    read -r kind _ _ id n <<<"$2"
+    {
+        trap '' HUP INT TERM
+        if [ "$kind" = judging ]; then
+            kill_members "$leader" "the judging of case $id run $n"
+        else
+            kill_members "$leader" "case $id run $n"
+        fi
+        end_session "$leader"
+    } &
+    sweep_of[$!]="$2"
+}
+# Stops each run, create and judging still going and waits for it. Every run is told to stop at
+# once, so none spends while another is being stopped: each container's removal starts in the
+# background, and each local run's session and each judging's gets TERM, then KILL after 10 s. A
+# create still going is waited for, up to 30 s, since the daemon makes the container even when its
+# client stops waiting, and the container is removed once the create ends; a create that does not
+# end is ended and its container named, as is each container whose removal fails. An exit, a
+# signal and a stop at --max-cost all come here.
+cleanup_runs() {
+    local pid id n waited left name pending leader
+    local -A removing=()
+    for pid in "${!run_of[@]}"; do
+        if [ -n "$image" ]; then
+            read -r id n <<<"${run_of[$pid]}"
+            name="ctx-eval-$suffix-$id-$n"
+            timeout -k 1 30 docker rm -f "$name" >/dev/null 2>&1 &
+            removing[$!]="$name"
+        else
+            for left in $(session_pids "$pid"); do kill -TERM "$left" 2>/dev/null || :; done
+        fi
+    done
+    for pid in "${!judge_of[@]}"; do
+        for left in $(session_pids "$pid"); do kill -TERM "$left" 2>/dev/null || :; done
+    done
+    waited=0
+    while [ "$waited" -lt 30 ]; do
+        pending=''
+        for pid in "${!create_of[@]}"; do ! running "$pid" || pending=1; done
+        [ -n "$pending" ] || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    for pid in "${!create_of[@]}"; do
+        read -r id n _ <<<"${create_of[$pid]}"
+        name="ctx-eval-$suffix-$id-$n"
+        if running "$pid"; then
+            for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+            warn "eval: container $name may remain; remove it with docker rm -f $name"
+        else
+            timeout -k 1 30 docker rm -f "$name" >/dev/null 2>&1 &
+            removing[$!]="$name"
+        fi
+        wait "$pid" 2>/dev/null || :
+        unset "create_of[$pid]"
+    done
+    for pid in "${!removing[@]}"; do
+        wait "$pid" || warn "eval: container ${removing[$pid]} may remain; remove it with docker rm -f ${removing[$pid]}"
+    done
+    for pid in "${!run_of[@]}"; do
+        waited=0
+        while { running "$pid" || { [ -z "$image" ] && [ -n "$(session_pids "$pid")" ]; }; } && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        kill -KILL "$pid" 2>/dev/null || :
+        if [ -z "$image" ]; then
+            read -r id n <<<"${run_of[$pid]}"
+            kill_members "$pid" "case $id run $n"
+            end_session "$pid"
+        fi
+        wait "$pid" 2>/dev/null || :
+        unset "run_of[$pid]" "sentinel_of[$pid]"
+    done
+    for pid in "${!judge_of[@]}"; do
+        waited=0
+        while { running "$pid" || [ -n "$(session_pids "$pid")" ]; } && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if [ "${judge_of[$pid]}" = calibration ]; then
+            kill_members "$pid" 'the calibration'
+        else
+            read -r id n <<<"${judge_of[$pid]}"
+            kill_members "$pid" "the judging of case $id run $n"
+        fi
+        end_session "$pid"
+        wait "$pid" 2>/dev/null || :
+        unset "judge_of[$pid]" "sentinel_of[$pid]"
+    done
+    # The sweeps of sessions that finished, so nothing they left behind outlives the eval; what
+    # they were to conclude is not, since the eval stops.
+    for pid in "${!sweep_of[@]}"; do
+        wait "$pid" 2>/dev/null || :
+        read -r _ leader _ <<<"${sweep_of[$pid]}"
+        unset "sweep_of[$pid]" "sentinel_of[$leader]"
+    done
+}
+cleanup() {
+    trap '' HUP INT TERM
+    cleanup_runs
+    if [ -n "$image_built" ] && ! timeout -k 1 30 docker image rm -f "$image_built" >/dev/null 2>&1; then
+        warn "eval: image $image_built may remain; remove it with docker image rm $image_built"
+    fi
+    rmdir -- "$out/.eval-lock"
+}
+trap cleanup EXIT
+trap 'warn "eval: stopped by a signal"; exit 1' HUP INT TERM
+
+say "eval: engine $engine, k=$k, ${#ids[@]} cases, model ${model:-named by the image}, max cost \$$max_cost"
+if [ -n "$image" ]; then
+    command -v docker >/dev/null || die '--image needs docker'
+    image_built="ctx-eval:$suffix"
+    docker build -q --build-arg "BASE=$image" -t "$image_built" "$evals" >/dev/null || die "cannot build evals/Dockerfile on $image"
+    digests="$(docker image inspect --format '{{join .RepoDigests " "}}' "$image" 2>/dev/null || :)"
+    say "eval: image $image (${digests:-no registry digest})"
+else
+    say "eval: installed runner $(command -v run-cycle.sh || echo '(none on PATH)'), $(ctx --version 2>/dev/null || echo 'no ctx')"
+fi
+
+# A bind mount of host path $1 at $2, with option $3 (readonly) when given, as docker's --mount
+# reads one: comma-separated fields read as CSV, the source a quoted field, so a path holding a
+# `:` or a `,` is read whole, where -v splits its value at each `:`.
+bind_mount() {
+    printf 'type=bind,"source=%s",target=%s%s' "${1//\"/\"\"}" "$2" "${3:+,$3}"
+}
+
+# One run: case $1, run number $2, port $3, into run directory $4, in slot $5. A local run's
+# process exits as run-case.sh does. A container is created in the background, so the cost watch
+# goes on while the daemon creates it, and attached once the create ends (finish_create), as
+# scripts/replay-probe creates its container: a stop that comes while the daemon creates it finds
+# the container by name once the create ends.
+start_run() {
+    local id="$1" n="$2" port="$3" dir="$4" slot="$5" name="eval-$1-$2"
+    local -a settings=("${envs[@]}") env_args=(-e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY)
+    local item
+    [ -z "$model" ] || settings+=("CTX_MODEL=$model")
+    if [ -n "$image" ]; then
+        # Each setting reaches the container by name, from docker's own environment, so no value
+        # is on a command line another user of the machine can read.
+        for item in "${settings[@]}"; do env_args+=(-e "${item%%=*}"); done
+        env "${settings[@]}" setsid docker create --rm --init --name "ctx-eval-$suffix-$id-$n" --user 0 \
+            "${gateway_hosts[@]}" "${env_args[@]}" --mount "$(bind_mount "$cases_dir/$id" /case readonly)" \
+            --mount "$(bind_mount "$dir" /out)" "$image_built" \
+            ctx-eval-run-case --case /case --out /out --engine "$engine" --run "$name" --port "$port" \
+            >"$dir/harness.log" 2>&1 &
+        create_of[$!]="$id $n $slot"
+    else
+        start_session "$dir/.sentinel" env "${settings[@]}" "$evals/run-case.sh" --case "$cases_dir/$id" --out "$dir" \
+            --engine "$engine" --run "$name" --port "$port" >"$dir/harness.log" 2>&1
+        run_of[$!]="$id $n"
+        slot_of[$!]="$slot"
+    fi
+}
+
+# A container create ended: case, run and slot `${create_of[$1]}`, exit status $2. The container
+# is attached in the background, as the run's process; a create that failed leaves a run with no
+# verdict, which is tried once more.
+finish_create() {
+    local pid="$1" status="$2" id n slot dir
+    read -r id n slot <<<"${create_of[$pid]}"
+    unset "create_of[$pid]"
+    dir="$out/runs/$id/$n"
+    if [ "$status" -ne 0 ]; then
+        slot_busy[$slot]=''
+        conclude_run "$id" "$n" 'set up' "docker create exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
+        return 0
+    fi
+    docker start -a "ctx-eval-$suffix-$id-$n" >>"$dir/harness.log" 2>&1 &
+    run_of[$!]="$id $n"
+    slot_of[$!]="$slot"
+}
+
+# The queue: every run of every case, in order.
+queue=()
+for id in "${ids[@]}"; do
+    for ((n = 1; n <= k; n++)); do queue+=("$id $n"); done
+done
+next=0 errors=0 stop_reason='' finished=0 blocked=0
+
+# What the eval has spent so far, `<sum> <turns with no cost> <judge calls with no cost>`: the turn
+# costs in every run's job log, the tries that could not be set up or judged among them, and every
+# judge call's, the calibration's among them, as judge.sh publishes each one as it ends.
+observed_cost() {
+    local file
+    local -a logs=() ledgers=()
+    for file in "$out"/runs/*/*/run.log; do [ ! -f "$file" ] || logs+=("$file"); done
+    for file in "$out"/runs/*/*/judge-calls.jsonl "$out/calibration-calls.jsonl"; do
+        [ ! -f "$file" ] || ledgers+=("$file")
+    done
+    {
+        if [ "${#logs[@]}" -gt 0 ]; then
+            jq -Rr 'fromjson? | objects | select(.type? == "message_end")
+                | "turn \((.cost | numbers | select(. >= 0)) // "unknown")"' "${logs[@]}" || return 1
+        fi
+        if [ "${#ledgers[@]}" -gt 0 ]; then
+            jq -r '"judge \((.cost | numbers | select(. >= 0)) // "unknown")"' "${ledgers[@]}" || return 1
+        fi
+    } | awk '$2 == "unknown" {if ($1 == "turn") u++; else j++; next} {s += $2} END {printf "%.17g %d %d\n", s, u, j}'
+}
+
+# Stops every run, create and judging: $1 says why, as the stop was decided, and $2, when given,
+# is the reason the incomplete line gives, with no figure: that line gives what the eval spent
+# once everything has stopped.
+stop_all() {
+    stop_reason="${2:-$1}"
+    warn "eval: stopping: $1"
+    cleanup_runs
+}
+
+# Stops every run and judging once what the eval spent passes --max-cost, or a turn or a judge
+# call has no cost the cap can count. The comparison reads the sum at full precision; the line it
+# prints shows it to six decimals, as the cost line does.
+check_cost() {
+    local costs spent unknown judge_unknown shown
+    if ! costs="$(observed_cost)"; then
+        stop_all 'cannot read the observed model cost'
+        return 0
+    fi
+    read -r spent unknown judge_unknown <<<"$costs"
+    shown="$(awk -v s="$spent" 'BEGIN {printf "%.6f", s}')"
+    if [ "$unknown" -gt 0 ]; then
+        stop_all "a turn has no numeric cost, so --max-cost cannot count it (observed \$$shown)" \
+            'a turn has no numeric cost, so --max-cost cannot count it'
+    elif [ "$judge_unknown" -gt 0 ]; then
+        stop_all "a judge call has no numeric cost, so --max-cost cannot count it (observed \$$shown)" \
+            'a judge call has no numeric cost, so --max-cost cannot count it'
+    elif awk -v s="$spent" -v m="$max_cost" 'BEGIN {exit !(s + 0 > m + 0)}'; then
+        stop_all "observed model cost \$$shown passed --max-cost \$$max_cost" "the model cost passed --max-cost \$$max_cost"
+    fi
+}
+
+# A run's process ended: case and run `${run_of[$1]}`, exit status $2. What a finished local run
+# left behind in its session, a lease's child among them, is ended first, in the background
+# (sweep_session), and the run concluded once that ends (run_swept), so its cost is read once
+# nothing of it can spend; a container's run is concluded now.
+finish_run() {
+    local pid="$1" status="$2" id n
+    read -r id n <<<"${run_of[$pid]}"
+    slot_busy[${slot_of[$pid]}]=''
+    unset "run_of[$pid]" "slot_of[$pid]"
+    if [ -n "$image" ]; then
+        run_swept "$id" "$n" "$status"
+    else
+        sweep_session "$pid" "run $pid $status $id $n"
+    fi
+}
+
+# Case $1's run $2 ended with exit status $3, and nothing it left behind runs. A run whose case
+# has a claim goes to the judge, in the background, so the cost watch goes on while it judges; any
+# other run is concluded now.
+run_swept() {
+    local id="$1" n="$2" status="$3" dir="$out/runs/$1/$2"
+    [ -z "$stop_reason" ] || return 0
+    if [ "$status" -ne 0 ] || [ ! -f "$dir/run.json" ] || [ ! -f "$dir/end.jsonl" ]; then
+        conclude_run "$id" "$n" 'set up' "exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
+    elif [ -n "${judged_case[$id]:-}" ]; then
+        if ! judge_pairs "$cases_dir/$id" "$dir" >"$dir/judge-pairs.jsonl" 2>"$dir/judge.log"; then
+            conclude_run "$id" "$n" judged "cannot list the claims to judge: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
+            return 0
+        fi
+        start_session "$dir/.judge-sentinel" "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" \
+            --cache "$out/judge-cache" --ledger "$dir/judge-calls.jsonl" \
+            <"$dir/judge-pairs.jsonl" >"$dir/judge.jsonl" 2>>"$dir/judge.log"
+        judge_of[$!]="$id $n"
+    else
+        conclude_run "$id" "$n" '' ''
+    fi
+}
+
+# A judging's process ended: case and run `${judge_of[$1]}`, exit status $2. What it left behind
+# in its session is ended first, in the background, and the run concluded once that ends
+# (judging_swept), so the judge's cost is read once none of its calls can still run.
+finish_judging() {
+    local pid="$1" status="$2" id n
+    read -r id n <<<"${judge_of[$pid]}"
+    unset "judge_of[$pid]"
+    sweep_session "$pid" "judging $pid $status $id $n"
+}
+
+# Case $1's run $2's judging ended with exit status $3, and nothing it left behind runs.
+judging_swept() {
+    local id="$1" n="$2" status="$3" dir="$out/runs/$1/$2" unanswered
+    [ -z "$stop_reason" ] || return 0
+    if [ "$status" -ne 0 ]; then
+        conclude_run "$id" "$n" judged "the judge could not run: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
+    elif ! unanswered="$(unjudged "$dir/judge.jsonl")"; then
+        conclude_run "$id" "$n" judged 'cannot read the judge'"'"'s verdicts'
+    elif [ -n "$unanswered" ]; then
+        conclude_run "$id" "$n" judged "the judge gave no usable answer for $unanswered"
+    else
+        conclude_run "$id" "$n" '' ''
+    fi
+}
+
+# Case $1's run $2 is done: scored, or with no verdict ($3 says what could not be done, `set up` or
+# `judged`, and $4 why), tried once more or counted as an error.
+conclude_run() {
+    local id="$1" n="$2" unready="$3" why="$4" dir result outcome reason cost turns nocost wall threads exit_code
+    local cost_line judge_line judge_spent judge_calls judge_unknown refused
+    dir="$out/runs/$id/$n"
+    if ! cost_line="$(run_cost "$dir")"; then
+        stop_all "cannot read the model cost of case $id run $n"
+        return 0
+    fi
+    read -r cost turns nocost <<<"$cost_line"
+    if ! judge_line="$(judge_cost "$dir/judge-calls.jsonl")"; then
+        stop_all "cannot read the judge cost of case $id run $n"
+        return 0
+    fi
+    read -r judge_spent judge_calls judge_unknown <<<"$judge_line"
+    [ "$judge_unknown" -eq 0 ] || judge_spent=unknown
+    if [ -n "$unready" ]; then
+        tries[$id/$n]=$((${tries[$id/$n]:-0} + 1))
+        # What the attempt spent counts in the eval's cost, apart from the scored runs; one that
+        # ran no turn spent nothing.
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$n" "${tries[$id/$n]}" "$cost" "$turns" "$nocost" \
+            "$judge_spent" "$judge_calls" >>"$out/retries.tsv"
+        if [ "${tries[$id/$n]}" -lt 2 ]; then
+            warn "eval: case $id run $n: could not be $unready ($why); trying once more"
+            mv "$dir" "$dir.failed-${tries[$id/$n]}"
+            queue+=("$id $n")
+            return 0
+        fi
+        warn "eval: case $id run $n: error: could not be $unready twice ($why)"
+        errors=$((errors + 1))
+        return 0
+    fi
+    if ! result="$(score_run "$cases_dir/$id" "$dir")"; then
+        warn "eval: case $id run $n: error: cannot score it"
+        errors=$((errors + 1))
+        return 0
+    fi
+    outcome="${result%%$'\t'*}" reason="${result#*$'\t'}"
+    say "eval: case $id run $n: $outcome $reason"
+    [ "$turns" -gt 0 ] || cost=unknown
+    wall="$(jq -r '.ended - .started' "$dir/run.json")"
+    exit_code="$(jq -r '.exit' "$dir/run.json")"
+    threads="$(content_lines "$cases_dir/$id/threads.txt" | wc -l)"
+    refused="$(jq -r '.gaps | length' "$dir/run.json")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$n" "$outcome" "$cost" "$turns" "$nocost" "$threads" \
+        "$wall" "$exit_code" "$judge_spent" "$judge_calls" "$refused" >>"$out/runs.tsv"
+    finished=$((finished + 1))
+}
+
+# The judge's calibration, before any run spends. It runs in the background while the cost watch
+# reads each call's cost as it ends, and a calibration that is incomplete, or that agrees less
+# than judge.json's min_agreement, stops the eval before any run.
+if [ -n "$calibration" ]; then
+    start_session "$out/.calibration-sentinel" "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" \
+        --cache "$out/judge-cache" --ledger "$out/calibration-calls.jsonl" \
+        <"$calibration" >"$out/calibration.jsonl" 2>"$out/calibration.log"
+    calibrating=$!
+    judge_of[$calibrating]=calibration
+    while [ -z "$stop_reason" ] && running "$calibrating"; do
+        sleep 1
+        check_cost
+    done
+    if [ -z "$stop_reason" ]; then
+        status=0
+        wait "$calibrating" || status=$?
+        # What it left behind ends before its calls' cost is read; no run spends yet.
+        kill_members "$calibrating" 'the calibration'
+        end_session "$calibrating"
+        unset "judge_of[$calibrating]" "sentinel_of[$calibrating]"
+        if [ "$status" -ne 0 ]; then
+            stop_reason="the judge could not run its calibration: $(tail -n 1 "$out/calibration.log" 2>/dev/null)"
+        else
+            status=0
+            report="$(calibration_report "$out/calibration.jsonl" "$judge_settings" "$out/calibration.json")" || status=$?
+            [ -z "$report" ] || say "$report"
+            case "$status" in
+            0) check_cost ;;
+            3) stop_reason="the judge agreed less with the calibration set than judge.json's min_agreement" ;;
+            *) stop_reason='the judge'"'"'s calibration is incomplete' ;;
+            esac
+        fi
+    fi
+fi
+
+while :; do
+    # Launch into each free slot, while runs wait and nothing stopped the eval: a local run's only
+    # once its port is free on this host, where its server binds; a container's server binds on
+    # the container's own loopback, where no host port bears on it. A launch returns at once, a
+    # container's create included, so the cost watch below keeps its pace while the daemon
+    # creates a container.
+    if [ -z "$stop_reason" ]; then
+        for ((slot = 0; slot < jobs; slot++)); do
+            [ "$next" -lt "${#queue[@]}" ] || break
+            [ -z "${slot_busy[$slot]:-}" ] || continue
+            port=$((port_base + slot))
+            port_state=1
+            [ -n "$image" ] || { port_state=0; port_taken "$port" || port_state=$?; }
+            if [ "$port_state" -eq 2 ]; then
+                stop_reason="ss could not list port $port's listeners"
+                break
+            fi
+            [ "$port_state" -ne 0 ] || continue
+            read -r id n <<<"${queue[$next]}"
+            next=$((next + 1))
+            dir="$out/runs/$id/$n"
+            mkdir -p "$dir"
+            start_run "$id" "$n" "$port" "$dir" "$slot"
+            slot_busy[$slot]=1
+        done
+    fi
+    if [ "${#run_of[@]}" -eq 0 ] && [ "${#judge_of[@]}" -eq 0 ] && [ "${#create_of[@]}" -eq 0 ] && [ "${#sweep_of[@]}" -eq 0 ]; then
+        [ -z "$stop_reason" ] && [ "$next" -lt "${#queue[@]}" ] || break
+        # Every slot's port is taken by something else.
+        blocked=$((blocked + 1))
+        [ "$blocked" -lt 150 ] || { stop_reason="ports $port_base to $((port_base + jobs - 1)) stayed bound for 300 s"; break; }
+    fi
+    [ -z "$stop_reason" ] || break
+    sleep 2
+    for pid in "${!create_of[@]}"; do
+        if [ -z "$stop_reason" ] && ! running "$pid"; then
+            status=0
+            wait "$pid" || status=$?
+            finish_create "$pid" "$status"
+        fi
+    done
+    for pid in "${!run_of[@]}"; do
+        if ! running "$pid"; then
+            status=0
+            wait "$pid" || status=$?
+            finish_run "$pid" "$status"
+            [ -z "$stop_reason" ] || break
+        fi
+    done
+    for pid in "${!judge_of[@]}"; do
+        if [ -z "$stop_reason" ] && ! running "$pid"; then
+            status=0
+            wait "$pid" || status=$?
+            finish_judging "$pid" "$status"
+        fi
+    done
+    for pid in "${!sweep_of[@]}"; do
+        if [ -z "$stop_reason" ] && ! running "$pid"; then
+            wait "$pid" || :
+            read -r kind leader status id n <<<"${sweep_of[$pid]}"
+            unset "sweep_of[$pid]" "sentinel_of[$leader]"
+            "${kind}_swept" "$id" "$n" "$status"
+        fi
+    done
+    if [ -z "$stop_reason" ]; then
+        check_cost
+    fi
+done
+
+want=$((${#ids[@]} * k))
+if [ -n "$stop_reason" ] || [ "$errors" -gt 0 ] || [ "$finished" -ne "$want" ]; then
+    # What the eval spent in all, read once every run, create and judging has ended, the turns and
+    # calls that ended while a stop was being carried out among them: not the reading a stop was
+    # decided on.
+    cleanup_runs
+    if costs="$(observed_cost)"; then
+        read -r spent unknown judge_unknown <<<"$costs"
+        spent="$(awk -v s="$spent" -v u="$unknown" -v j="$judge_unknown" 'BEGIN {
+            printf "spent $%.6f in all", s
+            if (u || j) printf ", with %d turns and %d judge calls of unknown cost", u, j }')"
+    else
+        spent='what it spent cannot be read'
+    fi
+    say "eval: incomplete: ${stop_reason:-$errors runs could not be run or scored}; $spent; $finished of $want runs scored, so no summary"
+    exit 1
+fi
+# The summary, and the eval's exit status with it: 0, or 1 when a session could not be swept
+# (summarize), so the status alone never reads such an eval as a clean one.
+summarize "$out" | tee -a "$out/summary.txt"
