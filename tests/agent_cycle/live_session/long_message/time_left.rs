@@ -82,8 +82,8 @@ fn refused_left(results: &[(String, bool, String)], step: usize, threshold: f64)
     let (error, text) = step_result(results, step)?;
     let advice = format!(
         " minutes left, under this session's {threshold}: stop reading this message's parts, give \
-         it no disposition unless you have read every part of it and written all its records, name \
-         it in your report, and end with your result line."
+         it no disposition unless you have read every part of one answer (one sha256) and written \
+         all its records, name it in your report, and end with your result line."
     );
     let left = text
         .strip_suffix(&advice)

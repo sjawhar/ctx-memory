@@ -379,8 +379,8 @@ class LongAnswers {
 		if (left !== null && stopAt !== null && left < stopAt) {
 			throw new Error(
 				`${left} minutes left, under this session's ${stopAt}: stop reading this message's parts, give it ` +
-					"no disposition unless you have read every part of it and written all its records, name it in " +
-					"your report, and end with your result line.",
+					"no disposition unless you have read every part of one answer (one sha256) and written all its " +
+					"records, name it in your report, and end with your result line.",
 			);
 		}
 	}
@@ -636,9 +636,8 @@ export default function (pi: ExtensionAPI) {
 			"the part is returned; stop_at_minutes is how many a session of its kind needs after its last read " +
 			"to finish; each is null when the session was given none. A part asked for, part 1 or a part " +
 			"read again among them, when fewer minutes are left than stop_at_minutes is refused: stop reading " +
-			"that message's parts, give it no disposition unless you have read every part of it and written all " +
-			"its records, name it, " +
-			"and end with your result line. Ask for each later " +
+			"that message's parts, give it no disposition unless you have read every part of one answer (one " +
+			"sha256) and written all its records, name it, and end with your result line. Ask for each later " +
 			"part, or a part again, with the same one pointer, part and that sha256: every part comes from " +
 			"the one answer the tool keeps for this session, and ctx is not asked again. Reading the pointer " +
 			"again drops that answer, so a part of it is refused, and the tool keeps only the " +

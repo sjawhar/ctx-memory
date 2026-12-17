@@ -35,16 +35,17 @@ after its last read to write its records and finish. A session stopped at its li
 without its result line, and then none of its dispositions is recorded, those of the other
 messages too. Whenever a part, one you read again included, says `minutes_left` under
 `stop_at_minutes`, stop work on that message: give it no disposition unless you have read
-every part of it and written all its records, name it in your report, and end with your
-result line. When `minutes_left`
-is null, no end time was given; read on.
+every part of one answer (one sha256) and written all its records, name it in your report,
+and end with your result line. Parts of two answers do not make one: parts 1 and 2 of one
+sha256 and part 3 of another leave the message unread. When `minutes_left` is null, no end
+time was given; read on.
 
 The tool checks the clock too: a part you ask for, part 1, a later part or one you read
 again, when fewer minutes are left than `stop_at_minutes`, is refused with "<m> minutes
 left, under this session's <s>: stop reading this message's parts, give it no disposition
-unless you have read every part of it and written all its records, name it in your report,
-and end with your result line." Do what it says. Work on the other messages can take long
-enough that part 1 had time to spare and a later part does not.
+unless you have read every part of one answer (one sha256) and written all its records,
+name it in your report, and end with your result line." Do what it says. Work on the other
+messages can take long enough that part 1 had time to spare and a later part does not.
 
 One complete read serves the message wherever you need it. When several waiting windows
 list it, give it its disposition in every one of them, and do not read it again for each:
