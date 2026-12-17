@@ -3,6 +3,8 @@
 //! and pointers the case's data cannot key.
 
 use std::fs;
+use std::path::Path;
+use std::process::Command;
 
 use anyhow::{Context as _, Result};
 
@@ -127,6 +129,95 @@ fn a_symlink_is_refused_whatever_the_scratch_directory_is_named() -> Result<()> 
         &["3"],
     )?;
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
+    Ok(())
+}
+
+/// The state a test reads of the repository at `repo`: its commits, its own config and its status.
+fn repository_state(repo: &Path) -> Result<String> {
+    let mut state = String::new();
+    for args in [
+        &["log", "--all", "--format=%H %s"][..],
+        &["config", "--local", "--list"],
+        &["status", "--porcelain"],
+    ] {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(output.status.success(), "git {args:?}: {}", text(&output));
+        state.push_str(&String::from_utf8_lossy(&output.stdout));
+    }
+    Ok(state)
+}
+
+/// A `.git` anywhere in a case's tree is refused before any git command runs: a gitfile
+/// (`gitdir: <path>`) would make the harness's `git init`, `config` and `commit` act on the
+/// repository it names, and run that repository's hooks, as a `.git` directory's would. Either
+/// leaves the run with no verdict; the repository the gitfile names is unchanged and its
+/// pre-commit hook never runs.
+#[test]
+fn a_case_tree_holding_git_has_no_verdict_and_touches_no_repository() -> Result<()> {
+    for (label, entry) in [
+        ("eval-case-gitfile", "tree/.git"),
+        ("eval-case-git-dir", "tree/questions/.git"),
+    ] {
+        let rig = Rig::new(label)?;
+        let outside = rig.root.join("outside");
+        fs::create_dir_all(&outside)?;
+        let hook_ran = rig.root.join("hook-ran");
+        let git = |args: &[&str]| -> Result<()> {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&outside)
+                .args(args)
+                .status()?;
+            anyhow::ensure!(status.success(), "git {args:?}");
+            Ok(())
+        };
+        git(&["init", "-q", "-b", "main"])?;
+        fs::write(outside.join("kept.md"), "kept\n")?;
+        git(&["add", "kept.md"])?;
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.org",
+            "commit",
+            "-qm",
+            "kept",
+        ])?;
+        support::write_executable(
+            &outside.join(".git/hooks/pre-commit"),
+            &format!("#!/bin/sh\n: >'{}'\n", hook_ran.display()),
+        )?;
+        let entry_path = rig.cases.join(CASE).join(entry);
+        if entry == "tree/.git" {
+            fs::write(
+                &entry_path,
+                format!("gitdir: {}\n", outside.join(".git").display()),
+            )?;
+        } else {
+            let copied = Command::new("cp")
+                .arg("-R")
+                .arg(outside.join(".git"))
+                .arg(&entry_path)
+                .status()?;
+            anyhow::ensure!(copied.success(), "copying a .git into the case");
+        }
+        let before = repository_state(&outside)?;
+        let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
+        let printed = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{label}: {printed}");
+        no_verdict_twice(&printed, &[entry], &[]).context(label)?;
+        assert_eq!(rig.calls(), "", "{label}: no runner started: {printed}");
+        assert_eq!(
+            repository_state(&outside)?,
+            before,
+            "{label}: the repository changed"
+        );
+        assert!(!hook_ran.exists(), "{label}: the repository's hook ran");
+    }
     Ok(())
 }
 

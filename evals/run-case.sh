@@ -120,6 +120,13 @@ refuse_symlinks() {
     [ -z "$found" ] || fail_setup "the case's $2 holds the symlink(s): $found"
 }
 refuse_symlinks "$scratch/source" tree
+# A `.git` anywhere in the tree copy, a directory or a gitfile (`gitdir: <path>`), is a repository
+# or a pointer to one, which the git commands below would follow: they would commit to that
+# repository and run its hooks, outside the copy. A case's tree is its records and no repository,
+# so one is a case built wrong, refused before any git command runs.
+found="$(find "$scratch/source" -mindepth 1 -name .git -printf "tree/%P\n")" ||
+    fail_setup 'cannot list the case'"'"'s tree'
+[ -z "$found" ] || fail_setup "the case's tree holds .git: $(printf '%s\n' "$found" | paste -sd, - | sed 's/,/, /g')"
 
 git -C "$scratch/source" init -q -b main
 git -C "$scratch/source" config user.name 'ctx eval'

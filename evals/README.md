@@ -47,7 +47,9 @@ counts the runs and cases that had one beside its rates, which read those runs a
 The case directory itself is only read: the harness copies `tree` and `data` and works in the
 copies. A symlink anywhere in either copy, the copy's own top among them, is refused before
 anything is written, since `cp -R` keeps the link and a read or a write through it would leave
-the copy.
+the copy. So is a `.git` anywhere in the tree, a directory or a gitfile (`gitdir: <path>`), before
+any git command runs: the harness's `git init` and `commit` would act on the repository it names
+and run that repository's hooks. Either leaves the run with no verdict.
 
 ### What expect.txt says
 
