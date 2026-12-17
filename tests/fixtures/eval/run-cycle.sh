@@ -87,6 +87,11 @@ time.sleep(600)
     waited=0
     while [ ! -f "$STUB_FORKER" ] && [ "$waited" -lt 600 ]; do sleep 0.1; waited=$((waited + 1)); done
 fi
+# STUB_KILL_SENTINEL: the sentinel of the run's session is killed from inside that session, as a
+# broad pkill on a shared machine could.
+if [ "${STUB_KILL_SENTINEL:-0}" = 1 ]; then
+    pkill -KILL -s 0 -f '^ctx-eval-sentinel ' || :
+fi
 printf '{"type":"message_end","severity":"INFO","cost":%s}\n' "${STUB_COST:-0.01}"
 # STUB_TOUCH: a file the call makes once its turn's cost is in the job log.
 [ -z "${STUB_TOUCH:-}" ] || : >"$STUB_TOUCH"

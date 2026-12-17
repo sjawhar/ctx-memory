@@ -442,6 +442,16 @@ fi
 if ! command -v ss >/dev/null || ! ss -H -ltn >/dev/null 2>&1; then
     die 'ss cannot list the listening ports, so a run could take a port another program holds'
 fi
+# Each local run's, judging's and calibration's session holds a sentinel, GNU tail --pid=<the
+# eval> (start_session), so the eval never reads or ends a session whose number another session
+# may hold; a tail with no --pid, such as BusyBox's, makes none. GNU tail returns at once on a
+# process that has ended.
+sleep 0 &
+ended=$!
+wait "$ended" 2>/dev/null || :
+if ! tail_said="$(timeout 10 tail --pid="$ended" -f /dev/null 2>&1)"; then
+    die "tail --pid=<pid> -f /dev/null does not work here (${tail_said:-it did not return}), and each local session's sentinel is GNU tail --pid"
+fi
 
 mkdir -p -- "$out"
 out="$(CDPATH='' cd -- "$out" && pwd)"
@@ -498,21 +508,50 @@ port_taken() {
 # session's until the eval's last reading of it, after which end_session ends it. The sentinel is
 # `tail --pid=<the eval>`, so it also ends within a second of the eval, however the eval ends: a
 # KILLed eval leaves none. A sweep still reading the session then stops (kill_members). The
-# sentinel names file $1, which it writes its process id to, in its command line. The leader reads
-# the caller's standard input: a command put in the background with none of its own would read
-# /dev/null.
+# sentinel names file $1, which it writes its process id to, in its command line. "$@" starts only
+# once the sentinel runs and still runs a moment later; else the leader exits 3, a run that could
+# not be set up, and nothing runs in the session. The leader reads the caller's standard input: a
+# command put in the background with none of its own would read /dev/null.
 start_session() {
     local file="$1"
     shift
     # shellcheck disable=SC2016 # the inner shell expands its own arguments
-    setsid bash -c '(trap "" HUP INT TERM; set -m
-        exec -a "ctx-eval-sentinel $1" tail --pid="$2" -f /dev/null </dev/null >/dev/null 2>&1 &
-        printf "%s\n" "$!" >"$1"); shift 2; exec "$@"' bash "$file" "$$" "$@" <&0 &
+    setsid bash -c '
+        (trap "" HUP INT TERM; set -m
+            exec -a "ctx-eval-sentinel $1" tail --pid="$2" -f /dev/null </dev/null >/dev/null 2>&1 &
+            printf "%s\n" "$!" >"$1")
+        sentinel_runs() {
+            local argv0
+            { IFS= read -r -d "" argv0 <"/proc/$(cat -- "$1")/cmdline"; } 2>/dev/null &&
+                [ "$argv0" = "ctx-eval-sentinel $1" ]
+        }
+        waited=0
+        until sentinel_runs "$1"; do
+            if [ "$waited" -ge 300 ]; then
+                echo "eval-session: the sentinel of the session, tail --pid, did not start, so nothing runs in it" >&2
+                exit 3
+            fi
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        sleep 0.2
+        if ! sentinel_runs "$1"; then
+            echo "eval-session: the sentinel of the session, tail --pid, ended at once, so nothing runs in it" >&2
+            exit 3
+        fi
+        shift 2
+        exec "$@"' bash "$file" "$$" "$@" <&0 &
     sentinel_of[$!]="$file"
 }
-# The process id of session $1's sentinel, or nothing.
+# The process id of session $1's sentinel while it runs, or nothing: the process its file names,
+# while that process's command line is still the sentinel's, since the kernel gives an ended
+# process's id to another (a zombie's command line is empty).
 sentinel() {
-    [ -z "${sentinel_of[$1]:-}" ] || cat -- "${sentinel_of[$1]}" 2>/dev/null || :
+    local file="${sentinel_of[$1]:-}" pid argv0
+    [ -n "$file" ] || return 0
+    pid="$(cat -- "$file" 2>/dev/null)" || return 0
+    { IFS= read -r -d '' argv0 <"/proc/$pid/cmdline"; } 2>/dev/null || return 0
+    [ "$argv0" != "ctx-eval-sentinel $file" ] || printf '%s\n' "$pid"
 }
 # Ends session $1's sentinel, after the eval's last reading of the session.
 end_session() {
@@ -520,6 +559,12 @@ end_session() {
     pid="$(sentinel "$1")"
     [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || :
     [ -z "${sentinel_of[$1]:-}" ] || rm -f -- "${sentinel_of[$1]}"
+}
+# Warns that session $1, $2's, cannot be read, its sentinel gone, and records it in
+# <out>/unswept.tsv, `<whose>\t<session>`, which the summary shows (summarize).
+unswept() {
+    warn "eval: WARNING: $2: its session $1 cannot be read, its sentinel gone, so the eval ended nothing it left, which may survive and spend what no cost counts"
+    printf '%s\t%s\n' "$2" "$1" >>"$out/unswept.tsv"
 }
 # The processes of local run $1's session, but for its sentinel and its zombies, which have ended.
 # Each local run starts as a session of its own (start_session in start_run), and the runner's
@@ -548,21 +593,28 @@ session_pids() {
                 }
             }'
 }
-# KILLs every process of session $1 but its sentinel, and reads the session again until a reading
-# finds none: a process forked while the session was being read is in the next reading, not that
-# one. Each reading counts only while the sentinel runs from before it to after it, since with the
-# sentinel gone the number read may be another session's; so the kills stop once it is gone. After
-# 20 readings that each found a process, it warns which are left.
+# KILLs every process of session $1, $2's, but its sentinel, and reads the session again until a
+# reading finds none: a process forked while the session was being read is in the next reading,
+# not that one. A reading counts only while the sentinel runs from before it to after it, since
+# with the sentinel gone the number read may be another session's. Once it is gone the session is
+# neither read nor ended further, since a KILL could then end another session's processes, and
+# the eval warns (unswept). After 20 readings that each found a process, it warns which are left.
 kill_members() {
-    local sentinel members left rounds=0
-    sentinel="$(sentinel "$1")"
+    local guarded='' members left rounds=0
+    [ -z "${sentinel_of[$1]:-}" ] || guarded=1
     while :; do
-        [ -z "$sentinel" ] || running "$sentinel" || return 0
+        if [ -n "$guarded" ] && [ -z "$(sentinel "$1")" ]; then
+            unswept "$1" "$2"
+            return 0
+        fi
         members="$(session_pids "$1")"
-        [ -z "$sentinel" ] || running "$sentinel" || return 0
+        if [ -n "$guarded" ] && [ -z "$(sentinel "$1")" ]; then
+            unswept "$1" "$2"
+            return 0
+        fi
         [ -n "$members" ] || return 0
         if [ "$rounds" -ge 20 ]; then
-            warn "eval: session $1 still holds $(printf '%s\n' "$members" | paste -sd' ' -) after 20 readings"
+            warn "eval: $2: its session $1 still holds $(printf '%s\n' "$members" | paste -sd' ' -) after 20 readings"
             return 0
         fi
         for left in $members; do kill -KILL "$left" 2>/dev/null || :; done
@@ -573,12 +625,18 @@ kill_members() {
 # cost watch goes on while every process's session is read; its sentinel goes last, so the number
 # read is the session's throughout. The sweep ignores HUP, INT and TERM: a signal to the eval's
 # process group ends the eval, whose cleanup waits for the sweep, and must not end the sweep. $2 is
-# the run or judging the eval concludes once the sweep ends (sweep_of).
+# the run or judging the eval concludes once the sweep ends (sweep_of), `run|judging <leader>
+# <status> <case> <run>`.
 sweep_session() {
-    local leader="$1"
+    local leader="$1" kind id n
+    read -r kind _ _ id n <<<"$2"
     {
         trap '' HUP INT TERM
-        kill_members "$leader"
+        if [ "$kind" = judging ]; then
+            kill_members "$leader" "the judging of case $id run $n"
+        else
+            kill_members "$leader" "case $id run $n"
+        fi
         end_session "$leader"
     } &
     sweep_of[$!]="$2"
@@ -638,7 +696,8 @@ cleanup_runs() {
         done
         kill -KILL "$pid" 2>/dev/null || :
         if [ -z "$image" ]; then
-            kill_members "$pid"
+            read -r id n <<<"${run_of[$pid]}"
+            kill_members "$pid" "case $id run $n"
             end_session "$pid"
         fi
         wait "$pid" 2>/dev/null || :
@@ -650,7 +709,12 @@ cleanup_runs() {
             sleep 1
             waited=$((waited + 1))
         done
-        kill_members "$pid"
+        if [ "${judge_of[$pid]}" = calibration ]; then
+            kill_members "$pid" 'the calibration'
+        else
+            read -r id n <<<"${judge_of[$pid]}"
+            kill_members "$pid" "the judging of case $id run $n"
+        fi
         end_session "$pid"
         wait "$pid" 2>/dev/null || :
         unset "judge_of[$pid]" "sentinel_of[$pid]"
@@ -927,7 +991,7 @@ if [ -n "$calibration" ]; then
         status=0
         wait "$calibrating" || status=$?
         # What it left behind ends before its calls' cost is read; no run spends yet.
-        kill_members "$calibrating"
+        kill_members "$calibrating" 'the calibration'
         end_session "$calibrating"
         unset "judge_of[$calibrating]" "sentinel_of[$calibrating]"
         if [ "$status" -ne 0 ]; then

@@ -266,6 +266,7 @@ the summary, which ends with these lines, in this order:
 
 ```
 eval: cost $<X> over <N> runs ($<X/N> a run), …; judge $<J> in <C> calls, $<J/N> a run (calibration $<K> in <M> calls[ across <S> shards]); $<R> more in <A> retried attempts, …; total $<X+J+K+R>
+eval: unswept: <u> session(s) could not be read once their sentinel was gone, so what they left may have run on and spent what the cost line does not count: <whose>, …
 eval: per-run pass rate <r> (95% interval <lo>–<hi>), <passes> of <runs> runs
 eval: fixture gaps: <g> runs of <c> cases had a write refused, counted in every rate
 eval: judge <model>: agreement <a> on <n> labelled assertions and denials
@@ -274,12 +275,13 @@ eval: <units> units, k=<k>: pass^k <p> (95% interval <lo>–<hi>)
 eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass rate <r>
 ```
 
-A reader finds each line by its prefix (`eval: cost `, `eval: per-run pass rate `,
-`eval: fixture gaps: `, `eval: judge <model>: agreement `, `eval: judge agreement 95% interval `,
-`eval: <units> units, ` and, last, C-eval's `eval: <cases> cases, `), not by its place: the gaps
-line is there only where the fixture refused a write, the two judge lines only when the eval
-calibrated the judge, and `run` prints those two once more right after the calibration, before
-any run. Every run counts in the rates, a run whose write the fixture refused among them.
+A reader finds each line by its prefix (`eval: cost `, `eval: unswept: `, `eval: per-run pass
+rate `, `eval: fixture gaps: `, `eval: judge <model>: agreement `, `eval: judge agreement 95%
+interval `, `eval: <units> units, ` and, last, C-eval's `eval: <cases> cases, `), not by its place:
+the unswept line is there only where a session could not be read (below), the gaps line only
+where the fixture refused a write, the two judge lines only when the eval calibrated the judge,
+and `run` prints those two once more right after the calibration, before any run. Every run
+counts in the rates, a run whose write the fixture refused among them.
 
 All intervals are two-sided 95% Clopper–Pearson. The per-run interval treats the runs as
 independent; runs of one case are not, so that interval is narrower than the truth. Cases are not
@@ -340,7 +342,15 @@ it stops a run part way. In the cost line, `$J` is the judging of the scored run
 attempt's judging is in `$R` with its turns, and the total is what the cap is held to.
 
 `run` needs `ss` to find a free port for each run's server, and stops rather than guess when it
-cannot list one. A run starts only after its own server announces that it bound the port.
+cannot list one. A run starts only after its own server announces that it bound the port. It
+needs GNU `tail` with `--pid` too, and stops at start when `tail --pid` does not work, as with
+BusyBox's `tail`: each local run's, judging's and calibration's session holds a sentinel,
+`tail --pid=<the eval>`, which keeps the session's number its own while the eval reads it, so a
+KILL meant for what the session left cannot reach a process of another session that came to hold
+that number. Nothing runs in a session whose sentinel is not running. Should a sentinel end early,
+the eval reads and ends nothing more of its session: it prints `eval: WARNING: <whose>: its
+session <n> cannot be read, …`, and the summary's unswept line names that session, since what it
+left may have run on.
 Each case's `labels.json` must be an object whose `source` and `labeller` are non-empty strings,
 and whose `unit`, when it names one, is a non-empty string on one line.
 The out directory must be empty. An exclusive claim prevents two evals from writing to it together.

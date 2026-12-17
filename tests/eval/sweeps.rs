@@ -470,3 +470,161 @@ fn a_judgings_left_over_ends_with_it() -> Result<()> {
     );
     Ok(())
 }
+
+/// Puts on the rig's PATH a `tail` that runs the real one for every call but one given `--pid`:
+/// with `refuse` it then fails as the `tail` of `BusyBox` does, and else, when the pid it names
+/// runs, it exits at once, a sentinel that does not last.
+fn tail_stand_in(rig: &Rig, refuse: bool) -> Result<()> {
+    let on_pid = if refuse {
+        "echo \"tail: unrecognized option '$1'\" >&2; exit 1"
+    } else {
+        "[ ! -e \"/proc/${1#--pid=}\" ] || exit 0"
+    };
+    support::write_executable(
+        &rig.bin.join("tail"),
+        &format!(
+            "#!/bin/sh\ncase \"${{1:-}}\" in --pid=*) {on_pid} ;; esac\nexec '{tail}' \"$@\"\n",
+            tail = real_command("tail")?.display()
+        ),
+    )
+}
+
+/// The eval stops at start when `tail --pid` does not work, as with the `tail` of `BusyBox`, which
+/// refuses the option: each local session's sentinel is GNU `tail --pid`, and without one no
+/// session could be read safely. The eval prints one line why and starts nothing. With the real
+/// `tail` the run passes.
+#[test]
+fn a_tail_without_pid_stops_the_eval_at_start() -> Result<()> {
+    for (label, refuse) in [("eval-tail-refuses", true), ("eval-tail-gnu", false)] {
+        let rig = Rig::new(label)?;
+        if refuse {
+            tail_stand_in(&rig, true)?;
+        }
+        let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
+        let printed = text(&output);
+        if refuse {
+            assert_eq!(output.status.code(), Some(2), "{label}: {printed}");
+            assert!(output.stdout.is_empty(), "{label}: {printed}");
+            assert!(
+                printed.starts_with("eval: tail --pid=")
+                    && printed.lines().count() == 1
+                    && printed.contains("unrecognized option"),
+                "{label}: {printed}"
+            );
+            assert_eq!(rig.calls(), "", "{label}: no runner started: {printed}");
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{label}: {printed}");
+            printed_line_holds(
+                &printed,
+                &format!("eval: case {CASE} run 1: pass "),
+                &[],
+                &["2", "2"],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Nothing runs in a session whose sentinel is not running: a `tail` that passes the eval's check
+/// at start but ends at once as a sentinel leaves the run with no verdict before its runner
+/// starts. With the real `tail` the run passes.
+#[test]
+fn a_sentinel_that_ends_at_once_lets_nothing_run() -> Result<()> {
+    for (label, stand_in) in [("eval-sentinel-ends", true), ("eval-sentinel-lasts", false)] {
+        let rig = Rig::new(label)?;
+        if stand_in {
+            tail_stand_in(&rig, false)?;
+        }
+        let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
+        let survivors = rig.survivors()?;
+        kill_all(&survivors);
+        let printed = text(&output);
+        if stand_in {
+            assert_eq!(output.status.code(), Some(1), "{label}: {printed}");
+            let line = printed
+                .lines()
+                .find(|line| line.starts_with(&format!("eval: case {CASE} run 1: error: ")))
+                .with_context(|| format!("{label}: no error line: {printed}"))?;
+            assert!(
+                line.contains("could not be set up twice") && line.contains("sentinel"),
+                "{label}: {line}"
+            );
+            assert_eq!(rig.calls(), "", "{label}: no runner started: {printed}");
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{label}: {printed}");
+        }
+        assert!(survivors.is_empty(), "{label}: {survivors:#?}");
+    }
+    Ok(())
+}
+
+/// A sentinel that ends early, killed from inside its session, leaves the eval unable to read the
+/// session safely: it ends nothing there, since a KILL could reach another session's process,
+/// prints a warning naming the run and the session, and its summary's unswept line names the run,
+/// so the eval does not read as a clean one. A bystander in another session runs on throughout. The
+/// lease child the run left outlives the eval, as the warning says, and the test ends it; with the
+/// sentinel left alone there is no warning and the lease child is ended.
+#[test]
+fn a_sentinel_killed_early_is_warned_of_and_ends_nothing_outside() -> Result<()> {
+    for (label, kill) in [
+        ("eval-sentinel-killed-early", true),
+        ("eval-sentinel-kept", false),
+    ] {
+        let rig = Rig::new(label)?;
+        let mut bystander = Command::new("sleep").arg("600").spawn()?;
+        let child = rig.root.join("lease-child");
+        let output = rig.run(
+            "out",
+            "1",
+            &["--max-cost", "5"],
+            &[
+                ("STUB_WRITE", "1"),
+                ("STUB_LEASE_CHILD", utf8(&child)?),
+                ("STUB_KILL_SENTINEL", if kill { "1" } else { "0" }),
+            ],
+        )?;
+        let bystander_ended = bystander.try_wait()?;
+        if bystander_ended.is_none() {
+            bystander.kill()?;
+        }
+        let _ = bystander.wait();
+        let survivors = rig.survivors()?;
+        kill_all(&survivors);
+        let printed = text(&output);
+        assert_eq!(output.status.code(), Some(0), "{label}: {printed}");
+        assert!(
+            bystander_ended.is_none(),
+            "{label}: the bystander in another session was ended: {bystander_ended:?}"
+        );
+        let lease_left = survivors.iter().any(|line| line.contains("lease-child"));
+        let warned = printed.lines().find(|line| {
+            line.starts_with(&format!("eval: WARNING: case {CASE} run 1: its session "))
+        });
+        let unswept = printed
+            .lines()
+            .find(|line| line.starts_with("eval: unswept: "));
+        if kill {
+            let line = warned.with_context(|| format!("{label}: no warning: {printed}"))?;
+            assert!(
+                line.contains("cannot be read") && line.contains("may survive"),
+                "{line}"
+            );
+            let line = unswept.with_context(|| format!("{label}: no unswept line: {printed}"))?;
+            assert!(
+                line.starts_with("eval: unswept: 1 session(s) ")
+                    && line.ends_with(&format!(": case {CASE} run 1")),
+                "{label}: {line}"
+            );
+            let summary = fs::read_to_string(rig.root.join("out/summary.txt"))?;
+            assert!(summary.contains(line), "{label}: {summary}");
+            assert!(
+                lease_left,
+                "{label}: the eval ended a process of the unread session"
+            );
+        } else {
+            assert!(warned.is_none() && unswept.is_none(), "{label}: {printed}");
+            assert!(!lease_left, "{label}: {survivors:#?}");
+        }
+    }
+    Ok(())
+}

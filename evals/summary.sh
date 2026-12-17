@@ -1,8 +1,8 @@
 # shellcheck shell=bash disable=SC2154
 # The summary of an eval's out directories (evals/README.md, "What scripts/eval prints"), which
 # scripts/eval sources after evals/calibration.sh: `summarize` reads each directory's plan.json,
-# runs.tsv, retries.tsv, calibration.json and runs' run.json, and prints the cost line and the
-# summary lines. It uses scripts/eval's $evals and die, and calibration.sh's judge_lines.
+# runs.tsv, retries.tsv, calibration.json, unswept.tsv and runs' run.json, and prints the cost line
+# and the summary lines. It uses scripts/eval's $evals and die, and calibration.sh's judge_lines.
 
 # The cost line and the summary lines of out directories $@, once each holds every run its
 # plan.json asked for, once, and the plans agree on k, the engine, the image, the model and the
@@ -14,7 +14,7 @@
 # shards" and the interval line gives the one shard's cost. Each planned run's directory holds its
 # run.json, with the thread keys by which its case is joined into units.
 summarize() {
-    local dir rows problem calibrations calibration lowest judged shards cases_json recorded units_json file id n
+    local dir rows problem calibrations calibration lowest judged shards cases_json recorded units_json file id n unswept
     for dir in "$@"; do
         [ -f "$dir/plan.json" ] && [ -f "$dir/runs.tsv" ] || die "$dir has no plan.json or runs.tsv: not an out directory of scripts/eval run"
     done
@@ -152,6 +152,14 @@ summarize() {
             split(calibration, c, " ")
             printf "eval: cost $%.6f over %d runs ($%.6f a run), %d turns, %d turns with no cost, %d runs with no cost line; judge $%.6f in %d calls%s, $%.6f a run (calibration $%.6f in %d calls%s); $%.6f more in %d retried attempts, %d with no cost line; total $%.6f\n", s, n, s / n, turns, nocost, u + 0, js, jc + 0, (ju ? sprintf(", %d judgements with no cost", ju) : ""), js / n, c[1], c[2], (c[3] > 1 ? sprintf(" across %d shards", c[3]) : ""), rs, rn + 0, ru + 0, s + js + c[1] + rs
         }'
+    # The sessions the eval could not read once their sentinel was gone (kill_members in
+    # scripts/eval): what they left was not ended, and may have run on and spent what no cost here
+    # counts, so such an eval is no clean one.
+    unswept="$(for dir in "$@"; do [ ! -f "$dir/unswept.tsv" ] || cut -f1 "$dir/unswept.tsv"; done)"
+    if [ -n "$unswept" ]; then
+        printf 'eval: unswept: %s session(s) could not be read once their sentinel was gone, so what they left may have run on and spent what the cost line does not count: %s\n' \
+            "$(printf '%s\n' "$unswept" | wc -l | tr -d ' ')" "$(printf '%s\n' "$unswept" | paste -sd, - | sed 's/,/, /g')"
+    fi
     # The judge lines go between the per-run line and the units line.
     judged=''
     if [ -n "$lowest" ]; then
