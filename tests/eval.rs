@@ -5402,6 +5402,32 @@ fn a_case_of_two_threads_joins_their_groups() -> Result<()> {
     Ok(())
 }
 
+/// A unit is known by its cases, not by a name made of its labels: a, labelled `u1 + u2` and
+/// failing, reads a thread of its own, while b (`u1`) and c (`u2`) share another and pass. A name
+/// joined from b's and c's labels would read `u1 + u2` too, and fold the two units into one.
+#[test]
+fn a_unit_labelled_like_another_group_stays_apart() -> Result<()> {
+    let root = support::scratch("eval-units-label-collision")?;
+    let dir = out_of_cases(
+        &root,
+        "out",
+        &[
+            ("a", Some("u1 + u2"), &["T/1"]),
+            ("b", Some("u1"), &["T/2"]),
+            ("c", Some("u2"), &["T/2"]),
+        ],
+    )?;
+    let runs =
+        fs::read_to_string(dir.join("runs.tsv"))?.replacen("a\t1\tpass\t", "a\t1\tfail\t", 1);
+    fs::write(dir.join("runs.tsv"), runs)?;
+    let line = units_line(&root, &[dir])?;
+    assert!(
+        line.starts_with("eval: 2 units, k=1: pass^k 0.500 "),
+        "{line}"
+    );
+    Ok(())
+}
+
 /// One judge process, with file-backed input so even a large record stays off the command line.
 fn judge_process(root: &Path, base: &str, item: &Value) -> Result<Command> {
     let input = root.join("item.jsonl");

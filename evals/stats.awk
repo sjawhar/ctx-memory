@@ -88,7 +88,7 @@ NF != 5 || ($3 != "pass" && $3 != "fail") || $2 !~ /^[1-9][0-9]*$/ || $5 !~ /^[0
     seen[$1, $2] = 1
     if (!($1 in runs)) { order[++cases] = $1; all[$1] = 1; unit_of[$1] = $4 }
     if (unit_of[$1] != $4) bad("case " $1 " is in two units: " unit_of[$1] " and " $4)
-    # A case with no unit is one of its own, kept apart from any unit's name.
+    # A case with no unit is one of its own, kept apart from any unit (named by its first case).
     u = ($4 == "") ? ("case" SUBSEP $1) : ("unit" SUBSEP $4)
     if (!(u in unit_all)) { units++; unit_all[u] = 1 }
     runs[$1]++

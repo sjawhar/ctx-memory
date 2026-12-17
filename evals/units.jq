@@ -25,9 +25,10 @@ def with_thread_keys($cases; $recorded):
   | $cases | map(plan_case
       | . + {threads: ($by_id[.id] // error("case \(.id) has no run whose run.json records its thread keys"))});
 
-# The unit of each case of one, `{<case id>: <unit name>}`: a case joined to no other that names no
-# unit is left out, and counts as a unit of its own (evals/stats.awk). A unit's name is the units
-# its cases name, or the first of its cases where they name none.
+# The unit of each case of one, `{<case id>: <unit>}`: a case joined to no other that names no
+# unit is left out, and counts as a unit of its own (evals/stats.awk). A unit is known by the first
+# of its cases, not by a name made of the labels its cases name: two groups' labels can read
+# alike, while groups share no case and a case id names one case.
 def units($cases):
   # Each case holds the keys that join it to another: its unit, and each of its threads.
   ($cases | map({id, keys: ([.unit | select(. != null) | "unit:" + .] + (.threads | map("thread:" + .)))}))
@@ -39,7 +40,5 @@ def units($cases):
       | $apart + [{members: ([$case.id] + ($joined | map(.members) | add // []) | unique),
                    keys: ($case.keys + ($joined | map(.keys) | add // []) | unique)}])
   | map(select((.members | length) > 1 or (.keys | any(startswith("unit:")))))
-  | map((.keys | map(select(startswith("unit:")) | .[5:]) | sort) as $named
-        | (if ($named | length) > 0 then $named | join(" + ") else "threads of " + (.members | first) end) as $name
-        | .members | map({key: ., value: $name}))
+  | map(.members | first as $unit | map({key: ., value: $unit}))
   | add // [] | from_entries;
