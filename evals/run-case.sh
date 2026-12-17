@@ -341,7 +341,7 @@ work="$(jq -sc --argjson requested "$requested" '
 # link is refused. Each line of the log that is JSON says what it refused and for which record;
 # anything else in it, such as the runner's own words, is no refusal. The scorer reads these as
 # the run's reasons, and the summary counts the runs that had one (evals/score.jq).
-gaps="$(jq -Rsc '[splits("\n") | fromjson?
+gaps="$(jq -Rnc '[inputs | fromjson?
     | select(.result? == "refused" and (((.refusals // []) | index("gap")) != null))
     | (.path // "(unnamed)") | strings] | unique' "$out/server.log" 2>/dev/null)" || gaps=''
 [ -n "$gaps" ] || gaps='[]'

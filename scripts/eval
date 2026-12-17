@@ -143,7 +143,8 @@ judge_cost() {
 
 # Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`; a write the fixture
 # refused is named in the reason, of a run that passed as well as one that failed
-# (evals/score.jq). The judge's
+# (evals/score.jq). The judge's verdicts are the run's judge.jsonl, empty where the case asked
+# for none.
 score_run() {
     local report
     local -a judged=(--argjson judge '[]')
@@ -407,8 +408,7 @@ summarize() {
     # Each run with its case's unit and the writes the fixture refused of it; a line written before
     # that column existed refused none.
     printf '%s\n' "$rows" |
-        awk -F '\t' -v OFS='\t' '{print $1, $2, $3, (NF >= 12 ? $12 : 0)}' |
-        awk -F '\t' -v OFS='\t' 'FILENAME == ARGV[1] {unit[$1] = $2; next} {print $1, $2, $3, unit[$1], $4}' \
+        awk -F '\t' -v OFS='\t' 'FILENAME == ARGV[1] {unit[$1] = $2; next} {print $1, $2, $3, unit[$1], (NF >= 12 ? $12 : 0)}' \
             <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$units_json") - |
         EVAL_JUDGE_LINES="$judged" awk -F '\t' -f "$evals/stats.awk"
 }

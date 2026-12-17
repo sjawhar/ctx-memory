@@ -93,8 +93,7 @@ NF != 5 || ($3 != "pass" && $3 != "fail") || $2 !~ /^[1-9][0-9]*$/ || $5 !~ /^[0
     if (!(u in unit_all)) { units++; unit_all[u] = 1 }
     runs[$1]++
     if ($2 + 0 > top[$1] + 0) top[$1] = $2 + 0
-    # A run a write of which the fixture refused is scored as any other: the count is reported
-    # beside the rates, and counts in them.
+    # Counted, and no `next`: a run a write of which the fixture refused is scored as any other.
     if ($5 + 0 > 0) { gaps++; gap_case[$1] = 1 }
     if ($3 == "pass") passes++; else { all[$1] = 0; unit_all[u] = 0 }
     total++

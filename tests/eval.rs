@@ -1338,7 +1338,7 @@ fn a_run_that_recovered_from_a_refusal_passes_and_names_it() -> Result<()> {
 
 /// A case tree that holds a symlink is a case built wrong: `cp -R` keeps the link, so a read
 /// through it would leave the copy. The run has no verdict before anything is served, and the
-/// link's target is named.
+/// link is named by its path under the copy.
 #[test]
 fn a_case_tree_with_a_symlink_has_no_verdict() -> Result<()> {
     let rig = Rig::new("eval-case-symlink")?;
