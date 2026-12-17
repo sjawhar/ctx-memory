@@ -111,11 +111,12 @@ esac
 # A case is copied, and `cp -R` keeps a symlink a symlink, so a link through one would reach
 # outside the copy: the case directory itself, or any path the link names. A case holds its own
 # records and windows and no link out of the copy, so one is a case built wrong and no verdict.
-# The copy's own top is read too (`-printf '%p\n'` prints the start point's path, which `%P`
-# leaves empty): a `tree` or `data` that is itself a link would otherwise be copied as one and
-# written through.
+# The copy's own top is read too: a `tree` or `data` that is itself a link would otherwise be
+# copied as one and written through. Each path found is named under the copy's own name, and no
+# path of the scratch directory reaches a pattern, so a name holding `|` or `[` reads as any other.
 refuse_symlinks() {
-    found="$(find "$1" -type l -printf '%p\n' 2>/dev/null | sed "s|^$1|$2|" | paste -sd, - | sed 's/,/, /g')"
+    [ ! -L "$1" ] || fail_setup "the case's $2 is a symlink"
+    found="$(find "$1" -mindepth 1 -type l -printf "$2/%P\n" 2>/dev/null | paste -sd, - | sed 's/,/, /g')"
     [ -z "$found" ] || fail_setup "the case's $2 holds the symlink(s): $found"
 }
 refuse_symlinks "$scratch/source" tree

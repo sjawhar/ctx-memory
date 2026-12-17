@@ -242,15 +242,18 @@ server's `port`) to the run's directory.
 scripts/eval run --cases <dir> --out <dir> --max-cost <usd> --image <ref> [--k 3] [--engine replay|windows]
 ```
 
-It prints one line as each run ends: `eval: case <id> run <k>: pass|fail|gap <reason>`. A fail's
-reason names the first expectation that does not hold, what was wanted and what the end state
-holds; a `gap` names the record whose write the fixture refused ("The fixture's limit"). After the
-last run it prints the summary, which ends with these lines, in this order:
+It prints one line as each run ends: `eval: case <id> run <k>: pass|fail <reason>`. The reason
+names the writes the fixture refused, where it refused any ("The fixture's limit"), then the first
+expectation that does not hold, what was wanted and what the end state holds; where it names more
+than one of those, the first is printed and the rest counted behind `(and <n> more)`, so a run the
+fixture refused a write of shows that refusal first and its failed expectation in that count. A
+run that met every expectation prints its refusals too, as a pass. After the last run it prints
+the summary, which ends with these lines, in this order:
 
 ```
 eval: cost $<X> over <N> runs ($<X/N> a run), …; judge $<J> in <C> calls, $<J/N> a run (calibration $<K> in <M> calls[ across <S> shards]); $<R> more in <A> retried attempts, …; total $<X+J+K+R>
 eval: per-run pass rate <r> (95% interval <lo>–<hi>), <passes> of <runs> runs
-eval: fixture gaps: <g> runs of <c> cases, left out of every rate
+eval: fixture gaps: <g> runs of <c> cases had a write refused, counted in every rate
 eval: judge <model>: agreement <a> on <n> labelled assertions and denials
 eval: judge agreement 95% interval <lo>–<hi>, prompt <sha256, 12 hex>, calibration $<cost>[ in the shard of lowest agreement]
 eval: <units> units, k=<k>: pass^k <p> (95% interval <lo>–<hi>)
@@ -326,8 +329,8 @@ The out directory must be empty. An exclusive claim prevents two evals from writ
 case with the `unit` its labels.json names, null when it names none) and `judge` (the judge's
 settings, null when the eval
 calibrated no judge), `<out>/runs.tsv` one line a run, `case, run, outcome, cost, turns, turns with no cost,
-threads, wall seconds, exit, judge cost, judge calls` (the run's whole cost, its threads beside
-it), and `<out>/retries.tsv` one line for each retried attempt, `case, run, try, cost, turns, turns
+threads, wall seconds, exit, judge cost, judge calls, writes the fixture refused` (the run's whole
+cost, its threads beside it), and `<out>/retries.tsv` one line for each retried attempt, `case, run, try, cost, turns, turns
 with no cost, judge cost, judge calls`, with what it spent. `scripts/eval summarize <out>...` prints
 the summary of several out directories as one eval, for a run split across machines: each must
 hold every run its plan asked for, once, with each run's directory (`runs/<case>/<run>/`, whose

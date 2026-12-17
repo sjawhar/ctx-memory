@@ -142,7 +142,8 @@ judge_cost() {
 }
 
 # Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`; a write the fixture
-# refused is named in the reason (evals/score.jq). The judge's
+# refused is named in the reason, of a run that passed as well as one that failed
+# (evals/score.jq). The judge's
 score_run() {
     local report
     local -a judged=(--argjson judge '[]')
@@ -152,7 +153,7 @@ score_run() {
     # The reason holds the end state's own text, so it is flattened: a line break in it would
     # split the line the eval prints, and could fake another of its lines.
     printf '%s' "$report" | jq -r '
-        if .outcome == "pass" then "pass\t\(.met) of \(.total) expectations met"
+        if (.reasons | length) == 0 then "pass\t\(.met) of \(.total) expectations met"
         else "\(.outcome)\t\(.reasons[0])\(if (.reasons|length) > 1 then " (and \((.reasons|length) - 1) more)" else "" end); \(.met) of \(.total) expectations met"
         end
         | gsub("[\r\n]+"; " ")'

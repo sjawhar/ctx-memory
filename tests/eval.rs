@@ -1298,9 +1298,11 @@ fn a_refused_write_is_named_and_counted_beside_the_rates() -> Result<()> {
 }
 
 /// A run whose write the fixture refused and whose expectations all hold passes: a refusal can
-/// only cost a run that would otherwise pass, so a run that recovered is read as it scored.
+/// only cost a run that would otherwise pass, so a run that recovered is read as it scored. Its
+/// own line names the refusal all the same, so a reader of that line sees the fixture's limit
+/// without reading the summary's count.
 #[test]
-fn a_run_that_recovered_from_a_refusal_passes() -> Result<()> {
+fn a_run_that_recovered_from_a_refusal_passes_and_names_it() -> Result<()> {
     let end = [record(
         "questions/q.md",
         true,
@@ -1315,6 +1317,20 @@ fn a_run_that_recovered_from_a_refusal_passes() -> Result<()> {
         "questions/q.md\tstatus\topen\n",
         &end,
         &run,
+    )?;
+    assert_eq!(
+        text(&output),
+        "pass\tthe fixture refused 1 write(s) for a link to a record the case holds no file for: questions/q.md; 1 of 1 expectations met\n"
+    );
+    // A run with no refusal prints the plain pass line.
+    let plain = json!({"engine": "replay", "exit": 0, "started": 0, "ended": 0, "left": null,
+                       "threads": 1, "requested": ["echo:C1/100"], "gaps": [], "assigned": 1,
+                       "undone": []});
+    let output = score_files(
+        "eval-gap-none",
+        "questions/q.md\tstatus\topen\n",
+        &end,
+        &plain,
     )?;
     assert_eq!(text(&output), "pass\t1 of 1 expectations met\n");
     Ok(())
@@ -1361,13 +1377,18 @@ fn tree_hash(dir: &Path) -> Result<String> {
 /// harness writes.
 #[test]
 fn a_case_whose_tree_or_data_is_a_link_writes_nothing_through_it() -> Result<()> {
-    for (label, link, target, named) in [
-        ("eval-case-tree-link", "tree", "real-tree", "tree"),
+    for (label, link, target, why) in [
+        (
+            "eval-case-tree-link",
+            "tree",
+            "real-tree",
+            "the case's tree is a symlink",
+        ),
         (
             "eval-case-window-link",
             "data/windows/20261101T010000Z-0000",
             "real-window",
-            "data/windows/20261101T010000Z-0000",
+            "the case's data holds the symlink(s): data/windows/20261101T010000Z-0000",
         ),
     ] {
         let rig = Rig::new(label)?;
@@ -1381,10 +1402,7 @@ fn a_case_whose_tree_or_data_is_a_link_writes_nothing_through_it() -> Result<()>
         let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
         let printed = text(&output);
         assert_eq!(output.status.code(), Some(1), "{label}: {printed}");
-        let why = format!(
-            "exit 3: eval-run: the case's {} holds the symlink(s): {named}",
-            named.split('/').next().unwrap_or(named)
-        );
+        let why = format!("exit 3: eval-run: {why}");
         assert!(
             printed.contains(&format!(
                 "eval: case {CASE} run 1: error: could not be set up twice ({why})\n"
@@ -1402,6 +1420,38 @@ fn a_case_whose_tree_or_data_is_a_link_writes_nothing_through_it() -> Result<()>
             "{label}: the link's target changed"
         );
     }
+    Ok(())
+}
+
+/// The scratch directory's own name reaches no pattern: a `TMPDIR` holding `|`, which a `sed`
+/// expression would read as its delimiter, refuses a symlinked case as any other does.
+#[test]
+fn a_symlink_is_refused_whatever_the_scratch_directory_is_named() -> Result<()> {
+    let rig = Rig::new("eval-case-symlink-tmpdir")?;
+    let scratch = rig.root.join("tmp|dir[1]");
+    fs::create_dir_all(&scratch)?;
+    let outside = rig.root.join("outside");
+    fs::create_dir_all(&outside)?;
+    std::os::unix::fs::symlink(&outside, rig.cases.join(CASE).join("tree/questions/ext"))?;
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5"],
+        &[
+            ("STUB_WRITE", "1"),
+            ("TMPDIR", scratch.to_str().context("a UTF-8 path")?),
+        ],
+    )?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    let why = "exit 3: eval-run: the case's tree holds the symlink(s): tree/questions/ext";
+    assert!(
+        printed.contains(&format!(
+            "eval: case {CASE} run 1: error: could not be set up twice ({why})\n"
+        )),
+        "{printed}"
+    );
+    assert_eq!(rig.calls(), "", "no runner started: {printed}");
     Ok(())
 }
 
