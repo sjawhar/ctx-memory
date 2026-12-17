@@ -434,6 +434,45 @@ fn a_runner_that_failed_fails_the_run_and_a_bad_line_has_no_verdict() -> Result<
     Ok(())
 }
 
+/// An expected path is one as ctx's diff names a record: relative to the tree's root, with no
+/// empty, `.` or `..` part and no trailing `/`. A `changed` or `added` line looks its path up in
+/// the diff by its exact text, so `./questions/q.md\tchanged\tno` would hold whatever the run did to
+/// `questions/q.md`; each such path is a line the scorer cannot read. So is a line holding a
+/// carriage return, as a file saved with CRLF line ends gives: `open\r` would equal no value.
+#[test]
+fn an_expected_path_ctx_would_not_name_or_a_carriage_return_is_refused() -> Result<()> {
+    let end = [record(
+        "questions/q.md",
+        true,
+        &json!({"status": "open"}),
+        &[],
+    )];
+    for (n, (expect, want)) in [
+        ("./questions/q.md\tchanged\tno\n", "./questions/q.md"),
+        ("questions//q.md\tchanged\tno\n", "questions//q.md"),
+        ("/questions/q.md\tchanged\tno\n", "/questions/q.md"),
+        ("questions/q.md/\tchanged\tno\n", "questions/q.md/"),
+        (
+            "questions/../questions/q.md\tadded\tno\n",
+            "questions/../questions/q.md",
+        ),
+        ("questions/q.md\t!status\topen\r\n", "carriage return"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let output = score(&format!("eval-score-path-{n}"), expect, &end, 0)?;
+        let printed = text(&output);
+        assert_ne!(output.status.code(), Some(0), "{expect:?}: {printed}");
+        assert!(output.stdout.is_empty(), "{expect:?}: {printed}");
+        assert!(
+            printed.contains("expect.txt line 1") && printed.contains(want),
+            "{expect:?}: {printed}"
+        );
+    }
+    Ok(())
+}
+
 /// The scorer reads run.json and end.jsonl as evals/run-case.sh writes them. One that is not has
 /// no verdict, rather than one read with a default: a run.json without its engine would skip the
 /// threads check, a replay's without the threads it requested would count none undone, and an

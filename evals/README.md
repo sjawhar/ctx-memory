@@ -91,7 +91,10 @@ only the sessions named for its own run (`CTX_EXECUTION`), and a windows run sta
 verdict. `evals/score.jq` is the scorer.
 
 A blank line and a line that starts with `#` are no expectation. A line of fewer than three
-columns or more than four (a claim holds no tab), a `!` that names no field, the field `claims`
+columns or more than four (a claim holds no tab), a line holding a carriage return (a file saved
+with CRLF ends), a path ctx's diff would not name (absolute, ending in `/`, or with an empty, `.` or
+`..` part: `changed` and `added` look the path up in the diff by its text, so `./a.md changed no`
+would hold whatever the run did to `a.md`), a `!` that names no field, the field `claims`
 (the old form of a claim), a value with an empty alternative, a `changed`, `added` or `exists`
 value other than `yes` or `no`, and an empty claim cannot be read. `evals/expect.jq` reads
 expect.txt for the scorer, and `scripts/eval run` reads every case's with it before any run, so a

@@ -9,20 +9,27 @@
 # blank nor a comment (`#` first), as scripts/eval's content_lines skips them; claim is the line's
 # fourth column, or null. It stops with an error that names the file's line for a line that is not
 # `<path>\t<field>\t<value>[\t<claim>]` (a fifth column among them, as a claim with a tab gives),
-# a `!` that names no field, the old `claims` field, a value with an empty alternative (`contains`
-# would match any text by it), a changed, added or exists value other than yes or no (a `!` line
-# would hold by it whatever the end state holds), or an empty claim; and for a file that names no
-# expectation.
+# a line holding a carriage return (a file saved with CRLF ends: `open\r` would equal no value), a
+# path ctx's diff would not name (absolute, ending in `/`, or with an empty, `.` or `..` part: a
+# `changed` or `added` line looks its path up in the diff by its text, so `./a.md` would hold
+# whatever the run did to `a.md`), a `!` that names no field, the old `claims` field, a value with
+# an empty alternative (`contains` would match any text by it), a changed, added or exists value
+# other than yes or no (a `!` line would hold by it whatever the end state holds), or an empty
+# claim; and for a file that names no expectation.
 
 def expectations($text):
   [$text | split("\n") | to_entries[]
     | (.key + 1) as $n | .value as $line
     | select(($line | test("^[[:space:]]*$") or startswith("#")) | not)
     | ($line | split("\t")) as $f
-    | if ($f | length) > 4 then
+    | if $line | contains("\r") then
+        error("expect.txt line \($n) holds a carriage return: save it with LF line ends: \($line | gsub("\r"; "\\r"))")
+      elif ($f | length) > 4 then
         error("expect.txt line \($n) has a fifth column (a claim holds no tab): \($line)")
       elif ($f | length) < 3 or any($f[0:3][]; length == 0) then
         error("expect.txt line \($n) is not <path>\\t<field>\\t<value>[\\t<claim>]: \($line)")
+      elif ($f[0] | split("/") | any(IN("", ".", ".."))) then
+        error("expect.txt line \($n) expects \($f[0]), which is not a record path as ctx's diff names one: relative to the tree's root, with no empty, . or .. part: \($line)")
       elif ($f | length) == 4 and ($f[3] | test("^[[:space:]]*$")) then
         error("expect.txt line \($n): the claim is empty: \($line)")
       else
