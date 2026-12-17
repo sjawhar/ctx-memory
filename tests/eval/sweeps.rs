@@ -189,6 +189,187 @@ fn a_sweep_in_flight_ends_what_its_run_left_though_a_signal_ends_the_eval() -> R
     Ok(())
 }
 
+/// A left-over that keeps forking is ended with all it forked: a process forked while the session
+/// was read is in the next reading, and the session is read again until a reading finds none, both
+/// after the run ends and at a stop. The left-over forks a `sleep 600` every 0.2 s and each reading
+/// is slowed by 3 s, so one reading alone misses some; one that forked 3 times, all before the run
+/// ended, is the control.
+#[test]
+fn a_left_over_that_keeps_forking_leaves_nothing_behind() -> Result<()> {
+    for (label, forks, stop) in [
+        ("eval-fork-during-sweep", "", false),
+        ("eval-fork-before-sweep", "3", false),
+        ("eval-fork-during-stop", "", true),
+    ] {
+        let rig = Rig::new(label)?;
+        watch_scans(&rig)?;
+        let forker = rig.root.join("forker");
+        let mut env = vec![
+            ("STUB_FORKER", utf8(&forker)?),
+            ("STUB_FORKS", forks),
+            ("STUB_SCAN_DELAY", "3"),
+        ];
+        let max_cost = if stop {
+            env.extend([("STUB_COST", "1.5"), ("STUB_SLEEP", "600")]);
+            "1"
+        } else {
+            env.push(("STUB_WRITE", "1"));
+            "5"
+        };
+        let output = rig.run("out", "1", &["--max-cost", max_cost], &env)?;
+        let survivors = rig.survivors()?;
+        kill_all(&survivors);
+        let printed = text(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(stop)),
+            "{label}: {printed}"
+        );
+        assert!(
+            survivors.is_empty(),
+            "{label}: {} processes outlived the eval: {survivors:#?}",
+            survivors.len()
+        );
+    }
+    Ok(())
+}
+
+/// The rig's sentinels still running.
+fn sentinels(rig: &Rig) -> Result<Vec<String>> {
+    Ok(rig
+        .survivors()?
+        .into_iter()
+        .filter(|line| line.contains("ctx-eval-sentinel"))
+        .collect())
+}
+
+/// A sentinel ends with the eval, however the eval ends: a KILL leaves the eval no cleanup, and the
+/// sentinel of the run then in flight, which watches the eval's process, ends within about a
+/// second. The control is an eval that exits as it should. The test ends the run the KILL leaves.
+#[test]
+fn a_killed_eval_leaves_no_sentinel() -> Result<()> {
+    for (label, kill) in [
+        ("eval-sentinel-killed", true),
+        ("eval-sentinel-exit", false),
+    ] {
+        let rig = Rig::new(label)?;
+        let turned = rig.root.join("turned");
+        let mut command = rig.command("out", "1", "1", free_ports(1)?);
+        command
+            .args(["--installed", "--max-cost", "5"])
+            .stdout(fs::File::create(rig.root.join("eval.out"))?)
+            .stderr(Stdio::from(fs::File::create(rig.root.join("eval.err"))?));
+        if kill {
+            command.env("STUB_TOUCH", &turned).env("STUB_SLEEP", "600");
+        } else {
+            command.env("STUB_WRITE", "1");
+        }
+        let mut eval = command.spawn()?;
+        let mut before = Vec::new();
+        if kill {
+            let deadline = Instant::now() + Duration::from_secs(600);
+            while !turned.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            before = sentinels(&rig)?;
+            Command::new("kill")
+                .args(["-KILL", &eval.id().to_string()])
+                .status()?;
+        }
+        let status = eval.wait()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut left = sentinels(&rig)?;
+        while !left.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+            left = sentinels(&rig)?;
+        }
+        // The run a KILLed eval leaves runs on, its runner asleep: end its whole session.
+        let survivors = rig.survivors()?;
+        for line in survivors.iter().filter(|line| line.contains("run-case.sh")) {
+            if let Some((leader, _)) = line.split_once(':') {
+                let _ = Command::new("pkill").args(["-KILL", "-s", leader]).status();
+            }
+        }
+        kill_all(&rig.survivors()?);
+        let printed = format!(
+            "{}{}",
+            fs::read_to_string(rig.root.join("eval.out"))?,
+            fs::read_to_string(rig.root.join("eval.err"))?
+        );
+        if kill {
+            anyhow::ensure!(
+                !before.is_empty(),
+                "{label}: no sentinel before the KILL: {printed}"
+            );
+        } else {
+            assert_eq!(status.code(), Some(0), "{label}: {printed}");
+        }
+        assert!(left.is_empty(), "{label}: sentinels left: {left:#?}");
+    }
+    Ok(())
+}
+
+/// A sweep that outlives an eval ended by a KILL reads the session no more once the session's
+/// sentinel has ended with the eval, since its number may then be another session's: the eval gets
+/// the KILL as the sweep's first, slowed, reading starts, while a left-over that keeps forking would
+/// call for a second. Every reading the sweep made found the sentinel running.
+#[test]
+fn a_sweep_stops_reading_once_its_sentinel_ends() -> Result<()> {
+    let rig = Rig::new("eval-sweep-orphaned")?;
+    watch_scans(&rig)?;
+    let log = rig.root.join("scans.log");
+    let started = rig.root.join("scan-started");
+    let forker = rig.root.join("forker");
+    let mut eval = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args(["--installed", "--max-cost", "5"])
+        .env("STUB_WRITE", "1")
+        .env("STUB_FORKER", &forker)
+        .env("STUB_SCAN_LOG", &log)
+        .env("STUB_SCAN_STARTED", &started)
+        .env("STUB_SCAN_DELAY", "6")
+        .stdout(fs::File::create(rig.root.join("eval.out"))?)
+        .stderr(Stdio::from(fs::File::create(rig.root.join("eval.err"))?))
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while !started.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let reached = started.exists();
+    Command::new("kill")
+        .args(["-KILL", &eval.id().to_string()])
+        .status()?;
+    eval.wait()?;
+    // The sweep, a subshell of the eval's, runs on; wait for it to end.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while rig
+        .survivors()?
+        .iter()
+        .any(|line| line.contains("scripts/eval"))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let sweeping = rig
+        .survivors()?
+        .into_iter()
+        .filter(|line| line.contains("scripts/eval"))
+        .collect::<Vec<_>>();
+    // The left-over the stopped sweep leaves forks on: end it first, then all it started.
+    if let Ok(pid) = fs::read_to_string(&forker) {
+        let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+    }
+    kill_all(&rig.survivors()?);
+    let scans = fs::read_to_string(&log).unwrap_or_default();
+    anyhow::ensure!(reached, "no sweep started: {scans:?}");
+    assert!(sweeping.is_empty(), "the sweep never ended: {sweeping:#?}");
+    assert!(
+        !scans.is_empty() && scans.lines().all(|line| line == "with"),
+        "a reading of the session with no sentinel: {scans:?}"
+    );
+    Ok(())
+}
+
 /// The turns a finished run's left-over logs before its sweep ends it count in the run's cost: the
 /// run is concluded once the sweep ends, so runs.tsv, which the summary's cost reads, holds the
 /// cost the job log holds. The left-over logs a turn of $0.001 every 0.25 s, and the sweep is

@@ -316,8 +316,10 @@ stops waiting, and removes the container once the create ends, or ends the creat
 container when it does not end. It waits for each run before the eval exits. What a finished local
 run or judging left behind in its session ends before the run is concluded, so its cost holds every
 turn: the eval ends every process of that session, in the background while the cost watch goes on,
-with the session's own number kept for it by a process the eval started in it, and a signal that
-ends the eval does not end that, which the eval waits for before it exits. The cap uses
+reading the session again until a reading finds none, since a process can fork while it is read.
+A process the eval starts in each session keeps the session's own number for it while it is read,
+and ends with the eval, however the eval ends. A signal that ends the eval does not end that
+sweep, which the eval waits for before it exits; a stop ends a session the same way. The cap uses
 unrounded costs, and the stop line shows the reading it was decided on to six decimals. It reads
 costs as turns end, so a turn in flight and turns of runs in parallel can take the total past the
 cap: it is a stop on observed cost, not a hard ceiling. A run that has no verdict (exit 3) is tried

@@ -63,6 +63,30 @@ time.sleep(600)
     waited=0
     while [ ! -f "$STUB_NAMED_CHILD" ] && [ "$waited" -lt 600 ]; do sleep 0.1; waited=$((waited + 1)); done
 fi
+# STUB_FORKER: a child of the run's session, in a process group of its own, that ignores TERM and
+# starts a `sleep 600`, which ignores TERM too, every 0.2 s, each named for that file, until it is
+# ended; with STUB_FORKS=<n> it starts n of them and then only lives on. It writes its process id
+# to that file before its first; a later call starts no other.
+if [ -n "${STUB_FORKER:-}" ] && [ ! -f "$STUB_FORKER" ]; then
+    python3 -c '
+import os, signal, sys, time
+os.setpgid(0, 0)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1] + ".tmp", "w") as ids:
+    ids.write("%d\n" % os.getpid())
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+forks = int(sys.argv[2]) if sys.argv[2] else None
+started = 0
+while forks is None or started < forks:
+    if os.fork() == 0:
+        os.execvp("sleep", ["left-over " + sys.argv[1], "600"])
+    started += 1
+    time.sleep(0.2)
+time.sleep(600)
+' "$STUB_FORKER" "${STUB_FORKS:-}" </dev/null >/dev/null 2>&1 &
+    waited=0
+    while [ ! -f "$STUB_FORKER" ] && [ "$waited" -lt 600 ]; do sleep 0.1; waited=$((waited + 1)); done
+fi
 printf '{"type":"message_end","severity":"INFO","cost":%s}\n' "${STUB_COST:-0.01}"
 # STUB_TOUCH: a file the call makes once its turn's cost is in the job log.
 [ -z "${STUB_TOUCH:-}" ] || : >"$STUB_TOUCH"
