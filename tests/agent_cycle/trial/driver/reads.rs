@@ -371,6 +371,80 @@ fn thread_trial_marks_a_cross_or_review_session_unknown_for_a_resolve_it_cannot_
     Ok(())
 }
 
+/// A message whose answer is over the read limit comes back in parts (`runner/ctx-record.ts`).
+/// Run A's worker read every part of the answer: it read the message, so `read_by` names it and
+/// what it read is known. Run B's worker read every part but one: it read none of the message as
+/// a whole, so `read_by` does not name it, but what it read is still known, so it is not
+/// UNKNOWN. Control: run C's worker read every part of an answer whose parts join into no JSON,
+/// which is `unparsed` and makes it UNKNOWN, so the trial can see an answer read in parts that it
+/// cannot read.
+#[test]
+fn thread_trial_reads_a_message_read_in_parts_once_every_part_is_read() -> Result<()> {
+    let rig = Rig::new()?;
+    put_reviews(&rig)?;
+    let pointer = "echo:C0EXAMPLE01/reply";
+    let answer = real_answer(&rig, &["--json", "resolve", pointer])?;
+    ensure!(
+        answer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&answer.stderr)
+    );
+    let answer = String::from_utf8(answer.stdout)?;
+    let answer = answer.trim_end_matches('\n');
+    let events = |calls: &[crate::fixtures::PartCall]| -> String {
+        calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                read_call(
+                    &format!("part-{index}"),
+                    "ctx_resolve",
+                    &call.args,
+                    Some((&call.text, call.details.clone(), false)),
+                )
+            })
+            .collect()
+    };
+    let whole = crate::fixtures::resolve_parts(pointer, answer, 3);
+    ensure!(whole.len() == 3, "the answer was not cut into 3 parts");
+    let unjoinable =
+        crate::fixtures::resolve_parts(pointer, answer.get(1..).context("an empty answer")?, 3);
+    for (run, calls) in [
+        ("A", whole.clone()),
+        ("B", whole.into_iter().take(2).collect()),
+        ("C", unjoinable),
+    ] {
+        std::fs::write(
+            rig.root.join(format!("read-events-trial-{run}")),
+            events(&calls),
+        )?;
+    }
+    let out = rig.run(false, false)?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reads = std::fs::read_to_string(rig.root.join("out/c3-reads.tsv"))?;
+    for (run, read_by) in [("A", "trial-A.r1w1"), ("B", "-"), ("C", "-")] {
+        let row = table_row(&reads, &[run, "decisions/example.md"])?;
+        assert_eq!(row.get(3), Some(&read_by), "run {run}: {reads}");
+    }
+    assert_eq!(
+        rig.json("summary.json")?.pointer("/reads_unknown"),
+        Some(&json!({"A": [], "B": [], "C": ["trial-C.r1w1"]}))
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "thread-trial: reads: trial-C.r1w1 has a resolve that ended unparsed; what it read is \
+             UNKNOWN"
+        ),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// A cross chunk resolves the pointer of each note it judges, so a chunk with no resolve row
 /// read nothing of what it wrote: UNKNOWN. A cite gate judges the notes a chunk left uncited
 /// and may correctly resolve nothing, so no resolve row of its own is not UNKNOWN.

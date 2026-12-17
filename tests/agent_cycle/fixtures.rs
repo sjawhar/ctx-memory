@@ -253,3 +253,55 @@ pub(super) fn write_executable(path: &Path, text: &str) -> Result<()> {
     );
     Ok(())
 }
+
+/// One call a session makes for a part of a long answer.
+#[derive(Clone)]
+pub(super) struct PartCall {
+    /// The call's arguments.
+    pub(super) args: serde_json::Value,
+    /// The text of its end: the part's JSON.
+    pub(super) text: String,
+    /// The details of its end.
+    pub(super) details: serde_json::Value,
+}
+
+/// The `ctx_resolve` calls that read `answer`, ctx's JSON answer to a resolve of `pointer` alone
+/// less its final newline, in at most `count` parts (fewer when equal cuts of its characters need
+/// fewer), in the shape `runner/ctx-record.ts` returns an answer over its read limit: each part's
+/// text is `{pointer, sha256, part, parts, text}`, the texts joining into `answer`, and its
+/// details `{exitCode, bytes, part, parts, sha256}`. The first part is asked for with the pointer
+/// alone, and each later one with its index and the sha256 of `answer`, part 1 first. The tool
+/// cuts by bytes; any cut joins the same, so this cuts by characters.
+pub(super) fn resolve_parts(pointer: &str, answer: &str, count: usize) -> Vec<PartCall> {
+    use serde_json::json;
+    use sha2::Digest as _;
+
+    let sha256 = format!("{:x}", sha2::Sha256::digest(answer.as_bytes()));
+    let characters: Vec<char> = answer.chars().collect();
+    let chunks: Vec<&[char]> = characters
+        .chunks(characters.len().div_ceil(count.max(1)).max(1))
+        .collect();
+    let parts = chunks.len();
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let part = index + 1;
+            let args = if part == 1 {
+                json!({"pointers": [pointer]})
+            } else {
+                json!({"pointers": [pointer], "part": part, "sha256": sha256})
+            };
+            let text = json!({"pointer": pointer, "sha256": sha256, "part": part, "parts": parts,
+                "text": chunk.iter().collect::<String>()})
+            .to_string();
+            let details = json!({"exitCode": 0, "bytes": answer.len() + 1, "part": part,
+                "parts": parts, "sha256": sha256});
+            PartCall {
+                args,
+                text,
+                details,
+            }
+        })
+        .collect()
+}

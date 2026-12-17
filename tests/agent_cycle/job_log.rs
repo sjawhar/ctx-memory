@@ -1433,3 +1433,80 @@ fn a_resolve_call_names_its_pointers_in_a_pointers_shape() -> Result<()> {
     );
     Ok(())
 }
+
+/// A `ctx_resolve` answer over the read limit to one pointer comes back in parts
+/// (`runner/ctx-record.ts`), and the job log names which part each call returned, how many the
+/// answer has and the answer's sha256, so a query can tell a message read in parts from one read
+/// whole, and see whether every part of one version was read. Its control, in the same test: a
+/// whole answer carries none of the fields, details whose part is no number add none, and a
+/// sha256 that is not 64 hex digits is left out.
+#[test]
+fn a_part_of_a_long_answer_is_named_with_its_index_count_and_sha256() -> Result<()> {
+    let pointer = "echo:C0EXAMPLE01/1";
+    let sha256 = "a".repeat(64);
+    let part = |id: &str, part: u64, asked: &Value, sha256: &str| {
+        [
+            start(id, "ctx_resolve", asked),
+            end(
+                id,
+                "ctx_resolve",
+                &json!({"pointer": pointer, "sha256": sha256, "part": part, "parts": 2,
+                    "text": "SECRET"})
+                .to_string(),
+                &json!({"exitCode": 0, "bytes": 300_000, "part": part, "parts": 2,
+                    "sha256": sha256}),
+                false,
+            ),
+        ]
+    };
+    let mut events = Vec::new();
+    events.extend(part("r0", 1, &json!({"pointers": [pointer]}), &sha256));
+    events.extend(part(
+        "r1",
+        2,
+        &json!({"pointers": [pointer], "part": 2, "sha256": sha256}),
+        &sha256,
+    ));
+    events.extend(part(
+        "r2",
+        1,
+        &json!({"pointers": [pointer]}),
+        "SECRET-not-a-hash",
+    ));
+    for (id, details) in [
+        ("r3", json!({"exitCode": 0, "bytes": 2})),
+        (
+            "r4",
+            json!({"exitCode": 0, "bytes": 2, "part": "1", "parts": 2}),
+        ),
+    ] {
+        events.push(start(id, "ctx_resolve", &json!({"pointers": [pointer]})));
+        events.push(end(id, "ctx_resolve", "{}", &details, false));
+    }
+    let log = summarized(&stdout_of(&events))?;
+    let line = |fields: Value| {
+        tool_line(
+            "INFO",
+            &merged(
+                json!({"tool": "ctx_resolve", "command": "resolve", "pointers": [pointer],
+                    "result": "ok"}),
+                &fields,
+            ),
+        )
+    };
+    assert_eq!(
+        lines_of(&log, "tool_call")?,
+        [
+            line(json!({"part": 1, "parts": 2, "sha256": sha256})),
+            line(json!({"part": 2, "parts": 2, "sha256": sha256})),
+            line(json!({"part": 1, "parts": 2})),
+            line(json!({})),
+            line(json!({})),
+        ]
+    );
+    ensure!(
+        !serde_json::to_string(&log)?.contains("SECRET"),
+        "a part's text or a sha256 that is no hash reached the job log"
+    );
+    Ok(())
+}

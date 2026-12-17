@@ -11,9 +11,17 @@
  * in one is read as an option or as shell.
  *
  * A read returns ctx's JSON answer whole, or refuses one longer than READ_LIMIT_BYTES and returns
- * none of it: a guarded write built on a cut read would drop what the read lost. A refused answer
- * is never paged: a page of one JSON envelope is not JSON, and two pages can come from two
- * versions of a record that another session wrote between them.
+ * none of it: a guarded write built on a cut read would drop what the read lost. The one answer it
+ * returns in parts is ctx_resolve's of one pointer without thread, one message that no smaller ask
+ * can return whole. Paging an answer had two faults: a page of one JSON envelope is not JSON, and
+ * two pages can come from two versions of a message that changed between them. A part has
+ * neither: it is JSON of its own, `{pointer, sha256, part, parts, text}`, whose texts join into
+ * ctx's answer byte for byte, and every part comes from the one copy of that answer the tool keeps
+ * for the session, named by its sha256, so the parts never mix two versions. Several pointers and
+ * a thread are still refused, though parts would fix those faults for them too: a smaller ask
+ * (fewer pointers, a smaller newest) returns each message whole, with nothing to join, and a
+ * thread's refusal keeps its count of the messages left out as unread. A record over the limit is
+ * refused too.
  *
  * Several records go together as one JSON list to `ctx record put --batch -`, which the server
  * checks against the tree with all of them in it and commits in one commit, so new records that
@@ -23,6 +31,8 @@
  * put that takes the link out: removed alone it would leave a link with no record, which the
  * server refuses.
  */
+import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,9 +41,29 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 /**
  * The most a read tool returns, in bytes: 1.19 times the largest thread and 1.63 times the largest
- * record measured, and about 65,000 tokens.
+ * record measured, and about 65,000 tokens of plain text. A part of an answer returned in parts
+ * holds ctx's JSON escaped again, so text full of quotes and backslashes takes more: one such part
+ * measured about 118,000 tokens.
  */
 const READ_LIMIT_BYTES = 262144;
+
+/**
+ * The longest pointer ctx_resolve takes, in characters: ctx's own limit, MAX_POINTER_BYTES in
+ * src/source/mod.rs, 2,048 bytes, which no source may exceed. A character takes at least one byte,
+ * so every pointer ctx stores passes.
+ */
+const POINTER_CHARACTERS = 2048;
+
+/**
+ * The least room, in bytes, a part must leave for its text: a part's other fields, the pointer
+ * escaped among them, may take the rest. A pointer within POINTER_CHARACTERS takes at most 12,288
+ * bytes, so this refuses nothing the schema lets through; it keeps a change to that cap from
+ * cutting an answer into one part per character.
+ */
+const PART_TEXT_ROOM_BYTES = READ_LIMIT_BYTES / 2;
+
+/** How many answers read in parts the tool keeps for a session, the newest first. */
+const KEPT_ANSWERS = 4;
 
 /** The seven read tools; each runs one read subcommand of `ctx --json`. */
 type ReadTool =
@@ -50,8 +80,8 @@ function askInstead(tool: ReadTool, argv: string[]): string {
 	switch (tool) {
 		case "ctx_resolve":
 			return argv.includes("--thread")
-				? "Ask again with fewer pointers, or a smaller newest, and count the messages left out as unread."
-				: "Resolve fewer pointers in one call.";
+				? "Ask again with fewer pointers, or a smaller newest, and count the messages left out as unread. If newest 1 is refused too, read the messages you need each by its own pointer, without thread: an answer to one pointer comes back in parts."
+				: "Resolve fewer pointers in one call: an answer to one pointer comes back in parts.";
 		case "ctx_record_show":
 			return "This record cannot be read whole here: write nothing to it, and name it in your report as too long to read.";
 		case "ctx_search":
@@ -67,11 +97,25 @@ function askInstead(tool: ReadTool, argv: string[]): string {
 	}
 }
 
+/** What `ctx --json <argv>` printed and how it exited. */
+type CtxRun = { stdout: ArrayBuffer; stderr: string; exitCode: number };
+
 /**
- * Runs `ctx --json <argv>` for read tool `tool`. A missing record (exit 2) or a pointer that names
- * no message (exit 1) fails with ctx's own JSON answer, which the job log reads as exit-<n>.
+ * What a read tool's details say of ctx's answer: how ctx exited and the answer's bytes, its final
+ * newline among them; with `tooLong` when the tool refused the answer as over READ_LIMIT_BYTES, or,
+ * for a part of an answer ctx_resolve returns in parts, which part it is, how many parts the answer
+ * has and the answer's sha256. runner/lib/sessions.sh reads these fields for the job log.
  */
-async function readCtx(tool: ReadTool, argv: string[], signal: AbortSignal | undefined) {
+type ReadDetails =
+	| { exitCode: number; bytes: number }
+	| { exitCode: number; bytes: number; tooLong: true }
+	| { exitCode: number; bytes: number; part: number; parts: number; sha256: string };
+
+/** What a read tool returns: ctx's answer, a part of it, or why none of it came back. */
+type ReadResult = { content: { type: "text"; text: string }[]; details: ReadDetails; isError: boolean };
+
+/** Runs `ctx --json <argv>`. */
+async function runCtx(argv: string[], signal: AbortSignal | undefined): Promise<CtxRun> {
 	const child = Bun.spawn(["ctx", "--json", ...argv], {
 		stdin: "ignore",
 		stdout: "pipe",
@@ -83,25 +127,202 @@ async function readCtx(tool: ReadTool, argv: string[], signal: AbortSignal | und
 		new Response(child.stderr).text(),
 		child.exited,
 	]);
+	return { stdout, stderr, exitCode };
+}
+
+/** ctx's answer, `stdout` less its final newline: what a read tool returns of it. */
+function answerText(stdout: ArrayBuffer): string {
+	const text = new TextDecoder().decode(stdout);
+	return text.endsWith("\n") ? text.slice(0, -1) : text;
+}
+
+/**
+ * Read tool `tool`'s refusal of `run`, ctx's answer over READ_LIMIT_BYTES: none of it, and
+ * `advice` on what to ask instead.
+ */
+function tooLongReply(tool: ReadTool, run: CtxRun, advice: string): ReadResult {
+	const bytes = run.stdout.byteLength;
+	return {
+		content: [
+			{
+				type: "text",
+				text: `answer too long: ${bytes} bytes, over the ${READ_LIMIT_BYTES}-byte limit of ${tool}; nothing of it was returned. ${advice}`,
+			},
+		],
+		details: { exitCode: run.exitCode, bytes, tooLong: true },
+		isError: true,
+	};
+}
+
+/**
+ * What read tool `tool` returns of `run`, ctx's answer to `argv`. A missing record (exit 2) or a
+ * pointer that names no message (exit 1) fails with ctx's own JSON answer, which the job log reads
+ * as exit-<n>.
+ */
+function readReply(tool: ReadTool, argv: string[], run: CtxRun): ReadResult {
+	const { stdout, stderr, exitCode } = run;
 	const bytes = stdout.byteLength;
-	const reply = (text: string, isError: boolean, tooLong = false) => ({
-		content: [{ type: "text" as const, text }],
-		details: tooLong ? { exitCode, bytes, tooLong } : { exitCode, bytes },
+	if (bytes > READ_LIMIT_BYTES) return tooLongReply(tool, run, askInstead(tool, argv));
+	const reply = (text: string, isError: boolean): ReadResult => ({
+		content: [{ type: "text", text }],
+		details: { exitCode, bytes },
 		isError,
 	});
-	if (bytes > READ_LIMIT_BYTES) {
-		return reply(
-			`answer too long: ${bytes} bytes, over the ${READ_LIMIT_BYTES}-byte limit of ${tool}; nothing of it was returned. ${askInstead(tool, argv)}`,
-			true,
-			true,
-		);
-	}
 	if (bytes === 0) {
 		const subcommand = argv[0] === "record" ? "record show" : argv[0];
 		return reply(stderr.trim() || `ctx ${subcommand} exited ${exitCode}`, true);
 	}
-	const text = new TextDecoder().decode(stdout);
-	return reply(text.endsWith("\n") ? text.slice(0, -1) : text, exitCode !== 0);
+	return reply(answerText(stdout), exitCode !== 0);
+}
+
+/** Runs `ctx --json <argv>` for read tool `tool`, and returns what readReply makes of it. */
+async function readCtx(tool: ReadTool, argv: string[], signal: AbortSignal | undefined) {
+	return readReply(tool, argv, await runCtx(argv, signal));
+}
+
+/**
+ * The bytes JSON.stringify writes for each ASCII character inside a string: 2 for `"`, `\` and
+ * the control characters with a short escape, 6 for the other control characters, 1 for the rest.
+ */
+const ASCII_JSON_BYTES = Array.from(
+	{ length: 128 },
+	(_, code) => JSON.stringify(String.fromCharCode(code)).length - 2,
+);
+
+/** The bytes `character`, one code point, takes inside a JSON string as JSON.stringify writes it. */
+function jsonBytes(character: string): number {
+	const code = character.codePointAt(0) ?? 0;
+	return ASCII_JSON_BYTES[code] ?? Buffer.byteLength(JSON.stringify(character)) - 2;
+}
+
+/**
+ * `text`, ctx's answer to a resolve of `pointer` whose sha256 is `sha256`, as parts that are each
+ * the JSON `{pointer, sha256, part, parts, text}` within READ_LIMIT_BYTES, or undefined when the
+ * part's other fields leave less than PART_TEXT_ROOM_BYTES for its text. Each part holds as much as
+ * fits, its numbers given room as wide as `text.length` could need, so a part ends a few bytes
+ * short of the limit. Each part's text ends at a whole code point, so the texts joined in order
+ * are `text`, byte for byte.
+ */
+function cutIntoParts(pointer: string, sha256: string, text: string): string[] | undefined {
+	// The bytes of a part whose text is empty, its numbers as wide as any part of `text` can have.
+	const frame = Buffer.byteLength(
+		JSON.stringify({ pointer, sha256, part: text.length, parts: text.length, text: "" }),
+	);
+	const room = READ_LIMIT_BYTES - frame;
+	if (room < PART_TEXT_ROOM_BYTES) return undefined;
+	const texts: string[] = [];
+	let start = 0;
+	let end = 0;
+	let used = 0;
+	for (const character of text) {
+		const size = jsonBytes(character);
+		if (used + size > room) {
+			texts.push(text.slice(start, end));
+			start = end;
+			used = 0;
+		}
+		used += size;
+		end += character.length;
+	}
+	texts.push(text.slice(start));
+	return texts.map((piece, index) => {
+		const part = JSON.stringify({ pointer, sha256, part: index + 1, parts: texts.length, text: piece });
+		if (Buffer.byteLength(part) > READ_LIMIT_BYTES) {
+			throw new Error(`ctx_resolve cut ${pointer}'s answer into a part over ${READ_LIMIT_BYTES} bytes`);
+		}
+		return part;
+	});
+}
+
+/**
+ * An answer over READ_LIMIT_BYTES to a resolve of one pointer, kept whole as its parts, with the
+ * sha256 of its text, how ctx exited and the answer's bytes.
+ */
+type LongAnswer = {
+	readonly sha256: string;
+	readonly exitCode: number;
+	readonly bytes: number;
+	readonly parts: readonly string[];
+};
+
+/**
+ * Part `part` of `answer` as ctx_resolve returns it: the part's JSON, with the part, the count and
+ * the answer's sha256 in its details too, and an error when ctx's exit was.
+ */
+function partReply(answer: LongAnswer, part: number): ReadResult {
+	const text = answer.parts[part - 1];
+	if (text === undefined) {
+		throw new Error(
+			`the answer with sha256 ${answer.sha256} has ${answer.parts.length} parts; part ${part} is none of them`,
+		);
+	}
+	return {
+		content: [{ type: "text", text }],
+		details: {
+			exitCode: answer.exitCode,
+			bytes: answer.bytes,
+			part,
+			parts: answer.parts.length,
+			sha256: answer.sha256,
+		},
+		isError: answer.exitCode !== 0,
+	};
+}
+
+/**
+ * The answers over READ_LIMIT_BYTES to a resolve of one pointer that this session read, each kept
+ * whole under its pointer with the sha256 of its text, so every part the session asks for comes
+ * from the answer it names. A pointer keeps only the answer of its newest read: once a session
+ * reads a message again, whether its answer comes back whole or in parts, a part of the older
+ * answer is refused, and it reads the newer one from part 1. Only the KEPT_ANSWERS newest answers
+ * are kept.
+ */
+class LongAnswers {
+	readonly #answers = new Map<string, LongAnswer>();
+
+	/** Drops the answer kept for `pointer`, which the session reads again. */
+	forget(pointer: string) {
+		this.#answers.delete(pointer);
+	}
+
+	/**
+	 * Keeps `run`, ctx's answer to a resolve of `pointer` alone, and returns its part 1; or refuses
+	 * it, as a read tool refuses an answer over the limit, when the pointer leaves a part too little
+	 * room for text. The caller dropped the answer kept for `pointer` (forget) before ctx ran.
+	 */
+	first(pointer: string, run: CtxRun): ReadResult {
+		const text = answerText(run.stdout);
+		const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
+		const parts = cutIntoParts(pointer, sha256, text);
+		if (parts === undefined) {
+			return tooLongReply(
+				"ctx_resolve",
+				run,
+				"Its pointer leaves a part too little room to return it in parts.",
+			);
+		}
+		for (const kept of this.#answers.keys()) {
+			if (this.#answers.size < KEPT_ANSWERS) break;
+			this.#answers.delete(kept);
+		}
+		const answer: LongAnswer = { sha256, exitCode: run.exitCode, bytes: run.stdout.byteLength, parts };
+		this.#answers.set(pointer, answer);
+		return partReply(answer, 1);
+	}
+
+	/** Part `part` of the answer to `pointer` whose sha256 is `sha256`, which must be kept. */
+	part(pointer: string, sha256: string, part: number): ReadResult {
+		const answer = this.#answers.get(pointer);
+		if (answer === undefined || answer.sha256 !== sha256) {
+			throw new Error(
+				`no answer with sha256 ${sha256} is kept for ${pointer}: the message was read again since, ` +
+					`${KEPT_ANSWERS} other answers were read in parts since, or it was never read in parts ` +
+					"here. Read it again from part 1: ask with this pointer alone, no part and no sha256, then ask " +
+					"for each later part with the sha256 that part 1 names.",
+			);
+		}
+		return partReply(answer, part);
+	}
 }
 
 /**
@@ -179,6 +400,9 @@ async function removeRecord(
 
 export default function (pi: ExtensionAPI) {
 	const z = pi.zod;
+	// Each session is an omp process of its own (run-cycle.sh), which calls this function once, so
+	// the answers kept here are that session's alone.
+	const longAnswers = new LongAnswers();
 	const digest = z.string().regex(/^[0-9a-f]{64}$/);
 	const sha256 = z.string().regex(/^([0-9a-f]{64}|absent)$/);
 	const recordFile = z.object({
@@ -298,10 +522,21 @@ export default function (pi: ExtensionAPI) {
 		description:
 			"Read the messages that pointers name: `ctx --json resolve [--thread] [--newest <n>] -- " +
 			"<pointer>…`. With thread, each pointer's whole thread; with newest too, only its newest " +
-			"messages, and omitted_messages counts the rest." +
-			whole,
+			"messages, and omitted_messages counts the rest. It returns ctx's JSON answer whole. An " +
+			`answer over ${READ_LIMIT_BYTES} bytes to one pointer without thread comes back in parts: ` +
+			"each part is JSON, {pointer, sha256, part, parts, text}, and the texts of parts 1 to parts, " +
+			"joined in that order, are ctx's whole JSON answer, whose sha256 that is. Ask for each later " +
+			"part, or a part again, with the same one pointer, part and that sha256: every part comes from " +
+			"the one answer the tool keeps for this session, and ctx is not asked again. Reading the pointer " +
+			"again drops that answer, so a part of it is refused, and the tool keeps only the " +
+			`${KEPT_ANSWERS} newest answers read in parts. An answer over ${READ_LIMIT_BYTES} bytes to ` +
+			"several pointers or to a thread is refused: the tool returns none of it and says what to ask instead.",
 		parameters: z.object({
-			pointers: z.array(z.string()).min(1).max(50).describe("The pointers to read, such as echo:C0EXAMPLE01/1"),
+			pointers: z
+				.array(z.string().min(1).max(POINTER_CHARACTERS))
+				.min(1)
+				.max(50)
+				.describe(`The pointers to read, such as echo:C0EXAMPLE01/1, each at most ${POINTER_CHARACTERS} characters`),
 			thread: z.boolean().optional().describe("Read each pointer's whole thread"),
 			newest: z
 				.number()
@@ -310,11 +545,27 @@ export default function (pi: ExtensionAPI) {
 				.max(1000)
 				.optional()
 				.describe("With thread: read only this many of the newest messages of each thread"),
+			part: z
+				.number()
+				.int()
+				.min(1)
+				.optional()
+				.describe("With sha256: the part of a long answer to return, such as 2 for the second"),
+			sha256: digest.optional().describe("With part: the sha256 that part 1 of the long answer names"),
 		}),
 		approval: "read",
 		loadMode: "essential",
-		execute: (_id, params, signal) => {
+		execute: async (_id, params, signal) => {
 			if (params.newest !== undefined && params.thread !== true) throw new Error("newest needs thread");
+			const [pointer, ...others] = params.pointers;
+			const single = pointer !== undefined && others.length === 0 && params.thread !== true;
+			if (params.part !== undefined || params.sha256 !== undefined) {
+				if (params.part === undefined || params.sha256 === undefined) {
+					throw new Error("part and sha256 go together: name the sha256 that part 1 of the answer names");
+				}
+				if (!single) throw new Error("a part is of an answer to one pointer without thread");
+				return longAnswers.part(pointer, params.sha256, params.part);
+			}
 			const argv = [
 				"resolve",
 				...(params.thread ? ["--thread"] : []),
@@ -322,7 +573,10 @@ export default function (pi: ExtensionAPI) {
 				"--",
 				...params.pointers,
 			];
-			return readCtx("ctx_resolve", argv, signal);
+			if (single) longAnswers.forget(pointer);
+			const run = await runCtx(argv, signal);
+			if (single && run.stdout.byteLength > READ_LIMIT_BYTES) return longAnswers.first(pointer, run);
+			return readReply("ctx_resolve", argv, run);
 		},
 	});
 	pi.registerTool({

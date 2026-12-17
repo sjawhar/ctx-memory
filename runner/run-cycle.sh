@@ -974,7 +974,9 @@ fi
 shell_rule() {
 	printf '%s' "You have no shell. Read the graph only with the read tools ctx_rules, \
 ctx_record_show, ctx_resolve, ctx_open, ctx_pending, ctx_search and ctx_dossier: each returns \
-ctx's JSON answer whole, or refuses an answer too long to return and says what to ask instead. \
+ctx's JSON answer whole, or refuses an answer too long to return and says what to ask instead, \
+except that ctx_resolve returns such an answer for one pointer in parts: read every part before \
+you judge that message. \
 Read files with read, grep and glob, and write records only with ctx_record_put and \
 ctx_record_rm. The server checks every write against the whole tree and refuses one that adds a \
 structural finding anywhere or a quote that does not hold, so run no check of your own after a \

@@ -1,7 +1,8 @@
 # Reads too long to return
 
 A read tool returns ctx's answer whole, or refuses an answer over its limit and returns
-nothing of it. A refusal is not absence.
+nothing of it. A refusal is not absence. `ctx_resolve` of one pointer without `thread` is
+the exception: it returns an answer over its limit in parts.
 
 ## A thread longer than its answer
 
@@ -12,21 +13,49 @@ report the numeric unread count: `max(0, omitted_messages - distinct older messa
 individually read)`. Do not count an unread or duplicated pointer as read. These reads
 are not the whole history; do not drain the omitted history automatically.
 
+## A message read in parts
+
+`ctx_resolve` of one pointer without `thread` returns an answer over its limit in parts.
+Each part is JSON: `{"pointer", "sha256", "part", "parts", "text"}`. The call returns part
+1; ask for each other part with the same one pointer, `part: <k>` and that `sha256`. The
+`text` of parts 1 to `parts`, joined in that order, is ctx's whole JSON answer for the
+message. Read every part before you judge the message. Then write its records and give it
+its disposition, as for any other message.
+
+One complete read serves the message wherever you need it. When several waiting windows
+list it, give it its disposition in every one of them, and do not read it again for each:
+a second read fills your context with the same parts and may return a newer version.
+
+A long session can drop older tool results from its context. As you read each part, note
+what it holds that you may use: the people, the decisions, the dates and the words you may
+quote. Before you quote from a part, or check a quote against the message, read that part
+again with the same pointer, `part` and that `sha256`: the tool returns it from the answer
+it kept, without reading the message again. Check a quote against the parts of that one
+answer, never by resolving the message again.
+
+A part asked for with a `sha256` the tool no longer keeps is refused: you read the
+message again since then, or read four other messages in parts since, and the tool keeps
+only the newest answers. Read it again from part 1, without `part` or `sha256`, and read
+every part of that answer. If you still cannot read every part of one answer, follow the
+message case below.
+
 ## A cut message line
 
 When a `read` or `grep` of a `records.jsonl` line shows a cut notice (`(partial, …)`,
 `Some lines truncated to`, or `[Line … exceeds … limit]`), read that message whole
-with `ctx_resolve` using its pointer. If `ctx_resolve` refuses it as too long, follow
-the message case below: write nothing for the message, give it no disposition, and
-leave its window waiting.
+with `ctx_resolve` using its pointer. An answer too long to return whole comes back in
+parts: read every part, as "A message read in parts" says, then judge the message and
+give it its disposition.
 
 ## When a read is refused
 
 Each read tool's refusal says what to do next. These are its words:
 
 - `ctx_resolve` of a thread: "Ask again with fewer pointers, or a smaller newest, and count the
-  messages left out as unread."
-- `ctx_resolve` of pointers: "Resolve fewer pointers in one call."
+  messages left out as unread. If newest 1 is refused too, read the messages you need each by
+  its own pointer, without thread: an answer to one pointer comes back in parts."
+- `ctx_resolve` of pointers: "Resolve fewer pointers in one call: an answer to one pointer comes
+  back in parts."
 - `ctx_search`: "Ask again with limit 100, or with a more distinctive word, and say in your
   report that the search was cut."
 - `ctx_open`: "Ask again with an owner or waiting_on filter, or with overdue: true, and say in
@@ -42,7 +71,7 @@ Each read tool's refusal says what to do next. These are its words:
 - `ctx_record_show`: "This record cannot be read whole here: write nothing to it, and name it
   in your report as too long to read."
 
-What a refused record or message means in each case:
+What a refused record, or a message you could not read every part of, means in each case:
 
 - The cycle log: write no entry this round and name its path in your report.
 - The page that would link a new record: link the record from another page that
@@ -51,16 +80,17 @@ What a refused record or message means in each case:
   forbids you to write. When no such page comes back whole, write nothing for that record
   and give its message no disposition, so the thread stays out of `done` and the runner's
   report names it. Never write a record no page links: the server refuses an orphan.
-- A record you must judge or write, or a message you must judge (one message can be too
-  long even alone): write nothing to that record, give it no `record-review` line, and
-  name it and the refusal in your report. A worker leaves the thread out of `done`. The
-  cross step reports the note unapplied and omits it from both arrays. Windows mode names
-  that record in no disposition, as for a write it could not land. The runner reports a
-  thread that fails twice, and the operator releases it or splits the record. That report
-  comes from thread mode. In windows mode a message too long to read even alone leaves its
-  window waiting, and the marker does not move. The backlog-age alert is the signal, and
-  the operator releases that message's thread with `release <key> <reason>`: `release`
-  runs that thread in thread mode and writes a ledger line for each of its new messages,
-  so the next windows cycle passes.
+- A record you must judge or write: write nothing to that record, give it no
+  `record-review` line, and name it and the refusal in your report. A worker leaves the
+  thread out of `done`. The cross step reports the note unapplied and omits it from both
+  arrays. Windows mode names that record in no disposition, as for a write it could not
+  land. The runner reports a thread that fails twice, and the operator releases it or
+  splits the record. That report comes from thread mode.
+- A message whose parts you could not all read: write nothing for it, give it no
+  disposition, and name it in your report. A worker leaves the thread out of `done`. In
+  windows mode its window waits, and the marker does not move. The backlog-age alert is the
+  signal, and the operator releases that message's thread with `release <key> <reason>`:
+  `release` runs that thread in thread mode and writes a ledger line for each of its new
+  messages, so the next windows cycle passes.
 
 Neither a refused cycle log nor a refused note record is a failed required write.

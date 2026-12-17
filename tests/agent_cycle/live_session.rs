@@ -20,6 +20,8 @@ use crate::outcome::{disposed, runner_verdict, Attempt, TIME_LIMIT};
 use crate::pass_fixtures::{open_record, PassRig};
 use crate::policy::{maintenance_prompt, pass_complete_line};
 
+mod long_message;
+
 /// The arguments the runner starts omp with, read from its code so this test cannot drift from it,
 /// with the container's paths replaced by this machine's.
 fn cycle_omp_arguments(policy: &Path, session_dir: &Path, prompt: &str) -> Result<Vec<String>> {

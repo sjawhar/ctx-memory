@@ -13,8 +13,9 @@
    Work only from the messages `ctx_pending` lists, and read `records.jsonl` by their
    pointers, a few at a time, never whole. When a `read` or `grep` shows a cut line
    (`(partial, …)`, `Some lines truncated to`, or `[Line … exceeds … limit]`), read that
-   message whole with `ctx_resolve` using its pointer. If `ctx_resolve` refuses it as too
-   long, follow the message case in `long-reads.md`.
+   message whole with `ctx_resolve` using its pointer. An answer too long to return whole
+   comes back in parts: read every part, as `long-reads.md` says, before you judge it, and
+   give the message its disposition in every window that lists it from that one read.
 4. When a window holds a meeting (notes, transcript or calendar event), read
    `skill://ctx-memory-ingest/references/meetings.md` before you write its records.
 5. Cite each message by the `pointer` of its line in `records.jsonl`, copied exactly (a
@@ -33,7 +34,8 @@
    the cycle. A cycle log that does not exist yet is a new record: write it in the same call
    as the index page you change to link it.
 8. Verify each new quote against its source with `ctx_resolve`, with `thread: true` for a
-   thread pointer.
+   thread pointer. Verify a quote from a message you read in parts against the parts of that
+   answer, read again by `part` and `sha256` as `long-reads.md` says, not by a new resolve.
 9. Write with the `ctx_record_put` tool: its `records` list holds each record's tree path,
    the whole record, frontmatter and body, as `content`, and as `expect_sha256` the
    `data.sha256` that `ctx_record_show` returned for the text you started from, or

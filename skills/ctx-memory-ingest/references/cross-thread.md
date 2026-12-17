@@ -64,8 +64,8 @@
    when the source shows a fact the record lacks but no change of step 4's three kinds. Use
    `unsupported` when the source shows no fact the record lacks. Explain the judgment in
    prose.
-   A missing target, an unreadable source, or a target or source refused as too long is
-   neither applied nor declined: report it
+   A missing target, an unreadable source, a target refused as too long, or a source whose
+   parts you could not all read (`long-reads.md`) is neither applied nor declined: report it
    unapplied, follow the ctx-memory not-found protocol, and omit it from both arrays.
    Its origin windows stay waiting; repeated attempts use the failed-thread alert path.
    Do not mint a missing target to make the note count.
