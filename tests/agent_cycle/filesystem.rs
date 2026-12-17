@@ -804,6 +804,7 @@ fn the_cycle_refuses_when_it_cannot_check_the_fetchs_own_state() -> Result<()> {
         &rig.bin.join("setpriv"),
         &format!(
             "#!/bin/sh\nwhile [ \"${{1#--}}\" != \"$1\" ]; do shift; done\n\
+             if [ \"$1\" = env ]; then shift; while [ \"${{1#*=}}\" != \"$1\" ]; do shift; done; fi\n\
              if [ \"$1\" = find ] && [ \"$2\" = '{}' ]; then echo 'find: the walk failed' >&2; exit 1; fi\n\
              exec \"$@\"\n",
             sources.display()
@@ -824,9 +825,11 @@ fn the_cycle_refuses_when_it_cannot_check_the_fetchs_own_state() -> Result<()> {
 }
 
 /// What `fetch_state_readable` reports, run as this test's user standing in for the session's:
-/// each file of the fetch's own state it can read, and none it cannot, nor one under a
-/// directory of `sources/` it cannot list or search. A walk that cannot be handed to that user
-/// fails the check rather than passing it. Control: the same files open report each.
+/// `readable` for each file of the fetch's own state it can read, `unlisted` for a directory of
+/// `sources/` it can enter but not list, since it could open a state file there by its fixed
+/// name, and nothing for a file it cannot read or a directory it cannot enter. A walk that
+/// cannot be handed to that user fails the check rather than passing it. Control: the same
+/// files open report each as `readable`.
 #[test]
 fn the_fetch_state_check_reports_each_file_the_session_can_read() -> Result<()> {
     let root = scratch("fetch-state-check")?;
@@ -857,7 +860,7 @@ fn the_fetch_state_check_reports_each_file_the_session_can_read() -> Result<()> 
         let open = check(as_this_user)?;
         let mut reported = String::from_utf8(open.stdout)?
             .lines()
-            .map(PathBuf::from)
+            .map(|line| PathBuf::from(line.trim_start_matches("readable ")))
             .collect::<Vec<_>>();
         reported.sort();
         let mut every = files.to_vec();
@@ -881,6 +884,25 @@ fn the_fetch_state_check_reports_each_file_the_session_can_read() -> Result<()> 
             closed.status.success() && said.trim().is_empty(),
             "files closed to the session's user were reported: {said}"
         );
+
+        // A directory the session's user can enter but not list hides nothing from it: the
+        // state's file names are fixed, so it can open one there by name.
+        let entered = data.join("sources/entered");
+        std::fs::create_dir_all(&entered)?;
+        std::fs::write(entered.join("state.json"), "{}\n")?;
+        std::fs::set_permissions(&entered, std::fs::Permissions::from_mode(0o100))?;
+        let unlisted = check(as_this_user)?;
+        let said = String::from_utf8_lossy(&unlisted.stdout);
+        ensure!(
+            unlisted.status.success()
+                && said.lines().collect::<Vec<_>>() == [format!("unlisted {}", entered.display())],
+            "a directory the session's user can enter but not list was not reported: {said}"
+        );
+        std::fs::set_permissions(&entered, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(
+            entered.join("state.json"),
+            std::fs::Permissions::from_mode(0o000),
+        )?;
 
         let failed = check("as_agent_user() { return 3; }")?;
         ensure!(

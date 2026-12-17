@@ -305,6 +305,83 @@ fn a_stream_a_refused_listing_holds_names_no_excluded_issue() -> Result<()> {
     Ok(())
 }
 
+/// A cursor this build cannot read, on a stream a refused listing could not reach, ends that
+/// stream with its error and nothing else: the source does not fail, every other stream is held
+/// as before, and the run saves its state, so the skips the other streams recorded are kept.
+/// A held stream's cursor the window could not hold would name an issue a pattern names.
+/// Control: the same run with a cursor this build reads holds it and fails nothing.
+#[test]
+fn an_unreadable_cursor_on_a_held_stream_fails_that_stream_alone() -> Result<()> {
+    let first = repo("example-org", "first");
+    let refused = repo("example-org", "refused");
+    let stream = stream_id(&refused);
+    for unreadable in [false, true] {
+        let repos = BTreeMap::from([(1, vec![first.clone()]), (2, vec![refused.clone()])]);
+        let listed = FakeGithub {
+            repos: repos.clone(),
+            ..FakeGithub::default()
+        };
+        let throttled = FakeGithub {
+            repos,
+            throttled: BTreeSet::from([2]),
+            ..FakeGithub::default()
+        };
+        for fake in [&listed, &throttled] {
+            quiet(fake, &first);
+            quiet(fake, &refused);
+        }
+        throttled.page(
+            &issues_url(&api_base(), &first, LATER_END),
+            page(Vec::new()),
+        );
+        let config = config(vec![1, 2], 600, 2000);
+        let cursors = [&first, &refused]
+            .into_iter()
+            .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+            .collect();
+        let read_request = request(cursors)?;
+        let read = run(&listed, &read_request, &config)?;
+        let mut refused_request = next_request(&read_request, &read)?;
+        if unreadable {
+            refused_request.cursors.insert(
+                stream.clone(),
+                "feed=2026-10-25T10:00:00Z,newfield=1@2026-10-01T00:00:00Z".to_owned(),
+            );
+        }
+        let outcome = run(&throttled, &refused_request, &config)?;
+
+        assert_eq!(outcome.error, None, "unreadable {unreadable}");
+        let held = outcome
+            .streams
+            .get(&stream)
+            .with_context(|| format!("unreadable {unreadable}: no {stream}"))?;
+        if unreadable {
+            assert_eq!(held.status, StreamStatus::Error, "{held:?}");
+            assert_eq!(held.cursor, None, "{held:?}");
+            assert!(
+                held.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("newfield=1")),
+                "{held:?}"
+            );
+        } else {
+            assert_eq!(held.status, StreamStatus::Ok, "{held:?}");
+        }
+        // The run saved its state, so the skips its other streams recorded are kept.
+        assert!(
+            refused_request.state_dir.join(STATE_FILE).is_file(),
+            "unreadable {unreadable}: the run wrote no state"
+        );
+        assert!(
+            kept_ids(&refused_request)?
+                .get("github:example-org/first")
+                .is_some(),
+            "unreadable {unreadable}: the state forgot a listed repository"
+        );
+    }
+    Ok(())
+}
+
 /// A repository the deployment excludes by id is never declared, even while its installation's
 /// listing is refused and an old cursor still names it: its name reaches no stream, warning or
 /// record of the run, so neither the window's manifest nor the fetch's lag line holds it. Nor is

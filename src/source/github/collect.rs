@@ -460,13 +460,15 @@ fn unnamed(position: &Position, names_excluded: impl Fn(u64) -> bool) -> Option<
 }
 
 /// `cursor`, as a window may hold it: without the issue it resumes after when a pattern names
-/// that issue (`names_excluded`), as a run holds it ([`Given::read`]); any other cursor, one
-/// this build cannot read among them, as it is.
-pub(super) fn cursor_in_window(cursor: &str, names_excluded: impl Fn(u64) -> bool) -> String {
-    Position::read(Some(cursor), Utc::now(), 0)
-        .ok()
-        .and_then(|position| unnamed(&position, names_excluded))
-        .map_or_else(|| cursor.to_owned(), |held| held.cursor())
+/// that issue (`names_excluded`), as a run holds it ([`Given::read`]); any other cursor this
+/// build reads as it is. A cursor this build cannot read is held by no window: what it names
+/// cannot be told, and it can name an issue a pattern names.
+pub(super) fn cursor_in_window(
+    cursor: &str,
+    names_excluded: impl Fn(u64) -> bool,
+) -> Option<String> {
+    let position = Position::read(Some(cursor), Utc::now(), 0).ok()?;
+    Some(unnamed(&position, names_excluded).map_or_else(|| cursor.to_owned(), |held| held.cursor()))
 }
 
 /// Where a stopped stream's feed resumes: after issue `after`, which changed at `time`, or at

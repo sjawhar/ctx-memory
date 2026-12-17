@@ -1,5 +1,7 @@
 #[path = "support/echo_env.rs"]
 mod echo_env;
+#[path = "support/windows.rs"]
+mod windows;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,6 +11,7 @@ use chrono::{DateTime, Utc};
 use ctx_memory::{record::Record, store::Store};
 use echo_env::clear_echo_environment;
 use serde_json::Value;
+use windows::published_manifest;
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -343,28 +346,6 @@ fn a_fetch_that_fails_after_a_source_ran_still_says_what_it_withheld() -> Result
     Ok(())
 }
 
-/// The manifest of the one window a fetch under `root` published, as its file holds it.
-fn published_manifest(root: &Path) -> Result<String> {
-    let windows = root.join("data/windows");
-    let mut manifests = Vec::new();
-    for entry in
-        std::fs::read_dir(&windows).with_context(|| format!("listing {}", windows.display()))?
-    {
-        let manifest = entry?.path().join("manifest.json");
-        if manifest.is_file() {
-            manifests.push(manifest);
-        }
-    }
-    let [manifest] = manifests.as_slice() else {
-        anyhow::bail!(
-            "{} holds {} windows, not one",
-            windows.display(),
-            manifests.len()
-        );
-    };
-    std::fs::read_to_string(manifest).with_context(|| format!("reading {}", manifest.display()))
-}
-
 /// Each output of a fetch that names `secret`: of the window's manifest and the fetch's standard
 /// output, the two an ingest reads.
 fn naming<'a>(secret: &str, manifest: &'a str, stdout: &'a str) -> Vec<&'static str> {
@@ -388,7 +369,7 @@ fn an_external_sources_warning_reaches_the_job_log_and_not_the_window() -> Resul
         &tree,
         &[("ECHO_WARNING", "skipped echo:C0EXAMPLE01/private-plan")],
     )?;
-    let manifest = published_manifest(&root);
+    let manifest = published_manifest(&root.join("data"));
     remove_scratch(&root)?;
     let manifest = manifest?;
     let stdout = String::from_utf8(output.stdout)?;
@@ -432,7 +413,7 @@ fn a_protocol_error_quoting_a_sources_pointer_reaches_the_job_log_and_not_the_wi
     let root = scratch("fetch-protocol-error")?;
     let tree = tree(&root, None)?;
     let output = fetch_echo(&root, &tree, &[("ECHO_BAD_SCHEME", "1")])?;
-    let manifest = published_manifest(&root);
+    let manifest = published_manifest(&root.join("data"));
     remove_scratch(&root)?;
     let manifest = manifest?;
     let stdout = String::from_utf8(output.stdout)?;
@@ -490,7 +471,7 @@ fn an_external_sources_failure_reaches_the_job_log_and_not_the_window() -> Resul
             ),
         ],
     )?;
-    let manifest = published_manifest(&root);
+    let manifest = published_manifest(&root.join("data"));
     remove_scratch(&root)?;
     let manifest = manifest?;
     let stdout = String::from_utf8(output.stdout)?;
@@ -550,7 +531,7 @@ fn the_fetch_keeps_its_state_from_other_users() -> Result<()> {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
         }
         let first = fetch_echo_with(&root, &tree, &["--json"], &[])?;
-        let manifest: Value = serde_json::from_str(&published_manifest(&root)?)?;
+        let manifest: Value = serde_json::from_str(&published_manifest(&data)?)?;
         let window = data.join("windows").read_dir()?.find_map(|entry| {
             entry
                 .ok()

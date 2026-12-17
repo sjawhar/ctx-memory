@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::fixtures::{homeserver, pointer, remove, scratch, ALICE, BOB, FAMILY};
 use crate::support::fake_matrix::{FakeMatrix, TOKEN};
+use crate::support::windows::published_manifest;
 
 /// A tree whose one source is the Matrix account on `server`.
 fn tree(root: &Path, server: &FakeMatrix) -> Result<PathBuf> {
@@ -227,28 +228,6 @@ fn two_fetches_store_a_room_cursor_and_move_it() -> Result<()> {
     Ok(())
 }
 
-/// The manifest of the one window a fetch under `root` published, as its file holds it.
-fn published_manifest(root: &Path) -> Result<String> {
-    let windows = root.join("data/windows");
-    let mut manifests = Vec::new();
-    for entry in
-        std::fs::read_dir(&windows).with_context(|| format!("listing {}", windows.display()))?
-    {
-        let manifest = entry?.path().join("manifest.json");
-        if manifest.is_file() {
-            manifests.push(manifest);
-        }
-    }
-    let [manifest] = manifests.as_slice() else {
-        anyhow::bail!(
-            "{} holds {} windows, not one",
-            windows.display(),
-            manifests.len()
-        );
-    };
-    std::fs::read_to_string(manifest).with_context(|| format!("reading {}", manifest.display()))
-}
-
 /// A room `rooms` names that the account has not joined is warned of by its id, unless
 /// `exclude_rooms` or a pattern could name it too: then neither the window's manifest nor the
 /// fetch's standard output names it, and the job log, the fetch's standard error, does. An
@@ -282,7 +261,7 @@ fn a_configured_room_the_deployment_excludes_is_named_in_the_job_log_only() -> R
             &format!("rooms = [\"{FAMILY}\", \"{GONE}\"]\n{exclude}"),
         )?;
         let output = ctx(&root, &tree, &["fetch"]);
-        let manifest = published_manifest(&root);
+        let manifest = published_manifest(&root.join("data"));
         remove(&root)?;
         let output = output?;
         let manifest = manifest?;

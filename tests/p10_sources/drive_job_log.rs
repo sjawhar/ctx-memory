@@ -5,11 +5,12 @@
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::fixtures::{remove_scratch, scratch};
 use crate::support::fake_google::{FakeGoogle, Route};
+use crate::support::windows::published_manifest;
 
 /// The window every fetch here reads up to.
 const WINDOW_END: &str = "2026-10-25T18:00:00Z";
@@ -110,22 +111,11 @@ fn fetch_under(
     let output = command.output().context("running ctx fetch")?;
     let stdout = String::from_utf8(output.stdout)?;
     let stderr = String::from_utf8(output.stderr)?;
-    let windows = root.join("data/windows");
-    let mut manifests = Vec::new();
-    for entry in std::fs::read_dir(&windows)
-        .with_context(|| format!("listing {}: {stdout}{stderr}", windows.display()))?
-    {
-        let manifest = entry?.path().join("manifest.json");
-        if manifest.is_file() {
-            manifests.push(manifest);
-        }
-    }
-    let [manifest] = manifests.as_slice() else {
-        bail!("{} windows, not one: {stdout}{stderr}", manifests.len());
-    };
+    let manifest = published_manifest(&root.join("data"))
+        .with_context(|| format!("reading the fetch's window: {stdout}{stderr}"))?;
     Ok(Fetched {
         success: output.status.success(),
-        manifest: std::fs::read_to_string(manifest)?,
+        manifest,
         stdout,
         stderr,
     })

@@ -89,9 +89,10 @@ impl Exclusion {
     /// Whether a pattern names `pointer`.
     #[must_use]
     pub fn matches(&self, pointer: &str) -> bool {
+        let pointer = fold_repository(pointer);
         self.patterns
             .iter()
-            .any(|pattern| glob(pattern.as_bytes(), pointer.as_bytes()))
+            .any(|pattern| glob(fold_repository(pattern).as_bytes(), pointer.as_bytes()))
     }
 
     /// Whether every pointer that starts with `prefix` is excluded, so a source need not read
@@ -103,13 +104,42 @@ impl Exclusion {
     /// that ends differently.
     #[must_use]
     pub fn covers(&self, prefix: &str) -> bool {
+        let prefix = fold_repository(prefix);
         self.patterns.iter().any(|pattern| {
-            pattern.strip_suffix('*').is_some_and(|head| {
-                (0..=prefix.len())
-                    .filter_map(|end| prefix.get(..end))
-                    .any(|start| glob(head.as_bytes(), start.as_bytes()))
-            })
+            fold_repository(pattern)
+                .strip_suffix('*')
+                .is_some_and(|head| {
+                    (0..=prefix.len())
+                        .filter_map(|end| prefix.get(..end))
+                        .any(|start| glob(head.as_bytes(), start.as_bytes()))
+                })
         })
+    }
+}
+
+/// `pointer` with the name of the repository it names, if it names one, lowercased: the text
+/// before the first `#` or `@` that follows the pointer's first `/`, as in
+/// `github:<owner>/<name>#<number>` and `github:<owner>/<name>@<sha>`. GitHub names a repository
+/// the same in any case, so a pattern written in one case names its items in any other, as a
+/// pattern that names a whole repository already does ([`crate::source::github`]). A pointer
+/// whose `@` comes before its first `/`, as a calendar's does, names no repository and is left
+/// as it is: an address is not GitHub's to fold.
+fn fold_repository(pointer: &str) -> std::borrow::Cow<'_, str> {
+    let Some(slash) = pointer.find('/') else {
+        return std::borrow::Cow::Borrowed(pointer);
+    };
+    let Some(mark) = pointer[slash..].find(['#', '@']).map(|at| slash + at) else {
+        return std::borrow::Cow::Borrowed(pointer);
+    };
+    let repository = &pointer[..mark];
+    if repository.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(format!(
+            "{}{}",
+            repository.to_ascii_lowercase(),
+            &pointer[mark..]
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(pointer)
     }
 }
 
@@ -175,6 +205,30 @@ mod tests {
         assert!(exact.matches("gmail:abc"));
         assert!(!exact.matches("gmail:abcd"));
         assert!(!Exclusion::default().matches("gmail:abc"));
+    }
+
+    /// GitHub names a repository the same in any case, so a pattern that names an item or a
+    /// commit of one names it whatever case either is written in: the text before the `#` or
+    /// `@` that follows the first `/` is compared lowercased. An address before that `/`, as a
+    /// calendar's id is, is not GitHub's to fold, and nothing else folds either.
+    #[test]
+    fn a_repositorys_items_are_named_in_any_case() {
+        let issue = exclusion(&["github:example-org/busy#2"]);
+        assert!(issue.matches("github:Example-Org/Busy#2"));
+        assert!(!issue.matches("github:Example-Org/Busy#21"));
+        let written = exclusion(&["github:Example-Org/Busy#2"]);
+        assert!(written.matches("github:example-org/busy#2"));
+        assert!(exclusion(&["github:example-org/busy@*"]).matches("github:Example-Org/Busy@ff"));
+        assert!(exclusion(&["github:example-org/busy#*"]).covers("github:Example-Org/Busy#"));
+
+        // The part after the mark is the item's own and is not folded.
+        assert!(!exclusion(&["github:example-org/busy@ff"]).matches("github:example-org/busy@FF"));
+        // A calendar's id is an address, whose `@` comes before the first `/`.
+        let calendar = exclusion(&["gcal:Team@example.com/*"]);
+        assert!(calendar.matches("gcal:Team@example.com/EVENT"));
+        assert!(!calendar.matches("gcal:team@example.com/EVENT"));
+        // A pointer with no mark after its first `/` is compared as it is.
+        assert!(!exclusion(&["slack:c0123/*"]).matches("slack:C0123/1793332065.372469"));
     }
 
     #[test]

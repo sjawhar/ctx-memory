@@ -135,10 +135,66 @@ fn close_under(path: &Path, failed: &mut Vec<(PathBuf, std::io::Error)>) {
     } else if metadata.is_file() {
         let mode = metadata.permissions().mode();
         if mode & 0o077 != 0 {
-            if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7700))
-            {
+            if let Err(error) = close_file(path, mode) {
                 failed.push((path.to_owned(), error));
             }
         }
+    }
+}
+
+/// Closes the file at `path`, whose mode is `mode`, to every user but its owner, through a
+/// descriptor opened without following a link: a link put in its place between the read of its
+/// mode and this call is opened as the link it is, not as whatever it names, so a user who can
+/// write the directory cannot have the owner of this process change another file's mode.
+fn close_file(path: &Path, mode: u32) -> std::io::Result<()> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(mode & 0o7700))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
+    use super::{close_to_others, write_private};
+
+    use anyhow::{Context as _, Result};
+
+    fn mode(path: &Path) -> Result<u32> {
+        Ok(fs::metadata(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o7777)
+    }
+
+    /// A link in place of a file is closed as the link it is, not as the file it names: a user
+    /// who can write a directory of the fetch's state cannot have this process close a file
+    /// elsewhere. A link to a file names no file of this state to close, so nothing changes.
+    /// Control: a plain file of that state is closed.
+    #[test]
+    fn a_link_in_place_of_a_state_file_closes_nothing_it_names() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("ctx-atomic-{}", std::process::id()));
+        fs::create_dir_all(root.join("state"))?;
+        let elsewhere = root.join("elsewhere.json");
+        write_private(&elsewhere, b"{}\n")?;
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o644))?;
+        let linked = root.join("state/linked.json");
+        std::os::unix::fs::symlink(&elsewhere, &linked)?;
+        let plain = root.join("state/plain.json");
+        write_private(&plain, b"{}\n")?;
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644))?;
+
+        let failed = close_to_others(&root.join("state"));
+        let modes = (mode(&plain)?, mode(&elsewhere)?);
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(modes, (0o600, 0o644));
+        Ok(())
     }
 }

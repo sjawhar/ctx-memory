@@ -25,10 +25,10 @@ use crate::source::Warning;
 
 use super::collect::{Governor, Reader, RunLimit};
 use super::events::{Unread, UnreadReason};
+use super::planning::{list_repositories, Listed, Patterns};
 use super::pulls::Wait;
 use super::records::stream_id;
-use super::{excluded, installations, list_repositories, parse_config, Excluded, GithubApi};
-use super::{GithubConfig, Listed, Patterns};
+use super::{excluded, installations, parse_config, Excluded, GithubApi, GithubConfig};
 
 /// A repository by owner and name, `owner/name`: an owner of ASCII letters, digits and `-`, and
 /// a name of those, `_` and `.`, which are the characters GitHub allows.

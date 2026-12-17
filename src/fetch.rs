@@ -24,13 +24,12 @@ use crate::record::Record;
 use crate::redact::one_line;
 use crate::render;
 use crate::replay::{self, Taken};
-use crate::source::{self, SourceOutcome, StreamResult, StreamStatus};
-use crate::store::{self, Store};
-use crate::windows::{
-    self, Manifest, SourceManifest, SourcedRecord, Status, StreamManifest, Window,
-};
+use crate::source::{self, StreamResult, StreamStatus};
+use crate::store::Store;
+use crate::windows::{self, Manifest, SourceManifest, SourcedRecord, Status, Window};
+pub(crate) use collect::source_exclude;
+use collect::{collect_source_result, stream_manifest, Collected};
 use sources::{prepare_source, run_sources, SourceRun};
-use window_records::{eligible_records, window_records, WindowRecords};
 
 /// Parameters controlling one fetch execution.
 #[derive(Clone, Debug)]
@@ -787,211 +786,6 @@ fn begin_backfills<'a>(
     Ok(reads)
 }
 
-/// What one fetch execution accumulates across its sources.
-#[derive(Default)]
-struct Collected {
-    records: Vec<SourcedRecord>,
-    sources: BTreeMap<String, SourceManifest>,
-    warnings: Vec<String>,
-    errored: Vec<(String, String)>,
-}
-
-/// The exclusion patterns a source's request carries: a built-in source's reading skips what
-/// they name. An external source gets none, because one written for protocol 1 may refuse a
-/// request field it does not know; the fetch drops what the patterns name all the same.
-pub(crate) fn source_exclude(spec: &SourceConfig, exclusion: &Exclusion) -> Vec<String> {
-    if built_in(spec) {
-        exclusion.patterns().to_vec()
-    } else {
-        Vec::new()
-    }
-}
-
-/// Whether `spec` is a source this crate implements, whose warnings say what keeps their words
-/// from the window ([`source::Warning`]), rather than an external program's.
-fn built_in(spec: &SourceConfig) -> bool {
-    crate::config::default_scheme(&spec.kind).is_some()
-}
-
-fn collect_source_result(
-    spec: &SourceConfig,
-    result: SourceRun,
-    collected: &mut Collected,
-    data: &DataDir,
-    index: &mut FetchIndex,
-    exclusion: &Exclusion,
-    eligibility: &Eligibility,
-) -> Result<()> {
-    let SourceRun {
-        cursors,
-        discovered,
-        outcome,
-    } = result;
-    let cursors = window_cursors(spec, cursors, exclusion)?;
-    let failed = outcome.has_errors();
-    let verbatim = outcome.verbatim;
-    let SourceOutcome {
-        records: fetched,
-        streams: results,
-        warnings,
-        error,
-        ..
-    } = outcome;
-    // What the window says of the run is settled, and the job log's lines are written, before
-    // any step that can fail: a fetch that fails later says them nowhere else.
-    let log_only::Settled {
-        mut window,
-        mut stream_errors,
-        source_error,
-    } = log_only::settle(
-        &spec.id,
-        built_in(spec),
-        &warnings,
-        &results,
-        error.as_deref(),
-        exclusion,
-    );
-    collected.warnings.append(&mut window);
-    if let Some(verbatim) = verbatim {
-        store::write_source_verbatim(&data.sources(), &spec.id, verbatim)?;
-    }
-    let fetched = fetched
-        .into_iter()
-        .filter(|record| !exclusion.matches(&record.pointer))
-        .collect::<Vec<_>>();
-    let (fetched, refused) = eligible_records(fetched, eligibility);
-    if refused > 0 {
-        collected.warnings.push(format!(
-            "source {}: {refused} message(s) were not eligible and are not stored",
-            spec.id
-        ));
-    }
-    index.confirm(data, &fetched)?;
-    let held = index.unchanged(&fetched)?;
-    let WindowRecords {
-        records,
-        repeated,
-        copies,
-    } = window_records(&fetched, &held)?;
-    warn_of_repeats(&spec.id, repeated, copies, &mut collected.warnings);
-
-    let mut streams = BTreeMap::new();
-    for (stream, outcome) in &results {
-        if outcome.status == StreamStatus::Error {
-            collected.errored.push((
-                spec.id.clone(),
-                outcome
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| format!("stream {stream} failed")),
-            ));
-        }
-        streams.insert(
-            stream.clone(),
-            stream_manifest(
-                stream,
-                outcome,
-                stream_errors.remove(stream),
-                &cursors,
-                &discovered,
-                records.iter(),
-            ),
-        );
-    }
-    if let Some(error) = error.as_deref() {
-        collected.errored.push((spec.id.clone(), error.to_owned()));
-    }
-    let status = if failed { Status::Error } else { Status::Ok };
-    collected.sources.insert(
-        spec.id.clone(),
-        SourceManifest {
-            kind: spec.kind.clone(),
-            status,
-            error: source_error,
-            streams,
-        },
-    );
-    collected
-        .records
-        .extend(records.into_iter().map(|record| SourcedRecord {
-            source: spec.id.clone(),
-            record,
-        }));
-    Ok(())
-}
-
-/// The cursors the source `spec` was given, as its window's manifest holds them (`cursor_used`):
-/// a GitHub cursor written before a pattern named the issue it resumes after without that issue,
-/// as the source holds it ([`crate::source::github::cursor_in_window`]); every other as it is.
-fn window_cursors(
-    spec: &SourceConfig,
-    cursors: BTreeMap<String, String>,
-    exclusion: &Exclusion,
-) -> Result<BTreeMap<String, String>> {
-    if spec.kind != "github" {
-        return Ok(cursors);
-    }
-    let scheme = source::scheme(spec)?;
-    Ok(cursors
-        .into_iter()
-        .map(|(stream, cursor)| {
-            let held = source::github::cursor_in_window(&stream, &cursor, &scheme, exclusion);
-            (stream, held)
-        })
-        .collect())
-}
-
-/// Warns, by stream of the source `source`, of the messages it delivered again unchanged since
-/// an earlier window (`repeated`) and of the records it sent more than once in this fetch
-/// (`copies`), neither of which the window holds again.
-fn warn_of_repeats(
-    source: &str,
-    repeated: BTreeMap<String, usize>,
-    copies: BTreeMap<String, usize>,
-    warnings: &mut Vec<String>,
-) {
-    for (stream, count) in repeated {
-        warnings.push(format!(
-            "source {source} stream {stream}: {count} message(s) were delivered again unchanged since an earlier window and are not new"
-        ));
-    }
-    for (stream, count) in copies {
-        warnings.push(format!(
-            "source {source} stream {stream}: {count} record(s) repeated a version of a message the source sent more than once in this fetch and are not written again"
-        ));
-    }
-}
-
-/// The manifest entry of `stream`, whose error the window says as `error`.
-fn stream_manifest<'r>(
-    stream: &str,
-    outcome: &StreamResult,
-    error: Option<String>,
-    cursors: &BTreeMap<String, String>,
-    discovered: &[source::DiscoveredStream],
-    records: impl Iterator<Item = &'r Record> + Clone,
-) -> StreamManifest {
-    let matching = records.filter(|record| record.stream == stream);
-    let label = matching.clone().find_map(|record| record.label.clone());
-    let records = matching.count();
-    let owner = discovered
-        .iter()
-        .find(|candidate| candidate.stream == stream)
-        .map(|candidate| candidate.owner.clone());
-    StreamManifest {
-        status: match outcome.status {
-            StreamStatus::Ok => Status::Ok,
-            StreamStatus::Error => Status::Error,
-        },
-        error,
-        cursor_used: cursors.get(stream).cloned(),
-        cursor_next: outcome.cursor.clone(),
-        records,
-        label,
-        owner,
-    }
-}
-
 fn write_window(window: &Window, records: &[SourcedRecord], manifest: &Manifest) -> Result<()> {
     let mut jsonl = Vec::new();
     for record in records {
@@ -1006,6 +800,7 @@ fn write_window(window: &Window, records: &[SourcedRecord], manifest: &Manifest)
     write_replace(&window.dir.join("rendered.md"), rendered.as_bytes())
 }
 
+mod collect;
 mod log_only;
 mod seed;
 mod sources;

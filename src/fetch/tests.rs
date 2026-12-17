@@ -6,8 +6,9 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+use super::keep_under;
 use super::log_only::{Said, SOURCE_FAILED, STREAM_FAILED};
-use super::{eligible_records, keep_under, window_records, WindowRecords};
+use super::window_records::{eligible_records, window_records, WindowRecords};
 use crate::config::{DataDir, StateDir, TreeConfig};
 use crate::eligibility::Eligibility;
 use crate::exclude::Exclusion;

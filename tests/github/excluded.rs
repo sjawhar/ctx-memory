@@ -213,12 +213,18 @@ fn a_repository_a_pattern_comes_to_exclude_keeps_no_cursor_in_the_window() -> Re
 
 /// The cursor a fetch was given reaches its window's manifest as `cursor_used`, so one written
 /// before a pattern named the issue it resumes after is written there without that issue, as the
-/// source holds it, and so is the cursor the source proposes. Control: with no pattern, the
-/// manifest holds the cursor as given.
+/// source holds it, and so is the cursor the source proposes. A cursor this build cannot read
+/// reaches the manifest not at all: what it names cannot be told, and it can name an issue a
+/// pattern names. Control: with no pattern, the manifest holds the cursor as given.
 #[test]
 fn the_manifest_holds_no_excluded_issue_in_the_cursor_a_fetch_used() -> Result<()> {
     let old = "feed=2026-10-26T12:00:00Z,issue=1@2026-10-01T00:00:00Z";
-    for patterned in [false, true] {
+    let unreadable = "feed=2026-10-26T12:00:00Z,newfield=1@2026-10-01T00:00:00Z";
+    for (label, given, patterned) in [
+        ("plain", old, false),
+        ("patterned", old, true),
+        ("unreadable", unreadable, false),
+    ] {
         let (api, _) = Busy {
             issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
             ..Busy::default()
@@ -229,7 +235,7 @@ fn the_manifest_holds_no_excluded_issue_in_the_cursor_a_fetch_used() -> Result<(
         std::fs::write(
             root.join("data/cursors.json"),
             serde_json::json!({"version": 1, "sources": {"github": {"github:example-org/busy": {
-                "cursor": old, "window": "20261026T000000Z-0000"}}}})
+                "cursor": given, "window": "20261026T000000Z-0000"}}}})
             .to_string(),
         )?;
         let pattern = [("CTX_EXCLUDE", "github:example-org/busy#1")];
@@ -243,9 +249,12 @@ fn the_manifest_holds_no_excluded_issue_in_the_cursor_a_fetch_used() -> Result<(
             environment,
         )?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
+        // A cursor this build cannot read fails its stream, as a read of it does, and the
+        // fetch's exit status says so.
+        assert_eq!(
             output.status.success(),
-            "{stdout}{}",
+            label != "unreadable",
+            "{label}: {stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
         let manifest: Value = serde_json::from_str(&manifest_text(&root, &output)?)?;
@@ -253,16 +262,22 @@ fn the_manifest_holds_no_excluded_issue_in_the_cursor_a_fetch_used() -> Result<(
             .pointer("/sources/github/streams/github:example-org~1busy/cursor_used")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if patterned {
-            let said = serde_json::to_string(&manifest)?;
-            assert!(!said.contains("issue=1"), "{said}");
-            assert_eq!(
-                used.as_deref(),
-                Some("feed=2026-10-26T12:00:00Z,past=1@2026-10-01T00:00:00Z"),
-                "{manifest}"
-            );
-        } else {
-            assert_eq!(used.as_deref(), Some(old), "{manifest}");
+        match label {
+            "patterned" => {
+                let said = serde_json::to_string(&manifest)?;
+                assert!(!said.contains("issue=1"), "{said}");
+                assert_eq!(
+                    used.as_deref(),
+                    Some("feed=2026-10-26T12:00:00Z,past=1@2026-10-01T00:00:00Z"),
+                    "{manifest}"
+                );
+            }
+            "unreadable" => {
+                let said = serde_json::to_string(&manifest)?;
+                assert!(!said.contains("newfield=1"), "{said}");
+                assert_eq!(used, None, "{manifest}");
+            }
+            _ => assert_eq!(used.as_deref(), Some(given), "{manifest}"),
         }
     }
     Ok(())

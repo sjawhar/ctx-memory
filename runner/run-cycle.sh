@@ -701,20 +701,25 @@ share_writable() {
 	as_agent_user find "$CTX_DATA_DIR/windows" "$ledger_dir" "$@" -maxdepth 0 -writable -print
 }
 
-# What of the fetch's own state the session's user can read, one path a line: the cursors, the
+# What of the fetch's own state the session's user can reach, one path a line: the cursors, the
 # lags and each file of the sources' state, which can name what the deployment excludes and which
-# no session reads (docs/deployment.md). A directory under sources/ that user cannot list or
-# search hides what is in it, so it is not walked; a file a fetch replaces while the walk runs is
-# passed over. A walk that fails returns its status.
+# no session reads (docs/deployment.md). A file, or a link to a file, that user can read is
+# `readable <path>`; a directory it can enter but not list is `unlisted <path>`, since the state's
+# file names are fixed and it could open one there by name. A directory it can neither enter nor
+# list hides what is in it, so it is not walked, as `runner/lib/review.sh` walks a review's
+# paths. A file a fetch replaces while the walk runs is passed over. A walk that fails returns
+# its status.
 fetch_state_readable() {
 	for file in "$CTX_DATA_DIR/cursors.json" "$CTX_DATA_DIR/lag.json"; do
 		if [ -e "$file" ] && as_agent_user /usr/bin/test -r "$file"; then
-			printf '%s\n' "$file"
+			printf 'readable %s\n' "$file"
 		fi
 	done
 	[ -d "$CTX_DATA_DIR/sources" ] || return 0
-	as_agent_user find "$CTX_DATA_DIR/sources" -ignore_readdir_race \
-		-type d \( ! -readable -o ! -executable \) -prune -o -type f -readable -print
+	as_agent_user env LC_ALL=C find "$CTX_DATA_DIR/sources" -ignore_readdir_race \
+		\( -type d ! -executable -prune \) -o \
+		\( -type d ! -readable -printf 'unlisted %p\n' -prune \) -o \
+		\( \( -type f -o -type l -xtype f \) -readable -printf 'readable %p\n' \)
 }
 
 # Stops the cycle before a session unless the session's user can read every window after window
@@ -785,13 +790,19 @@ fi
 # The fetch's own state: the cursors, the lags and the sources' state, which can name what the
 # deployment excludes and which no session reads. The fetch writes each for its own user alone
 # and closes one an earlier build left open (src/fetch.rs, close_own_state), so a file of it the
-# session's user can read starts no session. The check above proved this script can hand a
-# command to that user, so a file it reports unreadable is one that user cannot read.
-if ! readable="$(fetch_state_readable)"; then
+# session's user can read, or a directory of it that user can enter but not list, starts no
+# session. The check above proved this script can hand a command to that user, so a file it
+# reports unreadable is one that user cannot read.
+if ! reachable="$(fetch_state_readable)"; then
 	refuse "could not check what $AGENT_USER can read of the fetch's state under $CTX_DATA_DIR"
 fi
+readable="$(printf '%s\n' "$reachable" | sed -n 's/^readable //p')"
 if [ -n "$readable" ]; then
 	refuse "$AGENT_USER can read the fetch's own state: $(printf '%s\n' "$readable" | sort -u | tr '\n' ' ')"
+fi
+unlisted="$(printf '%s\n' "$reachable" | sed -n 's/^unlisted //p')"
+if [ -n "$unlisted" ]; then
+	refuse "$AGENT_USER can enter but not list $(printf '%s\n' "$unlisted" | sort -u | tr '\n' ' ')of the fetch's own state, so it can open a file there by name"
 fi
 # Nothing on the share but the session's own transcript directory is the session's to write.
 if ! writable="$(share_writable)"; then
