@@ -810,31 +810,30 @@ cleanup_runs() {
         unset "sweep_of[$pid]" "sentinel_of[$leader]"
     done
 }
-# Gives back to the user who runs the eval what an --image run's containers wrote as root under
-# the out directory (runs/ and servers/), so that user can read, move and remove it: chown -R of
-# both, links themselves rather than what they name (-h), by a short-lived container of the server
-# image with no network and no capability but those chown needs. Neither container runs as the
-# user: the runner must start as root, as run-cycle.sh hands its session to ctx-agent and refuses
-# to start as anyone else, and the server half writes the data volume, which is root's.
+# The image give_back runs: a fixed one, pinned by digest (the alpine the eval's real-docker tests
+# run), never the image under test nor the server image. An eval may be run to judge either, an
+# unreviewed build among them, and the give-back mounts the run directories the verdicts and the
+# summary come from.
+GIVE_BACK_IMAGE=alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+# Gives back to the user who runs the eval what an --image run's runner wrote as root into the run
+# directories it mounts (<out>/runs/: run.log, runner.json, results.jsonl and what else the image
+# under test writes there), so that user can read, move and remove it: chown -R, links themselves
+# rather than what they name (-h), by a short-lived container of GIVE_BACK_IMAGE with no network and
+# no capability but those chown needs. The server's files reach <out>/servers/ by docker cp, which
+# writes them as the user. The runner cannot run as the user: run-cycle.sh hands its session to
+# ctx-agent, so it refuses to start as anyone but root. It runs as the eval exits (cleanup), after
+# every verdict and the summary are written, so nothing it touches is read after it.
 give_back() {
-    local dir i=0
-    local -a mounts=() targets=()
-    for dir in "$out/runs" "$out/servers"; do
-        [ -d "$dir" ] || continue
-        mounts+=(--mount "$(bind_mount "$dir" "/give/$i")")
-        targets+=("/give/$i")
-        i=$((i + 1))
-    done
-    [ "$i" -gt 0 ] || return 0
+    [ -d "$out/runs" ] || return 0
     timeout -k 1 300 docker run --rm --user 0 --network none --cap-drop ALL --cap-add CHOWN \
-        --cap-add DAC_OVERRIDE --cap-add FOWNER "${mounts[@]}" --entrypoint chown "$server_image" \
-        -R -h "$(id -u):$(id -g)" "${targets[@]}" >/dev/null 2>&1
+        --cap-add DAC_OVERRIDE --cap-add FOWNER --mount "$(bind_mount "$out/runs" /give)" \
+        --entrypoint chown "$GIVE_BACK_IMAGE" -R -h "$(id -u):$(id -g)" /give >/dev/null 2>&1
 }
 cleanup() {
     trap '' HUP INT TERM
     cleanup_runs
     if [ -n "$image" ] && ! give_back; then
-        warn "eval: what the containers wrote under $out may remain root's; give it back with docker run --rm --mount type=bind,source=$out,target=/out --entrypoint chown $server_image -R -h $(id -u):$(id -g) /out"
+        warn "eval: what the runner wrote under $out/runs may remain root's; give it back with docker run --rm --mount type=bind,source=$out/runs,target=/give --entrypoint chown $GIVE_BACK_IMAGE -R -h $(id -u):$(id -g) /give"
     fi
     [ -z "$eval_files" ] || rm -rf -- "$eval_files"
     rmdir -- "$out/.eval-lock"

@@ -242,9 +242,11 @@ volume() {
     esac
 }
 
-# run --rm, as the eval gives back what its containers wrote: the flags it takes, each --mount's
-# target in the command put at its host path, and the entrypoint run here at once, as this user;
-# the log keeps `run <entrypoint> <host paths>`. It keeps no container.
+# run --rm, as the eval gives back what its runners wrote: the flags it takes, each --mount's
+# target in the command put at its host path, and the entrypoint run here at once, as this user,
+# whatever the image (docker would pull one it lacks); the log keeps `run <image> <entrypoint>
+# <host paths>`. It keeps no container. It keeps, as run-saw-summary.txt, the summary.txt beside
+# the first mount's source as it was when it ran, so a test can tell what the eval had written then.
 run() {
     local entrypoint='' image='' item host mount
     local -a mounts=() argv=()
@@ -268,13 +270,17 @@ print(fields["target"] + "\t" + fields["source"])' "$2")" || { echo "docker: inv
         *) image="$1"; shift; break ;;
         esac
     done
-    [ -n "$entrypoint" ] && [ -f "$(image_file "$image")" ] || { echo "docker: run needs a known image and --entrypoint" >&2; return 125; }
+    [ -n "$entrypoint" ] && [ -n "$image" ] || { echo "docker: run needs an image and --entrypoint" >&2; return 125; }
     for item in "$@"; do
         host="$item"
         for mount in "${mounts[@]}"; do [ "$item" != "${mount%%$'\t'*}" ] || host="${mount#*$'\t'}"; done
         argv+=("$host")
     done
-    log "run $entrypoint ${argv[*]}"
+    if [ "${#mounts[@]}" -gt 0 ]; then
+        mount="${mounts[0]#*$'\t'}"
+        cp -- "$(dirname -- "$mount")/summary.txt" "$state/run-saw-summary.txt" 2>/dev/null || :
+    fi
+    log "run $image $entrypoint ${argv[*]}"
     "$entrypoint" "${argv[@]}"
 }
 

@@ -856,6 +856,58 @@ fn inspect_summary(info: &Value) -> String {
     .to_string()
 }
 
+/// The give-back of what the runner wrote as root runs as the eval exits, once every verdict and
+/// the summary are written, so nothing it touches is read after it; it runs a fixed image pinned by
+/// digest, the alpine the real-docker tests run, never the image under test nor the server image,
+/// which an eval may be run to judge; and it mounts the run directories alone.
+#[test]
+fn the_give_back_runs_a_pinned_image_after_the_summary() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-give-back")?;
+    let output = rig.run_image(
+        "out",
+        "1",
+        1,
+        &["--max-cost", "5", "--env", "STUB_WRITE=1"],
+        &[],
+    )?;
+    rig.remove_containers()?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let log = rig.docker_log();
+    let runs: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with("run "))
+        .collect();
+    let [run] = runs.as_slice() else {
+        anyhow::bail!("one give-back: {log}");
+    };
+    assert!(
+        run.starts_with(&format!("run {TINY_IMAGE} chown -R -h ")),
+        "{run}"
+    );
+    assert!(
+        run.ends_with(&format!(" {}", rig.root.join("out/runs").display())),
+        "{run}"
+    );
+    for image in [IMAGE, SERVER_IMAGE] {
+        assert!(!run.contains(image), "{run}");
+    }
+    let summary = fs::read_to_string(rig.root.join("out/summary.txt"))?;
+    assert_eq!(
+        fs::read_to_string(rig.root.join("docker/run-saw-summary.txt"))?,
+        summary,
+        "the give-back ran before the summary was whole"
+    );
+    assert!(
+        summary
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with("eval: 1 cases, k=1: pass^k ")),
+        "{summary}"
+    );
+    Ok(())
+}
+
 /// No container or volume outlives its run, however the run ends: each container is removed by
 /// the id its create answered once the run has ended. A run whose runner writes nothing fails its
 /// case; a run whose server's /out cannot be copied out of its container has no verdict, twice,
