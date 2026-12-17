@@ -12,7 +12,7 @@ create() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
         --rm | --init) shift ;;
-        --name | --user | --network | --add-host | -e | -v | --mount | --entrypoint | --cap-drop)
+        --name | --user | --network | --add-host | -e | -v | --mount | --entrypoint | --cap-drop | --cap-add)
             [ "$#" -ge 2 ] || { echo "docker: $1 needs a value" >&2; return 125; }
             case "$1" in
             --name) name="$2" ;;
@@ -134,7 +134,8 @@ host_word() {
 # its own, TOKIO_WORKER_THREADS, each STUB_ variable this call was given and STUB_CONTAINER, its
 # name. A container in another's network namespace starts only while that one runs. A container of
 # an image whose file says `no git` gets a PATH with no git. The container stays, stopped, until
-# rm -f.
+# rm -f. It keeps, as <name>-saw-summary.txt, the summary.txt beside its first mount's source as it
+# was when it started, so a test can tell what the eval had written by then.
 start() {
     [ "${1:-}" = -a ] && [ "$#" -eq 2 ] || { echo "docker: start takes -a and a container" >&2; return 125; }
     local name="$2" c="$state/containers/$2" pid status=0 i network path="$PATH" git
@@ -149,6 +150,8 @@ start() {
     mapfile -d '' -t argv <"$c/command"
     mapfile -d '' -t env <"$c/env"
     for i in "${!argv[@]}"; do argv[i]="$(host_word "$c" "${argv[$i]}")"; done
+    i="$(head -n 1 "$c/mounts" | cut -f2)"
+    [ -z "$i" ] || cp -- "$(dirname -- "$i")/summary.txt" "$state/$name-saw-summary.txt" 2>/dev/null || :
     if grep -qx 'no git' "$(image_file "$(cat "$c/image")")"; then
         path="$(no_git_path "$c")"
     fi
@@ -242,48 +245,6 @@ volume() {
     esac
 }
 
-# run --rm, as the eval gives back what its runners wrote: the flags it takes, each --mount's
-# target in the command put at its host path, and the entrypoint run here at once, as this user,
-# whatever the image (docker would pull one it lacks); the log keeps `run <image> <entrypoint>
-# <host paths>`. It keeps no container. It keeps, as run-saw-summary.txt, the summary.txt beside
-# the first mount's source as it was when it ran, so a test can tell what the eval had written then.
-run() {
-    local entrypoint='' image='' item host mount
-    local -a mounts=() argv=()
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-        --rm) shift ;;
-        --user | --network | --cap-drop | --cap-add | --entrypoint | --mount)
-            [ "$#" -ge 2 ] || { echo "docker: $1 needs a value" >&2; return 125; }
-            case "$1" in
-            --entrypoint) entrypoint="$2" ;;
-            --mount)
-                item="$(python3 -c 'import csv, sys
-fields = dict(f.split("=", 1) for f in next(csv.reader([sys.argv[1]])) if "=" in f)
-print(fields["target"] + "\t" + fields["source"])' "$2")" || { echo "docker: invalid --mount: $2" >&2; return 125; }
-                mounts+=("$item")
-                ;;
-            esac
-            shift 2
-            ;;
-        -*) echo "docker: unknown flag: $1" >&2; return 125 ;;
-        *) image="$1"; shift; break ;;
-        esac
-    done
-    [ -n "$entrypoint" ] && [ -n "$image" ] || { echo "docker: run needs an image and --entrypoint" >&2; return 125; }
-    for item in "$@"; do
-        host="$item"
-        for mount in "${mounts[@]}"; do [ "$item" != "${mount%%$'\t'*}" ] || host="${mount#*$'\t'}"; done
-        argv+=("$host")
-    done
-    if [ "${#mounts[@]}" -gt 0 ]; then
-        mount="${mounts[0]#*$'\t'}"
-        cp -- "$(dirname -- "$mount")/summary.txt" "$state/run-saw-summary.txt" 2>/dev/null || :
-    fi
-    log "run $image $entrypoint ${argv[*]}"
-    "$entrypoint" "${argv[@]}"
-}
-
 case "${1:-}" in
 image)
     tag="${*: -1}"
@@ -298,7 +259,6 @@ image)
 volume) shift; volume "$@" ;;
 create) shift; create "$@" ;;
 start) shift; start "$@" ;;
-run) shift; run "$@" ;;
 exec) shift; exec_in "$@" ;;
 cp) shift; copy_out "$@" ;;
 rm)

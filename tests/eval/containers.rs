@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use super::rig::{kill_all, Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE, SERVER_IMAGE};
+use super::rig::{kill_all, Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE, SERVER_IMAGE, TINY_IMAGE};
 use super::{
     eval, figures_after, free_ports, job_lines, printed_line_holds, real_command, refusal_holds,
     repo, run_line_holds, support, text,
@@ -458,26 +458,37 @@ fn neither_container_gets_more_than_its_run_needs() -> Result<()> {
     Ok(())
 }
 
-/// A tiny image, pinned by digest, that a real docker runs for
-/// [`each_container_runs_with_dockers_defaults_and_no_raw_sockets`]: it holds no ctx, so each run
-/// stops at set-up, once both its containers are created.
-const TINY_IMAGE: &str =
-    "alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc";
-
 /// Checks container `info`, one `docker inspect` entry, against docker's defaults: not
-/// privileged, no capability added and only `NET_RAW` dropped, no device, no host PID or IPC
-/// namespace, network mode `network`, no `-v` bind; its mounts `mounts`, each `(type, source,
-/// target, read-only)` with a source ending in `/` matched by that ending; and, past the image's
-/// own `image_env`, only the variables `env`.
+/// privileged, run as root, the capabilities `added` added and `dropped` dropped and no other, no
+/// device, no host PID or IPC namespace, network mode `network`, no `-v` bind; its mounts
+/// `mounts`, each `(type, source, target, read-only)` with a source ending in `/` matched by that
+/// ending; and, past the image's own `image_env`, only the variables `env`.
+#[allow(clippy::too_many_arguments)]
 fn defaults_hold(
     info: &Value,
     network: &str,
     mounts: &[(&str, &str, &str, bool)],
     env: &[&str],
     image_env: &[Value],
+    added: &[&str],
+    dropped: &[&str],
 ) -> Result<()> {
     let at = |pointer: &str| info.pointer(pointer).cloned().unwrap_or(Value::Null);
     let none = |value: &Value| value.is_null() || value.as_array().is_some_and(Vec::is_empty);
+    // Capability names as docker answers them, `CAP_` taken off, sorted.
+    let caps = |value: &Value| -> Vec<String> {
+        let mut caps: Vec<String> = value
+            .as_array()
+            .map(|caps| {
+                caps.iter()
+                    .filter_map(Value::as_str)
+                    .map(|cap| cap.trim_start_matches("CAP_").to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        caps.sort();
+        caps
+    };
     anyhow::ensure!(at("/HostConfig/Privileged") == json!(false), "privileged");
     // Root, unprivileged: the runner must start as root, as run-cycle.sh hands its session to
     // ctx-agent and refuses to start as anyone else, and the server writes the data volume.
@@ -486,23 +497,18 @@ fn defaults_hold(
         "user {}",
         at("/Config/User")
     );
+    let (mut want_added, mut want_dropped) = (added.to_vec(), dropped.to_vec());
+    want_added.sort_unstable();
+    want_dropped.sort_unstable();
+    let found_added = caps(&at("/HostConfig/CapAdd"));
     anyhow::ensure!(
-        none(&at("/HostConfig/CapAdd")),
-        "capabilities added: {}",
-        at("/HostConfig/CapAdd")
+        found_added == want_added,
+        "capabilities added: {found_added:?}, not {want_added:?}"
     );
-    let dropped: Vec<String> = at("/HostConfig/CapDrop")
-        .as_array()
-        .map(|caps| {
-            caps.iter()
-                .filter_map(Value::as_str)
-                .map(|cap| cap.trim_start_matches("CAP_").to_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+    let found_dropped = caps(&at("/HostConfig/CapDrop"));
     anyhow::ensure!(
-        dropped == ["NET_RAW"],
-        "capabilities dropped: {dropped:?}, not NET_RAW alone"
+        found_dropped == want_dropped,
+        "capabilities dropped: {found_dropped:?}, not {want_dropped:?}"
     );
     anyhow::ensure!(
         none(&at("/HostConfig/Devices")),
@@ -627,13 +633,42 @@ fn real_docker() -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// One run of [`TINY_IMAGE`] beside itself through the real `docker`, with a credential path in
-/// the eval's environment and `env` besides: what docker made is removed before the answer, the
-/// eval's output.
-fn real_run(rig: &Rig, docker: &Path, env: &[(&str, &str)]) -> Result<String> {
+/// The tag the real-docker test labelled `label` gives [`TINY_IMAGE`] as the image under test and
+/// the server image: a name of its own, so a give-back helper that ran the image under test would
+/// show it rather than the pinned digest.
+fn under_test(label: &str) -> String {
+    format!("ctx-eval-under-test:{label}-{}", std::process::id())
+}
+
+/// One run of [`TINY_IMAGE`], tagged [`under_test`] `label`, beside itself through the real
+/// `docker`, with a credential path in the eval's environment and `env` besides: what docker made
+/// is removed, and the tag, before the answer, the eval's output.
+fn real_run(rig: &Rig, docker: &Path, label: &str, env: &[(&str, &str)]) -> Result<String> {
+    let tag = under_test(label);
+    let present = Command::new(docker)
+        .args(["image", "inspect", TINY_IMAGE])
+        .output()?
+        .status
+        .success();
+    if !present {
+        let pulled = Command::new(docker).args(["pull", TINY_IMAGE]).output()?;
+        anyhow::ensure!(
+            pulled.status.success(),
+            "cannot pull {TINY_IMAGE}: {}",
+            text(&pulled)
+        );
+    }
+    let tagged = Command::new(docker)
+        .args(["tag", TINY_IMAGE, &tag])
+        .output()?;
+    anyhow::ensure!(
+        tagged.status.success(),
+        "cannot tag {tag}: {}",
+        text(&tagged)
+    );
     let mut command = rig.command("out", "1", "1", free_ports(1)?);
     command
-        .args(["--image", TINY_IMAGE, "--server-image", TINY_IMAGE])
+        .args(["--image", &tag, "--server-image", &tag])
         .args(["--max-cost", "5"])
         .env(
             "GOOGLE_APPLICATION_CREDENTIALS",
@@ -642,7 +677,7 @@ fn real_run(rig: &Rig, docker: &Path, env: &[(&str, &str)]) -> Result<String> {
     for (name, value) in env {
         command.env(name, value);
     }
-    let output = command.output()?;
+    let output = command.output();
     let state = rig.root.join("docker");
     let listed = |file: &str| fs::read_to_string(state.join(file)).unwrap_or_default();
     // What a real docker made goes, before any assertion.
@@ -654,29 +689,44 @@ fn real_run(rig: &Rig, docker: &Path, env: &[(&str, &str)]) -> Result<String> {
             .args(["volume", "rm", "-f", volume])
             .output()?;
     }
-    Ok(text(&output))
+    // Untagging leaves the image, which the pinned digest still names.
+    Command::new(docker).args(["rmi", &tag]).output()?;
+    Ok(text(&output?))
 }
 
-/// [`real_run`], answering the server container's name and the `docker inspect` entries of the
-/// server and the runner.
-fn inspect_a_real_run(rig: &Rig, docker: &Path) -> Result<(String, Value, Value)> {
-    let printed = real_run(rig, docker, &[])?;
+/// The `docker inspect` entries [`inspect_a_real_run`] answers: each container's name and entry.
+struct Inspected {
+    server: (String, Value),
+    runner: (String, Value),
+    helper: (String, Value),
+}
+
+/// [`real_run`] labelled `label`, answering the `docker inspect` entries of the server, the
+/// runner and the give-back helper, as each was created.
+fn inspect_a_real_run(rig: &Rig, docker: &Path, label: &str) -> Result<Inspected> {
+    let printed = real_run(rig, docker, label, &[])?;
     let state = rig.root.join("docker");
     let created = fs::read_to_string(state.join("created")).unwrap_or_default();
     let server = created
         .lines()
         .find(|name| name.ends_with(&format!("-{CASE}-1-server")))
         .with_context(|| format!("no server container was created:\n{printed}"))?;
-    let runner = format!(
-        "{}-runner",
-        server.strip_suffix("-server").unwrap_or(server)
-    );
-    let inspected = |name: &str| -> Result<Value> {
-        let all: Value = serde_json::from_slice(&fs::read(state.join(format!("{name}.json")))?)
+    let prefix = server
+        .strip_suffix(&format!("-{CASE}-1-server"))
+        .unwrap_or(server);
+    let inspected = |name: String| -> Result<(String, Value)> {
+        let read = fs::read(state.join(format!("{name}.json")))
+            .with_context(|| format!("docker never created {name}:\n{printed}"))?;
+        let all: Value = serde_json::from_slice(&read)
             .with_context(|| format!("{name}'s inspect:\n{printed}"))?;
-        all.get(0).cloned().context("an empty inspect")
+        let entry = all.get(0).cloned().context("an empty inspect")?;
+        Ok((name, entry))
     };
-    Ok((server.to_owned(), inspected(server)?, inspected(&runner)?))
+    Ok(Inspected {
+        server: inspected(server.to_owned())?,
+        runner: inspected(format!("{prefix}-{CASE}-1-runner"))?,
+        helper: inspected(format!("{prefix}-give-back"))?,
+    })
 }
 
 /// Every path under `dir`, `dir` itself among them, links not followed.
@@ -707,10 +757,10 @@ fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
         return Ok(());
     };
     let rig = Rig::with_real_docker("eval-docker-owner", &docker)?;
-    let printed = real_run(&rig, &docker, &[("STUB_ROOT_WRITES", TINY_IMAGE)])?;
+    let printed = real_run(&rig, &docker, "owner", &[("STUB_ROOT_WRITES", TINY_IMAGE)])?;
     // Each image is named by its own label, though the two are one image here.
     for label in ["eval: image ", "eval: server image "] {
-        let line = format!("{label}{TINY_IMAGE} ");
+        let line = format!("{label}{} ", under_test("owner"));
         assert!(
             printed.lines().any(|printed| printed.starts_with(&line)),
             "no line {line:?}:\n{printed}"
@@ -743,21 +793,29 @@ fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
 }
 
 /// Each container runs with docker's defaults, as a real docker made it, read from its `docker
-/// inspect`: not privileged, no capability added and `NET_RAW` dropped, no device, no host PID,
-/// IPC or network namespace. The server is on docker's bridge and the runner in the server's
-/// namespace. The server is passed no variable and mounts nothing the runner lacks but its own
-/// output directory; the runner is passed the model route's two variables. A credential path in
-/// the eval's own environment reaches neither. Where no docker daemon answers, the test says so
-/// and passes; CI's test job runs it on GitHub's ubuntu runner, which has docker.
+/// inspect`: not privileged, no device, no host PID or IPC namespace, no variable of the eval's
+/// own environment but those named here, a credential path among the ones that reach none.
+/// - The server runs on docker's bridge with `NET_RAW` dropped, passed no variable, and mounts
+///   nothing the runner lacks.
+/// - The runner runs in the server's namespace with `NET_RAW` dropped, passed the model route's
+///   two variables.
+/// - The give-back helper runs the pinned [`TINY_IMAGE`], by its digest, not the image under
+///   test, which here is a tag of its own; with no network, every capability dropped but `CHOWN`,
+///   `DAC_OVERRIDE` and `FOWNER`; passed no variable; and `<out>/runs` as its one mount.
+///
+/// Where no docker daemon answers, the test skips, saying so, except in CI, where it fails.
 #[test]
 fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> {
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
     let rig = Rig::with_real_docker("eval-docker-inspect", &docker)?;
-    let (server, server_info, runner_info) = inspect_a_real_run(&rig, &docker)?;
-    let stem = server.strip_suffix("-server").unwrap_or(&server);
-    let (runner, volume) = (format!("{stem}-runner"), format!("{stem}-data"));
+    let Inspected {
+        server: (server, server_info),
+        runner: (runner, runner_info),
+        helper: (helper, helper_info),
+    } = inspect_a_real_run(&rig, &docker, "inspect")?;
+    let volume = format!("{}-data", server.strip_suffix("-server").unwrap_or(&server));
     let image_env: Vec<Value> = serde_json::from_slice(
         &Command::new(&docker)
             .args([
@@ -772,13 +830,9 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
     )?;
     let case = rig.cases.join(CASE).display().to_string();
     let script = repo().join("evals/run-case.sh").display().to_string();
-    let run_out = rig
-        .root
-        .join("out/runs")
-        .join(CASE)
-        .join("1")
-        .display()
-        .to_string();
+    let runs = rig.root.join("out/runs");
+    let run_out = runs.join(CASE).join("1").display().to_string();
+    let runs = runs.display().to_string();
     let shared = [
         ("bind", case.as_str(), "/case", true),
         ("volume", volume.as_str(), "/data", false),
@@ -796,8 +850,17 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
         lacking.is_empty(),
         "the server mounts what the runner lacks: {lacking:?}"
     );
-    defaults_hold(&server_info, "bridge", &shared, &[], &image_env)
-        .with_context(|| format!("the server container {server}"))?;
+    let net_raw = ["NET_RAW"];
+    defaults_hold(
+        &server_info,
+        "bridge",
+        &shared,
+        &[],
+        &image_env,
+        &[],
+        &net_raw,
+    )
+    .with_context(|| format!("the server container {server}"))?;
     let server_id = server_info
         .pointer("/Id")
         .and_then(Value::as_str)
@@ -813,16 +876,40 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
         &runner_mounts,
         &["CTX_MODEL_BASE_URL", "ANTHROPIC_API_KEY"],
         &image_env,
+        &[],
+        &net_raw,
     )
     .with_context(|| format!("the runner container {runner}"))?;
-    for (role, info) in [("server", &server_info), ("runner", &runner_info)] {
+    let helper_image = helper_info
+        .pointer("/Config/Image")
+        .cloned()
+        .unwrap_or(Value::Null);
+    anyhow::ensure!(
+        helper_image == json!(TINY_IMAGE),
+        "the give-back helper {helper} runs {helper_image}, not {TINY_IMAGE}"
+    );
+    defaults_hold(
+        &helper_info,
+        "none",
+        &[("bind", runs.as_str(), "/give", false)],
+        &[],
+        &image_env,
+        &["CHOWN", "DAC_OVERRIDE", "FOWNER"],
+        &["ALL"],
+    )
+    .with_context(|| format!("the give-back helper {helper}"))?;
+    for (role, info) in [
+        ("server", &server_info),
+        ("runner", &runner_info),
+        ("give-back helper", &helper_info),
+    ] {
         eprintln!("real docker inspect {role}: {}", inspect_summary(info));
     }
     Ok(())
 }
 
-/// What a `docker inspect` entry says of a container's user, privileges, namespaces, mounts and
-/// variables, on one line.
+/// What a `docker inspect` entry says of a container's image, user, privileges, namespaces,
+/// mounts and variables, on one line.
 fn inspect_summary(info: &Value) -> String {
     let at = |pointer: &str| info.pointer(pointer).cloned().unwrap_or(Value::Null);
     let targets: Vec<String> = mount_list(&at("/HostConfig/Mounts"))
@@ -841,6 +928,7 @@ fn inspect_summary(info: &Value) -> String {
         })
         .unwrap_or_default();
     json!({
+        "Image": at("/Config/Image"),
         "User": at("/Config/User"),
         "Privileged": at("/HostConfig/Privileged"),
         "CapAdd": at("/HostConfig/CapAdd"),
@@ -857,11 +945,14 @@ fn inspect_summary(info: &Value) -> String {
 }
 
 /// The give-back of what the runner wrote as root runs as the eval exits, once every verdict and
-/// the summary are written, so nothing it touches is read after it; it runs a fixed image pinned by
-/// digest, the alpine the real-docker tests run, never the image under test nor the server image,
-/// which an eval may be run to judge; and it mounts the run directories alone.
+/// the summary are written, so nothing it touches is read after it. Its helper container is
+/// created with exactly these arguments: a fixed image pinned by digest, the alpine the
+/// real-docker tests run, never the image under test nor the server image, which an eval may be
+/// run to judge; no variable; no network; every capability dropped but `CHOWN`, `DAC_OVERRIDE`
+/// and `FOWNER`; and the run directories as its one mount. It is removed once it has run.
 #[test]
 fn the_give_back_runs_a_pinned_image_after_the_summary() -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
     let rig = Rig::with_docker("eval-docker-give-back")?;
     let output = rig.run_image(
         "out",
@@ -870,31 +961,42 @@ fn the_give_back_runs_a_pinned_image_after_the_summary() -> Result<()> {
         &["--max-cost", "5", "--env", "STUB_WRITE=1"],
         &[],
     )?;
+    let left = rig.containers()?;
     rig.remove_containers()?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
-    let log = rig.docker_log();
-    let runs: Vec<&str> = log
-        .lines()
-        .filter(|line| line.starts_with("run "))
+    assert!(left.is_empty(), "left: {left:?}");
+    let (server, _, _) = pair_of(&rig, 1)?;
+    let helper = format!(
+        "{}-give-back",
+        server
+            .strip_suffix(&format!("-{CASE}-1-server"))
+            .unwrap_or(&server)
+    );
+    let created = rig.docker_names("created")?;
+    let helpers: Vec<&String> = created
+        .iter()
+        .filter(|name| name.ends_with("-give-back"))
         .collect();
-    let [run] = runs.as_slice() else {
-        anyhow::bail!("one give-back: {log}");
-    };
-    assert!(
-        run.starts_with(&format!("run {TINY_IMAGE} chown -R -h ")),
-        "{run}"
+    assert_eq!(helpers, [&helper], "one give-back helper: {created:?}");
+    let owner = fs::metadata(&rig.root)?;
+    let want = format!(
+        "--name {helper} --user 0 --network none --cap-drop ALL --cap-add CHOWN \
+         --cap-add DAC_OVERRIDE --cap-add FOWNER --mount type=bind,\"source={}\",target=/give \
+         --entrypoint chown {TINY_IMAGE} -R -h {}:{} /give",
+        rig.root.join("out/runs").display(),
+        owner.uid(),
+        owner.gid(),
     );
-    assert!(
-        run.ends_with(&format!(" {}", rig.root.join("out/runs").display())),
-        "{run}"
+    assert_eq!(
+        rig.create_args(&helper)?,
+        want.split(' ').collect::<Vec<_>>()
     );
-    for image in [IMAGE, SERVER_IMAGE] {
-        assert!(!run.contains(image), "{run}");
-    }
+    let log = rig.docker_log();
+    line_at(&log, &format!("rm {helper} removed"))?;
     let summary = fs::read_to_string(rig.root.join("out/summary.txt"))?;
     assert_eq!(
-        fs::read_to_string(rig.root.join("docker/run-saw-summary.txt"))?,
+        fs::read_to_string(rig.root.join(format!("docker/{helper}-saw-summary.txt")))?,
         summary,
         "the give-back ran before the summary was whole"
     );
@@ -1077,6 +1179,54 @@ fn a_cost_stop_removes_each_container_one_still_being_created_among_them() -> Re
     Ok(())
 }
 
+/// A reader of one of an eval's output streams, answering what it read once the stream closes.
+type Reader = std::thread::JoinHandle<std::io::Result<String>>;
+
+/// Waits for an eval `child`, its output read while it runs, and answers its exit status,
+/// whether its output closed within 60 s of its exit, as it does when nothing it left holds it
+/// open, and the readers of its standard output and error, which [`joined`] reads once they end.
+fn read_eval(
+    child: &mut std::process::Child,
+) -> Result<(std::process::ExitStatus, bool, Reader, Reader)> {
+    let read_all = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut read = String::new();
+            pipe.read_to_string(&mut read).map(|_| read)
+        })
+    };
+    let stdout = read_all(Box::new(child.stdout.take().context("the eval's output")?));
+    let stderr = read_all(Box::new(child.stderr.take().context("the eval's errors")?));
+    let status = child.wait()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !(stdout.is_finished() && stderr.is_finished()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let closed = stdout.is_finished() && stderr.is_finished();
+    Ok((status, closed, stdout, stderr))
+}
+
+/// What `reader` read, once it ends.
+fn joined(reader: Reader) -> Result<String> {
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("a reader of the eval panicked"))?
+        .map_err(anyhow::Error::from)
+}
+
+/// The processes the rig's runs left, once each `docker start -a` the stand-in ran has ended,
+/// which, after the test removes the containers the eval could not, takes seconds on a loaded
+/// machine; each still running after 60 s is ended with `KILL` and answered.
+fn survivors_after_removal(rig: &Rig) -> Result<Vec<String>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut survivors = rig.survivors()?;
+    while !survivors.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        survivors = rig.survivors()?;
+    }
+    kill_all(&survivors);
+    Ok(survivors)
+}
+
 /// A container the stop cannot remove is named with the command that removes it, and so is the
 /// data volume it holds in use: the eval does not claim a clean stop it did not make. The eval's
 /// output closes as the eval exits, though those containers still run: nothing of theirs holds it
@@ -1099,20 +1249,7 @@ fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let read_all = |mut pipe: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut read = String::new();
-            pipe.read_to_string(&mut read).map(|_| read)
-        })
-    };
-    let stdout = read_all(Box::new(eval.stdout.take().context("the eval's output")?));
-    let stderr = read_all(Box::new(eval.stderr.take().context("the eval's errors")?));
-    let status = eval.wait()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !(stdout.is_finished() && stderr.is_finished()) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    let closed = stdout.is_finished() && stderr.is_finished();
+    let (status, closed, stdout, stderr) = read_eval(&mut eval)?;
     let left = rig.containers()?;
     let running: Vec<&String> = left
         .iter()
@@ -1126,14 +1263,7 @@ fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
         .collect();
     let volumes = rig.volumes()?;
     rig.remove_containers()?;
-    let survivors = rig.survivors()?;
-    kill_all(&survivors);
-    let joined = |reader: std::thread::JoinHandle<std::io::Result<String>>| {
-        reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("a reader of the eval panicked"))?
-            .map_err(anyhow::Error::from)
-    };
+    let survivors = survivors_after_removal(&rig)?;
     let printed = format!("{}{}", joined(stdout)?, joined(stderr)?);
     assert!(
         closed,
@@ -1144,11 +1274,25 @@ fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
     let jobs = job_lines(&printed);
     assert!(jobs.is_empty(), "the shell's job lines: {jobs:#?}");
     let (server, runner, volume) = pair_of(&rig, 1)?;
+    // The give-back helper runs after the stop, and the removal that fails for the run's two
+    // containers fails for it too.
+    let helper = format!(
+        "{}-give-back",
+        server
+            .strip_suffix(&format!("-{CASE}-1-server"))
+            .unwrap_or(&server)
+    );
     assert_eq!(
         left,
-        [runner.as_str(), server.as_str()],
+        [helper.as_str(), runner.as_str(), server.as_str()],
         "the containers named are the ones left"
     );
+    printed_line_holds(
+        &printed,
+        &format!("eval: container {helper} "),
+        &[&format!("docker rm -f {helper}")],
+        &[],
+    )?;
     assert_eq!(
         volumes,
         [volume.as_str()],
@@ -1337,7 +1481,12 @@ fn a_stop_removes_every_container_at_once() -> Result<()> {
     assert_eq!(output.status.code(), Some(1), "{printed}");
     // The reading the stop was decided on, both runs' $1.50, and the cap, $2.
     printed_line_holds(&printed, "eval: stopping: ", &[], &["3.000000", "2"])?;
-    let created = rig.docker_names("created")?;
+    // The run's containers, not the give-back helper the eval runs as it exits.
+    let created: Vec<String> = rig
+        .docker_names("created")?
+        .into_iter()
+        .filter(|name| !name.ends_with("-give-back"))
+        .collect();
     anyhow::ensure!(created.len() == 4, "two pairs of containers: {created:?}");
     let ended = created
         .iter()

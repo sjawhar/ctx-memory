@@ -267,8 +267,10 @@ to start as anyone else, and the server half writes the data volume, which is ro
 runner writes into the run's directory, the one mount of the out directory it has, is root's:
 `run.log`, `runner.json`, `results.jsonl` and anything else the image under test writes there. The
 server's files are not: `docker cp` writes them as the user who runs the eval. As the eval exits,
-after every verdict and the summary are written, a short-lived container gives `<out>/runs/` back
-to that user (`chown -R -h`), with no network and only the capabilities `chown` needs. It runs a
+after every verdict and the summary are written, a short-lived helper container gives
+`<out>/runs/` back to that user (`chown -R -h`). It is passed no variable, has no network, no
+capability but those `chown` needs (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`) and `<out>/runs` as its
+one mount, and is removed once it has run. It runs a
 fixed image pinned by digest,
 `alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc` (the one the
 eval's real-docker tests run), never the image under test nor the server image: an eval may be run

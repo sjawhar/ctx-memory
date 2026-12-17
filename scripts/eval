@@ -818,22 +818,29 @@ GIVE_BACK_IMAGE=alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb7
 # Gives back to the user who runs the eval what an --image run's runner wrote as root into the run
 # directories it mounts (<out>/runs/: run.log, runner.json, results.jsonl and what else the image
 # under test writes there), so that user can read, move and remove it: chown -R, links themselves
-# rather than what they name (-h), by a short-lived container of GIVE_BACK_IMAGE with no network and
-# no capability but those chown needs. The server's files reach <out>/servers/ by docker cp, which
-# writes them as the user. The runner cannot run as the user: run-cycle.sh hands its session to
-# ctx-agent, so it refuses to start as anyone but root. It runs as the eval exits (cleanup), after
-# every verdict and the summary are written, so nothing it touches is read after it.
+# rather than what they name (-h), by a short-lived helper container of GIVE_BACK_IMAGE, passed no
+# variable, with no network, no capability but those chown needs, and <out>/runs as its one mount.
+# The server's files reach <out>/servers/ by docker cp, which writes them as the user. The runner
+# cannot run as the user: run-cycle.sh hands its session to ctx-agent, so it refuses to start as
+# anyone but root. It runs as the eval exits (cleanup), after every verdict and the summary are
+# written, so nothing it touches is read after it. The helper is created, started and then
+# removed by the id its create answered; one it cannot remove is named.
 give_back() {
+    local helper status=0 name="ctx-eval-$suffix-give-back"
     [ -d "$out/runs" ] || return 0
-    timeout -k 1 300 docker run --rm --user 0 --network none --cap-drop ALL --cap-add CHOWN \
-        --cap-add DAC_OVERRIDE --cap-add FOWNER --mount "$(bind_mount "$out/runs" /give)" \
-        --entrypoint chown "$GIVE_BACK_IMAGE" -R -h "$(id -u):$(id -g)" /give >/dev/null 2>&1
+    helper="$(timeout -k 1 300 docker create --name "$name" --user 0 --network none --cap-drop ALL \
+        --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --mount "$(bind_mount "$out/runs" /give)" \
+        --entrypoint chown "$GIVE_BACK_IMAGE" -R -h "$(id -u):$(id -g)" /give 2>/dev/null)" || return 1
+    timeout -k 1 300 docker start -a "$helper" >/dev/null 2>&1 || status=$?
+    timeout -k 1 30 docker rm -f "$helper" >/dev/null 2>&1 ||
+        warn "eval: container $name may remain; remove it with docker rm -f $name"
+    return "$status"
 }
 cleanup() {
     trap '' HUP INT TERM
     cleanup_runs
     if [ -n "$image" ] && ! give_back; then
-        warn "eval: what the runner wrote under $out/runs may remain root's; give it back with docker run --rm --mount type=bind,source=$out/runs,target=/give --entrypoint chown $GIVE_BACK_IMAGE -R -h $(id -u):$(id -g) /give"
+        warn "eval: what the runner wrote under $out/runs may remain root's; give it back with docker run --rm --network none --mount type=bind,source=$out/runs,target=/give --entrypoint chown $GIVE_BACK_IMAGE -R -h $(id -u):$(id -g) /give"
     fi
     [ -z "$eval_files" ] || rm -rf -- "$eval_files"
     rmdir -- "$out/.eval-lock"
