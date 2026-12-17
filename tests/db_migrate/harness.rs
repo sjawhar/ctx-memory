@@ -318,7 +318,7 @@ impl Drop for Holder {
 }
 
 /// The thread that holds the membership lock now, if one does.
-pub(super) fn membership_lock_holder() -> Option<std::thread::ThreadId> {
+fn membership_lock_holder() -> Option<std::thread::ThreadId> {
     *HOLDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -351,6 +351,56 @@ pub(super) fn ctx_with(
     } else {
         run()
     }
+}
+
+/// The command line reads `--grant=ROLE=USER` as well as `--grant ROLE=USER`, and takes its
+/// global flags, such as `--json`, between `db` and `migrate` too, so a run spelt any of these
+/// ways must wait for every other test's membership edits.
+#[test]
+fn every_spelling_of_a_migrate_run_takes_the_membership_lock() -> Result<()> {
+    for arguments in [
+        &["db", "migrate", "--grant=ctx_reader=someone"][..],
+        &["db", "migrate", "--revoke=ctx_reader=someone"][..],
+        &["db", "--json", "migrate", "--grant=ctx_reader=someone"][..],
+    ] {
+        let spelling = arguments.join(" ");
+        // A listener that accepts the run's connection and says nothing: once it has the
+        // connection the run is under way, and it stays so while the test reads the lock.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let url = format!("postgres://someone@{}/db", listener.local_addr()?);
+        let run = std::thread::spawn(move || ctx_with(&url, &[], arguments));
+        let runner = run.thread().id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let connection = loop {
+            match listener.accept() {
+                Ok((connection, _)) => break connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    ensure!(
+                        !run.is_finished(),
+                        "{spelling}: the run ended before it connected"
+                    );
+                    ensure!(
+                        std::time::Instant::now() < deadline,
+                        "{spelling}: the run did not connect within 600 s"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let holder = membership_lock_holder();
+        drop(connection);
+        drop(listener);
+        run.join()
+            .map_err(|_| anyhow::anyhow!("{spelling}: the run panicked"))??;
+        assert_eq!(
+            holder,
+            Some(runner),
+            "{spelling}: the run went ahead without the membership lock"
+        );
+    }
+    Ok(())
 }
 
 /// An insert of a record at `path` of `origin`, written by revision `revision`.

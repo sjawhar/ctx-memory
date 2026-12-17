@@ -9,8 +9,8 @@ use ctx_memory::db::{Db, Password, ROLES};
 use tokio_postgres::error::SqlState;
 
 use super::harness::{
-    allowed, ctx_with, editing_memberships, link_row, membership_lock_holder, memberships, names,
-    refused, stderr, stdout, succeeded, unique, TestDb, SCHEMA, TABLES,
+    allowed, editing_memberships, link_row, memberships, names, refused, stderr, stdout, succeeded,
+    unique, TestDb, SCHEMA, TABLES,
 };
 
 #[test]
@@ -950,55 +950,5 @@ fn a_grant_to_a_role_that_signs_in_to_nothing_is_refused() -> Result<()> {
         memberships(&db.admin()?, &user)?,
         BTreeSet::from(["ctx_reader".to_owned()])
     );
-    Ok(())
-}
-
-/// The command line reads `--grant=ROLE=USER` as well as `--grant ROLE=USER`, and takes its
-/// global flags, such as `--json`, between `db` and `migrate` too, so a run spelt any of these
-/// ways must wait for every other test's membership edits.
-#[test]
-fn every_spelling_of_a_migrate_run_takes_the_membership_lock() -> Result<()> {
-    for arguments in [
-        &["db", "migrate", "--grant=ctx_reader=someone"][..],
-        &["db", "migrate", "--revoke=ctx_reader=someone"][..],
-        &["db", "--json", "migrate", "--grant=ctx_reader=someone"][..],
-    ] {
-        let spelling = arguments.join(" ");
-        // A listener that accepts the run's connection and says nothing: once it has the
-        // connection the run is under way, and it stays so while the test reads the lock.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        let url = format!("postgres://someone@{}/db", listener.local_addr()?);
-        let run = std::thread::spawn(move || ctx_with(&url, &[], arguments));
-        let runner = run.thread().id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-        let connection = loop {
-            match listener.accept() {
-                Ok((connection, _)) => break connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    ensure!(
-                        !run.is_finished(),
-                        "{spelling}: the run ended before it connected"
-                    );
-                    ensure!(
-                        std::time::Instant::now() < deadline,
-                        "{spelling}: the run did not connect within 600 s"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        let holder = membership_lock_holder();
-        drop(connection);
-        drop(listener);
-        run.join()
-            .map_err(|_| anyhow::anyhow!("{spelling}: the run panicked"))??;
-        assert_eq!(
-            holder,
-            Some(runner),
-            "{spelling}: the run went ahead without the membership lock"
-        );
-    }
     Ok(())
 }
