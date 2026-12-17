@@ -332,7 +332,8 @@ fn persist_backfill_outcome(
         replay_of: None,
         replay_cohort: None,
     };
-    backfill.finish(&manifest);
+    // The fetch gave none of the source's streams a cursor: each read its backfill.
+    backfill.finish(&manifest, &crate::cursor::Cursors::default());
     crate::backfill::write(&path, &backfill)?;
     crate::backfill::load(&path)
 }

@@ -15,8 +15,6 @@ const OWNER: &str = "example-org-with-a-long-name-for-tests";
 const WINDOW_END: &str = "2026-10-27T00:00:00Z";
 /// The issues feed of a stream with no cursor asks from 24 hours before the window's end.
 const SINCE: &str = "2026-10-26T00%3A00%3A00Z";
-/// How many characters of outside text a log line carries (`LINE_LIMIT` in `src/redact.rs`).
-const LINE_LIMIT: usize = 300;
 
 /// A GitHub with one installation that covers one repository, whose issues feed URL is
 /// `length` characters long. Its commits listing answers `409`, as an empty repository's does,
@@ -157,7 +155,8 @@ fn a_read_that_gets_no_answer_once_is_tried_again_and_the_stream_succeeds() -> R
 }
 
 #[test]
-fn a_read_that_never_gets_an_answer_errors_its_stream_with_the_cause_in_the_line() -> Result<()> {
+fn a_read_that_never_gets_an_answer_errors_its_stream_with_the_cause_in_the_job_log() -> Result<()>
+{
     let api = FakeHttp::start()?;
     let name = github_with_one_repository(&api, 250)?;
     api.hang_up(&feed_path(&name))?;
@@ -175,17 +174,32 @@ fn a_read_that_never_gets_an_answer_errors_its_stream_with_the_cause_in_the_line
     assert_eq!(sent.len(), 3, "one request and two more tries: {sent:?}");
     assert!(sent.iter().all(|url| url.len() == 250), "{sent:?}");
 
-    // The fetch still fails, and its stream's line names the cause within the line's limit.
+    // The fetch still fails. Its stream's line says only that the stream failed, since an
+    // error's words come from wherever it arose; the job log names the cause, once.
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     let prefix = format!("  stream github:{OWNER}/{name}: error: ");
     let error = stdout
         .lines()
         .find_map(|line| line.strip_prefix(prefix.as_str()))
         .with_context(|| format!("no error line for the stream: {stdout}"))?;
-    assert!(error.chars().count() <= LINE_LIMIT + 1, "{error}");
+    assert_eq!(
+        error,
+        "the stream failed; the fetch's standard error says why"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let logged = format!(
+        "ctx fetch: not in the window: source github stream github:{OWNER}/{name}: error: "
+    );
+    let cause_line = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix(logged.as_str()))
+        .with_context(|| format!("no job log line for the stream: {stderr}"))?;
     let cause = cause_of_no_answer(&api)?;
-    assert!(error.contains(&cause), "{cause:?} is not in {error:?}");
-    assert!(error.matches("/repos/").count() <= 1, "{error}");
+    assert!(
+        cause_line.contains(&cause),
+        "{cause:?} is not in {cause_line:?}"
+    );
+    assert!(cause_line.matches("/repos/").count() <= 1, "{cause_line}");
 
     let retries = retry_lines(&output);
     assert_eq!(retries.len(), 2, "{retries:?}");

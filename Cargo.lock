@@ -473,6 +473,7 @@ dependencies = [
  "chrono",
  "clap",
  "encoding_rs",
+ "errno",
  "fs2",
  "ignore",
  "jsonschema",

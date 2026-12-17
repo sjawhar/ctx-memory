@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
 use crate::context::Context;
 use crate::output::printable;
 use crate::windows::{Manifest, Status, WindowId};
@@ -171,7 +171,7 @@ pub(crate) fn load(path: &Path) -> Result<Cursors> {
 
 fn write(path: &Path, cursors: &Cursors) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(cursors).context("serializing cursor state")?;
-    write_replace(path, &bytes)
+    write_private(path, &bytes)
 }
 
 /// Prints every stored cursor, one stream per line.

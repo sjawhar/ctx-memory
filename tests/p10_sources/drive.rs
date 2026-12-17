@@ -237,6 +237,69 @@ fn a_drive_file_whose_export_is_refused_is_stored_as_metadata() -> Result<()> {
     Ok(())
 }
 
+/// The export cap bounds the text a record keeps, not Drive's error reply: a refusal about the
+/// file is read whole under a cap shorter than the reply, so the file is stored as metadata and
+/// the stream goes on. Control: the cap still cuts the export of a document Drive answers.
+#[test]
+fn a_refusal_longer_than_the_export_cap_is_still_a_refusal() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let root = scratch("drive-refusal-past-cap")?;
+    let (id, name, route, reason, message) = FILE_REFUSALS[0];
+    let server = FakeGoogle::start_answering(vec![
+        (
+            "/drive/v3/changes/startPageToken",
+            200,
+            json!({"startPageToken": "token-1"}).to_string(),
+        ),
+        (route, 403, drive_error(403, reason, message)),
+        (
+            "/drive/v3/files/1QuarterlyPlanExample0000000/export",
+            200,
+            json!("The plan is to ship in March, and the plan runs on past the cap.").to_string(),
+        ),
+        (
+            "/drive/v3/files?",
+            200,
+            json!({"files": [google_document(id, name), google_document("1QuarterlyPlanExample0000000", "Quarterly plan")]})
+                .to_string(),
+        ),
+    ])?;
+    server.use_in_environment("ya29.drive-test");
+    let spec = source_spec("drive", "meet = false\nmax_export_bytes = 40\n")?;
+    let request = fetch_request(
+        &root,
+        "drive",
+        "drive",
+        json!({ "meet": false, "max_export_bytes": 40 }),
+    )?;
+    let source = source::open(&spec, "drive")?;
+    let outcome = run_conformance(source.as_ref(), &request);
+    clear_google_environment();
+    remove_scratch(&root)?;
+
+    assert!(!outcome.has_errors(), "{:#?}", outcome.streams);
+    let stored = |pointer: &str| {
+        outcome
+            .records
+            .iter()
+            .find(|record| record.pointer == pointer)
+            .map(|record| record.text.clone())
+    };
+    assert_eq!(
+        stored(&format!("drive:{id}")),
+        Some(format!("{name} (application/vnd.google-apps.document)"))
+    );
+    assert!(
+        stored("drive:1QuarterlyPlanExample0000000")
+            .is_some_and(|text| text.len() <= 40 && text.contains("The plan is to ship")),
+        "{:?}",
+        outcome.records
+    );
+    Ok(())
+}
+
 #[test]
 fn a_drive_export_refused_for_the_caller_ends_the_stream_and_holds_its_cursor() -> Result<()> {
     if !crate::support::test_environment::isolate()? {

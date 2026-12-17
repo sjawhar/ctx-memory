@@ -24,13 +24,12 @@ use crate::record::Record;
 use crate::redact::one_line;
 use crate::render;
 use crate::replay::{self, Taken};
-use crate::source::{self, SourceOutcome, StreamResult, StreamStatus};
-use crate::store::{self, Store};
-use crate::windows::{
-    self, Manifest, SourceManifest, SourcedRecord, Status, StreamManifest, Window,
-};
+use crate::source::{self, StreamResult, StreamStatus};
+use crate::store::Store;
+use crate::windows::{self, Manifest, SourceManifest, SourcedRecord, Status, Window};
+pub(crate) use collect::source_exclude;
+use collect::{collect_source_result, stream_manifest, Collected};
 use sources::{prepare_source, run_sources, SourceRun};
-use window_records::{eligible_records, window_records, WindowRecords};
 
 /// Parameters controlling one fetch execution.
 #[derive(Clone, Debug)]
@@ -59,7 +58,8 @@ pub struct FetchOutcome {
 ///
 /// The fetch index ([`crate::fetch_index`]) is read from the share before the sources run and
 /// written back once the cursors moved. Its standard error names how the index was found, how
-/// long each source ran and how far behind its furthest-behind stream is ([`crate::lag`]),
+/// long each source ran, each warning and error the window does not carry whole
+/// ([`log_only`]), how far behind each source's furthest-behind stream is ([`crate::lag`]),
 /// whether the index was kept, and ends with how long each phase took.
 ///
 /// # Errors
@@ -75,11 +75,10 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let data = context.data()?;
     validate_selection(&context.config.sources, &options.only)?;
     let mut source_run = source::FetchRun::default();
-    seed::requested(context, data, options, &mut source_run)?;
     let exclusion = Exclusion::configured(&context.config)?;
+    seed::requested(context, data, options, &mut source_run, &exclusion)?;
     let eligibility = Eligibility::configured(&context.config)?;
-
-    let cursors = cursor::load(&data.cursors())?;
+    let given = load_cursors(data)?;
     // Read before the window is staged, so a file this build cannot read stops the fetch with
     // nothing staged.
     let mut backfills = backfill::load(&data.backfill())?;
@@ -97,7 +96,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let prepared = reads
         .into_iter()
         .map(|(spec, span)| {
-            prepare_source(&context.tree, data, spec, &span, &cursors, &exclusion)
+            prepare_source(&context.tree, data, spec, &span, &given, &exclusion)
                 .map(|prepared| (prepared, span))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -159,8 +158,9 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     // its own, so the next fetch re-reads only what this one did not store.
     check_lease(lease.as_ref(), "moving the cursors")?;
     let cursors = cursor::advance(&data.cursors(), &published.window.id, &published.manifest)?;
-    // A source whose backfill reads are all stored reads the configured backfill next time.
-    if backfills.finish(&published.manifest) {
+    // A source whose backfill reads are all stored reads the configured backfill next time: a
+    // stream given a cursor read none.
+    if backfills.finish(&published.manifest, &given) {
         backfill::write(&data.backfill(), &backfills)?;
     }
     keep_lags(data, &lags, &behind);
@@ -176,6 +176,30 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         errored,
         cursors,
     })
+}
+
+/// Closes to every user but the fetch's own each file of its own state that an earlier build or
+/// a source left open: the sources' state, the cursors and the lags, which can name what the
+/// deployment excludes and which no session reads. A file it cannot close it says on standard
+/// error, and fails nothing: the ingest runner starts no session whose user could read it. The
+/// fetch closes them before it reads the cursors ([`load_cursors`]), and again once the sources
+/// ran, before it publishes the window ([`Publisher::publish`]).
+fn close_own_state(data: &DataDir) {
+    for path in [data.source_states(), data.cursors(), data.lag()] {
+        for (file, error) in crate::atomic::close_to_others(&path) {
+            eprintln!(
+                "ctx fetch: could not close {} to other users: {error}",
+                file.display()
+            );
+        }
+    }
+}
+
+/// The cursors the sources are given, once the fetch's own state is closed to other users
+/// ([`close_own_state`]).
+fn load_cursors(data: &DataDir) -> Result<cursor::Cursors> {
+    close_own_state(data);
+    cursor::load(&data.cursors())
 }
 
 /// Says how long the source `id` ran, notes how each of its streams ended ([`crate::lag`]),
@@ -339,6 +363,7 @@ impl Publisher<'_> {
         let mut timing = PublishTiming::default();
         let started = Instant::now();
         check_lease(self.lease, "writing the window")?;
+        close_own_state(self.data);
         write_window(&staged, records, &manifest)?;
         timing.window = started.elapsed().as_secs_f64();
         let started = Instant::now();
@@ -648,9 +673,11 @@ fn replay_sources(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(|stream| {
+                    // A replay reads no source, so no stream of its window failed.
                     let manifest = stream_manifest(
                         stream,
                         &read,
+                        None,
                         &BTreeMap::new(),
                         &discovered,
                         own.iter().copied(),
@@ -760,157 +787,6 @@ fn begin_backfills<'a>(
     Ok(reads)
 }
 
-/// What one fetch execution accumulates across its sources.
-#[derive(Default)]
-struct Collected {
-    records: Vec<SourcedRecord>,
-    sources: BTreeMap<String, SourceManifest>,
-    warnings: Vec<String>,
-    errored: Vec<(String, String)>,
-}
-
-/// The exclusion patterns a source's request carries: a built-in source's reading skips what
-/// they name. An external source gets none, because one written for protocol 1 may refuse a
-/// request field it does not know; the fetch drops what the patterns name all the same.
-pub(crate) fn source_exclude(spec: &SourceConfig, exclusion: &Exclusion) -> Vec<String> {
-    if crate::config::default_scheme(&spec.kind).is_some() {
-        exclusion.patterns().to_vec()
-    } else {
-        Vec::new()
-    }
-}
-
-fn collect_source_result(
-    spec: &SourceConfig,
-    result: SourceRun,
-    collected: &mut Collected,
-    data: &DataDir,
-    index: &mut FetchIndex,
-    exclusion: &Exclusion,
-    eligibility: &Eligibility,
-) -> Result<()> {
-    let SourceRun {
-        cursors,
-        discovered,
-        outcome,
-    } = result;
-    if let Some(verbatim) = outcome.verbatim {
-        store::write_source_verbatim(&data.sources(), &spec.id, verbatim)?;
-    }
-    let failed = outcome.has_errors();
-    let SourceOutcome {
-        records: fetched,
-        streams: results,
-        warnings,
-        error,
-        ..
-    } = outcome;
-    for warning in &warnings {
-        let stream = warning
-            .stream
-            .as_deref()
-            .map_or_else(String::new, |stream| format!(" stream {stream}"));
-        collected
-            .warnings
-            .push(format!("source {}{stream}: {}", spec.id, warning.message));
-    }
-    let fetched = fetched
-        .into_iter()
-        .filter(|record| !exclusion.matches(&record.pointer))
-        .collect::<Vec<_>>();
-    let (fetched, refused) = eligible_records(fetched, eligibility);
-    if refused > 0 {
-        collected.warnings.push(format!(
-            "source {}: {refused} message(s) were not eligible and are not stored",
-            spec.id
-        ));
-    }
-    index.confirm(data, &fetched)?;
-    let held = index.unchanged(&fetched)?;
-    let WindowRecords {
-        records,
-        repeated,
-        copies,
-    } = window_records(&fetched, &held)?;
-    for (stream, count) in repeated {
-        collected.warnings.push(format!(
-            "source {} stream {stream}: {count} message(s) were delivered again unchanged since an earlier window and are not new",
-            spec.id
-        ));
-    }
-    for (stream, count) in copies {
-        collected.warnings.push(format!(
-            "source {} stream {stream}: {count} record(s) repeated a version of a message the source sent more than once in this fetch and are not written again",
-            spec.id
-        ));
-    }
-
-    let mut streams = BTreeMap::new();
-    for (stream, outcome) in &results {
-        if outcome.status == StreamStatus::Error {
-            collected.errored.push((
-                spec.id.clone(),
-                outcome
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| format!("stream {stream} failed")),
-            ));
-        }
-        streams.insert(
-            stream.clone(),
-            stream_manifest(stream, outcome, &cursors, &discovered, records.iter()),
-        );
-    }
-    if let Some(error) = error.as_deref() {
-        collected.errored.push((spec.id.clone(), error.to_owned()));
-    }
-    let status = if failed { Status::Error } else { Status::Ok };
-    collected.sources.insert(
-        spec.id.clone(),
-        SourceManifest {
-            kind: spec.kind.clone(),
-            status,
-            error,
-            streams,
-        },
-    );
-    collected
-        .records
-        .extend(records.into_iter().map(|record| SourcedRecord {
-            source: spec.id.clone(),
-            record,
-        }));
-    Ok(())
-}
-
-fn stream_manifest<'r>(
-    stream: &str,
-    outcome: &StreamResult,
-    cursors: &BTreeMap<String, String>,
-    discovered: &[source::DiscoveredStream],
-    records: impl Iterator<Item = &'r Record> + Clone,
-) -> StreamManifest {
-    let matching = records.filter(|record| record.stream == stream);
-    let label = matching.clone().find_map(|record| record.label.clone());
-    let records = matching.count();
-    let owner = discovered
-        .iter()
-        .find(|candidate| candidate.stream == stream)
-        .map(|candidate| candidate.owner.clone());
-    StreamManifest {
-        status: match outcome.status {
-            StreamStatus::Ok => Status::Ok,
-            StreamStatus::Error => Status::Error,
-        },
-        error: outcome.error.clone(),
-        cursor_used: cursors.get(stream).cloned(),
-        cursor_next: outcome.cursor.clone(),
-        records,
-        label,
-        owner,
-    }
-}
-
 fn write_window(window: &Window, records: &[SourcedRecord], manifest: &Manifest) -> Result<()> {
     let mut jsonl = Vec::new();
     for record in records {
@@ -925,6 +801,8 @@ fn write_window(window: &Window, records: &[SourcedRecord], manifest: &Manifest)
     write_replace(&window.dir.join("rendered.md"), rendered.as_bytes())
 }
 
+mod collect;
+mod log_only;
 mod seed;
 mod sources;
 #[cfg(test)]

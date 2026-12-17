@@ -16,6 +16,7 @@ pub mod supervisor;
 pub mod supervisor;
 pub use self::supervisor::ServerChild;
 pub mod test_environment;
+pub mod windows;
 
 use std::io::{BufRead as _, BufReader, Read};
 use std::net::SocketAddr;

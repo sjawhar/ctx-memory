@@ -523,7 +523,13 @@ impl DataDir {
     /// it travels with the windows instead of staying on the machine that fetched last.
     #[must_use]
     pub fn source_state(&self, source_id: &str) -> PathBuf {
-        self.root.join("sources").join(source_id)
+        self.source_states().join(source_id)
+    }
+
+    /// `<data_dir>/sources`, beneath which each source keeps its state ([`Self::source_state`]).
+    #[must_use]
+    pub fn source_states(&self) -> PathBuf {
+        self.root.join("sources")
     }
 }
 

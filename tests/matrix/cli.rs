@@ -10,15 +10,22 @@ use serde_json::Value;
 
 use crate::fixtures::{homeserver, pointer, remove, scratch, ALICE, BOB, FAMILY};
 use crate::support::fake_matrix::{FakeMatrix, TOKEN};
+use crate::support::windows::published_manifest;
 
 /// A tree whose one source is the Matrix account on `server`.
 fn tree(root: &Path, server: &FakeMatrix) -> Result<PathBuf> {
+    tree_with(root, server, "")
+}
+
+/// A tree whose one source is the Matrix account on `server`, with `settings` after its
+/// homeserver.
+fn tree_with(root: &Path, server: &FakeMatrix, settings: &str) -> Result<PathBuf> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree)?;
     std::fs::write(
         tree.join("ctx.toml"),
         format!(
-            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"matrix\"\nkind = \"matrix\"\nhomeserver = \"{}\"\n",
+            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"matrix\"\nkind = \"matrix\"\nhomeserver = \"{}\"\n{settings}",
             server.url()
         ),
     )?;
@@ -218,5 +225,65 @@ fn two_fetches_store_a_room_cursor_and_move_it() -> Result<()> {
         state.is_ok(),
         "the fetch keeps its state in the data directory"
     );
+    Ok(())
+}
+
+/// A room `rooms` names that the account has not joined is warned of by its id, unless
+/// `exclude_rooms` or a pattern could name it too: then neither the window's manifest nor the
+/// fetch's standard output names it, and the job log, the fetch's standard error, does. An
+/// alias or a name entry could name it, since the source cannot learn the alias or the name of
+/// a room it has not joined. Control: with no exclusion, or one by another room's id, the
+/// window's warning names it.
+#[test]
+fn a_configured_room_the_deployment_excludes_is_named_in_the_job_log_only() -> Result<()> {
+    const GONE: &str = "!goneroom:example.org";
+    for (label, exclude, excluded) in [
+        ("none", String::new(), false),
+        (
+            "other-id",
+            "exclude_rooms = [\"!otherroom:example.org\"]\n".to_owned(),
+            false,
+        ),
+        ("id", format!("exclude_rooms = [\"{GONE}\"]\n"), true),
+        (
+            "alias",
+            "exclude_rooms = [\"#gone:example.org\"]\n".to_owned(),
+            true,
+        ),
+        ("name", "exclude_rooms = [\"Gone*\"]\n".to_owned(), true),
+    ] {
+        let server = homeserver()?;
+        server.text(FAMILY, ALICE, minutes_ago(120), "Family news")?;
+        let root = scratch(&format!("cli-excluded-room-{label}"))?;
+        let tree = tree_with(
+            &root,
+            &server,
+            &format!("rooms = [\"{FAMILY}\", \"{GONE}\"]\n{exclude}"),
+        )?;
+        let output = ctx(&root, &tree, &["fetch"]);
+        let manifest = published_manifest(&root.join("data"));
+        remove(&root)?;
+        let output = output?;
+        let manifest = manifest?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+
+        assert!(output.status.success(), "{stdout}{stderr}");
+        let warning = format!("configured room {GONE} is not a room this account has joined");
+        if excluded {
+            let naming = [("manifest.json", &manifest), ("stdout", &stdout)]
+                .into_iter()
+                .filter(|(_, text)| text.contains(GONE))
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>();
+            assert_eq!(naming, Vec::<&str>::new(), "{label}: {manifest}\n{stdout}");
+            assert!(
+                stderr.lines().any(|line| line.contains(&warning)),
+                "{label}: {stderr}"
+            );
+        } else {
+            assert!(manifest.contains(&warning), "{label}: {manifest}");
+        }
+    }
     Ok(())
 }

@@ -116,14 +116,29 @@ fn a_listed_archived_channel_gets_a_warning_of_its_own() -> Result<()> {
 
     assert_eq!(streams, ["G0PRIVLIST0"]);
     // A channel the user is not in, a group message while direct messages are off, and a
-    // direct message keep the warnings they had.
+    // direct message keep the warnings they had, each about every pointer of its channel.
     assert_eq!(
-        warnings,
+        warnings
+            .iter()
+            .map(|warning| (warning.message.as_str(), warning.about.as_deref()))
+            .collect::<Vec<_>>(),
         [
-            r#"configured Slack channel "G0ARCHIVED1" is archived; skipping"#,
-            r#"configured Slack channel "G0NOTMEMBR1" is not a conversation you are in that this source reads; skipping; a group direct message needs direct_messages = true"#,
-            r#"configured Slack channel "G0GROUPDM01" is not a conversation you are in that this source reads; skipping; a group direct message needs direct_messages = true"#,
-            r#"configured Slack channel "D0DIRECT001" is a direct or group message, which ctx fetches only with direct_messages = true; skipping"#,
+            (
+                r#"configured Slack channel "G0ARCHIVED1" is archived; skipping"#,
+                Some("slack:G0ARCHIVED1/")
+            ),
+            (
+                r#"configured Slack channel "G0NOTMEMBR1" is not a conversation you are in that this source reads; skipping; a group direct message needs direct_messages = true"#,
+                Some("slack:G0NOTMEMBR1/")
+            ),
+            (
+                r#"configured Slack channel "G0GROUPDM01" is not a conversation you are in that this source reads; skipping; a group direct message needs direct_messages = true"#,
+                Some("slack:G0GROUPDM01/")
+            ),
+            (
+                r#"configured Slack channel "D0DIRECT001" is a direct or group message, which ctx fetches only with direct_messages = true; skipping"#,
+                Some("slack:D0DIRECT001/")
+            ),
         ]
     );
     // The listing says which channels are archived, so discovery asks about none of them.
@@ -136,7 +151,9 @@ fn a_listed_archived_channel_gets_a_warning_of_its_own() -> Result<()> {
     // A resolve keeps archived channels: what a fetch read there before is still in scope.
     let (streams, warnings) = discover_streams(&api, &config, &mut |_| true)?;
     assert_eq!(streams, ["G0ARCHIVED1", "G0PRIVLIST0"]);
-    assert!(!warnings.iter().any(|warning| warning.contains("archived")));
+    assert!(!warnings
+        .iter()
+        .any(|warning| warning.message.contains("archived")));
     Ok(())
 }
 

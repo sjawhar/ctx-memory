@@ -111,9 +111,24 @@ fn drive_holds_the_meet_cursor_when_the_folder_is_missing() -> Result<()> {
     );
     // Nothing of the window was read: the stream did not read to its end.
     assert_eq!(stream_stopped(&messages, STREAM_MEET), Some(true));
-    let warnings = warnings(&messages);
-    let warning = warnings.first().context("the missing folder warns")?;
-    assert!(warning.contains("Google Meet"), "{warning}");
+    // The folder's name is a configured value, which can name what the deployment excludes:
+    // the warning's own words leave it out, and only its detail, for the job log, names it.
+    let (message, detail) = messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Warning {
+                message, detail, ..
+            } => Some((message.clone(), detail.clone())),
+            _ => None,
+        })
+        .context("the missing folder warns")?;
+    assert!(!message.contains("Google Meet"), "{message}");
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Google Meet")),
+        "{detail:?}"
+    );
     Ok(())
 }
 

@@ -295,6 +295,19 @@ pub(super) fn warnings(messages: &[Message]) -> Vec<String> {
         .collect()
 }
 
+/// Each warning's own words, with the detail beside them, which only the job log carries.
+pub(super) fn warnings_with_detail(messages: &[Message]) -> Vec<(String, Option<String>)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Warning {
+                message, detail, ..
+            } => Some((message.clone(), detail.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The streams the hello planned.
 pub(super) fn planned(messages: &[Message]) -> Vec<String> {
     messages

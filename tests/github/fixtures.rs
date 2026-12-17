@@ -690,6 +690,18 @@ pub(super) fn ctx_fetch_until(
     window_end: &str,
     arguments: &[&str],
 ) -> Result<Output> {
+    ctx_fetch_in(api, root, settings, window_end, arguments, &[])
+}
+
+/// [`ctx_fetch_until`], with `environment` set.
+pub(super) fn ctx_fetch_in(
+    api: SocketAddr,
+    root: &Path,
+    settings: &str,
+    window_end: &str,
+    arguments: &[&str],
+    environment: &[(&str, &str)],
+) -> Result<Output> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree).with_context(|| format!("creating {}", tree.display()))?;
     std::fs::write(
@@ -727,6 +739,7 @@ pub(super) fn ctx_fetch_until(
     ] {
         command.env_remove(name);
     }
+    command.envs(environment.iter().copied());
     command.output().context("running ctx fetch")
 }
 

@@ -11,11 +11,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::slack::{MethodCalls, SlackClient, SlackFailure, HISTORY_PAGE};
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
+use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::content_net;
 use crate::source::{
-    slice_end, window_start, FetchRequest, Message, Op, ResolveRequest, StreamStatus,
+    slice_end, window_start, FetchRequest, Message, Op, ResolveRequest, StreamStatus, Warning,
     MAX_SLICE_DAYS, PROTOCOL_VERSION,
 };
 
@@ -191,13 +192,20 @@ pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
         ));
     }
     let mut kept_archived = BTreeSet::new();
-    let (streams, warnings) = discover_streams(client, config, &mut |channel| {
+    let (mut streams, warnings) = discover_streams(client, config, &mut |channel| {
         let keep = archive_unread(&request.cursors, &archives, channel);
         if keep {
             kept_archived.insert(channel.to_owned());
         }
         keep
     })?;
+    // A channel whose every pointer a pattern names is not planned, as a calendar or a room is:
+    // its id would name it in the window, and the fetch would drop all it read there.
+    let exclusion = Exclusion::new(&request.exclude)?;
+    let covered =
+        |channel: &str| exclusion.covers(&format!("{}:{channel}/", request.source.scheme));
+    streams.retain(|channel| !covered(channel));
+    kept_archived.retain(|channel| !covered(channel));
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
@@ -207,10 +215,7 @@ pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
         unlisted: false,
     })?;
     for warning in warnings {
-        sink(Message::Warning {
-            stream: None,
-            message: warning,
-        })?;
+        sink(rescheme(warning, &request.source.scheme).into_message(None))?;
     }
     fetch_with_api(request, config, &streams, &kept_archived, client, sink)
 }
@@ -233,12 +238,14 @@ pub(super) fn emit_resolve_hello(
 /// take no new messages. A resolve keeps every one, since what a fetch read there before is
 /// still in scope; a fetch keeps one only while `keep_archived` says it can still hold messages
 /// no fetch read ([`archive_unread`]). A configured channel that a fetch leaves out for that
-/// reason gets a warning of its own.
+/// reason gets a warning of its own. Each warning of a configured channel is about every
+/// pointer of it, under the scheme `slack` ([`rescheme`]), so a channel the deployment
+/// excludes by pattern is named in the job log alone.
 pub(super) fn discover_streams<C: SlackApi + ?Sized>(
     api: &C,
     config: &SlackConfig,
     keep_archived: &mut dyn FnMut(&str) -> bool,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<(Vec<String>, Vec<Warning>)> {
     let listing = match api.list_conversations(conversation_types(config)) {
         Ok(listing) => listing,
         Err(error) if is_missing_scope(&error) => bail!(
@@ -273,14 +280,15 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
         let direct =
             conversation.map_or_else(|| channel.starts_with('D'), |found| is_direct(found));
         if direct && !config.direct_messages {
-            warnings.push(format!(
+            warnings.push(Warning::about(format!("slack:{channel}/"), format!(
                 "configured Slack channel {channel:?} is a direct or group message, which ctx fetches only with direct_messages = true; skipping"
-            ));
+            )));
         } else if conversation.is_some() {
             streams.insert(channel.clone());
         } else if archived.contains(channel.as_str()) {
-            warnings.push(format!(
-                "configured Slack channel {channel:?} is archived; skipping"
+            warnings.push(Warning::about(
+                format!("slack:{channel}/"),
+                format!("configured Slack channel {channel:?} is archived; skipping"),
             ));
         } else {
             let hint = if config.direct_messages {
@@ -288,12 +296,21 @@ pub(super) fn discover_streams<C: SlackApi + ?Sized>(
             } else {
                 "; a group direct message needs direct_messages = true"
             };
-            warnings.push(format!(
+            warnings.push(Warning::about(format!("slack:{channel}/"), format!(
                 "configured Slack channel {channel:?} is not a conversation you are in that this source reads; skipping{hint}"
-            ));
+            )));
         }
     }
     Ok((streams.into_iter().collect(), warnings))
+}
+
+/// `warning`, about pointers under the source's own `scheme` rather than `slack`, as
+/// [`apply_scheme`] moves a record's.
+fn rescheme(mut warning: Warning, scheme: &str) -> Warning {
+    warning.about = warning
+        .about
+        .map(|about| super::records::rescheme(&about, scheme));
+    warning
 }
 
 /// Whether a fetch still reads the archived `channel`. It must have a cursor, so a fetch read
@@ -390,6 +407,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<usize> {
     let mut thread_index = read_thread_index(&request.state_dir)?;
+    let exclusion = Exclusion::new(&request.exclude)?;
     let mut names = Names::new(streams);
     let mut skipped_threads = 0_usize;
     let mut behind_latest_reply = 0_usize;
@@ -416,20 +434,20 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                 archive_reads.push((channel.clone(), archive_event, span.end));
                 let end = channel_cursor(span.end);
                 if span.end < span.window_end {
-                    sink(Message::Warning {
-                        stream: Some(channel.clone()),
-                        message: format!(
+                    sink(
+                        Warning::new(format!(
                             "{channel} is stored through {}, more than {MAX_SLICE_DAYS} days before the window end; this fetch reads it through {end} and the next reads on from there",
                             span.start.to_rfc3339_opts(SecondsFormat::Secs, true)
-                        ),
-                    })?;
+                        ))
+                        .into_message(Some(channel.clone())),
+                    )?;
                 }
                 for record in records {
                     if let Some(hit) = net_hit(&config.net, &record, names.named()) {
                         content_net::withheld(&hit, &record.pointer);
                         continue;
                     }
-                    names.sent(&record);
+                    names.sent(&record, &exclusion, &request.source.scheme);
                     sink(Message::Record(Box::new(record)))?;
                 }
                 ends.push(successful_channel_end(
@@ -440,12 +458,12 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
             }
             Err(error) if unavailable_discovered_channel(&error, channel, config) => {
                 let end = channel_cursor(request.window_end);
-                sink(Message::Warning {
-                    stream: Some(channel.clone()),
-                    message: format!(
+                sink(
+                    Warning::new(format!(
                         "{channel}: channel_not_found; skipping discovered conversation"
-                    ),
-                })?;
+                    ))
+                    .into_message(Some(channel.clone())),
+                )?;
                 let not_found = ArchiveEvent {
                     at: request.window_end,
                     through: ReadThrough::NotFound,
@@ -466,19 +484,16 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     }
 
     if skipped_threads > 0 {
-        sink(Message::Warning {
-            stream: None,
-            message: format!(
+        sink(
+            Warning::new(format!(
                 "{skipped_threads} tracked thread(s) idle over {} days not polled",
                 config.thread_poll_days
-            ),
-        })?;
+            ))
+            .into_message(None),
+        )?;
     }
     if let Some(warning) = names.warning() {
-        sink(Message::Warning {
-            stream: None,
-            message: warning,
-        })?;
+        sink(warning.into_message(None))?;
     }
     save_thread_index(request, config, &thread_index)?;
     record_archives(request, archived, archive_reads)?;
@@ -1084,14 +1099,12 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
             content_net::withheld(&hit, &record.pointer);
             continue;
         }
-        names.sent(&record);
+        // A resolve request carries no patterns: its records are the ones a caller named.
+        names.sent(&record, &Exclusion::default(), &request.source.scheme);
         sink(Message::Record(Box::new(record)))?;
     }
     if let Some(warning) = names.warning() {
-        sink(Message::Warning {
-            stream: None,
-            message: warning,
-        })?;
+        sink(warning.into_message(None))?;
     }
     Ok(())
 }
@@ -1263,14 +1276,20 @@ impl<'r> Names<'r> {
         Ok(())
     }
 
-    fn sent(&mut self, record: &Record) {
-        if self.failed.is_empty() {
+    /// Notes each mention in `record`, which the run sends, whose lookup failed. The fetch drops
+    /// a record a pattern of `exclusion` names, so nothing it mentions is said; nor is a
+    /// channel whose every pointer a pattern names, under the source's `scheme`.
+    fn sent(&mut self, record: &Record, exclusion: &Exclusion, scheme: &str) {
+        if self.failed.is_empty() || exclusion.matches(&record.pointer) {
             return;
         }
         visit_mentions(&record.raw, &mut |mention| {
-            let Some((_, id)) = mention.named() else {
+            let Some((sigil, id)) = mention.named() else {
                 return;
             };
+            if sigil == '#' && exclusion.covers(&format!("{scheme}:{id}/")) {
+                return;
+            }
             if self
                 .failed
                 .get(id)
@@ -1333,20 +1352,33 @@ impl<'r> Names<'r> {
     }
 
     /// The warning for the mentions that kept their id because a lookup failed, if any did.
-    fn warning(&self) -> Option<String> {
+    /// What Slack answered to each lookup only the job log carries.
+    fn warning(&self) -> Option<Warning> {
         if self.failed_mentions_in_sent_records.is_empty() {
             return None;
         }
-        let failures = self
+        let failed = self
             .failed_mentions_in_sent_records
             .iter()
-            .filter_map(|id| self.failed.get(id).map(|error| format!("{id} ({error})")))
+            .filter_map(|id| self.failed.get(id).map(|error| (id, error)));
+        let ids = failed
+            .clone()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let failures = failed
+            .map(|(id, error)| format!("{id} ({error})"))
             .collect::<Vec<_>>()
             .join("; ");
-        Some(format!(
-            "Slack could not name {} mentioned id(s), which keep their id: {failures}",
-            self.failed_mentions_in_sent_records.len()
-        ))
+        let count = self.failed_mentions_in_sent_records.len();
+        Some(
+            Warning::new(format!(
+                "Slack could not name {count} mentioned id(s), which keep their id: {ids}"
+            ))
+            .with_detail(format!(
+                "Slack could not name {count} mentioned id(s), which keep their id: {failures}"
+            )),
+        )
     }
 }
 
@@ -1465,7 +1497,7 @@ pub(super) fn write_thread_index(
     }
     let text = serde_json::to_string(&followed)
         .with_context(|| format!("serializing {}", path.display()))?;
-    write_replace(&path, text.as_bytes())
+    write_private(&path, text.as_bytes())
 }
 
 /// Each archived channel a fetch read through its archive ([`archive_unread`]).
@@ -1600,7 +1632,7 @@ fn save_archive_index(
     if index != before || unreadable.is_some() {
         let text = serde_json::to_string(&index)
             .with_context(|| format!("serializing {}", path.display()))?;
-        write_replace(&path, text.as_bytes())?;
+        write_private(&path, text.as_bytes())?;
     }
     Ok(recorded)
 }

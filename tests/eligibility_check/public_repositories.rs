@@ -47,7 +47,9 @@ fn fill_window_kept(fixture: &Fixture) -> Result<Vec<String>> {
 /// For each of the three answers that mean the token cannot read a repository — `private:
 /// true`, `404` and `403` — the fill warns once, logs the repository's items unread, and the
 /// driver reports `UNKNOWN` naming it; the installed repository's ten review requests are
-/// fetched and kept all the same.
+/// fetched and kept all the same. The fill's answer, which prints the window's manifest, names
+/// the private one, whose id GitHub gave and the deployment does not exclude, and not the
+/// others, which came with no id to check against the excluded ones.
 #[test]
 fn an_unreadable_public_repository_makes_the_driver_unknown_beside_healthy_rows() -> Result<()> {
     for (label, status, body) in [
@@ -117,8 +119,8 @@ fn an_unreadable_public_repository_makes_the_driver_unknown_beside_healthy_rows(
         let fill = fs::read_to_string(fixture.path("out/fill-1.json"))?;
         assert_eq!(
             fill.lines().filter(|line| line.contains(HIDDEN)).count(),
-            1,
-            "{label}: one warning names it: {fill}"
+            usize::from(label == "private"),
+            "{label}: {fill}"
         );
         let kept = fill_window_kept(&fixture)?;
         assert_eq!(

@@ -11,10 +11,10 @@ use crate::fixtures::{
     remove, room_reads, scratch, stopped, texts, touched, untouched, warnings, Fetch, ALICE, BANK,
     BOB, BOOKS, CODES, FAMILY, WINDOW_END,
 };
-use crate::support::fake_matrix::{query, FakeMatrix};
+use crate::support::fake_matrix::query;
 
 /// The state the source keeps for the next run.
-fn stored_state(dir: &std::path::Path) -> Result<serde_json::Value> {
+pub(super) fn stored_state(dir: &std::path::Path) -> Result<serde_json::Value> {
     let bytes = std::fs::read(dir.join("state.json")).context("reading state.json")?;
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -852,33 +852,6 @@ fn a_cursor_whose_event_is_gone_reads_on_from_its_time() -> Result<()> {
 }
 
 #[test]
-fn an_unreadable_state_file_costs_a_full_look_and_no_record() -> Result<()> {
-    if !crate::support::test_environment::isolate()? {
-        return Ok(());
-    }
-    let server: FakeMatrix = homeserver()?;
-    let news = server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;
-    let dir = scratch("bad-state")?;
-    std::fs::write(dir.join("state.json"), "not json")?;
-
-    let messages = Fetch::new(&server, &dir)
-        .with("sync", json!("incremental"))
-        .run()?;
-    let state = stored_state(&dir)?;
-    remove(&dir)?;
-
-    assert_eq!(
-        texts(&messages),
-        [(pointer(FAMILY, &news), "Family news".to_owned())]
-    );
-    assert!(warnings(&messages)
-        .iter()
-        .any(|warning| warning.contains("state.json")));
-    assert!(state.get("since").is_some());
-    Ok(())
-}
-
-#[test]
 fn a_named_room_excluded_by_its_alias_is_never_read() -> Result<()> {
     if !crate::support::test_environment::isolate()? {
         return Ok(());
@@ -968,3 +941,5 @@ fn a_room_excluded_for_a_while_is_read_again_when_it_comes_back() -> Result<()> 
     );
     Ok(())
 }
+
+mod warnings;

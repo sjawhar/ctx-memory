@@ -8,6 +8,7 @@ pub mod github;
 pub mod gmail;
 mod matrix;
 pub mod slack;
+mod warning;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ pub use github::GithubSource;
 pub use gmail::GmailSource;
 pub use matrix::MatrixSource;
 pub use slack::SlackSource;
+pub use warning::{SourceWarning, Warning};
 
 /// The version of the JSONL source protocol understood by this crate.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -138,11 +140,22 @@ pub enum Message {
     },
     /// Delivers one normalized record.
     Record(Box<Record>),
-    /// Reports a non-fatal source warning.
+    /// Reports a non-fatal source warning. A built-in source says beside its words what keeps
+    /// them from the window ([`Warning`]); those fields are never on the wire, so an external
+    /// source's warning is its words alone, which the fetch writes only to the job log.
     Warning {
         #[serde(default)]
         stream: Option<String>,
         message: String,
+        /// [`Warning::about`].
+        #[serde(skip)]
+        about: Option<String>,
+        /// [`Warning::excluded`].
+        #[serde(skip)]
+        excluded: bool,
+        /// [`Warning::detail`].
+        #[serde(skip)]
+        detail: Option<String>,
     },
     /// Marks one fetch stream as complete or failed.
     StreamEnd {
@@ -259,17 +272,26 @@ pub fn scheme(spec: &SourceConfig) -> Result<String> {
 ///
 /// Returns an error when a configured source has no assigned scheme.
 pub fn configured_schemes(sources: &[SourceConfig]) -> Result<Schemes> {
-    let mut schemes = Vec::new();
-    let mut github = Vec::new();
-    for source in sources {
-        let configured = scheme(source)?;
-        if source.kind == "github" {
-            github.push(configured);
-        } else {
-            schemes.push(configured);
-        }
-    }
-    Ok(Schemes::new(schemes).with_github_grammar(github))
+    let schemes = sources
+        .iter()
+        .filter(|source| source.kind != "github")
+        .map(scheme)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Schemes::new(schemes).with_github_grammar(github_schemes(sources)?))
+}
+
+/// The pointer scheme of each configured GitHub source, whatever it is called: the schemes whose
+/// pointers name a repository GitHub names in any case ([`crate::exclude::Exclusion`]).
+///
+/// # Errors
+///
+/// Returns an error when a GitHub source has no assigned scheme.
+pub fn github_schemes(sources: &[SourceConfig]) -> Result<Vec<String>> {
+    sources
+        .iter()
+        .filter(|source| source.kind == "github")
+        .map(scheme)
+        .collect()
 }
 
 /// Serializes source-specific settings for the wire request.
@@ -531,9 +553,9 @@ fn timestamp(value: &str) -> Option<DateTime<Utc>> {
 /// # Errors
 ///
 /// Returns an error when the sink cannot accept a message.
-pub fn emit_stream(
+pub fn emit_stream<W: Into<Warning>>(
     stream: &str,
-    collected: Result<(Vec<String>, Vec<Record>, String)>,
+    collected: Result<(Vec<W>, Vec<Record>, String)>,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     emit_stream_with_stop(stream, collected, false, sink)
@@ -545,19 +567,16 @@ pub fn emit_stream(
 /// # Errors
 ///
 /// Returns an error when the sink cannot accept a message.
-pub fn emit_stream_with_stop(
+pub fn emit_stream_with_stop<W: Into<Warning>>(
     stream: &str,
-    collected: Result<(Vec<String>, Vec<Record>, String)>,
+    collected: Result<(Vec<W>, Vec<Record>, String)>,
     stopped: bool,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     match collected {
         Ok((warnings, records, cursor)) => {
             for warning in warnings {
-                sink(Message::Warning {
-                    stream: Some(stream.to_owned()),
-                    message: warning,
-                })?;
+                sink(warning.into().into_message(Some(stream.to_owned())))?;
             }
             for record in records {
                 sink(Message::Record(Box::new(record)))?;
@@ -587,13 +606,6 @@ pub enum Accepted {
     Record,
     Warning,
     StreamEnd,
-}
-
-/// A warning retained from a source protocol stream.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct SourceWarning {
-    pub stream: Option<String>,
-    pub message: String,
 }
 
 /// A source's terminal result for one fetch stream.
@@ -681,8 +693,20 @@ impl<'a> Session<'a> {
         match message {
             Message::Hello { .. } => bail!("source emitted hello more than once"),
             Message::Record(record) => self.accept_record(*record),
-            Message::Warning { stream, message } => {
-                self.warnings.push(SourceWarning { stream, message });
+            Message::Warning {
+                stream,
+                message,
+                about,
+                excluded,
+                detail,
+            } => {
+                self.warnings.push(SourceWarning {
+                    stream,
+                    message,
+                    about,
+                    excluded,
+                    detail,
+                });
                 Ok(Accepted::Warning)
             }
             Message::StreamEnd {

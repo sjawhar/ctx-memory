@@ -558,13 +558,15 @@ fn a_text_part_gmail_does_not_answer_for_stops_the_stream_with_a_warning() -> Re
         let warnings = messages
             .iter()
             .filter_map(|message| match message {
-                Message::Warning { message, .. } => Some(message.clone()),
+                Message::Warning {
+                    message, detail, ..
+                } => Some((message.clone(), detail.clone().unwrap_or_default())),
                 _ => None,
             })
             .collect::<Vec<_>>();
         let named = warnings
             .iter()
-            .filter(|warning| warning.contains("gmail:00000000000000a9"))
+            .filter(|(warning, _)| warning.contains("gmail:00000000000000a9"))
             .collect::<Vec<_>>();
         if answered {
             assert!(named.is_empty(), "{warnings:?}");
@@ -573,17 +575,21 @@ fn a_text_part_gmail_does_not_answer_for_stops_the_stream_with_a_warning() -> Re
                 Some((StreamStatus::Ok, Some(_)))
             ));
         } else {
-            let [warning] = named.as_slice() else {
+            let [(warning, detail)] = named.as_slice() else {
                 bail!("want one warning naming the message, got {warnings:?}");
             };
+            // What Gmail answered goes to the job log alone; neither names the content.
             assert!(
-                warning.contains("missing fake attachment att-9"),
+                !warning.contains("missing fake attachment att-9"),
                 "{warning}"
             );
-            assert!(
-                !warning.contains("roadmap") && !warning.contains("notes"),
-                "{warning}"
-            );
+            assert!(detail.contains("missing fake attachment att-9"), "{detail}");
+            for said in [warning, detail] {
+                assert!(
+                    !said.contains("roadmap") && !said.contains("notes"),
+                    "{said}"
+                );
+            }
             assert_eq!(stream_end(&messages), Some((StreamStatus::Error, None)));
         }
     }

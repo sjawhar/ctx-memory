@@ -197,13 +197,16 @@ fn concurrent_fetch_returns_the_single_flight_error() -> Result<()> {
 
     assert!(first_output.status.success());
     assert_eq!(second.status.code(), Some(2));
+    // The answer says only that the fetch failed; standard error says why.
     let value: Value = serde_json::from_slice(&second.stdout)?;
     let message = value
         .get("error")
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
         .context("second fetch reports an error")?;
-    assert!(message.contains("fetch already running"));
+    assert_eq!(message, "the fetch failed; its standard error says why");
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains("fetch already running"), "{stderr}");
     Ok(())
 }
 
@@ -1520,6 +1523,7 @@ fn duplicate_stream_end_errors_the_stream_and_holds_its_cursor() -> Result<()> {
         .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
         .env("ECHO_DUPLICATE_END", "C0EXAMPLE01");
     let fetched = fetch.output().context("fetching duplicate stream end")?;
+    let stderr = String::from_utf8_lossy(&fetched.stderr).into_owned();
     let window = window_id(&fetched)?;
     let manifest: Value = serde_json::from_slice(&fs::read(
         state.join(format!("example/windows/{window}/manifest.json")),
@@ -1539,10 +1543,19 @@ fn duplicate_stream_end_errors_the_stream_and_holds_its_cursor() -> Result<()> {
         Some(&Value::String("error".to_owned()))
     );
     assert_eq!(stream.get("cursor_next"), Some(&Value::Null));
-    assert!(stream
-        .get("error")
-        .and_then(Value::as_str)
-        .is_some_and(|error| error.contains("more than once")));
+    // The session's words quote what the source sent, so the window says only that the stream
+    // failed, and the job log says why.
+    assert_eq!(
+        stream.get("error").and_then(Value::as_str),
+        Some("the stream failed; the fetch's standard error says why")
+    );
+    assert!(
+        stderr.lines().any(
+            |line| line.starts_with("ctx fetch: not in the window: source echo")
+                && line.contains("more than once")
+        ),
+        "{stderr}"
+    );
     assert!(!cursors, "the errored stream keeps no cursor");
     let fetched: Value = serde_json::from_slice(&fetched.stdout)?;
     assert!(fetched
@@ -1945,10 +1958,10 @@ fn watch_waiting_needs_a_person_login() -> Result<()> {
     remove_scratch(&root)?;
 
     assert_eq!(fetched.status.code(), Some(2));
-    let stdout = String::from_utf8_lossy(&fetched.stdout);
+    let stderr = String::from_utf8_lossy(&fetched.stderr);
     assert!(
-        stdout.contains("--watch-waiting needs a github source with person_login"),
-        "{stdout}"
+        stderr.contains("--watch-waiting needs a github source with person_login"),
+        "{stderr}"
     );
     Ok(())
 }
@@ -1989,10 +2002,10 @@ fn watch_items_seeds_the_items_a_file_names() -> Result<()> {
     let refused = refused?;
     assert_ne!(refused.status.code(), Some(0));
     assert!(
-        String::from_utf8_lossy(&refused.stdout)
+        String::from_utf8_lossy(&refused.stderr)
             .contains("github:example-org/tasks@d56570d is not github:<owner>/<repo>#<number>"),
         "{}",
-        String::from_utf8_lossy(&refused.stdout)
+        String::from_utf8_lossy(&refused.stderr)
     );
     assert!(!refused_watch, "a refused file wrote a watch list");
     let fetched = fetched?;
@@ -2490,7 +2503,8 @@ mod replay {
         })
     }
 
-    /// The error message of a replay that failed, which must have exited 2.
+    /// The error of a replay that failed, which must have exited 2: its answer on standard output
+    /// says only that the fetch failed, and standard error says why.
     fn failure(output: &Output) -> Result<String> {
         if output.status.code() != Some(2) {
             bail!(
@@ -2499,7 +2513,11 @@ mod replay {
                 String::from_utf8_lossy(&output.stdout)
             );
         }
-        string(&serde_json::from_slice(&output.stdout)?, "/error/message")
+        let message = string(&serde_json::from_slice(&output.stdout)?, "/error/message")?;
+        if message != "the fetch failed; its standard error says why" {
+            bail!("the replay's answer says more than that it failed: {message}");
+        }
+        Ok(String::from_utf8_lossy(&output.stderr).into_owned())
     }
 
     fn data(state: &Path) -> PathBuf {

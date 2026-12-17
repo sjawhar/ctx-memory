@@ -6,11 +6,15 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use super::{eligible_records, keep_under, window_records, WindowRecords};
+use super::keep_under;
+use super::log_only::{Said, SOURCE_FAILED, STREAM_FAILED};
+use super::window_records::{eligible_records, window_records, WindowRecords};
 use crate::config::{DataDir, StateDir, TreeConfig};
 use crate::eligibility::Eligibility;
+use crate::exclude::Exclusion;
 use crate::fetch_index::FetchIndex;
 use crate::record::Record;
+use crate::source::SourceWarning;
 
 /// The fetch asks whether it may still write before it saves the fetch index, and again once
 /// the copy is written, immediately before the rename that puts it on the share. A copy that
@@ -205,4 +209,179 @@ fn window_records_writes_each_version_of_a_message_once() -> Result<()> {
     );
     assert_eq!((clean.records.len(), clean.copies), (2, BTreeMap::new()));
     Ok(())
+}
+
+/// A warning as the session retains it.
+fn retained(
+    stream: Option<&str>,
+    message: &str,
+    about: Option<&str>,
+    excluded: bool,
+    detail: Option<&str>,
+) -> SourceWarning {
+    SourceWarning {
+        stream: stream.map(str::to_owned),
+        message: message.to_owned(),
+        about: about.map(str::to_owned),
+        excluded,
+        detail: detail.map(str::to_owned),
+    }
+}
+
+/// A built-in source's warning reaches the window in its own words, unless an exclusion
+/// pattern names the item it is about, a pointer or the start of a stream's pointers, or the
+/// source's own exclusions name it: then only the job log carries it, whole. Its detail, what a
+/// server answered, reaches only the job log. Control: the same warnings about items no pattern
+/// names reach the window.
+#[test]
+fn a_built_in_warning_reaches_the_window_unless_its_item_is_excluded() -> Result<()> {
+    let exclusion = Exclusion::new(&["drive:1Secret*".to_owned(), "slack:C0SECRET/*".to_owned()])?;
+    let warnings = [
+        retained(
+            Some("drive"),
+            "drive:1Plan is a PDF",
+            Some("drive:1Plan"),
+            false,
+            None,
+        ),
+        retained(
+            Some("drive"),
+            "drive:1Secret is a PDF",
+            Some("drive:1Secret"),
+            false,
+            None,
+        ),
+        retained(
+            None,
+            "channel C0SECRET is archived",
+            Some("slack:C0SECRET/"),
+            false,
+            None,
+        ),
+        retained(
+            None,
+            "channel C0OPEN is archived",
+            Some("slack:C0OPEN/"),
+            false,
+            None,
+        ),
+        retained(None, "room !gone is not joined", None, true, None),
+        retained(
+            Some("drive"),
+            "drive:1Plan could not be exported (Drive answered 403)",
+            Some("drive:1Plan"),
+            false,
+            Some("drive:1Plan could not be exported (Drive answered 403: SYNTH-12 is restricted)"),
+        ),
+    ];
+    let said = Said::warnings("drive", true, &warnings, &|_| true, &exclusion);
+    assert_eq!(
+        said.window,
+        [
+            "source drive stream drive: drive:1Plan is a PDF",
+            "source drive: channel C0OPEN is archived",
+            "source drive stream drive: drive:1Plan could not be exported (Drive answered 403)",
+        ]
+    );
+    assert_eq!(
+        said.log,
+        [
+            "ctx fetch: not in the window: source drive stream drive: warning: drive:1Secret is a PDF",
+            "ctx fetch: not in the window: source drive: warning: channel C0SECRET is archived",
+            "ctx fetch: not in the window: source drive: warning: room !gone is not joined",
+            "ctx fetch: not in the window: source drive stream drive: warning: drive:1Plan could not be exported (Drive answered 403: SYNTH-12 is restricted)",
+        ]
+    );
+    Ok(())
+}
+
+/// An external source's warning is its own words, which can name anything: the window counts
+/// the warnings of each stream the source ended, and names no other stream a warning gives,
+/// while the job log carries each warning whole, whatever it says beside its words. Control: a
+/// built-in source's same warnings reach the window.
+#[test]
+fn an_external_sources_warnings_are_counted_in_the_window_and_said_in_the_job_log() {
+    let warnings = [
+        retained(
+            Some("C0EXAMPLE01"),
+            "skipped echo:C0EXAMPLE01/private",
+            None,
+            false,
+            None,
+        ),
+        retained(
+            Some("C0EXAMPLE01"),
+            "skipped echo:C0EXAMPLE01/other",
+            None,
+            false,
+            None,
+        ),
+        retained(
+            Some("private-stream"),
+            "a stream it never ended",
+            None,
+            false,
+            None,
+        ),
+        retained(None, "of the source", None, false, None),
+    ];
+    let ended = |stream: &str| stream == "C0EXAMPLE01";
+    let said = Said::warnings("echo", false, &warnings, &ended, &Exclusion::default());
+    assert_eq!(
+        said.window,
+        [
+            "source echo: 2 warning(s) in the source's own words, which only the fetch's standard error carries",
+            "source echo stream C0EXAMPLE01: 2 warning(s) in the source's own words, which only the fetch's standard error carries",
+        ]
+    );
+    assert_eq!(
+        said.log,
+        [
+            "ctx fetch: not in the window: source echo stream C0EXAMPLE01: warning: skipped echo:C0EXAMPLE01/private",
+            "ctx fetch: not in the window: source echo stream C0EXAMPLE01: warning: skipped echo:C0EXAMPLE01/other",
+            "ctx fetch: not in the window: source echo stream private-stream: warning: a stream it never ended",
+            "ctx fetch: not in the window: source echo: warning: of the source",
+        ]
+    );
+    let built_in = Said::warnings("echo", true, &warnings, &ended, &Exclusion::default());
+    assert_eq!(
+        built_in.window.len(),
+        warnings.len(),
+        "{:?}",
+        built_in.window
+    );
+    assert!(built_in.log.is_empty(), "{:?}", built_in.log);
+}
+
+/// An error's words come from wherever it arose, so the window says only that the stream or
+/// the source failed, and the job log says why, once: a stream's error that its source's
+/// failure gave it is the source's, said with the source. Control: a stream with no error has
+/// none in the window either.
+#[test]
+fn an_error_is_a_fixed_line_in_the_window_and_said_once_in_the_job_log() {
+    let mut said = Said::default();
+    let failed = "accepting protocol line 2: record pointer other:C0/record is invalid";
+    assert_eq!(
+        said.error("echo", Some("C0"), Some(failed), Some(failed))
+            .as_deref(),
+        Some(STREAM_FAILED)
+    );
+    assert_eq!(
+        said.error("echo", Some("C1"), Some("echo failure"), Some(failed))
+            .as_deref(),
+        Some(STREAM_FAILED)
+    );
+    assert_eq!(said.error("echo", Some("C2"), None, Some(failed)), None);
+    assert_eq!(
+        said.error("echo", None, Some(failed), None).as_deref(),
+        Some(SOURCE_FAILED)
+    );
+    assert_eq!(said.error("echo", None, None, None), None);
+    assert_eq!(
+        said.log,
+        [
+            "ctx fetch: not in the window: source echo stream C1: error: echo failure",
+            format!("ctx fetch: not in the window: source echo: error: {failed}").as_str(),
+        ]
+    );
 }

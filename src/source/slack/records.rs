@@ -72,7 +72,8 @@ pub(super) fn apply_scheme(record: &mut Record, scheme: &str) {
     }
 }
 
-fn rescheme(pointer: &str, scheme: &str) -> String {
+/// `pointer` under `scheme` rather than `slack`; a pointer under no `slack` scheme as it is.
+pub(super) fn rescheme(pointer: &str, scheme: &str) -> String {
     pointer.strip_prefix("slack:").map_or_else(
         || pointer.to_owned(),
         |locator| format!("{scheme}:{locator}"),

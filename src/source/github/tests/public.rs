@@ -183,7 +183,10 @@ fn a_public_repository_is_read_with_the_first_installations_token() -> Result<()
 }
 
 /// A listed repository that GitHub answers is private, or refuses with `404` or `403`, is not
-/// read: one warning names it, and its items are logged unread, beside a healthy repository.
+/// read: one warning says so, and its items are logged unread, beside a healthy repository.
+/// GitHub answered the private one with its id, which the deployment does not exclude, so the
+/// warning's own words name it; the others came with no id to check, so only the warning's
+/// detail, for the job log, names them.
 #[test]
 fn an_unreadable_public_repository_warns_once_and_counts_as_unread() -> Result<()> {
     for (label, answer) in [
@@ -214,12 +217,31 @@ fn an_unreadable_public_repository_warns_once_and_counts_as_unread() -> Result<(
             &listing(&[HIDDEN], true)?,
         )?;
 
-        let warnings = naming(&outcome, HIDDEN);
-        assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+        let warnings = outcome
+            .warnings
+            .iter()
+            .filter(|warning| warning.whole().contains(HIDDEN))
+            .collect::<Vec<_>>();
+        let [warning] = warnings.as_slice() else {
+            anyhow::bail!(
+                "{label}: want one warning of {HIDDEN}: {:?}",
+                outcome.warnings
+            );
+        };
         assert!(
-            warnings.iter().all(|warning| warning
-                .starts_with(&format!("github:{HIDDEN}: GitHub facts unread: item count unknown; reason=unreadable-repository"))),
-            "{label}: {warnings:?}"
+            warning.whole().starts_with(&format!(
+                "github:{HIDDEN}: GitHub facts unread: item count unknown; reason=unreadable-repository"
+            )),
+            "{label}: {warning:?}"
+        );
+        assert_eq!(
+            warning.message.contains(HIDDEN),
+            label == "private",
+            "{label}: {warning:?}"
+        );
+        assert!(
+            warning.message.contains("reason=unreadable-repository"),
+            "{label}: {warning:?}"
         );
         let unread = format!(
             r#"{{"event":"facts-unread","stream":"github:{HIDDEN}","reason":"unreadable-repository","count":null,"retryable":false}}"#
@@ -248,7 +270,8 @@ fn an_unreadable_public_repository_warns_once_and_counts_as_unread() -> Result<(
 }
 
 /// A read GitHub refuses to protect a rate limit, or fails, says nothing about the repository:
-/// its items are unread this run, and its watch list waits for the next fetch.
+/// its items are unread this run, and its watch list waits for the next fetch. GitHub gave no
+/// id to check against the excluded ones, so only the warning's detail names the repository.
 #[test]
 fn a_public_repository_github_does_not_answer_is_read_by_the_next_fetch() -> Result<()> {
     for (label, answer) in [
@@ -264,12 +287,17 @@ fn a_public_repository_github_does_not_answer_is_read_by_the_next_fetch() -> Res
         )?;
         let outcome = run(&fake, &first, &listing(&[UPSTREAM], true)?)?;
 
-        let warnings = naming(&outcome, UPSTREAM);
+        assert_eq!(naming(&outcome, UPSTREAM), Vec::<&str>::new(), "{label}");
+        let warnings = outcome
+            .warnings
+            .iter()
+            .filter(|warning| warning.whole().contains(UPSTREAM))
+            .collect::<Vec<_>>();
         assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
         assert!(
             warnings
                 .iter()
-                .all(|warning| warning.contains("reason=unread-repository-listing")),
+                .all(|warning| warning.message.contains("reason=unread-repository-listing")),
             "{label}: {warnings:?}"
         );
         assert!(
@@ -291,7 +319,8 @@ fn a_public_repository_github_does_not_answer_is_read_by_the_next_fetch() -> Res
 
 /// The content net applies to a public repository as to an installed one: one whose id the
 /// deployment excludes is withheld, and nothing of it is read. Its List-ID is not declared, so
-/// the job log names it and that List-ID, and the run's warnings do not.
+/// the warning's detail, which the job log carries, names it and that List-ID, and the
+/// warning's own words give only its id.
 #[test]
 fn a_public_repository_the_deployment_excludes_by_id_is_withheld() -> Result<()> {
     let fake = fake_with(&[(UPSTREAM, public(UPSTREAM, 2002))]);
@@ -319,18 +348,20 @@ fn a_public_repository_the_deployment_excludes_by_id_is_withheld() -> Result<()>
             stream_id(&upstream())
         ))
     );
-    assert!(
-        logged.get(1).is_some_and(|line| line.starts_with(
-            "github: repository 2002, which the deployment excludes by id, is example-upstream/tasks now;"
-        )),
-        "{logged:?}"
-    );
-    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert_eq!(logged.len(), 1, "{logged:?}");
     assert!(
         outcome
             .warnings
             .iter()
             .all(|warning| !warning.message.contains("example-upstream/tasks")),
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(
+        outcome.warnings.iter().any(|warning| warning.message.contains("repository 2002")
+            && warning.detail.as_deref().is_some_and(|detail| detail.starts_with(
+                "repository 2002, which the deployment excludes by id, is example-upstream/tasks now;"
+            ) && detail.contains("tasks.example-upstream.github.com"))),
         "{:?}",
         outcome.warnings
     );

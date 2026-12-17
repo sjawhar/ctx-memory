@@ -271,10 +271,12 @@ fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     // names is not read while direct messages are off.
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("skipping")));
+        .any(|warning| warning.message.contains("G0GROUPDM01")
+            && warning.message.contains("skipping")));
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("D0DIRECT001") && warning.contains("direct_messages")));
+        .any(|warning| warning.message.contains("D0DIRECT001")
+            && warning.message.contains("direct_messages")));
     Ok(())
 }
 
@@ -1418,7 +1420,8 @@ fn a_configured_group_message_is_read_only_with_direct_messages_whatever_slack_l
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("direct_messages")),
+            .any(|warning| warning.message.contains("G0GROUPDM01")
+                && warning.message.contains("direct_messages")),
         "{warnings:?}"
     );
     let (result, messages) =
@@ -1604,13 +1607,135 @@ fn a_mention_whose_lookup_fails_keeps_its_id_and_is_warned() -> Result<()> {
         stream_cursor(&messages, "C0EXAMPLE01").is_some(),
         "the channel's stream still ends Ok"
     );
+    // The warning's own words name the id; what Slack answered only its detail, for the job
+    // log, carries.
+    let (warning, detail) = messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Warning {
+                message, detail, ..
+            } if message.contains("U0FLAKY01") => Some((message.clone(), detail.clone())),
+            _ => None,
+        })
+        .with_context(|| format!("no warning names U0FLAKY01: {:?}", warnings(&messages)))?;
+    assert!(!warning.contains("ratelimited"), "{warning}");
     assert!(
-        warnings(&messages)
-            .iter()
-            .any(|warning| warning.contains("U0FLAKY01") && warning.contains("ratelimited")),
-        "{:?}",
-        warnings(&messages)
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("U0FLAKY01") && detail.contains("ratelimited")),
+        "{detail:?}"
     );
+    Ok(())
+}
+
+/// A message a pattern of the deployment names is dropped by the fetch, so nothing it says
+/// reaches the window: not a person it mentions whose lookup failed, in the warning of the
+/// mentions Slack could not name. Nor does a kept message's mention of a channel a pattern
+/// names whole. Control: with no pattern, the warning names both ids.
+#[test]
+fn a_mention_an_exclusion_hides_is_not_warned_of() -> Result<()> {
+    for patterned in [false, true] {
+        let root = scratch(&format!("mention-excluded-{patterned}"))?;
+        let end = at("2026-10-25T18:00:00Z")?;
+        let dropped = slack_ts(end - Duration::hours(2));
+        let mut api = FakeSlackApi::default();
+        api.histories.insert(
+            "C0EXAMPLE01".to_owned(),
+            vec![
+                json!({"ts": dropped, "user": "U0AUTHOR01", "text": "<@U0WITNESS1> saw it"}),
+                json!({
+                    "ts": slack_ts(end - Duration::hours(1)),
+                    "user": "U0AUTHOR01",
+                    "text": "moved to <#C0SECRET01>",
+                }),
+            ],
+        );
+        api.users
+            .insert("U0AUTHOR01".to_owned(), Some(json!({"real_name": "Kim"})));
+        api.user_errors
+            .insert("U0WITNESS1".to_owned(), "ratelimited".to_owned());
+        api.channel_errors
+            .insert("C0SECRET01".to_owned(), "ratelimited".to_owned());
+        let mut request = fetch_request(&root, end, vec!["C0EXAMPLE01".to_owned()], Vec::new());
+        if patterned {
+            request.exclude = vec![
+                format!("slack:C0EXAMPLE01/{dropped}"),
+                "slack:C0SECRET01/*".to_owned(),
+            ];
+        }
+
+        let messages = fetch_messages(&request, &api)?;
+        std::fs::remove_dir_all(&root)?;
+
+        let said = warnings(&messages).join("\n");
+        for id in ["U0WITNESS1", "C0SECRET01"] {
+            assert_eq!(
+                said.contains(id),
+                !patterned,
+                "patterned {patterned}, {id}: {said}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A channel whose every pointer a pattern of the deployment names is neither planned nor read,
+/// as a calendar or a room is: no hello names it and no stream ends for it, so the window names
+/// it nowhere. Control: with no pattern, it is planned and read.
+#[test]
+fn a_channel_a_pattern_excludes_whole_is_neither_planned_nor_read() -> Result<()> {
+    for patterned in [false, true] {
+        let root = scratch(&format!("channel-excluded-{patterned}"))?;
+        let end = at("2026-10-25T18:00:00Z")?;
+        let mut api = FakeSlackApi {
+            conversations: vec![
+                json!({"id": "C0EXAMPLE01", "is_private": false, "is_member": true}),
+                json!({"id": "C0SECRET01", "is_private": false, "is_member": true}),
+            ],
+            ..Default::default()
+        };
+        for channel in ["C0EXAMPLE01", "C0SECRET01"] {
+            api.histories.insert(
+                channel.to_owned(),
+                vec![json!({
+                    "ts": slack_ts(end - Duration::hours(1)),
+                    "user": "U0AUTHOR01",
+                    "text": "hello",
+                })],
+            );
+        }
+        api.users
+            .insert("U0AUTHOR01".to_owned(), Some(json!({"real_name": "Kim"})));
+        let mut request = fetch_request(&root, end, Vec::new(), Vec::new());
+        if patterned {
+            request.exclude = vec!["slack:C0SECRET01/*".to_owned()];
+        }
+
+        let messages = fetch_discovered(&request, &api)?;
+        std::fs::remove_dir_all(&root)?;
+
+        let naming = messages
+            .iter()
+            .filter(|message| format!("{message:?}").contains("C0SECRET01"))
+            .count();
+        assert_eq!(
+            naming == 0,
+            patterned,
+            "patterned {patterned}: {messages:?}"
+        );
+        assert!(
+            hello_streams(&messages).contains(&"C0EXAMPLE01".to_owned()),
+            "patterned {patterned}: {messages:?}"
+        );
+        assert_eq!(
+            api.history_calls
+                .borrow()
+                .iter()
+                .any(|(channel, _, _)| channel == "C0SECRET01"),
+            !patterned,
+            "patterned {patterned}"
+        );
+    }
     Ok(())
 }
 
@@ -1887,6 +2012,7 @@ fn an_unlisted_configured_group_message_explains_how_to_enable_direct_messages()
             let [warning] = warnings.as_slice() else {
                 bail!("expected one warning: {warnings:?}");
             };
+            let warning = &warning.message;
             assert!(warning.contains("G0GROUPDM01"), "{warning}");
             assert!(warning.contains("group direct message"), "{warning}");
             assert!(warning.contains("direct_messages = true"), "{warning}");

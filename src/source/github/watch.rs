@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
 use crate::pointer::github_item_in_stream;
 use crate::record::Record;
 
@@ -122,7 +122,7 @@ fn write(dir: &Path, file: &WatchFile) -> Result<()> {
         resume: &file.resume,
     })
     .context("serializing the GitHub watch list")?;
-    write_replace(&dir.join(WATCH_FILE), &bytes)
+    write_private(&dir.join(WATCH_FILE), &bytes)
 }
 
 /// Adds items without replacing a watch list that cannot be read.

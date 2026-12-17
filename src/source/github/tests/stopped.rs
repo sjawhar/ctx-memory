@@ -115,6 +115,273 @@ fn a_repository_of_a_refused_installation_stays_behind_until_its_listing_returns
     Ok(())
 }
 
+/// A cursor written before a pattern named the issue it resumes after.
+const OLD_CURSOR: &str = "feed=2026-10-25T10:00:00Z,issue=2@2026-10-01T00:00:00Z";
+/// That cursor as a run holds it once a pattern names issue #2: from that issue's second, the
+/// issue kept in the state beside it.
+const HELD_CURSOR: &str = "feed=2026-10-25T10:00:00Z,past=1@2026-10-01T00:00:00Z";
+
+/// The issue the state keeps beside `stream`'s cursor, and that cursor.
+fn kept_skip(request: &FetchRequest, stream: &str) -> Result<Option<(String, u64)>> {
+    let state: Value = serde_json::from_str(&std::fs::read_to_string(
+        request.state_dir.join(STATE_FILE),
+    )?)?;
+    Ok(state
+        .pointer(&format!("/skips/{}", stream.replace('/', "~1")))
+        .and_then(|skip| {
+            Some((
+                skip.get("cursor")?.as_str()?.to_owned(),
+                skip.get("after")?.as_u64()?,
+            ))
+        }))
+}
+
+/// A stream the run's budget holds before it reads it holds its cursor, and a cursor that names
+/// an issue a pattern names, written before the pattern, is held without that issue, which the
+/// state keeps beside the held cursor. Control: with no pattern, the held cursor is the one given.
+#[test]
+fn a_stream_the_budget_holds_names_no_excluded_issue() -> Result<()> {
+    let first_repo = repo("example-org", "first");
+    let second_repo = repo("example-org", "second");
+    let held_repo = repo("example-org", "held");
+    let held = stream_id(&held_repo);
+    for patterned in [false, true] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(
+                1,
+                vec![first_repo.clone(), second_repo.clone(), held_repo.clone()],
+            )]),
+            ..FakeGithub::default()
+        };
+        for subject in [&first_repo, &second_repo, &held_repo] {
+            quiet(&fake, subject);
+        }
+        let mut cursors: BTreeMap<String, String> = [&first_repo, &second_repo]
+            .into_iter()
+            .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+            .collect();
+        cursors.insert(held.clone(), OLD_CURSOR.to_owned());
+        let mut request = request(cursors)?;
+        if patterned {
+            request.exclude = vec!["github:example-org/held#2".to_owned()];
+        }
+        let outcome = run(&fake, &request, &config(vec![1], 4, 2000))?;
+        assert!(stopped_of(&outcome, &held)?, "patterned {patterned}");
+        let (cursor, kept) = if patterned {
+            (HELD_CURSOR, Some((HELD_CURSOR.to_owned(), 2)))
+        } else {
+            (OLD_CURSOR, None)
+        };
+        assert_eq!(
+            cursor_of(&outcome, &held)?.as_deref(),
+            Some(cursor),
+            "patterned {patterned}"
+        );
+        assert_eq!(kept_skip(&request, &held)?, kept, "patterned {patterned}");
+    }
+    Ok(())
+}
+
+/// A stream the run holds once GitHub limited its request rate, here the pre-pass's answer
+/// about a settled repository before any repository was read, holds its cursor, and a cursor
+/// that names an issue a pattern names, written before the pattern, is held without that issue,
+/// which the state keeps beside the held cursor. Control: with no pattern, the held cursor is the
+/// one given.
+#[test]
+fn a_stream_a_limited_rate_holds_names_no_excluded_issue() -> Result<()> {
+    let settled_repo = repo("example-org", "settled");
+    let held_repo = repo("example-org", "held");
+    let held = stream_id(&held_repo);
+    for patterned in [false, true] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![settled_repo.clone(), held_repo.clone()])]),
+            ..FakeGithub::default()
+        };
+        for subject in [&settled_repo, &held_repo] {
+            quiet(&fake, subject);
+            fake.changed(subject, "2026-10-20T00:00:00Z");
+        }
+        let mut configured = config(vec![1], 600, 2000);
+        configured.person_login = Some("example-person".into());
+        let settling = request(
+            [&settled_repo, &held_repo]
+                .into_iter()
+                .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+                .collect(),
+        )?;
+        let settled = run(&fake, &settling, &configured)?;
+        let mut request = next_request(&settling, &settled)?;
+        request.cursors.insert(held.clone(), OLD_CURSOR.to_owned());
+        if patterned {
+            request.exclude = vec!["github:example-org/held#2".to_owned()];
+        }
+        // The run waits out one refusal and stops at the second.
+        let limited = || crate::api::github::Throttled {
+            status: 403,
+            retry_after: Some(std::time::Duration::ZERO),
+            remaining: Some(4000),
+            resource: None,
+        };
+        fake.prepass_throttles
+            .borrow_mut()
+            .extend([limited(), limited()]);
+        let outcome = run(&fake, &request, &configured)?;
+        assert!(stopped_of(&outcome, &held)?, "patterned {patterned}");
+        let (cursor, kept) = if patterned {
+            (HELD_CURSOR, Some((HELD_CURSOR.to_owned(), 2)))
+        } else {
+            (OLD_CURSOR, None)
+        };
+        assert_eq!(
+            cursor_of(&outcome, &held)?.as_deref(),
+            Some(cursor),
+            "patterned {patterned}"
+        );
+        assert_eq!(kept_skip(&request, &held)?, kept, "patterned {patterned}");
+    }
+    Ok(())
+}
+
+/// While GitHub refuses an installation's listing, a stream no listing reached is held with its
+/// cursor, and a cursor that names an issue a pattern names, written before the pattern, is held
+/// without that issue, which the state keeps beside it. Control: with no pattern, the held cursor
+/// is the one given.
+#[test]
+fn a_stream_a_refused_listing_holds_names_no_excluded_issue() -> Result<()> {
+    let first = repo("example-org", "first");
+    let refused = repo("example-org", "refused");
+    let stream = stream_id(&refused);
+    for patterned in [false, true] {
+        let repos = BTreeMap::from([(1, vec![first.clone()]), (2, vec![refused.clone()])]);
+        let listed = FakeGithub {
+            repos: repos.clone(),
+            ..FakeGithub::default()
+        };
+        let throttled = FakeGithub {
+            repos,
+            throttled: BTreeSet::from([2]),
+            ..FakeGithub::default()
+        };
+        for fake in [&listed, &throttled] {
+            quiet(fake, &first);
+            quiet(fake, &refused);
+        }
+        throttled.page(
+            &issues_url(&api_base(), &first, LATER_END),
+            page(Vec::new()),
+        );
+        let config = config(vec![1, 2], 600, 2000);
+        let cursors = [&first, &refused]
+            .into_iter()
+            .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+            .collect();
+        let read_request = request(cursors)?;
+        let read = run(&listed, &read_request, &config)?;
+        let mut refused_request = next_request(&read_request, &read)?;
+        refused_request
+            .cursors
+            .insert(stream.clone(), OLD_CURSOR.to_owned());
+        if patterned {
+            refused_request.exclude = vec!["github:example-org/refused#2".to_owned()];
+        }
+        let outcome = run(&throttled, &refused_request, &config)?;
+        assert!(stopped_of(&outcome, &stream)?, "patterned {patterned}");
+        let (cursor, kept) = if patterned {
+            (HELD_CURSOR, Some((HELD_CURSOR.to_owned(), 2)))
+        } else {
+            (OLD_CURSOR, None)
+        };
+        assert_eq!(
+            cursor_of(&outcome, &stream)?.as_deref(),
+            Some(cursor),
+            "patterned {patterned}"
+        );
+        assert_eq!(
+            kept_skip(&refused_request, &stream)?,
+            kept,
+            "patterned {patterned}"
+        );
+    }
+    Ok(())
+}
+
+/// A cursor this build cannot read, on a stream a refused listing could not reach, ends that
+/// stream with its error and nothing else: the source does not fail, every other stream is held
+/// as before, and the run saves its state, so the skips the other streams recorded are kept.
+/// A held stream's cursor the window could not hold would name an issue a pattern names.
+/// Control: the same run with a cursor this build reads holds it and fails nothing.
+#[test]
+fn an_unreadable_cursor_on_a_held_stream_fails_that_stream_alone() -> Result<()> {
+    let first = repo("example-org", "first");
+    let refused = repo("example-org", "refused");
+    let stream = stream_id(&refused);
+    for unreadable in [false, true] {
+        let repos = BTreeMap::from([(1, vec![first.clone()]), (2, vec![refused.clone()])]);
+        let listed = FakeGithub {
+            repos: repos.clone(),
+            ..FakeGithub::default()
+        };
+        let throttled = FakeGithub {
+            repos,
+            throttled: BTreeSet::from([2]),
+            ..FakeGithub::default()
+        };
+        for fake in [&listed, &throttled] {
+            quiet(fake, &first);
+            quiet(fake, &refused);
+        }
+        throttled.page(
+            &issues_url(&api_base(), &first, LATER_END),
+            page(Vec::new()),
+        );
+        let config = config(vec![1, 2], 600, 2000);
+        let cursors = [&first, &refused]
+            .into_iter()
+            .map(|subject| (stream_id(subject), CURSOR.to_owned()))
+            .collect();
+        let read_request = request(cursors)?;
+        let read = run(&listed, &read_request, &config)?;
+        let mut refused_request = next_request(&read_request, &read)?;
+        if unreadable {
+            refused_request.cursors.insert(
+                stream.clone(),
+                "feed=2026-10-25T10:00:00Z,newfield=1@2026-10-01T00:00:00Z".to_owned(),
+            );
+        }
+        let outcome = run(&throttled, &refused_request, &config)?;
+
+        assert_eq!(outcome.error, None, "unreadable {unreadable}");
+        let held = outcome
+            .streams
+            .get(&stream)
+            .with_context(|| format!("unreadable {unreadable}: no {stream}"))?;
+        if unreadable {
+            assert_eq!(held.status, StreamStatus::Error, "{held:?}");
+            assert_eq!(held.cursor, None, "{held:?}");
+            assert!(
+                held.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("newfield=1")),
+                "{held:?}"
+            );
+        } else {
+            assert_eq!(held.status, StreamStatus::Ok, "{held:?}");
+        }
+        // The run saved its state, so the skips its other streams recorded are kept.
+        assert!(
+            refused_request.state_dir.join(STATE_FILE).is_file(),
+            "unreadable {unreadable}: the run wrote no state"
+        );
+        assert!(
+            kept_ids(&refused_request)?
+                .get("github:example-org/first")
+                .is_some(),
+            "unreadable {unreadable}: the state forgot a listed repository"
+        );
+    }
+    Ok(())
+}
+
 /// A repository the deployment excludes by id is never declared, even while its installation's
 /// listing is refused and an old cursor still names it: its name reaches no stream, warning or
 /// record of the run, so neither the window's manifest nor the fetch's lag line holds it. Nor is

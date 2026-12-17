@@ -23,6 +23,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
+use crate::cursor::Cursors;
 use crate::windows::{Manifest, Status};
 
 /// The start of the earliest backfill read each source has not stored.
@@ -85,16 +86,23 @@ impl Backfills {
     }
 
     /// Forgets the backfill start of each source of a published window whose backfill reads
-    /// were all stored: the source named its streams, and none of its streams with no cursor
-    /// failed. Returns whether anything was forgotten.
-    pub(crate) fn finish(&mut self, manifest: &Manifest) -> bool {
+    /// were all stored: the source named its streams, and none of its streams the fetch gave no
+    /// cursor (`given`) failed. Returns whether anything was forgotten. A stream given a cursor
+    /// reads no backfill, whether or not the window holds that cursor as its `cursor_used`.
+    pub(crate) fn finish(&mut self, manifest: &Manifest, given: &Cursors) -> bool {
         let mut changed = false;
         for (source, outcome) in &manifest.sources {
+            let had_cursor = |stream: &str| {
+                given
+                    .sources
+                    .get(source)
+                    .is_some_and(|given| given.contains_key(stream))
+            };
             let unstored = outcome.error.is_some()
                 || outcome
                     .streams
-                    .values()
-                    .any(|stream| stream.status == Status::Error && stream.cursor_used.is_none());
+                    .iter()
+                    .any(|(stream, result)| result.status == Status::Error && !had_cursor(stream));
             if !unstored {
                 changed |= self.sources.remove(source).is_some();
             }
@@ -136,15 +144,37 @@ mod tests {
         Ok(DateTime::parse_from_rfc3339(time)?.with_timezone(&Utc))
     }
 
-    fn stream(status: Status, cursor_used: Option<&str>) -> StreamManifest {
+    fn stream(status: Status) -> StreamManifest {
         StreamManifest {
             status,
             error: None,
-            cursor_used: cursor_used.map(str::to_owned),
+            cursor_used: None,
             cursor_next: None,
             records: 0,
             label: None,
             owner: None,
+        }
+    }
+
+    /// The cursors a fetch gave `source`: one for each of `streams`.
+    fn given(source: &str, streams: &[&str]) -> Cursors {
+        Cursors {
+            version: 1,
+            sources: BTreeMap::from([(
+                source.to_owned(),
+                streams
+                    .iter()
+                    .map(|stream| {
+                        (
+                            (*stream).to_owned(),
+                            crate::cursor::Cursor {
+                                cursor: "2026-10-25T17:00:00Z".to_owned(),
+                                window: "20261024T180000Z-0000".to_owned(),
+                            },
+                        )
+                    })
+                    .collect(),
+            )]),
         }
     }
 
@@ -210,22 +240,27 @@ mod tests {
         Ok(())
     }
 
+    /// A source is forgotten once every backfill read is stored: a stream the fetch gave a
+    /// cursor reads no backfill, so its failure holds nothing, whether or not the window holds
+    /// the cursor as `cursor_used`, as it does not for one this build cannot read.
     #[test]
     fn a_source_is_forgotten_only_once_every_backfill_read_is_stored() -> Result<()> {
-        for (error, streams, forgotten) in [
-            (None, vec![stream(Status::Ok, None)], true),
+        for (error, streams, cursored, forgotten) in [
+            (None, vec![stream(Status::Ok)], &[][..], true),
+            (None, vec![stream(Status::Error)], &["S0"][..], true),
+            (None, vec![stream(Status::Error)], &[][..], false),
             (
-                None,
-                vec![stream(Status::Error, Some("2026-10-25T17:00:00Z"))],
-                true,
+                Some("source did not emit hello"),
+                Vec::new(),
+                &[][..],
+                false,
             ),
-            (None, vec![stream(Status::Error, None)], false),
-            (Some("source did not emit hello"), Vec::new(), false),
         ] {
             let mut backfills = Backfills::default();
             backfills.begin("echo", at("2026-10-25T18:00:00Z")?, 24);
             backfills.begin("other", at("2026-10-25T18:00:00Z")?, 24);
-            let changed = backfills.finish(&manifest("echo", error, streams));
+            let changed =
+                backfills.finish(&manifest("echo", error, streams), &given("echo", cursored));
 
             assert_eq!(changed, forgotten);
             assert_eq!(backfills.sources.contains_key("echo"), !forgotten);
