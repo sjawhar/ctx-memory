@@ -27,8 +27,9 @@ list it, give it its disposition in every one of them, and do not read it again 
 a second read fills your context with the same parts and may return a newer version.
 
 A long session can drop older tool results from its context. As you read each part, note
-what it holds that you may use: the people, the decisions, the dates and the words you may
-quote. Before you quote from a part, or check a quote against the message, read that part
+its `sha256` and `parts` with what it holds that you may use: the people, the decisions,
+the dates and the words you may quote, so a part you read again comes from the same
+version. Before you quote from a part, or check a quote against the message, read that part
 again with the same pointer, `part` and that `sha256`: the tool returns it from the answer
 it kept, without reading the message again. Check a quote against the parts of that one
 answer, never by resolving the message again.

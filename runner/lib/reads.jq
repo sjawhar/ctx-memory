@@ -17,7 +17,8 @@ def read_session($execution):
   session_name($execution) and contains(".r");
 
 # A pointer as ctx takes one: a scheme, a colon and no space, at most 2,048 bytes in all, ctx's own
-# limit (MAX_POINTER_BYTES in src/source/mod.rs) and the resolve tool's.
+# limit (MAX_POINTER_BYTES in src/source/mod.rs). The resolve tool counts 2,048 characters, which
+# every pointer ctx takes fits, since a character is at least one byte.
 def pointer: type == "string" and utf8bytelength <= 2048 and test("^[a-z][a-z0-9+.-]*:[^[:space:]]+$");
 def unquote:
   if (startswith("\"") and endswith("\"")) or (startswith("'") and endswith("'"))
