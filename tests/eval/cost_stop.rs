@@ -198,6 +198,51 @@ fn a_cost_stop_ends_a_lease_child_in_its_own_process_group() -> Result<()> {
     Ok(())
 }
 
+/// A finished run's lease child, in a process group of its own, that outlives the runner which
+/// started it and the harness above that, is ended with its run: the eval reads the run's whole
+/// session, which the child keeps once its parents have exited and it is given to another parent.
+/// The run is scored as any other.
+#[test]
+fn a_lease_child_that_outlives_its_run_is_ended() -> Result<()> {
+    let rig = Rig::new("eval-orphan-lease")?;
+    let child = rig.root.join("lease-child");
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5"],
+        &[
+            ("STUB_WRITE", "1"),
+            (
+                "STUB_LEASE_CHILD",
+                child.to_str().context("a UTF-8 scratch path")?,
+            ),
+        ],
+    )?;
+    let survivors = rig.survivors()?;
+    kill_all(&survivors);
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: pass "),
+        &[],
+        &["2", "2"],
+    )?;
+    let lease: Vec<u32> = fs::read_to_string(&child)?
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    let [pid, group, _] = lease.as_slice() else {
+        anyhow::bail!("<pid> <group> <session>: {lease:?}");
+    };
+    assert_eq!(group, pid, "the child leads a process group of its own");
+    assert!(
+        survivors.is_empty(),
+        "the lease child outlived its run: {survivors:#?}"
+    );
+    Ok(())
+}
+
 /// The cap reads the sum of every run's turns: two runs in parallel at $0.75 each pass a $1 cap
 /// that neither passes alone, and the stop ends both before either finishes.
 #[test]

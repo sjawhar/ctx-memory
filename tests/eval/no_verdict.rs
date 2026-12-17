@@ -336,6 +336,57 @@ fn a_windows_run_whose_first_pending_answer_is_cut_reaches_the_runner() -> Resul
     Ok(())
 }
 
+/// An answer cut only by a window's page is cut too. The case keeps one window, which holds a
+/// message of another thread and, after it, the case's question and its reply (the messages the
+/// record quotes); with `[ingest] page_messages = 1` the first answer lists that window by its
+/// first page, which ends at the other thread's message, and leaves no later window. The case's
+/// thread is pending all the same, so the run reaches the runner and is scored as any other.
+#[test]
+fn a_windows_run_whose_first_pending_answer_is_one_page_reaches_the_runner() -> Result<()> {
+    let rig = Rig::new("eval-pending-page")?;
+    let windows = rig.cases.join(CASE).join("data/windows");
+    let records = |window: &str| windows.join(window).join("records.jsonl");
+    let (question, reply) = ("20261120T010000Z-0000", "20261121T010000Z-0000");
+    let own = format!(
+        "{}{}",
+        fs::read_to_string(records(question))?,
+        fs::read_to_string(records(reply))?
+    );
+    anyhow::ensure!(
+        own.contains("\"echo:C0EXAMPLE01/100\"") && own.contains("\"echo:C0EXAMPLE01/101\""),
+        "{own}"
+    );
+    for entry in fs::read_dir(&windows)? {
+        let entry = entry?;
+        if entry.file_name() != reply {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    let other = r#"{"source":"echo","record":{"pointer":"echo:C0EXAMPLE01/700","stream":"C0EXAMPLE01","ts":"2026-11-19T23:00:00Z","author":"example-person","text":"Decision: all builds stay in one region."}}"#;
+    fs::write(records(reply), format!("{other}\n{own}"))?;
+    let config = rig.cases.join(CASE).join("tree/ctx.toml");
+    let mut settings = fs::read_to_string(&config)?;
+    settings.push_str("\n[ingest]\npage_messages = 1\n");
+    fs::write(&config, settings)?;
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5", "--engine", "windows"],
+        &[("STUB_WRITE", "1"), ("STUB_WINDOWS_SEQ", "0")],
+    )?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    // 2 of 2 expectations met.
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: pass "),
+        &[],
+        &["2", "2"],
+    )?;
+    assert_ne!(rig.calls(), "", "the runner never started: {printed}");
+    Ok(())
+}
+
 /// The image's ctx must be the one the eval reads results by: an older server refuses the
 /// engine's correct write for a link the case already held, so the run would be no reading of the
 /// engine. A ctx on PATH that answers `--version` with an older one stands in for such an image,

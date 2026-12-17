@@ -474,8 +474,9 @@ suffix="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 image_built=''
 # run_of: each run's process; create_of: each container create still going, `<case> <run> <slot>`;
 # judge_of: each judging's, or the calibration's, process. A local run, a create and a judging each
-# run as a session of their own (setsid), so a stop ends it and everything it started.
-declare -A run_of=() slot_of=() tries=() slot_busy=() judge_of=() create_of=()
+# run as a session of their own (setsid), so a stop ends it and everything it started. sweep_of:
+# each sweep of a finished session still going (sweep_session).
+declare -A run_of=() slot_of=() tries=() slot_busy=() judge_of=() create_of=() sweep_of=()
 # Whether process $1 still runs: a run that has ended but that this shell has not waited for is a
 # zombie, which kill -0 still finds.
 running() { [ -e "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; }
@@ -491,9 +492,21 @@ port_taken() {
 # The processes of local run $1's session. Each local run starts as a session of its own (setsid
 # in start_run), and the runner's children stay in it: `ctx lease run` puts its child in a process
 # group of its own (src/lease/run.rs), which a kill of the run's group would miss, but not in
-# another session. A child that outlives its parent keeps the session, so it is found too.
+# another session. A child that outlives its parent keeps the session, so it is found too. Each
+# process's session is read from its /proc/<pid>/stat, the fourth field after the command name's
+# closing parenthesis, the last on the line, since a name may hold spaces and parentheses: ps -e
+# reads more of each process, and took 8 to 53 s on a crowded host where this took 4.
 session_pids() {
-    ps -e -o pid= -o sid= | awk -v sid="$1" '$2 == sid {print $1}'
+    printf '%s\n' /proc/[0-9]*/stat | { xargs cat 2>/dev/null || :; } |
+        awk -v sid="$1" '{rest = $0; sub(/^.*\) /, "", rest); split(rest, f, " "); if (f[4] == sid) print $1}'
+}
+# Ends what finished session $1 left behind, a lease's child among them, in the background, so the
+# cost watch goes on while every process's session is read. Its id is its leader's process id,
+# which the kernel gives no new process while a process of the session lives; with none left, one
+# would be given it only if process ids came round in the seconds the reading takes.
+sweep_session() {
+    { for left in $(session_pids "$1"); do kill -KILL "$left" 2>/dev/null || :; done; } &
+    sweep_of[$!]=1
 }
 # Stops each run, create and judging still going and waits for it. Every run is told to stop at
 # once, so none spends while another is being stopped: each container's removal starts in the
@@ -564,6 +577,11 @@ cleanup_runs() {
         for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
         wait "$pid" 2>/dev/null || :
         unset "judge_of[$pid]"
+    done
+    # The sweeps of sessions that finished, so nothing they left behind outlives the eval.
+    for pid in "${!sweep_of[@]}"; do
+        wait "$pid" 2>/dev/null || :
+        unset "sweep_of[$pid]"
     done
 }
 cleanup() {
@@ -704,12 +722,10 @@ check_cost() {
 # claim goes to the judge, in the background, so the cost watch goes on while it judges; any
 # other run is concluded now.
 finish_run() {
-    local pid="$1" status="$2" id n dir left
+    local pid="$1" status="$2" id n dir
     read -r id n <<<"${run_of[$pid]}"
     # What a finished local run left behind in its session, a lease's child among them, ends with it.
-    if [ -z "$image" ]; then
-        for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
-    fi
+    [ -n "$image" ] || sweep_session "$pid"
     slot_busy[${slot_of[$pid]}]=''
     unset "run_of[$pid]" "slot_of[$pid]"
     dir="$out/runs/$id/$n"
@@ -731,9 +747,9 @@ finish_run() {
 
 # A judging's process ended: case and run `${judge_of[$1]}`, exit status $2.
 finish_judging() {
-    local pid="$1" status="$2" id n dir left unanswered
+    local pid="$1" status="$2" id n dir unanswered
     read -r id n <<<"${judge_of[$pid]}"
-    for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+    sweep_session "$pid"
     unset "judge_of[$pid]"
     dir="$out/runs/$id/$n"
     [ -z "$stop_reason" ] || return 0
