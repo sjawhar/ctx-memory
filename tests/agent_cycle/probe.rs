@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::fixtures::{remove_scratch, repo, scratch, write_executable};
+use crate::fixtures::{copy_executable, remove_scratch, repo, scratch, write_executable};
 
 /// The trial's reader of what a session read, `runner/lib/reads.jq`, which this probe's image
 /// carries: its own suite, with the rig and the helpers of this module.
@@ -2336,12 +2336,14 @@ fn static_builder_restores_target_ownership_after_a_failed_build() -> Result<()>
 fn static_builder_keeps_a_failed_builds_status_without_a_target_directory() -> Result<()> {
     let rig = Rig::new()?;
     let clone = rig.root.join("clone");
-    for file in [
-        "scripts/build-static-ctx",
-        "scripts/rust-version",
-        "rust-toolchain.toml",
-        ".github/workflows/release.yml",
-    ] {
+    // The builder runs scripts/rust-version, so a child copies the scripts; it only reads the
+    // other two files.
+    for file in ["scripts/build-static-ctx", "scripts/rust-version"] {
+        let to = clone.join(file);
+        std::fs::create_dir_all(to.parent().context("parent directory")?)?;
+        copy_executable(&repo().join(file), &to)?;
+    }
+    for file in ["rust-toolchain.toml", ".github/workflows/release.yml"] {
         let to = clone.join(file);
         std::fs::create_dir_all(to.parent().context("parent directory")?)?;
         std::fs::copy(repo().join(file), &to)?;

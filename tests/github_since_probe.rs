@@ -1,7 +1,8 @@
 //! The probe compares whole and filtered GitHub reads, and rejects an empty comparison.
+mod support;
+
 use anyhow::{Context as _, Result};
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +21,7 @@ impl Fake {
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("mode"), mode)?;
         let gh = dir.join("gh");
-        fs::write(
+        support::write_executable(
             &gh,
             r#"#!/bin/sh
 set -eu
@@ -59,9 +60,6 @@ case "$*" in
 esac
 "#,
         )?;
-        let mut permissions = fs::metadata(&gh)?.permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(gh, permissions)?;
         Ok(Self { dir })
     }
     fn run(&self) -> Result<Output> {

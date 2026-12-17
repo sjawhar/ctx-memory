@@ -254,6 +254,25 @@ pub(super) fn write_executable(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Copies `from` to `to` as an executable, from a child process, for the reason
+/// [`write_executable`] writes from one: `std::fs::copy` would hold `to` open for writing in this
+/// process, where a child another thread forks could keep it open until the copy is run.
+pub(super) fn copy_executable(from: &Path, to: &Path) -> Result<()> {
+    let status = Command::new("sh")
+        .args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg(from)
+        .arg(to)
+        .status()
+        .with_context(|| format!("starting the copy of {}", from.display()))?;
+    ensure!(
+        status.success(),
+        "copying {} to {} failed: {status}",
+        from.display(),
+        to.display()
+    );
+    Ok(())
+}
+
 /// One call a session makes for a part of a long answer.
 #[derive(Clone)]
 pub(super) struct PartCall {

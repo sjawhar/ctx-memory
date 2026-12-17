@@ -338,9 +338,11 @@ fn the_judge_files_are_pinned_in_scripts_eval() -> Result<()> {
     let copy = root.join("copy");
     fs::create_dir_all(copy.join("scripts"))?;
     fs::create_dir_all(copy.join("evals"))?;
-    fs::copy(repo().join("scripts/eval"), copy.join("scripts/eval"))?;
+    // scripts/eval and the judge it runs are executed, so a child copies them; the files they
+    // only read or source are copied here.
+    support::copy_executable(&repo().join("scripts/eval"), &copy.join("scripts/eval"))?;
+    support::copy_executable(&repo().join("evals/judge.sh"), &copy.join("evals/judge.sh"))?;
     for file in [
-        "judge.sh",
         "judge.json",
         "judge-prompt.md",
         "stats.awk",

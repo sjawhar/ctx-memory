@@ -1,6 +1,8 @@
 //! `scripts/fetch-runs`, the driver that reads how long the fetch job's runs took and which of
 //! its quarter hours published no window, against a fake `gcloud` that answers from files.
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -58,7 +60,7 @@ impl Fake {
         fake.answer("publish.json", &Value::from(answers.publish.clone()))?;
         fake.answer("rate_limit.json", &Value::from(answers.rate_limit.clone()))?;
         let gcloud = fake.root.join("gcloud");
-        fs::write(
+        support::write_executable(
             &gcloud,
             r#"#!/bin/sh
 set -eu
@@ -97,7 +99,6 @@ case "$1 $2" in
 esac
 "#,
         )?;
-        make_executable(&gcloud)?;
         fake.set_now("2026-12-06T12:00:00Z")?;
         Ok(fake)
     }
@@ -105,14 +106,13 @@ esac
     /// Makes `date -u +%s`, the script's reading of the clock, answer `now`.
     fn set_now(&self, now: &str) -> Result<()> {
         let date = self.root.join("date");
-        fs::write(
+        support::write_executable(
             &date,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$*\" = '-u +%s' ]; then printf '%s\\n' '{}'; else exec /usr/bin/date \"$@\"; fi\n",
                 time(now)?.timestamp()
             ),
-        )?;
-        make_executable(&date)
+        )
     }
 
     fn set_jq(&self, executable: &Path) -> Result<()> {
@@ -156,13 +156,6 @@ impl Drop for Fake {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
-}
-
-#[cfg(unix)]
-fn make_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("making {} executable", path.display()))
 }
 
 fn time(text: &str) -> Result<DateTime<Utc>> {

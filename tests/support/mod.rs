@@ -239,6 +239,26 @@ pub fn write_executable(path: &Path, script: &str) -> Result<()> {
     Ok(())
 }
 
+/// Copies `from` to `to` as an executable, from a child process, for the reason
+/// [`write_executable`] writes from one: `std::fs::copy` would hold `to` open for writing in this
+/// process, where a child another thread forks could keep it open until the copy is run.
+pub fn copy_executable(from: &Path, to: &Path) -> Result<()> {
+    let status = Command::new("sh")
+        .args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg(from)
+        .arg(to)
+        .status()
+        .with_context(|| format!("starting the copy of {}", from.display()))?;
+    if !status.success() {
+        bail!(
+            "copying {} to {} failed: {status}",
+            from.display(),
+            to.display()
+        );
+    }
+    Ok(())
+}
+
 /// Waits until `path` exists, or fails after two minutes with `what`.
 pub fn wait_for_path(path: &Path, what: &str) -> Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);

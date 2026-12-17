@@ -3,7 +3,7 @@
 //! released runner whose library is older.
 
 use super::{bash_call, Rig};
-use crate::fixtures::repo;
+use crate::fixtures::{copy_executable, repo};
 use anyhow::{ensure, Context as _, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -71,8 +71,9 @@ fn thread_trial_reads_no_record_review_line_inside_a_source_wrapper() -> Result<
 fn probe_image_layout(root: &Path, old_contract: &str, unreleased: &[&str]) -> Result<PathBuf> {
     let bin = root.join("usr/local/bin");
     std::fs::create_dir_all(bin.join("lib"))?;
+    // The trial runs thread-report.sh beside it, so a child copies both scripts.
     for file in ["thread-trial.sh", "thread-report.sh"] {
-        std::fs::copy(repo().join("runner").join(file), bin.join(file))?;
+        copy_executable(&repo().join("runner").join(file), &bin.join(file))?;
     }
     for entry in std::fs::read_dir(repo().join("runner/lib"))? {
         let entry = entry?;
