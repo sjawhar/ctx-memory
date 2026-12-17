@@ -12,9 +12,21 @@ create() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
         --rm | --init) shift ;;
-        --name | --user | --network | --add-host | -e | -v)
+        --name | --user | --network | --add-host | -e | -v | --mount)
             [ "$#" -ge 2 ] || { echo "docker: $1 needs a value" >&2; return 125; }
-            case "$1" in --name) name="$2" ;; -e) names+=("$2") ;; -v) mounts+=("$2") ;; esac
+            case "$1" in
+            --name) name="$2" ;;
+            -e) names+=("$2") ;;
+            # -v is host:container[:options], split at each `:`, as docker splits it.
+            -v) IFS=: read -r host ctr _ <<<"$2" && mounts+=("$ctr"$'\t'"$host") ;;
+            # --mount is comma-separated fields read as CSV, so a quoted source is read whole.
+            --mount)
+                item="$(python3 -c 'import csv, sys
+fields = dict(f.split("=", 1) for f in next(csv.reader([sys.argv[1]])) if "=" in f)
+print(fields["target"] + "\t" + fields["source"])' "$2")" || { echo "docker: invalid --mount: $2" >&2; return 125; }
+                mounts+=("$item")
+                ;;
+            esac
             shift 2
             ;;
         -*) echo "docker: unknown flag: $1" >&2; return 125 ;;
@@ -45,10 +57,7 @@ create() {
             printf '%s=%s\0' "$item" "${!item}"
         fi
     done >"$c/env"
-    for item in "${mounts[@]}"; do
-        IFS=: read -r host ctr _ <<<"$item"
-        printf '%s\t%s\n' "$ctr" "$host"
-    done >"$c/mounts"
+    for item in "${mounts[@]}"; do printf '%s\n' "$item"; done >"$c/mounts"
     log "create-end $name"
     printf '%s\n' "$name"
 }

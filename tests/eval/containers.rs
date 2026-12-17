@@ -7,7 +7,10 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result};
 
 use super::rig::{kill_all, Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE};
-use super::{figures_after, free_ports, printed_line_holds, refusal_holds, repo, support, text};
+use super::{
+    eval, figures_after, free_ports, printed_line_holds, refusal_holds, repo, run_line_holds,
+    support, text,
+};
 
 /// Whether `printed` names a container or an image the eval built as one that may remain.
 fn names_a_remainder(printed: &str) -> bool {
@@ -87,7 +90,8 @@ fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() ->
     let want = format!(
         "--rm --init --name {name} --user 0 --add-host {GATEWAY}:{GATEWAY_ADDRESS} -e CTX_MODEL_BASE_URL \
          -e ANTHROPIC_API_KEY -e CTX_CYCLE_MAX_WINDOWS -e STUB_WRITE -e CTX_MODEL \
-         -v {}:/case:ro -v {}:/out {built} ctx-eval-run-case --case /case --out /out \
+         --mount type=bind,\"source={}\",target=/case,readonly --mount type=bind,\"source={}\",target=/out \
+         {built} ctx-eval-run-case --case /case --out /out \
          --engine replay --run eval-{CASE}-1 --port {port}",
         rig.cases.join(CASE).display(),
         rig.root.join("out/runs").join(CASE).join("1").display(),
@@ -112,6 +116,47 @@ fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() ->
         "{log}"
     );
     assert_eq!(rig.docker_names("images")?, Vec::<String>::new(), "{log}");
+    Ok(())
+}
+
+/// A case directory and an out directory whose paths hold a `:` and a `,` are mounted whole:
+/// docker splits a `-v` value at each `:`, so the eval gives each bind mount as `--mount`, its
+/// source quoted as the CSV field docker reads. The run is scored as any other.
+#[test]
+fn a_case_path_holding_a_colon_is_mounted_whole() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-colon")?;
+    let cases = rig.root.join("ca:ses,1");
+    fs::rename(&rig.cases, &cases)?;
+    let out = rig.root.join("out:1");
+    let output = eval(&rig.root, &rig.bin)
+        .env("CTX_MODEL_BASE_URL", format!("http://{GATEWAY}:9"))
+        .args(["run", "--cases"])
+        .arg(&cases)
+        .arg("--out")
+        .arg(&out)
+        .args(["--k", "1", "--jobs", "1", "--port-base"])
+        .arg(free_ports(1)?.to_string())
+        .args(["--image", IMAGE, "--max-cost", "5", "--env", "STUB_WRITE=1"])
+        .output()?;
+    rig.remove_containers()?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: pass "),
+        &[],
+        &["2", "2"],
+    )?;
+    let created = rig.docker_names("created")?;
+    let [name] = created.as_slice() else {
+        anyhow::bail!("one container: {created:?}");
+    };
+    let args = rig.create_args(name)?;
+    let case_mount = format!(
+        "type=bind,\"source={}\",target=/case,readonly",
+        cases.join(CASE).display()
+    );
+    assert!(args.contains(&case_mount), "{args:?}");
     Ok(())
 }
 

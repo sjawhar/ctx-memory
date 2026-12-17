@@ -585,6 +585,13 @@ else
     say "eval: installed runner $(command -v run-cycle.sh || echo '(none on PATH)'), $(ctx --version 2>/dev/null || echo 'no ctx')"
 fi
 
+# A bind mount of host path $1 at $2, with option $3 (readonly) when given, as docker's --mount
+# reads one: comma-separated fields read as CSV, the source a quoted field, so a path holding a
+# `:` or a `,` is read whole, where -v splits its value at each `:`.
+bind_mount() {
+    printf 'type=bind,"source=%s",target=%s%s' "${1//\"/\"\"}" "$2" "${3:+,$3}"
+}
+
 # One run: case $1, run number $2, port $3, into run directory $4, in slot $5. A local run's
 # process exits as run-case.sh does. A container is created in the background, so the cost watch
 # goes on while the daemon creates it, and attached once the create ends (finish_create), as
@@ -600,7 +607,8 @@ start_run() {
         # is on a command line another user of the machine can read.
         for item in "${settings[@]}"; do env_args+=(-e "${item%%=*}"); done
         env "${settings[@]}" setsid docker create --rm --init --name "ctx-eval-$suffix-$id-$n" --user 0 \
-            "${gateway_hosts[@]}" "${env_args[@]}" -v "$cases_dir/$id:/case:ro" -v "$dir:/out" "$image_built" \
+            "${gateway_hosts[@]}" "${env_args[@]}" --mount "$(bind_mount "$cases_dir/$id" /case readonly)" \
+            --mount "$(bind_mount "$dir" /out)" "$image_built" \
             ctx-eval-run-case --case /case --out /out --engine "$engine" --run "$name" --port "$port" \
             >"$dir/harness.log" 2>&1 &
         create_of[$!]="$id $n $slot"
