@@ -36,6 +36,44 @@ fn installation(owner: &str, name: &str) -> (FakeGithub, Repo, Repo) {
     (fake, excluded, kept)
 }
 
+/// A repository GitHub names in mixed case, `Example-Org/Busy`, whose every pointer a pattern in
+/// lower case names, `github:example-org/busy*`, is neither planned nor read: GitHub's names are
+/// the same in any case. Control: with no pattern, it is planned and read.
+#[test]
+fn a_repository_github_names_in_mixed_case_is_excluded_by_a_lower_case_pattern() -> Result<()> {
+    let subject = repo("Example-Org", "Busy");
+    for patterned in [false, true] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        quiet(&fake, &subject);
+        let mut request = request(BTreeMap::new())?;
+        if patterned {
+            request.exclude = vec!["github:example-org/busy*".to_owned()];
+        }
+        let outcome = run(&fake, &request, &config(vec![1], 600, 2000))?;
+        let read = fake
+            .get_log
+            .borrow()
+            .iter()
+            .any(|url| url.contains("/Busy/"));
+        assert_eq!(
+            outcome.streams.contains_key("github:Example-Org/Busy"),
+            !patterned,
+            "patterned {patterned}: {:?}",
+            outcome.streams.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            read,
+            !patterned,
+            "patterned {patterned}: {:?}",
+            fake.get_log.borrow()
+        );
+    }
+    Ok(())
+}
+
 /// Whether a GraphQL request the source sent asks about a repository called `owner/name`.
 fn asked_about(fake: &FakeGithub, owner: &str, name: &str) -> bool {
     fake.graphql_log.borrow().iter().any(|request| {

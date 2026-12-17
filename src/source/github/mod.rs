@@ -757,6 +757,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             } else {
                 state.settle(&stream, &collected.cursor);
             }
+            state.note_skip(&stream, &collected.cursor, collected.skip);
             emit_repository(&stream, Ok(collected), matches!(facts, Facts::Held), out)?;
             continue;
         }
@@ -766,8 +767,9 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             api.read_tokens_again()
                 .inspect(|()| reading = Some(*installation))
         };
-        let collected =
-            fresh.and_then(|()| collect_repo(repo, request, &exclusion, &mut facts, &mut reader));
+        let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
+        let collected = fresh
+            .and_then(|()| collect_repo(repo, request, &exclusion, kept, &mut facts, &mut reader));
         let collected = if let Some(reason) = reader.stop_reason() {
             restore_watched(&mut facts, &stream, &watched);
             held_after_limit(repo, request, rule.is_some(), reason, collected.ok())
@@ -935,13 +937,16 @@ fn mark_stream_state(
     match collected {
         Ok(collected) if collected.stop.is_none() && collected.held == 0 && !facts_held => {
             state.settle(stream, &collected.cursor);
+            state.note_skip(stream, &collected.cursor, collected.skip);
         }
         Ok(collected) => {
             if collected.stop.is_some_and(Stop::spent_the_budget) && first_stopped.is_none() {
                 *first_stopped = Some(stream.to_owned());
             }
             state.unsettle(stream);
+            state.note_skip(stream, &collected.cursor, collected.skip);
         }
+        // A stream that failed holds its cursor, and the issue kept beside it.
         Err(_) => state.unsettle(stream),
     }
 }

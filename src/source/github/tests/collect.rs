@@ -293,6 +293,88 @@ fn a_stop_names_no_issue_a_pattern_excludes() -> Result<()> {
     Ok(())
 }
 
+/// A stream that stops after an issue a pattern names, in a second later issues share, moves
+/// on across runs all the same: its cursor resumes after the last finished issue no pattern
+/// names, and the source's state keeps the issue it finished last beside that cursor, so the
+/// next run given it resumes after that issue, whatever the budget. Issues 1, 2 and 3 all
+/// changed at 10:00:00 and the pattern names #2; a budget of 3 (one feed page and two issues'
+/// comments) finishes two issues a run, and one of 2 finishes one. Control: with no pattern,
+/// the same runs read to the window end.
+#[test]
+fn a_stream_that_stops_after_an_excluded_issue_moves_on() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    let stream = stream_id(&subject);
+    let second = "2026-10-25T10:00:00Z";
+    for budget in [3, 2] {
+        for patterned in [false, true] {
+            let fake = FakeGithub {
+                repos: BTreeMap::from([(1, vec![subject.clone()])]),
+                ..FakeGithub::default()
+            };
+            let feed = page(vec![issue(1, second), issue(2, second), issue(3, second)]);
+            for since in [SINCE, second] {
+                fake.page(&issues_url(&base, &subject, since), feed.clone());
+            }
+            for number in 1..=3 {
+                fake.page(
+                    &issue_comments_url(&base, &subject, number),
+                    page(Vec::new()),
+                );
+            }
+            let mut request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+            request.exclude = vec!["github:example-org/example-repo@*".to_owned()];
+            if patterned {
+                request
+                    .exclude
+                    .push("github:example-org/example-repo#2".to_owned());
+            }
+            let label = format!("budget {budget}, patterned {patterned}");
+            let mut cursors = Vec::new();
+            let mut outcome = run(&fake, &request, &config(vec![1], budget, 2000))?;
+            for _ in 0..5 {
+                cursors.push(cursor_of(&outcome, &stream)?.unwrap_or_default());
+                if !stopped_of(&outcome, &stream)? {
+                    break;
+                }
+                request = next_request(&request, &outcome)?;
+                outcome = run(&fake, &request, &config(vec![1], budget, 2000))?;
+            }
+            assert!(
+                !stopped_of(&outcome, &stream)?,
+                "{label}: the stream did not read to its end: {cursors:?}"
+            );
+            assert!(
+                !patterned || cursors.iter().all(|cursor| !cursor.contains("issue=2")),
+                "{label}: a cursor names issue 2: {cursors:?}"
+            );
+            // Two issues a run: the first run finished #1 and #2, and its cursor resumes after
+            // #1, the last of them no pattern names.
+            if budget == 3 {
+                assert_eq!(
+                    cursors.first().map(String::as_str),
+                    Some(if patterned {
+                        "feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z"
+                    } else {
+                        "feed=2026-10-25T10:00:00Z,issue=2@2026-10-01T00:00:00Z"
+                    }),
+                    "{label}: {cursors:?}"
+                );
+            }
+            // One issue a run: the second run finished #2 alone, and its cursor keeps naming #1,
+            // the issue of that second the first run's cursor named; the state keeps #2.
+            if budget == 2 && patterned {
+                assert_eq!(
+                    cursors.get(1).map(String::as_str),
+                    Some("feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z"),
+                    "{label}: {cursors:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// GitHub's feed lists an issue again when the issue changes while the run pages through the
 /// feed: it pages by key, so the changed issue moves to the end. The run follows the issue once,
 /// as its newest copy names it, so each comment is stored once; that copy changed after the

@@ -39,6 +39,21 @@ pub(super) struct State {
     /// deployment excludes by id ([`super::unreached_streams`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) ids: BTreeMap<String, u64>,
+    /// Each stream whose cursor resumes inside a second after an issue a pattern names: the
+    /// window carries the cursor, so the cursor does not name that issue, and this does
+    /// ([`Skip`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) skips: BTreeMap<String, Skip>,
+}
+
+/// Where in its cursor's second a stream resumes, past what the cursor says: after `after`, the
+/// issue the run that wrote `cursor` finished last, which a pattern names. A run given exactly
+/// `cursor` resumes after it, so a second whose issues outlast one run's budget is still
+/// finished across runs when one of them is excluded.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Skip {
+    pub(super) cursor: String,
+    pub(super) after: u64,
 }
 
 impl State {
@@ -95,6 +110,40 @@ impl State {
         let planned: BTreeSet<&str> = streams.iter().map(String::as_str).collect();
         self.settled.retain(|stream, _| planned.contains(&**stream));
         self.ids.retain(|stream, _| planned.contains(&**stream));
+        self.skips.retain(|stream, _| planned.contains(&**stream));
+    }
+
+    /// The issue a run given `cursor` for `stream` resumes after, when this state keeps one
+    /// beside that very cursor ([`Skip`]).
+    pub(super) fn skip(&self, stream: &str, cursor: Option<&str>) -> Option<u64> {
+        let kept = self.skips.get(stream)?;
+        (cursor == Some(kept.cursor.as_str())).then_some(kept.after)
+    }
+
+    /// Keeps beside `cursor`, the one `stream` ends this run with, the issue it resumes after
+    /// unnamed (`after`). With none, it forgets an issue kept beside another cursor: a stream
+    /// that holds its cursor keeps the issue beside it.
+    pub(super) fn note_skip(&mut self, stream: &str, cursor: &str, after: Option<u64>) {
+        match after {
+            Some(after) => {
+                self.skips.insert(
+                    stream.to_owned(),
+                    Skip {
+                        cursor: cursor.to_owned(),
+                        after,
+                    },
+                );
+            }
+            None => {
+                if self
+                    .skips
+                    .get(stream)
+                    .is_some_and(|kept| kept.cursor != cursor)
+                {
+                    self.skips.remove(stream);
+                }
+            }
+        }
     }
 
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
