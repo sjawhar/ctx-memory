@@ -5,7 +5,8 @@
 # and the summary lines. It uses scripts/eval's $evals and die, and calibration.sh's judge_lines.
 
 # The cost line and the summary lines of out directories $@, once each holds every run its
-# plan.json asked for, once, and the plans agree on k, the engine, the image, the model and the
+# plan.json asked for, once, and the plans agree on k, the engine, the image (and the server image
+# an --image run pairs it with), the model and the
 # judge and share no case. A plan.json, runs.tsv or retries.tsv line that is not as `run` writes it
 # stops it. A case is in one plan, so in one unit. Each directory whose plan names a judge holds
 # its calibration.json, of that judge, with the min_agreement it pins and an agreement at or above
@@ -22,9 +23,11 @@ summarize() {
             if (.ids | type) == "array" and all(.ids[]; type == "string")
                 and (.k | type) == "number" and .k >= 1 and .k == (.k | floor)
                 and (.engine | IN("replay", "windows")) and all(.image, .model; type == "string")
+                and (.server_image == null or (.server_image | type) == "string")
                 and ((.cases | type) == "array") and ((.cases | map(.id) | sort) == (.ids | sort))
                 and (.judge == null or (.judge | type) == "object")
-            then {dir: $dir, ids, k, engine, image, model, judge,
+            then {dir: $dir, ids, k, engine, model, judge,
+                  image: (.image + (if .server_image == null then "" else " with server image \(.server_image)" end)),
                   rows: [$runs | split("\n")[] | select(length > 0) | split("\t") | {id: .[0], n: .[1]}]}
             else error("\($dir)/plan.json is not as scripts/eval run writes it") end' "$dir/plan.json" || exit 1
         done | jq -rs '

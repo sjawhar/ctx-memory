@@ -1,31 +1,55 @@
-//! The container path (`scripts/eval run --image`) through the stand-in docker: the run's
-//! container and settings, and the removal of each container and image on a stop or a signal.
+//! The container path (`scripts/eval run --image --server-image`) through the stand-in docker: a
+//! run's two containers, what each is given and can reach, and the removal of each container and
+//! volume on a stop or a signal.
 
 use std::fs;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result};
 
-use super::rig::{kill_all, Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE};
+use super::rig::{kill_all, Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE, SERVER_IMAGE};
 use super::{
     eval, figures_after, free_ports, printed_line_holds, refusal_holds, repo, run_line_holds,
     support, text,
 };
 
-/// Whether `printed` names a container or an image the eval built as one that may remain.
+/// Whether `printed` names a container or a volume as one that may remain.
 fn names_a_remainder(printed: &str) -> bool {
     printed.lines().any(|line| {
-        line.starts_with("eval: container ") || line.starts_with("eval: image ctx-eval:")
+        line.starts_with("eval: container ")
+            || line.starts_with("eval: containers ")
+            || line.starts_with("eval: volume ")
     })
 }
 
-/// The suffix scripts/eval gave its image and containers, read from container `name`, the one of
-/// case [`CASE`] run `n`: `ctx-eval-<suffix>-<case>-<n>`.
-fn suffix_of(name: &str, n: u32) -> Result<String> {
-    name.strip_prefix("ctx-eval-")
-        .and_then(|rest| rest.strip_suffix(&format!("-{CASE}-{n}")))
-        .map(str::to_owned)
-        .with_context(|| format!("{name} is not ctx-eval-<suffix>-{CASE}-{n}"))
+/// The names scripts/eval gave run `n` of case [`CASE`]: its server container, its runner
+/// container and its data volume (`ctx-eval-<suffix>-<case>-<n>-server`, `-runner` and `-data`),
+/// read from the containers the stand-in docker created.
+fn pair_of(rig: &Rig, n: u32) -> Result<(String, String, String)> {
+    let created = rig.docker_names("created")?;
+    let server = created
+        .iter()
+        .find(|name| name.ends_with(&format!("-{CASE}-{n}-server")))
+        .with_context(|| format!("no server container of run {n}: {created:?}"))?;
+    let stem = server.strip_suffix("-server").unwrap_or(server);
+    let runner = format!("{stem}-runner");
+    anyhow::ensure!(
+        created.contains(&runner),
+        "no runner container of run {n}: {created:?}"
+    );
+    Ok((server.clone(), runner, format!("{stem}-data")))
+}
+
+/// The value of each `--mount` among the create arguments of container `name`.
+fn mounts(rig: &Rig, name: &str) -> Result<Vec<String>> {
+    Ok(rig
+        .create_args(name)?
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [flag, value] if flag == "--mount" => Some(value.clone()),
+            _ => None,
+        })
+        .collect())
 }
 
 /// The place of line `line` in log `log`.
@@ -35,20 +59,25 @@ fn line_at(log: &str, line: &str) -> Result<usize> {
         .with_context(|| format!("the log has no line {line:?}:\n{log}"))
 }
 
-/// The container path: `--image` builds evals/Dockerfile on the image and runs each run in a
-/// container of what it built, on docker's default bridge (no `--network host`) given the model
-/// gateway's address as the host resolves it, with the case mounted read-only and each setting
-/// passed by name, so no value is on docker's command line. The run is scored, and the container
-/// and the image the eval built are removed.
+/// The container path: `--image` runs each run in two containers of images it leaves as they are,
+/// building nothing. The server image's commits a copy of the case's tree, serves it and reads the
+/// end state, on docker's bridge given the model gateway's address; the image under test's, whose
+/// PATH finds no git, runs the runner in the server container's network namespace. Both mount the
+/// case read-only and the run's data volume; the server writes to a directory of its own and the
+/// runner to the run's; each setting reaches the runner by name, so no value is on docker's
+/// command line, and the server is given none. The run is scored, and both containers and the
+/// volume are removed.
 #[test]
-fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() -> Result<()> {
-    let rig = Rig::with_docker("eval-docker-run")?;
+fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-pair")?;
     let port = free_ports(1)?;
     let output = rig
         .command("out", "1", "1", port)
         .args([
             "--image",
             IMAGE,
+            "--server-image",
+            SERVER_IMAGE,
             "--max-cost",
             "5",
             "--model",
@@ -60,16 +89,20 @@ fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() ->
         ])
         .output()?;
     let left = rig.containers()?;
+    let volumes = rig.volumes()?;
     rig.remove_containers()?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
     assert!(left.is_empty(), "a container outlived its run: {left:?}");
-    assert!(
-        printed.contains(&format!(
-            "eval: image {IMAGE} (registry.example/ingest@sha256:0123abcd)\n"
-        )),
-        "{printed}"
-    );
+    assert!(volumes.is_empty(), "a volume outlived its run: {volumes:?}");
+    for (what, image) in [("image", IMAGE), ("server image", SERVER_IMAGE)] {
+        assert!(
+            printed.contains(&format!(
+                "eval: {what} {image} (registry.example/ingest@sha256:0123abcd)\n"
+            )),
+            "{printed}"
+        );
+    }
     assert!(
         printed.contains(&format!(
             "eval: case {CASE} run 1: pass 2 of 2 expectations met\n"
@@ -81,41 +114,250 @@ fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() ->
         printed.lines().last().unwrap_or_default(),
         "eval: 1 cases, k=1: pass^k 1.000 (95% interval 0.025–1.000), per-run pass rate 1.000"
     );
-    let created = rig.docker_names("created")?;
-    let [name] = created.as_slice() else {
-        anyhow::bail!("one container: {created:?}");
-    };
-    let built = format!("ctx-eval:{}", suffix_of(name, 1)?);
+    let (server, runner, volume) = pair_of(&rig, 1)?;
     // Each argument, a space apart: no scratch path holds a space.
-    let want = format!(
-        "--rm --init --name {name} --user 0 --add-host {GATEWAY}:{GATEWAY_ADDRESS} -e CTX_MODEL_BASE_URL \
-         -e ANTHROPIC_API_KEY -e CTX_CYCLE_MAX_WINDOWS -e STUB_WRITE -e CTX_MODEL \
-         --mount type=bind,\"source={}\",target=/case,readonly --mount type=bind,\"source={}\",target=/out \
-         {built} ctx-eval-run-case --case /case --out /out \
-         --engine replay --run eval-{CASE}-1 --port {port}",
-        rig.cases.join(CASE).display(),
+    let case = format!(
+        "type=bind,\"source={}\",target=/case,readonly",
+        rig.cases.join(CASE).display()
+    );
+    let data = format!("type=volume,source={volume},target=/data");
+    let script = format!(
+        "type=bind,\"source={}\",target=/eval/run-case.sh,readonly",
+        repo().join("evals/run-case.sh").display()
+    );
+    let tail = format!(
+        "--case /case --out /out --data /data --engine replay --run eval-{CASE}-1 --port {port}"
+    );
+    let server_want = format!(
+        "--init --name {server} --user 0 --add-host {GATEWAY}:{GATEWAY_ADDRESS} --mount {case} \
+         --mount {data} --mount {script} --mount type=bind,\"source={}\",target=/out \
+         --entrypoint /bin/sh {SERVER_IMAGE} /eval/run-case.sh --role server {tail}",
+        rig.root.join("out/servers").join(CASE).join("1").display(),
+    );
+    assert_eq!(
+        rig.create_args(&server)?,
+        server_want.split(' ').collect::<Vec<_>>()
+    );
+    let runner_args = rig.create_args(&runner)?;
+    // The provider file is in the eval's own temporary directory, whose name is its own.
+    let models = runner_args
+        .iter()
+        .find(|arg| arg.ends_with("/models.yml\",target=/eval/models.yml,readonly"))
+        .with_context(|| format!("no provider file mounted: {runner_args:?}"))?;
+    let runner_want = format!(
+        "--init --name {runner} --user 0 --network container:{server} -e CTX_MODEL_BASE_URL \
+         -e ANTHROPIC_API_KEY -e CTX_CYCLE_MAX_WINDOWS -e STUB_WRITE -e CTX_MODEL --mount {case} \
+         --mount {data} --mount {script} --mount type=bind,\"source={}\",target=/out \
+         --mount {models} --entrypoint /bin/sh {IMAGE} /eval/run-case.sh --role runner {tail} \
+         --models-file /eval/models.yml",
         rig.root.join("out/runs").join(CASE).join("1").display(),
     );
-    assert_eq!(rig.create_args(name)?, want.split(' ').collect::<Vec<_>>());
+    assert_eq!(runner_args, runner_want.split(' ').collect::<Vec<_>>());
     // The values reach the runner from docker's own environment: the stand-in's container has no
     // other beside PATH, HOME and TMPDIR.
     assert_eq!(
         fs::read_to_string(rig.root.join("settings.log"))?,
         format!("CTX_MODEL=provider/model-x CTX_MODEL_BASE_URL=http://{GATEWAY}:9 ANTHROPIC_API_KEY=test-key CTX_CYCLE_MAX_WINDOWS=7\n")
     );
+    // The runner's container found no git, and the server's found one.
     let log = rig.docker_log();
+    line_at(&log, &format!("start {runner} git none"))?;
+    let server_git = log
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("start {server} git ")))
+        .with_context(|| format!("the server container never started:\n{log}"))?;
+    assert_ne!(server_git, "none", "{log}");
+    assert!(!log.lines().any(|line| line.starts_with("build")), "{log}");
+    line_at(&log, &format!("volume-rm {volume} removed"))?;
+    Ok(())
+}
+
+/// An `--image` run needs the server image it pairs the image under test with, and an
+/// `--installed` run, which serves on this machine, takes none: each is refused with one line
+/// why, before anything runs.
+#[test]
+fn an_image_run_needs_a_server_image_and_a_local_run_takes_none() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-server-image")?;
+    let output = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args(["--image", IMAGE, "--max-cost", "5"])
+        .output()?;
+    refusal_holds(&output, 2, "eval: ", &["--image", "--server-image"], &[])?;
+    let output = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args([
+            "--installed",
+            "--server-image",
+            SERVER_IMAGE,
+            "--max-cost",
+            "5",
+        ])
+        .output()?;
+    refusal_holds(
+        &output,
+        2,
+        "eval: ",
+        &["--server-image", "--image", "--installed"],
+        &[],
+    )?;
+    assert_eq!(rig.docker_log(), "", "nothing ran");
+    assert!(!rig.root.join("out").exists(), "nothing was written");
+    Ok(())
+}
+
+/// The runner reaches the server only at `http://127.0.0.1:<port>`, the loopback of the server
+/// container's network namespace it runs in, and with no token: every ctx call in the runner's
+/// container, the cycle's own among them, names that server and no audience. The server's
+/// container publishes no port. The end state is read in the server's container, from a checkout
+/// of its own.
+#[test]
+fn the_runner_reaches_the_server_on_its_loopback_with_no_token() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-loopback")?;
+    let calls = rig.root.join("ctx.log");
+    let port = free_ports(1)?;
+    let output = rig
+        .command("out", "1", "1", port)
+        .args([
+            "--image",
+            IMAGE,
+            "--server-image",
+            SERVER_IMAGE,
+            "--max-cost",
+            "5",
+            "--env",
+            "STUB_WRITE=1",
+        ])
+        .env("STUB_CTX_LOG", &calls)
+        .output()?;
+    rig.remove_containers()?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: pass "),
+        &[],
+        &["2", "2"],
+    )?;
+    let (server, runner, _) = pair_of(&rig, 1)?;
+    let logged = fs::read_to_string(&calls)?;
+    let rows = logged
+        .lines()
+        .map(|line| {
+            let row: Vec<&str> = line.splitn(4, '\t').collect();
+            <[&str; 4]>::try_from(row).map_err(|row| anyhow::anyhow!("a bad log line: {row:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let loopback = format!("http://127.0.0.1:{port}");
+    let runner_calls: Vec<&str> = rows
+        .iter()
+        .filter(|row| row[0] == runner)
+        .map(|row| row[3])
+        .collect();
+    for row in rows.iter().filter(|row| row[0] == runner) {
+        assert_eq!(
+            (row[1], row[2]),
+            (loopback.as_str(), "(unset)"),
+            "a runner call named another server or an audience:\n{logged}"
+        );
+    }
+    // It reached the server: the reach check, the case's threads, and the stand-in runner's read
+    // and write of the record.
+    for call in [
+        "protocol",
+        "thread --json ",
+        "record show -- ",
+        "record put -- ",
+    ] {
+        assert!(
+            runner_calls.iter().any(|args| args.starts_with(call)),
+            "the runner made no `ctx {call}` call:\n{logged}"
+        );
+    }
+    let reads: Vec<&[&str; 4]> = rows
+        .iter()
+        .filter(|row| row[3].contains(" record show --json "))
+        .collect();
+    assert!(!reads.is_empty(), "no read of the end state:\n{logged}");
+    for row in reads {
+        assert!(
+            row[0] == server && row[3].starts_with("--memory "),
+            "an end-state read outside the server's checkout: {row:?}"
+        );
+    }
+    let server_args = rig.create_args(&server)?;
     assert!(
-        log.starts_with(&format!(
-            "build -q --build-arg BASE={IMAGE} -t {built} {}\n",
-            repo().join("evals").display()
+        !server_args
+            .iter()
+            .any(|arg| arg == "-p" || arg.starts_with("--publish") || arg.starts_with("--network")),
+        "{server_args:?}"
+    );
+    let runner_args = rig.create_args(&runner)?;
+    assert!(
+        runner_args.windows(2).any(|pair| matches!(
+            pair,
+            [flag, value] if flag == "--network" && *value == format!("container:{server}")
         )),
-        "{log}"
+        "{runner_args:?}"
     );
+    Ok(())
+}
+
+/// The runner reaches no file of the server's: the server writes its log and its reads of the end
+/// state to a directory of its own, which the runner's container does not mount. The run's
+/// directory is the runner's too, so the eval makes each file it writes there apart and renames it
+/// into place: a link the runner leaves at one of those names is replaced, not written through.
+/// Here the runner points a link at a file outside the run at each of them; the file is left as it
+/// was, and the run is scored from the server's reads.
+#[test]
+fn the_runner_reaches_no_file_of_the_server_and_none_through_the_run_directory() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-reach")?;
+    let outside = rig.root.join("outside.txt");
+    fs::write(&outside, "kept\n")?;
+    let plant = format!(
+        "STUB_PLANT={}",
+        outside.to_str().context("a UTF-8 scratch path")?
+    );
+    let output = rig.run_image(
+        "out",
+        "1",
+        1,
+        &["--max-cost", "5", "--env", "STUB_WRITE=1", "--env", &plant],
+        &[],
+    )?;
+    rig.remove_containers()?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: pass "),
+        &[],
+        &["2", "2"],
+    )?;
+    assert_eq!(
+        fs::read_to_string(&outside)?,
+        "kept\n",
+        "the eval wrote through a link the runner left"
+    );
+    let run = rig.root.join("out/runs").join(CASE).join("1");
+    for name in ["diff.tsv", "end.jsonl", "server.log", "run.json"] {
+        assert!(
+            !fs::symlink_metadata(run.join(name))?.is_symlink(),
+            "{name} is still the runner's link"
+        );
+    }
+    let (server, runner, _) = pair_of(&rig, 1)?;
+    let own = rig.root.join("out/servers").join(CASE).join("1");
+    assert!(own.join("end/paths.tsv").is_file(), "no reads in {own:?}");
+    let own = own.display().to_string();
     assert!(
-        log.contains(&format!("image-rm {built} removed\n")),
-        "{log}"
+        mounts(&rig, &server)?.contains(&format!("type=bind,\"source={own}\",target=/out")),
+        "the server does not write to its own directory"
     );
-    assert_eq!(rig.docker_names("images")?, Vec::<String>::new(), "{log}");
+    let runner_mounts = mounts(&rig, &runner)?;
+    assert!(
+        runner_mounts.iter().all(|mount| !mount.contains(&own)),
+        "the runner mounts the server's directory: {runner_mounts:?}"
+    );
     Ok(())
 }
 
@@ -136,7 +378,8 @@ fn a_case_path_holding_a_colon_is_mounted_whole() -> Result<()> {
         .arg(&out)
         .args(["--k", "1", "--jobs", "1", "--port-base"])
         .arg(free_ports(1)?.to_string())
-        .args(["--image", IMAGE, "--max-cost", "5", "--env", "STUB_WRITE=1"])
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+        .args(["--max-cost", "5", "--env", "STUB_WRITE=1"])
         .output()?;
     rig.remove_containers()?;
     let printed = text(&output);
@@ -147,22 +390,21 @@ fn a_case_path_holding_a_colon_is_mounted_whole() -> Result<()> {
         &[],
         &["2", "2"],
     )?;
-    let created = rig.docker_names("created")?;
-    let [name] = created.as_slice() else {
-        anyhow::bail!("one container: {created:?}");
-    };
-    let args = rig.create_args(name)?;
+    let (server, runner, _) = pair_of(&rig, 1)?;
     let case_mount = format!(
         "type=bind,\"source={}\",target=/case,readonly",
         cases.join(CASE).display()
     );
-    assert!(args.contains(&case_mount), "{args:?}");
+    for name in [&server, &runner] {
+        let mounted = mounts(&rig, name)?;
+        assert!(mounted.contains(&case_mount), "{name}: {mounted:?}");
+    }
     Ok(())
 }
 
-/// An `--image` run's container cannot reach the host's own loopback from docker's bridge, so a
-/// gateway there is refused before anything is built, as is one the host cannot resolve; the
-/// eval prints one line why and starts nothing.
+/// An `--image` run's containers cannot reach the host's own loopback from docker's bridge, so a
+/// gateway there is refused before anything runs, as is one the host cannot resolve; the eval
+/// prints one line why and starts nothing.
 #[test]
 fn an_image_run_refuses_a_gateway_its_containers_cannot_reach() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-gateway")?;
@@ -174,20 +416,22 @@ fn an_image_run_refuses_a_gateway_its_containers_cannot_reach() -> Result<()> {
     ] {
         let output = rig
             .command("out", "1", "1", free_ports(1)?)
-            .args(["--image", IMAGE, "--max-cost", "5"])
+            .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+            .args(["--max-cost", "5"])
             .env("CTX_MODEL_BASE_URL", url)
             .output()?;
         refusal_holds(&output, 2, "eval: ", names, &[]).context(url)?;
-        assert_eq!(rig.docker_log(), "", "{url}: nothing built or run");
+        assert_eq!(rig.docker_log(), "", "{url}: nothing ran");
     }
     Ok(())
 }
 
-/// A stop at --max-cost removes each run's container, the one docker was still creating when the
-/// cost passed the cap among them: the eval creates a container before it attaches, so it acts on
-/// the stop once that create ends and finds the container by its name. Run 1's turn passes the cap
-/// and then lets run 2's create go on, which the stand-in holds up to 10 s more for an rm of the
-/// container that is not there yet, as a stop that does not wait for the create would send.
+/// A stop at --max-cost removes each run's containers, those docker was still creating when the
+/// cost passed the cap among them: the eval creates a run's containers before it starts them, so
+/// it acts on the stop once that create ends and finds them by name. Run 1's turn passes the cap
+/// and then lets the create of run 2's runner container go on, which the stand-in holds up to 10 s
+/// more for an rm of the container that is not there yet, as a stop that does not wait for the
+/// create would send.
 #[test]
 fn a_cost_stop_removes_each_container_one_still_being_created_among_them() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-stop")?;
@@ -209,13 +453,14 @@ fn a_cost_stop_removes_each_container_one_still_being_created_among_them() -> Re
             &touch,
         ],
         &[
-            ("STUB_DOCKER_HOLD", "-2"),
+            ("STUB_DOCKER_HOLD", "-2-runner"),
             ("STUB_DOCKER_RELEASE", release_path),
             ("STUB_DOCKER_LINGER", "1"),
         ],
     )?;
     let log = rig.docker_log();
     let left = rig.containers()?;
+    let volumes = rig.volumes()?;
     rig.remove_containers()?;
     let survivors = rig.survivors()?;
     kill_all(&survivors);
@@ -230,24 +475,30 @@ fn a_cost_stop_removes_each_container_one_still_being_created_among_them() -> Re
         left.is_empty(),
         "a container outlived the stop: {left:?}\n{log}"
     );
+    assert!(
+        volumes.is_empty(),
+        "a volume outlived the stop: {volumes:?}\n{log}"
+    );
     assert!(survivors.is_empty(), "{survivors:#?}");
     assert!(release.exists(), "run 1's turn released run 2's create");
-    let created = rig.docker_names("created")?;
-    let [first, held] = created.as_slice() else {
-        anyhow::bail!("two containers: {created:?}");
-    };
+    let (first_server, first_runner, _) = pair_of(&rig, 1)?;
+    let (second_server, held, _) = pair_of(&rig, 2)?;
     let released = line_at(&log, &format!("create-released {held}"))?;
     let ended = line_at(&log, &format!("create-end {held}"))?;
     let removed = line_at(&log, &format!("rm {held} removed"))?;
     assert!(released < ended && ended < removed, "{log}");
-    line_at(&log, &format!("rm {first} removed"))?;
+    for name in [first_server, first_runner, second_server] {
+        line_at(&log, &format!("rm {name} removed"))?;
+    }
     Ok(())
 }
 
-/// A container the stop cannot remove is named with the command that removes it, and so is an
-/// image the eval cannot remove: the eval does not claim a clean stop it did not make.
+/// A container the stop cannot remove is named with the command that removes it, and so is the
+/// data volume it holds in use: the eval does not claim a clean stop it did not make. The eval
+/// returns while those containers still run: nothing of theirs holds its output open, so a reader
+/// of the eval does not wait for them (here the runner sleeps 600 s).
 #[test]
-fn a_container_and_an_image_the_eval_cannot_remove_are_named() -> Result<()> {
+fn a_container_and_a_volume_the_eval_cannot_remove_are_named() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-remains")?;
     let output = rig.run_image(
         "out",
@@ -261,38 +512,56 @@ fn a_container_and_an_image_the_eval_cannot_remove_are_named() -> Result<()> {
             "--env",
             "STUB_SLEEP=600",
         ],
-        &[
-            ("STUB_DOCKER_RM_FAIL", "1"),
-            ("STUB_DOCKER_IMAGE_RM_FAIL", "1"),
-        ],
+        &[("STUB_DOCKER_RM_FAIL", "1")],
     )?;
     let left = rig.containers()?;
-    let images = rig.docker_names("images")?;
+    let running: Vec<&String> = left
+        .iter()
+        .filter(|name| {
+            rig.root
+                .join("docker/containers")
+                .join(name)
+                .join("pid")
+                .is_file()
+        })
+        .collect();
+    let volumes = rig.volumes()?;
     rig.remove_containers()?;
     let survivors = rig.survivors()?;
     kill_all(&survivors);
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let created = rig.docker_names("created")?;
-    let [name] = created.as_slice() else {
-        anyhow::bail!("one container: {created:?}");
-    };
-    let built = format!("ctx-eval:{}", suffix_of(name, 1)?);
-    assert_eq!(left, [name.as_str()], "the container named is the one left");
-    assert_eq!(images.len(), 1, "{images:?}");
+    let (server, runner, volume) = pair_of(&rig, 1)?;
+    assert_eq!(
+        left,
+        [runner.as_str(), server.as_str()],
+        "the containers named are the ones left"
+    );
+    assert_eq!(
+        volumes,
+        [volume.as_str()],
+        "the volume named is the one left"
+    );
+    assert_eq!(
+        running,
+        [&runner, &server],
+        "the eval returned only once the containers it could not remove had ended"
+    );
     let summary = fs::read_to_string(rig.root.join("out/summary.txt"))?;
     // Each is named with the command that removes it, in the output and in summary.txt.
     for said in [&printed, &summary] {
+        for name in [&server, &runner] {
+            printed_line_holds(
+                said,
+                &format!("eval: container {name} "),
+                &[&format!("docker rm -f {name}")],
+                &[],
+            )?;
+        }
         printed_line_holds(
             said,
-            &format!("eval: container {name} "),
-            &[&format!("docker rm -f {name}")],
-            &[],
-        )?;
-        printed_line_holds(
-            said,
-            &format!("eval: image {built} "),
-            &[&format!("docker image rm {built}")],
+            &format!("eval: volume {volume} "),
+            &[&format!("docker volume rm {volume}")],
             &[],
         )?;
     }
@@ -300,17 +569,17 @@ fn a_container_and_an_image_the_eval_cannot_remove_are_named() -> Result<()> {
     Ok(())
 }
 
-/// A signal that lands while docker creates a run's container removes that container once the
-/// create ends: the eval names the container it is creating, and its cleanup removes it before
-/// any attach.
+/// A signal that lands while docker creates a run's containers removes them once the create ends:
+/// the eval names the containers it is creating, and its cleanup removes them before any start.
 #[test]
-fn a_signal_during_a_create_removes_the_container_once_it_exists() -> Result<()> {
+fn a_signal_during_a_create_removes_the_containers_once_they_exist() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-signal")?;
     let release = rig.root.join("release");
     let eval = rig
         .command("out", "1", "1", free_ports(1)?)
-        .args(["--image", IMAGE, "--max-cost", "5"])
-        .env("STUB_DOCKER_HOLD", format!("-{CASE}-1"))
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+        .args(["--max-cost", "5"])
+        .env("STUB_DOCKER_HOLD", format!("-{CASE}-1-runner"))
         .env("STUB_DOCKER_RELEASE", &release)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -329,42 +598,42 @@ fn a_signal_during_a_create_removes_the_container_once_it_exists() -> Result<()>
     signalled?;
     let log = rig.docker_log();
     let left = rig.containers()?;
+    let volumes = rig.volumes()?;
     rig.remove_containers()?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
     assert!(printed.contains("eval: stopped by a signal\n"), "{printed}");
     assert!(!names_a_remainder(&printed), "{printed}");
     assert!(
-        left.is_empty(),
-        "the container the create made after the signal remains: {left:?}\n{log}"
+        left.is_empty() && volumes.is_empty(),
+        "what the create made after the signal remains: {left:?} {volumes:?}\n{log}"
     );
-    let created = rig.docker_names("created")?;
-    let [name] = created.as_slice() else {
-        anyhow::bail!("one container: {created:?}");
-    };
-    assert!(
-        line_at(&log, &format!("create-end {name}"))?
-            < line_at(&log, &format!("rm {name} removed"))?,
-        "{log}"
-    );
-    let attach = format!("start {name}");
-    assert!(!log.lines().any(|line| line == attach), "{log}");
+    let (server, runner, _) = pair_of(&rig, 1)?;
+    let ended = line_at(&log, &format!("create-end {runner}"))?;
+    for name in [&server, &runner] {
+        assert!(
+            ended < line_at(&log, &format!("rm {name} removed"))?,
+            "{log}"
+        );
+        let start = format!("start {name}");
+        assert!(!log.lines().any(|line| line == start), "{log}");
+    }
     Ok(())
 }
 
 /// A container create the daemon holds does not hold the cost watch: run 1 spends past the cap
-/// while run 2's create is still held, and the eval stops then, ends the held create after waiting
-/// 30 s for it, and names its container, which the daemon may still make. The create is never let
-/// go while the eval runs, so an eval that waited on it could not stop before the test lets it go.
+/// while the create of run 2's runner container is still held, and the eval stops then, ends the
+/// held create after waiting 30 s for it, and names its containers and volume, which the daemon may
+/// still make. The create is never let go while the eval runs, so an eval that waited on it could
+/// not stop before the test lets it go.
 #[test]
 fn the_cost_watch_goes_on_while_a_create_is_held() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-create-watch")?;
     let release = rig.root.join("release");
     let mut eval = rig
         .command("out", "2", "2", free_ports(2)?)
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
         .args([
-            "--image",
-            IMAGE,
             "--max-cost",
             "1",
             "--env",
@@ -372,7 +641,7 @@ fn the_cost_watch_goes_on_while_a_create_is_held() -> Result<()> {
             "--env",
             "STUB_SLEEP=600",
         ])
-        .env("STUB_DOCKER_HOLD", format!("-{CASE}-2"))
+        .env("STUB_DOCKER_HOLD", format!("-{CASE}-2-runner"))
         .env("STUB_DOCKER_RELEASE", &release)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -401,20 +670,28 @@ fn the_cost_watch_goes_on_while_a_create_is_held() -> Result<()> {
         .lines()
         .find_map(|line| {
             line.strip_prefix("create-start ")
-                .filter(|name| name.ends_with(&format!("-{CASE}-2")))
+                .filter(|name| name.ends_with(&format!("-{CASE}-2-runner")))
         })
-        .context(format!("run 2's create: {log}"))?
+        .context(format!("run 2's runner create: {log}"))?
         .to_owned();
     assert!(
         !log.lines()
             .any(|line| line == format!("create-released {held}")),
         "{log}"
     );
-    // The held create's container is named with the command that removes it.
+    let stem = held.strip_suffix("-runner").unwrap_or(&held);
+    let server = format!("{stem}-server");
+    let volume = format!("{stem}-data");
+    // The held create's containers and volume are named with the commands that remove them.
     printed_line_holds(
         &printed,
-        &format!("eval: container {held} "),
-        &[&format!("docker rm -f {held}")],
+        "eval: containers ",
+        &[
+            &server,
+            &held,
+            &format!("docker rm -f {server} {held}"),
+            &format!("docker volume rm {volume}"),
+        ],
         &[],
     )?;
     assert!(survivors.is_empty(), "{survivors:#?}");
@@ -449,12 +726,15 @@ fn a_stop_removes_every_container_at_once() -> Result<()> {
     // The reading the stop was decided on, both runs' $1.50, and the cap, $2.
     printed_line_holds(&printed, "eval: stopping: ", &[], &["3.000000", "2"])?;
     let created = rig.docker_names("created")?;
-    let [first, other] = created.as_slice() else {
-        anyhow::bail!("two containers: {created:?}");
-    };
-    let ended = line_at(&log, &format!("rm {first} removed"))?
-        .min(line_at(&log, &format!("rm {other} removed"))?);
-    for name in [first, other] {
+    anyhow::ensure!(created.len() == 4, "two pairs of containers: {created:?}");
+    let ended = created
+        .iter()
+        .map(|name| line_at(&log, &format!("rm {name} removed")))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .min()
+        .unwrap_or_default();
+    for name in &created {
         assert!(line_at(&log, &format!("rm-start {name}"))? < ended, "{log}");
     }
     assert!(survivors.is_empty(), "{survivors:#?}");

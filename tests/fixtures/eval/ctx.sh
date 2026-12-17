@@ -1,5 +1,11 @@
 #!/bin/sh
 # The eval tests' stand-in for ctx on a run's PATH (tests/eval/rig.rs, CTX): the test replaces each @...@ placeholder before it runs this.
+# STUB_CTX_LOG: each call adds a line, the container it ran in (STUB_CONTAINER, which the stand-in
+# docker sets, else `host`), its CTX_SERVER and CTX_SERVER_AUDIENCE (`(unset)` for one not set)
+# and its arguments, tab-separated.
+[ -z "${STUB_CTX_LOG:-}" ] ||
+    printf '%s\t%s\t%s\t%s\n' "${STUB_CONTAINER:-host}" "${CTX_SERVER-(unset)}" "${CTX_SERVER_AUDIENCE-(unset)}" "$*" \
+        >>"$STUB_CTX_LOG"
 case " $* " in
 *" pending "*)
     [ "${STUB_PENDING_FAIL:-0}" != 1 ] || exit 1

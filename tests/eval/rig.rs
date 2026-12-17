@@ -22,8 +22,11 @@ pub(super) struct Rig {
 
 pub(super) const CASE: &str = "probe-answered-proofs";
 pub(super) const RECORD: &str = "questions/which-proofs-team-b-takes.md";
-/// The image the container runs name; the stand-in docker builds evals/Dockerfile on it.
+/// The image under test the container runs name: the stand-in docker gives its containers a PATH
+/// with no git, as an ingest image without git is.
 pub(super) const IMAGE: &str = "registry.example/ingest:test";
+/// The server image the container runs name, with git and the ctx the run serves by.
+pub(super) const SERVER_IMAGE: &str = "registry.example/server:test";
 /// The model gateway a container run is given: a name the stand-in `getent` of a docker rig
 /// resolves to [`GATEWAY_ADDRESS`], as the host resolves a tailnet name its containers' DNS cannot.
 pub(super) const GATEWAY: &str = "gateway.test";
@@ -39,20 +42,23 @@ const RUNNER: &str = include_str!("../fixtures/eval/run-cycle.sh");
 /// the runner's last `STUB_WINDOWS_SEQ` call left, when it left any.
 const CTX: &str = include_str!("../fixtures/eval/ctx.sh");
 
-/// A stand-in for docker as scripts/eval calls it, `@STATE@` where it keeps its images and
-/// containers and `@RUN_CASE@` evals/run-case.sh. build and image inspect and image rm keep an
-/// image as a file; create keeps a container's arguments under its name (and in created/), with
-/// the value each `-e NAME` takes from this process's environment; start -a runs run-case.sh as
-/// the container's process, in a session of its own, with /case and /out mapped to their host
-/// paths and that environment beside only PATH, HOME, TMPDIR and `TOKIO_WORKER_THREADS`; rm -f
-/// ends the session and forgets the container, as the daemon forgets one that exits (--rm); run
-/// is create, then start -a. Each call leaves lines in its log.
+/// A stand-in for docker as scripts/eval calls it, `@STATE@` where it keeps its images, volumes and
+/// containers. An image is a file under images/, which a test writes (`no git` in it gives its
+/// containers a PATH with no git); image inspect answers a digest; volume create and rm keep a
+/// volume as a directory under volumes/, and rm refuses one a container mounts; create keeps a
+/// container's arguments under its name (and in created/), with the value each `-e NAME` takes
+/// from this process's environment, and refuses to join the network of a container it does not
+/// hold; start -a runs the container's entrypoint and command, in a session of its own, with each
+/// mount's target, and each path under it, mapped to its host path, and that environment beside
+/// only PATH, HOME, a TMPDIR of the container's own, `TOKIO_WORKER_THREADS`, each `STUB_` variable
+/// it was given and `STUB_CONTAINER`, the container's name; it starts a container in another's
+/// network namespace only while that one runs, and logs the git its PATH finds; rm -f ends the
+/// session and forgets the container. Each call leaves lines in its log.
 ///
 /// `STUB_DOCKER_HOLD` names the end of a container name whose create waits for the file
 /// `STUB_DOCKER_RELEASE`, and then, when `STUB_DOCKER_LINGER` is 1, up to 10 s for an rm of that
-/// name. `STUB_DOCKER_RM_FAIL` and `STUB_DOCKER_IMAGE_RM_FAIL` make rm -f and image rm fail, and
-/// `STUB_DOCKER_RM_DELAY` makes each rm -f take that many seconds, between its `rm-start` line and
-/// its end.
+/// name. `STUB_DOCKER_RM_FAIL` makes rm -f fail, and `STUB_DOCKER_RM_DELAY` makes each rm -f take
+/// that many seconds, between its `rm-start` line and its end.
 const DOCKER: &str = include_str!("../fixtures/eval/docker.sh");
 
 impl Rig {
@@ -82,19 +88,23 @@ impl Rig {
         Ok(Self { root, cases, bin })
     }
 
-    /// A rig whose PATH holds [`DOCKER`], the stand-in for docker that `--image` runs call, and a
-    /// `getent` that resolves [`GATEWAY`]; its runs name that gateway (see [`Rig::command`]).
+    /// A rig whose PATH holds [`DOCKER`], the stand-in for docker that `--image` runs call, with
+    /// [`IMAGE`], whose containers find no git, and [`SERVER_IMAGE`]; and a `getent` that resolves
+    /// [`GATEWAY`]; its runs name that gateway (see [`Rig::command`]).
     pub(super) fn with_docker(label: &str) -> Result<Self> {
         let rig = Self::new(label)?;
+        let state = rig.root.join("docker");
         support::write_executable(
             &rig.bin.join("docker"),
-            &DOCKER
-                .replace("@STATE@", &rig.root.join("docker").to_string_lossy())
-                .replace(
-                    "@RUN_CASE@",
-                    &repo().join("evals/run-case.sh").to_string_lossy(),
-                ),
+            &DOCKER.replace("@STATE@", &state.to_string_lossy()),
         )?;
+        fs::create_dir_all(state.join("images"))?;
+        for (image, text) in [(IMAGE, "no git\n"), (SERVER_IMAGE, "git\n")] {
+            fs::write(
+                state.join("images").join(image.replace(['/', ':'], "_")),
+                text,
+            )?;
+        }
         support::write_executable(
             &rig.bin.join("getent"),
             &format!(
@@ -157,7 +167,8 @@ impl Rig {
         Ok(command.output()?)
     }
 
-    /// A run of [`IMAGE`] through the stand-in docker, `jobs` at a time on free ports.
+    /// A run of [`IMAGE`] beside [`SERVER_IMAGE`] through the stand-in docker, `jobs` at a time on
+    /// free ports.
     pub(super) fn run_image(
         &self,
         out: &str,
@@ -167,7 +178,9 @@ impl Rig {
         env: &[(&str, &str)],
     ) -> Result<Output> {
         let mut command = self.command(out, k, &jobs.to_string(), free_ports(jobs)?);
-        command.args(["--image", IMAGE]).args(extra);
+        command
+            .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+            .args(extra);
         for (name, value) in env {
             command.env(name, value);
         }
@@ -212,6 +225,11 @@ impl Rig {
         self.docker_names("containers")
     }
 
+    /// The volumes the stand-in docker still holds.
+    pub(super) fn volumes(&self) -> Result<Vec<String>> {
+        self.docker_names("volumes")
+    }
+
     /// The arguments the stand-in docker's create of container `name` was given, one an element.
     pub(super) fn create_args(&self, name: &str) -> Result<Vec<String>> {
         Ok(
@@ -222,14 +240,20 @@ impl Rig {
         )
     }
 
-    /// Removes each container the stand-in docker still holds, as `docker rm -f` does, so no run
-    /// of a test outlives it, even one that fails.
+    /// Removes each container and volume the stand-in docker still holds, as `docker rm -f` and
+    /// `docker volume rm` do, so no run of a test outlives it, even one that fails.
     pub(super) fn remove_containers(&self) -> Result<()> {
         for name in self.containers()? {
             let removed = Command::new(self.bin.join("docker"))
                 .args(["rm", "-f", &name])
                 .status()?;
             anyhow::ensure!(removed.success(), "cannot remove container {name}");
+        }
+        for name in self.volumes()? {
+            let removed = Command::new(self.bin.join("docker"))
+                .args(["volume", "rm", "-f", &name])
+                .status()?;
+            anyhow::ensure!(removed.success(), "cannot remove volume {name}");
         }
         Ok(())
     }

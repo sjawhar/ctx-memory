@@ -224,36 +224,60 @@ more for longer records: a call's cost grows with the record's length.
 
 ## One run
 
-`evals/run-case.sh` runs as root in the image under test. `evals/Dockerfile` adds a provider file
-for an image that names none, and the script itself; git, the runner, ctx, omp, skills and policy
-stay the image's own. The image under test must carry git, which ctx needs to serve its tree: the
-Dockerfile installs none, and its build fails on an image without it. In order, the script:
+An `--image` run is run as a deployment runs the ingest (docs/deployment.md): in two containers,
+each of an image the eval leaves as it is, building nothing on either.
 
-1. commits a copy of `tree/` and serves it with `ctx serve --local-listen` on loopback, over a
-   copy of `data/` whose windows each get the delta the fetch would write;
-2. runs the engine:
+- The **server container**, of `--server-image`, holds and serves the case's tree. That image must
+  carry git and a ctx of 0.4.18 or later, the ctx the eval reads results by, and `sh`, `find`
+  (GNU, with `-printf`), `sort -V`, `awk`, `cp` and `mktemp`.
+- The **runner container**, of `--image`, the image under test, runs the image's own
+  `run-cycle.sh`, with its ctx, omp, skills and policy, and `jq`. It needs no git: it reaches the
+  tree only through the server. It runs in the server container's network namespace (`docker
+  create --network container:<server>`), so it reaches the server at `http://127.0.0.1:<port>`,
+  where `ctx serve --local-listen` answers its one `--local-caller` with no token: the runner sets
+  `CTX_SERVER` and no `CTX_SERVER_AUDIENCE`. ctx serves a local listener on loopback only, and
+  calls a plain `http://` server only on loopback, so the two containers share a network
+  namespace rather than talk across a network.
+
+The server container runs on docker's default bridge with the model gateway's address added
+(`--add-host`, the address the eval's host resolves the gateway's name to), and the runner, which
+shares its namespace, reaches the gateway at that address; docker takes no `--add-host` on a
+container that joins another's network. The server container publishes no port, so nothing
+outside the pair reaches the server. The two share the case, read-only, and a docker volume
+holding the data directory. The runner writes to the run's directory; the server writes its log
+and its reads of the end state to `<out>/servers/<case>/<k>/`, which the runner's container does
+not mount. `evals/run-case.sh` comes into both, and a provider file into the runner's for an image
+that names none, by read-only mounts. Each runs as root. An `--installed` run runs every half on
+the eval's own machine, which must then carry git, ctx and the runner. In order:
+
+1. the server commits a copy of `tree/` and serves it with `ctx serve --local-listen` on loopback,
+   over a copy of `data/` whose windows each get the delta the fetch would write;
+2. the runner reaches the server with no token, then runs the engine:
    - `replay` (the default) runs `run-cycle.sh replay threads.txt`, then `run-cycle.sh review`
      while a review waits, at most three times;
    - `windows` runs `run-cycle.sh`, the windows ingest, while a window is pending and the last
      cycle moved the marker, at most five cycles;
-3. reads the end state with the image's ctx.
+3. once the runner has ended, the server reads the end state with its ctx, and the eval assembles
+   the facts the scorer reads from what each wrote.
 
 Work the engine leaves decides how the run ends. A review drain that drained none, or a cycle
 that moved no marker, with work still waiting, is the engine's failure: the run fails and names
 the work left. Work still waiting when the drains or cycles ran out, each having made progress,
 is the harness's limit and no verdict on the engine: the run has no verdict (exit 3), as it has
-when its server does not start, `ctx pending` or the thread state cannot be read, or a markdown
-record of the end state cannot be read.
+when its server does not start, the runner cannot reach it, `ctx pending` or the thread state
+cannot be read, or a markdown record of the end state cannot be read.
 
 It writes `run.log` (the job log, one `message_end` line with the turn's cost for each model
 turn), `server.log`, `diff.tsv`, `end.jsonl`, `results.jsonl` and `run.json` (with `left`, the
 work the engine left; the threads the replay's workers were given and left undone; and the
-server's `port`) to the run's directory.
+server's `port`) to the run's directory. The eval makes each file it writes there apart and
+renames it into place, so a link the runner left at one of those names is replaced, not written
+through.
 
 ## What scripts/eval prints
 
 ```
-scripts/eval run --cases <dir> --out <dir> --max-cost <usd> --image <ref> [--k 3] [--engine replay|windows]
+scripts/eval run --cases <dir> --out <dir> --max-cost <usd> --image <ref> --server-image <ref> [--k 3] [--engine replay|windows]
 ```
 
 It prints one line as each run ends: `eval: case <id> run <k>: pass|fail <reason>`. The reason
@@ -310,12 +334,14 @@ summarised as shards give one units line.
 `--max-cost` stops every run once the turn costs in all the runs' job logs, retried attempts'
 included, sum to more than it. A turn with no cost, or a cost below 0, also stops them, since the
 cap cannot count it. The stop tells every run to stop at once: it starts the removal of each run's
-container in the background, and sends every process of a local run's session TERM and then KILL
-after 10 s (a lease's child in a process group of its own is in that session too). A container
-create runs beside the cost watch, so a create the daemon holds does not hold it back; a stop
-waits up to 30 s for such a create, since the daemon makes the container even when its client
-stops waiting, and removes the container once the create ends, or ends the create and names the
-container when it does not end. It waits for each run before the eval exits. What a finished local
+two containers in the background, then of its data volume, and sends every process of a local
+run's session TERM and then KILL after 10 s (a lease's child in a process group of its own is in
+that session too). A run's containers are created beside the cost watch, so a create the daemon
+holds does not hold it back; a stop waits up to 30 s for such a create, since the daemon makes the
+containers even when its client stops waiting, and removes them once the create ends, or ends the
+create and names its containers and volume, with the commands that remove them, when it does not
+end; so it names each container or volume it cannot remove. It waits for each run before the eval
+exits. What a finished local
 run or judging left behind in its session ends before the run is concluded, so its cost holds every
 turn: the eval ends every process of that session, in the background while the cost watch goes on,
 reading the session again until a reading finds none, since a process can fork while it is read.
@@ -358,7 +384,7 @@ Each case's `labels.json` must be an object whose `source` and `labeller` are no
 and whose `unit`, when it names one, is a non-empty string on one line.
 The out directory must be empty. An exclusive claim prevents two evals from writing to it together.
 
-`<out>/plan.json` holds the cases, k, engine, image and model the run was asked for, `cases` (each
+`<out>/plan.json` holds the cases, k, engine, image, server image and model the run was asked for, `cases` (each
 case with the `unit` its labels.json names, null when it names none) and `judge` (the judge's
 settings, null when the eval
 calibrated no judge), `<out>/runs.tsv` one line a run, `case, run, outcome, cost, turns, turns with no cost,
@@ -367,8 +393,9 @@ cost, its threads beside it), and `<out>/retries.tsv` one line for each retried 
 with no cost, judge cost, judge calls`, with what it spent. `scripts/eval summarize <out>...` prints
 the summary of several out directories as one eval, for a run split across machines: each must
 hold every run its plan asked for, once, with each run's directory (`runs/<case>/<run>/`, whose
-run.json gives its thread keys), and the plans must agree on k, the engine, the image, the
-model and the judge and share no case, so a case is in one plan and its unit is that plan's. Each
+run.json gives its thread keys), and the plans must agree on k, the engine, the image and the
+server image, the model and the judge and share no case, so a case is in one plan and its unit is
+that plan's. Each
 directory whose plan names a judge must hold its calibration.json, of that judge, with the
 `min_agreement` it pins and an agreement at or above it; the calibrations must name one judge
 model and one prompt, and the judge lines are those of the lowest agreement among them. With
@@ -378,8 +405,8 @@ plan.json, runs.tsv, retries.tsv or calibration.json that is not as `run` writes
 runs.tsv or retries.tsv line written before the judge existed, without the judge's columns, spent
 nothing on it. `scripts/eval score` scores one run's directory again.
 
-`--installed` runs `run-case.sh` here, with the `run-cycle.sh` and `ctx` on PATH, as inside an
-image of the runner; the tests run it that way with a stand-in runner.
+`--installed` runs `run-case.sh` here, every half on this machine, with `run-cycle.sh`, `ctx` and
+git on PATH; the tests run it that way with a stand-in runner.
 
 ## Search recall
 

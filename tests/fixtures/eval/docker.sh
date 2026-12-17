@@ -2,28 +2,38 @@
 # The eval tests' stand-in for docker as scripts/eval calls it (tests/eval/rig.rs, DOCKER): the test replaces each @...@ placeholder before it runs this.
 set -euo pipefail
 state='@STATE@'
-mkdir -p "$state/images" "$state/containers" "$state/created"
+mkdir -p "$state/images" "$state/containers" "$state/created" "$state/volumes"
 log() { printf '%s\n' "$*" >>"$state/log"; }
 image_file() { printf '%s/images/%s' "$state" "$(printf '%s' "$1" | tr '/:' '__')"; }
 
 create() {
-    local name='' image='' item ctr host waited=0
+    local name='' image='' entrypoint='' network='' item waited=0
     local -a args=("$@") names=() mounts=()
     while [ "$#" -gt 0 ]; do
         case "$1" in
         --rm | --init) shift ;;
-        --name | --user | --network | --add-host | -e | -v | --mount)
+        --name | --user | --network | --add-host | -e | -v | --mount | --entrypoint)
             [ "$#" -ge 2 ] || { echo "docker: $1 needs a value" >&2; return 125; }
             case "$1" in
             --name) name="$2" ;;
+            --entrypoint) entrypoint="$2" ;;
+            --network) network="$2" ;;
             -e) names+=("$2") ;;
             # -v is host:container[:options], split at each `:`, as docker splits it.
             -v) IFS=: read -r host ctr _ <<<"$2" && mounts+=("$ctr"$'\t'"$host") ;;
-            # --mount is comma-separated fields read as CSV, so a quoted source is read whole.
+            # --mount is comma-separated fields read as CSV, so a quoted source is read whole; a
+            # volume's source is its name, kept under the stand-in's volumes/.
             --mount)
                 item="$(python3 -c 'import csv, sys
 fields = dict(f.split("=", 1) for f in next(csv.reader([sys.argv[1]])) if "=" in f)
-print(fields["target"] + "\t" + fields["source"])' "$2")" || { echo "docker: invalid --mount: $2" >&2; return 125; }
+source = fields["source"]
+if fields.get("type") == "volume":
+    source = sys.argv[2] + "/volumes/" + source
+print(fields["target"] + "\t" + source)' "$2" "$state")" || { echo "docker: invalid --mount: $2" >&2; return 125; }
+                if [[ $2 == type=volume,* ]] && [ ! -d "${item#*$'\t'}" ]; then
+                    echo "Error response from daemon: no such volume: ${item#*$'\t'}" >&2
+                    return 125
+                fi
                 mounts+=("$item")
                 ;;
             esac
@@ -33,8 +43,15 @@ print(fields["target"] + "\t" + fields["source"])' "$2")" || { echo "docker: inv
         *) image="$1"; shift; break ;;
         esac
     done
-    [ -n "$name" ] && [ "$#" -gt 0 ] || { echo "docker: create needs --name, an image and a command" >&2; return 125; }
+    if [ -z "$name" ] || { [ "$#" -eq 0 ] && [ -z "$entrypoint" ]; }; then
+        echo "docker: create needs --name, an image and a command" >&2
+        return 125
+    fi
     [ -f "$(image_file "$image")" ] || { echo "Unable to find image '$image' locally" >&2; return 125; }
+    if [[ $network == container:* ]] && [ ! -d "$state/containers/${network#container:}" ]; then
+        echo "Error response from daemon: No such container: ${network#container:}" >&2
+        return 125
+    fi
     log "create-start $name"
     if [ -n "${STUB_DOCKER_HOLD:-}" ] && [[ $name == *"$STUB_DOCKER_HOLD" ]]; then
         : >"$state/held"
@@ -49,7 +66,9 @@ print(fields["target"] + "\t" + fields["source"])' "$2")" || { echo "docker: inv
     local c="$state/containers/$name"
     mkdir "$c" || { echo "docker: the container name $name is in use" >&2; return 125; }
     printf '%s\n' "${args[@]}" >"$state/created/$name"
-    printf '%s\0' "$@" >"$c/command"
+    printf '%s\n' "$image" >"$c/image"
+    printf '%s\n' "$network" >"$c/network"
+    { [ -z "$entrypoint" ] || printf '%s\0' "$entrypoint"; [ "$#" -eq 0 ] || printf '%s\0' "$@"; } >"$c/command"
     for item in "${names[@]}"; do
         if [[ $item == *=* ]]; then
             printf '%s\0' "$item"
@@ -74,28 +93,67 @@ kill_session() {
     done
 }
 
+# The PATH of a container of an image with no git: a directory of links to every command this
+# PATH finds, the first of each name, and none named git or git-*, so the container finds no git
+# by name, as an image without it finds none.
+no_git_path() {
+    local farm="$1/bin" dir
+    local -a dirs
+    mkdir -p "$farm"
+    IFS=: read -r -a dirs <<<"$PATH"
+    for dir in "${dirs[@]}"; do
+        [ -d "$dir" ] || continue
+        ln -s "$dir"/* "$farm"/ 2>/dev/null || :
+    done
+    rm -f "$farm"/git "$farm"/git-*
+    printf '%s\n' "$farm"
+}
+
+# Runs container $2 (start -a $2) as a session of its own: its entrypoint and command, each word
+# that names a mount's target, or a path under one, put at its host path; its environment, that
+# of each -e beside PATH, HOME, a TMPDIR of its own, TOKIO_WORKER_THREADS, each STUB_ variable this
+# call was given and STUB_CONTAINER, its name. A container in another's network namespace starts
+# only while that one runs. A container of an image whose file says `no git` gets a PATH with no
+# git. The container stays, stopped, until rm -f.
 start() {
     [ "${1:-}" = -a ] && [ "$#" -eq 2 ] || { echo "docker: start takes -a and a container" >&2; return 125; }
-    local name="$2" c="$state/containers/$2" ctr host pid status=0 i
-    local -a argv env
+    local name="$2" c="$state/containers/$2" ctr host pid status=0 i network path="$PATH" git
+    local -a argv env stubs
     [ -d "$c" ] || { echo "Error response from daemon: No such container: $name" >&2; return 1; }
     log "start $name"
+    network="$(cat "$c/network")"
+    if [[ $network == container:* ]] && [ ! -s "$state/containers/${network#container:}/pid" ]; then
+        echo "Error response from daemon: cannot join network of a non running container: ${network#container:}" >&2
+        return 1
+    fi
     mapfile -d '' -t argv <"$c/command"
     mapfile -d '' -t env <"$c/env"
-    [ "${argv[0]}" = ctx-eval-run-case ] || { echo "docker: the image has no ${argv[0]}" >&2; return 127; }
-    argv[0]='@RUN_CASE@'
     while IFS=$'\t' read -r ctr host; do
-        for i in "${!argv[@]}"; do [ "${argv[$i]}" != "$ctr" ] || argv[i]="$host"; done
-    done <"$c/mounts"
+        for i in "${!argv[@]}"; do
+            if [ "${argv[$i]}" = "$ctr" ]; then
+                argv[i]="$host"
+            elif [[ ${argv[$i]} == "$ctr"/* ]]; then
+                argv[i]="$host${argv[$i]#"$ctr"}"
+            fi
+        done
+    done < <(awk -F '\t' '{print length($1) "\t" $0}' "$c/mounts" | sort -rn | cut -f2-)
+    if grep -qx 'no git' "$(image_file "$(cat "$c/image")")"; then
+        path="$(no_git_path "$c")"
+    fi
+    git="$(PATH="$path" && hash -r && command -v git || echo none)"
+    log "start $name git $git"
+    mapfile -t stubs < <(env | grep -o '^STUB_[A-Z0-9_]*=' | tr -d = || :)
+    for i in "${stubs[@]}"; do env+=("$i=${!i}"); done
+    mkdir -p "$c/tmp"
     : >"$c/starting" 2>/dev/null || return 1
-    setsid env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
-        TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-4}" "${env[@]}" "${argv[@]}" &
+    setsid env -i PATH="$path" HOME="$HOME" TMPDIR="$c/tmp" \
+        TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-4}" STUB_CONTAINER="$name" "${env[@]}" "${argv[@]}" &
     pid=$!
     printf '%s\n' "$pid" >"$c/pid" 2>/dev/null || kill_session "$pid"
     wait "$pid" || status=$?
-    # The container ends with its process, and --rm forgets it.
+    # The container ends with its process.
     kill_session "$pid"
-    rm -rf -- "$c"
+    rm -f -- "$c/pid" "$c/starting"
     return "$status"
 }
 
@@ -119,18 +177,36 @@ remove() {
     log "rm $name removed"
 }
 
+# A volume is a directory under volumes/; one a container, running or not, mounts is in use.
+volume() {
+    local verb="${1:-}" name="${*: -1}" c
+    case "$verb" in
+    create)
+        mkdir -p "$state/volumes/$name"
+        log "volume-create $name"
+        printf '%s\n' "$name"
+        ;;
+    rm)
+        if [ ! -d "$state/volumes/$name" ]; then
+            log "volume-rm $name missing"
+            return 0
+        fi
+        for c in "$state"/containers/*/mounts; do
+            [ -f "$c" ] || continue
+            if cut -f2 "$c" | grep -Fxq "$state/volumes/$name"; then
+                log "volume-rm $name in use"
+                echo "Error response from daemon: remove $name: volume is in use" >&2
+                return 1
+            fi
+        done
+        rm -rf -- "${state:?}/volumes/$name"
+        log "volume-rm $name removed"
+        ;;
+    *) echo "docker: the stand-in's volume has no ${verb:-command}" >&2; return 125 ;;
+    esac
+}
+
 case "${1:-}" in
-build)
-    shift
-    log "build $*"
-    tag=''
-    while [ "$#" -gt 0 ]; do
-        case "$1" in -t) tag="$2"; shift 2 ;; --build-arg) shift 2 ;; *) shift ;; esac
-    done
-    [ -n "$tag" ] || exit 125
-    : >"$(image_file "$tag")"
-    echo sha256:5eed
-    ;;
 image)
     tag="${*: -1}"
     case "${2:-}" in
@@ -138,24 +214,12 @@ image)
         log "image-inspect $tag"
         echo registry.example/ingest@sha256:0123abcd
         ;;
-    rm)
-        if [ "${STUB_DOCKER_IMAGE_RM_FAIL:-0}" = 1 ]; then
-            log "image-rm $tag refused"
-            exit 1
-        fi
-        rm -f -- "$(image_file "$tag")"
-        log "image-rm $tag removed"
-        ;;
     *) exit 125 ;;
     esac
     ;;
+volume) shift; volume "$@" ;;
 create) shift; create "$@" ;;
 start) shift; start "$@" ;;
-run)
-    shift
-    name="$(create "$@")"
-    start -a "$name"
-    ;;
 rm)
     [ "${2:-}" = -f ] && [ "$#" -eq 3 ] || exit 125
     remove "$3"
