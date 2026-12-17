@@ -602,16 +602,29 @@ fn mount_list(found: &Value) -> Vec<(String, String, String, bool)> {
         .unwrap_or_default()
 }
 
-/// The real docker on PATH, when its daemon answers.
-fn real_docker() -> Option<PathBuf> {
-    let docker = real_command("docker").ok()?;
-    Command::new(&docker)
-        .arg("info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-        .then_some(docker)
+/// The real docker on PATH, when its daemon answers. Where none answers, a real-docker test skips,
+/// saying so, except in CI (`CI` set, as GitHub sets it), where it fails: a test that skipped
+/// there would pass without having looked.
+fn real_docker() -> Result<Option<PathBuf>> {
+    let docker = real_command("docker").ok();
+    let answers = docker.as_ref().is_some_and(|docker| {
+        Command::new(docker)
+            .arg("info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    if answers {
+        return Ok(docker);
+    }
+    anyhow::ensure!(
+        std::env::var_os("CI").is_none(),
+        "no docker daemon answers here, and CI is set: the real-docker tests run in CI, so they \
+         fail rather than skip"
+    );
+    eprintln!("skipped: no docker daemon answers here");
+    Ok(None)
 }
 
 /// One run of [`TINY_IMAGE`] beside itself through the real `docker`, with a credential path in
@@ -690,8 +703,7 @@ fn paths_under(dir: &Path) -> Result<Vec<PathBuf>> {
 #[test]
 fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
-    let Some(docker) = real_docker() else {
-        eprintln!("skipped: no docker daemon answers here");
+    let Some(docker) = real_docker()? else {
         return Ok(());
     };
     let rig = Rig::with_real_docker("eval-docker-owner", &docker)?;
@@ -723,6 +735,10 @@ fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
         others.is_empty(),
         "not the user's ({user}): {others:#?}\n{printed}"
     );
+    eprintln!(
+        "real docker give-back: {planted} files written as root, {} paths under out, every one uid {user}",
+        paths.len()
+    );
     Ok(())
 }
 
@@ -735,8 +751,7 @@ fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
 /// and passes; CI's test job runs it on GitHub's ubuntu runner, which has docker.
 #[test]
 fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> {
-    let Some(docker) = real_docker() else {
-        eprintln!("skipped: no docker daemon answers here");
+    let Some(docker) = real_docker()? else {
         return Ok(());
     };
     let rig = Rig::with_real_docker("eval-docker-inspect", &docker)?;
@@ -800,7 +815,45 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
         &image_env,
     )
     .with_context(|| format!("the runner container {runner}"))?;
+    for (role, info) in [("server", &server_info), ("runner", &runner_info)] {
+        eprintln!("real docker inspect {role}: {}", inspect_summary(info));
+    }
     Ok(())
+}
+
+/// What a `docker inspect` entry says of a container's user, privileges, namespaces, mounts and
+/// variables, on one line.
+fn inspect_summary(info: &Value) -> String {
+    let at = |pointer: &str| info.pointer(pointer).cloned().unwrap_or(Value::Null);
+    let targets: Vec<String> = mount_list(&at("/HostConfig/Mounts"))
+        .into_iter()
+        .map(|(kind, _, target, read_only)| {
+            format!("{kind}:{target}{}", if read_only { ":ro" } else { "" })
+        })
+        .collect();
+    let names: Vec<String> = at("/Config/Env")
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.split('=').next().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "User": at("/Config/User"),
+        "Privileged": at("/HostConfig/Privileged"),
+        "CapAdd": at("/HostConfig/CapAdd"),
+        "CapDrop": at("/HostConfig/CapDrop"),
+        "Devices": at("/HostConfig/Devices"),
+        "PidMode": at("/HostConfig/PidMode"),
+        "IpcMode": at("/HostConfig/IpcMode"),
+        "NetworkMode": at("/HostConfig/NetworkMode"),
+        "Binds": at("/HostConfig/Binds"),
+        "Mounts": targets,
+        "Env": names,
+    })
+    .to_string()
 }
 
 /// No container or volume outlives its run, however the run ends: each container is removed by
