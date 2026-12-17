@@ -1298,6 +1298,46 @@ fn the_runner_refuses_a_window_cap_that_is_not_a_positive_number() -> Result<()>
     result
 }
 
+/// The job's timeout is optional and a positive whole number of seconds: anything else is refused
+/// before anything is prepared for a session, as a bad window cap is. Its control: the same rig
+/// with a valid timeout gets past the check.
+#[test]
+fn the_runner_refuses_a_job_timeout_that_is_not_a_positive_number() -> Result<()> {
+    let rig = CycleRig::new("job-timeout-bad")?;
+    rig.pretend_root()?;
+    rig.nothing_pending()?;
+    let mut result = Ok(());
+    for value in ["0", "00", "060", "-1", "3.5", "an hour"] {
+        let output = rig
+            .command()?
+            .env("CTX_JOB_TIMEOUT_SECONDS", value)
+            .output()
+            .context("running run-cycle.sh with a bad job timeout")?;
+        result = assert_refused(&rig, &output, "CTX_JOB_TIMEOUT_SECONDS")
+            .with_context(|| format!("CTX_JOB_TIMEOUT_SECONDS={value:?}"));
+        if result.is_err() {
+            break;
+        }
+    }
+    if result.is_ok() {
+        let output = rig
+            .command()?
+            .env("CTX_JOB_TIMEOUT_SECONDS", "3600")
+            .output()
+            .context("running run-cycle.sh with a job timeout")?;
+        result = if String::from_utf8_lossy(&output.stderr).contains("CTX_JOB_TIMEOUT_SECONDS") {
+            Err(anyhow::anyhow!(
+                "control: a valid job timeout was refused: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    rig.remove()?;
+    result
+}
+
 /// The runner's library is code the runner runs as root, so `run-cycle.sh` refuses to start
 /// unless the directory `lib` beside the path it was started by holds every file
 /// `RUNNER_LIBRARY` names, each a file of its own, closed to the session's user as
@@ -1703,6 +1743,37 @@ fn the_session_loads_omps_native_module_from_the_directory_the_cycle_checks() ->
         !recorded.is_empty() && recorded.lines().all(|line| line == want),
         "the session's omp was not given the checked PI_NATIVES_DIR and no handoff: \
          {recorded:?}, want {want:?}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// `CTX_SESSION_CLOCK_FILE` sets the read tool's clock, for tests only (`runner/ctx-record.ts`):
+/// a job whose environment names it must not move a session's clock, so the runner unsets it and
+/// the session's omp never sees it. Its control: the same run gives the session the variables the
+/// runner does set, such as its end time.
+#[test]
+fn a_test_clock_in_the_jobs_environment_does_not_reach_the_session() -> Result<()> {
+    let rig = CycleRig::new("clock-file-unset")?;
+    rig.pretend_root()?;
+    let seen = rig.root.join("clock-file-seen");
+    let output = rig.run_through_the_session_with(
+        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}'\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"${{CTX_SESSION_CLOCK_FILE-unset}}\" \"${{CTX_SESSION_ENDS_AT-unset}}\" >> '{}'\n",
+            seen.display()
+        ),
+        &[("CTX_SESSION_CLOCK_FILE", "/elsewhere/clock")],
+    )?;
+    let recorded = std::fs::read_to_string(&seen).unwrap_or_default();
+    rig.remove()?;
+    ensure!(
+        !recorded.is_empty()
+            && recorded.lines().all(|line| {
+                line.strip_prefix("unset ")
+                    .is_some_and(|ends_at| ends_at.parse::<u64>().is_ok())
+            }),
+        "the session's omp saw the job's test clock, or no end time: {recorded:?}; stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())

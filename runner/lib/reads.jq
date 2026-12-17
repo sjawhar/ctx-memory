@@ -16,7 +16,10 @@ include "contract";
 def read_session($execution):
   session_name($execution) and contains(".r");
 
-def pointer: type == "string" and test("^[a-z][a-z0-9+.-]*:[^[:space:]]{1,2000}$");
+# A pointer as ctx takes one: a scheme, a colon and no space, at most 2,048 bytes in all, ctx's own
+# limit (MAX_POINTER_BYTES in src/source/mod.rs). The resolve tool counts 2,048 characters, which
+# every pointer ctx takes fits, since a character is at least one byte.
+def pointer: type == "string" and utf8bytelength <= 2048 and test("^[a-z][a-z0-9+.-]*:[^[:space:]]+$");
 def unquote:
   if (startswith("\"") and endswith("\"")) or (startswith("'") and endswith("'"))
   then .[1:-1] else . end;
@@ -26,17 +29,30 @@ def words: [scan("'[^']*'|\"[^\"]*\"|[^[:space:]]+") | unquote];
 def known_flag:
   IN("--", "--json", "--memory", "--content-net", "--replay", "--thread", "--newest", "--record",
      "--limit", "--verbatim", "--linked", "--overdue", "--owner", "--threads", "--waiting-on",
-     "--max-subjects", "--seconds", "--pointers", "--path", "--query", "--entity");
+     "--max-subjects", "--seconds", "--pointers", "--path", "--query", "--entity", "--part",
+     "--sha256");
+# 64 hex digits, all digits or all letters too, are a sha256: kept only right after `--sha256` on
+# a call that returned a part of the answer it names, and withheld anywhere else, where they may
+# be a secret a message held.
+def sha256_shaped: test("^[0-9a-f]{64}$");
 def safe_arg:
-  if known_flag or test("^[0-9]+$") or pointer or record_path
-  then . else "(withheld)" end;
-def safe_args:
+  if sha256_shaped then "(withheld)"
+  elif known_flag or test("^[0-9]+$") or pointer or record_path then .
+  else "(withheld)" end;
+# A person's name is kept only after `--owner` or `--waiting-on`, and a sha256 only after
+# `--sha256` when it is `$part_sha256`, the sha256 of the part the call returned (null for none):
+# anywhere else they may be a message's words, and a refused part call's value is the session's own.
+def safe_args($part_sha256):
   . as $words
   | [range(0; length) as $i
      | $words[$i] as $word
-     | if $i > 0 and ($words[$i-1] | IN("--owner", "--waiting-on"))
+     | if $i > 0 and $words[$i-1] == "--sha256" and $part_sha256 != null and $word == $part_sha256
+       then $word
+       elif $word | sha256_shaped then "(withheld)"
+       elif $i > 0 and ($words[$i-1] | IN("--owner", "--waiting-on"))
           and ($word | test("^[A-Za-z][A-Za-z .'-]{0,63}$"))
-       then $word else ($word | safe_arg) end];
+       then $word
+       else ($word | safe_arg) end];
 def query_word($i):
   (.[:$i] | index("--")) != null
   or ($i > 0 and .[$i - 1] == "--query")
@@ -191,12 +207,34 @@ def failed_pointers:
   [.[] | objects | select(.error != null)
    | {pointer: ((.pointer // .input) | if pointer then . else "(withheld)" end),
       error: (.error | if IN("not found", "invalid or unregistered pointer") then . else "(withheld)" end)}];
-# A resolve's pointers come from the JSON results of an answer omp did not cut. ctx writes its JSON
-# answer on one line, and omp may add a notice after it, so the answer's first line is parsed. ctx
-# exits 1 when a pointer names no message and still answers every pointer, and the session sees
-# that whole answer, so such a resolve is `partial`: the records of its results with no error are
-# read, and each failed pointer is listed under its error. An answer to a call that asked for JSON
-# (a read tool, or `--json`) that is no JSON is `unparsed` and reads nothing. A text answer of a
+# The JSON object on the first line of `.`, an answer: ctx writes its JSON answer on one line, and
+# omp may add a notice after it, so the first line is parsed. Null when that line is no JSON object.
+def answer_object: [split("\n")[0] | try fromjson catch null | objects] | first;
+# The results of `.`, an answer's object (answer_object) or null. Null when it has no results.
+def results_of: [objects | .data | objects | .results | arrays] | first;
+# The results of `.`, a resolve's JSON answer. Null when `.` is no JSON answer with results.
+def resolve_results: answer_object | results_of;
+# ctx_resolve returns an answer over the read limit to one pointer in parts (runner/ctx-record.ts):
+# each part's answer is the JSON {pointer, sha256, part, parts, minutes_left, stop_at_minutes, text},
+# and the texts of parts 1 to `parts`, joined in that order, are ctx's answer. `.` is an answer's
+# object (answer_object) or null; null when it is no such part.
+def part_of:
+  [objects
+   | select(keys == ["minutes_left", "part", "parts", "pointer", "sha256", "stop_at_minutes", "text"]
+       and (.sha256 | type == "string" and sha256_shaped)
+       and (.part | type == "number" and . == floor and . >= 1)
+       and (.parts | type == "number" and . == floor and . >= 1)
+       and (.minutes_left | type | IN("number", "null"))
+       and (.stop_at_minutes | type | IN("number", "null"))
+       and .part <= .parts and (.text | type) == "string")]
+  | first;
+# A resolve's pointers come from the JSON results of an answer omp did not cut, its first line.
+# ctx exits 1 when a pointer names no message and still answers every pointer, and the session
+# sees that whole answer, so such a resolve is `partial`: the records of its results with no error
+# are read, and each failed pointer is listed under its error. An answer to a call that asked for
+# JSON (a read tool, or `--json`) that is no JSON is `unparsed` and reads nothing. A part of a
+# ctx_resolve answer (`part_of`) is `part` and reads nothing itself; `reads` keeps its text, and
+# the call that completes the answer reads it (`joined_row`). A text answer of a
 # resolve of pointers that exited 0 reads each pointer argument its text holds, since ctx prints
 # each pointer it answers; one that leaves any of them unnamed is no answer to what was asked: it
 # is `unnamed`, so its session is UNKNOWN, and it still credits the pointers it names. A text
@@ -217,10 +255,13 @@ def command_row($call; $end; $session; $hashes):
   # ctx's text answer prints each message's pointer (src/record.rs), so a text answer reads only
   # the pointer arguments it holds, and names a thread only when it holds the pointer it asked.
   | [$arguments[] | . as $argument | select($answer | contains($argument))] as $named
-  | (if $resolve and $asked_json
-     then [$answer | split("\n")[0] | try fromjson catch null | objects | .data | objects | .results | arrays] | first
-     else null end) as $results
+  | (if $resolve and $asked_json then $answer | answer_object else null end) as $object
+  | (if $resolve and ($facts.tool // false) and ($is_thread | not)
+       and ($outcome == "ok" or ($outcome | startswith("exit-")))
+     then $object | part_of else null end) as $part
+  | ($object | results_of) as $results
   | (if ($resolve | not) then $outcome
+     elif $part != null then "part"
      elif ($outcome | startswith("exit-")) and $results != null then "partial"
      elif $outcome == "ok" and $asked_json and $results == null then "unparsed"
      elif $outcome == "ok" and $is_thread and ($asked_json | not) then
@@ -234,7 +275,7 @@ def command_row($call; $end; $session; $hashes):
      else $outcome end) as $result
   | ($result | IN("ok", "partial")) as $read
   | {session: $session, call: $call.id, command: $facts.command,
-     args: (if $facts.command == "search" then $facts.words | search_args($hashes) else $facts.words | safe_args end),
+     args: (if $facts.command == "search" then $facts.words | search_args($hashes) else $facts.words | safe_args($part.sha256) end),
      result: $result,
      pointers: (if ($resolve | not) or (($read or $result == "unnamed") | not) then []
        elif $results != null then ($results | returned_pointers)
@@ -245,7 +286,18 @@ def command_row($call; $end; $session; $hashes):
        then $named[0] // null else null end),
      paths: (if ($facts.command == "search" or $facts.command == "open") and ($result | IN("ok", "cut"))
        then [$answer | scan("[A-Za-z0-9_][A-Za-z0-9_./-]{0,250}[.]md") | select(record_path)] | unique
-       else [] end)};
+       else [] end)}
+  + (if $part != null then {joining: (($part | {sha256, part, parts, text}) + {outcome: $outcome})} else {} end);
+# The row of the call that completed an answer read in parts: it reads `$answer`, the texts of its
+# parts joined, as the row of a whole JSON answer that ended `$outcome` reads that answer.
+def joined_row($answer; $outcome):
+  ($answer | resolve_results) as $results
+  | (if ($outcome | startswith("exit-")) then (if $results != null then "partial" else $outcome end)
+     elif $results == null then "unparsed" else "ok" end) as $result
+  | ($result | IN("ok", "partial")) as $read
+  | .result = $result
+  | .pointers = (if $read then $results | returned_pointers else [] end)
+  | .failed = (if $read then $results | failed_pointers else [] end);
 # A read of an input file (`input_read`): a whole read of the session's own cited answer reads
 # the records of its results with no error, as a whole resolve answer does, and a whole read of
 # its own record answer shows the record the runner's index maps it to. How the answer ended comes
@@ -264,7 +316,7 @@ def input_row($call; $end; $session; $input_files):
   | ([($index | if $cited then .cited else .records end | objects | to_entries[])
       | select(.value == $facts.input) | .key] | first) as $key
   | (if $cited and $outcome == "ok"
-     then [$end | answer | split("\n")[0] | try fromjson catch null | objects | .data | objects | .results | arrays] | first
+     then $end | answer | resolve_results
      else null end) as $results
   | (if $outcome != "ok" then $outcome
      elif $facts.searched == true then "searched"
@@ -284,11 +336,24 @@ def input_row($call; $end; $session; $input_files):
 def row($call; $end; $session; $hashes; $input_files):
   if $call.facts.input != null then input_row($call; $end; $session; $input_files)
   else command_row($call; $end; $session; $hashes) end;
+# Keeps the text of `$row`'s part of an answer read in parts by the answer's sha256 and count of
+# parts, so parts of two answers never join, and sets `.lines` to the row to print: once every part
+# of the answer is read, in any order, the row of the call that read the last of them reads the
+# answer they join into.
+def collect_part($row):
+  ($row | del(.joining)) as $line
+  | $row.joining as $part
+  | "\($part.sha256)/\($part.parts)" as $key
+  | .parts[$key] = ((.parts[$key] // [range(0; $part.parts) | null]) | .[$part.part - 1] = $part.text)
+  | .parts[$key] as $texts
+  | if all($texts[]; type == "string") then
+      .lines = [$line | joined_row($texts | join(""); $part.outcome)] | del(.parts[$key])
+    else .lines = [$line] end;
 # One row per call, paired by toolCallId when its end arrives; a call with no end is unfinished.
 # $input_files names the session's input files: {dir, index}, the directory the runner wrote them
 # to and its index.json, or null for none. (A parameter named `$inputs` would hide jq's `inputs`.)
 def reads($session; $hashes; $input_files):
-  foreach ((inputs | fromjson? | objects), null) as $event ({calls: {}, lines: []};
+  foreach ((inputs | fromjson? | objects), null) as $event ({calls: {}, lines: [], parts: {}};
     .lines = []
     | if $event == null then
         .lines = [.calls[] | row(.; null; $session; $hashes; $input_files)] | .calls = {}
@@ -299,7 +364,10 @@ def reads($session; $hashes; $input_files):
       elif $event.type == "tool_execution_end" then
         ($event.toolCallId | tostring) as $id
         | if .calls[$id] == null then . else
-            .lines = [row(.calls[$id]; $event; $session; $hashes; $input_files)] | del(.calls[$id]) end
+            row(.calls[$id]; $event; $session; $hashes; $input_files) as $row
+            | del(.calls[$id])
+            | if $row.joining == null then .lines = [$row] else collect_part($row) end
+          end
       else . end;
     .lines[]);
 def reads($session; $hashes): reads($session; $hashes; null);

@@ -41,6 +41,11 @@ pub(crate) struct Verdict {
     pub(crate) moves: Vec<String>,
     /// The disposition ledger once the runner is done: each window's file by window id.
     pub(crate) ledger: BTreeMap<String, String>,
+    /// The stop threshold each session the runner started was given, in order (`run_session`'s
+    /// fourth argument).
+    pub(crate) stops: Vec<String>,
+    /// The time limit, in minutes, each session the runner started was given, in order.
+    pub(crate) limits: Vec<String>,
 }
 
 impl Verdict {
@@ -112,6 +117,10 @@ pub(crate) struct Around<'a> {
     /// The first session is stopped by the termination trap: its transcript directory is marked
     /// terminated and the run records the signal, as `terminate_sessions` leaves them.
     pub(crate) terminated: bool,
+    /// The job's clock, in seconds: `(started, timeout, now)`. The job started at `started` with
+    /// `CTX_JOB_TIMEOUT_SECONDS` set to `timeout`, and `date +%s` answers `now`. None: no job
+    /// timeout is set.
+    pub(crate) job_clock: Option<(u64, u64, u64)>,
 }
 
 /// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
@@ -127,13 +136,24 @@ pub(crate) fn verdict(attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<V
         .position(|line| line.starts_with(MODE_SELECTION))
         .context("run-cycle.sh has no mode selection")?;
     let after_launch = lines.get(selection..).unwrap_or_default().join("\n");
-    let minutes = lines
-        .iter()
-        .find_map(|line| line.strip_prefix("SESSION_MINUTES="))
-        .context("run-cycle.sh sets no SESSION_MINUTES")?;
+    let setting = |name: &str| {
+        lines
+            .iter()
+            .find_map(|line| line.strip_prefix(&format!("{name}=")))
+            .with_context(|| format!("run-cycle.sh sets no {name}"))
+    };
+    let minutes = setting("SESSION_MINUTES")?;
+    let stop = setting("SESSION_STOP_MINUTES")?;
+    let reserve = setting("JOB_RESERVE_SECONDS")?;
 
     let dir = scratch("verdict")?;
-    let outcome = run_after_launch(&dir, minutes, &after_launch, attempts, around);
+    let outcome = run_after_launch(
+        &dir,
+        (minutes, stop, reserve),
+        &after_launch,
+        attempts,
+        around,
+    );
     remove_scratch(&dir)?;
     outcome
 }
@@ -254,9 +274,10 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
 
 /// The stand-in for `run_session`: it leaves the session's events in the capture beside its
 /// transcript directory, its status beside it (or what `status-written-<n>` holds) and its time
-/// limit there as `start_session` keeps it, installs the termination trap `start_session`
-/// installs, marks the session terminated as `terminate_sessions` does when `terminated-<n>` is
-/// there, and sends the runner that signal as the first session ends when `term-session` is there.
+/// limit there as `start_session` keeps it, notes the stop threshold it was given in `stops`,
+/// installs the termination trap `start_session` installs, marks the session terminated as
+/// `terminate_sessions` does when `terminated-<n>` is there, and sends the runner that signal as
+/// the first session ends when `term-session` is there.
 const SESSION_STAND_IN: &str = r#"run_session() {
 	trap terminate_sessions TERM INT HUP
 	attempt=$(($(cat "$VERDICT_DIR/sessions" 2>/dev/null || echo 0) + 1))
@@ -268,6 +289,8 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	cp "$VERDICT_DIR/events-$attempt" "$1.events.json"
 	cp "$VERDICT_DIR/status-$attempt" "$1.status"
 	printf '%s\n' "$2" >"$1.minutes"
+	printf '%s\n' "${4-}" >>"$VERDICT_DIR/stops"
+	printf '%s\n' "$2" >>"$VERDICT_DIR/limits"
 	if [ -f "$VERDICT_DIR/status-written-$attempt" ]; then
 		cp "$VERDICT_DIR/status-written-$attempt" "$1.status"
 	fi
@@ -279,9 +302,12 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	return "$(cat "$VERDICT_DIR/status-$attempt")"
 }"#;
 
+/// Runs `after_launch`, run-cycle.sh's post-session code, with its `SESSION_MINUTES`,
+/// `SESSION_STOP_MINUTES` and `JOB_RESERVE_SECONDS` (`minutes`, `stop`, `reserve`), after staging
+/// what `attempts` and `around` set up.
 fn run_after_launch(
     dir: &Path,
-    minutes: &str,
+    (minutes, stop, reserve): (&str, &str, &str),
     after_launch: &str,
     attempts: &[Attempt<'_>],
     around: &Around<'_>,
@@ -316,6 +342,8 @@ fn run_after_launch(
 cycle_checked_through={MARKER_BEFORE}
 passed_unreadable=
 SESSION_MINUTES={minutes}
+SESSION_STOP_MINUTES={stop}
+JOB_RESERVE_SECONDS={reserve}
 AGENT_USER=ctx-agent
 pass=
 windows=1
@@ -328,6 +356,7 @@ CTX_SESSION="$run_name"
 session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
 nonce=0123456789abcdef0123456789abcdef
+{job}
 prompt='The prompt the script sets before its mode selection.'
 context_prompt=
 CONTEXT_BYTES=49152
@@ -353,6 +382,12 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         refuse_unreadable_windows = script_function("refuse_unreadable_windows")?,
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),
+        job = match around.job_clock {
+            Some((started, timeout, now)) => format!(
+                "job_started_at={started}\nCTX_JOB_TIMEOUT_SECONDS={timeout}\ndate() {{ if [ \"$*\" = +%s ]; then echo {now}; else command date \"$@\"; fi; }}"
+            ),
+            None => "job_started_at=$(date +%s)".to_owned(),
+        },
         session_stand_in = SESSION_STAND_IN,
         runner_lib = runner_lib().display(),
     );
@@ -360,6 +395,7 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         .arg("-c")
         .arg(format!("{prelude}\n{after_launch}\n"))
         .env("VERDICT_DIR", dir)
+        .env_remove("CTX_JOB_TIMEOUT_SECONDS")
         .output()
         .context("running run-cycle.sh's post-session code")?;
     let sessions = std::fs::read_to_string(dir.join("sessions"))
@@ -377,13 +413,20 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
             dir.join("data/agent-sessions/ctx-agent-test-1-retry/events.jsonl"),
         )
         .unwrap_or_default(),
-        moves: std::fs::read_to_string(dir.join("moves"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect(),
+        moves: lines_in(&dir.join("moves")),
         ledger,
+        limits: lines_in(&dir.join("limits")),
+        stops: lines_in(&dir.join("stops")),
     })
+}
+
+/// The lines of the file at `path`, none when there is no file.
+fn lines_in(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Each ledger file in `dir` by its window id, what it holds once the runner is done.
@@ -928,6 +971,95 @@ fn a_cycle_with_no_final_answer_fails() -> Result<()> {
         &verdict,
         "the model's last message is U+200B, which String.trim() keeps",
     )
+}
+
+/// A windows-mode session, and the fresh session a refused cycle gets, are each given the
+/// windows-mode stop threshold, 25 minutes (`SESSION_STOP_MINUTES` in `run-cycle.sh`), under which
+/// `ctx_resolve`'s parts tell the session to stop reading. Its control: a session given another, or
+/// none, fails the check.
+#[test]
+fn each_windows_session_is_given_its_stop_threshold() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 2 windows.");
+    let verdict = runner_verdict(&[
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ])?;
+    ensure!(
+        verdict.stops == ["25", "25"],
+        "the cycle's sessions were not each given 25 minutes as their stop threshold: {:?}",
+        verdict.stops
+    );
+    Ok(())
+}
+
+/// The fresh session a refused cycle gets runs inside the same job, so with the job's timeout set
+/// (`CTX_JOB_TIMEOUT_SECONDS`), it is given the whole minutes left of the job, less 180 seconds
+/// (`JOB_RESERVE_SECONDS`) for the job's start and the runner's work after the session, when they
+/// are fewer than a session's 50: its `minutes_left` and stop threshold then tell it the truth. A
+/// job that started at second 1000 with a 3,600-second timeout has 20 whole minutes and the reserve
+/// left at second 3220; one second later, the reserve takes a minute, and it has 19; at second
+/// 4570 it has none, starts no fresh session and says so. Its control: with no job timeout set,
+/// the fresh session gets the 50 minutes it always had.
+#[test]
+fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 2 windows.");
+    let attempts = [
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ];
+    for (now, left) in [(3220, "20"), (3221, "19")] {
+        let short = verdict(
+            &attempts,
+            &Around {
+                job_clock: Some((1000, 3600, now)),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            short.limits == ["50", left],
+            "at second {now} the fresh session was not given the {left} minutes left of the job \
+             less its reserve: {:?} {}",
+            short.limits,
+            short.stderr
+        );
+    }
+    let none_left = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 4570)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        none_left.limits == ["50"]
+            && none_left.stderr.contains(
+                "run-cycle: no whole minute is left in the job's timeout; starting no fresh session"
+            ),
+        "a job with no minute left started a fresh session, or said nothing: {:?} {}",
+        none_left.limits,
+        none_left.stderr
+    );
+    let unbounded = runner_verdict(&attempts)?;
+    ensure!(
+        unbounded.limits == ["50", "50"],
+        "control: with no job timeout, the fresh session was not given 50 minutes: {:?}",
+        unbounded.limits
+    );
+    Ok(())
 }
 
 /// A refused cycle still gets its one fresh session, and only a refused one: the retry that

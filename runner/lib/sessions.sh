@@ -115,9 +115,11 @@ error_class_def() {
 #     refused it, stale for a write the record guard refused because a record changed since it
 #     was read, too-long with its "bytes" for an answer a read tool refused as longer than it
 #     returns, exit-<code>, timeout, denied, error, or unfinished for a call still open when the
-#     stream ends), "truncated": true when omp cut its result and said so in one of its own notice
-#     lines, and how long it took. A stale write changed nothing and the session writes it again,
-#     so it is no failure: its line is INFO, as an ok call's is.
+#     stream ends), for a part of a ctx_resolve answer returned in parts which part it is, how
+#     many the answer has and the answer's sha256 ("part", "parts" and "sha256"), "truncated":
+#     true when omp cut its result and said so in one of its own notice lines, and how long it
+#     took. A stale write changed nothing and the session writes it again, so it is no failure:
+#     its line is INFO, as an ok call's is.
 #   - A model turn, when the model's message ends: "type":"message_end", as omp names the event, so
 #     a log query or alert that read omp's own events still matches, with the stop reason, the
 #     error's status and id, the error's class for a turn that ended in an error other than a
@@ -132,7 +134,8 @@ error_class_def() {
 # keeps), a ctx_resolve call's pointers only in a pointer's shape of at most 300 characters, a
 # read's path only under CTX_DATA_DIR or skill://, a refused write by the kinds of its
 # findings in the server's own vocabulary (a finding's detail can quote the record; an unknown kind
-# reads "other"), names, numbers and the boolean of a cut result. A line lists at most 50 paths, 50
+# reads "other"), the sha256 of an answer read in parts as 64 hex digits, names, numbers and the
+# boolean of a cut result. A line lists at most 50 paths, 50
 # pointers and 50 kinds, counting the rest, so it stays under about 17 KB, far under the about
 # 100 KB at which Cloud Logging stops reading a line as JSON. An event the program cannot read is
 # passed over.
@@ -248,6 +251,12 @@ summarize_events() {
 					+ (($text | capture("the server answered (?<status>[0-9]{3})") | {status: (.status | tonumber)}) // {})
 				end
 			end;
+		# ctx_resolve returns an answer over the read limit to one pointer in parts
+		# (runner/ctx-record.ts), and its details say which part this call returned, how many the
+		# answer has and the sha256 of the whole answer: the line keeps the two numbers, and the
+		# sha256 when it is 64 hex digits, so two versions read in parts can be told apart.
+		def part_of_answer: (.result.details? | objects | select((.part | type) == "number" and (.parts | type) == "number")
+			| {part, parts} + (if (.sha256 | type) == "string" and (.sha256 | test("^[0-9a-f]{64}$")) then {sha256} else {} end)) // {};
 		def tool_line($call; $outcome; $time):
 			{type: "tool_call", severity: (if $outcome.result | IN("ok", "stale") then "INFO" else "WARNING" end),
 				session: $session, tool: ($call.tool | if name_shaped then . else "(other)" end)}
@@ -286,7 +295,7 @@ summarize_events() {
 				elif $event.type == "tool_execution_end" then
 					($event.toolCallId | tostring) as $id
 					| (.calls[$id] // {tool: $event.toolName, facts: {}, started: null}) as $call
-					| .lines = [tool_line($call; ($event | outcome) + (if $event | cut then {truncated: true} else {} end); $time)]
+					| .lines = [tool_line($call; ($event | outcome) + ($event | part_of_answer) + (if $event | cut then {truncated: true} else {} end); $time)]
 					| del(.calls[$id])
 				elif $event.type == "message_end" and $event.message.role? == "assistant" then
 					.lines = [turn_line($event.message)]
@@ -307,7 +316,8 @@ summarize_events() {
 # extension: its two record tools hand records to `ctx record put` on standard input, or a path
 # and the records that unlink it to `ctx record rm`, with no shell, and they are the cycle's only
 # writes; its seven read tools run one `ctx --json` read each, with no shell, and return the
-# answer whole or refuse it as too long.
+# answer whole or refuse it as too long, except that ctx_resolve returns such an answer to one
+# pointer in parts.
 # --no-lsp: without it, the first write or edit that checks a file reads a language-server
 # config (lsp.json, .omp/lsp.yml, …) from the session's directory and its home, files the session
 # can write, and starts the program it names, outside every approval rule (lsp/writethrough.ts:435,
@@ -318,7 +328,10 @@ summarize_events() {
 # --model: the deployment's CTX_MODEL, one model of the provider in CTX_MODELS_FILE, which omp
 # splits at the first slash and sends as the request's model as that file lists it.
 # Starts session $1, a transcript directory, with time limit $2 in minutes and prompt $3, in the
-# background. Its capture is $1.events.json, and its limit is kept in $1.minutes for
+# background; $4 is the minutes a session of its kind needs after its last read to write its
+# records and finish, under which ctx_resolve's parts tell it to stop reading (none when empty);
+# a session whose own limit is shortened gets half that limit when that is fewer.
+# Its capture is $1.events.json, and its limit is kept in $1.minutes for
 # judge_session; wait_sessions leaves its exit status in $1.status. Sessions keep separate
 # captures and statuses; the caller starts its whole group before waiting.
 # The session's own requests and commits carry its name, the directory's, in CTX_SESSION, which
@@ -332,6 +345,10 @@ start_session() {
 	start_dir="$1"
 	start_minutes="$2"
 	start_prompt="$3"
+	start_stop_minutes="${4-}"
+	if [ -n "$start_stop_minutes" ]; then
+		start_stop_minutes="$(jq -n --argjson stop "$start_stop_minutes" --argjson limit "$start_minutes" '[$stop, $limit / 2] | min')" || return 1
+	fi
 	# The name goes to ctx as CTX_SESSION, which ctx sends as the session's id only when it is at
 	# most 128 characters (src/session_id.rs). The runner's names fit (run-cycle.sh); one that does
 	# not starts nothing, rather than a session whose requests and commits name no session.
@@ -377,6 +394,14 @@ $start_dir"
 		session_child=
 		trap '[ -z "$session_child" ] || kill -TERM "$session_child" 2>/dev/null || :' TERM INT HUP
 		export CTX_SESSION="${start_dir##*/}"
+		# The second (since the epoch) at which --max-time stops the session, read before omp starts,
+		# so a little early, and the minutes before it under which the session stops reading parts:
+		# ctx_resolve says both in each part of a long answer, and the session stops reading parts in
+		# time to give its result line (runner/ctx-record.ts,
+		# skills/ctx-memory-ingest/references/long-reads.md).
+		CTX_SESSION_ENDS_AT=$(($(date +%s) + start_minutes * 60))
+		CTX_SESSION_STOP_AT_MINUTES="$start_stop_minutes"
+		export CTX_SESSION_ENDS_AT CTX_SESSION_STOP_AT_MINUTES
 		"$@" &
 		session_child=$!
 		child_status=0
@@ -455,10 +480,10 @@ EOF
 	running_sessions="$waiting_others"
 }
 
-# Runs session $1 with time limit $2 and prompt $3 (start_session) and waits for it; answers its
-# exit status.
+# Runs session $1 with time limit $2, prompt $3 and stop threshold $4 (start_session) and waits for
+# it; answers its exit status.
 run_session() {
-	start_session "$1" "$2" "$3" && wait_sessions || return "$?"
+	start_session "$1" "$2" "$3" "${4-}" && wait_sessions || return "$?"
 	return "$(cat "$1.status")"
 }
 

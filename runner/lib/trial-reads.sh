@@ -95,13 +95,15 @@ write_read_reports() {
 		mv "$scratch/c3-reads.tsv" "$out/c3-reads.tsv"
 		print_block c3-reads.tsv
 	fi
+	# A `part` row is a part of a long answer (reads.jq): it reads nothing, and the call that
+	# completes the answer reads it, so it leaves what its session read known.
 	jq -nc --slurpfile sessions "$scratch/read-sessions.jsonl" --slurpfile reads "$scratch/reads.jsonl" \
 		--slurpfile failures "$scratch/read-failures.jsonl" '
 	    $sessions[] | .resolve_required as $resolve_required | .has_events as $has_events
 	    | .run as $run | .session as $session
 	    | [$reads[] | select(.run == $run and .session == $session)] as $rows
 	    | [$rows[] | select(.command | startswith("resolve"))] as $resolves
-	    | [$resolves[] | .result | select(IN("ok", "partial") | not)] as $unread
+	    | [$resolves[] | .result | select(IN("ok", "partial", "part") | not)] as $unread
 	    | [$rows[] | select(.input != null and .result != "ok") | .result] as $inputs_unread
 	    | if ($has_events | not) then {run: $run, session: $session, why: "has no events"}
 	      elif any($failures[]; .run == $run and .session == $session) then {run: $run, session: $session, why: "has events the reads program could not read"}

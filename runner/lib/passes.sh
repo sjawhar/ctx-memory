@@ -6,7 +6,7 @@
 # context file, both root's beside the transcript directories. It starts and judges sessions with
 # sessions.sh, reads the marker with ledger.sh, holds a context file under its bound with
 # context.sh and states the shell rule with run-cycle.sh's shell_rule. The settings and state it
-# reads beyond its own (runner_lib, execution, run_name, pass, nonce, SESSION_MINUTES,
+# reads beyond its own (runner_lib, execution, run_name, pass, nonce, SESSION_MINUTES, SESSION_STOP_MINUTES,
 # CTX_INGEST_WORKERS, CTX_DATA_DIR, AGENT_USER) are the entrypoint's, set before it calls these
 # functions, which a check of this file alone cannot see; so it leaves SC2154 out. Its sessions
 # are named after the run: run_name.c<K> for chunk K, run_name.c<K>r for that chunk's fresh
@@ -318,7 +318,7 @@ run_pass() {
 			fi
 			[ -z "${run_terminated-}" ] || break
 			maintenance_prompt "$pass" "$nonce" "$job_records" "$chunk_context"
-			start_session "$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_job" "$SESSION_MINUTES" "$prompt" || return 1
+			start_session "$CTX_DATA_DIR/agent-sessions/$run_name.c$pass_job" "$SESSION_MINUTES" "$prompt" "$SESSION_STOP_MINUTES" || return 1
 			pass_started="$pass_started$pass_job
 "
 		done

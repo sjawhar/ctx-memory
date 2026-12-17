@@ -42,6 +42,20 @@ LAST_ROUND=99
 # shellcheck disable=SC2034
 MAX_ROUND_REVIEWS=999
 MESSAGES_PER_SESSION=150
+# The minutes a worker, a review, a cross-thread chunk and a cite gate need after their last read
+# to write and finish: ctx_resolve tells the session to stop reading a long message's parts when
+# fewer are left (start_session, which uses half the session's own limit when that is fewer).
+# From the saved job log of a thread-mode trial on this runner (all sessions that ended normally,
+# last read to session end): workers 160 sessions, 95th percentile 7.31 and at most 12.14 minutes;
+# reviews 279, 95th percentile 8.59, so half their 15-minute session; cross chunks 23, 95th
+# percentile 5.61 and at most 7.19; cite gates 8, at most 4.54.
+WORKER_STOP_MINUTES=10
+# shellcheck disable=SC2034
+REVIEW_STOP_MINUTES=7.5
+# shellcheck disable=SC2034
+CROSS_STOP_MINUTES=7.5
+# shellcheck disable=SC2034
+GATE_STOP_MINUTES=6
 
 assign_threads() {
 	printf '%s\n' "$1" "$5" | jq -cs --argjson workers "$2" --argjson per "$3" --argjson cap "$4" '
@@ -344,7 +358,7 @@ run_thread_round() {
 		fi
 		[ "$session_worker_minutes" -gt 0 ] || break
 		[ -z "${run_terminated-}" ] || return 1
-		start_session "$worker_dir" "$session_worker_minutes" "$prompt" || return 1
+		start_session "$worker_dir" "$session_worker_minutes" "$prompt" "$WORKER_STOP_MINUTES" || return 1
 		round_session_dirs="$round_session_dirs$worker_dir
 "
 		worker_index=$((worker_index+1))

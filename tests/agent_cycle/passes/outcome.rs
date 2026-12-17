@@ -19,6 +19,24 @@ use crate::pass_fixtures::{
 };
 use crate::policy::pass_complete_line;
 
+/// Each chunk session of a maintenance pass is given the windows-mode stop threshold,
+/// `SESSION_STOP_MINUTES`, 25 minutes, under which `ctx_resolve`'s parts are refused. Its control:
+/// a chunk given another, or none, fails the check.
+#[test]
+fn each_pass_chunk_is_given_its_stop_threshold() -> Result<()> {
+    let rig = PassRig::new("pass-stop-threshold", "waiting-on", &separate_records(2))?;
+    let verdict = rig.run("waiting-on", Some(1))?;
+    ensure_succeeded(&verdict, "every chunk ended with its report")?;
+    let stops = rig.text("stops");
+    let mut given: Vec<&str> = stops.lines().collect();
+    given.sort_unstable();
+    ensure!(
+        given == [format!("{EXECUTION}.c1 25"), format!("{EXECUTION}.c2 25")],
+        "the pass's chunks were not each given 25 minutes as their stop threshold: {given:?}"
+    );
+    Ok(())
+}
+
 /// A pass runs every chunk, as many at once as `CTX_INGEST_WORKERS` allows, logs how many open
 /// records it has in how many chunks and how each chunk ended, leaves each chunk's records file
 /// and result, and exits 0 only when every chunk completed: a chunk that ends without its

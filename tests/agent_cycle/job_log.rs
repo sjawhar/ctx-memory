@@ -1199,6 +1199,101 @@ fn run_session_with_stand_ins(root: &Path) -> Result<Streamed> {
     })
 }
 
+/// The second a stand-in `date +%s` answers in [`a_session_is_told_when_its_time_limit_ends`].
+const STARTED: u64 = 1_797_480_000;
+
+/// The runner tells each session when its time limit ends and how many minutes it needs after its
+/// last read: `start_session` exports `CTX_SESSION_ENDS_AT`, the second (since the epoch) at which
+/// `--max-time` stops the session, its start, as `date +%s` reads it, plus its limit, and
+/// `CTX_SESSION_STOP_AT_MINUTES`, its fourth argument, or half the session's limit when that is
+/// fewer, so the read tool can say both in each part. A stand-in `date` answers [`STARTED`] to
+/// `+%s`, so the end time is exact: a 50-minute session given 25 is told [`STARTED`] plus 50
+/// minutes and 25; a review cut to 12 minutes and given 7.5 is told [`STARTED`] plus 12 minutes and
+/// 6, half its limit. Its control: no value, or any other, fails the check.
+#[test]
+fn a_session_is_told_when_its_time_limit_ends() -> Result<()> {
+    for (minutes, stop, told) in [(50, "25", "25"), (12, "7.5", "6")] {
+        let expected = format!("{} {told}", STARTED + minutes * 60);
+        let said = told_for(minutes, stop)?;
+        ensure!(
+            said.trim() == expected,
+            "a {minutes}-minute session given {stop} was not told its end and {told} \
+             ({expected}): {said:?}"
+        );
+    }
+    Ok(())
+}
+
+/// What a session started with `run_session` with time limit `minutes` and stop threshold `stop`
+/// finds in its environment, as a stand-in omp writes it: `CTX_SESSION_ENDS_AT` and
+/// `CTX_SESSION_STOP_AT_MINUTES`, separated by a space. `date +%s` answers [`STARTED`].
+fn told_for(minutes: u64, stop: &str) -> Result<String> {
+    let root = scratch("job-log-ends-at")?;
+    let told = (|| -> Result<String> {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::create_dir_all(root.join("data/agent-sessions"))?;
+        write_executable(
+            &bin.join("setpriv"),
+            "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+        )?;
+        // The stand-in directory is first on PATH; any other `date` call goes to the next one.
+        write_executable(
+            &bin.join("date"),
+            &format!(
+                "#!/bin/sh\nif [ \"$*\" = +%s ]; then echo {STARTED}; exit 0; fi\nPATH=\"${{PATH#*:}}\" exec date \"$@\"\n"
+            ),
+        )?;
+        write_executable(
+            &bin.join("omp"),
+            &format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"${{CTX_SESSION_ENDS_AT-none}}\" \"${{CTX_SESSION_STOP_AT_MINUTES-none}}\" > '{told}'\nprintf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[]}}}}'\n",
+                told = root.join("told").display(),
+            ),
+        )?;
+        let dependencies = [
+            "start_session",
+            "wait_session_process",
+            "wait_sessions",
+            "seal_session",
+            "terminate_sessions",
+            "seal_opened_sessions",
+        ]
+        .iter()
+        .map(|name| script_function(name))
+        .collect::<Result<Vec<_>>>()?
+        .join("\n");
+        let script = format!(
+            "set -eu\n{lib}\n{classes}\n{summarize}\n{dependencies}\n{run}\nchown() {{ :; }}\nAGENT_USER=ctx-agent\nagent_group=0\nrunner_root=/opt/ctx-memory\nCTX_MODEL=anthropic/example-model\nrun_session \"$1/data/agent-sessions/{SESSION}\" {minutes} 'Run the probe.' {stop} >\"$1/job.log\"\n",
+            lib = runner_lib_setting(),
+            classes = script_function("error_class_def")?,
+            summarize = script_function("summarize_events")?,
+            run = script_function("run_session")?,
+        );
+        let path = std::env::var("PATH").unwrap_or_default();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("run-session")
+            .arg(&root)
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .env("CTX_SESSION", SESSION)
+            .env_remove("CTX_SESSION_ENDS_AT")
+            .env_remove("CTX_SESSION_STOP_AT_MINUTES")
+            .stdin(Stdio::null())
+            .output()
+            .context("running run-cycle.sh's run_session")?;
+        ensure!(
+            output.status.success(),
+            "run_session failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(std::fs::read_to_string(root.join("told"))?)
+    })();
+    remove_scratch(&root)?;
+    told
+}
+
 /// The record tool fails a call with standard output and standard error joined by a newline, and
 /// `ctx` writes a line on standard error each time the server defers a write (src/remote.rs,
 /// `answer_write`: `ctx: <route>: the server answered 503 …; sending it again in <n> s`). A stale
@@ -1430,6 +1525,83 @@ fn a_resolve_call_names_its_pointers_in_a_pointers_shape() -> Result<()> {
     ensure!(
         !serde_json::to_string(&log)?.contains("SECRET"),
         "control: a call's text reached the job log"
+    );
+    Ok(())
+}
+
+/// A `ctx_resolve` answer over the read limit to one pointer comes back in parts
+/// (`runner/ctx-record.ts`), and the job log names which part each call returned, how many the
+/// answer has and the answer's sha256, so a query can tell a message read in parts from one read
+/// whole, and see whether every part of one version was read. Its control, in the same test: a
+/// whole answer carries none of the fields, details whose part is no number add none, and a
+/// sha256 that is not 64 hex digits is left out.
+#[test]
+fn a_part_of_a_long_answer_is_named_with_its_index_count_and_sha256() -> Result<()> {
+    let pointer = "echo:C0EXAMPLE01/1";
+    let sha256 = "a".repeat(64);
+    let part = |id: &str, part: u64, asked: &Value, sha256: &str| {
+        [
+            start(id, "ctx_resolve", asked),
+            end(
+                id,
+                "ctx_resolve",
+                &json!({"pointer": pointer, "sha256": sha256, "part": part, "parts": 2,
+                    "text": "SECRET"})
+                .to_string(),
+                &json!({"exitCode": 0, "bytes": 300_000, "part": part, "parts": 2,
+                    "sha256": sha256}),
+                false,
+            ),
+        ]
+    };
+    let mut events = Vec::new();
+    events.extend(part("r0", 1, &json!({"pointers": [pointer]}), &sha256));
+    events.extend(part(
+        "r1",
+        2,
+        &json!({"pointers": [pointer], "part": 2, "sha256": sha256}),
+        &sha256,
+    ));
+    events.extend(part(
+        "r2",
+        1,
+        &json!({"pointers": [pointer]}),
+        "SECRET-not-a-hash",
+    ));
+    for (id, details) in [
+        ("r3", json!({"exitCode": 0, "bytes": 2})),
+        (
+            "r4",
+            json!({"exitCode": 0, "bytes": 2, "part": "1", "parts": 2}),
+        ),
+    ] {
+        events.push(start(id, "ctx_resolve", &json!({"pointers": [pointer]})));
+        events.push(end(id, "ctx_resolve", "{}", &details, false));
+    }
+    let log = summarized(&stdout_of(&events))?;
+    let line = |fields: Value| {
+        tool_line(
+            "INFO",
+            &merged(
+                json!({"tool": "ctx_resolve", "command": "resolve", "pointers": [pointer],
+                    "result": "ok"}),
+                &fields,
+            ),
+        )
+    };
+    assert_eq!(
+        lines_of(&log, "tool_call")?,
+        [
+            line(json!({"part": 1, "parts": 2, "sha256": sha256})),
+            line(json!({"part": 2, "parts": 2, "sha256": sha256})),
+            line(json!({"part": 1, "parts": 2})),
+            line(json!({})),
+            line(json!({})),
+        ]
+    );
+    ensure!(
+        !serde_json::to_string(&log)?.contains("SECRET"),
+        "a part's text or a sha256 that is no hash reached the job log"
     );
     Ok(())
 }

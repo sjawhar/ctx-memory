@@ -756,6 +756,77 @@ fn long_reads_repeats_each_refusal_word_for_word() -> Result<()> {
     Ok(())
 }
 
+/// The clause the time-left refusal of `ctx_resolve`'s parts says, and everything that repeats it.
+const TIME_LEFT_CLAUSE: &str = "give it no disposition unless you have read every part of one \
+                                answer (one sha256) and written all its records";
+
+/// The places, by name, that do not say [`TIME_LEFT_CLAUSE`]: the refusal and the description in
+/// `source`, the text of `runner/ctx-record.ts`, and the skill's rule and its quote of the refusal
+/// in `skill`, the text of `long-reads.md`.
+fn places_without_the_time_left_clause(source: &str, skill: &str) -> Result<Vec<&'static str>> {
+    // The source with its JavaScript string pieces joined: `"a " + "b"` reads `"a b"`.
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clause = words(TIME_LEFT_CLAUSE);
+    let source = words(source).replace("\" + \"", "").replace("` + \"", "");
+    let between = |start: &str, end: &str| -> Result<String> {
+        source
+            .split(start)
+            .nth(1)
+            .and_then(|rest| rest.split(end).next())
+            .map(str::to_owned)
+            .with_context(|| format!("ctx-record.ts holds nothing from {start:?} to {end:?}"))
+    };
+    let refusal = between("#refuseWhenShortOfTime() {", "first(pointer")?;
+    let description = between("name: \"ctx_resolve\"", "parameters:")?;
+    let skill = words(skill);
+    let quote_at = skill.find("is refused with \"").unwrap_or(skill.len());
+    let (rule, quote) = skill.split_at(quote_at);
+    Ok([
+        ("the refusal", refusal.as_str()),
+        ("ctx_resolve's description", description.as_str()),
+        ("the skill's rule", rule),
+        ("the skill's quote of the refusal", quote),
+    ]
+    .into_iter()
+    .filter(|(_, text)| !text.contains(&clause))
+    .map(|(place, _)| place)
+    .collect())
+}
+
+/// The refusal of a part when too little time is left is one rule wherever the session meets it:
+/// the refusal itself, `ctx_resolve`'s description, and the skill's rule and its quote of the
+/// refusal all say to "give it no disposition unless you have read every part of one answer (one
+/// sha256) and written all its records", so parts of two answers, or records written from part of
+/// one, do not count. The live tests pin the refusal's text, so this pins the others to it. Its
+/// control, in the same test: the same check, run on a copy of the source whose description lacks
+/// the clause, reports the description and nothing else.
+#[test]
+fn the_time_left_refusal_says_one_rule() -> Result<()> {
+    let source = runner("ctx-record.ts")?;
+    let skill = std::fs::read_to_string(
+        crate::fixtures::repo().join("skills/ctx-memory-ingest/references/long-reads.md"),
+    )?;
+    let missing = places_without_the_time_left_clause(&source, &skill)?;
+    ensure!(
+        missing.is_empty(),
+        "these places do not say {TIME_LEFT_CLAUSE:?}: {missing:?}"
+    );
+    let description_start = source
+        .find("name: \"ctx_resolve\"")
+        .context("ctx-record.ts registers no ctx_resolve")?;
+    let (before, after) = source.split_at(description_start);
+    let cut = format!(
+        "{before}{}",
+        after.replacen("read every part of one answer", "read a part", 1)
+    );
+    let reported = places_without_the_time_left_clause(&cut, &skill)?;
+    ensure!(
+        reported == ["ctx_resolve's description"],
+        "control: the check, run on a description without the clause, reported {reported:?}"
+    );
+    Ok(())
+}
+
 /// Runs `call` after the `run-cycle.sh` functions it needs to build a cycle's or a maintenance
 /// pass's prompt, with `args` as its positional parameters, and answers what it prints.
 fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {

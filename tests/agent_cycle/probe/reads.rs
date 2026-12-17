@@ -872,6 +872,10 @@ mod malformed;
 /// A review session's reads of the input files the runner wrote for it: their own suite.
 mod inputs;
 
+/// An answer `ctx_resolve` returns in parts, and the pointers and sha256s a row keeps: their own
+/// suite.
+mod parts;
+
 #[test]
 fn the_reads_program_withholds_free_text() -> Result<()> {
     let rig = Rig::new()?;
