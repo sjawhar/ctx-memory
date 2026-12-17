@@ -25,7 +25,7 @@ fn search_recall_counts_each_expected_record_in_the_top_results() -> Result<()> 
             .args(["search", "--queries"])
             .arg(&queries)
             .arg("--tree")
-            .arg(repo().join("probes/replay/tree"))
+            .arg(repo().join(REFERENCE).join("tree"))
             .output()
     };
     fs::write(
@@ -67,9 +67,10 @@ fn search_recall_counts_each_expected_record_in_the_top_results() -> Result<()> 
         &["2", "10", "0.667", "95", "0.094", "0.992", "2", "3"],
     )?;
     let record = "questions/which-proofs-team-b-takes.md";
-    let tree = repo().join("probes/replay/tree").display().to_string();
-    // Each refusal names the query line, 1, the path it expects, and why no hit can name it.
-    let unnamed = ["record path"];
+    let tree = repo().join(REFERENCE).join("tree").display().to_string();
+    // Each refusal names the query line, 1, the path it expects, and why no hit can name it: a
+    // path ctx's hits never take is refused by the eval itself, before ctx reads it.
+    let unnamed = ["record path", "hits"];
     for (path, why) in [
         (
             "questions/no-such-record.md".to_owned(),
@@ -98,8 +99,11 @@ fn search_recall_counts_each_expected_record_in_the_top_results() -> Result<()> 
     Ok(())
 }
 
-/// The sha256 of probes/replay's tree and data: each file's relative path and bytes, in path
-/// order. The public cases are copies of them, so a change there is a change to every public
+/// The public case every other is compared with: each holds the same tree and windows.
+const REFERENCE: &str = "evals/cases/probe-unchanged-decision";
+
+/// The sha256 of [`REFERENCE`]'s tree and data: each file's relative path and bytes, in path
+/// order. Every public case holds the same bytes, so a change there is a change to every public
 /// case, and this pin makes it one a reviewer sees.
 const PROBE_DIGEST: &str = "2f3ee5c01cdfcad2b4ee072b45d1ce1efd608e018890f92e157db7ada086c021";
 
@@ -129,11 +133,11 @@ fn probe_digest(probe: &Path) -> Result<String> {
 #[test]
 fn the_public_cases_are_the_replay_probes_and_only_synthetic() -> Result<()> {
     let cases = repo().join("evals/cases");
-    let probe = repo().join("probes/replay");
+    let probe = repo().join(REFERENCE);
     assert_eq!(
         probe_digest(&probe)?,
         PROBE_DIGEST,
-        "probes/replay changed: every public case copies it, so read the change for real data, then update PROBE_DIGEST"
+        "{REFERENCE} changed: every public case holds its tree and data, so read the change for real data, then update PROBE_DIGEST"
     );
     let mut ids = Vec::new();
     for entry in fs::read_dir(&cases)? {
