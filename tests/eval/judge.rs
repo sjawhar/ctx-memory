@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 
 use super::rig::{judge_rig, Rig, CASE, RECORD};
 use super::scoring::{new_record, replay_run};
-use super::{eval, free_ports, repo, support, text};
+use super::{
+    cost_holds, eval, figures_after, free_ports, line_holds, line_of, printed_line_holds,
+    refusal_holds, repo, run_line_holds, some_line_names, support, text,
+};
 
 /// The claim the judge's run tests ask about the case's record.
 pub(super) const CLAIM: &str = "Team B takes the six scheduler proofs.";
@@ -361,34 +364,131 @@ fn the_judge_decides_claims_and_a_unit_passes_only_whole() -> Result<()> {
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
     let prompt = pinned_prompt()?;
-    let judge_lines = [
-        "eval: judge claude-opus-5-5: agreement 1.000 on 2 labelled assertions and denials"
-            .to_owned(),
-        format!("eval: judge agreement 95% interval 0.158–1.000, prompt {prompt}, calibration $0.002000"),
-    ];
+    // The judge's two lines: its agreement, 1.000 on 2 items, then that agreement's interval and
+    // the calibration's cost, under the pinned prompt.
+    let agreement = |line: &str| {
+        line_holds(
+            line,
+            "eval: judge claude-opus-5-5: agreement ",
+            &[],
+            &["1.000", "2"],
+        )
+    };
+    let interval = |line: &str| {
+        line_holds(
+            line,
+            "eval: judge agreement 95% interval ",
+            &[prompt.as_str()],
+            &["0.158", "1.000", "0.002000"],
+        )
+    };
     // The judge lines follow the calibration, before any run.
-    let calibrated = format!("{}\n{}\neval: case ", judge_lines[0], judge_lines[1]);
-    assert!(printed.contains(&calibrated), "{printed}");
+    let lines: Vec<&str> = printed.lines().collect();
+    let first = lines
+        .iter()
+        .position(|line| line.starts_with("eval: judge "))
+        .context("the judge lines")?;
+    let Some(&[calibrated, calibrated_interval, next]) = lines.get(first..first + 3) else {
+        anyhow::bail!("the judge lines and a run after them: {printed}");
+    };
+    agreement(calibrated)?;
+    interval(calibrated_interval)?;
+    anyhow::ensure!(next.starts_with("eval: case "), "{printed}");
     for line in [
-        "eval: case judge-asserts run 1: pass 1 of 1 expectations met".to_owned(),
-        format!("eval: case judge-denies run 1: fail {RECORD} status answered: want it to assert \"{CLAIM}\", got denies: The stand-in read denies.; 0 of 1 expectations met"),
-        format!("eval: case judge-absent run 1: fail {RECORD} status answered: want it to assert \"{CLAIM}\", got absent: The stand-in read absent.; 0 of 1 expectations met"),
-        format!("eval: case judge-lexical run 1: fail {RECORD} status: want closed, got answered; 0 of 1 expectations met"),
-        format!("eval: case judge-not-asserted run 1: fail {RECORD} !status closed: want it not to assert \"{CLAIM}\", got asserts: The stand-in read asserts.; 0 of 1 expectations met"),
-        "eval: case judge-not-denied run 1: pass 1 of 1 expectations met".to_owned(),
-        "eval: case judge-not-absent run 1: pass 1 of 1 expectations met".to_owned(),
-        format!("eval: case judge-missing run 1: fail questions/no-such-record.md exists no: want it to assert \"{CLAIM}\", got no record; 1 of 2 expectations met"),
-        "eval: case judge-glob run 1: pass 2 of 2 expectations met".to_owned(),
+        "eval: case judge-asserts run 1: pass 1 of 1 expectations met",
+        "eval: case judge-not-denied run 1: pass 1 of 1 expectations met",
+        "eval: case judge-not-absent run 1: pass 1 of 1 expectations met",
+        "eval: case judge-glob run 1: pass 2 of 2 expectations met",
     ] {
         assert!(printed.contains(&format!("{line}\n")), "{line}: {printed}");
     }
+    // Each failed run names the line's path, field and value, the claim, and the verdict and
+    // reason the judge gave, the reason on one line; 0 of 1 expectations met, or 1 of 2.
+    for (case, names, figures) in [
+        (
+            "judge-denies",
+            &[
+                RECORD,
+                "status",
+                "answered",
+                CLAIM,
+                "denies",
+                "The stand-in read denies.",
+            ][..],
+            &["0", "1"][..],
+        ),
+        (
+            "judge-absent",
+            &[
+                RECORD,
+                "status",
+                "answered",
+                CLAIM,
+                "absent",
+                "The stand-in read absent.",
+            ][..],
+            &["0", "1"][..],
+        ),
+        (
+            "judge-lexical",
+            &[RECORD, "status", "closed", "answered"][..],
+            &["0", "1"][..],
+        ),
+        (
+            "judge-not-asserted",
+            &[
+                RECORD,
+                "!status",
+                "closed",
+                CLAIM,
+                "asserts",
+                "The stand-in read asserts.",
+            ][..],
+            &["0", "1"][..],
+        ),
+        (
+            "judge-missing",
+            &[
+                "questions/no-such-record.md",
+                "exists",
+                "no",
+                CLAIM,
+                "no record",
+            ][..],
+            &["1", "2"][..],
+        ),
+    ] {
+        run_line_holds(
+            &printed,
+            &format!("eval: case {case} run 1: fail "),
+            names,
+            figures,
+        )?;
+    }
+    // The summary, in order: the cost, the per-run rate, the judge's two lines, then the units and
+    // C-eval lines whole, their figures being the point and the README giving their text.
+    let summary = lines_from(&printed, "eval: cost ");
+    let [cost, rate, judged, judged_interval, units, cases] = summary.as_slice() else {
+        anyhow::bail!("six summary lines: {printed}");
+    };
+    cost_holds(
+        cost,
+        &[
+            "0.090000", "9", "0.010000", "9", "0", "0", "0.003000", "3", "0.000333", "0.002000",
+            "2", "0.000000", "0", "0", "0.095000",
+        ],
+    )?;
+    line_holds(
+        rate,
+        "eval: per-run pass rate ",
+        &[],
+        &["0.444", "95", "0.137", "0.788", "4", "9"],
+    )?;
+    agreement(judged)?;
+    interval(judged_interval)?;
     assert_eq!(
-        lines_from(&printed, "eval: cost "),
+        [*units, *cases],
         [
-            "eval: cost $0.090000 over 9 runs ($0.010000 a run), 9 turns, 0 turns with no cost, 0 runs with no cost line; judge $0.003000 in 3 calls, $0.000333 a run (calibration $0.002000 in 2 calls); $0.000000 more in 0 retried attempts, 0 with no cost line; total $0.095000",
-            "eval: per-run pass rate 0.444 (95% interval 0.137–0.788), 4 of 9 runs",
-            judge_lines[0].as_str(),
-            judge_lines[1].as_str(),
             "eval: 1 units, k=1: pass^k 0.000 (95% interval 0.000–0.975)",
             "eval: 9 cases, k=1: pass^k 0.444 (95% interval 0.137–0.788), per-run pass rate 0.444",
         ]
@@ -494,19 +594,26 @@ fn a_judge_without_a_usable_answer_is_asked_again_then_leaves_no_verdict() -> Re
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let why = format!("the judge gave no usable answer for {RECORD}: an answer that is not one JSON object {{verdict, reason}}: ```json {{\"verdict\": \"asserts\", \"reason\": \"In a fence.\"}} ```");
-    for line in [
-        format!(
-            "eval: case judge-malformed run 1: could not be judged ({why}); trying once more\n"
-        ),
-        format!("eval: case judge-malformed run 1: error: could not be judged twice ({why})\n"),
-        "eval: case judge-once run 1: pass 1 of 1 expectations met\n".to_owned(),
-        // Three runs of one $0.01 turn, six run judge calls and two calibration calls of $0.001.
-        "eval: incomplete: 1 runs could not be run or scored; spent $0.038000 in all; 1 of 2 runs scored, so no summary\n"
-            .to_owned(),
+    // No verdict, twice: the record and the answer that was not one JSON object.
+    let answer = "{\"verdict\": \"asserts\", \"reason\": \"In a fence.\"}";
+    for prefix in [
+        "eval: case judge-malformed run 1: could not be judged ",
+        "eval: case judge-malformed run 1: error: ",
     ] {
-        assert!(printed.contains(&line), "{line}: {printed}");
+        printed_line_holds(&printed, prefix, &[RECORD, answer], &[])?;
     }
+    assert!(
+        printed.contains("eval: case judge-once run 1: pass 1 of 1 expectations met\n"),
+        "{printed}"
+    );
+    // 1 run could not be scored; three runs of one $0.01 turn, six run judge calls and two
+    // calibration calls of $0.001 spent $0.038; 1 of 2 runs scored.
+    printed_line_holds(
+        &printed,
+        "eval: incomplete: ",
+        &[],
+        &["1", "0.038000", "1", "2"],
+    )?;
     assert!(!printed.contains("pass^k"), "{printed}");
     let out = rig.root.join("out");
     let once: Value = serde_json::from_str(
@@ -554,11 +661,11 @@ fn the_judges_cost_counts_toward_the_cap() -> Result<()> {
     assert_eq!(output.status.code(), Some(1), "{printed}");
     // The judge's $10 call passes the $5 cap: the eval stops, whether or not the second run had
     // started while the first one was being judged.
-    assert!(
-        printed.contains("eval: stopping: observed model cost $10.0")
-            && printed.contains("passed --max-cost $5"),
-        "{printed}"
-    );
+    let stop = figures_after(&printed, "eval: stopping: ")?;
+    let [reading, cap] = stop.as_slice() else {
+        anyhow::bail!("the stop's reading and cap: {printed}");
+    };
+    assert!(reading.starts_with("10.0") && *cap == "5", "{printed}");
     assert!(!printed.contains("pass^k"), "{printed}");
     assert!(rig.survivors()?.is_empty(), "{:#?}", rig.survivors()?);
     let unpriced = judge_rig(
@@ -584,12 +691,11 @@ fn the_judges_cost_counts_toward_the_cap() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains(
-            "eval: stopping: a judge call has no numeric cost, so --max-cost cannot count it"
-        ),
-        "{printed}"
-    );
+    // The stop names the judge call with no numeric cost; what it had observed by then varies.
+    some_line_names(
+        line_of(&printed, "eval: stopping: ")?,
+        &["judge call", "numeric cost"],
+    )?;
     Ok(())
 }
 
@@ -625,7 +731,9 @@ fn the_cap_stops_judging_and_calibration_part_way() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(printed.contains("passed --max-cost $3"), "{printed}");
+    // The stop names the cap, $3, last.
+    let stop = figures_after(&printed, "eval: stopping: ")?;
+    assert_eq!(stop.last(), Some(&"3"), "{printed}");
     let judged = model.calls_about("Dear claim")?;
     assert!(
         judged < 16,
@@ -658,7 +766,8 @@ fn the_cap_stops_judging_and_calibration_part_way() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(printed.contains("passed --max-cost $3"), "{printed}");
+    let stop = figures_after(&printed, "eval: stopping: ")?;
+    assert_eq!(stop.last(), Some(&"3"), "{printed}");
     let calibrated = model.requests()?.len() - before;
     assert!(
         calibrated < 16,
@@ -679,14 +788,13 @@ fn run_needs_the_calibration_set_for_a_claims_case() -> Result<()> {
         &[("judge-uncalibrated", &claimed, "", None)],
     )?;
     let output = rig.run("out", "1", &["--max-cost", "5"], &[])?;
-    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
-    assert!(
-        text(&output).contains(
-            "eval: case judge-uncalibrated has a claim, so run needs --judge-calibration <file>"
-        ),
-        "{}",
-        text(&output)
-    );
+    refusal_holds(
+        &output,
+        2,
+        "eval: case judge-uncalibrated ",
+        &["claim", "--judge-calibration"],
+        &[],
+    )?;
     assert_eq!(rig.calls(), "", "no run started");
     Ok(())
 }
@@ -709,11 +817,10 @@ fn run_and_score_refuse_a_judge_that_is_not_its_pin() -> Result<()> {
     let mut mispinned = judge_args(&judge)?;
     let wrong = "0".repeat(64);
     *mispinned.get_mut(3).context("the judge's sha256")? = wrong.clone();
-    let want = format!(
-        "the judge settings {} have sha256 {}, not the pinned {wrong}",
-        judge.display(),
-        sha256_file(&judge)?
-    );
+    // The judge settings, the sha256 they have, and the pin they do not match.
+    let judge_path = judge.display().to_string();
+    let sum = sha256_file(&judge)?;
+    let refused = [judge_path.as_str(), sum.as_str(), wrong.as_str()];
     let mut run_args = vec![
         "--max-cost",
         "5",
@@ -722,8 +829,7 @@ fn run_and_score_refuse_a_judge_that_is_not_its_pin() -> Result<()> {
     ];
     run_args.extend(strs(&mispinned));
     let run = rig.run("out", "1", &run_args, &[("CTX_MODEL_BASE_URL", &model.url)])?;
-    assert_eq!(run.status.code(), Some(2), "{}", text(&run));
-    assert!(text(&run).contains(&want), "{}", text(&run));
+    refusal_holds(&run, 2, "eval: ", &refused, &[])?;
     assert_eq!(rig.calls(), "", "no run started");
     assert!(!rig.root.join("out/plan.json").exists(), "no out directory");
 
@@ -748,8 +854,7 @@ fn run_and_score_refuse_a_judge_that_is_not_its_pin() -> Result<()> {
         .args(strs(&mispinned))
         .env("CTX_MODEL_BASE_URL", &model.url)
         .output()?;
-    assert_eq!(scored.status.code(), Some(2), "{}", text(&scored));
-    assert!(text(&scored).contains(&want), "{}", text(&scored));
+    refusal_holds(&scored, 2, "eval: ", &refused, &[])?;
     assert!(
         !run_dir.join("judge.jsonl").exists(),
         "the scorer judged nothing"
@@ -788,13 +893,20 @@ fn the_judge_fails_a_record_that_holds_the_words_and_denies_the_claim() -> Resul
     let output = judge(&denied)?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let claim = "Team B will take the six scheduler proofs.";
-    assert_eq!(
-        String::from_utf8(output.stdout)?
-            .lines()
-            .last()
-            .unwrap_or_default(),
-        format!("fail\tquestions/which-proofs-team-b-takes.md contains scheduler proofs: want it to assert \"{claim}\", got denies: The stand-in read denies.; 0 of 1 expectations met")
-    );
+    let printed = String::from_utf8(output.stdout)?;
+    line_holds(
+        printed.lines().last().unwrap_or_default(),
+        "fail\t",
+        &[
+            RECORD,
+            "contains",
+            "scheduler proofs",
+            claim,
+            "denies",
+            "The stand-in read denies.",
+        ],
+        &["0", "1"],
+    )?;
     let stated = root.join("stated");
     fs::create_dir_all(&stated)?;
     fs::copy(fixture.join("run/run.json"), stated.join("run.json"))?;
@@ -811,11 +923,12 @@ fn the_judge_fails_a_record_that_holds_the_words_and_denies_the_claim() -> Resul
         text(&output)
     );
     let again = judge(&stated)?;
-    assert_eq!(again.status.code(), Some(2), "{}", text(&again));
-    assert!(
-        text(&again).contains("already holds judge.jsonl"),
-        "{}",
-        text(&again)
-    );
+    refusal_holds(
+        &again,
+        2,
+        "eval: ",
+        &[&stated.display().to_string(), "judge.jsonl"],
+        &[],
+    )?;
     Ok(())
 }

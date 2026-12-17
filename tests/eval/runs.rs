@@ -9,7 +9,10 @@ use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::rig::{files, gap_case, judge_rig, Rig, CASE, RECORD};
-use super::{eval, free_ports, text};
+use super::{
+    cost_holds, eval, figures_after, free_ports, line_holds, printed_line_holds, run_line_holds,
+    text, verdict_holds,
+};
 
 /// A case trimmed to the records it is about takes the engine's write, though its own record
 /// links to a record it leaves out: the run passes and its run.json names no refusal.
@@ -57,16 +60,32 @@ fn a_refused_write_is_named_and_counted_beside_the_rates() -> Result<()> {
     let run: Value =
         serde_json::from_slice(&fs::read(rig.root.join("out/runs/gap-case/1/run.json"))?)?;
     assert_eq!(run.get("gaps"), Some(&json!([RECORD])), "{run}");
-    for line in [
-        // The refused run is scored by its expectations, with the refusal named first.
-        format!("eval: case gap-case run 1: fail the fixture refused 1 write(s) for a link to a record the case holds no file for: {RECORD} (and 1 more); 0 of 1 expectations met\n"),
-        "eval: case read-case run 1: pass 1 of 1 expectations met\n".to_owned(),
-        "eval: fixture gaps: 1 runs of 1 cases had a write refused, counted in every rate\n".to_owned(),
-        "eval: per-run pass rate 0.500 (95% interval 0.013–0.987), 1 of 2 runs\n".to_owned(),
-        "eval: 1 units, k=1: pass^k 0.000 (95% interval 0.000–0.975)\n".to_owned(),
-    ] {
-        assert!(printed.contains(&line), "{line}: {printed}");
-    }
+    // The refused run is scored by its expectations, with the refusal named first: 1 write and
+    // its record, then the failed expectation counted behind `(and 1 more)`; 0 of 1 met.
+    run_line_holds(
+        &printed,
+        "eval: case gap-case run 1: fail ",
+        &[RECORD, "(and 1 more)"],
+        &["1", "0", "1"],
+    )?;
+    assert!(
+        printed.contains("eval: case read-case run 1: pass 1 of 1 expectations met\n"),
+        "{printed}"
+    );
+    // 1 run of 1 case had a write refused, and the rates count it: 1 of 2 runs passed.
+    printed_line_holds(&printed, "eval: fixture gaps: ", &[], &["1", "1"])?;
+    printed_line_holds(
+        &printed,
+        "eval: per-run pass rate ",
+        &[],
+        &["0.500", "95", "0.013", "0.987", "1", "2"],
+    )?;
+    // The units and C-eval lines whole, C-eval's last: their figures are the point, and the README
+    // gives their text.
+    assert!(
+        printed.contains("eval: 1 units, k=1: pass^k 0.000 (95% interval 0.000–0.975)\n"),
+        "{printed}"
+    );
     assert_eq!(
         printed.lines().last().unwrap_or_default(),
         "eval: 2 cases, k=1: pass^k 0.500 (95% interval 0.013–0.987), per-run pass rate 0.500"
@@ -88,15 +107,17 @@ fn a_run_scores_the_end_state_the_runner_left() -> Result<()> {
             "{printed}"
         );
     }
+    // C-eval's line whole, last: its figures are the point, and the README gives its text.
     let last = printed.lines().last().unwrap_or_default();
     assert_eq!(
         last,
         "eval: 1 cases, k=2: pass^k 1.000 (95% interval 0.025–1.000), per-run pass rate 1.000"
     );
-    assert!(
-        printed.contains(
-            "eval: cost $0.020000 over 2 runs ($0.010000 a run), 2 turns, 0 turns with no cost"
-        ),
+    // The cost line's first figures: $0.02 over 2 runs, $0.01 a run, 2 turns, none with no cost.
+    let cost = figures_after(&printed, "eval: cost ")?;
+    assert_eq!(
+        cost.get(..5),
+        Some(&["0.020000", "2", "0.010000", "2", "0"][..]),
         "{printed}"
     );
     let calls = rig.calls();
@@ -146,12 +167,13 @@ fn a_replay_that_did_not_finish_its_threads_fails() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: fail the engine left 1 of the case's 1 thread(s) undone: echo:C0EXAMPLE01/100; 2 of 2 expectations met\n"
-        )),
-        "{printed}"
-    );
+    // 1 of the case's 1 thread left undone, named; 2 of 2 expectations met.
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: fail "),
+        &["undone", "echo:C0EXAMPLE01/100"],
+        &["1", "1", "2", "2"],
+    )?;
     let none = rig.run(
         "out-none",
         "1",
@@ -160,12 +182,13 @@ fn a_replay_that_did_not_finish_its_threads_fails() -> Result<()> {
     )?;
     let printed = text(&none);
     assert_eq!(none.status.code(), Some(0), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: fail the engine took none of the case's 1 thread(s); 2 of 2 expectations met\n"
-        )),
-        "{printed}"
-    );
+    // None of the case's 1 thread taken; 2 of 2 expectations met.
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: fail "),
+        &["none"],
+        &["1", "2", "2"],
+    )?;
     Ok(())
 }
 
@@ -176,12 +199,13 @@ fn a_run_whose_runner_does_not_write_the_expected_change_fails() -> Result<()> {
     let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "0")])?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: fail {RECORD} status: want answered, got open; 1 of 2 expectations met\n"
-        )),
-        "{printed}"
-    );
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: fail "),
+        &[RECORD, "status", "answered", "open"],
+        &["1", "2"],
+    )?;
+    // C-eval's line whole, last: its figures are the point, and the README gives its text.
     assert_eq!(
         printed.lines().last().unwrap_or_default(),
         "eval: 1 cases, k=1: pass^k 0.000 (95% interval 0.000–0.975), per-run pass rate 0.000"
@@ -204,12 +228,14 @@ fn the_windows_engine_fails_a_run_that_leaves_windows_and_moves_no_marker() -> R
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: fail the engine left work: {windows} window(s) still pending after a cycle that moved no marker (and 1 more); 1 of 2 expectations met\n"
-        )),
-        "{printed}"
-    );
+    // Every window still pending after a cycle that moved no marker, then the failed expectation
+    // counted behind `(and 1 more)`; 1 of 2 expectations met.
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: fail "),
+        &["pending", "marker", "(and 1 more)"],
+        &[&windows.to_string(), "1", "2"],
+    )?;
     let calls = rig.calls();
     assert_eq!(calls, format!("eval-{CASE}-1 \n"), "{calls}");
     Ok(())
@@ -296,12 +322,19 @@ fn a_run_without_a_verdict_recovers_on_its_retry() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
-    for line in [
-        format!("eval: case {CASE} run 1: could not be set up (exit 3: eval-run: cannot read the thread state's reviews); trying once more\n"),
-        format!("eval: case {CASE} run 1: pass 2 of 2 expectations met\n"),
-    ] {
-        assert!(printed.contains(&line), "{line:?}: {printed}");
-    }
+    // A retry for the unreadable reviews of the thread state (exit 3), then a pass.
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: could not be set up "),
+        &["thread state", "reviews"],
+        &["3"],
+    )?;
+    assert!(
+        printed.contains(&format!(
+            "eval: case {CASE} run 1: pass 2 of 2 expectations met\n"
+        )),
+        "{printed}"
+    );
     let out = rig.root.join("out");
     let runs = fs::read_to_string(out.join("runs.tsv"))?;
     assert_eq!(runs.lines().count(), 1, "{runs}");
@@ -324,11 +357,24 @@ fn a_run_without_a_verdict_recovers_on_its_retry() -> Result<()> {
     let [.., cost, rate, units, last] = lines.as_slice() else {
         anyhow::bail!("a summary: {summary}");
     };
+    cost_holds(
+        cost,
+        &[
+            "0.250000", "1", "0.250000", "1", "0", "0", "0.000000", "0", "0.000000", "0.000000",
+            "0", "0.250000", "1", "0", "0.500000",
+        ],
+    )?;
+    line_holds(
+        rate,
+        "eval: per-run pass rate ",
+        &[],
+        &["1.000", "95", "0.025", "1.000", "1", "1"],
+    )?;
+    // The units and C-eval lines whole, last: their figures are the point, and the README gives
+    // their text.
     assert_eq!(
-        [*cost, *rate, *units, *last],
+        [*units, *last],
         [
-            "eval: cost $0.250000 over 1 runs ($0.250000 a run), 1 turns, 0 turns with no cost, 0 runs with no cost line; judge $0.000000 in 0 calls, $0.000000 a run (calibration $0.000000 in 0 calls); $0.250000 more in 1 retried attempts, 0 with no cost line; total $0.500000",
-            "eval: per-run pass rate 1.000 (95% interval 0.025–1.000), 1 of 1 runs",
             "eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)",
             "eval: 1 cases, k=1: pass^k 1.000 (95% interval 0.025–1.000), per-run pass rate 1.000",
         ]
@@ -343,8 +389,15 @@ fn a_run_without_a_verdict_recovers_on_its_retry() -> Result<()> {
 #[test]
 fn a_runner_that_exits_non_zero_fails_its_run_and_is_not_retried() -> Result<()> {
     let rig = Rig::new("eval-runner-exit")?;
-    let failed =
-        format!("eval: case {CASE} run 1: fail runner exited 1; 2 of 2 expectations met\n");
+    // The runner's exit status, 1; 2 of 2 expectations met.
+    let failed = |printed: &str| {
+        run_line_holds(
+            printed,
+            &format!("eval: case {CASE} run 1: fail "),
+            &["runner"],
+            &["1", "2", "2"],
+        )
+    };
     let replay = rig.run(
         "out",
         "1",
@@ -353,7 +406,7 @@ fn a_runner_that_exits_non_zero_fails_its_run_and_is_not_retried() -> Result<()>
     )?;
     let printed = text(&replay);
     assert_eq!(replay.status.code(), Some(0), "{printed}");
-    assert!(printed.contains(&failed), "{printed}");
+    failed(&printed)?;
     assert_eq!(
         fs::read_to_string(rig.root.join("out/retries.tsv"))?,
         "",
@@ -377,7 +430,7 @@ fn a_runner_that_exits_non_zero_fails_its_run_and_is_not_retried() -> Result<()>
     )?;
     let printed = text(&windows);
     assert_eq!(windows.status.code(), Some(0), "{printed}");
-    assert!(printed.contains(&failed), "{printed}");
+    failed(&printed)?;
     let run = rig.run_json("out-windows")?;
     assert_eq!(
         (run.get("cycles"), run.get("exit")),
@@ -415,21 +468,23 @@ fn review_drains_pass_at_none_fail_without_progress_and_stop_after_three() -> Re
     let stuck = run("out-stuck", "2 2")?;
     let printed = text(&stuck);
     assert_eq!(stuck.status.code(), Some(0), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: fail the engine left work: 2 review(s) still wait after a review drain that drained none; 2 of 2 expectations met\n"
-        )),
-        "{printed}"
-    );
+    // 2 reviews still wait after a drain that drained none; 2 of 2 expectations met.
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: fail "),
+        &["review", "none"],
+        &["2", "2", "2"],
+    )?;
     let limited = run("out-limited", "4 3 2 1")?;
     let printed = text(&limited);
     assert_eq!(limited.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: error: could not be set up twice (exit 3: eval-run: 1 review(s) still wait after three drains, each of which drained some; the harness's limit, not the engine's verdict)"
-        )),
-        "{printed}"
-    );
+    // No verdict twice (exit 3): 1 review still waits after three drains, the harness's limit.
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: error: "),
+        &["review", "three", "harness"],
+        &["3", "1"],
+    )?;
     assert!(!printed.contains("pass^k"), "{printed}");
     let calls: Vec<String> = rig
         .calls()
@@ -483,12 +538,13 @@ fn windows_cycles_pass_once_drained_count_page_progress_and_stop_after_five() ->
     let limited = run("out-limited", "5 4 3 2 1", "marker")?;
     let printed = text(&limited);
     assert_eq!(limited.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: error: could not be set up twice (exit 3: eval-run: 1 window(s) still pending after five cycles, each of which moved the marker; the harness's limit, not the engine's verdict)"
-        )),
-        "{printed}"
-    );
+    // No verdict twice (exit 3): 1 window still pending after five cycles, the harness's limit.
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: error: "),
+        &["window", "pending", "five", "harness"],
+        &["3", "1"],
+    )?;
     assert!(!printed.contains("pass^k"), "{printed}");
     let calls = rig.calls();
     assert_eq!(calls.lines().count(), 16, "{calls}");
@@ -539,12 +595,13 @@ fn a_thread_no_worker_finished_stays_undone_whoever_else_reports_it() -> Result<
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: fail the engine left 2 of the case's 3 thread(s) undone: {second}, {third}; 2 of 2 expectations met\n"
-        )),
-        "{printed}"
-    );
+    // 2 of the case's 3 threads left undone, named; 2 of 2 expectations met.
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: fail "),
+        &["undone", second, third],
+        &["2", "3", "2", "2"],
+    )?;
     let run = rig.run_json("out")?;
     assert_eq!(
         (run.get("requested"), run.get("assigned"), run.get("undone")),
@@ -641,10 +698,12 @@ fn a_wildcard_group_sees_a_record_the_run_deleted() -> Result<()> {
         .arg(&run)
         .output()?;
     assert_eq!(scored.status.code(), Some(0), "{}", text(&scored));
-    assert_eq!(
-        String::from_utf8(scored.stdout)?,
-        format!("fail\tquestions/* !changed: want no changed record with yes, got {RECORD}; 0 of 1 expectations met\n")
-    );
+    verdict_holds(
+        &String::from_utf8(scored.stdout)?,
+        "fail",
+        &["questions/*", "!changed", "yes", RECORD],
+        &["0", "1"],
+    )?;
     Ok(())
 }
 
@@ -682,12 +741,19 @@ fn a_retry_starts_from_a_fresh_copy_of_the_case() -> Result<()> {
         "status: answered\nwritten by the first attempt\n",
         "the first attempt wrote both to the tree it served"
     );
-    for line in [
-        format!("eval: case {CASE} run 1: could not be set up (exit 3: eval-run: cannot read the thread state's reviews); trying once more\n"),
-        format!("eval: case {CASE} run 1: pass 2 of 2 expectations met\n"),
-    ] {
-        assert!(printed.contains(&line), "{line:?}: {printed}");
-    }
+    // A retry for the unreadable reviews of the thread state (exit 3), then a pass.
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: could not be set up "),
+        &["thread state", "reviews"],
+        &["3"],
+    )?;
+    assert!(
+        printed.contains(&format!(
+            "eval: case {CASE} run 1: pass 2 of 2 expectations met\n"
+        )),
+        "{printed}"
+    );
     let run = rig.root.join("out/runs").join(CASE).join("1");
     assert_eq!(fs::read_to_string(run.join("diff.tsv"))?, "");
     let facts: Value = serde_json::from_slice(&fs::read(run.join("run.json"))?)?;
@@ -750,6 +816,8 @@ fn cases_that_share_a_thread_are_one_unit() -> Result<()> {
         ])),
         "{plan}"
     );
+    // The units and C-eval lines whole, C-eval's last: their figures are the point, and the README
+    // gives their text.
     assert!(
         printed.contains("eval: 2 units, k=1: pass^k 1.000 (95% interval 0.158–1.000)\n"),
         "{printed}"
@@ -803,6 +871,7 @@ fn cases_of_one_thread_are_one_unit_though_they_list_other_messages() -> Result<
             );
         }
     }
+    // The units line whole: its figures are the point, and the README gives its text.
     assert!(
         printed.contains("eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)\n"),
         "{printed}"
@@ -859,6 +928,7 @@ fn cases_of_one_thread_are_one_unit_under_the_windows_engine() -> Result<()> {
             "{id}"
         );
     }
+    // The units line whole: its figures are the point, and the README gives its text.
     assert!(
         printed.contains("eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)\n"),
         "{printed}"

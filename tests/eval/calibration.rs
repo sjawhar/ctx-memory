@@ -11,7 +11,10 @@ use super::judge::{
     pinned_prompt, sha256_file, strs, ModelStandIn, CALIBRATION_CLAIM, CLAIM,
 };
 use super::rig::{judge_rig, RECORD};
-use super::{eval_at, repo, support, text};
+use super::{
+    eval_at, figures_after, line_holds, numbers, printed_line_holds, refusal_holds, repo, support,
+    text,
+};
 
 /// `calibrate` prints a line for each item whose verdict disagrees with its label, asserts against
 /// the rest, then the two judge lines, and writes each item's verdict to --out.
@@ -43,16 +46,38 @@ fn the_calibration_names_each_binary_disagreement_and_prints_the_judge_lines() -
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let prompt = pinned_prompt()?;
     // c5's label is absent and its verdict denies: neither asserts, so they agree.
-    assert_eq!(
-        String::from_utf8(output.stdout)?.lines().collect::<Vec<_>>(),
-        [
-            "eval: judge calibration c3: want asserts, got denies".to_owned(),
-            "eval: judge calibration c4: want absent, got asserts".to_owned(),
-            "eval: judge claude-opus-5-5: agreement 0.750 on 8 labelled assertions and denials"
-                .to_owned(),
-            format!("eval: judge agreement 95% interval 0.349–0.968, prompt {prompt}, calibration $0.008000"),
-        ]
-    );
+    let printed = String::from_utf8(output.stdout)?;
+    let lines: Vec<&str> = printed.lines().collect();
+    let [c3, c4, agreement, interval] = lines.as_slice() else {
+        anyhow::bail!("two disagreements and the judge lines: {printed}");
+    };
+    // Each disagreement by its item, its label and its verdict.
+    line_holds(
+        c3,
+        "eval: judge calibration c3: ",
+        &["asserts", "denies"],
+        &[],
+    )?;
+    line_holds(
+        c4,
+        "eval: judge calibration c4: ",
+        &["absent", "asserts"],
+        &[],
+    )?;
+    // The agreement, 0.750 on 8 items, then its interval, the pinned prompt and the calibration's
+    // cost.
+    line_holds(
+        agreement,
+        "eval: judge claude-opus-5-5: agreement ",
+        &[],
+        &["0.750", "8"],
+    )?;
+    line_holds(
+        interval,
+        "eval: judge agreement 95% interval ",
+        &[prompt.as_str()],
+        &["0.349", "0.968", "0.008000"],
+    )?;
     let verdicts: Vec<String> = fs::read_to_string(&results)?
         .lines()
         .map(|line| {
@@ -103,30 +128,39 @@ fn a_calibration_set_a_constant_judge_would_pass_is_refused() -> Result<()> {
             .map(|(i, id)| (id.clone(), if i == 0 { one } else { many }, text.to_owned()))
             .collect()
     };
-    for (items, want) in [
+    // The set, by its path, the line it cannot read or the constant judge it would let pass, and
+    // that judge's agreement against the pinned min_agreement.
+    for (items, names, figures) in [
         (
             vec![
                 ("c1".to_owned(), "maybe", yes.clone()),
                 ("c2".to_owned(), "denies", no.clone()),
             ],
-            "line 1 is not {id, case, claim, text, label}",
+            &["{id, case, claim, text, label}"][..],
+            &["1"][..],
         ),
         (
             lopsided("asserts", "denies", &yes),
-            "lets a judge that always asserts agree with 10 of its 11 items, at or above the min_agreement 0.9 the judge pins",
+            &["always asserts", "min_agreement"][..],
+            &["10", "11", "0.9"][..],
         ),
         (
             lopsided("absent", "asserts", &no),
-            "lets a judge that never asserts agree with 10 of its 11 items, at or above the min_agreement 0.9 the judge pins",
+            &["never asserts", "min_agreement"][..],
+            &["10", "11", "0.9"][..],
         ),
     ] {
         let items: Vec<(&str, &str, &str)> = items
             .iter()
             .map(|(id, label, text)| (id.as_str(), *label, text.as_str()))
             .collect();
-        let refused = calibrate(&root, &model, &calibration_set(&root, &items)?, &[])?;
-        assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
-        assert!(text(&refused).contains(want), "{want}: {}", text(&refused));
+        let set = calibration_set(&root, &items)?;
+        let refused = calibrate(&root, &model, &set, &[])?;
+        let set = set.display().to_string();
+        let mut all = vec![set.as_str()];
+        all.extend(names);
+        refusal_holds(&refused, 2, "eval: ", &all, figures)
+            .with_context(|| format!("{names:?}"))?;
     }
     assert_eq!(model.requests()?.len(), 0, "a refused set makes no call");
     Ok(())
@@ -152,13 +186,26 @@ fn a_judge_that_always_asserts_fails_the_public_set_and_stops_the_eval() -> Resu
         15,
         "{printed}"
     );
-    for line in [
-        "eval: judge claude-opus-5-5: agreement 0.375 on 24 labelled assertions and denials\n",
-        "eval: judge agreement 95% interval 0.188–0.594, prompt ",
-        "eval: judge calibration failed: agreement 9 of 24 is below the min_agreement 0.9 judge.json pins",
-    ] {
-        assert!(printed.contains(line), "{line}: {printed}");
-    }
+    // The agreement, 0.375 on 24 items, its interval, and the failure against the min_agreement
+    // 0.9 judge.json pins: 9 of 24.
+    printed_line_holds(
+        &printed,
+        "eval: judge claude-opus-5-5: agreement ",
+        &[],
+        &["0.375", "24"],
+    )?;
+    let interval = figures_after(&printed, "eval: judge agreement 95% interval ")?;
+    assert_eq!(
+        interval.get(..2),
+        Some(&["0.188", "0.594"][..]),
+        "{printed}"
+    );
+    printed_line_holds(
+        &printed,
+        "eval: judge calibration failed: ",
+        &["min_agreement", "judge.json"],
+        &["9", "24", "0.9"],
+    )?;
     let claimed = format!("{RECORD}\texists\tyes\t{CLAIM}\n");
     let rig = judge_rig(
         "eval-judge-always-run",
@@ -177,10 +224,14 @@ fn a_judge_that_always_asserts_fails_the_public_set_and_stops_the_eval() -> Resu
     )?;
     let printed = text(&run);
     assert_eq!(run.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: incomplete: the judge agreed less with the calibration set than judge.json's min_agreement; spent $0.024000 in all; 0 of 1 runs scored, so no summary"),
-        "{printed}"
-    );
+    // Incomplete for the judge's agreement below min_agreement, having spent $0.024 on the
+    // calibration; 0 of 1 runs scored.
+    printed_line_holds(
+        &printed,
+        "eval: incomplete: ",
+        &["min_agreement"],
+        &["0.024000", "0", "1"],
+    )?;
     assert_eq!(rig.calls(), "", "no run started");
     Ok(())
 }
@@ -208,10 +259,12 @@ fn a_call_without_a_cost_header_is_priced_from_its_tokens() -> Result<()> {
     let output = calibrate(&root, &model, &priced, &judge)?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     // Two calls of 2000 input tokens at $3 and 500 output tokens at $15 a million.
+    let printed = text(&output);
+    let last = printed.lines().last().unwrap_or_default();
     assert!(
-        text(&output).ends_with(", calibration $0.027000\n"),
-        "{}",
-        text(&output)
+        last.starts_with("eval: judge agreement 95% interval ")
+            && numbers(last).last() == Some(&"0.027000"),
+        "{printed}"
     );
     let unpriced = calibration_set(
         &root,
@@ -222,12 +275,13 @@ fn a_call_without_a_cost_header_is_priced_from_its_tokens() -> Result<()> {
     )?;
     let output = calibrate(&root, &model, &unpriced, &judge)?;
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
-    assert!(
-        text(&output)
-            .contains("eval: judge calibration incomplete: the calls of 1 items carried no cost"),
-        "{}",
-        text(&output)
-    );
+    // The items whose calls carried no cost, 1.
+    printed_line_holds(
+        &text(&output),
+        "eval: judge calibration incomplete: ",
+        &["no cost"],
+        &["1"],
+    )?;
     assert!(!text(&output).contains("agreement"), "{}", text(&output));
     Ok(())
 }
@@ -254,13 +308,10 @@ fn a_prompt_judge_json_does_not_pin_is_refused() -> Result<()> {
     let set = agreeing_set(&rig.root)?;
     let output = calibrate(&rig.root, &model, &set, &judge)?;
     let path = judge.get(1).context("the judge's path")?;
-    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
-    assert!(
-        text(&output).contains("has sha256 ")
-            && text(&output).contains(&format!("not the {sha} that {path} pins")),
-        "{}",
-        text(&output)
-    );
+    // The prompt, then the sha256 judge.json pins and that judge.json; nothing else is a figure.
+    let prompt_path = prompt.display().to_string();
+    let refused = [prompt_path.as_str(), sha.as_str(), path];
+    refusal_holds(&output, 2, "eval: ", &refused, &[])?;
     let mut args = vec![
         "--max-cost",
         "5",
@@ -269,12 +320,7 @@ fn a_prompt_judge_json_does_not_pin_is_refused() -> Result<()> {
     ];
     args.extend(&judge);
     let run = rig.run("out", "1", &args, &[("CTX_MODEL_BASE_URL", &model.url)])?;
-    assert_eq!(run.status.code(), Some(2), "{}", text(&run));
-    assert!(
-        text(&run).contains(&format!("not the {sha} that {path} pins")),
-        "{}",
-        text(&run)
-    );
+    refusal_holds(&run, 2, "eval: ", &refused, &[])?;
     assert_eq!(model.requests()?.len(), 0);
     assert_eq!(rig.calls(), "", "no run started");
     Ok(())
@@ -322,15 +368,18 @@ fn the_judge_files_are_pinned_in_scripts_eval() -> Result<()> {
     let pinned = sha256_file(&repo().join("evals/judge.json"))?;
     let calls = model.requests()?.len();
     let changed = calibrate_copy()?;
-    assert_eq!(changed.status.code(), Some(2), "{}", text(&changed));
-    assert!(
-        text(&changed).contains(&format!(
-            "have sha256 {}, not the pinned {pinned}",
-            sha256_file(&copied)?
-        )),
-        "{}",
-        text(&changed)
-    );
+    // The copy's judge.json, the sha256 it has, and the pin it does not match.
+    refusal_holds(
+        &changed,
+        2,
+        "eval: ",
+        &[
+            &copied.display().to_string(),
+            &sha256_file(&copied)?,
+            &pinned,
+        ],
+        &[],
+    )?;
     assert_eq!(
         model.requests()?.len(),
         calls,
@@ -349,24 +398,25 @@ fn an_alternate_judge_needs_both_pins() -> Result<()> {
     let model = ModelStandIn::start()?;
     let set = agreeing_set(&root)?;
     let pinned = sha256_file(&repo().join("evals/judge.json"))?;
-    let refused = |args: &[&str], want: &str| -> Result<()> {
+    let refused = |args: &[&str], names: &[&str]| -> Result<()> {
         let output = calibrate(&root, &model, &set, args)?;
-        assert_eq!(output.status.code(), Some(2), "{want}: {}", text(&output));
-        assert!(text(&output).contains(want), "{want}: {}", text(&output));
-        Ok(())
+        refusal_holds(&output, 2, "eval: ", names, &[]).with_context(|| format!("{args:?}"))
     };
     let alternate = judge_args(&judge_settings(&root, &json!({}))?)?;
     let [_, path, _, judge_sha, _, prompt_sha] = alternate.as_slice() else {
         anyhow::bail!("the pinned judge's arguments: {alternate:?}");
     };
+    // An alternate judge without its pins names both and the judge.
     refused(
         &["--judge", path],
-        "an alternate --judge needs --judge-sha256 and --prompt-sha256",
+        &["--judge-sha256", "--prompt-sha256", path],
     )?;
+    // Pins without --judge name both, and the default judge pinned in scripts/eval.
     refused(
         &["--judge-sha256", judge_sha, "--prompt-sha256", prompt_sha],
-        "--judge-sha256 and --prompt-sha256 pin an alternate --judge",
+        &["--judge-sha256", "--prompt-sha256", "default"],
     )?;
+    // A judge that is not its pin: the judge, its sha256, and the pin.
     refused(
         &[
             "--judge",
@@ -376,7 +426,7 @@ fn an_alternate_judge_needs_both_pins() -> Result<()> {
             "--prompt-sha256",
             prompt_sha,
         ],
-        &format!("the judge settings {path} have sha256 {judge_sha}, not the pinned {pinned}"),
+        &[path, judge_sha, &pinned],
     )?;
     let output = calibrate(&root, &model, &set, &strs(&alternate))?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
@@ -393,6 +443,7 @@ fn an_alternate_judge_needs_both_pins() -> Result<()> {
     let [_, path, _, judge_sha, _, generous_sha] = generous.as_slice() else {
         anyhow::bail!("the pinned judge's arguments: {generous:?}");
     };
+    // The prompt, its sha256, and scripts/eval's pin it does not match.
     refused(
         &[
             "--judge",
@@ -402,10 +453,7 @@ fn an_alternate_judge_needs_both_pins() -> Result<()> {
             "--prompt-sha256",
             prompt_sha,
         ],
-        &format!(
-            "the judge prompt {} has sha256 {generous_sha}, not the pinned {prompt_sha}",
-            prompt.display()
-        ),
+        &[&prompt.display().to_string(), generous_sha, prompt_sha],
     )?;
     assert_eq!(model.requests()?.len(), 2, "only the pinned judges called");
     Ok(())
@@ -419,15 +467,9 @@ fn judge_regression_large_calibration_interval_has_no_underflow_warnings() -> Re
     let ids: Vec<_> = (0..102).map(|n| format!("item-{n}")).collect();
     // Half the items are labelled asserts and half absent, so a constant judge agrees with 0.5 of
     // them. The judge reads each as labelled, then reads the last absent item as asserting.
-    for (last_verdict, want) in [
-        (
-            "JUDGE:absent",
-            "eval: judge agreement 95% interval 0.964–1.000, prompt ",
-        ),
-        (
-            "JUDGE:asserts",
-            "eval: judge agreement 95% interval 0.947–1.000, prompt ",
-        ),
+    for (last_verdict, bounds) in [
+        ("JUDGE:absent", ["0.964", "1.000"]),
+        ("JUDGE:asserts", ["0.947", "1.000"]),
     ] {
         let mut items: Vec<_> = ids
             .iter()
@@ -447,11 +489,10 @@ fn judge_regression_large_calibration_interval_has_no_underflow_warnings() -> Re
         let set = calibration_set(&root, &items)?;
         let output = calibrate(&root, &model, &set, &[])?;
         assert!(output.status.success(), "{}", text(&output));
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains(want),
-            "{}",
-            text(&output)
-        );
+        // The interval's bounds, first on the interval line.
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let interval = figures_after(&printed, "eval: judge agreement 95% interval ")?;
+        assert_eq!(interval.get(..2), Some(&bounds[..]), "{}", text(&output));
         assert!(output.stderr.is_empty(), "{}", text(&output));
     }
     Ok(())

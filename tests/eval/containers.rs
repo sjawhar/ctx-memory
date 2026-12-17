@@ -7,7 +7,14 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result};
 
 use super::rig::{kill_all, Rig, CASE, IMAGE};
-use super::{free_ports, repo, support, text};
+use super::{figures_after, free_ports, printed_line_holds, repo, support, text};
+
+/// Whether `printed` names a container or an image the eval built as one that may remain.
+fn names_a_remainder(printed: &str) -> bool {
+    printed.lines().any(|line| {
+        line.starts_with("eval: container ") || line.starts_with("eval: image ctx-eval:")
+    })
+}
 
 /// The suffix scripts/eval gave its image and containers, read from container `name`, the one of
 /// case [`CASE`] run `n`: `ctx-eval-<suffix>-<case>-<n>`.
@@ -65,6 +72,7 @@ fn the_container_path_mounts_the_case_read_only_and_passes_settings_by_name() ->
         )),
         "{printed}"
     );
+    // C-eval's line whole, last: its figures are the point, and the README gives its text.
     assert_eq!(
         printed.lines().last().unwrap_or_default(),
         "eval: 1 cases, k=1: pass^k 1.000 (95% interval 0.025–1.000), per-run pass rate 1.000"
@@ -144,9 +152,11 @@ fn a_cost_stop_removes_each_container_one_still_being_created_among_them() -> Re
     kill_all(&survivors);
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(printed.contains("passed --max-cost $1\n"), "{printed}");
+    // The stop names the cap, $1, last.
+    let stop = figures_after(&printed, "eval: stopping: ")?;
+    assert_eq!(stop.last(), Some(&"1"), "{printed}");
     assert!(!printed.contains("pass^k"), "{printed}");
-    assert!(!printed.contains("may remain"), "{printed}");
+    assert!(!names_a_remainder(&printed), "{printed}");
     assert!(
         left.is_empty(),
         "a container outlived the stop: {left:?}\n{log}"
@@ -202,12 +212,20 @@ fn a_container_and_an_image_the_eval_cannot_remove_are_named() -> Result<()> {
     assert_eq!(left, [name.as_str()], "the container named is the one left");
     assert_eq!(images.len(), 1, "{images:?}");
     let summary = fs::read_to_string(rig.root.join("out/summary.txt"))?;
-    for warning in [
-        format!("eval: container {name} may remain; remove it with docker rm -f {name}\n"),
-        format!("eval: image {built} may remain; remove it with docker image rm {built}\n"),
-    ] {
-        assert!(printed.contains(&warning), "{printed}");
-        assert!(summary.contains(&warning), "{summary}");
+    // Each is named with the command that removes it, in the output and in summary.txt.
+    for said in [&printed, &summary] {
+        printed_line_holds(
+            said,
+            &format!("eval: container {name} "),
+            &[&format!("docker rm -f {name}")],
+            &[],
+        )?;
+        printed_line_holds(
+            said,
+            &format!("eval: image {built} "),
+            &[&format!("docker image rm {built}")],
+            &[],
+        )?;
     }
     assert!(survivors.is_empty(), "{survivors:#?}");
     Ok(())
@@ -246,7 +264,7 @@ fn a_signal_during_a_create_removes_the_container_once_it_exists() -> Result<()>
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
     assert!(printed.contains("eval: stopped by a signal\n"), "{printed}");
-    assert!(!printed.contains("may remain"), "{printed}");
+    assert!(!names_a_remainder(&printed), "{printed}");
     assert!(
         left.is_empty(),
         "the container the create made after the signal remains: {left:?}\n{log}"
@@ -308,10 +326,8 @@ fn the_cost_watch_goes_on_while_a_create_is_held() -> Result<()> {
         "the eval did not stop while the create was held:\n{printed}\n{log}"
     );
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: stopping: observed model cost $1.500000 passed --max-cost $1\n"),
-        "{printed}"
-    );
+    // The reading the stop was decided on, run 1's $1.50, and the cap, $1.
+    printed_line_holds(&printed, "eval: stopping: ", &[], &["1.500000", "1"])?;
     let held = log
         .lines()
         .find_map(|line| {
@@ -325,12 +341,13 @@ fn the_cost_watch_goes_on_while_a_create_is_held() -> Result<()> {
             .any(|line| line == format!("create-released {held}")),
         "{log}"
     );
-    assert!(
-        printed.contains(&format!(
-            "eval: container {held} may remain; remove it with docker rm -f {held}\n"
-        )),
-        "{printed}"
-    );
+    // The held create's container is named with the command that removes it.
+    printed_line_holds(
+        &printed,
+        &format!("eval: container {held} "),
+        &[&format!("docker rm -f {held}")],
+        &[],
+    )?;
     assert!(survivors.is_empty(), "{survivors:#?}");
     Ok(())
 }
@@ -360,10 +377,8 @@ fn a_stop_removes_every_container_at_once() -> Result<()> {
     kill_all(&survivors);
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: stopping: observed model cost $3.000000 passed --max-cost $2\n"),
-        "{printed}"
-    );
+    // The reading the stop was decided on, both runs' $1.50, and the cap, $2.
+    printed_line_holds(&printed, "eval: stopping: ", &[], &["3.000000", "2"])?;
     let created = rig.docker_names("created")?;
     let [first, other] = created.as_slice() else {
         anyhow::bail!("two containers: {created:?}");

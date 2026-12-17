@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::rig::files;
-use super::{eval, repo, support, text};
+use super::{eval, line_holds, printed_line_holds, repo, some_line_names, support, text};
 
 /// Search recall counts each expected record found in its query's top results and names the ctx
 /// it ran. A queries file that expects a path no hit can name is refused, as it would otherwise
@@ -44,32 +44,41 @@ fn search_recall_counts_each_expected_record_in_the_top_results() -> Result<()> 
         )),
         "{printed}"
     );
-    assert!(
-        printed.contains("eval: search query 1: 1 of 1 expected records in the top 10: snapshot permission partner\n"),
-        "{printed}"
-    );
-    assert!(
-        printed.contains("eval: search query 2: 1 of 2 expected records in the top 10: grader pinned calibration\n"),
-        "the record no good answer holds counts as missed: {printed}"
-    );
-    assert_eq!(
+    // Each query by its number and text, with its expected records found of its expected, in its
+    // top 10.
+    printed_line_holds(
+        &printed,
+        "eval: search query 1: ",
+        &["snapshot permission partner"],
+        &["1", "1", "10"],
+    )?;
+    printed_line_holds(
+        &printed,
+        "eval: search query 2: ",
+        &["grader pinned calibration"],
+        &["1", "2", "10"],
+    )
+    .context("the record no good answer holds counts as missed")?;
+    // Last, the recall over 2 queries at 10, 0.667 with its interval, 2 of 3 expected records.
+    line_holds(
         printed.lines().last().unwrap_or_default(),
-        "eval: search: 2 queries, recall@10 0.667 (95% interval 0.094–0.992), 2 of 3 expected records"
-    );
+        "eval: search: ",
+        &[],
+        &["2", "10", "0.667", "95", "0.094", "0.992", "2", "3"],
+    )?;
     let record = "questions/which-proofs-team-b-takes.md";
-    let unnamed = "which is not a record path as ctx's hits name one";
-    for (path, want) in [
+    let tree = repo().join("probes/replay/tree").display().to_string();
+    // Each refusal names the query line, 1, the path it expects, and why no hit can name it.
+    let unnamed = ["record path"];
+    for (path, why) in [
         (
             "questions/no-such-record.md".to_owned(),
-            "which is not a record of",
+            &["record", tree.as_str()][..],
         ),
-        (format!("./{record}"), unnamed),
-        (format!("questions/../{record}"), unnamed),
-        (format!("/{record}"), unnamed),
-        (
-            "schemas/question.yaml".to_owned(),
-            "is not a markdown record",
-        ),
+        (format!("./{record}"), &unnamed[..]),
+        (format!("questions/../{record}"), &unnamed[..]),
+        (format!("/{record}"), &unnamed[..]),
+        ("schemas/question.yaml".to_owned(), &["markdown record"][..]),
     ] {
         fs::write(
             &queries,
@@ -77,12 +86,9 @@ fn search_recall_counts_each_expected_record_in_the_top_results() -> Result<()> 
         )?;
         let refused = search()?;
         assert_eq!(refused.status.code(), Some(2), "{path}: {}", text(&refused));
-        assert!(
-            text(&refused).contains(&format!("query line 1 expects {path}, "))
-                && text(&refused).contains(want),
-            "{path}: {}",
-            text(&refused)
-        );
+        let mut names = vec!["1", path.as_str()];
+        names.extend(why);
+        some_line_names(&text(&refused), &names).context(path.clone())?;
         assert!(
             !text(&refused).contains("recall@"),
             "{path}: {}",

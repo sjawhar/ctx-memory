@@ -8,7 +8,10 @@ use std::process::Command;
 use anyhow::{Context as _, Result};
 
 use super::rig::{kill_all, Rig, CASE};
-use super::{free_ports, support, text};
+use super::{
+    figures_after, free_ports, line_holds, line_of, printed_line_holds, some_line_names, support,
+    text,
+};
 
 /// A stop at --max-cost ends every run, a runner that ignores TERM among them, and the eval exits
 /// soon after, with no summary. A run that ignores TERM keeps its run-case.sh waiting too, so
@@ -36,16 +39,13 @@ fn the_cost_cap_stops_every_run_and_leaves_no_summary() -> Result<()> {
     );
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: stopping: observed model cost $3.000000 passed --max-cost $1\n")
-            || printed
-                .contains("eval: stopping: observed model cost $1.500000 passed --max-cost $1\n"),
-        "{printed}"
-    );
-    assert!(
-        printed.contains("eval: incomplete: the model cost passed --max-cost $1; spent $"),
-        "{printed}"
-    );
+    // The stop names the reading it was decided on, one run's turn or both runs', and the cap.
+    let stop = line_of(&printed, "eval: stopping: ")?;
+    line_holds(stop, "eval: stopping: ", &[], &["3.000000", "1"])
+        .or_else(|_| line_holds(stop, "eval: stopping: ", &[], &["1.500000", "1"]))?;
+    // Incomplete, for the cap of $1.
+    let incomplete = figures_after(&printed, "eval: incomplete: ")?;
+    assert_eq!(incomplete.first(), Some(&"1"), "{printed}");
     assert!(!printed.contains("pass^k"), "{printed}");
     let survivors = rig.survivors()?;
     assert!(
@@ -61,10 +61,11 @@ fn the_cost_cap_stops_every_run_and_leaves_no_summary() -> Result<()> {
     )?;
     let printed = text(&unknown);
     assert_eq!(unknown.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: stopping: a turn has no numeric cost"),
-        "{printed}"
-    );
+    // The stop names the turn with no numeric cost; what it had observed by then varies.
+    some_line_names(
+        line_of(&printed, "eval: stopping: ")?,
+        &["turn", "numeric cost"],
+    )?;
     // So does a cost below 0, which would lower the sum the cap reads.
     let negative = rig.run(
         "out-negative",
@@ -74,10 +75,10 @@ fn the_cost_cap_stops_every_run_and_leaves_no_summary() -> Result<()> {
     )?;
     let printed = text(&negative);
     assert_eq!(negative.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: stopping: a turn has no numeric cost"),
-        "{printed}"
-    );
+    some_line_names(
+        line_of(&printed, "eval: stopping: ")?,
+        &["turn", "numeric cost"],
+    )?;
     let survivors = rig.survivors()?;
     assert!(survivors.is_empty(), "{survivors:#?}");
     Ok(())
@@ -172,10 +173,8 @@ fn a_cost_stop_ends_a_lease_child_in_its_own_process_group() -> Result<()> {
     kill_all(&survivors);
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: stopping: observed model cost $1.500000 passed --max-cost $1\n"),
-        "{printed}"
-    );
+    // The reading the stop was decided on, $1.50, and the cap, $1.
+    printed_line_holds(&printed, "eval: stopping: ", &[], &["1.500000", "1"])?;
     let ids = |path: &Path| -> Result<Vec<u32>> {
         Ok(fs::read_to_string(path)?
             .split_whitespace()
@@ -216,10 +215,8 @@ fn the_cost_stop_sums_runs_in_parallel_that_each_stay_under_the_cap() -> Result<
     kill_all(&survivors);
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: stopping: observed model cost $1.500000 passed --max-cost $1\n"),
-        "{printed}"
-    );
+    // The reading the stop was decided on, both runs' $0.75, and the cap, $1.
+    printed_line_holds(&printed, "eval: stopping: ", &[], &["1.500000", "1"])?;
     let calls = rig.calls();
     for n in 1..=2 {
         assert!(
@@ -255,13 +252,22 @@ fn the_cost_stop_counts_finished_runs_and_retried_attempts() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    for line in [
-        format!("eval: case {CASE} run 1: pass 2 of 2 expectations met\n"),
-        format!("eval: case {CASE} run 2: could not be set up (exit 3: eval-run: cannot read the thread state's reviews); trying once more\n"),
-        "eval: stopping: observed model cost $1.125000 passed --max-cost $1\n".to_owned(),
-    ] {
-        assert!(printed.contains(&line), "{line:?}: {printed}");
-    }
+    assert!(
+        printed.contains(&format!(
+            "eval: case {CASE} run 1: pass 2 of 2 expectations met\n"
+        )),
+        "{printed}"
+    );
+    // Run 2's first attempt has no verdict (exit 3, the thread state's reviews) and is retried.
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 2: could not be set up "),
+        &["thread state", "reviews"],
+        &["3"],
+    )?;
+    // The reading the stop was decided on, run 1's, the retried attempt's and the retry's $0.375
+    // each, and the cap, $1.
+    printed_line_holds(&printed, "eval: stopping: ", &[], &["1.125000", "1"])?;
     assert_eq!(
         fs::read_to_string(rig.root.join("out/retries.tsv"))?,
         format!("{CASE}\t2\t1\t0.375000\t1\t0\t0.000000\t0\n")
@@ -289,14 +295,15 @@ fn the_incomplete_line_counts_a_turn_that_ends_during_the_stop() -> Result<()> {
     kill_all(&survivors);
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("eval: stopping: observed model cost $1.500000 passed --max-cost $1\n"),
-        "{printed}"
-    );
-    assert!(
-        printed.contains("eval: incomplete: the model cost passed --max-cost $1; spent $1.750000 in all; 0 of 1 runs scored, so no summary\n"),
-        "{printed}"
-    );
+    // The reading the stop was decided on, $1.50, and the cap, $1.
+    printed_line_holds(&printed, "eval: stopping: ", &[], &["1.500000", "1"])?;
+    // Incomplete for the cap of $1, having spent $1.75 with the late turn; 0 of 1 runs scored.
+    printed_line_holds(
+        &printed,
+        "eval: incomplete: ",
+        &[],
+        &["1", "1.750000", "0", "1"],
+    )?;
     assert!(survivors.is_empty(), "{survivors:#?}");
     Ok(())
 }

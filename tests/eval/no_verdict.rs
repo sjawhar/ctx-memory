@@ -7,7 +7,26 @@ use std::fs;
 use anyhow::{Context as _, Result};
 
 use super::rig::{tree_hash, Rig, CASE, RECORD};
-use super::{support, text};
+use super::{printed_line_holds, refusal_holds, support, text};
+
+/// Checks that run 1 of case [`CASE`] had no verdict twice: the line of the attempt tried once more
+/// and the error after the second, each naming `names` with the exit status 3 and then `figures`.
+fn no_verdict_twice(printed: &str, names: &[&str], figures: &[&str]) -> Result<()> {
+    let mut all = vec!["3"];
+    all.extend(figures);
+    printed_line_holds(
+        printed,
+        &format!("eval: case {CASE} run 1: could not be set up "),
+        names,
+        &all,
+    )?;
+    printed_line_holds(
+        printed,
+        &format!("eval: case {CASE} run 1: error: "),
+        names,
+        &all,
+    )
+}
 
 /// A case tree that holds a symlink is a case built wrong: `cp -R` keeps the link, so a read
 /// through it would leave the copy. The run has no verdict before anything is served, and the
@@ -22,13 +41,7 @@ fn a_case_tree_with_a_symlink_has_no_verdict() -> Result<()> {
     let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let why = "exit 3: eval-run: the case's tree holds the symlink(s): tree/questions/elsewhere.md";
-    for line in [
-        format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
-        format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
-    ] {
-        assert!(printed.contains(&line), "{line}: {printed}");
-    }
+    no_verdict_twice(&printed, &["symlink", "tree/questions/elsewhere.md"], &[])?;
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
     Ok(())
 }
@@ -39,18 +52,18 @@ fn a_case_tree_with_a_symlink_has_no_verdict() -> Result<()> {
 /// harness writes.
 #[test]
 fn a_case_whose_tree_or_data_is_a_link_writes_nothing_through_it() -> Result<()> {
-    for (label, link, target, why) in [
+    for (label, link, target, names) in [
         (
             "eval-case-tree-link",
             "tree",
             "real-tree",
-            "the case's tree is a symlink",
+            &["tree", "symlink"][..],
         ),
         (
             "eval-case-window-link",
             "data/windows/20261101T010000Z-0000",
             "real-window",
-            "the case's data holds the symlink(s): data/windows/20261101T010000Z-0000",
+            &["symlink", "data/windows/20261101T010000Z-0000"][..],
         ),
     ] {
         let rig = Rig::new(label)?;
@@ -64,13 +77,14 @@ fn a_case_whose_tree_or_data_is_a_link_writes_nothing_through_it() -> Result<()>
         let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
         let printed = text(&output);
         assert_eq!(output.status.code(), Some(1), "{label}: {printed}");
-        let why = format!("exit 3: eval-run: {why}");
-        assert!(
-            printed.contains(&format!(
-                "eval: case {CASE} run 1: error: could not be set up twice ({why})\n"
-            )),
-            "{label}: {printed}"
-        );
+        // No verdict twice (exit 3), naming the link.
+        printed_line_holds(
+            &printed,
+            &format!("eval: case {CASE} run 1: error: "),
+            names,
+            &["3"],
+        )
+        .context(label)?;
         assert_eq!(rig.calls(), "", "{label}: no runner started: {printed}");
         assert!(
             !outside.join(".git").exists(),
@@ -106,13 +120,12 @@ fn a_symlink_is_refused_whatever_the_scratch_directory_is_named() -> Result<()> 
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let why = "exit 3: eval-run: the case's tree holds the symlink(s): tree/questions/ext";
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: error: could not be set up twice ({why})\n"
-        )),
-        "{printed}"
-    );
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: error: "),
+        &["symlink", "tree/questions/ext"],
+        &["3"],
+    )?;
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
     Ok(())
 }
@@ -135,13 +148,8 @@ fn an_older_ctx_leaves_the_run_no_verdict() -> Result<()> {
     let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let why = "exit 3: eval-run: the image's ctx is 0.4.16, older than the 0.4.18 this eval reads results by";
-    for line in [
-        format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
-        format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
-    ] {
-        assert!(printed.contains(&line), "{line}: {printed}");
-    }
+    // The image's ctx, 0.4.16, and the 0.4.18 the eval reads results by.
+    no_verdict_twice(&printed, &["ctx"], &["0.4.16", "0.4.18"])?;
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
     Ok(())
 }
@@ -160,12 +168,12 @@ fn an_unreadable_end_state_record_leaves_the_run_without_a_verdict() -> Result<(
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains(&format!(
-            "eval: case {CASE} run 1: error: could not be set up twice (exit 3: eval-run: ctx record show could not read the frontmatter of questions/broken.md in the end state)"
-        )),
-        "{printed}"
-    );
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: error: "),
+        &["ctx record show", "frontmatter", "questions/broken.md"],
+        &["3"],
+    )?;
     assert!(!printed.contains("pass^k"), "{printed}");
     // Both attempts' turns count in the cost the eval spent.
     let retries = fs::read_to_string(rig.root.join("out/retries.tsv"))?;
@@ -186,10 +194,12 @@ fn a_failed_pending_read_leaves_the_windows_run_without_a_verdict() -> Result<()
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("(exit 3: eval-run: ctx pending failed, so the windows left are unknown)"),
-        "{printed}"
-    );
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: error: "),
+        &["ctx pending", "failed"],
+        &["3"],
+    )?;
     assert!(!printed.contains("pass^k"), "{printed}");
     Ok(())
 }
@@ -207,14 +217,14 @@ fn a_case_without_its_source_and_labeller_is_refused() -> Result<()> {
             &["--max-cost", "5"],
             &[],
         )?;
-        let printed = text(&output);
-        assert_eq!(output.status.code(), Some(2), "{bad}: {printed}");
-        assert!(
-            printed.contains(&format!(
-                "eval: case {CASE}: labels.json is not an object naming its source and its labeller, each a non-empty string"
-            )),
-            "{bad}: {printed}"
-        );
+        refusal_holds(
+            &output,
+            2,
+            &format!("eval: case {CASE}: "),
+            &["labels.json", "source", "labeller"],
+            &[],
+        )
+        .context(bad)?;
     }
     assert_eq!(rig.calls(), "", "no run started");
     Ok(())
@@ -227,14 +237,17 @@ fn a_case_without_its_source_and_labeller_is_refused() -> Result<()> {
 fn a_case_whose_expect_txt_the_scorer_cannot_read_is_refused() -> Result<()> {
     let rig = Rig::new("eval-run-expect")?;
     let expect = rig.cases.join(CASE).join("expect.txt");
-    for (n, (bad, want)) in [
+    // The line expect.txt cannot read, by its number, and what is wrong with it.
+    for (n, (bad, names, line)) in [
         (
             format!("{RECORD}\t!changed\tYes\n"),
-            "expect.txt line 1: changed is yes or no",
+            &["expect.txt", "changed", "yes", "no"][..],
+            "1",
         ),
         (
             format!("# a note\n  \n{RECORD}\tstatus\n"),
-            "expect.txt line 3 is not <path>",
+            &["expect.txt", "<path>"][..],
+            "3",
         ),
     ]
     .iter()
@@ -242,12 +255,8 @@ fn a_case_whose_expect_txt_the_scorer_cannot_read_is_refused() -> Result<()> {
     {
         fs::write(&expect, bad)?;
         let output = rig.run(&format!("out-{n}"), "1", &["--max-cost", "5"], &[])?;
-        let printed = text(&output);
-        assert_eq!(output.status.code(), Some(2), "{bad}: {printed}");
-        assert!(
-            printed.contains(&format!("eval: case {CASE}: {want}")),
-            "{bad}: {printed}"
-        );
+        refusal_holds(&output, 2, &format!("eval: case {CASE}: "), names, &[*line])
+            .with_context(|| format!("{bad:?}"))?;
     }
     assert_eq!(rig.calls(), "", "no run started");
     Ok(())
@@ -267,10 +276,12 @@ fn an_invalid_review_array_has_no_verdict() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("cannot read the thread state's reviews"),
-        "{printed}"
-    );
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: error: "),
+        &["thread state", "reviews"],
+        &["3"],
+    )?;
     assert!(!printed.contains("pass^k"), "{printed}");
     // The runner reads an absent reviews list as none (runner/lib/threads.sh, load_thread_state),
     // and so does the harness: that state leaves the run its verdict.
@@ -310,10 +321,12 @@ fn a_pending_answer_without_a_window_array_has_no_verdict() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    assert!(
-        printed.contains("cannot read the windows ctx pending lists"),
-        "{printed}"
-    );
+    printed_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: error: "),
+        &["windows", "ctx pending"],
+        &["3"],
+    )?;
     assert!(!printed.contains("pass^k"), "{printed}");
     Ok(())
 }
@@ -399,13 +412,7 @@ fn a_failed_ctx_thread_leaves_a_windows_run_no_verdict() -> Result<()> {
     )?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let why = "exit 3: eval-run: ctx thread failed, so the thread keys of the case's pointers are unknown";
-    for line in [
-        format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
-        format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
-    ] {
-        assert!(printed.contains(&line), "{line}: {printed}");
-    }
+    no_verdict_twice(&printed, &["ctx thread", "failed"], &[])?;
     assert!(!printed.contains("pass^k"), "{printed}");
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
     Ok(())
@@ -427,13 +434,8 @@ fn a_pointer_the_cases_data_lacks_leaves_the_run_no_verdict() -> Result<()> {
     let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let why = "exit 3: eval-run: the case's data holds no message of the thread(s) of: echo:NOPE/1";
-    for line in [
-        format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
-        format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
-    ] {
-        assert!(printed.contains(&line), "{line}: {printed}");
-    }
+    // The pointer whose thread the case's data holds no message of.
+    no_verdict_twice(&printed, &["message", "echo:NOPE/1"], &[])?;
     assert!(!printed.contains("pass^k"), "{printed}");
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
     Ok(())
@@ -455,13 +457,7 @@ fn an_answer_naming_no_thread_leaves_the_run_no_verdict() -> Result<()> {
     let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    let why = "exit 3: eval-run: ctx thread names no thread for the case's pointers";
-    for line in [
-        format!("eval: case {CASE} run 1: could not be set up ({why}); trying once more\n"),
-        format!("eval: case {CASE} run 1: error: could not be set up twice ({why})\n"),
-    ] {
-        assert!(printed.contains(&line), "{line}: {printed}");
-    }
+    no_verdict_twice(&printed, &["ctx thread", "no thread"], &[])?;
     assert!(!printed.contains("pass^k"), "{printed}");
     assert_eq!(rig.calls(), "", "no runner started: {printed}");
     Ok(())

@@ -4,13 +4,12 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::scoring::replay_run;
-use super::{eval, support, text};
+use super::{cost_holds, eval, line_holds, refusal_holds, some_line_names, support, text};
 
 /// The `cases` of a plan.json for `ids`: each case names no unit.
 fn planned_cases(ids: &[&str]) -> Value {
@@ -82,17 +81,18 @@ fn out_of_cases(
     Ok(dir)
 }
 
-/// `summarize` over out directories `dirs`, refused: no line on standard output, and standard
-/// error the one line `eval: <want>`.
-fn refused_summary(root: &Path, dirs: &[PathBuf], want: &str) -> Result<()> {
+/// `summarize` over out directories `dirs`, refused as [`refusal_holds`] checks: exit 2, no line
+/// on standard output, and on standard error one line that starts with `prefix`, names `names`
+/// and prints `figures`.
+fn refused_summary(
+    root: &Path,
+    dirs: &[PathBuf],
+    prefix: &str,
+    names: &[&str],
+    figures: &[&str],
+) -> Result<()> {
     let output = eval(root, root).arg("summarize").args(dirs).output()?;
-    assert_eq!(output.status.code(), Some(2), "{want}: {}", text(&output));
-    assert!(output.stdout.is_empty(), "{want}: {}", text(&output));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!("eval: {want}\n")
-    );
-    Ok(())
+    refusal_holds(&output, 2, prefix, names, figures)
 }
 
 /// The units line of `summarize` over out directories `dirs`.
@@ -136,11 +136,27 @@ fn the_summary_is_pass_k_with_its_clopper_pearson_interval_last() -> Result<()> 
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let printed = String::from_utf8(output.stdout)?;
     let lines: Vec<&str> = printed.lines().collect();
+    let [cost, rate, units, cases] = lines.as_slice() else {
+        anyhow::bail!("four summary lines: {printed}");
+    };
+    cost_holds(
+        cost,
+        &[
+            "2.500000", "6", "0.416667", "14", "0", "1", "0.000000", "0", "0.000000", "0.000000",
+            "0", "0.750000", "2", "1", "3.250000",
+        ],
+    )?;
+    line_holds(
+        rate,
+        "eval: per-run pass rate ",
+        &[],
+        &["0.500", "95", "0.118", "0.882", "3", "6"],
+    )?;
+    // The units and C-eval lines whole, last: their figures are the point, and the README gives
+    // their text.
     assert_eq!(
-        lines,
+        [*units, *cases],
         [
-            "eval: cost $2.500000 over 6 runs ($0.416667 a run), 14 turns, 0 turns with no cost, 1 runs with no cost line; judge $0.000000 in 0 calls, $0.000000 a run (calibration $0.000000 in 0 calls); $0.750000 more in 2 retried attempts, 1 with no cost line; total $3.250000",
-            "eval: per-run pass rate 0.500 (95% interval 0.118–0.882), 3 of 6 runs",
             "eval: 3 units, k=2: pass^k 0.333 (95% interval 0.008–0.906)",
             "eval: 3 cases, k=2: pass^k 0.333 (95% interval 0.008–0.906), per-run pass rate 0.500",
         ]
@@ -153,25 +169,28 @@ fn the_summary_is_pass_k_with_its_clopper_pearson_interval_last() -> Result<()> 
         "a\t1\tpass\t0.5\t3\t0\t1\t10\t0\nb\t1\tpass\t0.5\t3\t0\t1\t10\t0\n",
     )?;
     let incomplete = eval(&root, &root).arg("summarize").arg(&out).output()?;
-    assert_ne!(incomplete.status.code(), Some(0), "{}", text(&incomplete));
-    assert!(
-        text(&incomplete).contains(
-            "does not hold each run its plan.json asks for (2 cases, k=3) once: it lacks a run 2, a run 3, b run 2, b run 3\n"
-        ),
-        "{}",
-        text(&incomplete)
-    );
+    let out_name = out.display().to_string();
+    // The directory, its plan's 2 cases and k=3, and each run it lacks.
+    refusal_holds(
+        &incomplete,
+        2,
+        "eval: ",
+        &[&out_name, "plan.json", "a run 2, a run 3, b run 2, b run 3"],
+        &["2", "3"],
+    )?;
     // So does a case its plan names that holds no run, and an out directory with no plan.
     fs::write(out.join("plan.json"), plan(&["a", "b", "c"], 1))?;
     let missing = eval(&root, &root).arg("summarize").arg(&out).output()?;
     assert_ne!(missing.status.code(), Some(0), "{}", text(&missing));
     fs::remove_file(out.join("plan.json"))?;
     let unplanned = eval(&root, &root).arg("summarize").arg(&out).output()?;
-    assert!(
-        text(&unplanned).contains("has no plan.json or runs.tsv"),
-        "{}",
-        text(&unplanned)
-    );
+    refusal_holds(
+        &unplanned,
+        2,
+        "eval: ",
+        &[&out_name, "plan.json", "runs.tsv"],
+        &[],
+    )?;
     Ok(())
 }
 
@@ -209,25 +228,27 @@ fn split_out_directories_agree_on_image_and_model_and_hold_readable_lines() -> R
             .arg(&other)
             .output()
     };
-    for (bad, want) in [
+    // What the directories disagree on, and each one's value.
+    for (bad, names) in [
         (
             plan(&["d"], "ctx:other", "", json!(2)),
-            "the out directories ran different images: ctx:other, installed",
+            ["images", "ctx:other", "installed"],
         ),
         (
             plan(&["d"], "installed", "x/y", json!(2)),
-            "the out directories ran different models: (named by the image), x/y",
-        ),
-        (
-            plan(&["d"], "installed", "", json!("2")),
-            "plan.json is not as scripts/eval run writes it",
+            ["models", "(named by the image)", "x/y"],
         ),
     ] {
         fs::write(other.join("plan.json"), &bad)?;
-        let output = summarize()?;
-        assert_ne!(output.status.code(), Some(0), "{bad}: {}", text(&output));
-        assert!(text(&output).contains(want), "{bad}: {}", text(&output));
+        refusal_holds(&summarize()?, 2, "eval: ", &names, &[]).context(bad)?;
     }
+    fs::write(
+        other.join("plan.json"),
+        plan(&["d"], "installed", "", json!("2")),
+    )?;
+    let text_k = summarize()?;
+    assert_ne!(text_k.status.code(), Some(0), "{}", text(&text_k));
+    some_line_names(&text(&text_k), &[&format!("{}/plan.json", other.display())])?;
     fs::write(
         other.join("plan.json"),
         plan(&["d"], "installed", "", json!(2)),
@@ -242,11 +263,7 @@ fn split_out_directories_agree_on_image_and_model_and_hold_readable_lines() -> R
     fs::write(other.join("runs.tsv"), runs("d", "$0.5"))?;
     let unreadable = summarize()?;
     assert_ne!(unreadable.status.code(), Some(0), "{}", text(&unreadable));
-    assert!(
-        text(&unreadable).contains("cannot read a line of runs.tsv: d\t1\tpass\t$0.5"),
-        "{}",
-        text(&unreadable)
-    );
+    some_line_names(&text(&unreadable), &["runs.tsv", "d\t1\tpass\t$0.5"])?;
     Ok(())
 }
 
@@ -259,22 +276,23 @@ fn a_summary_refuses_other_runs_than_the_plans_even_as_many() -> Result<()> {
     let out = root.join("out");
     fs::create_dir_all(&out)?;
     // A plan of cases a and b, its k, the runs the directory holds (case and run), and the
-    // difference the refusal names.
-    for (k, runs, want) in [
+    // difference the refusal names: the runs it lacks, those its plan does not ask for, and
+    // those it holds twice.
+    for (k, runs, difference) in [
         (
             2,
             &["a\t1", "a\t1", "b\t1", "b\t2"][..],
-            "it lacks a run 2; it holds a run 1 twice",
+            &["lacks", "a run 2", "a run 1", "twice"][..],
         ),
         (
             1,
             &["a\t1", "c\t1"][..],
-            "it lacks b run 1; its plan does not ask for c run 1",
+            &["lacks", "b run 1", "ask for", "c run 1"][..],
         ),
         (
             2,
             &["a\t1", "a\t2", "b\t1", "b\t3"][..],
-            "it lacks b run 2; its plan does not ask for b run 3",
+            &["lacks", "b run 2", "ask for", "b run 3"][..],
         ),
     ] {
         fs::write(out.join("plan.json"), plan_json(&["a", "b"], k, "replay"))?;
@@ -284,19 +302,17 @@ fn a_summary_refuses_other_runs_than_the_plans_even_as_many() -> Result<()> {
         });
         fs::write(out.join("runs.tsv"), lines)?;
         let output = eval(&root, &root).arg("summarize").arg(&out).output()?;
-        let printed = text(&output);
-        assert_eq!(output.status.code(), Some(2), "{want}: {printed}");
-        assert!(
-            output.stdout.is_empty(),
-            "{want}: a line before the refusal: {printed}"
-        );
-        assert!(
-            printed.contains(&format!(
-                "eval: {} does not hold each run its plan.json asks for (2 cases, k={k}) once: {want}\n",
-                out.display()
-            )),
-            "{want}: {printed}"
-        );
+        // The directory, its plan's 2 cases and k, then the difference.
+        let mut names = vec!["plan.json"];
+        names.extend(difference);
+        refusal_holds(
+            &output,
+            2,
+            &format!("eval: {} ", out.display()),
+            &names,
+            &["2", &k.to_string()],
+        )
+        .with_context(|| format!("{difference:?}"))?;
     }
     Ok(())
 }
@@ -343,11 +359,28 @@ fn shards_summarise_as_the_whole_eval_and_refuse_other_plans() -> Result<()> {
     let unsplit = summarize(&[&whole])?;
     assert_eq!(unsplit.status.code(), Some(0), "{}", text(&unsplit));
     let unsplit = String::from_utf8(unsplit.stdout)?;
+    let lines: Vec<&str> = unsplit.lines().collect();
+    let [cost, rate, units, cases] = lines.as_slice() else {
+        anyhow::bail!("four summary lines: {unsplit}");
+    };
+    cost_holds(
+        cost,
+        &[
+            "2.500000", "6", "0.416667", "14", "0", "1", "0.000000", "0", "0.000000", "0.000000",
+            "0", "0.875000", "2", "0", "3.375000",
+        ],
+    )?;
+    line_holds(
+        rate,
+        "eval: per-run pass rate ",
+        &[],
+        &["0.500", "95", "0.118", "0.882", "3", "6"],
+    )?;
+    // The units and C-eval lines whole, last: their figures are the point, and the README gives
+    // their text.
     assert_eq!(
-        unsplit.lines().collect::<Vec<_>>(),
+        [*units, *cases],
         [
-            "eval: cost $2.500000 over 6 runs ($0.416667 a run), 14 turns, 0 turns with no cost, 1 runs with no cost line; judge $0.000000 in 0 calls, $0.000000 a run (calibration $0.000000 in 0 calls); $0.875000 more in 2 retried attempts, 0 with no cost line; total $3.375000",
-            "eval: per-run pass rate 0.500 (95% interval 0.118–0.882), 3 of 6 runs",
             "eval: 3 units, k=2: pass^k 0.333 (95% interval 0.008–0.906)",
             "eval: 3 cases, k=2: pass^k 0.333 (95% interval 0.008–0.906), per-run pass rate 0.500",
         ]
@@ -355,43 +388,86 @@ fn shards_summarise_as_the_whole_eval_and_refuse_other_plans() -> Result<()> {
     let split = summarize(&[&first, &second])?;
     assert_eq!(split.status.code(), Some(0), "{}", text(&split));
     assert_eq!(String::from_utf8(split.stdout)?, unsplit);
-    let refused: [(&[&str], u32, &str, String, &str); 3] = [
-        (
-            &["c"],
-            3,
-            "replay",
-            format!("{c}c\t3\tfail\t1\t4\t0\t2\t10\t1\n"),
-            "the out directories ask for different k: 2, 3",
-        ),
-        (
-            &["c"],
-            2,
-            "windows",
-            c.to_owned(),
-            "the out directories ran different engines: replay, windows",
-        ),
-        (
-            &["b", "c"],
-            2,
-            "replay",
-            format!("{b}{c}"),
-            "a case is in more than one out directory: b",
-        ),
-    ];
-    for (ids, k, engine, runs, want) in refused {
-        let other = shard("other", ids, k, engine, &runs, "")?;
+    // What the shards disagree on, and each one's value.
+    let refused = |ids: &[&str],
+                   k: u32,
+                   engine: &str,
+                   runs: &str,
+                   names: &[&str],
+                   figures: &[&str]|
+     -> Result<()> {
+        let other = shard("other", ids, k, engine, runs, "")?;
         let output = summarize(&[&first, &other])?;
-        let printed = text(&output);
-        assert_eq!(output.status.code(), Some(2), "{want}: {printed}");
-        assert!(
-            output.stdout.is_empty(),
-            "{want}: a line before the refusal: {printed}"
-        );
-        assert!(
-            printed.contains(&format!("eval: {want}\n")),
-            "{want}: {printed}"
-        );
-    }
+        refusal_holds(&output, 2, "eval: ", names, figures).with_context(|| format!("{names:?}"))
+    };
+    refused(
+        &["c"],
+        3,
+        "replay",
+        &format!("{c}c\t3\tfail\t1\t4\t0\t2\t10\t1\n"),
+        &["k"],
+        &["2", "3"],
+    )?;
+    refused(
+        &["c"],
+        2,
+        "windows",
+        c,
+        &["engines", "replay", "windows"],
+        &[],
+    )?;
+    refused(
+        &["b", "c"],
+        2,
+        "replay",
+        &format!("{b}{c}"),
+        &["case", "b"],
+        &[],
+    )?;
+    Ok(())
+}
+
+/// The summary of [`the_units_line_spans_split_out_directories`]'s two shards, in order: the cost
+/// line, its calibrations summed across the 2 shards; the per-run rate; the lowest agreement of
+/// the shards' and the calibration of that shard; then the units and C-eval lines whole, their
+/// figures being the point and the README giving their text.
+fn spanned_summary_holds(printed: &str) -> Result<()> {
+    let lines: Vec<&str> = printed.lines().collect();
+    let [cost, rate, agreement, interval, units, cases] = lines.as_slice() else {
+        anyhow::bail!("six summary lines: {printed}");
+    };
+    cost_holds(
+        cost,
+        &[
+            "2.000000", "4", "0.500000", "12", "0", "0", "0.500000", "4", "0.125000", "0.200000",
+            "24", "2", "0.150000", "1", "0", "2.850000",
+        ],
+    )?;
+    line_holds(
+        rate,
+        "eval: per-run pass rate ",
+        &[],
+        &["0.750", "95", "0.194", "0.994", "3", "4"],
+    )?;
+    line_holds(
+        agreement,
+        "eval: judge claude-opus-5-5: agreement ",
+        &[],
+        &["0.750", "12"],
+    )?;
+    line_holds(
+        interval,
+        "eval: judge agreement 95% interval ",
+        &["8fb826b2847f", "shard of lowest agreement"],
+        &["0.428", "0.945", "0.100000"],
+    )?;
+    assert_eq!(
+        [*units, *cases],
+        [
+            "eval: 3 units, k=1: pass^k 0.667 (95% interval 0.094–0.992)",
+            "eval: 4 cases, k=1: pass^k 0.750 (95% interval 0.194–0.994), per-run pass rate 0.750",
+        ]
+    );
     Ok(())
 }
 
@@ -454,51 +530,46 @@ fn the_units_line_spans_split_out_directories() -> Result<()> {
     };
     // Each refusal is one plain line that names the directory: no jq error, and no claim that the
     // calibrations it read could not be read.
-    let refused_with = |output: &Output, want: &str| {
-        assert_eq!(output.status.code(), Some(2), "{want}: {}", text(output));
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!("eval: {}{want}\n", other.display()),
-        );
-        assert!(output.stdout.is_empty(), "{want}: {}", text(output));
-    };
-    refused_with(
+    let prefix = format!("eval: {}", other.display());
+    refusal_holds(
         &summarize()?,
-        " names a judge but holds no calibration.json, so how far its judge agreed with labels is unknown",
-    );
+        2,
+        &prefix,
+        &["judge", "calibration.json"],
+        &[],
+    )?;
     fs::write(
         other.join("calibration.json"),
         calibration(9, "8fb826b2847f0000", 0.5),
     )?;
     let output = summarize()?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
-    assert_eq!(
-        String::from_utf8(output.stdout)?.lines().collect::<Vec<_>>(),
-        [
-            "eval: cost $2.000000 over 4 runs ($0.500000 a run), 12 turns, 0 turns with no cost, 0 runs with no cost line; judge $0.500000 in 4 calls, $0.125000 a run (calibration $0.200000 in 24 calls across 2 shards); $0.150000 more in 1 retried attempts, 0 with no cost line; total $2.850000",
-            "eval: per-run pass rate 0.750 (95% interval 0.194–0.994), 3 of 4 runs",
-            "eval: judge claude-opus-5-5: agreement 0.750 on 12 labelled assertions and denials",
-            "eval: judge agreement 95% interval 0.428–0.945, prompt 8fb826b2847f, calibration $0.100000 in the shard of lowest agreement",
-            "eval: 3 units, k=1: pass^k 0.667 (95% interval 0.094–0.992)",
-            "eval: 4 cases, k=1: pass^k 0.750 (95% interval 0.194–0.994), per-run pass rate 0.750",
-        ]
-    );
-    for (written, want) in [
+    spanned_summary_holds(&String::from_utf8(output.stdout)?)?;
+    // Each calibration the plan's judge refuses, by what it names and its figures.
+    for (written, names, figures) in [
         (
             calibration(9, "0123456789ab0000", 0.5),
-            "/calibration.json calibrated claude-opus-5-5 (prompt 0123456789ab), not the judge its plan.json names",
+            &[
+                "/calibration.json",
+                "claude-opus-5-5",
+                "0123456789ab",
+                "plan.json",
+            ][..],
+            &[][..],
         ),
         (
             calibration(9, "8fb826b2847f0000", 0.25),
-            "/calibration.json holds min_agreement 0.25, not the 0.5 its plan.json's judge pins",
+            &["/calibration.json", "min_agreement", "plan.json"][..],
+            &["0.25", "0.5"][..],
         ),
         (
             calibration(5, "8fb826b2847f0000", 0.5),
-            "/calibration.json agreed with 5 of 12 items (0.417), below the min_agreement 0.5 its judge pins, so its verdicts cannot score a run",
+            &["/calibration.json", "min_agreement"][..],
+            &["5", "12", "0.417", "0.5"][..],
         ),
     ] {
-        fs::write(other.join("calibration.json"), written)?;
-        refused_with(&summarize()?, want);
+        fs::write(other.join("calibration.json"), &written)?;
+        refusal_holds(&summarize()?, 2, &prefix, names, figures).context(written)?;
     }
     Ok(())
 }
@@ -523,6 +594,7 @@ fn one_run_and_its_shards_give_the_same_units_line() -> Result<()> {
     let first = out_of_cases(&root, "first", &cases[..2])?;
     let other = out_of_cases(&root, "other", &cases[2..])?;
     let one_run = units_line(&root, &[whole])?;
+    // The units line whole: its figures are the point, and the README gives its text.
     assert_eq!(
         one_run,
         "eval: 2 units, k=1: pass^k 1.000 (95% interval 0.158–1.000)"
@@ -540,6 +612,7 @@ fn every_shard_gives_its_runs_thread_keys() -> Result<()> {
     let key = "echo:C0EXAMPLE01/100";
     let first = out_of_cases(&root, "first", &[("thread-root", None, &[key])])?;
     let other = out_of_cases(&root, "other", &[("thread-reply", None, &[key])])?;
+    // The units line whole: its figures are the point, and the README gives its text.
     assert_eq!(
         units_line(&root, &[first, other])?,
         "eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)"
@@ -559,10 +632,9 @@ fn summarize_refuses_a_planned_run_without_its_run_json() -> Result<()> {
     refused_summary(
         &root,
         &[first, other.clone()],
-        &format!(
-            "case b run 1: {}/runs/b/1 holds no run.json, so its thread keys, and so the units, are unknown: summarise with each run's directory",
-            other.display()
-        ),
+        "eval: case b run 1: ",
+        &[&format!("{}/runs/b/1", other.display()), "run.json"],
+        &[],
     )
 }
 
@@ -586,10 +658,9 @@ fn summarize_refuses_a_run_json_without_thread_keys() -> Result<()> {
         refused_summary(
             &root,
             &[first.clone(), other.clone()],
-            &format!(
-                "case b run 1: {} holds no thread_keys as evals/run-case.sh writes them, so its thread keys, and so the units, are unknown",
-                file.display()
-            ),
+            "eval: case b run 1: ",
+            &[&file.display().to_string(), "thread_keys"],
+            &[],
         )?;
     }
     Ok(())
@@ -609,6 +680,7 @@ fn a_case_of_two_threads_joins_their_groups() -> Result<()> {
             ("c", None, &["T/1", "T/2"]),
         ],
     )?;
+    // The units line whole: its figures are the point, and the README gives its text.
     assert_eq!(
         units_line(&root, &[dir])?,
         "eval: 1 units, k=1: pass^k 1.000 (95% interval 0.025–1.000)"

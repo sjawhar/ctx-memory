@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
 use super::judge::CLAIM;
-use super::{eval, support, text};
+use super::{eval, some_line_names, support, text, verdict_holds};
 
 /// A replay's run.json as evals/run-case.sh writes it: the runner exited `exit` after it finished
 /// its one thread, the case requested `requested`, and the server refused a write for a link to
@@ -108,10 +108,14 @@ fn a_refused_write_is_named_in_the_runs_reasons() -> Result<()> {
         &run,
         None,
     )?;
-    assert_eq!(
-        text(&output),
-        "fail\tthe fixture refused 1 write(s) for a link to a record the case holds no file for: questions/q.md (and 1 more); 0 of 1 expectations met\n"
-    );
+    // The refusal first, with its count and record, then the expectation that failed, counted
+    // behind `(and 1 more)`; 0 of 1 expectations met.
+    verdict_holds(
+        &text(&output),
+        "fail",
+        &["questions/q.md", "(and 1 more)"],
+        &["1", "0", "1"],
+    )?;
     Ok(())
 }
 
@@ -144,10 +148,12 @@ fn the_scorer_passes_a_matching_end_state_and_fails_one_field_off() -> Result<()
         )],
         0,
     )?;
-    assert_eq!(
-        String::from_utf8(off.stdout)?,
-        "fail\tquestions/q.md status: want answered, got open; 1 of 2 expectations met\n"
-    );
+    verdict_holds(
+        &String::from_utf8(off.stdout)?,
+        "fail",
+        &["questions/q.md", "status", "answered", "open"],
+        &["1", "2"],
+    )?;
     Ok(())
 }
 
@@ -170,6 +176,8 @@ fn a_value_with_a_line_break_cannot_fake_a_summary_line() -> Result<()> {
         0,
     )?;
     let printed = String::from_utf8(output.stdout)?;
+    // The whole line: this test proves a line break in a value cannot split it, so its exact text
+    // is the point.
     assert_eq!(
         printed,
         format!("fail\tquestions/q.md status: want answered, got open {faked}; 0 of 1 expectations met\n")
@@ -199,38 +207,51 @@ fn each_field_kind_holds_or_says_what_the_end_state_holds() -> Result<()> {
         json!({"path": "commitments/gone.md", "exists": false, "changed": true, "added": false,
                "frontmatter": {}, "cites": [], "text": ""}),
     ];
-    let cases = [
-        ("questions/q.md\tchanged\tno\n", "pass\t1 of 1"),
+    // Each line, the scorer's outcome and the path, field, wanted value and value held it names;
+    // a pass met 1 of 1 expectations and a fail 0 of 1.
+    let cases: [(&str, &str, &[&str]); 11] = [
+        ("questions/q.md\tchanged\tno\n", "pass", &[]),
         (
             "questions/q.md\tchanged\tyes\n",
-            "fail\tquestions/q.md changed: want yes, got no",
+            "fail",
+            &["questions/q.md", "changed", "yes", "no"],
         ),
-        ("commitments/gone.md\texists\tno\n", "pass\t1 of 1"),
-        ("questions/q.md\twaiting_on\tBo\n", "pass\t1 of 1"),
+        ("commitments/gone.md\texists\tno\n", "pass", &[]),
+        ("questions/q.md\twaiting_on\tBo\n", "pass", &[]),
         (
             "questions/q.md\twaiting_on\tCy\n",
-            "fail\tquestions/q.md waiting_on: want Cy, got Ada, Bo",
+            "fail",
+            &["questions/q.md", "waiting_on", "Cy", "Ada, Bo"],
         ),
-        ("questions/q.md\tstatus\tanswered|open\n", "pass\t1 of 1"),
-        ("questions/q.md\towner_note\t(none)\n", "pass\t1 of 1"),
+        ("questions/q.md\tstatus\tanswered|open\n", "pass", &[]),
+        ("questions/q.md\towner_note\t(none)\n", "pass", &[]),
         (
             "questions/q.md\towner\t(none)\n",
-            "fail\tquestions/q.md owner: want (none), got unassigned",
+            "fail",
+            &["questions/q.md", "owner", "(none)", "unassigned"],
         ),
         (
             "questions/q.md\t!status\topen\n",
-            "fail\tquestions/q.md !status: want not open, got open",
+            "fail",
+            &["questions/q.md", "!status", "open", "open"],
         ),
-        ("questions/q.md\t!cites\techo:C1/101\n", "pass\t1 of 1"),
+        ("questions/q.md\t!cites\techo:C1/101\n", "pass", &[]),
         (
             "questions/q.md\tcites\techo:C1/101\n",
-            "fail\tquestions/q.md cites: want echo:C1/101, got echo:C1/100",
+            "fail",
+            &["questions/q.md", "cites", "echo:C1/101", "echo:C1/100"],
         ),
     ];
-    for (n, (expect, want)) in cases.iter().enumerate() {
+    for (n, (expect, outcome, names)) in cases.iter().enumerate() {
         let output = score(&format!("eval-score-field-{n}"), expect, &end, 0)?;
-        let printed = String::from_utf8(output.stdout)?;
-        assert!(printed.starts_with(want), "{expect:?}: {printed}");
+        let met = if *outcome == "pass" { "1" } else { "0" };
+        verdict_holds(
+            &String::from_utf8(output.stdout)?,
+            outcome,
+            names,
+            &[met, "1"],
+        )
+        .with_context(|| format!("{expect:?}"))?;
     }
     Ok(())
 }
@@ -254,11 +275,21 @@ fn a_glob_names_one_changed_record_for_all_its_lines() -> Result<()> {
         ),
     ];
     let output = score("eval-score-glob-split", expect, &split, 0)?;
-    assert_eq!(
-        String::from_utf8(output.stdout)?,
-        "fail\tcommitments/*: want one changed record with cites echo:A/1 and owner Ada, got commitments/a.md, commitments/b.md; 0 of 2 expectations met\n",
-        "two records that each hold one line, and an unchanged one that holds both, are not one changed record"
-    );
+    verdict_holds(
+        &String::from_utf8(output.stdout)?,
+        "fail",
+        &[
+            "commitments/*",
+            "cites",
+            "echo:A/1",
+            "owner",
+            "Ada",
+            "commitments/a.md",
+            "commitments/b.md",
+        ],
+        &["0", "2"],
+    )
+    .context("two records that each hold one line, and an unchanged one that holds both, are not one changed record")?;
     let whole = [record(
         "commitments/b.md",
         true,
@@ -276,10 +307,12 @@ fn a_glob_names_one_changed_record_for_all_its_lines() -> Result<()> {
         &whole,
         0,
     )?;
-    assert_eq!(
-        String::from_utf8(negated.stdout)?,
-        "fail\t** !cites: want no changed record with echo:A/1, got commitments/b.md; 0 of 1 expectations met\n"
-    );
+    verdict_holds(
+        &String::from_utf8(negated.stdout)?,
+        "fail",
+        &["**", "!cites", "echo:A/1", "commitments/b.md"],
+        &["0", "1"],
+    )?;
     // `*` stays within one segment: a record under commitments/ is not a top-level path.
     let segment = score(
         "eval-score-glob-segment",
@@ -310,10 +343,19 @@ fn added_tells_a_new_record_from_a_changed_one() -> Result<()> {
         std::slice::from_ref(&changed),
         0,
     )?;
-    assert_eq!(
-        String::from_utf8(output.stdout)?,
-        "fail\tquestions/*: want one changed record with added yes and cites echo:G/4, got questions/old.md; 0 of 2 expectations met\n"
-    );
+    verdict_holds(
+        &String::from_utf8(output.stdout)?,
+        "fail",
+        &[
+            "questions/*",
+            "added",
+            "yes",
+            "cites",
+            "echo:G/4",
+            "questions/old.md",
+        ],
+        &["0", "2"],
+    )?;
     let created = entry("questions/new.md", true);
     let output = score("eval-score-added-new", expect, &[changed, created], 0)?;
     assert_eq!(
@@ -332,10 +374,12 @@ fn a_runner_that_failed_fails_the_run_and_a_bad_line_has_no_verdict() -> Result<
         &[],
     )];
     let output = score("eval-score-exit", "questions/q.md\tchanged\tno\n", &end, 1)?;
-    assert_eq!(
-        String::from_utf8(output.stdout)?,
-        "fail\trunner exited 1; 1 of 1 expectations met\n"
-    );
+    verdict_holds(
+        &String::from_utf8(output.stdout)?,
+        "fail",
+        &["runner"],
+        &["1", "1", "1"],
+    )?;
     let bad = score("eval-score-bad", "questions/q.md\tstatus\n", &end, 0)?;
     assert_ne!(bad.status.code(), Some(0), "{}", text(&bad));
     assert!(
@@ -440,28 +484,44 @@ fn a_run_json_or_end_line_not_as_run_case_writes_it_has_no_verdict() -> Result<(
         .as_object_mut()
         .context("an end.jsonl line is an object")?
         .remove("frontmatter");
-    let run_message = "run.json is not as evals/run-case.sh writes it";
-    for (label, end, run, want) in [
-        ("eval-shape-engine", &good, &no_engine, run_message),
-        ("eval-shape-assigned", &good, &assigned_text, run_message),
-        ("eval-shape-requested", &good, &no_requested, run_message),
-        ("eval-shape-gaps", &good, &gaps_text, run_message),
+    let run_message = ["run.json is not as evals/run-case.sh writes it"];
+    let frontmatter_message = ["end.jsonl", "questions/q.md"];
+    for (label, end, run, names) in [
+        (
+            "eval-shape-engine",
+            &good,
+            &no_engine,
+            run_message.as_slice(),
+        ),
+        (
+            "eval-shape-assigned",
+            &good,
+            &assigned_text,
+            run_message.as_slice(),
+        ),
+        (
+            "eval-shape-requested",
+            &good,
+            &no_requested,
+            run_message.as_slice(),
+        ),
+        ("eval-shape-gaps", &good, &gaps_text, run_message.as_slice()),
         (
             "eval-shape-none-requested",
             &good,
             &none_requested,
-            run_message,
+            run_message.as_slice(),
         ),
         (
             "eval-shape-frontmatter",
             &no_frontmatter,
             &run,
-            "end.jsonl holds a line evals/run-case.sh does not write: questions/q.md",
+            frontmatter_message.as_slice(),
         ),
     ] {
         let output = score_files(label, expect, std::slice::from_ref(end), run, None)?;
         assert_ne!(output.status.code(), Some(0), "{label}: {}", text(&output));
-        assert!(text(&output).contains(want), "{label}: {}", text(&output));
+        some_line_names(&text(&output), names).context(label)?;
     }
     Ok(())
 }
@@ -486,10 +546,13 @@ fn a_run_that_recovered_from_a_refusal_passes_and_names_it() -> Result<()> {
         &run,
         None,
     )?;
-    assert_eq!(
-        text(&output),
-        "pass\tthe fixture refused 1 write(s) for a link to a record the case holds no file for: questions/q.md; 1 of 1 expectations met\n"
-    );
+    // It passes and names the refused write: 1 write, its record, and 1 of 1 expectations met.
+    verdict_holds(
+        &text(&output),
+        "pass",
+        &["questions/q.md"],
+        &["1", "1", "1"],
+    )?;
     // A run with no refusal prints the plain pass line.
     let plain = replay_run(0, &["echo:C1/100"], &[]);
     let output = score_files(
@@ -519,10 +582,21 @@ fn contains_tells_one_item_from_another_in_the_same_place() -> Result<()> {
         std::slice::from_ref(&other),
         0,
     )?;
-    assert_eq!(
-        String::from_utf8(output.stdout)?,
-        "fail\tquestions/*: want one changed record with added yes and cites echo:G/4 and contains call with|meeting with, got questions/quote.md; 0 of 3 expectations met\n"
-    );
+    verdict_holds(
+        &String::from_utf8(output.stdout)?,
+        "fail",
+        &[
+            "questions/*",
+            "added",
+            "yes",
+            "cites",
+            "echo:G/4",
+            "contains",
+            "call with|meeting with",
+            "questions/quote.md",
+        ],
+        &["0", "3"],
+    )?;
     let right = entry(
         "questions/call.md",
         "Can Ada take a Call With the vendor on Friday?",
@@ -538,10 +612,12 @@ fn contains_tells_one_item_from_another_in_the_same_place() -> Result<()> {
         &[entry("questions/call.md", "No plan arrived yet.")],
         0,
     )?;
-    assert_eq!(
-        String::from_utf8(negated.stdout)?,
-        "fail\tquestions/call.md !contains: want not no plan arrived, got a text containing it; 0 of 1 expectations met\n"
-    );
+    verdict_holds(
+        &String::from_utf8(negated.stdout)?,
+        "fail",
+        &["questions/call.md", "!contains", "no plan arrived"],
+        &["0", "1"],
+    )?;
     Ok(())
 }
 
@@ -622,10 +698,23 @@ fn a_glob_claim_must_hold_for_the_record_its_group_names() -> Result<()> {
             verdict("questions/b.md", "asserts"),
         ],
     )?;
-    assert_eq!(
-        String::from_utf8(split.stdout)?,
-        format!("fail\tquestions/*: want one changed record with added yes and status answered and contains proofs asserting \"{CLAIM}\", got questions/a.md, questions/b.md; 0 of 3 expectations met\n")
-    );
+    verdict_holds(
+        &String::from_utf8(split.stdout)?,
+        "fail",
+        &[
+            "questions/*",
+            "added",
+            "yes",
+            "status",
+            "answered",
+            "contains",
+            "proofs",
+            CLAIM,
+            "questions/a.md",
+            "questions/b.md",
+        ],
+        &["0", "3"],
+    )?;
     // b fails the group's status line, so its verdict is never read: none is needed for it.
     let whole = score_judged(
         "eval-judge-glob-whole",
@@ -643,10 +732,12 @@ fn a_glob_claim_must_hold_for_the_record_its_group_names() -> Result<()> {
             verdict("questions/b.md", "asserts"),
         ],
     )?;
-    assert_eq!(
-        String::from_utf8(none.stdout)?,
-        format!("fail\tquestions/* !status closed: want no changed record to assert \"{CLAIM}\", got questions/b.md; 0 of 1 expectations met\n")
-    );
+    verdict_holds(
+        &String::from_utf8(none.stdout)?,
+        "fail",
+        &["questions/*", "!status", "closed", CLAIM, "questions/b.md"],
+        &["0", "1"],
+    )?;
     let unjudged = score_judged(
         "eval-judge-glob-unjudged",
         &expect,
@@ -654,13 +745,7 @@ fn a_glob_claim_must_hold_for_the_record_its_group_names() -> Result<()> {
         &[verdict("questions/b.md", "asserts")],
     )?;
     assert_ne!(unjudged.status.code(), Some(0), "{}", text(&unjudged));
-    assert!(
-        text(&unjudged).contains(&format!(
-            "judge.jsonl holds no verdict for questions/a.md on the claim: {CLAIM}"
-        )),
-        "{}",
-        text(&unjudged)
-    );
+    some_line_names(&text(&unjudged), &["judge.jsonl", "questions/a.md", CLAIM])?;
     Ok(())
 }
 
@@ -686,10 +771,12 @@ fn a_claim_is_the_fourth_column_taken_whole() -> Result<()> {
         &end,
         &[],
     )?;
-    assert_eq!(
-        text(&lexical),
-        "fail\tquestions/a.md status: want answered, got open; 0 of 1 expectations met\n"
-    );
+    verdict_holds(
+        &text(&lexical),
+        "fail",
+        &["questions/a.md", "status", "answered", "open"],
+        &["0", "1"],
+    )?;
     for (n, (expect, want)) in [
         (
             "questions/a.md\tstatus\topen\t \n",
