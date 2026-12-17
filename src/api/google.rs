@@ -242,12 +242,19 @@ impl Google {
     pub fn get_text(&self, path: &str, query: &[(&str, String)], limit: usize) -> Result<Text> {
         let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
         let mut body = None;
+        // The cap is on the text a record keeps, not on Google's error reply, whose reason says
+        // whether a refusal is about the file: a reply cut at a short cap reads as no refusal.
+        let read = limit.max(ERROR_REPLY_BYTES);
         let (status, error) = with_retries(
             || {
-                let (status, _headers, bytes, truncated) =
-                    client::get_bytes(&url, &self.token, query, limit)
+                let (status, _headers, mut bytes, mut truncated) =
+                    client::get_bytes(&url, &self.token, query, read)
                         .with_context(|| format!("exporting Google {path}"))?;
                 if status.is_success() {
+                    if bytes.len() > limit {
+                        bytes.truncate(limit);
+                        truncated = true;
+                    }
                     body = Some((bytes, truncated));
                     return Ok((status.as_u16(), Value::Null));
                 }
@@ -258,6 +265,10 @@ impl Google {
         text_reply(path, status, &error, body)
     }
 }
+
+/// The most of an error reply [`Google::get_text`] reads, whatever the export's cap: Google's
+/// error replies are a few hundred bytes of JSON.
+const ERROR_REPLY_BYTES: usize = 64 * 1024;
 
 /// Reads the final reply of a text export: the body of a success, or the refusal of a client
 /// error whose reason is the file itself. Any other reply is an error, so the stream that asked
