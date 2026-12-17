@@ -72,25 +72,30 @@ impl Clock {
     /// [`Clock::check`] does, after checking that the step was refused for lack of time, with the
     /// session's threshold and none of the message.
     fn refused(&self, results: &[(String, bool, String)], step: usize) -> Result<f64> {
-        let (error, text) = step_result(results, step)?;
-        let advice = format!(
-            " minutes left, under this session's {}: stop reading this message's parts, give it no \
-             disposition, name it in your report, and end with your result line.",
-            self.stop
-        );
-        let left = text
-            .strip_suffix(&advice)
-            .and_then(|left| left.parse().ok());
-        let (true, Some(left), false) = (error, left, text.contains("FIXTURE")) else {
-            bail!("step {step} was not refused for lack of time: {error}, {text:?}");
-        };
-        ensure!(
-            left < self.stop,
-            "step {step} was refused with {left} minutes left, not under the session's {}",
-            self.stop
-        );
-        self.check(left)
+        self.check(refused_left(results, step, self.stop)?)
     }
+}
+
+/// The minutes left that the tool's refusal of step `step` names, after checking that the step was
+/// refused for lack of time, under the threshold `threshold`, with none of the message.
+fn refused_left(results: &[(String, bool, String)], step: usize, threshold: f64) -> Result<f64> {
+    let (error, text) = step_result(results, step)?;
+    let advice = format!(
+        " minutes left, under this session's {threshold}: stop reading this message's parts, give \
+         it no disposition unless you have written all its records, name it in your report, and \
+         end with your result line."
+    );
+    let left = text
+        .strip_suffix(&advice)
+        .and_then(|left| left.parse().ok());
+    let (true, Some(left), false) = (error, left, text.contains("FIXTURE")) else {
+        bail!("step {step} was not refused for lack of time: {error}, {text:?}");
+    };
+    ensure!(
+        left < threshold,
+        "step {step} was refused with {left} minutes left, not under the session's {threshold}"
+    );
+    Ok(left)
 }
 
 /// Each part says how many minutes the session has left, read when the part is returned: the end
@@ -232,14 +237,10 @@ fn after(run: &ScriptedRun) -> Result<crate::outcome::Verdict> {
 /// The session ended with its result line, giving the short message its disposition and the long
 /// one none: omp exited 0, the runner wrote the short message's ledger line, and the window waits
 /// for the long one alone.
-fn the_other_disposition_lands(session: &AgainstTheClock) -> Result<()> {
+fn the_other_disposition_lands(run: &ScriptedRun) -> Result<()> {
     let short = listed_pointer(TWO, 1);
-    ensure!(
-        session.run.end.status.success(),
-        "omp exited {}",
-        session.run.end.status
-    );
-    let ended = after(&session.run)?;
+    ensure!(run.end.status.success(), "omp exited {}", run.end.status);
+    let ended = after(run)?;
     let ledger = ended.ledger.get(TWO).cloned().unwrap_or_default();
     ensure!(
         ledger.contains(&short)
@@ -275,42 +276,98 @@ fn short_only() -> Value {
 fn part_1_is_refused_when_too_little_time_is_left_and_the_other_dispositions_land() -> Result<()> {
     let session = run_against_the_clock("live-short-of-time", (3, 25.0), vec![], &short_only())?;
     session.clock.refused(&session.run.results, 1)?;
-    the_other_disposition_lands(&session)
+    the_other_disposition_lands(&session.run)
 }
 
-/// The flow the skill sets: the session reads the short message, then part 1 of the long one,
-/// which says more minutes are left than its threshold (10 minutes given, a threshold of 8), then
-/// works the other messages long enough (the model holds its next answer back 130 seconds) that
-/// part 2, asked for next, is refused, and so is part 1, read again. The session ends with its
-/// result line, which gives the short message its disposition, and that lands. Part 1 is served
-/// whenever omp starts within 2 minutes; part 2 is refused whatever its start took, since 130
-/// seconds take more than 2 of the 10 minutes. Its control is the next test.
+/// The second a test clock starts at in [`a_later_part_and_a_part_read_again_are_refused_once_too_little_time_is_left`].
+const CLOCK_START: u64 = 1_797_480_000;
+
+/// The flow the skill sets, on a test clock (`CTX_SESSION_CLOCK_FILE`, which the runner never
+/// sets): the session reads the short message, then part 1 of the long one at minute 0 of its 10
+/// (a threshold of 8), which says 10 minutes are left; then it works another message, whose `ctx`
+/// moves the clock 3 minutes on, as long work on other messages does; then part 2, asked for next,
+/// is refused with 7 minutes left, and so is part 1, read again. The session ends with its result
+/// line, which gives the short message its disposition, and that lands. Nothing here depends on
+/// how long omp takes to start. Its control is the next test, where every part is served.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
 fn a_later_part_and_a_part_read_again_are_refused_once_too_little_time_is_left() -> Result<()> {
-    let long = listed_pointer(TWO, 2);
-    let sha256 = sha256_hex(&long_resolve_answer(&long, "FIXTURE-long", LIMIT * 3 / 2)?);
-    let more = vec![
-        json!({"tool": "ctx_resolve", "delay_ms": 130_000, "input": {"pointers": [&long],
-            "part": 2, "sha256": &sha256}}),
-        json!({"tool": "ctx_resolve", "input": {"pointers": [&long], "part": 1,
-            "sha256": &sha256}}),
+    let (short, long) = (listed_pointer(TWO, 1), listed_pointer(TWO, 2));
+    let other = "echo:C0EXAMPLE01/other-work";
+    let short_answer = long_resolve_answer(&short, "FIXTURE-short", 2000)?;
+    let long_answer = long_resolve_answer(&long, "FIXTURE-long", LIMIT * 3 / 2)?;
+    let other_answer = long_resolve_answer(other, "FIXTURE-other", 2000)?;
+    let sha256 = sha256_hex(&long_answer);
+    let resolve = |input: Value| json!({"tool": "ctx_resolve", "input": input});
+    let steps = vec![
+        resolve(json!({"pointers": [&short]})),
+        resolve(json!({"pointers": [&long]})),
+        resolve(json!({"pointers": [other]})),
+        resolve(json!({"pointers": [&long], "part": 2, "sha256": &sha256})),
+        resolve(json!({"pointers": [&long], "part": 1, "sha256": &sha256})),
+        json!({"text": format!("Handled the window.\n\nwindow-result {}", short_only())}),
     ];
-    let session = run_against_the_clock("live-runs-short", (10, 8.0), more, &short_only())?;
-    let part = part_of(&session.run.results, 1)?;
+    let clock_dir = scratch("live-test-clock")?;
+    let clock = clock_dir.join("clock");
+    let run = (|| {
+        std::fs::write(&clock, CLOCK_START.to_string())?;
+        let table = [
+            (format!("--json resolve -- {short}"), "short"),
+            (format!("--json resolve -- {long}"), "long"),
+        ];
+        let moves_the_clock = format!(
+            "echo {} > '{}'; exec cat",
+            CLOCK_START + 180,
+            clock.display()
+        );
+        run_scripted_with(
+            "live-test-clock-run",
+            steps,
+            &[
+                ("short".to_owned(), short_answer),
+                ("long".to_owned(), long_answer.clone()),
+                ("other".to_owned(), other_answer),
+            ],
+            &[
+                ("CTX_SESSION_ENDS_AT", &(CLOCK_START + 600).to_string()),
+                ("CTX_SESSION_STOP_AT_MINUTES", "8"),
+                ("CTX_SESSION_CLOCK_FILE", &clock.display().to_string()),
+            ],
+            |calls, _, files| {
+                let table: Vec<(String, std::path::PathBuf)> = table
+                    .into_iter()
+                    .map(|(arguments, file)| (arguments, files.join(file)))
+                    .collect();
+                // Any other resolve is the other message's: it answers after moving the clock on.
+                answering_cli(
+                    calls,
+                    &table,
+                    &format!("{moves_the_clock} '{}'", files.join("other").display()),
+                )
+            },
+        )
+    })();
+    remove_scratch(&clock_dir)?;
+    let run = run?;
+    let part = part_of(&run.results, 1)?;
     ensure!(
-        part.get("sha256") == Some(&json!(sha256_hex(&session.long_answer))),
-        "step 1 returned no part of the long message"
+        part.get("sha256") == Some(&json!(sha256))
+            && part.get("minutes_left").and_then(Value::as_f64) == Some(10.0)
+            && part.get("stop_at_minutes").and_then(Value::as_f64) == Some(8.0),
+        "part 1 was not served at 10 minutes left with a threshold of 8: {:?} {:?}",
+        part.get("minutes_left"),
+        part.get("stop_at_minutes")
     );
-    let left = session.clock.part(&part)?;
-    ensure!(
-        left >= 8.0,
-        "part 1 says {left} minutes left, under the threshold of 8, so the test cannot show a \
-         later refusal"
-    );
-    session.clock.refused(&session.run.results, 2)?;
-    session.clock.refused(&session.run.results, 3)?;
-    the_other_disposition_lands(&session)
+    let (error, _) = step_result(&run.results, 2)?;
+    ensure!(!error, "the other message's read failed");
+    for step in [3, 4] {
+        let left = refused_left(&run.results, step, 8.0)?;
+        ensure!(
+            (left - 7.0).abs() < f64::EPSILON,
+            "step {step} was refused with {left} minutes left, not the 7 the test clock leaves"
+        );
+    }
+    the_other_disposition_lands(&run)
 }
 
 /// The control of the tests above: the same session, given 40 minutes and a threshold of 25, reads

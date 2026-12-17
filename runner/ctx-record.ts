@@ -33,6 +33,7 @@
  */
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -228,12 +229,25 @@ function sessionTime(): SessionTime {
 }
 
 /**
+ * The clock, in milliseconds since the epoch. For tests only: when CTX_SESSION_CLOCK_FILE names a
+ * file, the clock is the seconds since the epoch that file holds, read at each call, so a test can
+ * move a session's time on between two parts; the runner never sets it.
+ */
+function now(): number {
+	const file = env.CTX_SESSION_CLOCK_FILE;
+	if (file === undefined || file === "") return Date.now();
+	const seconds = Number(readFileSync(file, "utf8").trim());
+	if (!Number.isFinite(seconds)) throw new Error(`CTX_SESSION_CLOCK_FILE ${file} holds no number of seconds`);
+	return seconds * 1000;
+}
+
+/**
  * The minutes left until `endsAt`, the second the session's time limit stops it, read from the
  * clock now, in tenths, from 0 to MAX_MINUTES; null when the session was given no end time.
  */
 function minutesLeft(endsAt: number | undefined): number | null {
 	if (endsAt === undefined) return null;
-	const tenths = Math.floor((endsAt * 1000 - Date.now()) / 6000);
+	const tenths = Math.floor((endsAt * 1000 - now()) / 6000);
 	return Math.min(MAX_MINUTES, Math.max(0, tenths / 10));
 }
 
@@ -365,7 +379,8 @@ class LongAnswers {
 		if (left !== null && stopAt !== null && left < stopAt) {
 			throw new Error(
 				`${left} minutes left, under this session's ${stopAt}: stop reading this message's parts, give it ` +
-					"no disposition, name it in your report, and end with your result line.",
+					"no disposition unless you have written all its records, name it in your report, and end with " +
+					"your result line.",
 			);
 		}
 	}

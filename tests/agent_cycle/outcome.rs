@@ -44,6 +44,8 @@ pub(crate) struct Verdict {
     /// The stop threshold each session the runner started was given, in order (`run_session`'s
     /// fourth argument).
     pub(crate) stops: Vec<String>,
+    /// The time limit, in minutes, each session the runner started was given, in order.
+    pub(crate) limits: Vec<String>,
 }
 
 impl Verdict {
@@ -115,6 +117,10 @@ pub(crate) struct Around<'a> {
     /// The first session is stopped by the termination trap: its transcript directory is marked
     /// terminated and the run records the signal, as `terminate_sessions` leaves them.
     pub(crate) terminated: bool,
+    /// The job's clock, in seconds: `(started, timeout, now)`. The job started at `started` with
+    /// `CTX_JOB_TIMEOUT_SECONDS` set to `timeout`, and `date +%s` answers `now`. None: no job
+    /// timeout is set.
+    pub(crate) job_clock: Option<(u64, u64, u64)>,
 }
 
 /// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
@@ -277,6 +283,7 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	cp "$VERDICT_DIR/status-$attempt" "$1.status"
 	printf '%s\n' "$2" >"$1.minutes"
 	printf '%s\n' "${4-}" >>"$VERDICT_DIR/stops"
+	printf '%s\n' "$2" >>"$VERDICT_DIR/limits"
 	if [ -f "$VERDICT_DIR/status-written-$attempt" ]; then
 		cp "$VERDICT_DIR/status-written-$attempt" "$1.status"
 	fi
@@ -340,6 +347,7 @@ CTX_SESSION="$run_name"
 session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
 nonce=0123456789abcdef0123456789abcdef
+{job}
 prompt='The prompt the script sets before its mode selection.'
 context_prompt=
 CONTEXT_BYTES=49152
@@ -365,6 +373,12 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         refuse_unreadable_windows = script_function("refuse_unreadable_windows")?,
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),
+        job = match around.job_clock {
+            Some((started, timeout, now)) => format!(
+                "job_started_at={started}\nCTX_JOB_TIMEOUT_SECONDS={timeout}\ndate() {{ if [ \"$*\" = +%s ]; then echo {now}; else command date \"$@\"; fi; }}"
+            ),
+            None => "job_started_at=$(date +%s)".to_owned(),
+        },
         session_stand_in = SESSION_STAND_IN,
         runner_lib = runner_lib().display(),
     );
@@ -372,6 +386,7 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         .arg("-c")
         .arg(format!("{prelude}\n{after_launch}\n"))
         .env("VERDICT_DIR", dir)
+        .env_remove("CTX_JOB_TIMEOUT_SECONDS")
         .output()
         .context("running run-cycle.sh's post-session code")?;
     let sessions = std::fs::read_to_string(dir.join("sessions"))
@@ -389,18 +404,20 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
             dir.join("data/agent-sessions/ctx-agent-test-1-retry/events.jsonl"),
         )
         .unwrap_or_default(),
-        moves: std::fs::read_to_string(dir.join("moves"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect(),
+        moves: lines_in(&dir.join("moves")),
         ledger,
-        stops: std::fs::read_to_string(dir.join("stops"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect(),
+        limits: lines_in(&dir.join("limits")),
+        stops: lines_in(&dir.join("stops")),
     })
+}
+
+/// The lines of the file at `path`, none when there is no file.
+fn lines_in(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Each ledger file in `dir` by its window id, what it holds once the runner is done.
@@ -969,6 +986,64 @@ fn each_windows_session_is_given_its_stop_threshold() -> Result<()> {
         verdict.stops == ["25", "25"],
         "the cycle's sessions were not each given 25 minutes as their stop threshold: {:?}",
         verdict.stops
+    );
+    Ok(())
+}
+
+/// The fresh session a refused cycle gets runs inside the same job, so with the job's timeout set
+/// (`CTX_JOB_TIMEOUT_SECONDS`), it is given the whole minutes left of the job when they are fewer
+/// than a session's 50: its `minutes_left` and stop threshold then tell it the truth. A job that
+/// started at second 1000 with a 3,600-second timeout has 20 whole minutes left at second 3370,
+/// and 0 at second 4570, when it starts no fresh session and says so. Its control: with no job
+/// timeout set, the fresh session gets the 50 minutes it always had.
+#[test]
+fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 2 windows.");
+    let attempts = [
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ];
+    let short = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 3370)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        short.limits == ["50", "20"],
+        "the fresh session was not given the 20 minutes left of the job: {:?} {}",
+        short.limits,
+        short.stderr
+    );
+    let none_left = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 4570)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        none_left.limits == ["50"]
+            && none_left.stderr.contains(
+                "run-cycle: no whole minute is left in the job's timeout; starting no fresh session"
+            ),
+        "a job with no minute left started a fresh session, or said nothing: {:?} {}",
+        none_left.limits,
+        none_left.stderr
+    );
+    let unbounded = runner_verdict(&attempts)?;
+    ensure!(
+        unbounded.limits == ["50", "50"],
+        "control: with no job timeout, the fresh session was not given 50 minutes: {:?}",
+        unbounded.limits
     );
     Ok(())
 }

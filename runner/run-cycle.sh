@@ -92,6 +92,12 @@
 #                        is capped the same, so a retried execution can touch up to twice this
 #                        many across its two sessions. Unset, a session handles every pending
 #                        window
+#   CTX_JOB_TIMEOUT_SECONDS
+#                        optional: the job's own timeout in seconds, as the deployment sets it (a
+#                        Cloud Run job's task timeout). A fresh session after a refusal or a model
+#                        error runs in the same job, so it gets the whole minutes left of that
+#                        timeout when they are fewer than a session's limit, and none when no
+#                        whole minute is left. Unset, the fresh session gets a session's limit
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
@@ -112,6 +118,9 @@
 #                        those files nor a directory above them may be ctx-agent's or writable by
 #                        group or others, or no session runs
 set -eu
+# The second the job started: the time left of a job with a timeout (CTX_JOB_TIMEOUT_SECONDS) counts
+# from here.
+job_started_at=$(date +%s)
 
 refuse() {
 	echo "run-cycle: refusing to start the session: $*" >&2
@@ -169,6 +178,10 @@ run_name="$execution"
 case "${CTX_CYCLE_MAX_WINDOWS-}" in
 "") ;;
 *[!0-9]* | 0*) refuse "CTX_CYCLE_MAX_WINDOWS, when it is set, must be a positive whole number of windows with no leading zero: '$CTX_CYCLE_MAX_WINDOWS'" ;;
+esac
+case "${CTX_JOB_TIMEOUT_SECONDS-}" in
+"") ;;
+*[!0-9]* | 0*) refuse "CTX_JOB_TIMEOUT_SECONDS, when it is set, must be a positive whole number of seconds with no leading zero: '$CTX_JOB_TIMEOUT_SECONDS'" ;;
 esac
 CTX_INGEST_MODE="${CTX_INGEST_MODE:-windows}"
 CTX_INGEST_WORKERS="${CTX_INGEST_WORKERS:-4}"
@@ -1176,11 +1189,20 @@ if [ -n "$retry_reason" ]; then
 	fi
 	if [ -n "$retry_ready" ]; then
 		read_marker_before
+		# The fresh session runs in the same job: with the job's timeout set, it gets the whole minutes
+		# left of it when they are fewer than a session's, so what it is told of its time is true.
+		retry_minutes="$SESSION_MINUTES"
+		if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
+			job_minutes_left=$(((job_started_at + CTX_JOB_TIMEOUT_SECONDS - $(date +%s)) / 60))
+			[ "$job_minutes_left" -ge "$retry_minutes" ] || retry_minutes="$job_minutes_left"
+		fi
 		if [ -n "${run_terminated-}" ]; then
 			echo "run-cycle: the run received a termination signal; starting no fresh session" >&2
+		elif [ "$retry_minutes" -lt 1 ]; then
+			echo "run-cycle: no whole minute is left in the job's timeout; starting no fresh session" >&2
 		else
 			status=0
-			run_session "$session_dir" "$SESSION_MINUTES" "$prompt" "$SESSION_STOP_MINUTES" || status=$?
+			run_session "$session_dir" "$retry_minutes" "$prompt" "$SESSION_STOP_MINUTES" || status=$?
 			echo "run-cycle: the second session exited with status $status; sealing $session_dir"
 			verdict="$(judge_session "$session_dir" "")"
 			status="$(printf '%s' "$verdict" | jq '.status')"
