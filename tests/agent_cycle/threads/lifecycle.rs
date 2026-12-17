@@ -752,6 +752,78 @@ fn the_thread_report_without_an_execution_fails_on_a_result_it_cannot_read() -> 
     Ok(())
 }
 
+/// thread-report.sh gives each thread of an execution its session's cost, wall time and turns,
+/// split evenly among the threads one session worked, and a total.
+#[test]
+fn thread_report_gives_each_thread_its_sessions_cost_and_wall_time() -> Result<()> {
+    let h = Harness::new("thread-report")?;
+    let dir = h.root.join("sessions");
+    std::fs::create_dir(&dir)?;
+    for (name, threads, cost, ended) in [
+        ("trial-A.r1w1", vec!["A"], 0.42, 160),
+        ("trial-A.r1w2", vec!["B", "C"], 1.0, 200),
+    ] {
+        let done = threads
+            .iter()
+            .map(|key| json!({"thread":key,"dispositions":[{"record":"decisions/x.md","pointers":[]}]}))
+            .collect::<Vec<_>>();
+        std::fs::write(
+            dir.join(format!("{name}.result.json")),
+            serde_json::to_vec(
+                &json!({"session":name,"threads":threads,"done":done,"cost":cost,"started":100,"ended":ended,"turns":2}),
+            )?,
+        )?;
+    }
+    let out = thread_report(&dir, Some("trial-A"))?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout)?;
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        vec![
+            "thread_key\tsession\toutcome\tcost_usd\twall_seconds\tturns",
+            "A\ttrial-A.r1w1\twritten\t0.42\t60\t2",
+            "B\ttrial-A.r1w2\twritten\t0.5\t50\t1",
+            "C\ttrial-A.r1w2\twritten\t0.5\t50\t1",
+            "total\t\t\t1.42\t160\t4"
+        ]
+    );
+    Ok(())
+}
+
+/// thread-report.sh fails, naming the thread, when a session that worked it has no cost.
+#[test]
+fn thread_report_fails_when_a_thread_has_no_cost_line() -> Result<()> {
+    let h = Harness::new("thread-report-no-cost")?;
+    let dir = h.root.join("sessions");
+    std::fs::create_dir(&dir)?;
+    std::fs::write(
+        dir.join("trial-A.r1w1.result.json"),
+        serde_json::to_vec(
+            &json!({"session":"trial-A.r1w1","threads":["echo:C0EXAMPLE01/1"],"done":[],"cost":null,"started":100,"ended":160,"turns":0}),
+        )?,
+    )?;
+    let out = thread_report(&dir, Some("trial-A"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("echo:C0EXAMPLE01/1"));
+    Ok(())
+}
+
+/// thread-report.sh refuses a directory with no session result, rather than report a cost of 0.
+#[test]
+fn thread_report_refuses_an_empty_population_instead_of_reporting_zero_cost() -> Result<()> {
+    let h = Harness::new("thread-report-empty")?;
+    let dir = h.root.join("sessions");
+    std::fs::create_dir(&dir)?;
+    let out = thread_report(&dir, Some("trial-A"))?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no session results"));
+    Ok(())
+}
+
 /// Each session's requests and commits carry its own name in `CTX_SESSION`, and the runner's own
 /// requests carry the execution's: the marker move after a round's workers is the runner's, not
 /// the last worker's.

@@ -215,8 +215,7 @@ summarize_events() {
 		# a column, that a middle was elided, where to read the full output, that a line was shown
 		# only in part or exceeds its limit, or that some output was not saved
 		# (packages/tui/src/tools/output-meta.ts at the pinned release). A page notice, "[Showing
-		# lines 1-300 of …]", cuts nothing: it says how to read on. `omp_cut` in
-		# runner/lib/reads.jq recognizes the same notices for the trial read reports.
+		# lines 1-300 of …]", cuts nothing: it says how to read on.
 		def cut: result_text | split("\n")
 			| any(.[]; startswith("[") and endswith("]")
 				and (contains("Some lines truncated to ") or contains(" elided") or contains("for full output")

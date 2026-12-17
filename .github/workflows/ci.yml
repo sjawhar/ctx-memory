@@ -46,21 +46,16 @@ jobs:
       # it uses Cargo.lock as committed and fails when Cargo.toml needs another, rather than
       # resolve and download new versions. cargo fmt takes no such flag and resolves nothing.
       - run: cargo clippy --locked --all-targets -- -D warnings
-      # The replay probe's monitor test runs once with mawk as awk, because mawk reads a pipe in
-      # blocks unless told otherwise. Under CI that test fails when mawk is missing.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mawk
-      # jaq and omp, for the two steps after cargo test, are GitHub release assets, and the root
-      # step's trial test reads its runner from tag v0.4.5, which the shallow checkout lacks. This
-      # step downloads all three with the workflow's token, and only it has the token: gh through
-      # the REST API, and git with the token as a header in its environment, never on a command
-      # line. A download with no token counts against the limit GitHub keeps for anonymous callers,
-      # which every job on the runner's address shares, and such a download of jaq was once refused
-      # with HTTP 403. Neither gh nor git retries, so each download gets three tries, ten seconds
+      # jaq and omp, for the two steps after cargo test, are GitHub release assets. This step
+      # downloads both through gh with the workflow's token, and only it has the token. A download
+      # with no token counts against the limit GitHub keeps for anonymous callers, which every job
+      # on the runner's address shares, and such a download of jaq was once refused with HTTP 403.
+      # gh does not retry, so each download gets three tries, ten seconds
       # apart. The loop retries every failure, not only a server error or a dropped connection, so
       # a wrong asset name or a missing release fails 20 seconds later. Each asset is checked
       # against its SHA-256: jaq's here, omp's the one runner/omp.lock names, so a digest that does
       # not match fails the step.
-      - name: Download jaq, omp and tag v0.4.5
+      - name: Download jaq and omp
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -81,13 +76,6 @@ jobs:
           printf '%s  %s\n' "$digest" "$RUNNER_TEMP/omp.tar.gz" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/omp"
           tar -xzf "$RUNNER_TEMP/omp.tar.gz" -C "$RUNNER_TEMP/omp" --strip-components=2 --no-same-owner
-          (
-            basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            echo "::add-mask::$basic"
-            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
-            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
-            retry git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
-          )
       - run: cargo test --locked
       - name: fetch report under jaq
         run: |
@@ -100,12 +88,9 @@ jobs:
       - name: agent cycle live probe (pinned omp)
         run: CTX_TEST_OMP="$RUNNER_TEMP/omp/omp" cargo test --locked --test agent_cycle -- --ignored --skip as_root
       # run-cycle.sh checks, as ctx-agent, that the session can read every window after the
-      # marker, and thread-trial.sh hands every runner it starts a data directory of its own.
-      # Only a real second user makes those checks the kernel's, so these tests run as root,
+      # marker. Only a real second user makes those checks the kernel's, so these tests run as root,
       # which makes ctx-agent and hands the session to it; the plain run above skips them
       # (#[ignore]). sudo drops CI=true, so the runner names this machine a throwaway one itself.
-      # The trial's windows control runs the S1 release's runner, v0.4.5's, as the trial image
-      # does, so the test reads it from that tag, which the download step fetched.
       - name: agent cycle as root, with a real second user
         run: |
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E env CTX_TEST_THROWAWAY_MACHINE=1 $PWD/scripts/test-runner" \
@@ -116,10 +101,10 @@ jobs:
       - run: cargo run --locked -- --memory starter cite verify
       # The ingest runner ships shell scripts, and what they do with the model key and the
       # session's privileges is security-relevant, so they are checked like the Rust is: the
-      # entrypoint, the library it sources from runner/lib, the trial and its report; so are the
+      # entrypoint, the library it sources from runner/lib and the thread report; so are the
       # driver that runs the eligibility check on a copy of the data directory, the one that reads
       # how long the fetch job's runs take, the script that reads and checks the Rust version, and
       # the one that sets a release pull request's `test` status, and the offline eval's harness
       # with the summary and calibration files it sources, its judge and the script it runs in the
       # image under test.
-      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh runner/thread-trial.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/replay-probe scripts/build-static-ctx scripts/remote-smoke.sh scripts/sweep-runs scripts/release-pr-status scripts/eval evals/calibration.sh evals/summary.sh evals/run-case.sh evals/judge.sh probes/replay/run.sh probes/replay/check.sh probes/replay/claims.sh probes/replay/claims-control.sh
+      - run: shellcheck runner/run-cycle.sh runner/lib/*.sh runner/thread-report.sh scripts/test-runner scripts/eligibility-check scripts/fetch-runs scripts/github-since-probe scripts/rust-version scripts/build-static-ctx scripts/remote-smoke.sh scripts/sweep-runs scripts/release-pr-status scripts/eval evals/calibration.sh evals/summary.sh evals/run-case.sh evals/judge.sh

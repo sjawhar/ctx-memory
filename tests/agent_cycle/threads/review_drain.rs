@@ -517,7 +517,7 @@ review_isolation_check
     Ok(())
 }
 
-/// The probe's scratch: window files the trial links from a root-only share, beside a root-only
+/// A scratch tree of window files linked from a root-only share, beside a root-only
 /// directory and an unreadable verdict. Each is closed to the review user, so the scan passes; the
 /// control plants a readable verdict there and the same scan stops.
 #[test]

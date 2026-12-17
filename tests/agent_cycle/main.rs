@@ -12,7 +12,6 @@ mod outcome;
 mod pass_fixtures;
 mod passes;
 mod policy;
-mod probe;
 #[path = "../support/progress.rs"]
 mod progress;
 mod repeats;
@@ -24,5 +23,3 @@ mod support;
 mod thread_fixtures;
 mod thread_notes;
 mod threads;
-mod trial;
-mod trial_stores;
