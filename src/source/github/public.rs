@@ -21,7 +21,6 @@ use serde_json::Value;
 
 use crate::api::github::{api_base, GithubClient, Repo, RepositoryRead};
 use crate::credentials;
-use crate::exclude::Exclusion;
 use crate::source::Warning;
 
 use super::collect::{Governor, Reader, RunLimit};
@@ -93,11 +92,16 @@ pub(super) enum Public {
     /// GitHub answered the name with: it is read with that installation's repositories, once.
     Listed(u64, Repo),
     /// An installation lists it, and the deployment excludes it by id, or no installation
-    /// lists it and the deployment's patterns name each of its pointers: it is not read.
+    /// lists it and the deployment's patterns name each of its pointers under the name the key
+    /// gives: it is not read.
     Withheld,
     /// No installation lists it, and GitHub answered it with an id the deployment excludes,
     /// whatever it says of the repository: it is withheld as a listed one is.
     Excluded(Repo),
+    /// No installation lists it, and the deployment's patterns name each pointer of the
+    /// repository under the name GitHub answered with, whatever it says of the repository: it
+    /// is not read, and nothing names it.
+    Covered(Repo),
     /// No installation lists it, and GitHub answered that it is public: it is read as this
     /// repository, as GitHub names it now.
     Read(Repo),
@@ -127,7 +131,9 @@ fn placed(listed: &Listed, stream: &str) -> Option<Public> {
 /// Resolves `named` against what the installations list: a repository they list by that name
 /// needs no read; one whose every pointer `patterns` name is not read; any other is read with
 /// `installation`'s token, the first configured one. A repository GitHub answers with an id
-/// `excluded` names is [`Public::Excluded`], whatever GitHub says of it, so no warning names it.
+/// `excluded` names is [`Public::Excluded`], and one whose every pointer `patterns` name under
+/// the name GitHub gives is [`Public::Covered`], whatever GitHub says of it, so no warning
+/// names either.
 ///
 /// # Errors
 ///
@@ -137,7 +143,7 @@ pub(super) fn resolve<C: GithubApi + ?Sized>(
     named: &Named,
     listed: &Listed,
     excluded: &Excluded,
-    patterns: Patterns<'_>,
+    patterns: &Patterns,
     api: &C,
     governor: &mut Governor,
 ) -> Result<Public> {
@@ -161,6 +167,8 @@ pub(super) fn resolve<C: GithubApi + ?Sized>(
                 placed
             } else if excluded.ids.contains(&repo.id) {
                 Public::Excluded(repo)
+            } else if patterns.exclude_whole(&format!("{}/{}", repo.owner, repo.name)) {
+                Public::Covered(repo)
             } else if private {
                 // GitHub gave its id, which the deployment does not exclude: the warning names it.
                 let gap = Unread::new(Some(&stream), UnreadReason::UnreadableRepository, None);
@@ -264,12 +272,8 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
     let wanted = Named::parse(repository).map_err(|error| anyhow!("{error:#}"))?;
     let stream = wanted.stream();
     // A seed reads no request's patterns: the operator names the repository it seeds.
-    let none = Exclusion::default();
-    let patterns = Patterns {
-        exclusion: &none,
-        scheme: "github",
-    };
-    let listed = list_repositories(installations, excluded, patterns, &[], api, governor)?;
+    let patterns = Patterns::none();
+    let listed = list_repositories(installations, excluded, &patterns, &[], api, governor)?;
     let named = config
         .public_repositories
         .iter()
@@ -280,7 +284,7 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
         .context("the source names no installation")?;
     let placed = if named {
         Some(resolve(
-            first, &wanted, &listed, excluded, patterns, api, governor,
+            first, &wanted, &listed, excluded, &patterns, api, governor,
         )?)
     } else {
         placed(&listed, &stream)
@@ -288,7 +292,7 @@ pub(super) fn open_requests_with_api<C: GithubApi + ?Sized>(
     let (installation, repo) = match placed {
         Some(Public::Listed(installation, repo)) => (installation, repo),
         Some(Public::Read(repo)) => (first, repo),
-        Some(Public::Excluded(_) | Public::Withheld) => {
+        Some(Public::Excluded(_) | Public::Withheld | Public::Covered(_)) => {
             bail!("the deployment excludes {repository} by id, so the source does not read it")
         }
         // A seed's warning goes to standard error, the job log, so it carries the warning whole.

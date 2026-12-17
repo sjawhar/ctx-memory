@@ -803,10 +803,8 @@ fn collect_source_result(
         discovered,
         outcome,
     } = result;
-    if let Some(verbatim) = outcome.verbatim {
-        store::write_source_verbatim(&data.sources(), &spec.id, verbatim)?;
-    }
     let failed = outcome.has_errors();
+    let verbatim = outcome.verbatim;
     let SourceOutcome {
         records: fetched,
         streams: results,
@@ -814,14 +812,24 @@ fn collect_source_result(
         error,
         ..
     } = outcome;
-    let mut said = log_only::Said::warnings(
+    // What the window says of the run is settled, and the job log's lines are written, before
+    // any step that can fail: a fetch that fails later says them nowhere else.
+    let log_only::Settled {
+        mut window,
+        mut stream_errors,
+        source_error,
+    } = log_only::settle(
         &spec.id,
         built_in(spec),
         &warnings,
-        &|stream| results.contains_key(stream),
+        &results,
+        error.as_deref(),
         exclusion,
     );
-    collected.warnings.append(&mut said.window);
+    collected.warnings.append(&mut window);
+    if let Some(verbatim) = verbatim {
+        store::write_source_verbatim(&data.sources(), &spec.id, verbatim)?;
+    }
     let fetched = fetched
         .into_iter()
         .filter(|record| !exclusion.matches(&record.pointer))
@@ -853,18 +861,12 @@ fn collect_source_result(
                     .unwrap_or_else(|| format!("stream {stream} failed")),
             ));
         }
-        let said_error = said.error(
-            &spec.id,
-            Some(stream),
-            outcome.error.as_deref(),
-            error.as_deref(),
-        );
         streams.insert(
             stream.clone(),
             stream_manifest(
                 stream,
                 outcome,
-                said_error,
+                stream_errors.remove(stream).flatten(),
                 &cursors,
                 &discovered,
                 records.iter(),
@@ -874,18 +876,13 @@ fn collect_source_result(
     if let Some(error) = error.as_deref() {
         collected.errored.push((spec.id.clone(), error.to_owned()));
     }
-    let said_error = said.error(&spec.id, None, error.as_deref(), None);
-    // The window's lines are in the manifest; the job log's go to standard error.
-    for line in &said.log {
-        eprintln!("{line}");
-    }
     let status = if failed { Status::Error } else { Status::Ok };
     collected.sources.insert(
         spec.id.clone(),
         SourceManifest {
             kind: spec.kind.clone(),
             status,
-            error: said_error,
+            error: source_error,
             streams,
         },
     );

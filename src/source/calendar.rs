@@ -247,10 +247,10 @@ fn emit_fetch_hello(
     })
 }
 
-/// The calendars a fetch reads: each configured one but those whose every pointer the
-/// deployment's patterns name, `<scheme>:<calendar>/…`. A calendar's id is an address, which a
-/// window must not name when the deployment excludes it, so such a calendar is neither
-/// planned nor read.
+/// The calendars a fetch reads: each configured one but those the deployment excludes whole,
+/// whose every pointer its patterns name, `<scheme>:<calendar>/…`, or whose id, an address, its
+/// net names (`exclude_emails`). A calendar's id is an address, which a window must not name
+/// when the deployment excludes it, so such a calendar is neither planned nor read.
 fn planned<'c>(request: &FetchRequest, config: &'c CalendarConfig) -> Result<Vec<&'c str>> {
     let exclusion = Exclusion::new(&request.exclude)?;
     let scheme = &request.source.scheme;
@@ -258,7 +258,10 @@ fn planned<'c>(request: &FetchRequest, config: &'c CalendarConfig) -> Result<Vec
         .calendars
         .iter()
         .map(String::as_str)
-        .filter(|calendar| !exclusion.covers(&format!("{scheme}:{calendar}/")))
+        .filter(|calendar| {
+            !exclusion.covers(&format!("{scheme}:{calendar}/"))
+                && !config.net.names_address(calendar)
+        })
         .collect())
 }
 
@@ -2723,26 +2726,33 @@ mod tests {
         Ok(())
     }
 
-    /// A calendar whose every pointer the deployment's patterns name, `gcal:<calendar>/*`, is
-    /// neither planned nor read, though the request carries its cursor: no hello names it, no
-    /// stream ends for it, no warning names it and no request asks for its events. Its id is an
-    /// address, which a window must not name. Control: with no pattern, it is planned, read and
+    /// A calendar the deployment excludes whole — every pointer of it named by a pattern,
+    /// `gcal:<calendar>/*`, or its id, an address, named by `exclude_emails` — is neither
+    /// planned nor read, though the request carries its cursor: no hello names it, no stream
+    /// ends for it, no warning names it and no request asks for its events. Its id is an
+    /// address, which a window must not name. Control: with neither, it is planned, read and
     /// ended.
     #[test]
     fn a_calendar_a_pattern_excludes_whole_is_neither_planned_nor_read() -> Result<()> {
         const EXCLUDED: &str = "falcon@partner.example";
-        for patterned in [false, true] {
+        for how in ["none", "pattern", "address"] {
+            let patterned = how != "none";
             let fake = api(vec![
                 listing("sync-2", vec![meeting()]),
                 listing("sync-3", vec![meeting()]),
             ]);
             let mut request = request(Some("sync-1@2026-10-24T18:00:00Z"))?;
-            request.config = json!({"calendars": ["team@example.com", EXCLUDED]});
+            request.config = if how == "address" {
+                json!({"calendars": ["team@example.com", EXCLUDED],
+                    "exclude_emails": ["Falcon@Partner.example"]})
+            } else {
+                json!({"calendars": ["team@example.com", EXCLUDED]})
+            };
             request.cursors.insert(
                 EXCLUDED.to_owned(),
                 "sync-1@2026-10-24T18:00:00Z".to_owned(),
             );
-            if patterned {
+            if how == "pattern" {
                 request.exclude = vec![format!("gcal:{EXCLUDED}/*")];
             }
             let mut config = parse_config(&request.config)?;
@@ -2765,8 +2775,8 @@ mod tests {
                 .filter(|calendar| *calendar == EXCLUDED)
                 .count();
             if patterned {
-                assert_eq!(naming, 0, "{messages:?}");
-                assert_eq!(asked, 0, "{:?}", fake.asked.borrow());
+                assert_eq!(naming, 0, "{how}: {messages:?}");
+                assert_eq!(asked, 0, "{how}: {:?}", fake.asked.borrow());
             } else {
                 assert!(naming > 0, "{messages:?}");
                 assert!(asked > 0, "{:?}", fake.asked.borrow());
@@ -2776,10 +2786,32 @@ mod tests {
                     .borrow()
                     .iter()
                     .any(|calendar| calendar == "team@example.com"),
-                "patterned {patterned}: {:?}",
+                "{how}: {:?}",
                 fake.asked.borrow()
             );
         }
+        Ok(())
+    }
+
+    /// A list of recorded events this build cannot read is dropped with a warning in the
+    /// source's own words: the reader's, which can quote the list's calendars and events, only
+    /// the warning's detail, for the job log, carries.
+    #[test]
+    fn an_unreadable_list_of_recorded_events_is_explained_in_the_job_log_alone() -> Result<()> {
+        let dir = scratch()?;
+        std::fs::write(dir.0.join(EMITTED_FILE), "falcon@partner.example: not json")?;
+        let (list, warning) = Emitted::load(&dir.0);
+        assert!(list.calendars.is_empty());
+        let warning = warning.context("an unreadable list warns")?;
+        assert!(warning.message.contains(EMITTED_FILE), "{warning:?}");
+        assert!(!warning.message.contains("line 1"), "{warning:?}");
+        assert!(
+            warning
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("line 1")),
+            "{warning:?}"
+        );
         Ok(())
     }
 

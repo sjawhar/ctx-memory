@@ -104,8 +104,12 @@ pub(super) fn run(
             let warning = Warning::new(format!(
                 "configured room {id} is not a room this account has joined; skipping"
             ));
-            // A room the deployment excludes as well is named in the job log alone.
-            warnings.push(if left_out(id, None, selection, &exclusion, &prefix) {
+            // A room the deployment excludes as well, or could exclude by a name or an alias
+            // the source cannot learn of a room it has not joined, is named in the job log
+            // alone.
+            let excluded = left_out(id, None, selection, &exclusion, &prefix)
+                || selection.decide(id, None) == Decision::Unknown;
+            warnings.push(if excluded {
                 warning.excluded()
             } else {
                 warning

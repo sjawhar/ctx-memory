@@ -266,10 +266,21 @@ fn fetch_echo(
     tree: &Path,
     environment: &[(&str, &str)],
 ) -> Result<std::process::Output> {
+    fetch_echo_with(root, tree, &[], environment)
+}
+
+/// [`fetch_echo`], with `global`, such as `--json`, before the command.
+fn fetch_echo_with(
+    root: &Path,
+    tree: &Path,
+    global: &[&str],
+    environment: &[(&str, &str)],
+) -> Result<std::process::Output> {
     let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
     let mut command = binary();
     clear_echo_environment(&mut command);
     command
+        .args(global)
         .args(["--memory", tree_text, "fetch"])
         .env("CTX_STATE_DIR", root.join("state"))
         .env("CTX_DATA_DIR", root.join("data"))
@@ -279,6 +290,57 @@ fn fetch_echo(
     command
         .output()
         .context("running a fetch of the echo source")
+}
+
+/// A fetch that fails after a source ran, here because the data directory's list of verbatim
+/// sources is of a version this build does not read, still writes the job log's lines of that
+/// source: the warnings and errors the window would not have carried whole are said nowhere
+/// else. Its own error is the job log's too: with `--json`, its answer on standard output says
+/// only that the fetch failed, since an error's words come from wherever it arose, and standard
+/// error says why. Control: the text-mode fetch's standard error says why as well.
+#[test]
+fn a_fetch_that_fails_after_a_source_ran_still_says_what_it_withheld() -> Result<()> {
+    for json in [false, true] {
+        let root = scratch(&format!("fetch-fails-after-source-{json}"))?;
+        let tree = tree(&root, None)?;
+        std::fs::create_dir_all(root.join("data"))?;
+        std::fs::write(
+            root.join("data/sources.json"),
+            r#"{"version": 2, "sources": {}}"#,
+        )?;
+        let global: &[&str] = if json { &["--json"] } else { &[] };
+        let output = fetch_echo_with(
+            &root,
+            &tree,
+            global,
+            &[("ECHO_WARNING", "skipped echo:C0EXAMPLE01/private-plan")],
+        );
+        remove_scratch(&root)?;
+        let output = output?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+
+        assert_eq!(output.status.code(), Some(2), "{stdout}{stderr}");
+        assert!(
+            stderr.lines().any(|line| line
+                .starts_with("ctx fetch: not in the window: source echo")
+                && line.contains("skipped echo:C0EXAMPLE01/private-plan")),
+            "json {json}: {stderr}"
+        );
+        assert!(
+            stderr.contains("unsupported source metadata version 2"),
+            "json {json}: {stderr}"
+        );
+        if json {
+            let answer: Value = serde_json::from_str(&stdout)?;
+            assert_eq!(
+                answer.pointer("/error/message").and_then(Value::as_str),
+                Some("the fetch failed; its standard error says why"),
+                "{stdout}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The manifest of the one window a fetch under `root` published, as its file holds it.

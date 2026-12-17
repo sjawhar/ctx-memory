@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::api::slack::{MethodCalls, SlackClient, SlackFailure, HISTORY_PAGE};
 use crate::atomic::write_replace;
+use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::content_net;
 use crate::source::{
@@ -191,13 +192,20 @@ pub(super) fn fetch_pipeline<C: SlackApi + ?Sized>(
         ));
     }
     let mut kept_archived = BTreeSet::new();
-    let (streams, warnings) = discover_streams(client, config, &mut |channel| {
+    let (mut streams, warnings) = discover_streams(client, config, &mut |channel| {
         let keep = archive_unread(&request.cursors, &archives, channel);
         if keep {
             kept_archived.insert(channel.to_owned());
         }
         keep
     })?;
+    // A channel whose every pointer a pattern names is not planned, as a calendar or a room is:
+    // its id would name it in the window, and the fetch would drop all it read there.
+    let exclusion = Exclusion::new(&request.exclude)?;
+    let covered =
+        |channel: &str| exclusion.covers(&format!("{}:{channel}/", request.source.scheme));
+    streams.retain(|channel| !covered(channel));
+    kept_archived.retain(|channel| !covered(channel));
     sink(Message::Hello {
         protocol: PROTOCOL_VERSION,
         scheme: request.source.scheme.clone(),
@@ -402,6 +410,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<usize> {
     let mut thread_index = read_thread_index(&request.state_dir)?;
+    let exclusion = Exclusion::new(&request.exclude)?;
     let mut names = Names::new(streams);
     let mut skipped_threads = 0_usize;
     let mut behind_latest_reply = 0_usize;
@@ -441,7 +450,7 @@ pub(super) fn fetch_with_api<C: SlackApi + ?Sized>(
                         content_net::withheld(&hit, &record.pointer);
                         continue;
                     }
-                    names.sent(&record);
+                    names.sent(&record, &exclusion, &request.source.scheme);
                     sink(Message::Record(Box::new(record)))?;
                 }
                 ends.push(successful_channel_end(
@@ -1093,7 +1102,8 @@ pub(super) fn resolve_with_api<C: SlackApi + ?Sized>(
             content_net::withheld(&hit, &record.pointer);
             continue;
         }
-        names.sent(&record);
+        // A resolve request carries no patterns: its records are the ones a caller named.
+        names.sent(&record, &Exclusion::default(), &request.source.scheme);
         sink(Message::Record(Box::new(record)))?;
     }
     if let Some(warning) = names.warning() {
@@ -1269,14 +1279,20 @@ impl<'r> Names<'r> {
         Ok(())
     }
 
-    fn sent(&mut self, record: &Record) {
-        if self.failed.is_empty() {
+    /// Notes each mention in `record`, which the run sends, whose lookup failed. The fetch drops
+    /// a record a pattern of `exclusion` names, so nothing it mentions is said; nor is a
+    /// channel whose every pointer a pattern names, under the source's `scheme`.
+    fn sent(&mut self, record: &Record, exclusion: &Exclusion, scheme: &str) {
+        if self.failed.is_empty() || exclusion.matches(&record.pointer) {
             return;
         }
         visit_mentions(&record.raw, &mut |mention| {
-            let Some((_, id)) = mention.named() else {
+            let Some((sigil, id)) = mention.named() else {
                 return;
             };
+            if sigil == '#' && exclusion.covers(&format!("{scheme}:{id}/")) {
+                return;
+            }
             if self
                 .failed
                 .get(id)

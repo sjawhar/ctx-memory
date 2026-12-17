@@ -1095,7 +1095,13 @@ where
         Ok(outcome) => outcome.exit_code(),
         Err(error) => {
             let message = format!("{error:#}");
-            if cli.json {
+            if cli.json && matches!(cli.command, Command::Fetch(_)) {
+                // A fetch's error carries the words of wherever it arose, a server's or a
+                // source's among them, and its answer is read where the window is: the answer
+                // says only that it failed, and the job log, standard error, says why.
+                let _ = writeln!(sink.err, "{}", redact::flattened(&message));
+                report_error(sink, &cli.command.name(), FETCH_FAILED.to_owned());
+            } else if cli.json {
                 report_error(sink, &cli.command.name(), message);
             } else if matches!(cli.command, Command::Serve(_) | Command::Fetch(_)) {
                 // The server and the fetch job run on Cloud Run, where each line of standard
@@ -1111,6 +1117,9 @@ where
         }
     }
 }
+
+/// What `ctx --json fetch` answers when it fails; standard error says why.
+const FETCH_FAILED: &str = "the fetch failed; its standard error says why";
 
 /// Writes an error envelope to stdout, or the reason it could not be written to stderr.
 fn report_error(sink: &mut Sink<'_>, command: &str, message: String) {

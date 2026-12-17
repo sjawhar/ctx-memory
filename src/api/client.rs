@@ -100,7 +100,8 @@ pub fn get_json_answer(url: &str, bearer: &str, query: &[(&str, String)]) -> Res
     json_answer(send(request, "GET", url)?, "GET", Answer::Data)
 }
 
-/// `GET url` returning at most `limit` bytes, and whether the body was longer than that.
+/// `GET url` returning at most `limit` bytes of a success and `error_limit` bytes of any other
+/// answer, and whether the body was longer than that.
 ///
 /// # Errors
 ///
@@ -110,11 +111,17 @@ pub fn get_bytes(
     bearer: &str,
     query: &[(&str, String)],
     limit: usize,
+    error_limit: usize,
 ) -> Result<(StatusCode, HeaderMap, Vec<u8>, bool)> {
     let request = authorized(client()?.get(url), bearer).query(query);
     let response = send(request, "GET", url)?;
     let status = response.status();
     let headers = response.headers().clone();
+    let limit = if status.is_success() {
+        limit
+    } else {
+        error_limit
+    };
     let ceiling = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
     response
@@ -540,7 +547,7 @@ mod tests {
     fn get_bytes_stops_at_the_limit_and_reports_truncation() -> Result<()> {
         let server = FakeServer::start("200 OK", vec![b'x'; 4096])?;
         let (status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 128)?;
+            get_bytes(&server.url, "token-example", &[], 128, 128)?;
         server.received()?;
 
         assert_eq!(status, StatusCode::OK);
@@ -553,11 +560,27 @@ mod tests {
     fn get_bytes_reports_a_complete_body() -> Result<()> {
         let server = FakeServer::start("200 OK", b"short".to_vec())?;
         let (_status, _headers, bytes, truncated) =
-            get_bytes(&server.url, "token-example", &[], 128)?;
+            get_bytes(&server.url, "token-example", &[], 128, 128)?;
         server.received()?;
 
         assert_eq!(bytes, b"short");
         assert!(!truncated);
+        Ok(())
+    }
+
+    /// An error reply is read to its own limit, whatever a success may hold: a body of 4 KiB
+    /// answered `403` under a success limit of 1 MiB is read to 128 bytes. Control: a success
+    /// is read to its limit, above.
+    #[test]
+    fn get_bytes_reads_an_error_body_to_its_own_limit() -> Result<()> {
+        let server = FakeServer::start("403 Forbidden", vec![b'x'; 4096])?;
+        let (status, _headers, bytes, truncated) =
+            get_bytes(&server.url, "token-example", &[], 1 << 20, 128)?;
+        server.received()?;
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(bytes.len(), 128);
+        assert!(truncated);
         Ok(())
     }
 

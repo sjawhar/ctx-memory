@@ -379,20 +379,42 @@ struct Excluded {
 }
 
 /// The deployment's pointer patterns, as they fall on a repository's pointers under the source's
-/// pointer scheme.
-#[derive(Clone, Copy)]
-struct Patterns<'a> {
-    exclusion: &'a Exclusion,
-    scheme: &'a str,
+/// pointer scheme. GitHub names a repository the same in any case, so the patterns and the name
+/// are compared lowercased, as [`public::placed`] compares names.
+struct Patterns {
+    folded: Exclusion,
+    scheme: String,
 }
 
-impl Patterns<'_> {
+impl Patterns {
+    /// The patterns of `exclusion`, under `scheme`.
+    fn new(exclusion: &Exclusion, scheme: &str) -> Result<Self> {
+        let folded = exclusion
+            .patterns()
+            .iter()
+            .map(|pattern| pattern.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        Ok(Self {
+            folded: Exclusion::new(&folded)?,
+            scheme: scheme.to_ascii_lowercase(),
+        })
+    }
+
+    /// No patterns.
+    fn none() -> Self {
+        Self {
+            folded: Exclusion::default(),
+            scheme: "github".to_owned(),
+        }
+    }
+
     /// Whether the patterns name every pointer of `repository`, `owner/name`: each of its
     /// issues and pull requests (`#`) and each of its commits (`@`). Such a repository is not
     /// read, and nothing the run says names it.
     fn exclude_whole(&self, repository: &str) -> bool {
+        let repository = repository.to_ascii_lowercase();
         ['#', '@'].iter().all(|mark| {
-            self.exclusion
+            self.folded
                 .covers(&format!("{}:{repository}{mark}", self.scheme))
         })
     }
@@ -423,7 +445,7 @@ fn declared_list_ids(environment: Option<&str>) -> BTreeSet<String> {
 fn list_repositories<C: GithubApi + ?Sized>(
     installations: &[u64],
     excluded: &Excluded,
-    patterns: Patterns<'_>,
+    patterns: &Patterns,
     public: &[public::Named],
     api: &C,
     governor: &mut Governor,
@@ -483,9 +505,7 @@ fn list_repositories<C: GithubApi + ?Sized>(
             match public::resolve(first, named, &listed, excluded, patterns, api, governor)? {
                 public::Public::Listed(..) | public::Public::Withheld => {}
                 public::Public::Excluded(repo) => withhold(&mut listed, excluded, &repo),
-                public::Public::Read(repo)
-                    if patterns.exclude_whole(&format!("{}/{}", repo.owner, repo.name)) =>
-                {
+                public::Public::Covered(repo) => {
                     listed.withheld.insert(stream_id(&repo));
                 }
                 public::Public::Read(repo) => listed.repos.push((first, repo)),
@@ -618,11 +638,7 @@ fn plan<C: GithubApi + ?Sized>(
     sink: &mut dyn FnMut(Message) -> Result<()>,
     governor: &mut Governor,
 ) -> Result<Planned> {
-    let exclusion = Exclusion::new(&request.exclude)?;
-    let patterns = Patterns {
-        exclusion: &exclusion,
-        scheme: &request.source.scheme,
-    };
+    let patterns = Patterns::new(&Exclusion::new(&request.exclude)?, &request.source.scheme)?;
     let Listed {
         repos,
         withheld,
@@ -632,7 +648,7 @@ fn plan<C: GithubApi + ?Sized>(
     } = list_repositories(
         installations,
         excluded,
-        patterns,
+        &patterns,
         &config.public_repositories,
         api,
         governor,
@@ -646,12 +662,12 @@ fn plan<C: GithubApi + ?Sized>(
         &streams,
         known,
         &excluded.ids,
-        patterns,
+        &patterns,
     );
     hello_declaring(request, &streams, &unreached, any_throttled, sink)?;
     warn(sink, listing_warnings)?;
     let (mut state, warnings) = loaded?;
-    note_ids(&mut state, &repos, &excluded.ids, patterns);
+    note_ids(&mut state, &repos, &excluded.ids, &patterns);
     warn(sink, warnings)?;
     Ok(Planned {
         repos,
@@ -789,7 +805,7 @@ fn note_ids(
     state: &mut State,
     repos: &[(u64, Repo)],
     excluded: &BTreeSet<u64>,
-    patterns: Patterns<'_>,
+    patterns: &Patterns,
 ) {
     state
         .ids
@@ -846,7 +862,7 @@ fn unreached_streams(
     streams: &[String],
     known: Option<&BTreeMap<String, u64>>,
     excluded: &BTreeSet<u64>,
-    patterns: Patterns<'_>,
+    patterns: &Patterns,
 ) -> Vec<(String, String)> {
     let Some(known) = known.filter(|_| any_throttled) else {
         return Vec::new();

@@ -785,13 +785,19 @@ fn a_state_file_this_build_cannot_read_costs_a_rest_read_of_every_repository() -
         "{:?}",
         fake.get_log.borrow()
     );
+    let warning = outcome
+        .warnings
+        .iter()
+        .find(|warning| warning.message.contains(STATE_FILE))
+        .with_context(|| format!("no warning names {STATE_FILE}: {:?}", outcome.warnings))?;
+    // The decoder's words, which can quote the file's repositories, only the job log carries.
+    assert!(!warning.message.contains("line 1"), "{warning:?}");
     assert!(
-        outcome
-            .warnings
-            .iter()
-            .any(|warning| warning.message.contains(STATE_FILE)),
-        "{:?}",
-        outcome.warnings
+        warning
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("line 1")),
+        "{warning:?}"
     );
     assert_eq!(cursor_of(&outcome, &stream)?.as_deref(), Some(LATER_END));
     // The run rewrote it in the form this build reads.

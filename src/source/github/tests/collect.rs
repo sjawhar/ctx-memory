@@ -236,6 +236,63 @@ fn stops_at_request_budget_and_names_only_what_it_finished() -> Result<()> {
     Ok(())
 }
 
+/// A cursor and a stop warning reach the window, so neither names an issue a pattern of the
+/// deployment excludes, even one the run finished or the cursor it was given names: the stream
+/// resumes from the second that issue changed in instead, which lists that second again. A
+/// pattern that names the issue's own pointer leaves the feed read. Control:
+/// [`stops_at_request_budget_and_names_only_what_it_finished`], with no pattern, resumes after
+/// issue 1 by its number.
+#[test]
+fn a_stop_names_no_issue_a_pattern_excludes() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    for given in [
+        CURSOR.to_owned(),
+        "feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z".to_owned(),
+    ] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        let mut first = page(vec![issue(1, "2026-10-25T10:00:00Z")]);
+        first.next = Some("page-2".to_owned());
+        fake.page(&issues_url(&base, &subject, SINCE), first.clone());
+        fake.page(&issues_url(&base, &subject, "2026-10-25T10:00:00Z"), first);
+        let mut second = page(vec![issue(2, "2026-10-25T11:00:00Z")]);
+        second.next = Some("page-3".to_owned());
+        fake.page("page-2", second);
+        fake.page("page-3", page(Vec::new()));
+        fake.page(&issue_comments_url(&base, &subject, 1), page(Vec::new()));
+
+        let mut request = request(BTreeMap::from([(stream_id(&subject), given.clone())]))?;
+        request.exclude = vec!["github:example-org/example-repo#1".to_owned()];
+        let outcome = run(&fake, &request, &config(vec![1], 3, 2000))?;
+
+        assert_eq!(
+            cursor_of(&outcome, &stream_id(&subject))?.as_deref(),
+            Some("2026-10-25T10:00:00Z@2026-10-01T00:00:00Z"),
+            "given {given}"
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("request budget")),
+            "given {given}: {:?}",
+            outcome.warnings
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .all(|warning| !warning.message.contains("#1")),
+            "given {given}: {:?}",
+            outcome.warnings
+        );
+    }
+    Ok(())
+}
+
 /// GitHub's feed lists an issue again when the issue changes while the run pages through the
 /// feed: it pages by key, so the changed issue moves to the end. The run follows the issue once,
 /// as its newest copy names it, so each comment is stored once; that copy changed after the

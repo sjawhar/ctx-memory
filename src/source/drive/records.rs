@@ -180,7 +180,7 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
             warnings.push(Warning::about(
                 format!("{scheme}:{id}"),
                 format!(
-                    "{scheme}:{id} {named} is {mime}, not a Google doc; stored as metadata only"
+                    "{scheme}:{id} {named} is {mime}, not a Google Docs, Sheets or Slides file; stored as metadata only"
                 ),
             ));
             format!("{named} ({mime})")

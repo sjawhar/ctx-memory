@@ -195,8 +195,10 @@ fn seed(
     Ok(added)
 }
 
-/// `items` but each whose pointer, `<scheme>:<owner>/<repo>#<number>` under `spec`'s pointer
-/// scheme, `exclusion` names: the fetch would store nothing of it.
+/// `items` but each the fetch would store nothing of: one whose pointer,
+/// `<scheme>:<owner>/<repo>#<number>` under `spec`'s pointer scheme, `exclusion` names, with
+/// every pointer under it, `…#<number>/…`, where its comments, reviews and facts are. An item
+/// whose own pointer alone a pattern names stays: its facts are stored.
 fn kept(spec: &SourceConfig, exclusion: &Exclusion, items: &Items) -> Result<Items> {
     let scheme = crate::source::scheme(spec)?;
     Ok(items
@@ -206,7 +208,10 @@ fn kept(spec: &SourceConfig, exclusion: &Exclusion, items: &Items) -> Result<Ite
             let numbers = numbers
                 .iter()
                 .copied()
-                .filter(|number| !exclusion.matches(&format!("{scheme}:{repository}#{number}")))
+                .filter(|number| {
+                    let item = format!("{scheme}:{repository}#{number}");
+                    !(exclusion.matches(&item) && exclusion.covers(&format!("{item}/")))
+                })
                 .collect::<BTreeSet<_>>();
             (!numbers.is_empty()).then(|| (stream.clone(), numbers))
         })

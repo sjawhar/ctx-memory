@@ -576,13 +576,27 @@ fn seed_open_requests_watches_the_persons_open_requests() -> Result<()> {
     Ok(())
 }
 
-/// A seed never puts on the watch list an item the deployment's pointer patterns exclude, as
-/// the fetch, reading `CTX_EXCLUDE`, never stores one: neither an open review request
-/// `--seed-open-requests` finds nor an item `--watch-items` names. Control: with no pattern,
-/// both requests to the person are seeded.
+/// A seed puts on the watch list no item the fetch would store nothing of, as the deployment's
+/// pointer patterns fall: neither an open review request `--seed-open-requests` finds nor an
+/// item `--watch-items` names, when a pattern names the item and every pointer under it, its
+/// review-request and assigned facts among them. A pattern that names the item's own pointer
+/// alone leaves its facts stored, so the item stays watched. Control: with no pattern, both
+/// requests to the person are seeded.
 #[test]
 fn a_seed_never_watches_an_item_the_deployment_excludes() -> Result<()> {
-    for patterned in [false, true] {
+    for (label, pattern, expected) in [
+        ("none", None, vec![40, 43]),
+        (
+            "item-and-facts",
+            Some("github:example-upstream/tasks#43*"),
+            vec![40],
+        ),
+        (
+            "item-alone",
+            Some("github:example-upstream/tasks#43"),
+            vec![40, 43],
+        ),
+    ] {
         let mut github = Github::new();
         github.rest(
             &format!("/repos/{PUBLIC}"),
@@ -610,30 +624,27 @@ fn a_seed_never_watches_an_item_the_deployment_excludes() -> Result<()> {
             );
         }
         let (api, _) = github.serve()?;
-        let root = scratch(&format!("seed-excluded-{patterned}"))?;
+        let root = scratch(&format!("seed-excluded-{label}"))?;
         let items = root.join("items.txt");
         std::fs::write(&items, format!("github:{PUBLIC}#43\n"))?;
         let items = items.to_string_lossy().into_owned();
-        let environment: &[(&str, &str)] = if patterned {
-            &[("CTX_EXCLUDE", "github:example-upstream/tasks#43*")]
-        } else {
-            &[]
-        };
+        let environment = pattern.map(|pattern| [("CTX_EXCLUDE", pattern)]);
         let output = ctx_fetch_in(
             api,
             &root,
             &ruled(&format!("public_repositories = [\"{PUBLIC}\"]\n")),
             FETCH_WINDOW_END,
             &["--seed-open-requests", PUBLIC, "--watch-items", &items],
-            environment,
+            environment
+                .as_ref()
+                .map_or(&[][..], |environment| &environment[..]),
         )?;
         assert!(output.status.success(), "{}", printed(&output));
         let watched = watched(&root)?;
-        let expected = if patterned { vec![40] } else { vec![40, 43] };
         assert_eq!(
             watched.get(&format!("github:{PUBLIC}")),
             Some(&expected),
-            "patterned {patterned}: {}",
+            "{label}: {}",
             stderr(&output)
         );
     }
@@ -804,6 +815,94 @@ fn a_public_repository_the_deployment_may_exclude_is_named_in_the_job_log_only()
             "{label}: {}",
             stderr(&output)
         );
+    }
+    Ok(())
+}
+
+/// A repository `public_repositories` names, whose every pointer a pattern of the deployment
+/// names, is neither read nor named, whatever case the key, the pattern or GitHub writes its
+/// name in, and under the name GitHub answers with when the key names an old one: GitHub's
+/// names are the same in any case, and a renamed repository answers at its old name. A name the
+/// pattern covers as the key writes it is not even asked of GitHub. Control: with no pattern,
+/// each is read, or warned of by the name the key gives.
+#[test]
+fn a_public_repository_a_pattern_excludes_wholly_is_neither_read_nor_named() -> Result<()> {
+    let private = |full_name: &str| {
+        let (owner, name) = full_name.split_once('/').unwrap_or((full_name, ""));
+        json!({"id": 3003, "name": name, "full_name": full_name, "private": true,
+            "default_branch": "main", "owner": {"login": owner}})
+    };
+    let hidden = "example-upstream/hidden";
+    let cases = [
+        // (label, key, GitHub's answer at the key's name, pattern)
+        (
+            "configured",
+            hidden,
+            public_repository(hidden, 3003),
+            "github:example-upstream/hidden*",
+        ),
+        (
+            "key-case",
+            "example-upstream/Hidden",
+            private(hidden),
+            "github:example-upstream/hidden*",
+        ),
+        (
+            "pattern-case",
+            hidden,
+            public_repository(hidden, 3003),
+            "github:Example-Upstream/Hidden*",
+        ),
+        (
+            "renamed-private",
+            "example-upstream/old",
+            private(hidden),
+            "github:example-upstream/hidden*",
+        ),
+        (
+            "renamed-public",
+            "example-upstream/old",
+            public_repository(hidden, 3003),
+            "github:example-upstream/hidden*",
+        ),
+    ];
+    for (label, key, answer, pattern) in cases {
+        for patterned in [false, true] {
+            let mut github = Github::new();
+            github.rest(&format!("/repos/{key}"), 200, answer.clone());
+            github.rest(&format!("/repos/{hidden}/issues"), 200, json!([]));
+            let (api, served) = github.serve()?;
+            let root = scratch(&format!("public-patterned-{label}-{patterned}"))?;
+            let environment = [("CTX_EXCLUDE", pattern)];
+            let output = ctx_fetch_in(
+                api,
+                &root,
+                &ruled(&format!("public_repositories = [\"{key}\"]\n")),
+                FETCH_WINDOW_END,
+                &[],
+                if patterned { &environment } else { &[] },
+            )?;
+            let manifest = manifest_text(&root, &output)?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let names =
+                |text: &str| text.to_ascii_lowercase().contains(hidden) || text.contains(key);
+            if patterned {
+                assert!(output.status.success(), "{label}: {}", printed(&output));
+                assert!(
+                    !names(&manifest) && !names(&stdout),
+                    "{label}: {manifest}\n{stdout}"
+                );
+                if label == "configured" {
+                    assert_eq!(
+                        asked_of(&served, &format!("/repos/{hidden}"))?,
+                        Vec::new(),
+                        "{label}"
+                    );
+                }
+            } else {
+                assert!(names(&manifest), "control {label}: {manifest}");
+            }
+        }
     }
     Ok(())
 }

@@ -8,8 +8,8 @@ use serde_json::json;
 
 use crate::fixtures::{
     at, cursor_at, cursors, ends, homeserver, lag_after, ms, paths, planned, pointer, records,
-    remove, room_reads, scratch, stopped, texts, touched, untouched, warnings, Fetch, ALICE, BANK,
-    BOB, BOOKS, CODES, FAMILY, WINDOW_END,
+    remove, room_reads, scratch, stopped, texts, touched, untouched, warnings,
+    warnings_with_detail, Fetch, ALICE, BANK, BOB, BOOKS, CODES, FAMILY, WINDOW_END,
 };
 use crate::support::fake_matrix::{query, FakeMatrix};
 
@@ -871,10 +871,68 @@ fn an_unreadable_state_file_costs_a_full_look_and_no_record() -> Result<()> {
         texts(&messages),
         [(pointer(FAMILY, &news), "Family news".to_owned())]
     );
-    assert!(warnings(&messages)
+    // The decoder's words, which can quote the file's rooms, only the job log carries.
+    let said = warnings_with_detail(&messages);
+    let (message, detail) = said
         .iter()
-        .any(|warning| warning.contains("state.json")));
+        .find(|(message, _)| message.contains("state.json"))
+        .with_context(|| format!("no warning names state.json: {said:?}"))?;
+    assert!(!message.contains("line 1"), "{message}");
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("line 1")),
+        "{detail:?}"
+    );
     assert!(state.get("since").is_some());
+    Ok(())
+}
+
+/// A `/sync` the homeserver fails, since the stored token and then in full, is a warning in the
+/// source's own words each time: what the homeserver answered, which can name a room, only the
+/// warning's detail, for the job log, carries. Control: the first run's `/sync`, answered, warns
+/// of none.
+#[test]
+fn a_failed_sync_is_explained_in_the_job_log_alone() -> Result<()> {
+    if !crate::support::test_environment::isolate()? {
+        return Ok(());
+    }
+    let server: FakeMatrix = homeserver()?;
+    server.text(FAMILY, ALICE, ms(-60)?, "Family news")?;
+    let dir = scratch("failed-sync")?;
+    let first = Fetch::new(&server, &dir)
+        .with("sync", json!("incremental"))
+        .run()?;
+    server.refuse("/sync", 500, "M_EXAMPLE_REFUSAL")?;
+    let second = Fetch::new(&server, &dir)
+        .with("sync", json!("incremental"))
+        .run()?;
+    remove(&dir)?;
+
+    assert!(
+        !warnings(&first)
+            .iter()
+            .any(|warning| warning.contains("/sync")),
+        "{:?}",
+        warnings(&first)
+    );
+    let said = warnings_with_detail(&second);
+    for failed in [
+        "the /sync since the stored token failed",
+        "the full /sync failed",
+    ] {
+        let (message, detail) = said
+            .iter()
+            .find(|(message, _)| message.starts_with(failed))
+            .with_context(|| format!("no warning says {failed:?}: {said:?}"))?;
+        assert!(!message.contains("M_EXAMPLE_REFUSAL"), "{message}");
+        assert!(
+            detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("M_EXAMPLE_REFUSAL")),
+            "{detail:?}"
+        );
+    }
     Ok(())
 }
 

@@ -25,12 +25,55 @@
 use std::collections::BTreeMap;
 
 use crate::exclude::Exclusion;
-use crate::source::SourceWarning;
+use crate::source::{SourceWarning, StreamResult};
 
 /// What the window says of a stream that failed.
 pub(super) const STREAM_FAILED: &str = "the stream failed; the fetch's standard error says why";
 /// What the window says of a source that failed.
 pub(super) const SOURCE_FAILED: &str = "the source failed; the fetch's standard error says why";
+
+/// What the window says of a source's run: its warnings, each stream's error and its own.
+pub(super) struct Settled {
+    pub(super) window: Vec<String>,
+    pub(super) stream_errors: BTreeMap<String, Option<String>>,
+    pub(super) source_error: Option<String>,
+}
+
+/// What the window says of the run of the source `source`, a built-in one when `built_in`, of
+/// its `warnings`, its `streams` and its `error`; the job log's lines it writes to standard
+/// error at once.
+pub(super) fn settle(
+    source: &str,
+    built_in: bool,
+    warnings: &[SourceWarning],
+    streams: &BTreeMap<String, StreamResult>,
+    error: Option<&str>,
+    exclusion: &Exclusion,
+) -> Settled {
+    let mut said = Said::warnings(
+        source,
+        built_in,
+        warnings,
+        &|stream| streams.contains_key(stream),
+        exclusion,
+    );
+    let stream_errors = streams
+        .iter()
+        .map(|(stream, outcome)| {
+            let said_error = said.error(source, Some(stream), outcome.error.as_deref(), error);
+            (stream.clone(), said_error)
+        })
+        .collect();
+    let source_error = said.error(source, None, error, None);
+    for line in &said.log {
+        eprintln!("{line}");
+    }
+    Settled {
+        window: said.window,
+        stream_errors,
+        source_error,
+    }
+}
 
 /// What a source's run gives the window and the job log.
 #[derive(Debug, Default, Eq, PartialEq)]

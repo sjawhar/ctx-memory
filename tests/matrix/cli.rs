@@ -250,21 +250,32 @@ fn published_manifest(root: &Path) -> Result<String> {
 }
 
 /// A room `rooms` names that the account has not joined is warned of by its id, unless
-/// `exclude_rooms` names it too: then neither the window's manifest nor the fetch's standard
-/// output names it, and the job log, the fetch's standard error, does. Control: with the room
-/// not excluded, the window's warning names it.
+/// `exclude_rooms` or a pattern could name it too: then neither the window's manifest nor the
+/// fetch's standard output names it, and the job log, the fetch's standard error, does. An
+/// alias or a name entry could name it, since the source cannot learn the alias or the name of
+/// a room it has not joined. Control: with no exclusion, or one by another room's id, the
+/// window's warning names it.
 #[test]
 fn a_configured_room_the_deployment_excludes_is_named_in_the_job_log_only() -> Result<()> {
     const GONE: &str = "!goneroom:example.org";
-    for excluded in [false, true] {
+    for (label, exclude, excluded) in [
+        ("none", String::new(), false),
+        (
+            "other-id",
+            "exclude_rooms = [\"!otherroom:example.org\"]\n".to_owned(),
+            false,
+        ),
+        ("id", format!("exclude_rooms = [\"{GONE}\"]\n"), true),
+        (
+            "alias",
+            "exclude_rooms = [\"#gone:example.org\"]\n".to_owned(),
+            true,
+        ),
+        ("name", "exclude_rooms = [\"Gone*\"]\n".to_owned(), true),
+    ] {
         let server = homeserver()?;
         server.text(FAMILY, ALICE, minutes_ago(120), "Family news")?;
-        let root = scratch(&format!("cli-excluded-room-{excluded}"))?;
-        let exclude = if excluded {
-            format!("exclude_rooms = [\"{GONE}\"]\n")
-        } else {
-            String::new()
-        };
+        let root = scratch(&format!("cli-excluded-room-{label}"))?;
         let tree = tree_with(
             &root,
             &server,
@@ -286,13 +297,13 @@ fn a_configured_room_the_deployment_excludes_is_named_in_the_job_log_only() -> R
                 .filter(|(_, text)| text.contains(GONE))
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>();
-            assert_eq!(naming, Vec::<&str>::new(), "{manifest}\n{stdout}");
+            assert_eq!(naming, Vec::<&str>::new(), "{label}: {manifest}\n{stdout}");
             assert!(
                 stderr.lines().any(|line| line.contains(&warning)),
-                "{stderr}"
+                "{label}: {stderr}"
             );
         } else {
-            assert!(manifest.contains(&warning), "{manifest}");
+            assert!(manifest.contains(&warning), "{label}: {manifest}");
         }
     }
     Ok(())

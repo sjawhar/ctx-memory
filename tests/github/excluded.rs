@@ -142,7 +142,8 @@ fn a_repository_a_pattern_excludes_wholly_is_neither_read_nor_named() -> Result<
 /// `cursors.json` holds the stream's cursor from before: a run whose listing GitHub refuses
 /// does not declare it, though an earlier listing recorded its id, and a run whose listing
 /// answers reads none of it; neither manifest names it, as a stream or in a cursor it used or
-/// proposed. Control: the first run, with no pattern, names it and proposes its cursor.
+/// proposed, and the source's state forgets its id after each, so no later run declares it.
+/// Control: the first run, with no pattern, names it, proposes its cursor and records its id.
 #[test]
 fn a_repository_a_pattern_comes_to_exclude_keeps_no_cursor_in_the_window() -> Result<()> {
     let (api, busy) = Busy {
@@ -168,6 +169,18 @@ fn a_repository_a_pattern_comes_to_exclude_keeps_no_cursor_in_the_window() -> Re
     );
     let cursors = std::fs::read_to_string(root.join("data/cursors.json"))?;
     assert!(cursors.contains("example-org/busy"), "{cursors}");
+    let state = root.join("data/sources/github/state.json");
+    let recorded = |state: &std::path::Path| -> Result<bool> {
+        let state: Value = serde_json::from_str(&std::fs::read_to_string(state)?)?;
+        Ok(state
+            .get("ids")
+            .and_then(Value::as_object)
+            .is_some_and(|ids| ids.contains_key("github:example-org/busy")))
+    };
+    assert!(
+        recorded(&state)?,
+        "the first run records the repository's id"
+    );
 
     for (run, refused) in [
         ("2026-10-27T01:00:00Z", true),
@@ -187,6 +200,12 @@ fn a_repository_a_pattern_comes_to_exclude_keeps_no_cursor_in_the_window() -> Re
         assert!(
             !manifest.contains("example-org/busy") && !stdout.contains("example-org/busy"),
             "refused {refused}: {manifest}\n{stdout}"
+        );
+        // The state forgets the id at once, even while the listing is refused, so no later
+        // run declares the repository.
+        assert!(
+            !recorded(&state)?,
+            "refused {refused}: the state still records the repository's id"
         );
     }
     Ok(())

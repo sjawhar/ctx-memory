@@ -95,8 +95,11 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let stream = stream_id(repo);
     let scheme = request.source.scheme.as_str();
     let window_end = request.window_end;
-    let input_cursor = request.cursors.get(&stream).map(String::as_str);
-    let position = Position::read(input_cursor, window_end, request.backfill_hours)?;
+    let given = request.cursors.get(&stream).map(String::as_str);
+    let names_excluded = |number| excludes_issue(exclusion, scheme, repo, number);
+    let position = Position::read(given, window_end, request.backfill_hours)?;
+    let (position, rewritten) = without_excluded_issue(position, names_excluded);
+    let input_cursor = rewritten.as_deref().or(given);
     let base = api_base();
     let mut collected = Collected::new(rfc3339(window_end));
     let ruled = !matches!(facts, Facts::Off);
@@ -174,7 +177,7 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             .take(finished)
             .filter_map(feed_key)
             .rfind(|(time, _)| *time <= window_end)
-            .map(|(time, number)| (time, Some(number)));
+            .map(|(time, number)| (time, (!names_excluded(number)).then_some(number)));
         let collected = stopped(
             collected,
             &position,
@@ -384,6 +387,29 @@ fn relisted_warning(finished: &[Value], relisted: &BTreeSet<u64>) -> Option<Stri
              it, were each followed once"
         )
     })
+}
+
+/// `position`, and the cursor that names it when that is not the cursor the run was given.
+/// A cursor and a stop warning reach the window, so neither names an issue a pattern excludes
+/// (`names_excluded`): a position after such an issue resumes from the second it changed in
+/// instead, which the feed lists again.
+fn without_excluded_issue(
+    mut position: Position,
+    names_excluded: impl Fn(u64) -> bool,
+) -> (Position, Option<String>) {
+    if position.after.is_some_and(names_excluded) {
+        position.after = None;
+        let cursor = position.cursor();
+        (position, Some(cursor))
+    } else {
+        (position, None)
+    }
+}
+
+/// Whether a pattern of `exclusion` names issue or pull request `number` of `repo`, under the
+/// source's `scheme`.
+fn excludes_issue(exclusion: &Exclusion, scheme: &str, repo: &Repo, number: u64) -> bool {
+    exclusion.matches(&format!("{scheme}:{}/{}#{number}", repo.owner, repo.name))
 }
 
 /// Ends a stream that stopped. It keeps what it fetched, and its cursor names where the feed
