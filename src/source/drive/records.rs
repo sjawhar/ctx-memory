@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::api::google::Text;
 use crate::record::Record;
-use crate::source::{latest_believable, CLOCK_SKEW_MARGIN};
+use crate::source::{latest_believable, Warning, CLOCK_SKEW_MARGIN};
 
 use super::super::content_net::{ContentNet, Hit};
 use super::api::DriveApi;
@@ -102,6 +102,10 @@ fn stored_raw(file: &Value, strip_addresses: bool) -> Value {
 /// A file changed after the window ends is a context record: the window must not carry a
 /// record after its end, and the file is still searchable and citable. A file dated later than
 /// any clock has reached is stored at the window end, with a warning that names its date.
+///
+/// Each warning names the file by pointer and title ([`Warning::about`]), so a fetch that drops
+/// the file by an exclusion pattern drops its warnings from the window too; what Drive answered
+/// to a refused export goes to the job log alone.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_from_file<C: DriveApi + ?Sized>(
     file: &Value,
@@ -111,7 +115,7 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
     limit: usize,
     net: &ContentNet,
     bounds: Bounds,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Read> {
     let modified = file_timestamp(file, "modifiedTime")?;
     let id = required_file_string(file, "id")?;
@@ -148,8 +152,9 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
                 truncated = true;
             }
             if truncated {
-                warnings.push(format!(
-                    "{scheme}:{id} {named} is longer than {limit} bytes; its export stops there"
+                warnings.push(Warning::about(
+                    format!("{scheme}:{id}"),
+                    format!("{scheme}:{id} {named} is longer than {limit} bytes; its export stops there"),
                 ));
             }
             text
@@ -158,14 +163,25 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
         // not export, not readable by the user) or no longer has it. Waiting for it would stop
         // the stream on every run, so its name is stored.
         Some(Text::Refused { status, message }) => {
-            warnings.push(format!(
-                "{scheme}:{id} {named} could not be exported (Drive answered {status}: {message}); stored as metadata only"
-            ));
+            warnings.push(
+                Warning::about(
+                    format!("{scheme}:{id}"),
+                    format!(
+                        "{scheme}:{id} {named} could not be exported (Drive answered {status}); stored as metadata only"
+                    ),
+                )
+                .with_detail(format!(
+                    "{scheme}:{id} {named} could not be exported (Drive answered {status}: {message}); stored as metadata only"
+                )),
+            );
             format!("{named} ({mime})")
         }
         None => {
-            warnings.push(format!(
-                "{scheme}:{id} {named} is {mime}, not a Google document; stored as metadata only"
+            warnings.push(Warning::about(
+                format!("{scheme}:{id}"),
+                format!(
+                    "{scheme}:{id} {named} is {mime}, not a Google doc; stored as metadata only"
+                ),
             ));
             format!("{named} ({mime})")
         }
@@ -174,12 +190,12 @@ pub(super) fn record_from_file<C: DriveApi + ?Sized>(
         Place::Inside => (modified, false),
         Place::After => (modified, true),
         Place::Skewed => {
-            warnings.push(format!(
+            warnings.push(Warning::about(format!("{scheme}:{id}"), format!(
                 "{scheme}:{id} {named} is dated {}, more than {} minutes after both the window end and the time this fetch read it; the date is taken for a wrong clock, so this window stores the file at its end ({}) and its raw data keeps the date Drive gave",
                 modified.to_rfc3339_opts(SecondsFormat::Secs, true),
                 CLOCK_SKEW_MARGIN.num_minutes(),
                 bounds.window_end.to_rfc3339_opts(SecondsFormat::Secs, true)
-            ));
+            )));
             (bounds.window_end, false)
         }
     };

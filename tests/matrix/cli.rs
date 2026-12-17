@@ -13,12 +13,18 @@ use crate::support::fake_matrix::{FakeMatrix, TOKEN};
 
 /// A tree whose one source is the Matrix account on `server`.
 fn tree(root: &Path, server: &FakeMatrix) -> Result<PathBuf> {
+    tree_with(root, server, "")
+}
+
+/// A tree whose one source is the Matrix account on `server`, with `settings` after its
+/// homeserver.
+fn tree_with(root: &Path, server: &FakeMatrix, settings: &str) -> Result<PathBuf> {
     let tree = root.join("tree");
     std::fs::create_dir_all(&tree)?;
     std::fs::write(
         tree.join("ctx.toml"),
         format!(
-            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"matrix\"\nkind = \"matrix\"\nhomeserver = \"{}\"\n",
+            "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"matrix\"\nkind = \"matrix\"\nhomeserver = \"{}\"\n{settings}",
             server.url()
         ),
     )?;
@@ -218,5 +224,76 @@ fn two_fetches_store_a_room_cursor_and_move_it() -> Result<()> {
         state.is_ok(),
         "the fetch keeps its state in the data directory"
     );
+    Ok(())
+}
+
+/// The manifest of the one window a fetch under `root` published, as its file holds it.
+fn published_manifest(root: &Path) -> Result<String> {
+    let windows = root.join("data/windows");
+    let mut manifests = Vec::new();
+    for entry in
+        std::fs::read_dir(&windows).with_context(|| format!("listing {}", windows.display()))?
+    {
+        let manifest = entry?.path().join("manifest.json");
+        if manifest.is_file() {
+            manifests.push(manifest);
+        }
+    }
+    let [manifest] = manifests.as_slice() else {
+        anyhow::bail!(
+            "{} holds {} windows, not one",
+            windows.display(),
+            manifests.len()
+        );
+    };
+    std::fs::read_to_string(manifest).with_context(|| format!("reading {}", manifest.display()))
+}
+
+/// A room `rooms` names that the account has not joined is warned of by its id, unless
+/// `exclude_rooms` names it too: then neither the window's manifest nor the fetch's standard
+/// output names it, and the job log, the fetch's standard error, does. Control: with the room
+/// not excluded, the window's warning names it.
+#[test]
+fn a_configured_room_the_deployment_excludes_is_named_in_the_job_log_only() -> Result<()> {
+    const GONE: &str = "!goneroom:example.org";
+    for excluded in [false, true] {
+        let server = homeserver()?;
+        server.text(FAMILY, ALICE, minutes_ago(120), "Family news")?;
+        let root = scratch(&format!("cli-excluded-room-{excluded}"))?;
+        let exclude = if excluded {
+            format!("exclude_rooms = [\"{GONE}\"]\n")
+        } else {
+            String::new()
+        };
+        let tree = tree_with(
+            &root,
+            &server,
+            &format!("rooms = [\"{FAMILY}\", \"{GONE}\"]\n{exclude}"),
+        )?;
+        let output = ctx(&root, &tree, &["fetch"]);
+        let manifest = published_manifest(&root);
+        remove(&root)?;
+        let output = output?;
+        let manifest = manifest?;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+
+        assert!(output.status.success(), "{stdout}{stderr}");
+        let warning = format!("configured room {GONE} is not a room this account has joined");
+        if excluded {
+            let naming = [("manifest.json", &manifest), ("stdout", &stdout)]
+                .into_iter()
+                .filter(|(_, text)| text.contains(GONE))
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>();
+            assert_eq!(naming, Vec::<&str>::new(), "{manifest}\n{stdout}");
+            assert!(
+                stderr.lines().any(|line| line.contains(&warning)),
+                "{stderr}"
+            );
+        } else {
+            assert!(manifest.contains(&warning), "{manifest}");
+        }
+    }
     Ok(())
 }

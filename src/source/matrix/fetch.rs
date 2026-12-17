@@ -23,12 +23,12 @@ use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::{
     emit_stream, emit_stream_with_stop, latest_believable, token_cursor, FetchRequest, Message, Op,
-    TokenCursor, CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
+    TokenCursor, Warning, CLOCK_SKEW_MARGIN, PROTOCOL_VERSION,
 };
 
 use super::homeserver::{members, Direction, Found, Reader};
 use super::records::{
-    author_line, event_id, is_event_id, is_room_id, kind, sender, sent_at, Kind, Room,
+    author_line, event_id, is_event_id, is_room_id, kind, pointer, sender, sent_at, Kind, Room,
 };
 use super::rooms::{Decision, Facts, Selection};
 use super::state::State;
@@ -95,15 +95,21 @@ pub(super) fn run(
     let prefix = format!("{scheme}:");
     let unnamable = joined.iter().filter(|room| !is_room_id(room)).count();
     if unnamable > 0 {
-        warnings.push(format!(
+        warnings.push(Warning::new(format!(
             "{unnamable} joined room(s) have an id that is not a Matrix room id a pointer can name; they are not read"
-        ));
+        )));
     }
     for id in selection.allowed_ids() {
         if !joined.contains(id) {
-            warnings.push(format!(
+            let warning = Warning::new(format!(
                 "configured room {id} is not a room this account has joined; skipping"
             ));
+            // A room the deployment excludes as well is named in the job log alone.
+            warnings.push(if left_out(id, None, selection, &exclusion, &prefix) {
+                warning.excluded()
+            } else {
+                warning
+            });
         }
     }
     // Only what needs no room state leaves a room out of the `/sync`: an id entry, or a
@@ -171,7 +177,7 @@ fn left_out(
 fn hello(
     scheme: &str,
     planned: &[String],
-    warnings: Vec<String>,
+    warnings: Vec<Warning>,
     sink: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
     sink(Message::Hello {
@@ -182,11 +188,8 @@ fn hello(
         streams: planned.to_vec(),
         unlisted: false,
     })?;
-    for message in warnings {
-        sink(Message::Warning {
-            stream: None,
-            message,
-        })?;
+    for warning in warnings {
+        sink(warning.into_message(None))?;
     }
     Ok(())
 }
@@ -216,11 +219,16 @@ impl Pass<'_, '_> {
             self.first_stopped.get_or_insert_with(|| room.to_owned());
             self.state.unsettle(room);
             let unmoved = self.window.unmoved(cursor);
-            return emit_stream_with_stop(room, Ok((Vec::new(), Vec::new(), unmoved)), true, sink);
+            return emit_stream_with_stop(
+                room,
+                Ok((Vec::<Warning>::new(), Vec::new(), unmoved)),
+                true,
+                sink,
+            );
         }
         if let Some(cursor) = self.prepass.settled(room, cursor, &self.state) {
             self.state.settle(room, &cursor, self.prepass.newest(room));
-            return emit_stream(room, Ok((Vec::new(), Vec::new(), cursor)), sink);
+            return emit_stream(room, Ok((Vec::<Warning>::new(), Vec::new(), cursor)), sink);
         }
         match self.read(room, cursor) {
             Ok(read) => {
@@ -246,7 +254,7 @@ impl Pass<'_, '_> {
                 if self.reader.stopped().is_some() {
                     self.first_stopped.get_or_insert_with(|| room.to_owned());
                 }
-                emit_stream(room, Err(error), sink)
+                emit_stream::<Warning>(room, Err(error), sink)
             }
         }
     }
@@ -313,14 +321,14 @@ impl Pass<'_, '_> {
         sink: &mut dyn FnMut(Message) -> Result<()>,
     ) -> Result<()> {
         if let Some(stop) = self.reader.stopped() {
-            sink(Message::Warning {
-                stream: None,
-                message: format!(
+            sink(
+                Warning::new(format!(
                     "{}: {} room(s) were not read this run and keep their cursors; the next fetch reads them first",
                     stop.why(),
                     self.unread
-                ),
-            })?;
+                ))
+                .into_message(None),
+            )?;
         }
         self.state.first = self.first_stopped;
         self.state
@@ -359,13 +367,14 @@ impl Prepass {
     }
 
     /// Runs the `/sync` the configuration names, leaving out the `excluded` rooms. A `/sync`
-    /// that fails costs this run a read of every room and is a warning, never an error.
+    /// that fails costs this run a read of every room and is a warning, never an error; what
+    /// the homeserver answered goes to the job log alone.
     fn run(
         reader: &mut Reader<'_>,
         mode: SyncMode,
         state: &State,
         excluded: &[&String],
-        warnings: &mut Vec<String>,
+        warnings: &mut Vec<Warning>,
     ) -> Self {
         match mode {
             SyncMode::Off => return Self::nothing(),
@@ -374,9 +383,14 @@ impl Prepass {
                     match incremental(reader, since, excluded) {
                         Ok(Some(prepass)) => return prepass,
                         Ok(None) => return Self::nothing(),
-                        Err(error) => warnings.push(format!(
-                            "the /sync since the stored token failed ({error:#}); this run makes a full /sync instead"
-                        )),
+                        Err(error) => warnings.push(
+                            Warning::new(
+                                "the /sync since the stored token failed; this run makes a full /sync instead",
+                            )
+                            .with_detail(format!(
+                                "the /sync since the stored token failed ({error:#}); this run makes a full /sync instead"
+                            )),
+                        ),
                     }
                 }
             }
@@ -386,9 +400,11 @@ impl Prepass {
             Ok(Some(prepass)) => prepass,
             Ok(None) => Self::nothing(),
             Err(error) => {
-                warnings.push(format!(
-                    "the full /sync failed ({error:#}); every room is read this run"
-                ));
+                warnings.push(
+                    Warning::new("the full /sync failed; every room is read this run").with_detail(
+                        format!("the full /sync failed ({error:#}); every room is read this run"),
+                    ),
+                );
                 Self::nothing()
             }
         }
@@ -538,7 +554,7 @@ fn full(reader: &mut Reader<'_>, excluded: &[&String]) -> Result<Option<Prepass>
 /// What reading one room gave.
 struct RoomRead {
     records: Vec<Record>,
-    warnings: Vec<String>,
+    warnings: Vec<Warning>,
     cursor: String,
     /// Read to the end of the room with nothing held back.
     complete: bool,
@@ -604,7 +620,7 @@ struct Walk<'w, 'c> {
     originals: BTreeMap<String, Looked>,
     /// The messages a redaction this read met removed.
     removed: BTreeSet<String>,
-    warnings: Vec<String>,
+    warnings: Vec<Warning>,
     encrypted: usize,
     /// Edits and redactions of an event the homeserver does not serve.
     unserved: usize,
@@ -649,9 +665,12 @@ impl Walk<'_, '_> {
                 }
                 Ok(None) => {
                     let from = stored_through.unwrap_or(self.window.start);
-                    self.warnings.push(format!(
-                        "the homeserver no longer serves {token}, the event this room's cursor names; reading from {}",
-                        rfc3339(from)
+                    self.warnings.push(Warning::about(
+                        pointer(self.room.scheme, room, token),
+                        format!(
+                            "the homeserver no longer serves {token}, the event this room's cursor names; reading from {}",
+                            rfc3339(from)
+                        ),
                     ));
                     self.read_from_time(from)?;
                 }
@@ -677,10 +696,13 @@ impl Walk<'_, '_> {
                 match self.reader.context(room, &first)? {
                     Err(_) => self.halt = Some(Halt::Stopped),
                     Ok(None) => {
-                        self.warnings.push(format!(
-                        "the homeserver named {first} as the first event at {} and then served no context for it; reading back from the room's end",
-                        rfc3339(time)
-                    ));
+                        self.warnings.push(Warning::about(
+                            pointer(self.room.scheme, room, &first),
+                            format!(
+                                "the homeserver named {first} as the first event at {} and then served no context for it; reading back from the room's end",
+                                rfc3339(time)
+                            ),
+                        ));
                         self.read_back_from_end(time)?;
                     }
                     Ok(Some(context)) => {
@@ -725,9 +747,9 @@ impl Walk<'_, '_> {
         let mut pages = 0;
         while let Some(token) = from.take() {
             if pages == ROOM_PAGES {
-                self.warnings.push(format!(
+                self.warnings.push(Warning::new(format!(
                     "this room was read for {ROOM_PAGES} pages, the most one run reads of a room; the next fetch reads on from where this one stopped"
-                ));
+                )));
                 return Ok(());
             }
             pages += 1;
@@ -780,14 +802,14 @@ impl Walk<'_, '_> {
             }
             from = next;
         }
-        self.warnings.push(format!(
+        self.warnings.push(Warning::new(format!(
             "{BACKWARD_PAGES} pages back from where this room's read starts reach only to {}: earlier events dated since {} are not read",
             events
                 .last()
                 .and_then(sent_at)
                 .map_or_else(|| "its start".to_owned(), rfc3339),
             rfc3339(time)
-        ));
+        )));
         events.reverse();
         Ok(Some(events))
     }
@@ -837,12 +859,12 @@ impl Walk<'_, '_> {
             self.halt = Some(Halt::Held);
             return Ok(Flow::Hold);
         } else {
-            self.warnings.push(format!(
+            self.warnings.push(Warning::about(pointer(self.room.scheme, self.room.id, id), format!(
                 "event {id} is dated {}, more than {} minutes after both the window end and the time this fetch read it; the date is taken for a wrong clock, so this window stores the event at its end ({}) and its raw data keeps the date the homeserver gave",
                 rfc3339(sent),
                 CLOCK_SKEW_MARGIN.num_minutes(),
                 rfc3339(self.window.end)
-            ));
+            )));
             self.window.end
         };
         let message = is_message_type(event);
@@ -1032,27 +1054,27 @@ impl Walk<'_, '_> {
 
     fn finish(mut self) -> RoomRead {
         if self.encrypted > 0 {
-            self.warnings.push(format!(
+            self.warnings.push(Warning::new(format!(
                 "{} encrypted event(s) skipped: ctx holds no keys to read them",
                 self.encrypted
-            ));
+            )));
         }
         if self.unserved > 0 {
-            self.warnings.push(format!(
+            self.warnings.push(Warning::new(format!(
                 "{} edit(s) or redaction(s) skipped: each names an event the homeserver does not serve to this account",
                 self.unserved
-            ));
+            )));
         }
         if self.unnamable > 0 {
-            self.warnings.push(format!(
+            self.warnings.push(Warning::new(format!(
                 "{} event(s) skipped: their id is not a Matrix event id a pointer can name",
                 self.unnamable
-            ));
+            )));
         }
         if self.halt == Some(Halt::Paused) {
-            self.warnings.push(format!(
+            self.warnings.push(Warning::new(format!(
                 "this room's read stopped after {ROOM_LOOKUPS} lookups of the events its edits and redactions name and of senders no page named, the most one run makes for a room; the next fetch reads on from where this one stopped"
-            ));
+            )));
         }
         let cursor = match self.position {
             Position::Cursor(cursor) => self.window.unmoved(cursor.as_deref()),

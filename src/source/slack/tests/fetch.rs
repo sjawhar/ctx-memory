@@ -271,10 +271,12 @@ fn discovers_public_channels_and_listed_private_only() -> Result<()> {
     // names is not read while direct messages are off.
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("skipping")));
+        .any(|warning| warning.message.contains("G0GROUPDM01")
+            && warning.message.contains("skipping")));
     assert!(warnings
         .iter()
-        .any(|warning| warning.contains("D0DIRECT001") && warning.contains("direct_messages")));
+        .any(|warning| warning.message.contains("D0DIRECT001")
+            && warning.message.contains("direct_messages")));
     Ok(())
 }
 
@@ -1418,7 +1420,8 @@ fn a_configured_group_message_is_read_only_with_direct_messages_whatever_slack_l
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("G0GROUPDM01") && warning.contains("direct_messages")),
+            .any(|warning| warning.message.contains("G0GROUPDM01")
+                && warning.message.contains("direct_messages")),
         "{warnings:?}"
     );
     let (result, messages) =
@@ -1604,12 +1607,23 @@ fn a_mention_whose_lookup_fails_keeps_its_id_and_is_warned() -> Result<()> {
         stream_cursor(&messages, "C0EXAMPLE01").is_some(),
         "the channel's stream still ends Ok"
     );
+    // The warning's own words name the id; what Slack answered only its detail, for the job
+    // log, carries.
+    let (warning, detail) = messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Warning {
+                message, detail, ..
+            } if message.contains("U0FLAKY01") => Some((message.clone(), detail.clone())),
+            _ => None,
+        })
+        .with_context(|| format!("no warning names U0FLAKY01: {:?}", warnings(&messages)))?;
+    assert!(!warning.contains("ratelimited"), "{warning}");
     assert!(
-        warnings(&messages)
-            .iter()
-            .any(|warning| warning.contains("U0FLAKY01") && warning.contains("ratelimited")),
-        "{:?}",
-        warnings(&messages)
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("U0FLAKY01") && detail.contains("ratelimited")),
+        "{detail:?}"
     );
     Ok(())
 }
@@ -1887,6 +1901,7 @@ fn an_unlisted_configured_group_message_explains_how_to_enable_direct_messages()
             let [warning] = warnings.as_slice() else {
                 bail!("expected one warning: {warnings:?}");
             };
+            let warning = &warning.message;
             assert!(warning.contains("G0GROUPDM01"), "{warning}");
             assert!(warning.contains("group direct message"), "{warning}");
             assert!(warning.contains("direct_messages = true"), "{warning}");

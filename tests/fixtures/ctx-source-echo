@@ -63,7 +63,12 @@ if [ -n "${ECHO_WAIT_FOR-}" ]; then
     done
 fi
 
+# With ECHO_STDERR the failing source says those words on its standard error first, as a source
+# that names what it could not read does.
 if [ "${ECHO_EXIT-}" = "1" ]; then
+    if [ -n "${ECHO_STDERR-}" ]; then
+        printf '%s\n' "$ECHO_STDERR" >&2
+    fi
     exit 1
 fi
 
@@ -120,6 +125,11 @@ for stream in $(printf '%s' "$streams" | tr ',' ' ' | tr -d '"'); do
             printf '{"type":"record","pointer":"%s:%s/bulk-%04d","stream":"%s","ts":"%s","text":"%s %d","raw":null}\n' "$pointer_scheme" "$stream" "$i" "$stream" "$record_time" "${ECHO_BULK_TEXT-}" "$i"
             i=$((i + 1))
         done
+    fi
+    # With ECHO_WARNING the source warns once in each stream, in those words, as a source that
+    # names what it read does.
+    if [ -n "${ECHO_WARNING-}" ]; then
+        printf '{"type":"warning","stream":"%s","message":"%s"}\n' "$stream" "$ECHO_WARNING"
     fi
     record=$(printf '{"type":"record","pointer":"%s:%s/record","stream":"%s","ts":"%s","text":"echo %s%s"%s,"raw":null}' "$pointer_scheme" "$stream" "$stream" "$record_time" "$stream" "$text_suffix" "$context_field")
     printf '%s\n' "$record"

@@ -559,8 +559,9 @@ fn the_pre_pass_asks_fifty_repositories_a_query() -> Result<()> {
 }
 
 /// Runs a settled pair of quiet repositories once more, after `break_answer` spoils the
-/// GraphQL API's answer, and returns the REST requests that run sent and its warnings.
-fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>, String)> {
+/// GraphQL API's answer, and returns the REST requests that run sent, its warnings' own words,
+/// and its warnings whole, as the job log carries them.
+fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>, String, String)> {
     let one = repo("example-org", "one");
     let two = repo("example-org", "two");
     let fake = FakeGithub {
@@ -585,19 +586,27 @@ fn a_spoiled_pre_pass(break_answer: impl Fn(&FakeGithub)) -> Result<(Vec<String>
         &next_request(&first_request, &first)?,
         &config(vec![1], 600, 2000),
     )?;
-    let warnings = second
-        .warnings
-        .iter()
-        .map(|warning| warning.message.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let said = |whole: bool| {
+        second
+            .warnings
+            .iter()
+            .map(|warning| {
+                if whole {
+                    warning.whole().to_owned()
+                } else {
+                    warning.message.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let read = fake.get_log.borrow().clone();
-    Ok((read, warnings))
+    Ok((read, said(false), said(true)))
 }
 
 #[test]
 fn a_graphql_answer_with_errors_reads_its_whole_batch_through_rest() -> Result<()> {
-    let (read, warnings) = a_spoiled_pre_pass(|fake| {
+    let (read, warnings, whole) = a_spoiled_pre_pass(|fake| {
         *fake.graphql_errors.borrow_mut() = Some(json!([
             {"type": "NOT_FOUND", "path": ["r1"], "message": "Could not resolve to a Repository"}
         ]));
@@ -609,13 +618,16 @@ fn a_graphql_answer_with_errors_reads_its_whole_batch_through_rest() -> Result<(
         assert!(read.contains(&url), "{name} is read: {read:?}");
     }
     assert!(warnings.contains("GraphQL"), "{warnings}");
+    // GitHub's own errors reach only the job log.
+    assert!(!warnings.contains("Could not resolve"), "{warnings}");
+    assert!(whole.contains("Could not resolve"), "{whole}");
     Ok(())
 }
 
 #[test]
 fn a_graphql_answer_that_leaves_a_repository_out_reads_its_whole_batch_through_rest() -> Result<()>
 {
-    let (read, warnings) = a_spoiled_pre_pass(|fake| {
+    let (read, warnings, whole) = a_spoiled_pre_pass(|fake| {
         fake.activity.borrow_mut().remove("example-org/two");
     })?;
 
@@ -624,7 +636,8 @@ fn a_graphql_answer_that_leaves_a_repository_out_reads_its_whole_batch_through_r
         let url = issues_url(&base, &repo("example-org", name), WINDOW_END);
         assert!(read.contains(&url), "{name} is read: {read:?}");
     }
-    assert!(warnings.contains("example-org/two"), "{warnings}");
+    assert!(!warnings.contains("example-org/two"), "{warnings}");
+    assert!(whole.contains("example-org/two"), "{whole}");
     Ok(())
 }
 

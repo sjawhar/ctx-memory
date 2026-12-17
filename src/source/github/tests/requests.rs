@@ -1173,11 +1173,24 @@ fn an_unknown_ruleset_gate_keeps_requests_waiting_and_is_logged_once_per_branch(
             "reason": "unread-gate", "count": null, "retryable": false,
         })]
     );
+    // GitHub's names of the branch and its rules reach only the job log.
+    let warnings = outcome
+        .warnings
+        .iter()
+        .filter(|warning| warning.stream.as_deref() == Some("github:example-org/tasks"))
+        .filter(|warning| warning.message.contains("reason=unread-gate"))
+        .collect::<Vec<_>>();
+    let [warning] = warnings.as_slice() else {
+        anyhow::bail!("want one unread-gate warning: {:?}", outcome.warnings);
+    };
+    for name in ["main", "some_new_gate", "code_scanning"] {
+        assert!(!warning.message.contains(name), "{warning:?}");
+    }
     assert!(
-        stream_warnings(&outcome).iter().any(|warning| warning
-            .contains("GitHub facts unread: item count unknown; reason=unread-gate; branch main")),
-        "{:?}",
-        outcome.warnings
+        warning.detail.as_deref().is_some_and(|detail| detail
+            .contains("GitHub facts unread: item count unknown; reason=unread-gate; branch main")
+            && detail.contains("code_scanning,some_new_gate")),
+        "{warning:?}"
     );
     Ok(())
 }

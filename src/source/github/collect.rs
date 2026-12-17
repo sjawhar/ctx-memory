@@ -14,6 +14,7 @@ use crate::api::github::{
 };
 use crate::exclude::Exclusion;
 use crate::record::Record;
+use crate::source::Warning;
 
 use super::cursor_state::{is_sha, rfc3339, FeedKey, Position, Reading};
 use super::events::{RequestLine, Unread, UnreadReason};
@@ -30,7 +31,7 @@ use super::{FetchRequest, GithubApi};
 /// One stream's records, warnings, and the cursor that follows them.
 pub(super) struct Collected {
     pub(super) records: Vec<Record>,
-    pub(super) warnings: Vec<String>,
+    pub(super) warnings: Vec<Warning>,
     /// The facts the stream's reads left unread, each one a warning too.
     pub(super) unread: Vec<Unread>,
     /// What became of each pending review request the stream's fact reads found.
@@ -147,10 +148,9 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
             finished += 1;
         }
     }
-    collected.warnings.extend(relisted_warning(
-        issues.get(..finished).unwrap_or_default(),
-        &relisted,
-    ));
+    collected.warnings.extend(
+        relisted_warning(issues.get(..finished).unwrap_or_default(), &relisted).map(Warning::new),
+    );
     // Under the eligibility rule, the facts of each issue listed, and of each the watch list
     // holds, become review-request and assigned records.
     if let Facts::Read(facts) = facts {
@@ -234,7 +234,7 @@ pub(super) fn held_after_limit(
     collected.stop = Some(Stop::Throttled);
     collected
         .warnings
-        .push(Stop::Throttled.warning(&stream, None));
+        .push(Stop::Throttled.warning(&stream, None).into());
     Ok(collected)
 }
 
@@ -248,7 +248,7 @@ fn after_commits(
     stream: &str,
     window_end: DateTime<Utc>,
 ) -> Collected {
-    collected.warnings.extend(commits.warning);
+    collected.warnings.extend(commits.warning.map(Warning::new));
     if let Some(stop) = commits.stop {
         // Every issue changed by the window end is stored, so the feed resumes there. The
         // commits go on from the page `reading` names, or are read again from the head the
@@ -272,10 +272,10 @@ fn after_commits(
         commits.head
     };
     if collected.held > 0 {
-        collected.warnings.push(format!(
+        collected.warnings.push(Warning::new(format!(
             "{} item(s) in {stream} changed after the window ended; the next fetch carries them",
             collected.held
-        ));
+        )));
     }
     collected.cursor = Position {
         resume: window_end,
@@ -415,10 +415,10 @@ fn stopped(
         collected.cursor = next.cursor();
         collected
             .warnings
-            .push(stop.warning(stream, Some(&next.describe())));
+            .push(stop.warning(stream, Some(&next.describe())).into());
     } else {
         collected.cursor = given_cursor(input_cursor, position);
-        collected.warnings.push(stop.warning(stream, None));
+        collected.warnings.push(stop.warning(stream, None).into());
     }
     collected.stop = Some(stop);
     collected

@@ -259,3 +259,199 @@ fn fetch_text_output_says_why_a_stream_failed() -> Result<()> {
     );
     Ok(())
 }
+
+/// A text-mode fetch of the echo source under `root`, with `environment` set for the source.
+fn fetch_echo(
+    root: &Path,
+    tree: &Path,
+    environment: &[(&str, &str)],
+) -> Result<std::process::Output> {
+    let tree_text = tree.to_str().context("tree path is not valid UTF-8")?;
+    let mut command = binary();
+    clear_echo_environment(&mut command);
+    command
+        .args(["--memory", tree_text, "fetch"])
+        .env("CTX_STATE_DIR", root.join("state"))
+        .env("CTX_DATA_DIR", root.join("data"))
+        .env("PATH", fixture_path()?)
+        .env_remove("CTX_EXCLUDE")
+        .envs(environment.iter().copied());
+    command
+        .output()
+        .context("running a fetch of the echo source")
+}
+
+/// The manifest of the one window a fetch under `root` published, as its file holds it.
+fn published_manifest(root: &Path) -> Result<String> {
+    let windows = root.join("data/windows");
+    let mut manifests = Vec::new();
+    for entry in
+        std::fs::read_dir(&windows).with_context(|| format!("listing {}", windows.display()))?
+    {
+        let manifest = entry?.path().join("manifest.json");
+        if manifest.is_file() {
+            manifests.push(manifest);
+        }
+    }
+    let [manifest] = manifests.as_slice() else {
+        anyhow::bail!(
+            "{} holds {} windows, not one",
+            windows.display(),
+            manifests.len()
+        );
+    };
+    std::fs::read_to_string(manifest).with_context(|| format!("reading {}", manifest.display()))
+}
+
+/// Each output of a fetch that names `secret`: of the window's manifest and the fetch's standard
+/// output, the two an ingest reads.
+fn naming<'a>(secret: &str, manifest: &'a str, stdout: &'a str) -> Vec<&'static str> {
+    [("manifest.json", manifest), ("stdout", stdout)]
+        .into_iter()
+        .filter(|(_, text)| text.contains(secret))
+        .map(|(output, _)| output)
+        .collect()
+}
+
+/// An external source's warning is its own words, which can name anything, an item the
+/// deployment excludes among them: the window's manifest and the fetch's standard output carry
+/// none of them, and its standard error, the job log, carries the warning whole. Control: the
+/// manifest still says that the stream warned.
+#[test]
+fn an_external_sources_warning_reaches_the_job_log_and_not_the_window() -> Result<()> {
+    let root = scratch("fetch-external-warning")?;
+    let tree = tree(&root, None)?;
+    let output = fetch_echo(
+        &root,
+        &tree,
+        &[("ECHO_WARNING", "skipped echo:C0EXAMPLE01/private-plan")],
+    )?;
+    let manifest = published_manifest(&root);
+    remove_scratch(&root)?;
+    let manifest = manifest?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert_eq!(
+        naming("private-plan", &manifest, &stdout),
+        Vec::<&str>::new(),
+        "{manifest}\n{stdout}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("source echo stream C0EXAMPLE01")
+                && line.contains("skipped echo:C0EXAMPLE01/private-plan")),
+        "{stderr}"
+    );
+    let warnings: Value = serde_json::from_str(&manifest)?;
+    assert!(
+        warnings
+            .get("warnings")
+            .and_then(Value::as_array)
+            .is_some_and(|warnings| warnings
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|warning| warning.starts_with("source echo stream C0EXAMPLE01: "))),
+        "the window does not say the stream warned: {manifest}"
+    );
+    Ok(())
+}
+
+/// A source-protocol error quotes what the source sent: a record pointer the session refused
+/// fails the source and each of its unfinished streams with that pointer in the cause. The
+/// manifest's `sources.echo.error` and its stream's `error`, and the fetch's standard output,
+/// which prints them, name no such pointer; the job log names it. Control: the manifest and the
+/// exit status still say the source and its stream failed.
+#[test]
+fn a_protocol_error_quoting_a_sources_pointer_reaches_the_job_log_and_not_the_window() -> Result<()>
+{
+    let root = scratch("fetch-protocol-error")?;
+    let tree = tree(&root, None)?;
+    let output = fetch_echo(&root, &tree, &[("ECHO_BAD_SCHEME", "1")])?;
+    let manifest = published_manifest(&root);
+    remove_scratch(&root)?;
+    let manifest = manifest?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(
+        naming("other:C0EXAMPLE01/record", &manifest, &stdout),
+        Vec::<&str>::new(),
+        "{manifest}\n{stdout}"
+    );
+    assert!(
+        stderr.lines().any(|line| line.contains("source echo")
+            && line.contains("record pointer other:C0EXAMPLE01/record")),
+        "{stderr}"
+    );
+    let value: Value = serde_json::from_str(&manifest)?;
+    for status in [
+        "/sources/echo/status",
+        "/sources/echo/streams/C0EXAMPLE01/status",
+    ] {
+        assert_eq!(
+            value.pointer(status).and_then(Value::as_str),
+            Some("error"),
+            "{status}: {manifest}"
+        );
+    }
+    for error in [
+        "/sources/echo/error",
+        "/sources/echo/streams/C0EXAMPLE01/error",
+    ] {
+        assert!(
+            value.pointer(error).and_then(Value::as_str).is_some(),
+            "{error}: {manifest}"
+        );
+    }
+    Ok(())
+}
+
+/// An external source that fails says why on its own standard error, which the fetch quotes:
+/// the manifest and the fetch's standard output carry none of it, and the job log does.
+/// Control: the manifest still says the source failed.
+#[test]
+fn an_external_sources_failure_reaches_the_job_log_and_not_the_window() -> Result<()> {
+    let root = scratch("fetch-external-failure")?;
+    let tree = tree(&root, None)?;
+    let output = fetch_echo(
+        &root,
+        &tree,
+        &[
+            ("ECHO_EXIT", "1"),
+            (
+                "ECHO_STDERR",
+                "could not read echo:C0EXAMPLE01/private-plan",
+            ),
+        ],
+    )?;
+    let manifest = published_manifest(&root);
+    remove_scratch(&root)?;
+    let manifest = manifest?;
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(
+        naming("private-plan", &manifest, &stdout),
+        Vec::<&str>::new(),
+        "{manifest}\n{stdout}"
+    );
+    assert!(
+        stderr.lines().any(|line| line.contains("source echo")
+            && line.contains("could not read echo:C0EXAMPLE01/private-plan")),
+        "{stderr}"
+    );
+    let value: Value = serde_json::from_str(&manifest)?;
+    assert_eq!(
+        value
+            .pointer("/sources/echo/status")
+            .and_then(Value::as_str),
+        Some("error"),
+        "{manifest}"
+    );
+    Ok(())
+}

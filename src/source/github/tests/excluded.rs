@@ -135,10 +135,10 @@ fn a_repository_excluded_by_id_is_never_read_under_any_name() -> Result<()> {
 
 /// A repository excluded by id is logged by its stream at each run. When its current List-ID,
 /// which follows its name, is not one `CTX_GMAIL_EXCLUDE_LIST_IDS` names, so that after a rename
-/// its notification mail would be stored, the job log names it, its current name and that
-/// List-ID, and the run's warning gives only its id and points to the job log: a warning reaches
-/// the window's manifest, which the ingest reads, and the List-ID holds the name. Control: with
-/// its current List-ID named, in any case, neither warns; the drop is still logged.
+/// its notification mail would be stored, the run's warning gives only its id, and its detail,
+/// which only the job log carries, names it, its current name and that List-ID: a warning's own
+/// words reach the window's manifest, which the ingest reads, and the List-ID holds the name.
+/// Control: with its current List-ID named, in any case, neither warns; the drop is still logged.
 #[test]
 fn a_repository_excluded_by_id_under_a_new_name_is_warned_of() -> Result<()> {
     for (declared, warned) in [
@@ -178,23 +178,28 @@ fn a_repository_excluded_by_id_under_a_new_name_is_warned_of() -> Result<()> {
         assert_eq!(by_id, usize::from(warned), "{declared}: {warnings:?}");
         let logged = crate::source::content_net::tests::take_logged();
         assert_eq!(
-            logged.first(),
-            Some(&format!(
+            logged,
+            [format!(
                 r#"{{"event":"withheld","reason":"private-repository-id","pointer":"{}"}}"#,
                 stream_id(&excluded)
-            ))
+            )]
         );
-        let named = logged
+        let named = outcome
+            .warnings
             .iter()
-            .skip(1)
-            .filter(|line| {
-                line.contains(&format!("repository {EXCLUDED_ID}"))
-                    && line.contains("example-org/private-renamed")
-                    && line.contains("private-renamed.example-org.github.com")
+            .filter_map(|warning| warning.detail.as_deref())
+            .filter(|detail| {
+                detail.contains(&format!("repository {EXCLUDED_ID}"))
+                    && detail.contains("example-org/private-renamed")
+                    && detail.contains("private-renamed.example-org.github.com")
             })
             .count();
-        assert_eq!(named, usize::from(warned), "{declared}: {logged:?}");
-        assert_eq!(logged.len(), 1 + usize::from(warned), "{logged:?}");
+        assert_eq!(
+            named,
+            usize::from(warned),
+            "{declared}: {:?}",
+            outcome.warnings
+        );
     }
     Ok(())
 }

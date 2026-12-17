@@ -8,9 +8,13 @@
 //! A pattern is a pointer in which `*` stands for any run of characters, `/` and none included:
 //! `github:example-org/busy@*` is every commit of one repository, `slack:C0123/*` every message
 //! of one channel. The fetch hands the patterns to each source, so a source can skip reading what
-//! would be dropped, and drops every record a pattern names before it writes the window. A delta
-//! read from a window also leaves those messages out, so a window fetched before the exclusion
-//! existed shrinks without its files being rewritten.
+//! would be dropped, and drops every record a pattern names before it writes the window, with
+//! each warning about such a record ([`crate::source::Warning::about`]). A source leaves out of
+//! its plan a stream whose name names its items and whose every pointer a pattern names — a
+//! GitHub repository, a Calendar calendar, a Matrix room — so the window names it nowhere, and
+//! no seed of the GitHub watch list adds an item a pattern names. A delta read from a window also
+//! leaves those messages out, so a window fetched before the exclusion existed shrinks without
+//! its files being rewritten.
 
 use anyhow::{bail, Result};
 

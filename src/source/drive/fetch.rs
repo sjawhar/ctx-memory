@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::record::Record;
 use crate::source::{
     emit_stream_with_stop, slice_cursor, slice_end, token_cursor, window_start, FetchRequest,
-    Message, Op, ResolveRequest, SliceCursor, TokenCursor, MAX_SLICE_DAYS, PROTOCOL_VERSION,
+    Message, Op, ResolveRequest, SliceCursor, TokenCursor, Warning, MAX_SLICE_DAYS,
+    PROTOCOL_VERSION,
 };
 
 use super::super::content_net::{self, Hit};
@@ -86,7 +87,7 @@ pub(super) fn emit_resolve_hello(
 struct Collected {
     records: Vec<Record>,
     withheld_revisions: BTreeSet<(String, String)>,
-    warnings: Vec<String>,
+    warnings: Vec<Warning>,
     cursor: String,
     /// Whether the read stopped before the window end: the changes feed at
     /// `MAX_CHANGED_FILES`, a listing whose slice ends before the window does, or a Meet stream
@@ -449,10 +450,10 @@ fn collect_changes<C: DriveApi + ?Sized>(
     let mut collected = list_changes(request, config, api, covered, feed, stored_through, None)?;
     collected.warnings.insert(
         0,
-        format!(
+        Warning::new(format!(
             "Drive refused changes token {token}; listing from {} again under a new token",
             stored_through.to_rfc3339_opts(SecondsFormat::Secs, true)
-        ),
+        )),
     );
     Ok(collected)
 }
@@ -508,9 +509,9 @@ fn follow_changes<C: DriveApi + ?Sized>(
             read += 1;
         }
         if held > 0 {
-            collected.warnings.push(format!(
+            collected.warnings.push(Warning::new(format!(
                 "{held} Drive file(s) changed after the window ended; the cursor is held at their page for the next fetch"
-            ));
+            )));
             collected.cursor = resume_at(&page_token);
             return Ok(Some(collected));
         }
@@ -523,9 +524,9 @@ fn follow_changes<C: DriveApi + ?Sized>(
         }
         page_token = page.next_page_token;
         if read >= MAX_CHANGED_FILES {
-            collected.warnings.push(format!(
+            collected.warnings.push(Warning::new(format!(
                 "more than {MAX_CHANGED_FILES} Drive files changed since the last fetch; the next fetch reads on from where this one stopped"
-            ));
+            )));
             collected.cursor = resume_at(&page_token);
             collected.stopped = true;
             return Ok(Some(collected));
@@ -564,11 +565,11 @@ fn list_changes<C: DriveApi + ?Sized>(
     };
     let mut collected = Collected::default();
     let files = if end < request.window_end {
-        collected.warnings.push(format!(
+        collected.warnings.push(Warning::new(format!(
             "Drive is stored through {}, more than {MAX_SLICE_DAYS} days before the window end; this fetch lists it through {} and the next lists on from there",
             start.to_rfc3339_opts(SecondsFormat::Secs, true),
             end.to_rfc3339_opts(SecondsFormat::Secs, true)
-        ));
+        )));
         collected.cursor = slice_cursor(None, end, &token);
         collected.stopped = true;
         api.files(feed.corpus, &window_query(start, end))?
@@ -593,9 +594,9 @@ fn list_changes<C: DriveApi + ?Sized>(
         collected.read(file, &feed.stream, request, api, config, bounds)?;
     }
     if after_window > 0 {
-        collected.warnings.push(format!(
+        collected.warnings.push(Warning::new(format!(
             "{after_window} Drive file(s) changed after the window ended; the cursor names the window end, carrying the changes token, and the next fetch lists from there"
-        ));
+        )));
         collected.cursor = slice_cursor(None, request.window_end, &token);
     }
     Ok(collected)
@@ -637,10 +638,17 @@ fn collect_meet<C: DriveApi + ?Sized>(
             .cloned()
             .unwrap_or_else(|| start.to_rfc3339_opts(SecondsFormat::Secs, true));
         collected.stopped = true;
-        collected.warnings.push(format!(
-            "no Drive folder named {:?}; no Meet transcripts or notes were fetched, and the cursor is held for the next fetch",
-            config.meet_folder
-        ));
+        // The folder's name is a configured value, which can name what the deployment
+        // excludes, so only the job log carries it.
+        collected.warnings.push(
+            Warning::new(
+                "no Drive folder has the name meet_folder sets; no Meet transcripts or notes were fetched, and the cursor is held for the next fetch",
+            )
+            .with_detail(format!(
+                "no Drive folder named {:?}; no Meet transcripts or notes were fetched, and the cursor is held for the next fetch",
+                config.meet_folder
+            )),
+        );
         return Ok(collected);
     }
     for folder in &folders {
@@ -664,11 +672,11 @@ fn collect_meet<C: DriveApi + ?Sized>(
     }
     if end < request.window_end {
         collected.stopped = true;
-        collected.warnings.push(format!(
+        collected.warnings.push(Warning::new(format!(
             "the Meet folder is stored through {}, more than {MAX_SLICE_DAYS} days before the window end; this fetch lists it through {} and the next lists on from there",
             start.to_rfc3339_opts(SecondsFormat::Secs, true),
             collected.cursor
-        ));
+        )));
     }
     Ok(collected)
 }

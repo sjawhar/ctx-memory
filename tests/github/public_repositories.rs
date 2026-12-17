@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Context as _, Result};
 use serde_json::{json, Value};
 
-use super::fixtures::{ctx_fetch_until, ctx_fetch_with, fetched_window, scratch};
+use super::fixtures::{
+    ctx_fetch_in, ctx_fetch_until, ctx_fetch_with, fetched_window, scratch, FETCH_WINDOW_END,
+};
+use super::lag::manifest_text;
 use crate::support;
 use crate::support::fake_http::{Recorded, Response};
 
@@ -573,6 +576,70 @@ fn seed_open_requests_watches_the_persons_open_requests() -> Result<()> {
     Ok(())
 }
 
+/// A seed never puts on the watch list an item the deployment's pointer patterns exclude, as
+/// the fetch, reading `CTX_EXCLUDE`, never stores one: neither an open review request
+/// `--seed-open-requests` finds nor an item `--watch-items` names. Control: with no pattern,
+/// both requests to the person are seeded.
+#[test]
+fn a_seed_never_watches_an_item_the_deployment_excludes() -> Result<()> {
+    for patterned in [false, true] {
+        let mut github = Github::new();
+        github.rest(
+            &format!("/repos/{PUBLIC}"),
+            200,
+            public_repository(PUBLIC, 2002),
+        );
+        github.rest(&format!("/repos/{PUBLIC}/issues"), 200, json!([]));
+        let open = |number: u64| {
+            json!({"number": number, "state": "open", "updated_at": "2026-09-01T00:00:00Z",
+                "requested_reviewers": [{"login": PERSON, "type": "User"}], "requested_teams": []})
+        };
+        github.rest(
+            &format!("/repos/{PUBLIC}/pulls"),
+            200,
+            json!([open(40), open(43)]),
+        );
+        for number in [40, 43] {
+            github.items.insert(
+                format!("{PUBLIC}#{number}"),
+                fact_pull(
+                    number,
+                    vec![to_person(false)],
+                    vec![asked(&actor("User", "ada"))],
+                ),
+            );
+        }
+        let (api, _) = github.serve()?;
+        let root = scratch(&format!("seed-excluded-{patterned}"))?;
+        let items = root.join("items.txt");
+        std::fs::write(&items, format!("github:{PUBLIC}#43\n"))?;
+        let items = items.to_string_lossy().into_owned();
+        let environment: &[(&str, &str)] = if patterned {
+            &[("CTX_EXCLUDE", "github:example-upstream/tasks#43*")]
+        } else {
+            &[]
+        };
+        let output = ctx_fetch_in(
+            api,
+            &root,
+            &ruled(&format!("public_repositories = [\"{PUBLIC}\"]\n")),
+            FETCH_WINDOW_END,
+            &["--seed-open-requests", PUBLIC, "--watch-items", &items],
+            environment,
+        )?;
+        assert!(output.status.success(), "{}", printed(&output));
+        let watched = watched(&root)?;
+        let expected = if patterned { vec![40] } else { vec![40, 43] };
+        assert_eq!(
+            watched.get(&format!("github:{PUBLIC}")),
+            Some(&expected),
+            "patterned {patterned}: {}",
+            stderr(&output)
+        );
+    }
+    Ok(())
+}
+
 /// An installed repository's open requests are listed with the token of the installation that
 /// lists it, as the fetch reads it.
 #[test]
@@ -666,6 +733,76 @@ fn seed_open_requests_of_an_unreadable_repository_seeds_nothing() -> Result<()> 
             asked_of(&served, &format!("/repos/{hidden}/"))?,
             Vec::new(),
             "{label}"
+        );
+    }
+    Ok(())
+}
+
+/// A repository `public_repositories` names and GitHub answers is private is warned of by
+/// name, unless the deployment excludes its id: then it is withheld as a listed one is, and
+/// neither the window's manifest nor the fetch's answer names it, while the job log does.
+/// Control: with its id not excluded, the window's warning names it. A name GitHub answers
+/// `404` or `403` for comes with no id to check against the excluded ones, so the window never
+/// names it, and the job log does.
+#[test]
+fn a_public_repository_the_deployment_may_exclude_is_named_in_the_job_log_only() -> Result<()> {
+    let hidden = "example-upstream/hidden";
+    let private = json!({"id": 3003, "name": "hidden", "full_name": hidden, "private": true,
+        "default_branch": "main", "owner": {"login": "example-upstream"}});
+    for (label, status, body, excluded) in [
+        ("private", 200, private.clone(), false),
+        ("private-excluded", 200, private, true),
+        ("missing", 404, json!({"message": "Not Found"}), false),
+        (
+            "refused",
+            403,
+            json!({"message": "Resource not accessible by integration"}),
+            false,
+        ),
+    ] {
+        let mut github = Github::new();
+        github.rest(&format!("/repos/{hidden}"), status, body);
+        let (api, _) = github.serve()?;
+        let root = scratch(&format!("public-excluded-{label}"))?;
+        let (arguments, environment): (&[&str], &[(&str, &str)]) = if excluded {
+            (
+                &["--content-net"],
+                &[("CTX_GITHUB_EXCLUDE_REPOSITORY_IDS", "3003")],
+            )
+        } else {
+            (&[], &[])
+        };
+        let output = ctx_fetch_in(
+            api,
+            &root,
+            &ruled(&format!("public_repositories = [\"{hidden}\"]\n")),
+            FETCH_WINDOW_END,
+            arguments,
+            environment,
+        )?;
+        assert!(output.status.success(), "{label}: {}", printed(&output));
+        let manifest = manifest_text(&root, &output)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let named = [
+            ("manifest.json", manifest.as_str()),
+            ("stdout", stdout.as_ref()),
+        ]
+        .into_iter()
+        .filter(|(_, text)| text.contains(hidden))
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+        if label == "private" {
+            assert!(
+                manifest.contains(&format!("github:{hidden}: GitHub facts unread")),
+                "{label}: {manifest}"
+            );
+        } else {
+            assert_eq!(named, Vec::<&str>::new(), "{label}: {manifest}");
+        }
+        assert!(
+            stderr(&output).lines().any(|line| line.contains(hidden)),
+            "{label}: {}",
+            stderr(&output)
         );
     }
     Ok(())

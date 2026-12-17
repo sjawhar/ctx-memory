@@ -44,7 +44,9 @@ use crate::credentials;
 use crate::eligibility::{People, PersonRule};
 use crate::exclude::Exclusion;
 
-use super::{FetchRequest, Message, Op, Request, ResolveRequest, Source, PROTOCOL_VERSION};
+use super::{
+    FetchRequest, Message, Op, Request, ResolveRequest, Source, Warning, PROTOCOL_VERSION,
+};
 use activity::{unchanged_repositories, Asked};
 pub(crate) use collect::RunLimit;
 use collect::{collect_repo, held_after_limit, Collected, Governor, Reader, Stop};
@@ -354,14 +356,16 @@ struct Listed {
     /// The repositories to read, each with the installation whose token reads it, in listing
     /// order, the public repositories last.
     repos: Vec<(u64, Repo)>,
-    /// The streams of the repositories the deployment excludes by id, as GitHub names them now.
+    /// The streams of the repositories the deployment excludes, by id or by a pointer pattern
+    /// that names each of their pointers ([`Patterns::exclude_whole`]), as GitHub names them
+    /// now.
     withheld: BTreeSet<String>,
     /// Whether GitHub refused to list an installation, to protect a rate limit, or gave no
     /// answer on a repository `public_repositories` names.
     any_throttled: bool,
     /// What the run says of the listings and the public reads: each refused one, each one
     /// GitHub did not answer, and each listing that gave entries no id.
-    warnings: Vec<String>,
+    warnings: Vec<Warning>,
     /// The facts those listings leave unread, each one a warning too.
     unread: Vec<Unread>,
 }
@@ -372,6 +376,26 @@ struct Listed {
 struct Excluded {
     ids: BTreeSet<u64>,
     list_ids: BTreeSet<String>,
+}
+
+/// The deployment's pointer patterns, as they fall on a repository's pointers under the source's
+/// pointer scheme.
+#[derive(Clone, Copy)]
+struct Patterns<'a> {
+    exclusion: &'a Exclusion,
+    scheme: &'a str,
+}
+
+impl Patterns<'_> {
+    /// Whether the patterns name every pointer of `repository`, `owner/name`: each of its
+    /// issues and pull requests (`#`) and each of its commits (`@`). Such a repository is not
+    /// read, and nothing the run says names it.
+    fn exclude_whole(&self, repository: &str) -> bool {
+        ['#', '@'].iter().all(|mark| {
+            self.exclusion
+                .covers(&format!("{}:{repository}{mark}", self.scheme))
+        })
+    }
 }
 
 /// The List-IDs `environment`, the value of `CTX_GMAIL_EXCLUDE_LIST_IDS`, names, lowercased.
@@ -387,18 +411,19 @@ fn declared_list_ids(environment: Option<&str>) -> BTreeSet<String> {
 
 /// Lists each installation's repositories, then reads each repository of `public` that no
 /// installation lists ([`public::resolve`]), and drops those the deployment excludes by id,
-/// each drop logged by the repository's stream ([`super::content_net::withheld`]). Every
-/// pointer, request and stream of a repository starts from its listing, so one excluded by id
-/// is dropped here, under whatever name GitHub gives it now. Its notification mail, though, the
-/// Gmail source drops by the List-ID of a name, `<repo>.<owner>.github.com`: the job log names
-/// an excluded repository whose current List-ID `CTX_GMAIL_EXCLUDE_LIST_IDS` does not, so a
-/// rename or a transfer is seen, and the run's warning gives only its id ([`withhold`]). An
-/// entry with no id is not read, since no exclusion by id could be
-/// checked against it; the warning counts such entries and names none, as a name may be one
-/// the deployment excludes.
+/// each drop logged by the repository's stream ([`super::content_net::withheld`]), and those
+/// whose every pointer `patterns` name, which nothing names. Every pointer, request and stream
+/// of a repository starts from its listing, so one excluded by id is dropped here, under
+/// whatever name GitHub gives it now. Its notification mail, though, the Gmail source drops by
+/// the List-ID of a name, `<repo>.<owner>.github.com`: the job log names an excluded repository
+/// whose current List-ID `CTX_GMAIL_EXCLUDE_LIST_IDS` does not, so a rename or a transfer is
+/// seen, and the run's warning gives only its id ([`withhold`]). An entry with no id is not
+/// read, since no exclusion by id could be checked against it; the warning counts such entries
+/// and names none, as a name may be one the deployment excludes.
 fn list_repositories<C: GithubApi + ?Sized>(
     installations: &[u64],
     excluded: &Excluded,
+    patterns: Patterns<'_>,
     public: &[public::Named],
     api: &C,
     governor: &mut Governor,
@@ -420,13 +445,13 @@ fn list_repositories<C: GithubApi + ?Sized>(
         let Some(listing) = listing else {
             listed.any_throttled = true;
             let gap = Unread::new(None, UnreadReason::UnreadRepositoryListing, None);
-            listed.warnings.push(gap.warning(&format!(
+            listed.warnings.push(Warning::new(gap.warning(&format!(
                 concat!(
                     "; installation {}: GitHub refused its repository listing to protect its ",
                     "rate limit; its repositories are read by the next fetch"
                 ),
                 installation
-            )));
+            ))));
             listed.unread.push(gap);
             continue;
         };
@@ -436,6 +461,8 @@ fn list_repositories<C: GithubApi + ?Sized>(
         for repo in listing.repos {
             if excluded.ids.contains(&repo.id) {
                 withhold(&mut listed, excluded, &repo);
+            } else if patterns.exclude_whole(&format!("{}/{}", repo.owner, repo.name)) {
+                listed.withheld.insert(stream_id(&repo));
             } else {
                 listed.repos.push((installation, repo));
             }
@@ -443,20 +470,23 @@ fn list_repositories<C: GithubApi + ?Sized>(
     }
     for (installation, count) in unidentified {
         let gap = Unread::new(None, UnreadReason::MissingRepositoryId, None);
-        listed.warnings.push(gap.warning(&format!(
+        listed.warnings.push(Warning::new(gap.warning(&format!(
             "; installation {installation}: GitHub listed {count} repository entr{} without an \
              id; {} not read",
             if count == 1 { "y" } else { "ies" },
             if count == 1 { "it is" } else { "they are" }
-        )));
+        ))));
         listed.unread.push(gap);
     }
     if let Some(&first) = installations.first() {
         for named in public {
-            match public::resolve(first, named, &listed, api, governor)? {
+            match public::resolve(first, named, &listed, excluded, patterns, api, governor)? {
                 public::Public::Listed(..) | public::Public::Withheld => {}
-                public::Public::Read(repo) if excluded.ids.contains(&repo.id) => {
-                    withhold(&mut listed, excluded, &repo);
+                public::Public::Excluded(repo) => withhold(&mut listed, excluded, &repo),
+                public::Public::Read(repo)
+                    if patterns.exclude_whole(&format!("{}/{}", repo.owner, repo.name)) =>
+                {
+                    listed.withheld.insert(stream_id(&repo));
                 }
                 public::Public::Read(repo) => listed.repos.push((first, repo)),
                 public::Public::Unreadable(gap, warning) => {
@@ -475,34 +505,28 @@ fn list_repositories<C: GithubApi + ?Sized>(
 }
 
 /// Drops `repo`, which the deployment excludes by id, logged by its stream. When
-/// `CTX_GMAIL_EXCLUDE_LIST_IDS` does not name the List-ID of its current name, the job log names
-/// the repository and that List-ID, so the deployment sees a rename, and the run's warning gives
-/// only its id: a warning reaches the window's manifest, which the ingest reads, and the List-ID
-/// holds the name.
+/// `CTX_GMAIL_EXCLUDE_LIST_IDS` does not name the List-ID of its current name, the run's
+/// warning says so by its id alone, and the job log names the repository and that List-ID, so
+/// the deployment sees a rename: a warning reaches the window's manifest, which the ingest
+/// reads, and the List-ID holds the name ([`Warning::detail`]).
 fn withhold(listed: &mut Listed, excluded: &Excluded, repo: &Repo) {
     let stream = stream_id(repo);
     super::content_net::withheld(&super::content_net::Hit::RepositoryId, &stream);
     let mut list_id = format!("{}.{}.github.com", repo.name, repo.owner);
     list_id.make_ascii_lowercase();
     if !excluded.list_ids.contains(&list_id) {
-        log_line(&format!(
-            "github: repository {}, which the deployment excludes by id, is {}/{} now; the Gmail source drops its notification mail by the List-ID {list_id}, which CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its mail is stored until the deployment names it",
-            repo.id, repo.owner, repo.name
-        ));
-        listed.warnings.push(format!(
-            "repository {}, which the deployment excludes by id, has a Gmail List-ID that CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its notification mail is stored until the deployment names it; the job log names the repository and its List-ID",
-            repo.id
-        ));
+        listed.warnings.push(
+            Warning::new(format!(
+                "repository {}, which the deployment excludes by id, has a Gmail List-ID that CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its notification mail is stored until the deployment names it; the job log names the repository and its List-ID",
+                repo.id
+            ))
+            .with_detail(format!(
+                "repository {}, which the deployment excludes by id, is {}/{} now; the Gmail source drops its notification mail by the List-ID {list_id}, which CTX_GMAIL_EXCLUDE_LIST_IDS does not name, so its mail is stored until the deployment names it",
+                repo.id, repo.owner, repo.name
+            )),
+        );
     }
     listed.withheld.insert(stream);
-}
-
-/// Writes one line to standard error, the job's log, which only the deployment's operators read.
-fn log_line(line: &str) {
-    eprintln!("{line}");
-    #[cfg(test)]
-    crate::source::content_net::tests::LOGGED
-        .with(|logged| logged.borrow_mut().push(line.to_owned()));
 }
 
 /// Where a fetch's output goes: the protocol's messages (`sink`), and beside them, one JSON
@@ -529,18 +553,24 @@ fn facts_run<'a>(
         Ok(watch) => watch,
         Err(error) => {
             let gap = Unread::new(None, UnreadReason::UnreadWatchList, None);
-            (out.sink)(Message::Warning {
-                stream: None,
-                message: gap.warning(&format!(
+            // The reader's words can quote the file, which names repositories, so only the job
+            // log carries them.
+            let unread = |cause: &str| {
+                gap.warning(&format!(
                     concat!(
                         "; {} could not be read; its contents are preserved, no item facts are ",
                         "read this run, and each stream read holds its cursor for the next ",
-                        "fetch: {:#}"
+                        "fetch{}"
                     ),
                     request.state_dir.join(watch::WATCH_FILE).display(),
-                    error
-                )),
-            })?;
+                    cause
+                ))
+            };
+            (out.sink)(
+                Warning::new(unread(""))
+                    .with_detail(unread(&format!(": {error:#}")))
+                    .into_message(None),
+            )?;
             (out.log)(Event::FactsUnread(gap));
             return Ok(Facts::Held);
         }
@@ -554,15 +584,84 @@ fn facts_run<'a>(
     }))
 }
 
-/// Sends each of `messages` as a warning of the source as a whole.
-fn warn(sink: &mut dyn FnMut(Message) -> Result<()>, messages: Vec<String>) -> Result<()> {
-    for message in messages {
-        sink(Message::Warning {
-            stream: None,
-            message,
-        })?;
+/// Sends each of `warnings` as a warning of the source as a whole.
+fn warn(sink: &mut dyn FnMut(Message) -> Result<()>, warnings: Vec<Warning>) -> Result<()> {
+    for warning in warnings {
+        sink(warning.into_message(None))?;
     }
     Ok(())
+}
+
+/// What one run reads, as the installations' listings and the public reads name it, once the
+/// hello that plans it and the warnings of the listings and of the state are sent.
+struct Planned {
+    repos: Vec<(u64, Repo)>,
+    withheld: BTreeSet<String>,
+    any_throttled: bool,
+    listing_unread: Vec<Unread>,
+    /// The streams of `repos`.
+    streams: Vec<String>,
+    /// The streams the run could not list, with their cursors ([`unreached_streams`]).
+    unreached: Vec<(String, String)>,
+    state: State,
+}
+
+/// Lists the repositories ([`list_repositories`]), sends the hello that plans their streams
+/// and those the run could not list, then the listings' warnings, and reads the state, whose
+/// warnings it sends too.
+fn plan<C: GithubApi + ?Sized>(
+    request: &FetchRequest,
+    config: &GithubConfig,
+    installations: &[u64],
+    excluded: &Excluded,
+    api: &C,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+    governor: &mut Governor,
+) -> Result<Planned> {
+    let exclusion = Exclusion::new(&request.exclude)?;
+    let patterns = Patterns {
+        exclusion: &exclusion,
+        scheme: &request.source.scheme,
+    };
+    let Listed {
+        repos,
+        withheld,
+        any_throttled,
+        warnings: listing_warnings,
+        unread: listing_unread,
+    } = list_repositories(
+        installations,
+        excluded,
+        patterns,
+        &config.public_repositories,
+        api,
+        governor,
+    )?;
+    let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
+    let loaded = State::load(&request.state_dir);
+    let known = loaded.as_ref().ok().map(|(state, _)| &state.ids);
+    let unreached = unreached_streams(
+        request,
+        any_throttled,
+        &streams,
+        known,
+        &excluded.ids,
+        patterns,
+    );
+    hello_declaring(request, &streams, &unreached, any_throttled, sink)?;
+    warn(sink, listing_warnings)?;
+    let (mut state, warnings) = loaded?;
+    note_ids(&mut state, &repos, &excluded.ids, patterns);
+    warn(sink, warnings)?;
+    Ok(Planned {
+        repos,
+        withheld,
+        any_throttled,
+        listing_unread,
+        streams,
+        unreached,
+        state,
+    })
 }
 
 /// Reads every repository the installations list, a stream each. Under the eligibility rule,
@@ -576,29 +675,23 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     out: &mut Out<'_>,
     governor: &mut Governor,
 ) -> Result<()> {
-    let Listed {
+    let Planned {
         repos,
         withheld,
         any_throttled,
-        warnings: listing_warnings,
-        unread: listing_unread,
-    } = list_repositories(
+        listing_unread,
+        streams,
+        unreached,
+        mut state,
+    } = plan(
+        request,
+        config,
         installations,
         excluded,
-        &config.public_repositories,
         api,
+        out.sink,
         governor,
     )?;
-    let streams: Vec<String> = repos.iter().map(|(_, repo)| stream_id(repo)).collect();
-    let loaded = State::load(&request.state_dir);
-    let known = loaded.as_ref().ok().map(|(state, _)| &state.ids);
-    let unreached = unreached_streams(request, any_throttled, &streams, known, &excluded.ids);
-    hello_declaring(request, &streams, &unreached, any_throttled, out.sink)?;
-    warn(out.sink, listing_warnings)?;
-
-    let (mut state, warnings) = loaded?;
-    note_ids(&mut state, &repos, &excluded.ids);
-    warn(out.sink, warnings)?;
     let rule = config.rule()?;
     let asked = rule.as_ref().map_or(Asked::All, |_| Asked::ItemsOnly);
     let unchanged =
@@ -675,7 +768,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         emit_repository(&stream, collected, matches!(facts, Facts::Held), out)?;
     }
     for (stream, cursor) in unreached {
-        let held = Ok((Vec::new(), Vec::new(), cursor));
+        let held = Ok((Vec::<Warning>::new(), Vec::new(), cursor));
         super::emit_stream_with_stop(&stream, held, true, out.sink)?;
     }
     state.first = first_stopped.or(unplanned);
@@ -690,12 +783,23 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
 }
 
 /// Notes in the state the id of each repository the listings named, and forgets each id the
-/// deployment excludes, so the state never names a repository it excludes.
-fn note_ids(state: &mut State, repos: &[(u64, Repo)], excluded: &BTreeSet<u64>) {
+/// deployment excludes, and each repository whose every pointer `patterns` name, so the state
+/// never names a repository it excludes.
+fn note_ids(
+    state: &mut State,
+    repos: &[(u64, Repo)],
+    excluded: &BTreeSet<u64>,
+    patterns: Patterns<'_>,
+) {
     state
         .ids
         .extend(repos.iter().map(|(_, repo)| (stream_id(repo), repo.id)));
-    state.ids.retain(|_, id| !excluded.contains(id));
+    state.ids.retain(|stream, id| {
+        !excluded.contains(id)
+            && !stream
+                .strip_prefix("github:")
+                .is_some_and(|repository| patterns.exclude_whole(repository))
+    });
 }
 
 /// The fetch's hello: the streams of the repositories the listings reached, then those of
@@ -730,17 +834,19 @@ fn hello_declaring(
 /// ends with its cursor unchanged and `stopped`, as one the run could not read, so the fetch
 /// keeps counting its lag rather than forget it. Only a stream whose id an earlier listing
 /// recorded in the state (`known`) is declared, and only when the deployment does not exclude
-/// that id (`excluded`): a repository excluded by id is never named, and one whose id no
-/// listing recorded cannot be told from one, so it waits for its listing. The state is read
-/// before the hello that declares these streams; one that cannot be read declares none, and
-/// fails the run after the hello, as before. Once every listing answers, a stream no listing
-/// names is one the app no longer reads, and none is declared.
+/// that id (`excluded`) or each pointer of that repository (`patterns`): a repository the
+/// deployment excludes is never named, and one whose id no listing recorded cannot be told from
+/// one, so it waits for its listing. The state is read before the hello that declares these
+/// streams; one that cannot be read declares none, and fails the run after the hello, as
+/// before. Once every listing answers, a stream no listing names is one the app no longer
+/// reads, and none is declared.
 fn unreached_streams(
     request: &FetchRequest,
     any_throttled: bool,
     streams: &[String],
     known: Option<&BTreeMap<String, u64>>,
     excluded: &BTreeSet<u64>,
+    patterns: Patterns<'_>,
 ) -> Vec<(String, String)> {
     let Some(known) = known.filter(|_| any_throttled) else {
         return Vec::new();
@@ -751,6 +857,11 @@ fn unreached_streams(
         .iter()
         .filter(|(stream, _)| !listed.contains(stream))
         .filter(|(stream, _)| known.get(*stream).is_some_and(|id| !excluded.contains(id)))
+        .filter(|(stream, _)| {
+            !stream
+                .strip_prefix("github:")
+                .is_some_and(|repository| patterns.exclude_whole(repository))
+        })
         .map(|(stream, cursor)| (stream.clone(), cursor.clone()))
         .collect()
 }
@@ -848,7 +959,7 @@ fn emit_repository(
 fn reported(
     collected: Collected,
     log: &mut dyn FnMut(Event),
-) -> (Vec<String>, Vec<crate::record::Record>, String) {
+) -> (Vec<Warning>, Vec<crate::record::Record>, String) {
     for line in collected.requests {
         log(Event::ReviewRequest(line));
     }

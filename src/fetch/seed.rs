@@ -1,6 +1,8 @@
 //! Seeding the GitHub source's watch list before a fetch reads it: from the windows after the
 //! marker (`--watch-waiting`), from a file of items (`--watch-items`), or from the open review
-//! requests of one repository (`--seed-open-requests`).
+//! requests of one repository (`--seed-open-requests`). No seed puts on a list an item the
+//! deployment's pointer patterns exclude, the tree's `[ingest] exclude` and `CTX_EXCLUDE`, as
+//! the fetch stores none ([`crate::exclude`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,11 +13,15 @@ use anyhow::{bail, Context as _, Result};
 use crate::config::{DataDir, SourceConfig};
 use crate::context::Context;
 use crate::eligibility::PersonRule;
+use crate::exclude::Exclusion;
 use crate::source::github::{github_item, record_item, seed_watch, Event, OpenRequests, Unread};
 use crate::source::FetchRun;
 use crate::windows;
 
 use super::FetchOptions;
+
+/// The items of each repository stream, `github:<owner>/<repo>`, by number.
+type Items = BTreeMap<String, BTreeSet<u64>>;
 
 /// Seeds the watch lists as `options` asks, before the sources run: from the windows after the
 /// marker (`--watch-waiting`), then from a file of items (`--watch-items`), then from one
@@ -31,20 +37,21 @@ pub(super) fn requested(
     data: &DataDir,
     options: &FetchOptions,
     run: &mut FetchRun,
+    exclusion: &Exclusion,
 ) -> Result<()> {
     if options.watch_waiting {
-        let (items, windows) = from_waiting(context, data)?;
+        let (items, windows) = from_waiting(context, data, exclusion)?;
         eprintln!("ctx fetch: watch: seeded {items} item(s) from {windows} window(s)");
     }
     if let Some(file) = &options.watch_items {
-        let items = from_file(context, data, file)?;
+        let items = from_file(context, data, file, exclusion)?;
         eprintln!(
             "ctx fetch: watch: seeded {items} item(s) from {}",
             file.display()
         );
     }
     if let Some(repository) = &options.seed_open_requests {
-        let items = from_open_requests(context, data, repository, run)?;
+        let items = from_open_requests(context, data, repository, run, exclusion)?;
         if run.github_stopped() {
             eprintln!("ctx fetch: watch: seed of {repository} stopped by the rate limit; it was not completed");
         } else {
@@ -70,6 +77,7 @@ fn from_open_requests(
     data: &DataDir,
     repository: &str,
     run: &mut FetchRun,
+    exclusion: &Exclusion,
 ) -> Result<usize> {
     let ruled = ruled_sources(context, "--seed-open-requests")?;
     let mut added = 0;
@@ -81,7 +89,7 @@ fn from_open_requests(
             OpenRequests::Found { stream, numbers } => {
                 added += seed_watch(
                     &data.source_state(&spec.id),
-                    &BTreeMap::from([(stream, numbers)]),
+                    &kept(spec, exclusion, &BTreeMap::from([(stream, numbers)]))?,
                 )
                 .inspect_err(log_unread)?;
             }
@@ -103,11 +111,15 @@ fn from_open_requests(
 ///
 /// Returns an error when no GitHub source names a `person_login`, or the marker, a window or a
 /// watch list cannot be read or written.
-fn from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
+fn from_waiting(
+    context: &Context,
+    data: &DataDir,
+    exclusion: &Exclusion,
+) -> Result<(usize, usize)> {
     let ruled = ruled_sources(context, "--watch-waiting")?;
     let (_, held) = crate::marker::held(data)?;
     let waiting = windows::after(&data.windows(), held.as_ref())?;
-    let mut items: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut items = Items::new();
     for window in &waiting {
         for sourced in window.records()? {
             if let Some((stream, number)) = record_item(&sourced.record) {
@@ -115,7 +127,7 @@ fn from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
             }
         }
     }
-    Ok((seed(data, &ruled, &items)?, waiting.len()))
+    Ok((seed(data, &ruled, &items, exclusion)?, waiting.len()))
 }
 
 /// Adds the issues and pull requests `file` names, one `github:<owner>/<repo>#<number>` a
@@ -126,10 +138,15 @@ fn from_waiting(context: &Context, data: &DataDir) -> Result<(usize, usize)> {
 ///
 /// Returns an error when no GitHub source names a `person_login`, a line names no item, or
 /// the file or a watch list cannot be read or written.
-fn from_file(context: &Context, data: &DataDir, file: &Path) -> Result<usize> {
+fn from_file(
+    context: &Context,
+    data: &DataDir,
+    file: &Path,
+    exclusion: &Exclusion,
+) -> Result<usize> {
     let ruled = ruled_sources(context, "--watch-items")?;
     let text = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let mut items: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut items = Items::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let (stream, number) = github_item(line)
             .filter(|(stream, number)| *line == format!("{stream}#{number}"))
@@ -141,7 +158,7 @@ fn from_file(context: &Context, data: &DataDir, file: &Path) -> Result<usize> {
             })?;
         items.entry(stream).or_default().insert(number);
     }
-    seed(data, &ruled, &items)
+    seed(data, &ruled, &items, exclusion)
 }
 
 /// The GitHub sources the eligibility rule reads, by the rule's own reading of their settings:
@@ -162,17 +179,38 @@ fn ruled_sources<'a>(context: &'a Context, flag: &str) -> Result<Vec<&'a SourceC
     Ok(ruled)
 }
 
-/// Adds `items` to the watch list of each of `ruled`; returns how many were new to a list.
+/// Adds `items` to the watch list of each of `ruled`, but those `exclusion` names; returns how
+/// many were new to a list.
 fn seed(
     data: &DataDir,
     ruled: &[&SourceConfig],
-    items: &BTreeMap<String, BTreeSet<u64>>,
+    items: &Items,
+    exclusion: &Exclusion,
 ) -> Result<usize> {
     let mut added = 0;
     for spec in ruled {
-        added += seed_watch(&data.source_state(&spec.id), items).inspect_err(log_unread)?;
+        added += seed_watch(&data.source_state(&spec.id), &kept(spec, exclusion, items)?)
+            .inspect_err(log_unread)?;
     }
     Ok(added)
+}
+
+/// `items` but each whose pointer, `<scheme>:<owner>/<repo>#<number>` under `spec`'s pointer
+/// scheme, `exclusion` names: the fetch would store nothing of it.
+fn kept(spec: &SourceConfig, exclusion: &Exclusion, items: &Items) -> Result<Items> {
+    let scheme = crate::source::scheme(spec)?;
+    Ok(items
+        .iter()
+        .filter_map(|(stream, numbers)| {
+            let repository = stream.strip_prefix("github:").unwrap_or(stream);
+            let numbers = numbers
+                .iter()
+                .copied()
+                .filter(|number| !exclusion.matches(&format!("{scheme}:{repository}#{number}")))
+                .collect::<BTreeSet<_>>();
+            (!numbers.is_empty()).then(|| (stream.clone(), numbers))
+        })
+        .collect())
 }
 
 /// Logs the facts a failed seed of the watch list leaves unread, as the source logs a set it

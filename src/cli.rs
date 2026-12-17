@@ -1698,16 +1698,16 @@ fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Resu
             output::printable(source),
             manifest.status.label()
         )?;
-        // Why the source failed, on the same line with any credential taken out, so the fetch
-        // job's log says what to do and not only that it failed (a revoked Slack token names
-        // `ctx slack login`).
+        // That the source failed, as the manifest says it: the error itself, which can quote a
+        // server or name an item the deployment excludes, the fetch said on standard error, the
+        // job log, beside the source's lines ([`crate::fetch`]).
         if let Some(error) = &manifest.error {
             write!(out, ": {}", crate::redact::one_line(error))?;
         }
         writeln!(out)?;
         // A source that ran can still hold a stream that failed, which holds that stream's
-        // cursor; each says why on a line of its own, its id flattened too since a source names
-        // its own streams, so the log names the stream and the cause without the manifest.
+        // cursor; each is named on a line of its own, its id flattened too since a source names
+        // its own streams, and the job log says why.
         for (stream, result) in &manifest.streams {
             if result.status != Status::Error {
                 continue;
@@ -1719,8 +1719,8 @@ fn print_fetch(payload: &FetchPayload<'_>, out: &mut dyn Write) -> std::io::Resu
             writeln!(out)?;
         }
     }
-    // Each on a line of its own and flattened, as a source's words can be anything, so the fetch
-    // job's log carries what the manifest says without anyone opening it.
+    // Each on a line of its own and flattened, as the manifest holds it, so the fetch job's log
+    // carries what the manifest says without anyone opening it.
     for warning in payload.warnings {
         writeln!(out, "warning: {}", crate::redact::one_line(warning))?;
     }

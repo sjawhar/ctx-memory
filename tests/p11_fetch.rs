@@ -1520,6 +1520,7 @@ fn duplicate_stream_end_errors_the_stream_and_holds_its_cursor() -> Result<()> {
         .args(["fetch", "--window-end", "2026-10-25T18:00:00Z"])
         .env("ECHO_DUPLICATE_END", "C0EXAMPLE01");
     let fetched = fetch.output().context("fetching duplicate stream end")?;
+    let stderr = String::from_utf8_lossy(&fetched.stderr).into_owned();
     let window = window_id(&fetched)?;
     let manifest: Value = serde_json::from_slice(&fs::read(
         state.join(format!("example/windows/{window}/manifest.json")),
@@ -1539,10 +1540,19 @@ fn duplicate_stream_end_errors_the_stream_and_holds_its_cursor() -> Result<()> {
         Some(&Value::String("error".to_owned()))
     );
     assert_eq!(stream.get("cursor_next"), Some(&Value::Null));
-    assert!(stream
-        .get("error")
-        .and_then(Value::as_str)
-        .is_some_and(|error| error.contains("more than once")));
+    // The session's words quote what the source sent, so the window says only that the stream
+    // failed, and the job log says why.
+    assert_eq!(
+        stream.get("error").and_then(Value::as_str),
+        Some("the stream failed; the fetch's standard error says why")
+    );
+    assert!(
+        stderr.lines().any(
+            |line| line.starts_with("ctx fetch: not in the window: source echo")
+                && line.contains("more than once")
+        ),
+        "{stderr}"
+    );
     assert!(!cursors, "the errored stream keeps no cursor");
     let fetched: Value = serde_json::from_slice(&fetched.stdout)?;
     assert!(fetched

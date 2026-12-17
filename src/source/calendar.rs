@@ -34,7 +34,7 @@ use crate::record::Record;
 use super::content_net::{self, ContentNet, Hit, NetLists};
 use super::{
     token_cursor, window_start, FetchRequest, Message, Op, Request, ResolveRequest, Source,
-    TokenCursor, PROTOCOL_VERSION,
+    TokenCursor, Warning, PROTOCOL_VERSION,
 };
 
 /// How far past its window end a fetch records a calendar's events: 400 days, a year and a
@@ -239,9 +239,27 @@ fn emit_fetch_hello(
         scheme: request.source.scheme.clone(),
         ops: vec![Op::Fetch],
         verbatim: false,
-        streams: config.calendars.clone(),
+        streams: planned(request, config)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         unlisted: false,
     })
+}
+
+/// The calendars a fetch reads: each configured one but those whose every pointer the
+/// deployment's patterns name, `<scheme>:<calendar>/…`. A calendar's id is an address, which a
+/// window must not name when the deployment excludes it, so such a calendar is neither
+/// planned nor read.
+fn planned<'c>(request: &FetchRequest, config: &'c CalendarConfig) -> Result<Vec<&'c str>> {
+    let exclusion = Exclusion::new(&request.exclude)?;
+    let scheme = &request.source.scheme;
+    Ok(config
+        .calendars
+        .iter()
+        .map(String::as_str)
+        .filter(|calendar| !exclusion.covers(&format!("{scheme}:{calendar}/")))
+        .collect())
 }
 
 fn emit_resolve_hello(
@@ -331,13 +349,18 @@ impl CalendarList {
 impl Emitted {
     /// Reads the list. One this build cannot read is dropped with a warning rather than failing
     /// the fetch: each calendar then does without it, as one with a cursor and no list does.
-    fn load(dir: &Path) -> (Self, Option<String>) {
+    /// The reader's words, which can quote the list's calendars and events, only the job log
+    /// carries.
+    fn load(dir: &Path) -> (Self, Option<Warning>) {
         let path = dir.join(EMITTED_FILE);
         let unread = |error: &dyn std::fmt::Display| {
-            format!(
-                "{} cannot be read ({error}); a cancellation of an event stored before this fetch is not recorded, and a move of one past the horizon is followed only from its slot",
-                path.display()
-            )
+            let said = |why: &str| {
+                format!(
+                    "{} cannot be read{why}; a cancellation of an event stored before this fetch is not recorded, and a move of one past the horizon is followed only from its slot",
+                    path.display()
+                )
+            };
+            Warning::new(said("")).with_detail(said(&format!(" ({error})")))
         };
         match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
@@ -384,15 +407,12 @@ fn fetch_with_api<C: CalendarApi + ?Sized>(
 ) -> Result<()> {
     let exclusion = Exclusion::new(&request.exclude)?;
     let (emitted, warning) = Emitted::load(&request.state_dir);
-    if let Some(message) = warning {
-        sink(Message::Warning {
-            stream: None,
-            message,
-        })?;
+    if let Some(warning) = warning {
+        sink(warning.into_message(None))?;
     }
-    for calendar in &config.calendars {
+    for calendar in planned(request, config)? {
         let cursor = request.cursors.get(calendar).map(String::as_str);
-        let held = emitted.calendars.get(calendar.as_str()).map(|list| {
+        let held = emitted.calendars.get(calendar).map(|list| {
             let mut stored = list.stored_as_of(cursor);
             stored.retain(|_, start| *start >= forget_before(request));
             stored
@@ -901,11 +921,14 @@ mod tests {
     #[derive(Default)]
     struct FakeCalendarApi {
         calls: RefCell<Vec<Vec<(String, String)>>>,
+        /// The calendar each call asked for, in order.
+        asked: RefCell<Vec<String>>,
         pages: RefCell<Vec<EventPage>>,
     }
 
     impl CalendarApi for FakeCalendarApi {
-        fn events(&self, _calendar: &str, query: &[(&str, String)]) -> Result<EventPage> {
+        fn events(&self, calendar: &str, query: &[(&str, String)]) -> Result<EventPage> {
+            self.asked.borrow_mut().push(calendar.to_owned());
             self.calls.borrow_mut().push(
                 query
                     .iter()
@@ -2571,7 +2594,8 @@ mod tests {
         let (state_dir, stored_cursor, _) = first_fetch(vec![meeting()])?;
 
         // While excluded, the meeting moves to more than 400 days ago; the fetch drops that
-        // record, so the tree still holds the meeting as first stored.
+        // record, so the tree still holds the meeting as first stored. The pattern names the
+        // calendar's events, not the whole calendar, which would leave the calendar unread.
         let moved = event(
             "EVENT-EXAMPLE",
             "2025-01-01T09:00:00Z",
@@ -2580,7 +2604,7 @@ mod tests {
         );
         let moved_api = api(vec![listing("sync-3", vec![moved])]);
         let mut excluded = request_after(&stored_cursor, &state_dir)?;
-        excluded.exclude = vec!["gcal:team@example.com/*".to_owned()];
+        excluded.exclude = vec!["gcal:team@example.com/EVENT-*".to_owned()];
         let moved_messages = run_fetch(&moved_api, &excluded)?;
         let moved_cursor = cursor(&moved_messages).context("the excluding fetch moved on")?;
 
@@ -2695,6 +2719,66 @@ mod tests {
                     "{case}: {cancellations:?}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// A calendar whose every pointer the deployment's patterns name, `gcal:<calendar>/*`, is
+    /// neither planned nor read, though the request carries its cursor: no hello names it, no
+    /// stream ends for it, no warning names it and no request asks for its events. Its id is an
+    /// address, which a window must not name. Control: with no pattern, it is planned, read and
+    /// ended.
+    #[test]
+    fn a_calendar_a_pattern_excludes_whole_is_neither_planned_nor_read() -> Result<()> {
+        const EXCLUDED: &str = "falcon@partner.example";
+        for patterned in [false, true] {
+            let fake = api(vec![
+                listing("sync-2", vec![meeting()]),
+                listing("sync-3", vec![meeting()]),
+            ]);
+            let mut request = request(Some("sync-1@2026-10-24T18:00:00Z"))?;
+            request.config = json!({"calendars": ["team@example.com", EXCLUDED]});
+            request.cursors.insert(
+                EXCLUDED.to_owned(),
+                "sync-1@2026-10-24T18:00:00Z".to_owned(),
+            );
+            if patterned {
+                request.exclude = vec![format!("gcal:{EXCLUDED}/*")];
+            }
+            let mut config = parse_config(&request.config)?;
+            config.net = ContentNet::build(&config.net_lists(), &|_| Ok(None))?;
+            let mut messages = Vec::new();
+            let mut sink = |message| {
+                messages.push(message);
+                Ok(())
+            };
+            emit_fetch_hello(&request, &config, &mut sink)?;
+            fetch_with_api(&request, &config, &fake, &mut sink)?;
+            let naming = messages
+                .iter()
+                .filter(|message| format!("{message:?}").contains(EXCLUDED))
+                .count();
+            let asked = fake
+                .asked
+                .borrow()
+                .iter()
+                .filter(|calendar| *calendar == EXCLUDED)
+                .count();
+            if patterned {
+                assert_eq!(naming, 0, "{messages:?}");
+                assert_eq!(asked, 0, "{:?}", fake.asked.borrow());
+            } else {
+                assert!(naming > 0, "{messages:?}");
+                assert!(asked > 0, "{:?}", fake.asked.borrow());
+            }
+            assert!(
+                fake.asked
+                    .borrow()
+                    .iter()
+                    .any(|calendar| calendar == "team@example.com"),
+                "patterned {patterned}: {:?}",
+                fake.asked.borrow()
+            );
         }
         Ok(())
     }

@@ -59,7 +59,8 @@ pub struct FetchOutcome {
 ///
 /// The fetch index ([`crate::fetch_index`]) is read from the share before the sources run and
 /// written back once the cursors moved. Its standard error names how the index was found, how
-/// long each source ran and how far behind its furthest-behind stream is ([`crate::lag`]),
+/// long each source ran, each warning and error the window does not carry whole
+/// ([`log_only`]), how far behind each source's furthest-behind stream is ([`crate::lag`]),
 /// whether the index was kept, and ends with how long each phase took.
 ///
 /// # Errors
@@ -75,8 +76,8 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let data = context.data()?;
     validate_selection(&context.config.sources, &options.only)?;
     let mut source_run = source::FetchRun::default();
-    seed::requested(context, data, options, &mut source_run)?;
     let exclusion = Exclusion::configured(&context.config)?;
+    seed::requested(context, data, options, &mut source_run, &exclusion)?;
     let eligibility = Eligibility::configured(&context.config)?;
 
     let cursors = cursor::load(&data.cursors())?;
@@ -648,9 +649,11 @@ fn replay_sources(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(|stream| {
+                    // A replay reads no source, so no stream of its window failed.
                     let manifest = stream_manifest(
                         stream,
                         &read,
+                        None,
                         &BTreeMap::new(),
                         &discovered,
                         own.iter().copied(),
@@ -773,11 +776,17 @@ struct Collected {
 /// they name. An external source gets none, because one written for protocol 1 may refuse a
 /// request field it does not know; the fetch drops what the patterns name all the same.
 pub(crate) fn source_exclude(spec: &SourceConfig, exclusion: &Exclusion) -> Vec<String> {
-    if crate::config::default_scheme(&spec.kind).is_some() {
+    if built_in(spec) {
         exclusion.patterns().to_vec()
     } else {
         Vec::new()
     }
+}
+
+/// Whether `spec` is a source this crate implements, whose warnings say what keeps their words
+/// from the window ([`source::Warning`]), rather than an external program's.
+fn built_in(spec: &SourceConfig) -> bool {
+    crate::config::default_scheme(&spec.kind).is_some()
 }
 
 fn collect_source_result(
@@ -805,15 +814,14 @@ fn collect_source_result(
         error,
         ..
     } = outcome;
-    for warning in &warnings {
-        let stream = warning
-            .stream
-            .as_deref()
-            .map_or_else(String::new, |stream| format!(" stream {stream}"));
-        collected
-            .warnings
-            .push(format!("source {}{stream}: {}", spec.id, warning.message));
-    }
+    let mut said = log_only::Said::warnings(
+        &spec.id,
+        built_in(spec),
+        &warnings,
+        &|stream| results.contains_key(stream),
+        exclusion,
+    );
+    collected.warnings.append(&mut said.window);
     let fetched = fetched
         .into_iter()
         .filter(|record| !exclusion.matches(&record.pointer))
@@ -832,18 +840,7 @@ fn collect_source_result(
         repeated,
         copies,
     } = window_records(&fetched, &held)?;
-    for (stream, count) in repeated {
-        collected.warnings.push(format!(
-            "source {} stream {stream}: {count} message(s) were delivered again unchanged since an earlier window and are not new",
-            spec.id
-        ));
-    }
-    for (stream, count) in copies {
-        collected.warnings.push(format!(
-            "source {} stream {stream}: {count} record(s) repeated a version of a message the source sent more than once in this fetch and are not written again",
-            spec.id
-        ));
-    }
+    warn_of_repeats(&spec.id, repeated, copies, &mut collected.warnings);
 
     let mut streams = BTreeMap::new();
     for (stream, outcome) in &results {
@@ -856,13 +853,31 @@ fn collect_source_result(
                     .unwrap_or_else(|| format!("stream {stream} failed")),
             ));
         }
+        let said_error = said.error(
+            &spec.id,
+            Some(stream),
+            outcome.error.as_deref(),
+            error.as_deref(),
+        );
         streams.insert(
             stream.clone(),
-            stream_manifest(stream, outcome, &cursors, &discovered, records.iter()),
+            stream_manifest(
+                stream,
+                outcome,
+                said_error,
+                &cursors,
+                &discovered,
+                records.iter(),
+            ),
         );
     }
     if let Some(error) = error.as_deref() {
         collected.errored.push((spec.id.clone(), error.to_owned()));
+    }
+    let said_error = said.error(&spec.id, None, error.as_deref(), None);
+    // The window's lines are in the manifest; the job log's go to standard error.
+    for line in &said.log {
+        eprintln!("{line}");
     }
     let status = if failed { Status::Error } else { Status::Ok };
     collected.sources.insert(
@@ -870,7 +885,7 @@ fn collect_source_result(
         SourceManifest {
             kind: spec.kind.clone(),
             status,
-            error,
+            error: said_error,
             streams,
         },
     );
@@ -883,9 +898,32 @@ fn collect_source_result(
     Ok(())
 }
 
+/// Warns, by stream of the source `source`, of the messages it delivered again unchanged since
+/// an earlier window (`repeated`) and of the records it sent more than once in this fetch
+/// (`copies`), neither of which the window holds again.
+fn warn_of_repeats(
+    source: &str,
+    repeated: BTreeMap<String, usize>,
+    copies: BTreeMap<String, usize>,
+    warnings: &mut Vec<String>,
+) {
+    for (stream, count) in repeated {
+        warnings.push(format!(
+            "source {source} stream {stream}: {count} message(s) were delivered again unchanged since an earlier window and are not new"
+        ));
+    }
+    for (stream, count) in copies {
+        warnings.push(format!(
+            "source {source} stream {stream}: {count} record(s) repeated a version of a message the source sent more than once in this fetch and are not written again"
+        ));
+    }
+}
+
+/// The manifest entry of `stream`, whose error the window says as `error`.
 fn stream_manifest<'r>(
     stream: &str,
     outcome: &StreamResult,
+    error: Option<String>,
     cursors: &BTreeMap<String, String>,
     discovered: &[source::DiscoveredStream],
     records: impl Iterator<Item = &'r Record> + Clone,
@@ -902,7 +940,7 @@ fn stream_manifest<'r>(
             StreamStatus::Ok => Status::Ok,
             StreamStatus::Error => Status::Error,
         },
-        error: outcome.error.clone(),
+        error,
         cursor_used: cursors.get(stream).cloned(),
         cursor_next: outcome.cursor.clone(),
         records,
@@ -925,6 +963,7 @@ fn write_window(window: &Window, records: &[SourcedRecord], manifest: &Manifest)
     write_replace(&window.dir.join("rendered.md"), rendered.as_bytes())
 }
 
+mod log_only;
 mod seed;
 mod sources;
 #[cfg(test)]

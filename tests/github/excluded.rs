@@ -1,6 +1,8 @@
-//! What a fetch leaves of a repository the deployment excludes by GitHub's id of it.
+//! What a fetch leaves of a repository the deployment excludes, by GitHub's id of it or by a
+//! pattern that names its every pointer.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use serde_json::Value;
 
 use super::fixtures::{busy_issue, scratch, Busy};
 use super::lag::{fetch_with, manifest_text};
@@ -63,6 +65,128 @@ fn the_manifest_never_names_a_repository_excluded_by_id() -> Result<()> {
                     && line.contains("busy.example-org.github.com")),
             !declared,
             "declared {declared}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A repository whose every pointer a pattern of the deployment excludes,
+/// `github:example-org/busy*`, is neither read nor named: no stream of the window, no warning of
+/// a stream a spent budget held, nothing in the fetch's answer, and no request to it. Control:
+/// with no pattern, the window's warning of the budget that held it names it.
+#[test]
+fn a_repository_a_pattern_excludes_wholly_is_neither_read_nor_named() -> Result<()> {
+    for patterned in [false, true] {
+        let (api, busy) = Busy {
+            issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+            ..Busy::default()
+        }
+        .serve()?;
+        let root = scratch(&format!("pattern-excluded-{patterned}"))?;
+        let environment: &[(&str, &str)] = if patterned {
+            &[("CTX_EXCLUDE", "github:example-org/busy*")]
+        } else {
+            &[]
+        };
+        let output = fetch_with(
+            api,
+            &root,
+            "2026-10-27T00:00:00Z",
+            Some(1),
+            &[],
+            environment,
+        )?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        let manifest = manifest_text(&root, &output)?;
+        let requests = busy
+            .lock()
+            .map_err(|_| anyhow!("the GitHub was poisoned"))?
+            .requests
+            .clone();
+        if patterned {
+            let naming = [
+                ("manifest.json", manifest.as_str()),
+                ("stdout", stdout.as_ref()),
+            ]
+            .into_iter()
+            .filter(|(_, text)| text.contains("example-org/busy"))
+            .map(|(output, _)| output)
+            .collect::<Vec<_>>();
+            assert_eq!(naming, Vec::<&str>::new(), "{manifest}\n{stdout}");
+            assert!(
+                !requests
+                    .iter()
+                    .any(|target| target.starts_with("/repos/example-org/busy")),
+                "{requests:?}"
+            );
+        } else {
+            let value: Value = serde_json::from_str(&manifest)?;
+            let warned = value
+                .get("warnings")
+                .and_then(Value::as_array)
+                .is_some_and(|warnings| {
+                    warnings
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|warning| warning.contains("github:example-org/busy"))
+                });
+            assert!(warned, "{manifest}");
+        }
+    }
+    Ok(())
+}
+
+/// A repository a pattern comes to exclude wholly keeps no cursor in the window, though
+/// `cursors.json` holds the stream's cursor from before: a run whose listing GitHub refuses
+/// does not declare it, though an earlier listing recorded its id, and a run whose listing
+/// answers reads none of it; neither manifest names it, as a stream or in a cursor it used or
+/// proposed. Control: the first run, with no pattern, names it and proposes its cursor.
+#[test]
+fn a_repository_a_pattern_comes_to_exclude_keeps_no_cursor_in_the_window() -> Result<()> {
+    let (api, busy) = Busy {
+        issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+        ..Busy::default()
+    }
+    .serve()?;
+    let root = scratch("pattern-comes-to-exclude")?;
+    let pattern = [("CTX_EXCLUDE", "github:example-org/busy*")];
+    let first = fetch_with(api, &root, "2026-10-27T00:00:00Z", None, &[], &[])?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_manifest: Value = serde_json::from_str(&manifest_text(&root, &first)?)?;
+    assert!(
+        first_manifest
+            .pointer("/sources/github/streams/github:example-org~1busy/cursor_next")
+            .and_then(Value::as_str)
+            .is_some(),
+        "{first_manifest}"
+    );
+    let cursors = std::fs::read_to_string(root.join("data/cursors.json"))?;
+    assert!(cursors.contains("example-org/busy"), "{cursors}");
+
+    for (run, refused) in [
+        ("2026-10-27T01:00:00Z", true),
+        ("2026-10-27T02:00:00Z", false),
+    ] {
+        busy.lock()
+            .map_err(|_| anyhow!("the GitHub was poisoned"))?
+            .refuse_listing = refused;
+        let output = fetch_with(api, &root, run, None, &[], &pattern)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{run}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest = manifest_text(&root, &output)?;
+        assert!(
+            !manifest.contains("example-org/busy") && !stdout.contains("example-org/busy"),
+            "refused {refused}: {manifest}\n{stdout}"
         );
     }
     Ok(())

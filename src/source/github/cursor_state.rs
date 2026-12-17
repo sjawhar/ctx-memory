@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_replace;
 
-use super::super::{token_cursor, window_start, TokenCursor};
+use super::super::{token_cursor, window_start, TokenCursor, Warning};
 
 /// What one run leaves the next: where to start, and which streams the pre-pass may skip.
 pub(super) const STATE_FILE: &str = "state.json";
@@ -45,25 +45,31 @@ impl State {
     /// Reads what the last run left, and deletes an earlier build's `ETag` file.
     ///
     /// Content this build cannot read is dropped rather than failing the run: losing it costs
-    /// a REST read of every repository and no record. The reasons come back as warnings.
-    pub(super) fn load(dir: &Path) -> Result<(Self, Vec<String>)> {
+    /// a REST read of every repository and no record. The reasons come back as warnings; a
+    /// decoder's words, which can quote the file's repositories, only the job log carries.
+    pub(super) fn load(dir: &Path) -> Result<(Self, Vec<Warning>)> {
         let mut warnings = Vec::new();
         let old = dir.join(OLD_ETAGS_FILE);
         match fs::remove_file(&old) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => warnings.push(format!(
+            Err(error) => warnings.push(Warning::new(format!(
                 "{} is no longer used and could not be deleted: {error}",
                 old.display()
-            )),
+            ))),
         }
         let path = dir.join(STATE_FILE);
         let state = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                warnings.push(format!(
-                    "{} is not what this build reads ({error}); every repository is read through its REST listings this run",
-                    path.display()
-                ));
+                let unread = |why: &str| {
+                    format!(
+                        "{} is not what this build reads{why}; every repository is read through its REST listings this run",
+                        path.display()
+                    )
+                };
+                warnings.push(
+                    Warning::new(unread("")).with_detail(unread(&format!(" ({error})"))),
+                );
                 Self::default()
             }),
             Err(error) if error.kind() == ErrorKind::NotFound => Self::default(),

@@ -11,7 +11,7 @@ use crate::api::github::Repo;
 use super::collect::{Governor, Reader};
 use super::cursor_state::{Position, State};
 use super::records::stream_id;
-use super::{FetchRequest, GithubApi, Message};
+use super::{FetchRequest, GithubApi, Message, Warning};
 
 /// How many repositories one pre-pass query asks about.
 const ACTIVITY_BATCH: usize = 50;
@@ -102,22 +102,31 @@ pub(super) fn unchanged_repositories<C: GithubApi + ?Sized>(
                 Ok(activity) => {
                     for ((repo, position), activity) in batch.iter().zip(activity) {
                         let quiet = activity.newest.is_none_or(|time| time < position.stored);
-                        let same_head = asked == Asked::ItemsOnly || position
-                            .head
-                            .as_ref()
-                            .is_none_or(|head| activity.head.as_ref() == Some(head));
+                        let same_head = asked == Asked::ItemsOnly
+                            || position
+                                .head
+                                .as_ref()
+                                .is_none_or(|head| activity.head.as_ref() == Some(head));
                         if quiet && same_head {
                             unchanged.insert(stream_id(repo), position.head.clone());
                         }
                     }
                 }
-                Err(error) => sink(Message::Warning {
-                    stream: None,
-                    message: format!(
-                        "installation {installation}: GitHub's GraphQL API did not say when {} repositories last changed, so each is read through its REST listings: {error:#}",
-                        batch.len()
-                    ),
-                })?,
+                // GitHub's errors name the repositories it could not resolve, so only the job
+                // log carries them.
+                Err(error) => {
+                    let fallback = |why: &str| {
+                        format!(
+                            "installation {installation}: GitHub's GraphQL API did not say when {} repositories last changed, so each is read through its REST listings{why}",
+                            batch.len()
+                        )
+                    };
+                    sink(
+                        Warning::new(fallback(""))
+                            .with_detail(fallback(&format!(": {error:#}")))
+                            .into_message(None),
+                    )?;
+                }
             }
         }
     }
