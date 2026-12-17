@@ -10,11 +10,12 @@
 -- ctx_syncer    the mirror job: reads everything; writes the graph for records of origin
 --               reviewed and entities alone, moves the target of any record's link when a
 --               reviewed change moves its resolution, and writes the reviewed configuration
---               and the mirror's position. It stores no vector and writes no record's vector
+--               and the mirror's position. It stores no vector and sets no record's vector
 --               hash: a rule over the records that carry a text's hash would check a claim it
 --               makes itself, since it could set that hash on a record of its own, store the
 --               vector and take the hash off again in one transaction. It writes its records
---               without one, and the server's fill loop embeds them.
+--               without one, clears the old text's hash when it changes an embedded record's
+--               text, and the server's fill loop embeds them.
 -- ctx_reader    reads everything and writes nothing.
 -- ctx_replayer  what a load and a replay write beside ctx_writer: the reviewed configuration,
 --               but no fence, and the mirror's position.
@@ -65,7 +66,8 @@ GRANT DELETE,
       INSERT (path, raw, sha256, origin, revision_id, derive_version, frontmatter, front_error,
               tier, s_title, s_quote, s_statement, s_aliases, s_attributes, s_body),
       UPDATE (path, raw, sha256, origin, revision_id, derive_version, frontmatter, front_error,
-              tier, s_title, s_quote, s_statement, s_aliases, s_attributes, s_body)
+              tier, s_title, s_quote, s_statement, s_aliases, s_attributes, s_body,
+              embed_sha256, embed_model)
   ON record TO ctx_syncer;
 GRANT INSERT, DELETE, UPDATE (target_id) ON link TO ctx_syncer;
 GRANT USAGE ON SEQUENCE revision_id_seq TO ctx_writer, ctx_syncer;
@@ -124,7 +126,7 @@ CREATE POLICY ctx_writer_all ON embedding FOR ALL TO ctx_writer USING (true) WIT
 CREATE POLICY ctx_fetcher_all ON embedding FOR ALL TO ctx_fetcher USING (true) WITH CHECK (true);
 CREATE POLICY ctx_syncer_origins ON record FOR ALL TO ctx_syncer
   USING (origin IN ('reviewed', 'entities'))
-  WITH CHECK (origin IN ('reviewed', 'entities'));
+  WITH CHECK (origin IN ('reviewed', 'entities') AND embed_sha256 IS NULL AND embed_model IS NULL);
 CREATE POLICY ctx_syncer_origins ON revision FOR INSERT TO ctx_syncer
   WITH CHECK (kind IN ('config', 'entities'));
 CREATE POLICY ctx_syncer_origins ON link FOR ALL TO ctx_syncer

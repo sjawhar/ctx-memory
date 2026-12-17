@@ -326,14 +326,14 @@ pub(super) fn membership_lock_holder() -> Option<std::thread::ThreadId> {
 
 /// Runs `ctx` with `url` as `CTX_DATABASE_URL` and `environment` beside it. Every `ctx db
 /// migrate` run waits for every other test's membership edits: the command line takes a grant
-/// as `--grant ROLE=USER` or as `--grant=ROLE=USER`, so the lock goes with the command, not
-/// with one spelling of its flags.
+/// as `--grant ROLE=USER` or as `--grant=ROLE=USER`, and its global flags between `db` and
+/// `migrate`, so the lock goes with the command, not with one spelling of it.
 pub(super) fn ctx_with(
     url: &str,
     environment: &[(&str, &str)],
     arguments: &[&str],
 ) -> Result<Output> {
-    let membership = arguments.windows(2).any(|pair| pair == ["db", "migrate"]);
+    let membership = arguments.contains(&"migrate");
     let run = || {
         support::binary()
             .args(arguments)
