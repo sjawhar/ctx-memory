@@ -167,7 +167,7 @@ chmod -R a+rX,go-w "$scratch/data"
 git clone -q --bare "$scratch/source" "$scratch/tree.git"
 base="$(git --git-dir="$scratch/tree.git" rev-parse refs/heads/main)"
 
-# The server, on loopback, as the trial served its copies (runner/thread-trial.sh, start_server).
+# The server, on loopback, serving the case's copy of the tree.
 env -u CTX_SERVER_AUDIENCE CTX_SERVER='' CTX_DATA_DIR="$scratch/data" CTX_MEMORY_REMOTE="$scratch/tree.git" \
     CTX_MEMORY="$scratch/served" CTX_STATE_DIR="$scratch/server-state" \
     ctx serve --index-wait 600 --local-listen "127.0.0.1:$port" --local-caller 'ctx eval <eval@example.org>' \

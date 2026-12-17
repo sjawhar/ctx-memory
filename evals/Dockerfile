@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # The Dockerfile frontend above is docker/dockerfile:1.7 (1.7.1), pinned by the digest of its
-# multi-platform index, as probes/replay/Dockerfile pins it.
+# multi-platform index.
 #
 # The eval's image: the image under test (BASE, an ingest image that meets docs/deployment.md's
 # "The ingest cycle", such as ghcr.io/sjawhar/ctx-memory/agent or a deployment's own), with what
