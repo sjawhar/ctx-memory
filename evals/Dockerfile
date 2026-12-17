@@ -4,23 +4,24 @@
 #
 # The eval's image: the image under test (BASE, an ingest image that meets docs/deployment.md's
 # "The ingest cycle", such as ghcr.io/sjawhar/ctx-memory/agent or a deployment's own), with what
-# one eval run needs beside its runner: git, which evals/run-case.sh copies the case's tree with
-# and ctx runs itself; a model provider file for an image that names none of its own; and
-# run-case.sh. Its runner, ctx, omp, skills and policy are the image's, untouched. scripts/eval
-# builds it; by hand, from the repository root:
+# one eval run needs beside its runner: a model provider file for an image that names none of its
+# own, and run-case.sh. Its runner, ctx, git, omp, skills and policy are the image's, untouched.
+# scripts/eval builds it; by hand, from the repository root:
 #   docker build --build-arg BASE=<image> -t ctx-eval evals
 ARG BASE
 FROM ${BASE}
 USER root
+# git is the image's own: ctx needs it to serve its tree, so an ingest image carries it
+# (images/agent/Dockerfile installs it), and the eval installs nothing the base image's digest
+# does not fix. A base without git is no ingest image, and its build fails here.
 # The provider file names one provider at the placeholder address run-cycle.sh replaces with
 # CTX_MODEL_BASE_URL, and the key file it writes (runner/models.example.yml); run-case.sh names it
 # only when the image names no provider file of its own.
 RUN set -eu; \
-    if ! command -v git >/dev/null 2>&1; then \
-        apt-get update; \
-        apt-get install -y --no-install-recommends git; \
-        rm -rf /var/lib/apt/lists/*; \
-    fi; \
+    command -v git >/dev/null 2>&1 || { \
+        echo 'the image under test has no git, which ctx needs to serve its tree; the eval installs none' >&2; \
+        exit 1; \
+    }; \
     install -d -m 0755 /etc/ctx-memory; \
     printf '%s\n' 'providers:' '  anthropic:' '    baseUrl: "@CTX_MODEL_BASE_URL@"' \
         '    apiKey: "!cat /run/ctx-agent/model-key"' > /etc/ctx-memory/eval-models.yml; \
