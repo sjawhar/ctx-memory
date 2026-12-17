@@ -224,6 +224,17 @@ A run takes at most nine worker rounds within a 50-minute budget. Workers get at
 state its records must reach, run k times and scored by that end state
 ([evals/README.md](../evals/README.md)). The cases of the former replay probe are among them.
 
+`runner/thread-report.sh <sessions-dir> [<execution>]` reports what a thread run cost, from the
+session results the runner leaves in `agent-sessions/` (`<session>.result.json`): with an
+execution, only its sessions, in every task attempt of it; without one, every result in the
+directory. It prints one tab-separated row per thread a session worked, `thread_key`, `session`,
+`outcome` (`written`, `none`, `not-done`, `cross` or `review`), `cost_usd`, `wall_seconds` and
+`turns`, then a `total` row. A session's cost, wall time and turns are divided evenly among the
+threads it worked; its wall time runs from its start to the end time the runner recorded when that
+session's child process exited. A session whose cost is missing fails the report and names each of
+its threads (`thread-report: no cost for thread <key>`), a real cost of 0 is reported as 0, and a
+directory or execution with no result is refused rather than reported as costing nothing.
+
 ### A blocked thread
 
 The deployment's blocked-thread alert recipients receive the key and window. The runner's line `run-cycle: thread blocked: <key> in window <window>, failed <count> times since <time>; the marker waits before that window; sessions <session>, <session>` names the sessions that failed the thread, as that key's `failed.sessions` in `agent-sessions/thread-state.json` does (`unknown` when the state lists none). Each sealed transcript is `agent-sessions/<session>/events.jsonl`; its job-log lines can be read with `gcloud logging read` filtered by the `session` field, `jsonPayload.session="<session>"`, and every session of one execution, in all of its attempts, with `jsonPayload.session=~"^<execution>([.]a[1-9][0-9]?)?(-retry|[.]r[1-9][0-9]*(w[1-9][0-9]*|v[1-9][0-9]*|x([2-9]|[1-9][0-9]+)?r?|gr?)|[.]c[1-9][0-9]*[rab]?)?$"` ([The job's environment](#the-jobs-environment), `CTX_EXECUTION`). Then read `ctx resolve --thread <key>`.
