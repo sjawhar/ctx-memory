@@ -385,7 +385,9 @@ fn judge_regression_an_answer_it_cannot_read_has_unknown_cost() -> Result<()> {
 
 /// A stop ends judge.sh's calls in flight, and what would read their answers, before it removes
 /// its work directory: once it exits nothing it started still runs, and the call it cut off reaches
-/// the ledger with no cost. The model holds its answer 5 s, so the call is in flight at the stop.
+/// the ledger with no cost. The model holds its answer 5 s, so the call is in flight at the stop. A
+/// `ps` on PATH that takes 30 s, as a scan of every process can on a crowded host, shows the stop
+/// reads no process table: it ends the call within the model's hold all the same.
 #[test]
 fn judge_regression_a_stop_ends_the_calls_in_flight_first() -> Result<()> {
     use std::io::Read as _;
@@ -403,6 +405,16 @@ fn judge_regression_a_stop_ends_the_calls_in_flight_first() -> Result<()> {
                 .header("x-litellm-response-cost", "0.001"),
         )
     })?;
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin)?;
+    support::write_executable(
+        &bin.join("ps"),
+        &format!(
+            "#!/bin/sh\nsleep 30\nexec '{}' \"$@\"\n",
+            real_command("ps")?.display()
+        ),
+    )?;
+    let path = std::env::var("PATH").unwrap_or_default();
     let ledger = root.join("ledger.jsonl");
     let mut child = judge_process(
         &root,
@@ -412,6 +424,7 @@ fn judge_regression_a_stop_ends_the_calls_in_flight_first() -> Result<()> {
     .arg("--ledger")
     .arg(&ledger)
     .env("TMPDIR", &scratch)
+    .env("PATH", format!("{}:{path}", bin.display()))
     .spawn()?;
     let arrived = received.recv_timeout(Duration::from_secs(60));
     let killed = Command::new("kill")

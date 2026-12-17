@@ -110,18 +110,41 @@ mkdir -p -- "$cache" || die "cannot make the judge's cache $cache"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# The processes below this one: the batch's jobs, each call in flight and the jq reading it. The
-# listing's own processes are among them, ended by the time it is read; kill skips them.
+# The processes below this one: the batch's jobs, each call in flight and the jq reading it. They
+# are read from this process down, each one's children from the kernel's list of them
+# (/proc/<pid>/task/<tid>/children), so a stop takes as long as the batch is wide, however many
+# processes the host runs: a scan of every process (ps -e) took longer than a call's answer on a
+# crowded host, and the call then ended before the stop could. A kernel that keeps no such list is
+# read by that one scan. A process that ends meanwhile lists no children. The listing's own
+# subshell is among them, ended by the time the list is read; kill skips it.
 descendants() {
-    local table
-    table="$(ps -e -o pid= -o ppid=)" || return 0
-    awk -v root="$$" '{parent[$1] = $2} END {
-        do {
-            grown = 0
-            for (p in parent) if (!(p in seen) && (parent[p] == root || parent[p] in seen)) {seen[p] = 1; grown = 1}
-        } while (grown)
-        for (p in seen) print p
-    }' <<<"$table"
+    local -a queue=("$$") more
+    local pid task table
+    if [ ! -e "/proc/$$/task/$$/children" ]; then
+        table="$(ps -e -o pid= -o ppid=)" || return 0
+        awk -v root="$$" '{parent[$1] = $2} END {
+            do {
+                grown = 0
+                for (p in parent) if (!(p in seen) && (parent[p] == root || parent[p] in seen)) {seen[p] = 1; grown = 1}
+            } while (grown)
+            for (p in seen) print p
+        }' <<<"$table"
+        return 0
+    fi
+    while [ "${#queue[@]}" -gt 0 ]; do
+        pid="${queue[0]}"
+        queue=("${queue[@]:1}")
+        for task in /proc/"$pid"/task/*/children; do
+            # The list ends with no line break, so read reports an end it reached: its words are
+            # the list all the same. A list gone with its process reads as none.
+            more=()
+            { read -r -a more <"$task"; } 2>/dev/null || :
+            for pid in "${more[@]}"; do
+                printf '%s\n' "$pid"
+                queue+=("$pid")
+            done
+        done
+    done
 }
 
 # A stop: the batch's processes are frozen, so none starts a call or is left without its parent,
