@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::judge::{agreeing_set, asserting, ModelStandIn, CLAIM};
 use super::rig::{judge_rig, kill_all, Rig, CASE, RECORD};
-use super::{free_ports, printed_line_holds, real_command, support, text};
+use super::{eval, free_ports, printed_line_holds, real_command, support, text};
 
 /// `path` as the string an environment variable takes.
 fn utf8(path: &Path) -> Result<&str> {
@@ -471,34 +471,86 @@ fn a_judgings_left_over_ends_with_it() -> Result<()> {
     Ok(())
 }
 
-/// Puts on the rig's PATH a `tail` that runs the real one for every call but one given `--pid`:
-/// with `refuse` it then fails as the `tail` of `BusyBox` does, and else, when the pid it names
-/// runs, it exits at once, a sentinel that does not last.
-fn tail_stand_in(rig: &Rig, refuse: bool) -> Result<()> {
-    let on_pid = if refuse {
-        "echo \"tail: unrecognized option '$1'\" >&2; exit 1"
-    } else {
-        "[ ! -e \"/proc/${1#--pid=}\" ] || exit 0"
+/// How a stand-in `tail` answers a call given `--pid`; it runs the real one for every other call.
+#[derive(Clone, Copy)]
+enum TailOnPid {
+    /// Fails as the `tail` of `BusyBox` does, its usage on the lines after the error.
+    Refuse,
+    /// Runs the real one from a shell script, whose interpreter drops the name the eval gives it,
+    /// so the sentinel's command line never names the sentinel.
+    Unnamed,
+}
+
+/// Puts on the rig's PATH a stand-in `tail` that answers a call given `--pid` as `on_pid` says.
+fn tail_stand_in(rig: &Rig, on_pid: TailOnPid) -> Result<()> {
+    let answer = match on_pid {
+        TailOnPid::Refuse => {
+            "printf '%s\\n' \"tail: unrecognized option '$1'\" \
+             'BusyBox v1.36.1 (2024-06-10 07:11:47 UTC) multi-call binary.' '' \
+             'Usage: tail [OPTIONS] [FILE]...' >&2; exit 1"
+        }
+        TailOnPid::Unnamed => ":",
     };
     support::write_executable(
         &rig.bin.join("tail"),
         &format!(
-            "#!/bin/sh\ncase \"${{1:-}}\" in --pid=*) {on_pid} ;; esac\nexec '{tail}' \"$@\"\n",
-            tail = real_command("tail")?.display()
+            "#!/bin/sh\ncase \"${{1:-}}\" in --pid=*) {answer} ;; esac\nexec '{}' \"$@\"\n",
+            real_command("tail")?.display()
         ),
+    )
+}
+
+/// A stand-in `sleep` that ends a session's sentinel right after the session's leader has seen
+/// it running. The sentinel is the real `tail`, a compiled program, so it keeps the name the eval
+/// gives it and the leader's first check finds it. The leader then pauses with `sleep 0.2` before
+/// it checks again (scripts/eval, `start_session`). This `sleep`, called so by a leader, whose
+/// command line is `bash -c <script> bash <sentinel file> <eval pid> <command>…`, KILLs the
+/// sentinel the file names and waits until it has ended before it sleeps, so the second check
+/// finds it gone whatever the load. Every other call is the real `sleep`'s.
+const SENTINEL_ENDER: &str = r#"#!/usr/bin/env python3
+import os, sys, time
+real = '@REAL@'
+def ended(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rsplit(") ", 1)[1].startswith("Z")
+    except OSError:
+        return True
+if sys.argv[1:] == ["0.2"]:
+    try:
+        with open(f"/proc/{os.getppid()}/cmdline", "rb") as cmdline:
+            leader = cmdline.read().split(b"\0")
+    except OSError:
+        leader = []
+    if leader[:2] == [b"bash", b"-c"] and len(leader) > 4 and leader[4].endswith(b"sentinel"):
+        file = leader[4].decode()
+        with open(file) as named:
+            pid = int(named.read().strip())
+        os.kill(pid, 9)
+        while not ended(pid):
+            time.sleep(0.01)
+os.execv(real, [real] + sys.argv[1:])
+"#;
+
+/// Puts [`SENTINEL_ENDER`] on the rig's PATH as `sleep`.
+fn sentinel_ender(rig: &Rig) -> Result<()> {
+    support::write_executable(
+        &rig.bin.join("sleep"),
+        &SENTINEL_ENDER.replace("@REAL@", &real_command("sleep")?.to_string_lossy()),
     )
 }
 
 /// The eval stops at start when `tail --pid` does not work, as with the `tail` of `BusyBox`, which
 /// refuses the option: each local session's sentinel is GNU `tail --pid`, and without one no
-/// session could be read safely. The eval prints one line why and starts nothing. With the real
-/// `tail` the run passes.
+/// session could be read safely. The eval prints one line why, which names the first line of the
+/// error `tail` printed and none of the usage after it, and starts nothing. With the real `tail`
+/// the run passes.
 #[test]
 fn a_tail_without_pid_stops_the_eval_at_start() -> Result<()> {
     for (label, refuse) in [("eval-tail-refuses", true), ("eval-tail-gnu", false)] {
         let rig = Rig::new(label)?;
         if refuse {
-            tail_stand_in(&rig, true)?;
+            tail_stand_in(&rig, TailOnPid::Refuse)?;
         }
         let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
         let printed = text(&output);
@@ -508,8 +560,10 @@ fn a_tail_without_pid_stops_the_eval_at_start() -> Result<()> {
             assert!(
                 printed.starts_with("eval: tail --pid=")
                     && printed.lines().count() == 1
-                    && printed.contains("unrecognized option"),
-                "{label}: {printed}"
+                    && printed.contains("unrecognized option '--pid=")
+                    && !printed.contains("BusyBox v")
+                    && !printed.contains("Usage:"),
+                "{label}: {printed:?}"
             );
             assert_eq!(rig.calls(), "", "{label}: no runner started: {printed}");
         } else {
@@ -525,31 +579,74 @@ fn a_tail_without_pid_stops_the_eval_at_start() -> Result<()> {
     Ok(())
 }
 
-/// Nothing runs in a session whose sentinel is not running: a `tail` that passes the eval's check
-/// at start but ends at once as a sentinel leaves the run with no verdict before its runner
-/// starts. With the real `tail` the run passes.
+/// What a test puts on the rig's PATH so a session's sentinel fails one of the leader's checks.
+#[derive(Clone, Copy)]
+enum FailedCheck {
+    /// The real `tail` as the sentinel, ended right after the leader's first check finds it
+    /// ([`SENTINEL_ENDER`]), so the second one, 0.2 s after, finds it gone.
+    Second,
+    /// A `tail` whose command line never takes the sentinel's name, so the first check never
+    /// finds it.
+    First,
+}
+
+/// Nothing runs in a session whose sentinel is not running, and a session where nothing ran is
+/// no unswept one. A sentinel ended right after the session's leader has seen it is caught by the
+/// leader's second look ("ended at once"), and one whose command line never takes the sentinel's
+/// name by its first ("did not start"); each leaves the run with no verdict before its runner
+/// starts, with no warning, no unswept line and no unswept.tsv, since nothing in the session is
+/// left to end. With neither stand-in the run passes.
 #[test]
 fn a_sentinel_that_ends_at_once_lets_nothing_run() -> Result<()> {
-    for (label, stand_in) in [("eval-sentinel-ends", true), ("eval-sentinel-lasts", false)] {
+    for (label, failed, why) in [
+        (
+            "eval-sentinel-ends",
+            Some(FailedCheck::Second),
+            "ended at once",
+        ),
+        (
+            "eval-sentinel-unnamed",
+            Some(FailedCheck::First),
+            "did not start",
+        ),
+        ("eval-sentinel-lasts", None, ""),
+    ] {
         let rig = Rig::new(label)?;
-        if stand_in {
-            tail_stand_in(&rig, false)?;
+        match failed {
+            Some(FailedCheck::Second) => sentinel_ender(&rig)?,
+            Some(FailedCheck::First) => tail_stand_in(&rig, TailOnPid::Unnamed)?,
+            None => {}
         }
         let output = rig.run("out", "1", &["--max-cost", "5"], &[("STUB_WRITE", "1")])?;
         let survivors = rig.survivors()?;
         kill_all(&survivors);
         let printed = text(&output);
-        if stand_in {
+        if failed.is_some() {
             assert_eq!(output.status.code(), Some(1), "{label}: {printed}");
             let line = printed
                 .lines()
                 .find(|line| line.starts_with(&format!("eval: case {CASE} run 1: error: ")))
                 .with_context(|| format!("{label}: no error line: {printed}"))?;
             assert!(
-                line.contains("could not be set up twice") && line.contains("sentinel"),
+                line.contains("could not be set up twice")
+                    && line.contains(&format!("the sentinel of the session, tail --pid, {why}")),
                 "{label}: {line}"
             );
             assert_eq!(rig.calls(), "", "{label}: no runner started: {printed}");
+            let unswept: Vec<&str> = printed
+                .lines()
+                .filter(|line| {
+                    line.starts_with("eval: WARNING: ") || line.starts_with("eval: unswept: ")
+                })
+                .collect();
+            assert!(
+                unswept.is_empty(),
+                "{label}: a session where nothing ran is reported unswept: {unswept:#?}"
+            );
+            assert!(
+                !rig.root.join("out/unswept.tsv").exists(),
+                "{label}: unswept.tsv was written"
+            );
         } else {
             assert_eq!(output.status.code(), Some(0), "{label}: {printed}");
         }
@@ -560,10 +657,12 @@ fn a_sentinel_that_ends_at_once_lets_nothing_run() -> Result<()> {
 
 /// A sentinel that ends early, killed from inside its session, leaves the eval unable to read the
 /// session safely: it ends nothing there, since a KILL could reach another session's process,
-/// prints a warning naming the run and the session, and its summary's unswept line names the run,
-/// so the eval does not read as a clean one. A bystander in another session runs on throughout. The
-/// lease child the run left outlives the eval, as the warning says, and the test ends it; with the
-/// sentinel left alone there is no warning and the lease child is ended.
+/// prints a warning naming the run and the session, and its summary's unswept line names the run.
+/// The eval exits 1 after its summary, and so does `summarize` of its out directory, so the exit
+/// status alone does not read it as a clean one. A bystander in another session runs on
+/// throughout. The lease child the run left outlives the eval, as the warning says, and the test
+/// ends it; with the sentinel left alone there is no warning, the lease child is ended, and both
+/// exit 0.
 #[test]
 fn a_sentinel_killed_early_is_warned_of_and_ends_nothing_outside() -> Result<()> {
     for (label, kill) in [
@@ -591,7 +690,26 @@ fn a_sentinel_killed_early_is_warned_of_and_ends_nothing_outside() -> Result<()>
         let survivors = rig.survivors()?;
         kill_all(&survivors);
         let printed = text(&output);
-        assert_eq!(output.status.code(), Some(0), "{label}: {printed}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(kill)),
+            "{label}: {printed}"
+        );
+        let summarized = eval(&rig.root, &rig.bin)
+            .arg("summarize")
+            .arg(rig.root.join("out"))
+            .output()?;
+        let summarized_text = text(&summarized);
+        assert_eq!(
+            summarized.status.code(),
+            Some(i32::from(kill)),
+            "{label}: summarize: {summarized_text}"
+        );
+        assert_eq!(
+            summarized_text.contains("eval: unswept: "),
+            kill,
+            "{label}: summarize: {summarized_text}"
+        );
         assert!(
             bystander_ended.is_none(),
             "{label}: the bystander in another session was ended: {bystander_ended:?}"

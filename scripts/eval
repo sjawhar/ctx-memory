@@ -27,7 +27,8 @@
 # <out>/retries.tsv, and the printed lines to <out>/summary.txt. A run that could not be set up or
 # judged is tried once more; a run that still cannot, or a stop at --max-cost, leaves the eval
 # incomplete: it prints why, what the eval spent in all once every run and judging has ended, and
-# no summary line, and exits 1. `summarize` prints the summary of
+# no summary line, and exits 1. An eval with a session it could not sweep, its sentinel gone,
+# prints its summary with an `eval: unswept:` line and exits 1 too. `summarize` prints the summary of
 # several out directories as one eval, as a run split across machines needs; each must hold every
 # run its plan.json asked for, once, with its directory, and the plans one k, one engine, one
 # image, one model and one
@@ -445,11 +446,12 @@ fi
 # Each local run's, judging's and calibration's session holds a sentinel, GNU tail --pid=<the
 # eval> (start_session), so the eval never reads or ends a session whose number another session
 # may hold; a tail with no --pid, such as BusyBox's, makes none. GNU tail returns at once on a
-# process that has ended.
+# process that has ended. The refusal names the first line tail printed: BusyBox's adds its usage.
 sleep 0 &
 ended=$!
 wait "$ended" 2>/dev/null || :
 if ! tail_said="$(timeout 10 tail --pid="$ended" -f /dev/null 2>&1)"; then
+    tail_said="${tail_said%%$'\n'*}"
     die "tail --pid=<pid> -f /dev/null does not work here (${tail_said:-it did not return}), and each local session's sentinel is GNU tail --pid"
 fi
 
@@ -510,8 +512,10 @@ port_taken() {
 # KILLed eval leaves none. A sweep still reading the session then stops (kill_members). The
 # sentinel names file $1, which it writes its process id to, in its command line. "$@" starts only
 # once the sentinel runs and still runs a moment later; else the leader exits 3, a run that could
-# not be set up, and nothing runs in the session. The leader reads the caller's standard input: a
-# command put in the background with none of its own would read /dev/null.
+# not be set up, and nothing runs in the session. Just before "$@" starts, the leader makes the
+# mark $1.started, so a session with no mark is one where nothing ran (kill_members). The leader
+# reads the caller's standard input: a command put in the background with none of its own would
+# read /dev/null.
 start_session() {
     local file="$1"
     shift
@@ -539,6 +543,10 @@ start_session() {
             echo "eval-session: the sentinel of the session, tail --pid, ended at once, so nothing runs in it" >&2
             exit 3
         fi
+        if ! : >"$1.started"; then
+            echo "eval-session: cannot mark the session started, so nothing runs in it" >&2
+            exit 3
+        fi
         shift 2
         exec "$@"' bash "$file" "$$" "$@" <&0 &
     sentinel_of[$!]="$file"
@@ -558,11 +566,14 @@ end_session() {
     local pid
     pid="$(sentinel "$1")"
     [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || :
-    [ -z "${sentinel_of[$1]:-}" ] || rm -f -- "${sentinel_of[$1]}"
+    [ -z "${sentinel_of[$1]:-}" ] || rm -f -- "${sentinel_of[$1]}" "${sentinel_of[$1]}.started"
 }
-# Warns that session $1, $2's, cannot be read, its sentinel gone, and records it in
-# <out>/unswept.tsv, `<whose>\t<session>`, which the summary shows (summarize).
-unswept() {
+# Session $1's sentinel is gone. Where its leader started its command (the mark start_session
+# makes), this warns that the session, $2's, cannot be read, and records it in <out>/unswept.tsv,
+# `<whose>\t<session>`, which the summary shows and which makes the eval exit 1 (summarize). A
+# session with no mark is one where nothing ran, so nothing of it is left to end.
+sentinel_gone() {
+    [ -e "${sentinel_of[$1]}.started" ] || return 0
     warn "eval: WARNING: $2: its session $1 cannot be read, its sentinel gone, so the eval ended nothing it left, which may survive and spend what no cost counts"
     printf '%s\t%s\n' "$2" "$1" >>"$out/unswept.tsv"
 }
@@ -598,18 +609,19 @@ session_pids() {
 # not that one. A reading counts only while the sentinel runs from before it to after it, since
 # with the sentinel gone the number read may be another session's. Once it is gone the session is
 # neither read nor ended further, since a KILL could then end another session's processes, and
-# the eval warns (unswept). After 20 readings that each found a process, it warns which are left.
+# the eval warns where anything ran in it (sentinel_gone). After 20 readings that each found a
+# process, it warns which are left.
 kill_members() {
     local guarded='' members left rounds=0
     [ -z "${sentinel_of[$1]:-}" ] || guarded=1
     while :; do
         if [ -n "$guarded" ] && [ -z "$(sentinel "$1")" ]; then
-            unswept "$1" "$2"
+            sentinel_gone "$1" "$2"
             return 0
         fi
         members="$(session_pids "$1")"
         if [ -n "$guarded" ] && [ -z "$(sentinel "$1")" ]; then
-            unswept "$1" "$2"
+            sentinel_gone "$1" "$2"
             return 0
         fi
         [ -n "$members" ] || return 0
@@ -1095,4 +1107,6 @@ if [ -n "$stop_reason" ] || [ "$errors" -gt 0 ] || [ "$finished" -ne "$want" ]; 
     say "eval: incomplete: ${stop_reason:-$errors runs could not be run or scored}; $spent; $finished of $want runs scored, so no summary"
     exit 1
 fi
+# The summary, and the eval's exit status with it: 0, or 1 when a session could not be swept
+# (summarize), so the status alone never reads such an eval as a clean one.
 summarize "$out" | tee -a "$out/summary.txt"

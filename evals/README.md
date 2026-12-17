@@ -344,13 +344,16 @@ attempt's judging is in `$R` with its turns, and the total is what the cap is he
 `run` needs `ss` to find a free port for each run's server, and stops rather than guess when it
 cannot list one. A run starts only after its own server announces that it bound the port. It
 needs GNU `tail` with `--pid` too, and stops at start when `tail --pid` does not work, as with
-BusyBox's `tail`: each local run's, judging's and calibration's session holds a sentinel,
-`tail --pid=<the eval>`, which keeps the session's number its own while the eval reads it, so a
-KILL meant for what the session left cannot reach a process of another session that came to hold
-that number. Nothing runs in a session whose sentinel is not running. Should a sentinel end early,
-the eval reads and ends nothing more of its session: it prints `eval: WARNING: <whose>: its
-session <n> cannot be read, …`, and the summary's unswept line names that session, since what it
-left may have run on.
+BusyBox's `tail`, naming the first line `tail` printed: each local run's, judging's and
+calibration's session holds a sentinel, `tail --pid=<the eval>`, which keeps the session's number
+its own while the eval reads it, so a KILL meant for what the session left cannot reach a process
+of another session that came to hold that number. Nothing runs in a session whose sentinel is not
+running: such a run has no verdict, and as nothing ran in it, nothing is left to end. Should a
+sentinel end early once the session's command has started, the eval reads and ends nothing more
+of its session: it prints `eval: WARNING: <whose>: its session <n> cannot be read, …`, the
+summary's unswept line names that session, since what it left may have run on, and `run` exits 1
+after printing the summary, as `summarize` of that out directory does, so the exit status alone
+never reads such an eval as a clean one.
 Each case's `labels.json` must be an object whose `source` and `labeller` are non-empty strings,
 and whose `unit`, when it names one, is a non-empty string on one line.
 The out directory must be empty. An exclusive claim prevents two evals from writing to it together.

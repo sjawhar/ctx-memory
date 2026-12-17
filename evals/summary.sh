@@ -154,7 +154,8 @@ summarize() {
         }'
     # The sessions the eval could not read once their sentinel was gone (kill_members in
     # scripts/eval): what they left was not ended, and may have run on and spent what no cost here
-    # counts, so such an eval is no clean one.
+    # counts, so such an eval is no clean one: its summary names them, and summarize returns 1
+    # once it is printed, so `run` and `summarize` exit 1, as an incomplete eval does.
     unswept="$(for dir in "$@"; do [ ! -f "$dir/unswept.tsv" ] || cut -f1 "$dir/unswept.tsv"; done)"
     if [ -n "$unswept" ]; then
         printf 'eval: unswept: %s session(s) could not be read once their sentinel was gone, so what they left may have run on and spent what the cost line does not count: %s\n' \
@@ -172,4 +173,5 @@ summarize() {
         awk -F '\t' -v OFS='\t' 'FILENAME == ARGV[1] {unit[$1] = $2; next} {print $1, $2, $3, unit[$1], (NF >= 12 ? $12 : 0)}' \
             <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<<"$units_json") - |
         EVAL_JUDGE_LINES="$judged" awk -F '\t' -f "$evals/stats.awk"
+    [ -z "$unswept" ] || return 1
 }
