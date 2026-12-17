@@ -14,10 +14,10 @@
 # where <judge>, for a judge other than the pinned evals/judge.json, is
 #   --judge <judge.json> --judge-sha256 <its sha256> --prompt-sha256 <its prompt's sha256>
 #
-# `run` prints `eval: case <id> run <k>: pass|fail <reason>` as each run ends, then the summary:
-# the cost line, with the cost a run and the total --max-cost is held to; the per-run pass rate
-# with its interval; the judge's two lines when it was calibrated; pass^k over units and, last,
-# C-eval's summary line:
+# `run` prints `eval: case <id> run <k>: pass|fail|gap <reason>` as each run ends, then the
+# summary: the cost line, with the cost a run and the total --max-cost is held to; the per-run
+# pass rate with its interval; the runs the fixture refused, where there are any; the judge's two
+# lines when it was calibrated; pass^k over units and, last, C-eval's summary line:
 #   eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass rate <r>
 # A reader finds each line by its prefix (evals/README.md). It writes the cases, each with the
 # unit its labels.json names, and k it was asked for to <out>/plan.json, each run's files under
@@ -141,8 +141,8 @@ judge_cost() {
     fi
 }
 
-# Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`. The judge's
-# verdicts are the run's judge.jsonl, none when the run holds none.
+# Scores run directory $2 of case directory $1: prints `<outcome>\t<reason>`, the outcome `pass`,
+# `fail` or the `gap` of a write the fixture refused (evals/score.jq). The judge's
 score_run() {
     local report
     local -a judged=(--argjson judge '[]')
@@ -153,7 +153,7 @@ score_run() {
     # split the line the eval prints, and could fake another of its lines.
     printf '%s' "$report" | jq -r '
         if .outcome == "pass" then "pass\t\(.met) of \(.total) expectations met"
-        else "fail\t\(.reasons[0])\(if (.reasons|length) > 1 then " (and \((.reasons|length) - 1) more)" else "" end); \(.met) of \(.total) expectations met"
+        else "\(.outcome)\t\(.reasons[0])\(if (.reasons|length) > 1 then " (and \((.reasons|length) - 1) more)" else "" end); \(.met) of \(.total) expectations met"
         end
         | gsub("[\r\n]+"; " ")'
 }

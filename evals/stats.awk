@@ -1,16 +1,23 @@
 # The eval's summary (evals/README.md, "What scripts/eval prints"): from one line for each run,
-# `<case>\t<run>\t<pass|fail>\t<unit>`, it prints the per-run pass rate with its interval, pass^k
-# over units, and last C-eval's summary line:
+# `<case>\t<run>\t<pass|fail|gap>\t<unit>`, it prints the per-run pass rate with its interval,
+# the runs the fixture refused, pass^k over units, and last C-eval's summary line:
 #   eval: per-run pass rate <r> (95% interval <lo>–<hi>), <passes> of <runs> runs
+#   eval: fixture gaps: <g> runs of <c> cases, left out of every rate
 #   eval: <units> units, k=<k>: pass^k <p> (95% interval <lo>–<hi>)
 #   eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass rate <r>
 # pass^k is the share of cases whose every one of their k runs passed; over units, the share of
 # units every run of whose every case passed. A case whose unit is empty is a unit of its own.
+# A `gap` run is one whose write the server refused for a record the case holds no file for
+# (evals/score.jq): the fixture's limit, no reading of the engine. Such a run counts in no rate,
+# and neither does its case, nor a unit whose every case the fixture refused, so every rate is
+# over what the fixture could read; the gaps line says how many runs and cases were left out, and
+# is printed only where there are any.
 # Each interval is the two-sided 95% Clopper–Pearson interval of its share. The per-run interval
 # treats the runs as independent, which runs of one case are not, so it is narrower than the
 # truth. pass^k's counts cases, which are independent unless cases share a unit (cases cut from
 # one thread, say); the units line counts units, which are. Every case must have the same k runs,
-# numbered 1 to k, and one unit, or it prints why and exits 1, and so does an input of no run.
+# numbered 1 to k, and one unit, or it prints why and exits 1, and so does an input of no run or
+# one whose every case the fixture refused.
 #
 #   awk -F '\t' -f evals/stats.awk runs.tsv
 #
@@ -73,7 +80,7 @@ function bad(message) {
     failed = 1
     exit 1
 }
-NF != 4 || ($3 != "pass" && $3 != "fail") || $2 !~ /^[1-9][0-9]*$/ {
+NF != 4 || ($3 != "pass" && $3 != "fail" && $3 != "gap") || $2 !~ /^[1-9][0-9]*$/ {
     bad("cannot read run line " NR ": " $0)
 }
 {
@@ -83,9 +90,12 @@ NF != 4 || ($3 != "pass" && $3 != "fail") || $2 !~ /^[1-9][0-9]*$/ {
     if (unit_of[$1] != $4) bad("case " $1 " is in two units: " unit_of[$1] " and " $4)
     # A case with no unit is one of its own, kept apart from any unit's name.
     u = ($4 == "") ? ("case" SUBSEP $1) : ("unit" SUBSEP $4)
-    if (!(u in unit_all)) { units++; unit_all[u] = 1 }
+    unit_of_case[$1] = u
+    if (!(u in unit_all)) { unit_all[u] = 1 }
     runs[$1]++
     if ($2 + 0 > top[$1] + 0) top[$1] = $2 + 0
+    # A run the fixture refused is read by nothing: its case, and that case's unit, are left out.
+    if ($3 == "gap") { gaps++; gap_case[$1] = 1; next }
     if ($3 == "pass") passes++; else { all[$1] = 0; unit_all[u] = 0 }
     total++
 }
@@ -97,15 +107,25 @@ END {
     for (i = 1; i <= cases; i++) {
         c = order[i]
         if (runs[c] != k || top[c] != k) bad("case " c " has " runs[c] " runs numbered up to " top[c] ", not runs 1 to " k)
+        if (c in gap_case) { gap_cases++; continue }
+        read_cases++
+        unit_read[unit_of_case[c]] = 1
         allpass += all[c]
     }
-    # Each unit's value is 0 or 1, so the order they are summed in does not matter.
-    for (u in unit_all) unitpass += unit_all[u]
+    if (read_cases == 0) bad("the fixture refused a write of every case, so there is no rate")
+    # Each unit's value is 0 or 1, so the order they are summed in does not matter; a unit the
+    # fixture refused every case of is left out with them.
+    for (u in unit_all) {
+        if (!(u in unit_read)) continue
+        read_units++
+        unitpass += unit_all[u]
+    }
     r = passes / total
-    p = allpass / cases
+    p = allpass / read_cases
     printf "eval: per-run pass rate %.3f (95%% interval %.3f\342\200\223%.3f), %d of %d runs\n", r, lower(passes, total), upper(passes, total), passes, total
+    if (gaps > 0) printf "eval: fixture gaps: %d runs of %d cases, left out of every rate\n", gaps, gap_cases
     # The judge's lines, when scripts/eval gives them (EVAL_JUDGE_LINES), go before the units line.
     if (ENVIRON["EVAL_JUDGE_LINES"] != "") print ENVIRON["EVAL_JUDGE_LINES"]
-    printf "eval: %d units, k=%d: pass^k %.3f (95%% interval %.3f\342\200\223%.3f)\n", units, k, unitpass / units, lower(unitpass, units), upper(unitpass, units)
-    printf "eval: %d cases, k=%d: pass^k %.3f (95%% interval %.3f\342\200\223%.3f), per-run pass rate %.3f\n", cases, k, p, lower(allpass, cases), upper(allpass, cases), r
+    printf "eval: %d units, k=%d: pass^k %.3f (95%% interval %.3f\342\200\223%.3f)\n", read_units, k, unitpass / read_units, lower(unitpass, read_units), upper(unitpass, read_units)
+    printf "eval: %d cases, k=%d: pass^k %.3f (95%% interval %.3f\342\200\223%.3f), per-run pass rate %.3f\n", read_cases, k, p, lower(allpass, read_cases), upper(allpass, read_cases), r
 }

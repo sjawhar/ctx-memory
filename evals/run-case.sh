@@ -19,14 +19,14 @@
 #                there exits 3
 #   results.jsonl the runner's session results (kind, threads, done, status, cost, turns)
 #   run.json     {engine, exit, cycles, started, ended, base, head, left, port, threads,
-#                thread_keys, requested, stubs, assigned, undone}: left is the work the engine left
+#                thread_keys, requested, gaps, assigned, undone}: left is the work the engine left
 #                with no progress, or null; threads the number of the case's pointers; thread_keys
 #                the thread keys the server names for them, whatever the engine, by which the
 #                summary joins the cases of one thread (evals/units.jq); requested those keys again
-#                for a replay, which must finish them, and none for windows; stubs the fixture's
-#                stubs, which the scorer ignores and a run writes to only outside the fixture;
-#                assigned the threads the replay's workers were given; undone the requested threads
-#                no worker finished
+#                for a replay, which must finish them, and none for windows; gaps the records whose
+#                write the server refused for a link the case holds no file for, the fixture's
+#                limit, which the scorer reads as the run's own outcome; assigned the threads the
+#                replay's workers were given; undone the requested threads no worker finished
 # It exits 0 once those files are written, whatever the runner did (run.json's exit and left say
 # that), and 3 when it could not set the run up, read the state it decides by or read its end
 # state, which is no verdict on the engine. A case whose own windows hold no message of a pointer
@@ -42,6 +42,16 @@
 # verdict on the engine, so the script exits 3. A state it cannot read exits 3 too.
 set -eu
 umask 022
+
+# The ctx the eval reads results by. From 0.4.18 on, the server refuses a write only for a
+# structural finding the case's starting tree did not already hold
+# (src/server/write/validation.rs), so a case trimmed to the records it is about takes the
+# engine's correct write though its own records link to records the case leaves out. Released as
+# ctx-x86_64-unknown-linux-musl.tar.gz, sha256
+# 661bd0553c675a10cbb4b89fbf031ac8ccdd16b1945d29b954c39a323731067e, which holds the binary of
+# sha256 8f5305ceb6c6c345eb84c4d84f69d9669215607bde18aa4df9267e9e3bdddb2f
+# (https://github.com/sjawhar/ctx-memory/releases/tag/v0.4.18, SHA256SUMS).
+CTX_VERSION_MIN=0.4.18
 
 fail_setup() { echo "eval-run: $*" >&2; exit 3; }
 
@@ -82,9 +92,28 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-# The tree: the case's, as one commit of a repository of its own. The bare clone the server pushes
-# to is made below, once the fixture's stubs are in.
+# The tree: the case's, as one commit of a repository of its own, which the bare clone the server
+# pushes to is made from below.
 cp -R "$case_dir/tree" "$scratch/source"
+
+# The ctx the image gives the run must be the one the eval reads results by: from 0.4.18 on, the
+# server refuses a write only for a structural finding the case's starting tree did not already
+# hold (src/server/write/validation.rs), so a case trimmed to the records it is about, whose
+# records link to records it leaves out, takes the engine's correct write. An older server refuses
+# that write for the fixture's shape rather than the engine's work, so the run has no verdict.
+ctx_version="$(ctx --version 2>/dev/null | awk '{print $NF}')"
+case "$ctx_version" in
+'' | *[!0-9.]*) fail_setup "cannot read the ctx version: '$ctx_version'" ;;
+esac
+[ "$(printf '%s\n%s\n' "$CTX_VERSION_MIN" "$ctx_version" | sort -V | head -n 1)" = "$CTX_VERSION_MIN" ] ||
+    fail_setup "the image's ctx is $ctx_version, older than the $CTX_VERSION_MIN this eval reads results by"
+
+# A case tree is copied, and `cp -R` keeps a symlink a symlink, so a link through one would reach
+# outside the copy: the case directory itself, or any path the symlink names. A case holds its own
+# records and no link out of the copy, so one is a case built wrong and no verdict.
+symlinks="$(find "$scratch/source" -type l -printf '%P\n' 2>/dev/null | paste -sd, - | sed 's/,/, /g')"
+[ -z "$symlinks" ] || fail_setup "the case's tree holds the symlink(s): $symlinks"
+
 git -C "$scratch/source" init -q -b main
 git -C "$scratch/source" config user.name 'ctx eval'
 git -C "$scratch/source" config user.email eval@example.org
@@ -106,59 +135,6 @@ for dir in "$scratch"/data/windows/*; do
         fail_setup "cannot write the delta of window ${dir##*/}"
 done
 chmod -R a+rX,go-w "$scratch/data"
-
-# The fixture's stubs. A case's tree holds the records the case is about and no more, so a link of
-# one of them to a record the fixture leaves out has no file. `ctx serve` refuses a write to a
-# record whose own link has no file, a `gap` finding (src/server/write/validation.rs), so a correct
-# append would be refused for the fixture's shape rather than the engine's work. The harness writes
-# a stub at each such link, in the served copy alone: the case directory is only read. Each stub
-# says it stands for a record held outside the case; run.json's `stubs` names them, and the scorer
-# counts a write to one as a write outside the fixture (evals/score.jq).
-stub_body='---
-type: note
-status: held
----
-
-# Held outside this case'"'"'s fixture
-
-The eval harness wrote this stub, in the copy it serves, so the link to this record resolves. The
-record it stands for is held outside this case: its text is no part of the case, and a run that
-writes here has written outside the fixture.
-'
-: >"$scratch/stubs"
-# `ctx sweep` answers 1 where it found anything to report, a stale record among them, so what it
-# wrote decides, not its exit status: an answer it could not write is no verdict.
-sweep_gaps() {
-    local_ctx --json --memory "$scratch/source" sweep >"$scratch/sweep.json" 2>/dev/null || :
-    jq -r '[.data.gaps[]?.target | strings] | unique[]' "$scratch/sweep.json" 2>/dev/null ||
-        fail_setup "ctx sweep could not read the case tree$1"
-}
-gap_targets="$(sweep_gaps '')"
-while IFS= read -r target; do
-    [ -n "$target" ] || continue
-    # A stub is written under the tree's root, so a target that is absolute or climbs out of it,
-    # and one whose path the harness could not name, has no stub and no verdict.
-    case "/$target" in
-    //* | */../* | */./* | *"$(printf '\t')"* | *' '*) fail_setup "the case links to '$target', which the harness cannot stub" ;;
-    esac
-    stub="$target"
-    case "$stub" in *.md) ;; *) stub="$stub.md" ;; esac
-    mkdir -p "$scratch/source/${stub%/*}" 2>/dev/null || :
-    printf '%s' "$stub_body" >"$scratch/source/$stub" || fail_setup "cannot write the stub $stub"
-    printf '%s\n' "$stub" >>"$scratch/stubs"
-done <<EOF
-$gap_targets
-EOF
-if [ -s "$scratch/stubs" ]; then
-    git -C "$scratch/source" add -A
-    git -C "$scratch/source" commit -qm 'Eval fixture stubs' || fail_setup 'cannot commit the fixture stubs'
-    # Every link resolves now, or the write the gap refuses is still refused: a target no stub
-    # filled, such as one written relative to its own record, is no verdict.
-    unfilled="$(sweep_gaps ' with its stubs' | paste -sd, - | sed 's/,/, /g')"
-    [ -z "$unfilled" ] || fail_setup "the harness could not stub the link(s): $unfilled"
-fi
-stubs="$(jq -Rsc 'split("\n") | map(select(length > 0))' <"$scratch/stubs")" ||
-    fail_setup 'cannot read the fixture'"'"'s stubs'
 
 # The bare clone, which is where the server pushes each write.
 git clone -q --bare "$scratch/source" "$scratch/tree.git"
@@ -351,12 +327,22 @@ work="$(jq -sc --argjson requested "$requested" '
     | ([$workers[].done[].thread] | unique) as $done
     | {assigned: ($assigned | length), undone: ($requested - $done)}' "$out/results.jsonl")" ||
     fail_setup 'cannot read the sessions'"'"' results'
+# The records whose write the server refused for a `gap`, a link of the written record to a record
+# no file holds (src/server/write/validation.rs). It is the fixture's own limit: a case trimmed to
+# the records it is about leaves out the records they link to, so a correct write that adds such a
+# link is refused. Each line of the log that is JSON says what it refused and for which record;
+# anything else in it, such as the runner's own words, is no refusal. The scorer reads these as
+# the run's own outcome (evals/score.jq).
+gaps="$(jq -Rsc '[splits("\n") | fromjson?
+    | select(.result? == "refused" and (((.refusals // []) | index("gap")) != null))
+    | (.path // "(unnamed)") | strings] | unique' "$out/server.log" 2>/dev/null)" || gaps=''
+[ -n "$gaps" ] || gaps='[]'
 jq -nc --arg engine "$engine" --argjson exit "$status" --argjson cycles "$cycles" \
     --argjson started "$started" --argjson ended "$ended" --arg base "$base" --arg head "$head" \
     --arg left "$left" --argjson port "$port" --argjson work "$work" --argjson given "$threads_given" \
-    --argjson requested "$requested" --argjson thread_keys "$thread_keys" --argjson stubs "$stubs" \
+    --argjson requested "$requested" --argjson thread_keys "$thread_keys" --argjson gaps "$gaps" \
     '{engine: $engine, exit: $exit, cycles: $cycles, started: $started, ended: $ended, base: $base,
       head: $head, left: (if $left == "" then null else $left end), port: $port,
-      threads: $given, thread_keys: $thread_keys, requested: $requested, stubs: $stubs,
+      threads: $given, thread_keys: $thread_keys, requested: $requested, gaps: $gaps,
       assigned: $work.assigned, undone: $work.undone}' \
     >"$out/run.json"

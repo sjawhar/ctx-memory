@@ -24,26 +24,27 @@ characters):
 | `expect.txt` | each expected end state, one a line: `<record path>\t<field>\t<value>[\t<claim>]` |
 | `labels.json` | where the case came from and who labelled it (`source`, `labeller`), its `unit` when it shares one with other cases, and anything else its builder records |
 
-### The fixture's stubs
+### The fixture's limit
 
 A case's tree holds the records the case is about and no more, so a link of one of them to a
-record the case leaves out has no file. `ctx serve` refuses a write to a record whose own link has
-no file, a `gap` finding, so without a stub the run's correct write would be refused for the
-fixture's shape rather than the engine's work. Before it serves the tree, the harness runs
-`ctx sweep --json` on it and writes a stub at each link that finding names (the link's path, with
-`.md` where it has no suffix). Each stub holds one fixed body that says it stands for a record
-held outside this case. A link the harness cannot stub, one that climbs out of the tree or that
-its stub does not resolve, leaves the run with no verdict.
+record the case leaves out has no file. `ctx serve` refuses a write whose record carries a
+structural finding the written tree did not already hold, and from ctx 0.4.18 on it reads the
+case's starting tree as that base, so a link the case already had is no refusal and the engine's
+correct write lands. The harness checks the image's ctx against the version it reads results by
+(`CTX_VERSION_MIN` in `evals/run-case.sh`, 0.4.18, released as
+`ctx-x86_64-unknown-linux-musl.tar.gz` of sha256 `661bd055…`); an older one leaves the run with no
+verdict rather than a reading of the engine.
 
-The stubs live only in the copy the harness serves. The case directory is read and never written
-to, and no stub reaches the cases bucket, the export or a tree of the graph. `run.json`'s `stubs`
-names them. The scorer reads the end state without them, and counts a run that changed one, by
-writing to it or deleting it, as a write outside the fixture, which fails that run with its own
-reason.
+A write that adds such a link is still refused, and that is the fixture's limit: the case holds no
+file for the record a correct answer would link, and the harness cannot tell that from an engine
+linking a record production lacks either. `evals/run-case.sh` records each refusal in `run.json`'s
+`gaps`, the scorer gives such a run its own outcome, `gap`, with the reason `fixture gap: <path>`,
+and the summary counts those runs apart: the run, its case, and a unit whose every case was
+refused, are in no rate, and the gaps line says how many were left out.
 
-This is the fixture's limit to read results by: where production holds the linked record's text,
-the engine sees a stub that says the record is held elsewhere. A run's judgement of a record whose
-links the case leaves out is made on less than production gives it.
+The case directory itself is only read: the harness copies the tree and serves the copy. A case
+tree that holds a symlink is refused before the copy is committed, since `cp -R` keeps the link
+and a read through it would leave the copy.
 
 ### What expect.txt says
 
@@ -238,13 +239,15 @@ server's `port`) to the run's directory.
 scripts/eval run --cases <dir> --out <dir> --max-cost <usd> --image <ref> [--k 3] [--engine replay|windows]
 ```
 
-It prints one line as each run ends: `eval: case <id> run <k>: pass|fail <reason>`. A fail's
+It prints one line as each run ends: `eval: case <id> run <k>: pass|fail|gap <reason>`. A fail's
 reason names the first expectation that does not hold, what was wanted and what the end state
-holds. After the last run it prints the summary, which ends with these lines, in this order:
+holds; a `gap` names the record whose write the fixture refused ("The fixture's limit"). After the
+last run it prints the summary, which ends with these lines, in this order:
 
 ```
 eval: cost $<X> over <N> runs ($<X/N> a run), …; judge $<J> in <C> calls, $<J/N> a run (calibration $<K> in <M> calls[ across <S> shards]); $<R> more in <A> retried attempts, …; total $<X+J+K+R>
 eval: per-run pass rate <r> (95% interval <lo>–<hi>), <passes> of <runs> runs
+eval: fixture gaps: <g> runs of <c> cases, left out of every rate
 eval: judge <model>: agreement <a> on <n> labelled assertions and denials
 eval: judge agreement 95% interval <lo>–<hi>, prompt <sha256, 12 hex>, calibration $<cost>[ in the shard of lowest agreement]
 eval: <units> units, k=<k>: pass^k <p> (95% interval <lo>–<hi>)
@@ -252,10 +255,12 @@ eval: <cases> cases, k=<k>: pass^k <p> (95% interval <lo>–<hi>), per-run pass 
 ```
 
 A reader finds each line by its prefix (`eval: cost `, `eval: per-run pass rate `,
-`eval: judge <model>: agreement `, `eval: judge agreement 95% interval `, `eval: <units> units, `
-and, last, C-eval's `eval: <cases> cases, `), not by its place: the two judge lines are there only
-when the eval calibrated the judge, and `run` prints them once more right after the calibration,
-before any run.
+`eval: fixture gaps: `, `eval: judge <model>: agreement `, `eval: judge agreement 95% interval `,
+`eval: <units> units, ` and, last, C-eval's `eval: <cases> cases, `), not by its place: the gaps
+line is there only where the fixture refused a run, the two judge lines only when the eval
+calibrated the judge, and `run` prints those two once more right after the calibration, before
+any run. Every rate is over what the fixture could read, so `<cases>` and `<units>` count the
+cases and units no refusal left out.
 
 All intervals are two-sided 95% Clopper–Pearson. The per-run interval treats the runs as
 independent; runs of one case are not, so that interval is narrower than the truth. Cases are not
@@ -270,8 +275,7 @@ Two cases read one thread when a thread key is in both. Every run, under either 
 its run.json `thread_keys` the key `ctx thread` gave each pointer the case lists, so two cases that
 list different messages of one thread are of one unit, though no pointer of theirs is the same.
 `ctx thread` names a key for every pointer it answers for, so a run whose `ctx thread` fails or
-names no key has no verdict, under either engine, and is tried once more: the image's ctx must
-have `thread`, as every release from v0.4.6 on does. A pointer whose thread the case's own windows
+names no key has no verdict, under either engine, and is tried once more. A pointer whose thread the case's own windows
 hold no message of is keyed as itself, with no stored message: that case is built wrong, since it
 would be joined by that pointer alone and scored though the engine saw nothing, so its run has no
 verdict either, naming the pointer. The summary reads the keys from each planned
