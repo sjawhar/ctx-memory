@@ -513,8 +513,8 @@ suffix="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 # read-only mount, with evals/run-case.sh, so the image is run as it is.
 eval_files=''
 # run_of: each run's process; create_of: each create of a run's containers still going,
-# `<case> <run> <slot>`; judge_of: each judging's, or the calibration's, process. A local run, a
-# create and a judging each run as a session of their own (setsid), so a stop ends it and
+# `<case> <run> <slot> <port>`; judge_of: each judging's, or the calibration's, process. A local
+# run, a create and a judging each run as a session of their own (setsid), so a stop ends it and
 # everything it started.
 # sentinel_of: the file that names the sentinel of each local run's, judging's or calibration's
 # session (start_session). sweep_of: each sweep of a finished session still going (sweep_session),
@@ -724,7 +724,7 @@ remove_pair() {
 # volume is removed once its containers are, and named when it cannot be. An exit, a signal and a
 # stop at --max-cost all come here.
 cleanup_runs() {
-    local pid id n waited left name pending leader server runner volume
+    local pid id n waited left pending leader server runner volume
     local -A removing=()
     local -a volumes=()
     # The shell stops tracking each job this ends, so it prints no notice of one a signal ends:
@@ -935,21 +935,13 @@ start_run() {
 # $2. The run is started in the background (run_pair), as the run's process; a create that failed
 # leaves a run with no verdict, which is tried once more, and what it made is removed.
 finish_create() {
-    local pid="$1" status="$2" id n slot port dir server runner volume role name
+    local pid="$1" status="$2" id n slot port dir
     read -r id n slot port <<<"${create_of[$pid]}"
     unset "create_of[$pid]"
     dir="$out/runs/$id/$n"
     if [ "$status" -ne 0 ]; then
         slot_busy[$slot]=''
-        read -r server runner volume <<<"$(pair_names "$id $n")"
-        for role in runner server; do
-            name="$server"
-            [ "$role" = server ] || name="$runner"
-            timeout -k 1 30 docker rm -f "$(container_ref "$id $n" "$role")" >/dev/null 2>&1 ||
-                warn "eval: container $name may remain; remove it with docker rm -f $name"
-        done
-        timeout -k 1 30 docker volume rm -f "$volume" >/dev/null 2>&1 ||
-            warn "eval: volume $volume may remain; remove it with docker volume rm $volume"
+        remove_pair_now "$id $n" 3>&2
         conclude_run "$id" "$n" 'set up' "docker create exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
         return 0
     fi
@@ -1005,12 +997,16 @@ run_pair() {
         --engine "$engine" --run "eval-$id-$n" --port "$port" 3>&-
 }
 # Removes run $1 (`<case> <run>`)'s two containers, by id, and then its data volume, once: the
-# second call, from run_pair's trap, does nothing. What it cannot remove it names on the eval's
-# own standard error (3).
+# second call, from run_pair's trap, does nothing.
 end_pair() {
-    local server runner volume role name
     [ -z "${pair_ended:-}" ] || return 0
     pair_ended=1
+    remove_pair_now "$1"
+}
+# Removes run $1 (`<case> <run>`)'s two containers, by id, and then its data volume, and names on
+# standard error 3 each it cannot remove.
+remove_pair_now() {
+    local server runner volume role name
     read -r server runner volume <<<"$(pair_names "$1")"
     for role in runner server; do
         name="$server"
