@@ -1,0 +1,291 @@
+//! The sweep of a finished run's or judging's session (scripts/eval, `sweep_session`): what it left
+//! behind ends before the run is concluded and before the eval exits, whatever its processes are
+//! named, while the session's sentinel keeps the session's number, though a signal ends the eval
+//! meanwhile.
+
+use std::fs;
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use serde_json::Value;
+
+use super::judge::{agreeing_set, asserting, ModelStandIn, CLAIM};
+use super::rig::{judge_rig, kill_all, Rig, CASE, RECORD};
+use super::{free_ports, printed_line_holds, real_command, support, text};
+
+/// `path` as the string an environment variable takes.
+fn utf8(path: &Path) -> Result<&str> {
+    path.to_str().context("a UTF-8 scratch path")
+}
+
+/// Whether process `pid` runs: it is listed and is no zombie.
+fn alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+    })
+}
+
+/// Puts on the rig's PATH an `xargs`, which the eval's reading of every process's session calls:
+/// with `STUB_SCAN_LOG` it adds a line to that file, `with` when a sentinel of this rig runs and
+/// `without` when none does; with `STUB_SCAN_STARTED` it makes that file; with `STUB_SCAN_DELAY` it
+/// waits that many seconds; then it runs the real xargs. Its pattern holds a bracket, so that the
+/// grep reading every command line does not find its own.
+fn watch_scans(rig: &Rig) -> Result<()> {
+    support::write_executable(
+        &rig.bin.join("xargs"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ -n \"${{STUB_SCAN_LOG:-}}\" ]; then\n\
+             \x20   if grep -qzE 'ctx-eval-sentine[l] {root}' /proc/[0-9]*/cmdline 2>/dev/null; then echo with; else echo without; fi >>\"$STUB_SCAN_LOG\"\n\
+             fi\n\
+             [ -z \"${{STUB_SCAN_STARTED:-}}\" ] || : >\"$STUB_SCAN_STARTED\"\n\
+             [ -z \"${{STUB_SCAN_DELAY:-}}\" ] || sleep \"$STUB_SCAN_DELAY\"\n\
+             exec '{xargs}' \"$@\"\n",
+            root = rig.root.display(),
+            xargs = real_command("xargs")?.display()
+        ),
+    )
+}
+
+/// Each reading of a finished run's session is made while the session's sentinel holds its number
+/// (scripts/eval, `start_session`): a number the kernel had freed could be another session's by the
+/// time it is read. The lease child the run left is ended, and the sentinel after it.
+#[test]
+fn a_sweep_reads_a_session_only_while_its_sentinel_holds_it() -> Result<()> {
+    let rig = Rig::new("eval-sweep-sentinel")?;
+    watch_scans(&rig)?;
+    let log = rig.root.join("scans.log");
+    let child = rig.root.join("lease-child");
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5"],
+        &[
+            ("STUB_WRITE", "1"),
+            ("STUB_LEASE_CHILD", utf8(&child)?),
+            ("STUB_SCAN_LOG", utf8(&log)?),
+        ],
+    )?;
+    let survivors = rig.survivors()?;
+    kill_all(&survivors);
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let scans = fs::read_to_string(&log).unwrap_or_default();
+    anyhow::ensure!(!scans.is_empty(), "the session was never read: {printed}");
+    assert!(
+        scans.lines().all(|line| line == "with"),
+        "a reading of the session with no sentinel: {scans:?}"
+    );
+    assert!(survivors.is_empty(), "{survivors:#?}");
+    Ok(())
+}
+
+/// A process of the run's session that names itself `z<line break><other pid> (q` is ended with
+/// the run, and the other process, which is in another session, runs on: each /proc/<pid>/stat is
+/// read whole, its process id taken from the file's name, so the name cannot pass for a line of
+/// the other process's.
+#[test]
+fn a_member_named_like_another_process_ends_and_the_other_runs_on() -> Result<()> {
+    let rig = Rig::new("eval-sweep-name")?;
+    let mut other = Command::new("sleep").arg("600").spawn()?;
+    let named = rig.root.join("named-child");
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5"],
+        &[
+            ("STUB_WRITE", "1"),
+            ("STUB_NAMED_CHILD", utf8(&named)?),
+            ("STUB_OTHER_PID", &other.id().to_string()),
+        ],
+    )?;
+    let other_ended = other.try_wait()?;
+    if other_ended.is_none() {
+        other.kill()?;
+    }
+    let _ = other.wait();
+    let survivors = rig.survivors()?;
+    kill_all(&survivors);
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let pid: u32 = fs::read_to_string(&named)?.trim().parse()?;
+    assert!(
+        other_ended.is_none(),
+        "the sweep ended process {}, of another session: {other_ended:?}",
+        other.id()
+    );
+    assert!(
+        !alive(pid),
+        "the child named like another process outlived its run"
+    );
+    assert!(survivors.is_empty(), "{survivors:#?}");
+    Ok(())
+}
+
+/// A sweep still going when a signal ends the eval still ends what its run left behind, and the
+/// eval waits for it before it exits: a HUP to the eval's whole process group, as a hangup sends,
+/// reaches the sweep too, which ignores it; a TERM to the eval alone leaves the sweep running, and
+/// the eval's cleanup waits for it. With no signal the run passes. The sweep's reading of the
+/// session is slowed so the signal lands during it. The eval prints into a file, not a pipe: the
+/// sweep holds the eval's output, so a pipe would close only once the sweep ended, and the test
+/// reads the processes left as soon as the eval itself exits.
+#[test]
+fn a_sweep_in_flight_ends_what_its_run_left_though_a_signal_ends_the_eval() -> Result<()> {
+    for (label, signal, group, code) in [
+        ("eval-sweep-no-signal", None, false, 0),
+        ("eval-sweep-hup-group", Some("-HUP"), true, 1),
+        ("eval-sweep-term-eval", Some("-TERM"), false, 1),
+    ] {
+        let rig = Rig::new(label)?;
+        watch_scans(&rig)?;
+        let started = rig.root.join("scan-started");
+        let child = rig.root.join("lease-child");
+        let printed_to = rig.root.join("eval.out");
+        let mut eval = rig
+            .command("out", "1", "1", free_ports(1)?)
+            .args(["--installed", "--max-cost", "5"])
+            .env("STUB_WRITE", "1")
+            .env("STUB_LEASE_CHILD", &child)
+            .env("STUB_SCAN_STARTED", &started)
+            .env("STUB_SCAN_DELAY", "5")
+            .process_group(0)
+            .stdout(fs::File::create(&printed_to)?)
+            .stderr(Stdio::from(fs::File::create(rig.root.join("eval.err"))?))
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(600);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let reached = started.exists();
+        if let Some(signal) = signal {
+            let target = if group {
+                format!("-{}", eval.id())
+            } else {
+                eval.id().to_string()
+            };
+            Command::new("kill")
+                .args([signal, "--", &target])
+                .status()?;
+        }
+        let status = eval.wait()?;
+        let survivors = rig.survivors()?;
+        kill_all(&survivors);
+        let printed = format!(
+            "{}{}",
+            fs::read_to_string(&printed_to)?,
+            fs::read_to_string(rig.root.join("eval.err"))?
+        );
+        anyhow::ensure!(reached, "{label}: no sweep started: {printed}");
+        assert_eq!(status.code(), Some(code), "{label}: {printed}");
+        assert!(
+            survivors.is_empty(),
+            "{label}: what the run left outlived the eval: {survivors:#?}"
+        );
+    }
+    Ok(())
+}
+
+/// The turns a finished run's left-over logs before its sweep ends it count in the run's cost: the
+/// run is concluded once the sweep ends, so runs.tsv, which the summary's cost reads, holds the
+/// cost the job log holds. The left-over logs a turn of $0.001 every 0.25 s, and the sweep is
+/// slowed by 2 s, so a conclusion made before the sweep ended would miss some.
+#[test]
+fn a_left_over_turn_counts_in_its_runs_cost() -> Result<()> {
+    let rig = Rig::new("eval-sweep-spender")?;
+    watch_scans(&rig)?;
+    let spender = rig.root.join("spender");
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5"],
+        &[
+            ("STUB_WRITE", "1"),
+            ("STUB_SPENDER", utf8(&spender)?),
+            ("STUB_SCAN_DELAY", "2"),
+        ],
+    )?;
+    let survivors = rig.survivors()?;
+    kill_all(&survivors);
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let job_log = fs::read_to_string(rig.root.join("out/runs").join(CASE).join("1/run.log"))?;
+    let turns: Vec<f64> = job_log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|turn| turn.get("type").and_then(Value::as_str) == Some("message_end"))
+        .filter_map(|turn| turn.get("cost").and_then(Value::as_f64))
+        .collect();
+    let logged: f64 = turns.iter().sum();
+    let runs = fs::read_to_string(rig.root.join("out/runs.tsv"))?;
+    let line = runs.lines().next().context("a run line")?;
+    let counted: f64 = line.split('\t').nth(3).context("a cost column")?.parse()?;
+    anyhow::ensure!(turns.len() > 2, "the left-over logged no turn: {job_log}");
+    assert!(
+        (counted - logged).abs() < 1e-9,
+        "runs.tsv counts {counted} where the job log holds {logged} in {} turns: {line:?}",
+        turns.len()
+    );
+    assert!(survivors.is_empty(), "{survivors:#?}");
+    Ok(())
+}
+
+/// A judging's left-over ends before its run is concluded: a `curl` that starts a child, in the
+/// judging's session and a process group of its own, on the call about the run's claim leaves it
+/// behind once judge.sh has its verdict, and the judging's sweep ends it. The run passes.
+#[test]
+fn a_judgings_left_over_ends_with_it() -> Result<()> {
+    let claimed = format!("{RECORD}\texists\tyes\t{CLAIM}\n");
+    let rig = judge_rig(
+        "eval-sweep-judging",
+        &[("judge-left-over", &claimed, &asserting(CLAIM), None)],
+    )?;
+    let model = ModelStandIn::start()?;
+    let set = agreeing_set(&rig.root)?;
+    let left = rig.root.join("judge-left-over");
+    support::write_executable(
+        &rig.bin.join("curl"),
+        &format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do case \"$arg\" in @-) ;; @*) request=\"${{arg#@}}\" ;; esac; done\n\
+             if [ ! -e '{left}' ] && grep -qF 'scheduler proofs' \"${{request:-/dev/null}}\" 2>/dev/null; then\n\
+             \x20   python3 -c 'import os, sys, time\n\
+             os.setpgid(0, 0)\n\
+             open(sys.argv[1], \"w\").write(\"%d\\n\" % os.getpid())\n\
+             time.sleep(600)' '{left}' </dev/null >/dev/null 2>&1 &\n\
+             \x20   while [ ! -e '{left}' ]; do sleep 0.1; done\n\
+             fi\n\
+             exec '{curl}' \"$@\"\n",
+            left = left.display(),
+            curl = real_command("curl")?.display()
+        ),
+    )?;
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5", "--judge-calibration", utf8(&set)?],
+        &[("CTX_MODEL_BASE_URL", &model.url)],
+    )?;
+    let survivors = rig.survivors()?;
+    kill_all(&survivors);
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    printed_line_holds(
+        &printed,
+        "eval: case judge-left-over run 1: pass ",
+        &[],
+        &["1", "1"],
+    )?;
+    anyhow::ensure!(
+        left.exists(),
+        "the judge's curl left nothing behind: {printed}"
+    );
+    assert!(
+        survivors.is_empty(),
+        "the judging's left-over outlived it: {survivors:#?}"
+    );
+    Ok(())
+}

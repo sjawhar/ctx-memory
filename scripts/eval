@@ -474,9 +474,11 @@ suffix="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 image_built=''
 # run_of: each run's process; create_of: each container create still going, `<case> <run> <slot>`;
 # judge_of: each judging's, or the calibration's, process. A local run, a create and a judging each
-# run as a session of their own (setsid), so a stop ends it and everything it started. sweep_of:
-# each sweep of a finished session still going (sweep_session).
-declare -A run_of=() slot_of=() tries=() slot_busy=() judge_of=() create_of=() sweep_of=()
+# run as a session of their own (setsid), so a stop ends it and everything it started.
+# sentinel_of: the file that names the sentinel of each local run's, judging's or calibration's
+# session (start_session). sweep_of: each sweep of a finished session still going (sweep_session),
+# `run|judging <leader> <status> <case> <run>`, which is concluded once its sweep ends.
+declare -A run_of=() slot_of=() tries=() slot_busy=() judge_of=() create_of=() sentinel_of=() sweep_of=()
 # Whether process $1 still runs: a run that has ended but that this shell has not waited for is a
 # zombie, which kill -0 still finds.
 running() { [ -e "/proc/$1" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; }
@@ -489,24 +491,74 @@ port_taken() {
     printf '%s\n' "$listeners" | awk '{print $4}' |
         grep -Eq '^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]):[0-9]+$'
 }
-# The processes of local run $1's session. Each local run starts as a session of its own (setsid
-# in start_run), and the runner's children stay in it: `ctx lease run` puts its child in a process
-# group of its own (src/lease/run.rs), which a kill of the run's group would miss, but not in
-# another session. A child that outlives its parent keeps the session, so it is found too. Each
-# process's session is read from its /proc/<pid>/stat, the fourth field after the command name's
-# closing parenthesis, the last on the line, since a name may hold spaces and parentheses: ps -e
-# reads more of each process, and took 8 to 53 s on a crowded host where this took 4.
+# Starts "$@" in the background as the leader of a session of its own, its process id in $!, with
+# a sentinel: a process of that session, in a process group of its own and no child of the leader,
+# that ignores HUP, INT and TERM. The kernel gives a session's number, its leader's process id, to
+# no new process while a process of the session lives, so the sentinel keeps that number the
+# session's until the eval's last reading of it, after which end_session ends it. The sentinel
+# names file $1, which it writes its process id to, in its command line. The leader reads the
+# caller's standard input: a command put in the background with none of its own would read
+# /dev/null.
+start_session() {
+    local file="$1"
+    shift
+    # shellcheck disable=SC2016 # the inner shell expands its own arguments
+    setsid bash -c '(trap "" HUP INT TERM; set -m
+        exec -a "ctx-eval-sentinel $1" sleep 2147483647 </dev/null >/dev/null 2>&1 &
+        printf "%s\n" "$!" >"$1"); shift; exec "$@"' bash "$file" "$@" <&0 &
+    sentinel_of[$!]="$file"
+}
+# The process id of session $1's sentinel, or nothing.
+sentinel() {
+    [ -z "${sentinel_of[$1]:-}" ] || cat -- "${sentinel_of[$1]}" 2>/dev/null || :
+}
+# Ends session $1's sentinel, after the eval's last reading of the session.
+end_session() {
+    local pid
+    pid="$(sentinel "$1")"
+    [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || :
+    [ -z "${sentinel_of[$1]:-}" ] || rm -f -- "${sentinel_of[$1]}"
+}
+# The processes of local run $1's session, but for its sentinel. Each local run starts as a session
+# of its own (start_session in start_run), and the runner's children stay in it: `ctx lease run`
+# puts its child in a process group of its own (src/lease/run.rs), which a kill of the run's group
+# would miss, but not in another session. A child that outlives its parent keeps the session, so
+# it is found too. Each process's session is read from its /proc/<pid>/stat, read whole, its
+# process id taken from the file's name: the session is the fourth field after the command name's
+# closing parenthesis, the last one in the file, since a name may hold spaces, parentheses and line
+# breaks, and a line break could otherwise make a name read as another process's line. The files
+# are read as bytes (LC_ALL=C), since a name may be any bytes, which a reading as text could fail
+# to match. ps -e reads more of each process, and took 8 to 53 s on a crowded host where this took
+# 4 to 9.
 session_pids() {
-    printf '%s\n' /proc/[0-9]*/stat | { xargs cat 2>/dev/null || :; } |
-        awk -v sid="$1" '{rest = $0; sub(/^.*\) /, "", rest); split(rest, f, " "); if (f[4] == sid) print $1}'
+    local sentinel
+    sentinel="$(sentinel "$1")"
+    printf '%s\n' /proc/[0-9]*/stat | { LC_ALL=C xargs grep -H '' 2>/dev/null || :; } |
+        LC_ALL=C awk -v sid="$1" -v sentinel="$sentinel" '
+            {i = index($0, ":"); last[substr($0, 1, i - 1)] = substr($0, i + 1)}
+            END {
+                for (file in last) {
+                    rest = last[file]
+                    if (!sub(/^.*\) /, "", rest)) continue
+                    split(rest, f, " ")
+                    split(file, p, "/")
+                    if (f[4] == sid && p[3] != sentinel) print p[3]
+                }
+            }'
 }
 # Ends what finished session $1 left behind, a lease's child among them, in the background, so the
-# cost watch goes on while every process's session is read. Its id is its leader's process id,
-# which the kernel gives no new process while a process of the session lives; with none left, one
-# would be given it only if process ids came round in the seconds the reading takes.
+# cost watch goes on while every process's session is read; its sentinel goes last, so the number
+# read is the session's throughout. The sweep ignores HUP, INT and TERM: a signal to the eval's
+# process group ends the eval, whose cleanup waits for the sweep, and must not end the sweep. $2 is
+# the run or judging the eval concludes once the sweep ends (sweep_of).
 sweep_session() {
-    { for left in $(session_pids "$1"); do kill -KILL "$left" 2>/dev/null || :; done; } &
-    sweep_of[$!]=1
+    local leader="$1"
+    {
+        trap '' HUP INT TERM
+        for left in $(session_pids "$leader"); do kill -KILL "$left" 2>/dev/null || :; done
+        end_session "$leader"
+    } &
+    sweep_of[$!]="$2"
 }
 # Stops each run, create and judging still going and waits for it. Every run is told to stop at
 # once, so none spends while another is being stopped: each container's removal starts in the
@@ -516,7 +568,7 @@ sweep_session() {
 # end is ended and its container named, as is each container whose removal fails. An exit, a
 # signal and a stop at --max-cost all come here.
 cleanup_runs() {
-    local pid id n waited left name pending
+    local pid id n waited left name pending leader
     local -A removing=()
     for pid in "${!run_of[@]}"; do
         if [ -n "$image" ]; then
@@ -564,9 +616,10 @@ cleanup_runs() {
         kill -KILL "$pid" 2>/dev/null || :
         if [ -z "$image" ]; then
             for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+            end_session "$pid"
         fi
         wait "$pid" 2>/dev/null || :
-        unset "run_of[$pid]"
+        unset "run_of[$pid]" "sentinel_of[$pid]"
     done
     for pid in "${!judge_of[@]}"; do
         waited=0
@@ -575,13 +628,16 @@ cleanup_runs() {
             waited=$((waited + 1))
         done
         for left in $(session_pids "$pid"); do kill -KILL "$left" 2>/dev/null || :; done
+        end_session "$pid"
         wait "$pid" 2>/dev/null || :
-        unset "judge_of[$pid]"
+        unset "judge_of[$pid]" "sentinel_of[$pid]"
     done
-    # The sweeps of sessions that finished, so nothing they left behind outlives the eval.
+    # The sweeps of sessions that finished, so nothing they left behind outlives the eval; what
+    # they were to conclude is not, since the eval stops.
     for pid in "${!sweep_of[@]}"; do
         wait "$pid" 2>/dev/null || :
-        unset "sweep_of[$pid]"
+        read -r _ leader _ <<<"${sweep_of[$pid]}"
+        unset "sweep_of[$pid]" "sentinel_of[$leader]"
     done
 }
 cleanup() {
@@ -634,8 +690,8 @@ start_run() {
             >"$dir/harness.log" 2>&1 &
         create_of[$!]="$id $n $slot"
     else
-        env "${settings[@]}" setsid "$evals/run-case.sh" --case "$cases_dir/$id" --out "$dir" --engine "$engine" \
-            --run "$name" --port "$port" >"$dir/harness.log" 2>&1 &
+        start_session "$dir/.sentinel" env "${settings[@]}" "$evals/run-case.sh" --case "$cases_dir/$id" --out "$dir" \
+            --engine "$engine" --run "$name" --port "$port" >"$dir/harness.log" 2>&1
         run_of[$!]="$id $n"
         slot_of[$!]="$slot"
     fi
@@ -718,17 +774,27 @@ check_cost() {
     fi
 }
 
-# A run's process ended: case and run `${run_of[$1]}`, exit status $2. A run whose case has a
-# claim goes to the judge, in the background, so the cost watch goes on while it judges; any
-# other run is concluded now.
+# A run's process ended: case and run `${run_of[$1]}`, exit status $2. What a finished local run
+# left behind in its session, a lease's child among them, is ended first, in the background
+# (sweep_session), and the run concluded once that ends (run_swept), so its cost is read once
+# nothing of it can spend; a container's run is concluded now.
 finish_run() {
-    local pid="$1" status="$2" id n dir
+    local pid="$1" status="$2" id n
     read -r id n <<<"${run_of[$pid]}"
-    # What a finished local run left behind in its session, a lease's child among them, ends with it.
-    [ -n "$image" ] || sweep_session "$pid"
     slot_busy[${slot_of[$pid]}]=''
     unset "run_of[$pid]" "slot_of[$pid]"
-    dir="$out/runs/$id/$n"
+    if [ -n "$image" ]; then
+        run_swept "$id" "$n" "$status"
+    else
+        sweep_session "$pid" "run $pid $status $id $n"
+    fi
+}
+
+# Case $1's run $2 ended with exit status $3, and nothing it left behind runs. A run whose case
+# has a claim goes to the judge, in the background, so the cost watch goes on while it judges; any
+# other run is concluded now.
+run_swept() {
+    local id="$1" n="$2" status="$3" dir="$out/runs/$1/$2"
     [ -z "$stop_reason" ] || return 0
     if [ "$status" -ne 0 ] || [ ! -f "$dir/run.json" ] || [ ! -f "$dir/end.jsonl" ]; then
         conclude_run "$id" "$n" 'set up' "exit $status: $(tail -n 1 "$dir/harness.log" 2>/dev/null)"
@@ -737,21 +803,28 @@ finish_run() {
             conclude_run "$id" "$n" judged "cannot list the claims to judge: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
             return 0
         fi
-        setsid "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$out/judge-cache" --ledger "$dir/judge-calls.jsonl" \
-            <"$dir/judge-pairs.jsonl" >"$dir/judge.jsonl" 2>>"$dir/judge.log" &
+        start_session "$dir/.judge-sentinel" "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" \
+            --cache "$out/judge-cache" --ledger "$dir/judge-calls.jsonl" \
+            <"$dir/judge-pairs.jsonl" >"$dir/judge.jsonl" 2>>"$dir/judge.log"
         judge_of[$!]="$id $n"
     else
         conclude_run "$id" "$n" '' ''
     fi
 }
 
-# A judging's process ended: case and run `${judge_of[$1]}`, exit status $2.
+# A judging's process ended: case and run `${judge_of[$1]}`, exit status $2. What it left behind
+# in its session is ended first, in the background, and the run concluded once that ends
+# (judging_swept), so the judge's cost is read once none of its calls can still run.
 finish_judging() {
-    local pid="$1" status="$2" id n dir unanswered
+    local pid="$1" status="$2" id n
     read -r id n <<<"${judge_of[$pid]}"
-    sweep_session "$pid"
     unset "judge_of[$pid]"
-    dir="$out/runs/$id/$n"
+    sweep_session "$pid" "judging $pid $status $id $n"
+}
+
+# Case $1's run $2's judging ended with exit status $3, and nothing it left behind runs.
+judging_swept() {
+    local id="$1" n="$2" status="$3" dir="$out/runs/$1/$2" unanswered
     [ -z "$stop_reason" ] || return 0
     if [ "$status" -ne 0 ]; then
         conclude_run "$id" "$n" judged "the judge could not run: $(tail -n 1 "$dir/judge.log" 2>/dev/null)"
@@ -818,8 +891,9 @@ conclude_run() {
 # reads each call's cost as it ends, and a calibration that is incomplete, or that agrees less
 # than judge.json's min_agreement, stops the eval before any run.
 if [ -n "$calibration" ]; then
-    setsid "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" --cache "$out/judge-cache" --ledger "$out/calibration-calls.jsonl" \
-        <"$calibration" >"$out/calibration.jsonl" 2>"$out/calibration.log" &
+    start_session "$out/.calibration-sentinel" "$evals/judge.sh" --judge "$judge" --judge-sha256 "$judge_pin" \
+        --cache "$out/judge-cache" --ledger "$out/calibration-calls.jsonl" \
+        <"$calibration" >"$out/calibration.jsonl" 2>"$out/calibration.log"
     calibrating=$!
     judge_of[$calibrating]=calibration
     while [ -z "$stop_reason" ] && running "$calibrating"; do
@@ -829,7 +903,10 @@ if [ -n "$calibration" ]; then
     if [ -z "$stop_reason" ]; then
         status=0
         wait "$calibrating" || status=$?
-        unset "judge_of[$calibrating]"
+        # What it left behind ends before its calls' cost is read; no run spends yet.
+        for left in $(session_pids "$calibrating"); do kill -KILL "$left" 2>/dev/null || :; done
+        end_session "$calibrating"
+        unset "judge_of[$calibrating]" "sentinel_of[$calibrating]"
         if [ "$status" -ne 0 ]; then
             stop_reason="the judge could not run its calibration: $(tail -n 1 "$out/calibration.log" 2>/dev/null)"
         else
@@ -871,7 +948,7 @@ while :; do
             slot_busy[$slot]=1
         done
     fi
-    if [ "${#run_of[@]}" -eq 0 ] && [ "${#judge_of[@]}" -eq 0 ] && [ "${#create_of[@]}" -eq 0 ]; then
+    if [ "${#run_of[@]}" -eq 0 ] && [ "${#judge_of[@]}" -eq 0 ] && [ "${#create_of[@]}" -eq 0 ] && [ "${#sweep_of[@]}" -eq 0 ]; then
         [ -z "$stop_reason" ] && [ "$next" -lt "${#queue[@]}" ] || break
         # Every slot's port is taken by something else.
         blocked=$((blocked + 1))
@@ -899,6 +976,14 @@ while :; do
             status=0
             wait "$pid" || status=$?
             finish_judging "$pid" "$status"
+        fi
+    done
+    for pid in "${!sweep_of[@]}"; do
+        if [ -z "$stop_reason" ] && ! running "$pid"; then
+            wait "$pid" || :
+            read -r kind leader status id n <<<"${sweep_of[$pid]}"
+            unset "sweep_of[$pid]" "sentinel_of[$leader]"
+            "${kind}_swept" "$id" "$n" "$status"
         fi
     done
     if [ -z "$stop_reason" ]; then

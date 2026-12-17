@@ -27,6 +27,42 @@ time.sleep(600)
     printf '%s %s %s\n' "$$" "$(ps -o pgid= -p "$$" | tr -d ' ')" "$(ps -o sid= -p "$$" | tr -d ' ')" \
         >"$STUB_LEASE_CHILD.runner"
 fi
+# STUB_SPENDER: a child in a process group of its own and in the run's session, as a lease's child
+# still making model calls, that outlives the runner and logs a turn of $0.001 into the job log
+# every 0.25 s until it is ended. It writes its process id to that file before its first turn; a
+# later call starts no other.
+if [ -n "${STUB_SPENDER:-}" ] && [ ! -f "$STUB_SPENDER" ]; then
+    python3 -c '
+import os, sys, time
+os.setpgid(0, 0)
+with open(sys.argv[1] + ".tmp", "w") as ids:
+    ids.write("%d\n" % os.getpid())
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+while True:
+    print("{\"type\":\"message_end\",\"severity\":\"INFO\",\"cost\":0.001}", flush=True)
+    time.sleep(0.25)
+' "$STUB_SPENDER" &
+    waited=0
+    while [ ! -f "$STUB_SPENDER" ] && [ "$waited" -lt 600 ]; do sleep 0.1; waited=$((waited + 1)); done
+fi
+# STUB_NAMED_CHILD: a child of the run's session, in a process group of its own, that names itself
+# `z<line break><STUB_OTHER_PID> (q`, as any process may, so a reading of /proc/<pid>/stat line by
+# line would take it for process STUB_OTHER_PID of the run's session. It writes its process id to
+# that file once named; a later call starts no other.
+if [ -n "${STUB_NAMED_CHILD:-}" ] && [ ! -f "$STUB_NAMED_CHILD" ]; then
+    python3 -c '
+import os, sys, time
+os.setpgid(0, 0)
+with open("/proc/self/comm", "w") as comm:
+    comm.write("z\n%s (q" % sys.argv[2])
+with open(sys.argv[1] + ".tmp", "w") as ids:
+    ids.write("%d\n" % os.getpid())
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+time.sleep(600)
+' "$STUB_NAMED_CHILD" "$STUB_OTHER_PID" </dev/null >/dev/null 2>&1 &
+    waited=0
+    while [ ! -f "$STUB_NAMED_CHILD" ] && [ "$waited" -lt 600 ]; do sleep 0.1; waited=$((waited + 1)); done
+fi
 printf '{"type":"message_end","severity":"INFO","cost":%s}\n' "${STUB_COST:-0.01}"
 # STUB_TOUCH: a file the call makes once its turn's cost is in the job log.
 [ -z "${STUB_TOUCH:-}" ] || : >"$STUB_TOUCH"

@@ -27,6 +27,8 @@ mod runs;
 mod scoring;
 #[path = "eval/summary.rs"]
 mod summary;
+#[path = "eval/sweeps.rs"]
+mod sweeps;
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
