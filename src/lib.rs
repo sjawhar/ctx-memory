@@ -9,6 +9,7 @@ pub mod context;
 pub mod context_source;
 pub mod credentials;
 pub mod cursor;
+pub mod db;
 pub mod delta;
 pub mod eligibility;
 pub mod embed;

@@ -1,0 +1,72 @@
+#!/bin/sh
+# Builds the test Postgres of tests/pg/Dockerfile, starts it on a free loopback port and prints
+# the two variables the Postgres tests read (tests/db_migrate/):
+#
+#   CTX_TEST_DATABASE_URL=postgres://postgres:<password>@127.0.0.1:<port>/postgres
+#   CTX_TEST_DATABASE_CA_FILE=<the PEM file of the authority that signed the server's certificate>
+#
+# The output is an environment file: CI appends it to $GITHUB_ENV, and a bash shell exports it with
+#   while IFS= read -r setting; do export "$setting"; done < <(scripts/test-pg)
+# The container removes itself when it stops: `docker stop <name>`, with the name this prints on
+# standard error.
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+if command -v sha256sum >/dev/null 2>&1; then
+	hash=$(sha256sum < "$root/tests/pg/Dockerfile")
+else
+	hash=$(shasum -a 256 < "$root/tests/pg/Dockerfile")
+fi
+image=ctx-test-pg:$(printf '%.12s' "$hash")
+docker build --quiet --tag "$image" "$root/tests/pg" >&2
+
+password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+name=ctx-test-pg-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+docker run --detach --rm --name "$name" --label ctx-memory-test-pg=1 \
+	--env POSTGRES_PASSWORD="$password" --publish 127.0.0.1::5432 "$image" >/dev/null
+
+directory=''
+cleanup() {
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		docker logs "$name" >&2 || :
+		docker stop "$name" >/dev/null || :
+		if [ -n "$directory" ]; then
+			rm -rf "$directory"
+		fi
+	fi
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+
+binding=$(docker port "$name" 5432/tcp)
+port=${binding#127.0.0.1:}
+case "$binding" in
+	127.0.0.1:*) ;;
+	*) port='' ;;
+esac
+case "$port" in
+	''|*[!0-9]*)
+		echo "test-pg: docker published no loopback port for $name" >&2
+		exit 1
+		;;
+esac
+
+# The image's entrypoint first runs a server that listens on no TCP port while it sets the
+# database up, so an answer over TCP comes from the server the tests use.
+tries=0
+until docker exec "$name" pg_isready --quiet --host 127.0.0.1 --username postgres; do
+	tries=$((tries + 1))
+	if [ "$tries" -ge 60 ]; then
+		echo "test-pg: $name did not answer within 60 seconds; its log follows" >&2
+		exit 1
+	fi
+	sleep 1
+done
+
+directory=$(mktemp -d "${TMPDIR:-/tmp}/ctx-test-pg.XXXXXX")
+docker cp "$name:/etc/ctx-test-tls/ca.pem" "$directory/ca.pem" >/dev/null
+
+echo "test-pg: $name answers on 127.0.0.1:$port; stop it with: docker stop $name" >&2
+printf 'CTX_TEST_DATABASE_URL=postgres://postgres:%s@127.0.0.1:%s/postgres\n' "$password" "$port"
+printf 'CTX_TEST_DATABASE_CA_FILE=%s\n' "$directory/ca.pem"
