@@ -89,7 +89,7 @@ Where the share lets only root write, both containers run as root.
 
 The GitHub App needs `statuses: read` and `checks: read` for a change ever to be marked ready.
 
-Before enabling the rule in the deployed tree, run [`scripts/eligibility-check`](../scripts/eligibility-check) with a configuration that enables it, on a copy of the data directory. The driver copies the tree and state into an empty work directory, links the existing windows there, fills the copy, and writes the report and its input rows under `--out`. Give it the fetch job's source credentials, a read-only mount of the source data directory, and local writable work and output directories:
+Before enabling the rule in the deployed tree, run [`scripts/eligibility-check`](../scripts/eligibility-check) with a configuration that enables it, on a copy of the data directory. The driver copies the tree and state into an empty work directory, links the existing windows there, fills the copy, and writes the report and its input rows under `--out`. Give it the fetch job's source credentials, a read-only mount of the source data directory, and local writable work and output directories, and run it as root or as the fetch's user: its first step copies `cursors.json` and `sources/`, which the fetch writes for its own user alone ([sources.md](sources.md#what-each-directory-holds)), and any other user stops there with `cp: Permission denied`:
 
 ```bash
 scripts/eligibility-check --share /mnt/ctx --from <first-window> \
@@ -791,6 +791,8 @@ A known limit of the resend: the hash a guarded write names tells the server whi
 A remote `cite verify` must name the records it checks: one that names none would check every record and hold the server's tree for minutes, so the server answers it `400`. `ctx serve --cite-audit-hour <0-23>` checks every quote of every record once a day at that UTC hour instead, 200 records at a time, each batch holding the tree for itself alone, and prints `cite audit: broken <path>: <pointer>` for each quote that does not hold and for each claim nothing could check, whose `<pointer>` can then name what stopped the check (such as `frontmatter`), and then `cite audit: <n> quotes, <b> broken`, counting both; an audit that fails prints `cite audit: failed: <why>`.
 
 When a release changes the record index's schema version, the server or local `ctx` rebuilds any saved index of a different version on its first load. The rebuild reads every source window and the records resolved on that machine, not only new windows. Rolling back to a different schema version rebuilds the index again. Source windows and resolved records stay unchanged.
+
+Rolling the fetch back to v0.4.18 or earlier after this release has run has two costs. A GitHub cursor this release wrote can carry `past=<n>` ([sources.md](sources.md#github-source)), which those releases do not parse: their fetch fails every run on such a stream with `unknown field past=<n>` until the fetch rolls forward again or that stream's cursor is reset in `cursors.json`. And their fetch writes `cursors.json` and `lag.json` with an open mode again, so a runner of this release refuses every session (`ctx-agent can read the fetch's own state`) until the fetch rolls forward and closes them; roll the agent image back with it. The `skips` entries this release keeps in a GitHub source's `state.json` are safe either way: earlier releases ignore fields they do not know.
 
 ## One machine
 

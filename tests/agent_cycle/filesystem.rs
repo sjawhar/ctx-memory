@@ -791,6 +791,38 @@ fn the_cycle_refuses_a_session_user_that_can_read_the_fetchs_own_state() -> Resu
     Ok(())
 }
 
+/// A walk of the sources' state that fails, as one handed to a user it cannot be handed to
+/// would, starts no session: the runner cannot tell what that user could read there, so it
+/// refuses rather than take the failure for a share with nothing to read.
+#[test]
+fn the_cycle_refuses_when_it_cannot_check_the_fetchs_own_state() -> Result<()> {
+    let rig = CycleRig::new("fetch-state-walk-fails")?;
+    rig.pretend_root()?;
+    std::fs::create_dir_all(rig.data.join("sources/echo"))?;
+    let sources = rig.data.join("sources");
+    write_executable(
+        &rig.bin.join("setpriv"),
+        &format!(
+            "#!/bin/sh\nwhile [ \"${{1#--}}\" != \"$1\" ]; do shift; done\n\
+             if [ \"$1\" = find ] && [ \"$2\" = '{}' ]; then echo 'find: the walk failed' >&2; exit 1; fi\n\
+             exec \"$@\"\n",
+            sources.display()
+        ),
+    )?;
+    std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(0o555))?;
+    rig.lock_share()?;
+    rig.lock_home()?;
+    rig.lock_xdg()?;
+    let output = rig.run()?;
+    let result = assert_refused(
+        &rig,
+        &output,
+        "could not check what ctx-agent can read of the fetch's state",
+    );
+    rig.remove()?;
+    result
+}
+
 /// What `fetch_state_readable` reports, run as this test's user standing in for the session's:
 /// each file of the fetch's own state it can read, and none it cannot, nor one under a
 /// directory of `sources/` it cannot list or search. A walk that cannot be handed to that user
