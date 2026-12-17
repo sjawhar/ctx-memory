@@ -225,6 +225,14 @@ SESSION_MINUTES=50
 # read tools from 2026-12-16 02:42Z to 2026-12-17 08:03Z, a session's last read to its exit took a
 # median 8.2, 95th percentile 22.1 and at most 30.5 minutes.
 SESSION_STOP_MINUTES=25
+# The seconds a fresh session leaves of the job's timeout (CTX_JOB_TIMEOUT_SECONDS) for the work
+# around it: the job's start before job_started_at is read, and the runner's work after the
+# session (its result line, the ledger, the marker, the checks of passed windows, the seal). From
+# the production job logs of 839 executions from 2026-12-14 09:28Z to 2026-12-17 09:28Z: a
+# session's exit to the execution's end took a 95th percentile of 31.35 seconds (at most 83.72),
+# and the execution's start to this script's first line a 95th percentile of 95.89 (at most
+# 355.18); 180 is their sum with a margin.
+JOB_RESERVE_SECONDS=180
 
 # The maintenance passes this runner knows, separated by spaces; each has its instructions in the
 # ingest skill's maintenance/<pass>.md.
@@ -851,6 +859,9 @@ fi
 PI_NATIVES_DIR="$XDG_DATA_HOME/omp/natives"
 export PI_NATIVES_DIR
 unset __PI_NATIVES_DIR_HANDOFF
+# CTX_SESSION_CLOCK_FILE sets the read tool's clock, for tests only (ctx-record.ts): a job's
+# environment that names it must not move a session's clock.
+unset CTX_SESSION_CLOCK_FILE
 
 # omp's bash tool keeps a snapshot of the shell's startup state, writes it to
 # <tmpdir>/omp-shell-snapshots-<uid>/, and sources it into every shell it starts
@@ -1190,10 +1201,11 @@ if [ -n "$retry_reason" ]; then
 	if [ -n "$retry_ready" ]; then
 		read_marker_before
 		# The fresh session runs in the same job: with the job's timeout set, it gets the whole minutes
-		# left of it when they are fewer than a session's, so what it is told of its time is true.
+		# left of it, less JOB_RESERVE_SECONDS for the work around it, when they are fewer than a
+		# session's, so what it is told of its time is true.
 		retry_minutes="$SESSION_MINUTES"
 		if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
-			job_minutes_left=$(((job_started_at + CTX_JOB_TIMEOUT_SECONDS - $(date +%s)) / 60))
+			job_minutes_left=$(((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - $(date +%s)) / 60))
 			[ "$job_minutes_left" -ge "$retry_minutes" ] || retry_minutes="$job_minutes_left"
 		fi
 		if [ -n "${run_terminated-}" ]; then

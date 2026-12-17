@@ -756,6 +756,51 @@ fn long_reads_repeats_each_refusal_word_for_word() -> Result<()> {
     Ok(())
 }
 
+/// The refusal of a part when too little time is left is one rule wherever the session meets it:
+/// the refusal itself, `ctx_resolve`'s description and the skill's rule and quote all say to give
+/// the message "no disposition unless you have written all its records". The live tests pin the
+/// refusal's text, so this pins the others to it. Its control, in the same test: the check fails
+/// with the clause taken out of the description.
+#[test]
+fn the_time_left_refusal_says_one_rule() -> Result<()> {
+    let clause =
+        "give it no disposition unless you have read every part of it and written all its records";
+    // The source with its JavaScript string pieces joined: `"a " + "b"` reads `"a b"`.
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = words(&runner("ctx-record.ts")?)
+        .replace("\" + \"", "")
+        .replace("` + \"", "");
+    let between = |start: &str, end: &str| -> Result<String> {
+        source
+            .split(start)
+            .nth(1)
+            .and_then(|rest| rest.split(end).next())
+            .map(str::to_owned)
+            .with_context(|| format!("ctx-record.ts holds nothing from {start:?} to {end:?}"))
+    };
+    let refusal = between("#refuseWhenShortOfTime() {", "first(pointer")?;
+    let description = between("name: \"ctx_resolve\"", "parameters:")?;
+    let skill = words(&std::fs::read_to_string(
+        crate::fixtures::repo().join("skills/ctx-memory-ingest/references/long-reads.md"),
+    )?);
+    for (place, text) in [
+        ("the refusal", refusal.as_str()),
+        ("ctx_resolve's description", description.as_str()),
+    ] {
+        ensure!(text.contains(clause), "{place} does not say {clause:?}");
+    }
+    let in_skill = skill.matches(clause).count();
+    ensure!(
+        in_skill >= 2,
+        "long-reads.md says {clause:?} {in_skill} time(s), not in both its rule and its quote"
+    );
+    ensure!(
+        !description.replace(clause, "").contains(clause),
+        "control: the check still finds the clause taken out of the description"
+    );
+    Ok(())
+}
+
 /// Runs `call` after the `run-cycle.sh` functions it needs to build a cycle's or a maintenance
 /// pass's prompt, with `args` as its positional parameters, and answers what it prints.
 fn run_prompt_function(call: &str, args: &[&str]) -> Result<String> {

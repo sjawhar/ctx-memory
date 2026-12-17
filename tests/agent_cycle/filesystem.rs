@@ -1748,6 +1748,37 @@ fn the_session_loads_omps_native_module_from_the_directory_the_cycle_checks() ->
     Ok(())
 }
 
+/// `CTX_SESSION_CLOCK_FILE` sets the read tool's clock, for tests only (`runner/ctx-record.ts`):
+/// a job whose environment names it must not move a session's clock, so the runner unsets it and
+/// the session's omp never sees it. Its control: the same run gives the session the variables the
+/// runner does set, such as its end time.
+#[test]
+fn a_test_clock_in_the_jobs_environment_does_not_reach_the_session() -> Result<()> {
+    let rig = CycleRig::new("clock-file-unset")?;
+    rig.pretend_root()?;
+    let seen = rig.root.join("clock-file-seen");
+    let output = rig.run_through_the_session_with(
+        "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"windows\":[{\"window\":\"w1\",\"dir\":\"windows/w1\",\"listed_pointers\":[]}]}}'\n",
+        &format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"${{CTX_SESSION_CLOCK_FILE-unset}}\" \"${{CTX_SESSION_ENDS_AT-unset}}\" >> '{}'\n",
+            seen.display()
+        ),
+        &[("CTX_SESSION_CLOCK_FILE", "/elsewhere/clock")],
+    )?;
+    let recorded = std::fs::read_to_string(&seen).unwrap_or_default();
+    rig.remove()?;
+    ensure!(
+        !recorded.is_empty()
+            && recorded.lines().all(|line| {
+                line.strip_prefix("unset ")
+                    .is_some_and(|ends_at| ends_at.parse::<u64>().is_ok())
+            }),
+        "the session's omp saw the job's test clock, or no end time: {recorded:?}; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 /// omp sources `~/.bashrc` when it builds its shell snapshot, so a startup file the session's
 /// user can rewrite is a program it can name.
 #[test]

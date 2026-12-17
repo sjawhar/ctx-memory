@@ -144,9 +144,16 @@ pub(crate) fn verdict(attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<V
     };
     let minutes = setting("SESSION_MINUTES")?;
     let stop = setting("SESSION_STOP_MINUTES")?;
+    let reserve = setting("JOB_RESERVE_SECONDS")?;
 
     let dir = scratch("verdict")?;
-    let outcome = run_after_launch(&dir, (minutes, stop), &after_launch, attempts, around);
+    let outcome = run_after_launch(
+        &dir,
+        (minutes, stop, reserve),
+        &after_launch,
+        attempts,
+        around,
+    );
     remove_scratch(&dir)?;
     outcome
 }
@@ -295,11 +302,12 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 	return "$(cat "$VERDICT_DIR/status-$attempt")"
 }"#;
 
-/// Runs `after_launch`, run-cycle.sh's post-session code, with its `SESSION_MINUTES` and
-/// `SESSION_STOP_MINUTES` (`minutes`, `stop`), after staging what `attempts` and `around` set up.
+/// Runs `after_launch`, run-cycle.sh's post-session code, with its `SESSION_MINUTES`,
+/// `SESSION_STOP_MINUTES` and `JOB_RESERVE_SECONDS` (`minutes`, `stop`, `reserve`), after staging
+/// what `attempts` and `around` set up.
 fn run_after_launch(
     dir: &Path,
-    (minutes, stop): (&str, &str),
+    (minutes, stop, reserve): (&str, &str, &str),
     after_launch: &str,
     attempts: &[Attempt<'_>],
     around: &Around<'_>,
@@ -335,6 +343,7 @@ cycle_checked_through={MARKER_BEFORE}
 passed_unreadable=
 SESSION_MINUTES={minutes}
 SESSION_STOP_MINUTES={stop}
+JOB_RESERVE_SECONDS={reserve}
 AGENT_USER=ctx-agent
 pass=
 windows=1
@@ -991,11 +1000,13 @@ fn each_windows_session_is_given_its_stop_threshold() -> Result<()> {
 }
 
 /// The fresh session a refused cycle gets runs inside the same job, so with the job's timeout set
-/// (`CTX_JOB_TIMEOUT_SECONDS`), it is given the whole minutes left of the job when they are fewer
-/// than a session's 50: its `minutes_left` and stop threshold then tell it the truth. A job that
-/// started at second 1000 with a 3,600-second timeout has 20 whole minutes left at second 3370,
-/// and 0 at second 4570, when it starts no fresh session and says so. Its control: with no job
-/// timeout set, the fresh session gets the 50 minutes it always had.
+/// (`CTX_JOB_TIMEOUT_SECONDS`), it is given the whole minutes left of the job, less 180 seconds
+/// (`JOB_RESERVE_SECONDS`) for the job's start and the runner's work after the session, when they
+/// are fewer than a session's 50: its `minutes_left` and stop threshold then tell it the truth. A
+/// job that started at second 1000 with a 3,600-second timeout has 20 whole minutes and the reserve
+/// left at second 3220; one second later, the reserve takes a minute, and it has 19; at second
+/// 4570 it has none, starts no fresh session and says so. Its control: with no job timeout set,
+/// the fresh session gets the 50 minutes it always had.
 #[test]
 fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
     let refused = refused();
@@ -1010,19 +1021,22 @@ fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
             events: &finished,
         },
     ];
-    let short = verdict(
-        &attempts,
-        &Around {
-            job_clock: Some((1000, 3600, 3370)),
-            ..Around::default()
-        },
-    )?;
-    ensure!(
-        short.limits == ["50", "20"],
-        "the fresh session was not given the 20 minutes left of the job: {:?} {}",
-        short.limits,
-        short.stderr
-    );
+    for (now, left) in [(3220, "20"), (3221, "19")] {
+        let short = verdict(
+            &attempts,
+            &Around {
+                job_clock: Some((1000, 3600, now)),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            short.limits == ["50", left],
+            "at second {now} the fresh session was not given the {left} minutes left of the job \
+             less its reserve: {:?} {}",
+            short.limits,
+            short.stderr
+        );
+    }
     let none_left = verdict(
         &attempts,
         &Around {
