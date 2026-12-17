@@ -1,5 +1,5 @@
 //! The thread runner's harness and the builders of its inputs, shared by the thread-mode checks
-//! (`threads`), the note checks (`thread_notes`) and the trial's report check (`trial`): the
+//! (`threads`) and the note checks (`thread_notes`): the
 //! runner's own thread functions run under `sh`, with stand-ins for `ctx` and the sessions.
 
 use std::path::PathBuf;

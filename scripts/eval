@@ -58,7 +58,7 @@
 # container reaches that server, while its outbound traffic is not limited. --installed
 # runs evals/run-case.sh here, with the runner and ctx on PATH, as inside an image of the runner.
 # --max-cost stops every run once the turns' costs in all the runs' job logs and the judge's calls
-# pass it, as scripts/replay-probe stops its container; a turn or a judge call with no cost counts
+# pass it; a turn or a judge call with no cost counts
 # as a stop too, since the cap cannot count it. A container create runs beside the cost watch, so
 # a create the daemon holds does not hold the watch. CTX_MODEL_BASE_URL and ANTHROPIC_API_KEY
 # reach the runner, which needs both, and the judge; --model sets CTX_MODEL, else the image's own
@@ -126,7 +126,7 @@ pinned_judge() {
 content_lines() { grep -v '^[[:space:]]*$' "$1" | grep -v '^#' || :; }
 
 # Turn costs of run directory $1's job log: `<sum> <turns> <turns with no cost>`. A cost that is
-# not a number of dollars at or above 0 is no cost, as scripts/replay-probe reads one.
+# not a number of dollars at or above 0 is no cost.
 run_cost() {
     if [ -f "$1/run.log" ]; then
         jq -Rr 'fromjson? | objects | select(.type? == "message_end")
@@ -770,9 +770,8 @@ bind_mount() {
 
 # One run: case $1, run number $2, port $3, into run directory $4, in slot $5. A local run's
 # process exits as run-case.sh does. A container is created in the background, so the cost watch
-# goes on while the daemon creates it, and attached once the create ends (finish_create), as
-# scripts/replay-probe creates its container: a stop that comes while the daemon creates it finds
-# the container by name once the create ends.
+# goes on while the daemon creates it, and attached once the create ends (finish_create): a stop
+# that comes while the daemon creates it finds the container by name once the create ends.
 start_run() {
     local id="$1" n="$2" port="$3" dir="$4" slot="$5" name="eval-$1-$2"
     local -a settings=("${envs[@]}") env_args=(-e CTX_MODEL_BASE_URL -e ANTHROPIC_API_KEY)

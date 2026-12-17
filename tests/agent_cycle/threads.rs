@@ -8,6 +8,7 @@ mod backlog;
 mod earlier_guard;
 mod lifecycle;
 mod replay;
+mod report;
 mod review;
 mod review_drain;
 mod review_gate;

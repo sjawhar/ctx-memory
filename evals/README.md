@@ -6,8 +6,8 @@ against what the case expects, and each case runs k times. The result is pass^k,
 cases whose every run passed, with its interval. It also measures `ctx search` recall on a pinned
 tree.
 
-This directory holds the harness's parts and the public cases. The public cases are the replay
-probe's synthetic threads (`probes/replay`), converted. A deployment keeps its real cases
+This directory holds the harness's parts and the public cases. The public cases are the former
+replay probe's synthetic threads, converted. A deployment keeps its real cases
 somewhere private: a real thread quotes people, and this repository is public. Only synthetic
 `echo:` threads are ever committed here (`tests/eval.rs` checks that).
 
