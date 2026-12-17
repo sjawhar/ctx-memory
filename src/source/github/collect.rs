@@ -101,7 +101,8 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     let stream = stream_id(repo);
     let scheme = request.source.scheme.as_str();
     let window_end = request.window_end;
-    let names_excluded = |number| excludes_issue(exclusion, scheme, repo, number);
+    let repository = format!("{}/{}", repo.owner, repo.name);
+    let names_excluded = |number| excludes_issue(exclusion, scheme, &repository, number);
     let given = Given::read(request, &stream, kept, names_excluded)?;
     let position = &given.position;
     let base = api_base();
@@ -210,23 +211,36 @@ pub(super) fn collect_repo<C: GithubApi + ?Sized>(
     Ok(collected.finish(held, ruled, &stream))
 }
 
+/// What a run needs to hold a stream it stopped reading ([`held_after_limit`]): its request, the
+/// patterns that name what it excludes, and whether the eligibility rule is on.
+pub(super) struct Hold<'a> {
+    pub(super) request: &'a FetchRequest,
+    pub(super) exclusion: &'a Exclusion,
+    pub(super) ruled: bool,
+}
+
 /// Holds an unfinished stream after the run has stopped all GitHub reads. No partial records
-/// escape: in particular an item whose facts were not read must not be stored without them.
+/// escape: in particular an item whose facts were not read must not be stored without them. The
+/// cursor it holds is the one it was given as a run holds it ([`Given::read`]), with `kept`.
 pub(super) fn held_after_limit(
+    hold: &Hold<'_>,
     repo: &Repo,
-    request: &FetchRequest,
-    ruled: bool,
+    kept: Option<u64>,
     reason: UnreadReason,
     previous: Option<Collected>,
 ) -> Result<Collected> {
     let stream = stream_id(repo);
-    let cursor = request.cursors.get(&stream).map(String::as_str);
-    let position = Position::read(cursor, request.window_end, request.backfill_hours)?;
-    let mut collected = Collected::new(given_cursor(cursor, &position));
+    let repository = format!("{}/{}", repo.owner, repo.name);
+    let scheme = hold.request.source.scheme.as_str();
+    let given = Given::read(hold.request, &stream, kept, |number| {
+        excludes_issue(hold.exclusion, scheme, &repository, number)
+    })?;
+    let mut collected = Collected::new(given.cursor);
+    collected.skip = given.skip;
     if let Some(previous) = previous {
         collected.unread = previous.unread;
     }
-    if ruled {
+    if hold.ruled {
         let unread = Unread::new(Some(&stream), reason, None);
         if !collected.unread.contains(&unread) {
             collected.unread.push(unread);
@@ -258,6 +272,7 @@ fn after_commits(
             time: window_end,
             after: None,
             named: None,
+            passed: 0,
         });
         return stopped(collected, given, resume, commits.reading, stop, stream);
     }
@@ -277,6 +292,7 @@ fn after_commits(
     collected.cursor = Position {
         resume: window_end,
         after: None,
+        past: 0,
         stored: window_end,
         head,
         reading: None,
@@ -385,21 +401,23 @@ fn relisted_warning(finished: &[Value], relisted: &BTreeSet<u64>) -> Option<Stri
 
 /// The cursor a stream was given, as a run reads it: the position the run starts from, the
 /// cursor it holds when it moves the stream on in nothing, the issue that cursor names in its
-/// position's second (`named`), and the one it resumes after unnamed ([`Collected::skip`]). A
-/// cursor reaches the window, so the one a run holds names no issue a pattern excludes.
-struct Given {
+/// position's second (`named`) and how many it passed past it (`past`), and the one it resumes
+/// after unnamed ([`Collected::skip`]). A cursor reaches the window, so the one a run holds names
+/// no issue a pattern excludes.
+pub(super) struct Given {
     position: Position,
-    cursor: String,
+    pub(super) cursor: String,
     named: Option<u64>,
-    skip: Option<u64>,
+    past: u64,
+    pub(super) skip: Option<u64>,
 }
 
 impl Given {
     /// The cursor `request` gives `stream`, with `kept`, the issue the source's state keeps
     /// beside that cursor ([`super::cursor_state::State::skip`]): the run resumes after it. A
     /// cursor written before a pattern named the issue it resumes after is held without that
-    /// issue (`names_excluded`), which is then kept beside it instead.
-    fn read(
+    /// issue (`names_excluded`), which is then kept beside it instead ([`unnamed`]).
+    pub(super) fn read(
         request: &FetchRequest,
         stream: &str,
         kept: Option<u64>,
@@ -409,15 +427,13 @@ impl Given {
         let mut position = Position::read(cursor, request.window_end, request.backfill_hours)?;
         let mut given = given_cursor(cursor, &position);
         let mut named = position.after;
+        let mut past = position.past;
         let mut skip = kept.filter(|kept| position.after.is_none_or(|after| *kept > after));
-        if let Some(after) = position.after.filter(|after| names_excluded(*after)) {
-            given = Position {
-                after: None,
-                ..position.clone()
-            }
-            .cursor();
+        if let Some(held) = unnamed(&position, names_excluded) {
+            given = held.cursor();
             named = None;
-            skip = skip.max(Some(after));
+            past = held.past;
+            skip = skip.max(position.after);
         }
         if skip.is_some() {
             position.after = skip;
@@ -426,19 +442,44 @@ impl Given {
             position,
             cursor: given,
             named,
+            past,
             skip,
         })
     }
 }
 
+/// `position` as a cursor may name it, when the issue it resumes after is one a pattern names
+/// (`names_excluded`): from that issue's second, the issue counted among those it passed.
+fn unnamed(position: &Position, names_excluded: impl Fn(u64) -> bool) -> Option<Position> {
+    position.after.filter(|after| names_excluded(*after))?;
+    Some(Position {
+        after: None,
+        past: position.past + 1,
+        ..position.clone()
+    })
+}
+
+/// `cursor`, as a window may hold it: without the issue it resumes after when a pattern names
+/// that issue (`names_excluded`), as a run holds it ([`Given::read`]); any other cursor, one
+/// this build cannot read among them, as it is.
+pub(super) fn cursor_in_window(cursor: &str, names_excluded: impl Fn(u64) -> bool) -> String {
+    Position::read(Some(cursor), Utc::now(), 0)
+        .ok()
+        .and_then(|position| unnamed(&position, names_excluded))
+        .map_or_else(|| cursor.to_owned(), |held| held.cursor())
+}
+
 /// Where a stopped stream's feed resumes: after issue `after`, which changed at `time`, or at
 /// `time` when `after` is none. Its cursor says `named`: `after`, or when a pattern names that
-/// issue, the last issue the run finished in that second that no pattern names, if any.
+/// issue, the last issue the run finished in that second that no pattern names, if any; `passed`
+/// counts the issues of that second the run finished after `named`, or from the second's start,
+/// each of which a pattern names.
 #[derive(Clone, Copy)]
 struct Resume {
     time: DateTime<Utc>,
     after: Option<u64>,
     named: Option<u64>,
+    passed: u64,
 }
 
 impl Resume {
@@ -454,22 +495,36 @@ impl Resume {
             .filter_map(feed_key)
             .filter(|(time, _)| *time <= window_end);
         let (time, after) = keys.next_back()?;
-        let named = std::iter::once((time, after))
-            .chain(keys.rev())
-            .find(|(at, number)| *at == time && !names_excluded(*number))
-            .map(|(_, number)| number);
+        let mut named = None;
+        let mut passed = 0;
+        for (at, number) in std::iter::once((time, after)).chain(keys.rev()) {
+            if at != time {
+                break;
+            }
+            if !names_excluded(number) {
+                named = Some(number);
+                break;
+            }
+            passed += 1;
+        }
         Some(Self {
             time,
             after: Some(after),
             named,
+            passed,
         })
     }
 }
 
-/// Whether a pattern of `exclusion` names issue or pull request `number` of `repo`, under the
-/// source's `scheme`.
-fn excludes_issue(exclusion: &Exclusion, scheme: &str, repo: &Repo, number: u64) -> bool {
-    exclusion.matches(&format!("{scheme}:{}/{}#{number}", repo.owner, repo.name))
+/// Whether a pattern of `exclusion` names issue or pull request `number` of `repository`,
+/// `owner/name`, under the source's `scheme`.
+pub(super) fn excludes_issue(
+    exclusion: &Exclusion,
+    scheme: &str,
+    repository: &str,
+    number: u64,
+) -> bool {
+    exclusion.matches(&format!("{scheme}:{repository}#{number}"))
 }
 
 /// Ends a stream that stopped. It keeps what it fetched, and its cursor names where the feed
@@ -492,6 +547,7 @@ fn stopped(
             let next = Position {
                 resume: resume.time,
                 after: resume.after,
+                past: 0,
                 stored: position.stored,
                 head: position.head.clone(),
                 reading,
@@ -503,15 +559,23 @@ fn stopped(
                 || next.reading != position.reading
         });
     if let Some((resume, next)) = next {
-        // A run that finished no issue of that second it may name keeps the one its cursor
-        // named there, if any.
-        let held = given.named.filter(|_| position.resume == resume.time);
+        // A run that finished no issue of that second it may name keeps the one its cursor named
+        // there, if any, and counts the issues it passed past it on top of those the cursor
+        // counted, so the cursor it writes is never the one it was given.
+        let (named, past) = match resume.named {
+            Some(named) => (Some(named), resume.passed),
+            None if resume.after.is_some() && position.resume == resume.time => {
+                (given.named, given.past + resume.passed)
+            }
+            None => (None, resume.passed),
+        };
         let named = Position {
-            after: resume.named.or(held),
+            after: named,
+            past,
             ..next
         };
         collected.cursor = named.cursor();
-        collected.skip = resume.after.filter(|_| resume.named != resume.after);
+        collected.skip = resume.after.filter(|_| past > 0);
         collected
             .warnings
             .push(stop.warning(stream, Some(&named.describe())).into());

@@ -1,5 +1,5 @@
 //! The retry wait never holds a run for a spent primary limit or a long pause.
-use super::super::collect::{held_after_limit, secondary_wait, Collected, Reader, Stop};
+use super::super::collect::{held_after_limit, secondary_wait, Collected, Hold, Reader, Stop};
 use super::super::events::{Event, Unread, UnreadReason};
 use super::super::facts::{follow_items, FactsBudget, FactsRun};
 use super::super::watch::Watch;
@@ -751,9 +751,13 @@ fn a_held_stream_preserves_earlier_unread_reasons() -> Result<()> {
     let mut previous = Collected::new(WINDOW_END.to_owned());
     previous.unread.push(prior.clone());
     let held = held_after_limit(
+        &Hold {
+            request: &request,
+            exclusion: &crate::exclude::Exclusion::default(),
+            ruled: true,
+        },
         &subject,
-        &request,
-        true,
+        None,
         UnreadReason::UnansweredQuery,
         Some(previous),
     )?;

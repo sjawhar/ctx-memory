@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use crate::api::client;
 use crate::api::google::{self, Google};
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
 use crate::exclude::Exclusion;
 use crate::record::Record;
 
@@ -382,7 +382,7 @@ impl Emitted {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let bytes = serde_json::to_vec_pretty(&emitted)
             .context("serializing the recorded Calendar events")?;
-        write_replace(&dir.join(EMITTED_FILE), &bytes)
+        write_private(&dir.join(EMITTED_FILE), &bytes)
     }
 }
 

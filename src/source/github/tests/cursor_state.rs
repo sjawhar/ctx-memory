@@ -1,6 +1,8 @@
 //! GitHub cursor and persisted-state tests.
 
+use super::super::cursor_state::{Skip, State};
 use super::fixtures::*;
+
 #[test]
 fn a_stream_the_budget_stopped_is_read_in_full_by_the_next_run_whatever_graphql_says() -> Result<()>
 {
@@ -816,6 +818,7 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         Position {
             resume: at(CURSOR)?,
             after: None,
+            past: 0,
             stored: at(CURSOR)?,
             head: None,
             reading: None,
@@ -828,6 +831,7 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         Position {
             resume: at("2026-10-25T09:59:59Z")?,
             after: None,
+            past: 0,
             stored: at(CURSOR)?,
             head: None,
             reading: None,
@@ -840,6 +844,7 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         Position {
             resume: at("2026-10-25T10:00:00Z")?,
             after: Some(7),
+            past: 0,
             stored: at(CURSOR)?,
             head: Some("abc1234".to_owned()),
             reading: None,
@@ -850,6 +855,11 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
     assert!(!position.open((at("2026-10-25T10:00:00Z")?, 7)));
     assert!(position.open((at("2026-10-25T10:00:00Z")?, 8)));
     assert!(position.open((at("2026-10-25T10:00:01Z")?, 1)));
+    // A run that passed issues a pattern names, after the one it names, counts them.
+    let passed = "feed=2026-10-25T10:00:00Z,issue=7,past=2@2026-10-01T00:00:00Z";
+    let position = read(passed)?;
+    assert_eq!((position.after, position.past), (Some(7), 2));
+    assert_eq!(position.cursor(), passed);
     // A run that stopped in a commit listing names the commit and the pages it read.
     let reading = "feed=2026-10-25T10:00:00Z,reading=def5678:12@2026-10-01T00:00:00Z";
     let position = read(reading)?;
@@ -885,4 +895,62 @@ fn cursors_an_earlier_build_wrote_still_parse_and_new_ones_say_what_they_hold() 
         assert!(read(bad).is_err(), "{bad} is refused");
     }
     Ok(())
+}
+
+/// A stream with an issue kept beside cursor `cursor`.
+fn skipping(stream: &str, cursor: &str, after: u64) -> State {
+    State {
+        skips: BTreeMap::from([(
+            stream.to_owned(),
+            Skip {
+                cursor: cursor.to_owned(),
+                after,
+            },
+        )]),
+        ..State::default()
+    }
+}
+
+/// The issue a state keeps beside a cursor applies to a run given exactly that cursor, and to
+/// no other: a run given the cursor before it, as after a window that was not published, reads
+/// on from what that cursor says. Control: given the very cursor, the run resumes after the issue.
+#[test]
+fn an_issue_kept_beside_one_cursor_applies_to_no_other() {
+    let stream = "github:example-org/example-repo";
+    let older = "feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z";
+    let kept = "feed=2026-10-25T10:00:00Z,issue=1,past=1@2026-10-01T00:00:00Z";
+    let state = skipping(stream, kept, 2);
+    assert_eq!(state.skip(stream, Some(kept)), Some(2));
+    assert_eq!(state.skip(stream, Some(older)), None);
+    assert_eq!(state.skip(stream, None), None);
+    assert_eq!(state.skip("github:example-org/other", Some(kept)), None);
+}
+
+/// A stream that holds its cursor keeps the issue beside it; one that moves to another cursor
+/// with no issue to keep forgets it, and a stream no run plans leaves the state with its issue.
+/// Control: a stream that keeps a new issue keeps it beside its new cursor.
+#[test]
+fn the_state_forgets_an_issue_kept_beside_a_cursor_that_moved() {
+    let stream = "github:example-org/example-repo";
+    let kept = "feed=2026-10-25T10:00:00Z,past=1@2026-10-01T00:00:00Z";
+    let moved = "2026-10-27T00:00:00Z";
+
+    let mut held = skipping(stream, kept, 2);
+    held.note_skip(stream, kept, None);
+    assert_eq!(held.skip(stream, Some(kept)), Some(2));
+
+    let mut forgotten = skipping(stream, kept, 2);
+    forgotten.note_skip(stream, moved, None);
+    assert!(forgotten.skips.is_empty(), "{:?}", forgotten.skips);
+
+    let mut replaced = skipping(stream, kept, 2);
+    replaced.note_skip(stream, moved, Some(5));
+    assert_eq!(replaced.skip(stream, Some(moved)), Some(5));
+
+    let mut unplanned = skipping(stream, kept, 2);
+    unplanned.retain(&["github:example-org/other".to_owned()]);
+    assert!(unplanned.skips.is_empty(), "{:?}", unplanned.skips);
+    let mut planned = skipping(stream, kept, 2);
+    planned.retain(&[stream.to_owned()]);
+    assert_eq!(planned.skip(stream, Some(kept)), Some(2));
 }

@@ -238,8 +238,9 @@ fn stops_at_request_budget_and_names_only_what_it_finished() -> Result<()> {
 
 /// A cursor and a stop warning reach the window, so neither names an issue a pattern of the
 /// deployment excludes, even one the run finished or the cursor it was given names: the stream
-/// resumes from the second that issue changed in instead, which lists that second again. A
-/// pattern that names the issue's own pointer leaves the feed read. Control:
+/// resumes from the second that issue changed in, and its cursor counts the issue among those it
+/// passed (`past=1`), which the source's state names beside it. A pattern that names the issue's
+/// own pointer leaves the feed read. Control:
 /// [`stops_at_request_budget_and_names_only_what_it_finished`], with no pattern, resumes after
 /// issue 1 by its number.
 #[test]
@@ -270,7 +271,7 @@ fn a_stop_names_no_issue_a_pattern_excludes() -> Result<()> {
 
         assert_eq!(
             cursor_of(&outcome, &stream_id(&subject))?.as_deref(),
-            Some("2026-10-25T10:00:00Z@2026-10-01T00:00:00Z"),
+            Some("feed=2026-10-25T10:00:00Z,past=1@2026-10-01T00:00:00Z"),
             "given {given}"
         );
         assert!(
@@ -349,12 +350,12 @@ fn a_stream_that_stops_after_an_excluded_issue_moves_on() -> Result<()> {
                 "{label}: a cursor names issue 2: {cursors:?}"
             );
             // Two issues a run: the first run finished #1 and #2, and its cursor resumes after
-            // #1, the last of them no pattern names.
+            // #1, the last of them no pattern names, and counts #2, which it passed past #1.
             if budget == 3 {
                 assert_eq!(
                     cursors.first().map(String::as_str),
                     Some(if patterned {
-                        "feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z"
+                        "feed=2026-10-25T10:00:00Z,issue=1,past=1@2026-10-01T00:00:00Z"
                     } else {
                         "feed=2026-10-25T10:00:00Z,issue=2@2026-10-01T00:00:00Z"
                     }),
@@ -362,16 +363,76 @@ fn a_stream_that_stops_after_an_excluded_issue_moves_on() -> Result<()> {
                 );
             }
             // One issue a run: the second run finished #2 alone, and its cursor keeps naming #1,
-            // the issue of that second the first run's cursor named; the state keeps #2.
+            // the issue of that second the first run's cursor named, and counts the one issue a
+            // pattern names it passed since; the state keeps #2.
             if budget == 2 && patterned {
                 assert_eq!(
                     cursors.get(1).map(String::as_str),
-                    Some("feed=2026-10-25T10:00:00Z,issue=1@2026-10-01T00:00:00Z"),
+                    Some("feed=2026-10-25T10:00:00Z,issue=1,past=1@2026-10-01T00:00:00Z"),
                     "{label}: {cursors:?}"
                 );
             }
         }
     }
+    Ok(())
+}
+
+/// A run's state is saved before the fetch publishes its window, and a fetch can fail after,
+/// leaving the cursors where they were: the next run is then given the cursor the run before it
+/// was. A cursor that keeps an issue in the state differs from the one it was given, so an issue
+/// kept beside it never applies to that older cursor, and the next run reads again what the
+/// unpublished window held: the comment on issue #2, whose own pointer a pattern names and whose
+/// comment none does. Issues 1, 2 and 3 changed at 10:00:00; one issue a run. Control: when the
+/// second run's window is published, its records hold the comment.
+#[test]
+fn an_issue_kept_beside_an_unpublished_cursor_is_read_again() -> Result<()> {
+    let base = api_base();
+    let subject = repo("example-org", "example-repo");
+    let stream = stream_id(&subject);
+    let second = "2026-10-25T10:00:00Z";
+    let comment_77 = "github:example-org/example-repo#2/comment/77";
+    let fake = FakeGithub {
+        repos: BTreeMap::from([(1, vec![subject.clone()])]),
+        ..FakeGithub::default()
+    };
+    let feed = page(vec![issue(1, second), issue(2, second), issue(3, second)]);
+    for since in [SINCE, second] {
+        fake.page(&issues_url(&base, &subject, since), feed.clone());
+    }
+    for number in [1, 3] {
+        fake.page(
+            &issue_comments_url(&base, &subject, number),
+            page(Vec::new()),
+        );
+    }
+    fake.page(
+        &issue_comments_url(&base, &subject, 2),
+        page(vec![comment(77, second)]),
+    );
+    let mut first_request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+    first_request.exclude = vec![
+        "github:example-org/example-repo@*".to_owned(),
+        "github:example-org/example-repo#2".to_owned(),
+    ];
+    let config = config(vec![1], 2, 2000);
+    let first = run(&fake, &first_request, &config)?;
+    let second_request = next_request(&first_request, &first)?;
+    let second_run = run(&fake, &second_request, &config)?;
+    // The control: the second run read issue #2 and its comment.
+    assert!(
+        pointers(&second_run).contains(comment_77),
+        "{:?}",
+        pointers(&second_run)
+    );
+    // Its window is not published: the third run is given the cursor the second was.
+    let third = run(&fake, &second_request, &config)?;
+    assert!(
+        pointers(&third).contains(comment_77),
+        "the run after an unpublished window skipped issue #2: {:?} (cursors {:?}, {:?})",
+        pointers(&third),
+        cursor_of(&second_run, &stream)?,
+        cursor_of(&third, &stream)?
+    );
     Ok(())
 }
 

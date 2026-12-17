@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::slack::{MethodCalls, SlackClient, SlackFailure, HISTORY_PAGE};
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
 use crate::exclude::Exclusion;
 use crate::record::Record;
 use crate::source::content_net;
@@ -1500,7 +1500,7 @@ pub(super) fn write_thread_index(
     }
     let text = serde_json::to_string(&followed)
         .with_context(|| format!("serializing {}", path.display()))?;
-    write_replace(&path, text.as_bytes())
+    write_private(&path, text.as_bytes())
 }
 
 /// Each archived channel a fetch read through its archive ([`archive_unread`]).
@@ -1635,7 +1635,7 @@ fn save_archive_index(
     if index != before || unreadable.is_some() {
         let text = serde_json::to_string(&index)
             .with_context(|| format!("serializing {}", path.display()))?;
-        write_replace(&path, text.as_bytes())?;
+        write_private(&path, text.as_bytes())?;
     }
     Ok(recorded)
 }

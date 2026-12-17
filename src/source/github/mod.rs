@@ -49,7 +49,7 @@ use super::{
 };
 use activity::{unchanged_repositories, Asked};
 pub(crate) use collect::RunLimit;
-use collect::{collect_repo, held_after_limit, Collected, Governor, Reader, Stop};
+use collect::{collect_repo, held_after_limit, Collected, Governor, Hold, Reader, Stop};
 use cursor_state::{Position, State};
 pub use events::{Event, RequestLine, RequestTo, RequestVerdict, Unread, UnreadReason, Why};
 use facts::{follow_items, Facts, FactsBudget, FactsRun, Followed};
@@ -718,6 +718,11 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         }
     }
     let exclusion = rule_exclusion(request, rule.is_some())?;
+    let hold = Hold {
+        request,
+        exclusion: &exclusion,
+        ruled: rule.is_some(),
+    };
     let mut facts = facts_run(rule.as_ref(), request, out)?;
     // The run starts at the repository the last run's budget stopped at and goes round, so the
     // budget reaches every repository in turn rather than the same ones first on every run. A
@@ -736,11 +741,13 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
     let mut reading = None;
     for (installation, repo) in repos.iter().cycle().skip(start).take(repos.len()) {
         let stream = stream_id(repo);
+        let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let mut reader = Reader::new(api, *installation, governor);
         if let Some(reason) = reader.stop_reason() {
             state.unsettle(&stream);
-            let held = held_after_limit(repo, request, rule.is_some(), reason, None);
-            emit_repository(&stream, held, false, out)?;
+            let stopped = held_after_limit(&hold, repo, kept, reason, None)
+                .inspect(|stopped| state.note_skip(&stream, &stopped.cursor, stopped.skip));
+            emit_repository(&stream, stopped, false, out)?;
             continue;
         }
         let watched = watched_items(&mut facts, &stream);
@@ -748,7 +755,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             let collected = unchanged_stream(head.clone(), request, facts.run(), repo, &mut reader);
             let collected = if let Some(reason) = reader.stop_reason() {
                 restore_watched(&mut facts, &stream, &watched);
-                held_after_limit(repo, request, rule.is_some(), reason, Some(collected))?
+                held_after_limit(&hold, repo, kept, reason, Some(collected))?
             } else {
                 collected
             };
@@ -767,12 +774,11 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
             api.read_tokens_again()
                 .inspect(|()| reading = Some(*installation))
         };
-        let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
         let collected = fresh
             .and_then(|()| collect_repo(repo, request, &exclusion, kept, &mut facts, &mut reader));
         let collected = if let Some(reason) = reader.stop_reason() {
             restore_watched(&mut facts, &stream, &watched);
-            held_after_limit(repo, request, rule.is_some(), reason, collected.ok())
+            held_after_limit(&hold, repo, kept, reason, collected.ok())
         } else {
             collected
         };
@@ -785,10 +791,7 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         );
         emit_repository(&stream, collected, matches!(facts, Facts::Held), out)?;
     }
-    for (stream, cursor) in unreached {
-        let held = Ok((Vec::<Warning>::new(), Vec::new(), cursor));
-        super::emit_stream_with_stop(&stream, held, true, out.sink)?;
-    }
+    hold_unreached(request, &exclusion, unreached, &mut state, out.sink)?;
     state.first = first_stopped.or(unplanned);
     finish_source_run(
         state,
@@ -798,6 +801,45 @@ fn fetch_with_api<C: GithubApi + ?Sized>(
         facts,
         &request.state_dir,
     )
+}
+
+/// Ends each stream of `unreached` with its cursor held and `stopped` ([`unreached_streams`]):
+/// the cursor it was given as a run holds it ([`collect::Given::read`]), with the issue the
+/// state keeps beside it, which the state keeps beside the held cursor in turn.
+fn hold_unreached(
+    request: &FetchRequest,
+    exclusion: &Exclusion,
+    unreached: Vec<(String, String)>,
+    state: &mut State,
+    sink: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    let scheme = request.source.scheme.as_str();
+    for (stream, _) in unreached {
+        let kept = state.skip(&stream, request.cursors.get(&stream).map(String::as_str));
+        let repository = stream.strip_prefix("github:").unwrap_or(&stream).to_owned();
+        let given = collect::Given::read(request, &stream, kept, |number| {
+            collect::excludes_issue(exclusion, scheme, &repository, number)
+        })?;
+        state.note_skip(&stream, &given.cursor, given.skip);
+        let held = Ok((Vec::<Warning>::new(), Vec::new(), given.cursor));
+        super::emit_stream_with_stop(&stream, held, true, sink)?;
+    }
+    Ok(())
+}
+
+/// `cursor`, the one a GitHub source whose pointers are under `scheme` was given for `stream`,
+/// as a window may hold it: without the issue it resumes after when a pattern of `exclusion`
+/// names that issue, as the source holds it. The fetch writes this as the stream's `cursor_used`.
+pub(crate) fn cursor_in_window(
+    stream: &str,
+    cursor: &str,
+    scheme: &str,
+    exclusion: &Exclusion,
+) -> String {
+    let repository = stream.strip_prefix("github:").unwrap_or(stream);
+    collect::cursor_in_window(cursor, |number| {
+        collect::excludes_issue(exclusion, scheme, repository, number)
+    })
 }
 
 /// Notes in the state the id of each repository the listings named, and forgets each id the
@@ -1017,6 +1059,7 @@ fn unchanged_stream<C: GithubApi + ?Sized>(
     let cursor = Position {
         resume: request.window_end,
         after: None,
+        past: 0,
         stored: request.window_end,
         head,
         reading: None,

@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
 use crate::source::Warning;
 
 use super::SyncMode;
@@ -127,6 +127,6 @@ impl State {
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let bytes = serde_json::to_vec_pretty(self).context("serializing the Matrix state")?;
-        write_replace(&dir.join(STATE_FILE), &bytes)
+        write_private(&dir.join(STATE_FILE), &bytes)
     }
 }

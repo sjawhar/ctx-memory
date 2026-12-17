@@ -701,6 +701,22 @@ share_writable() {
 	as_agent_user find "$CTX_DATA_DIR/windows" "$ledger_dir" "$@" -maxdepth 0 -writable -print
 }
 
+# What of the fetch's own state the session's user can read, one path a line: the cursors, the
+# lags and each file of the sources' state, which can name what the deployment excludes and which
+# no session reads (docs/deployment.md). A directory under sources/ that user cannot list or
+# search hides what is in it, so it is not walked; a file a fetch replaces while the walk runs is
+# passed over. A walk that fails returns its status.
+fetch_state_readable() {
+	for file in "$CTX_DATA_DIR/cursors.json" "$CTX_DATA_DIR/lag.json"; do
+		if [ -e "$file" ] && as_agent_user /usr/bin/test -r "$file"; then
+			printf '%s\n' "$file"
+		fi
+	done
+	[ -d "$CTX_DATA_DIR/sources" ] || return 0
+	as_agent_user find "$CTX_DATA_DIR/sources" -ignore_readdir_race \
+		-type d \( ! -readable -o ! -executable \) -prune -o -type f -readable -print
+}
+
 # Stops the cycle before a session unless the session's user can read every window after window
 # $1 (every window when $1 is empty): each file in it, and its directory listed and searched.
 # Every such window is checked, not only those a capped `ctx pending` read lists, since the
@@ -765,6 +781,17 @@ if ! chmod go-rwx "$ledger_dir"; then
 fi
 if as_agent_user /usr/bin/test -w "$ledger_dir"; then
 	refuse "$AGENT_USER can write $ledger_dir, the disposition ledger"
+fi
+# The fetch's own state: the cursors, the lags and the sources' state, which can name what the
+# deployment excludes and which no session reads. The fetch writes each for its own user alone
+# and closes one an earlier build left open (src/fetch.rs, close_own_state), so a file of it the
+# session's user can read starts no session. The check above proved this script can hand a
+# command to that user, so a file it reports unreadable is one that user cannot read.
+if ! readable="$(fetch_state_readable)"; then
+	refuse "could not check what $AGENT_USER can read of the fetch's state under $CTX_DATA_DIR"
+fi
+if [ -n "$readable" ]; then
+	refuse "$AGENT_USER can read the fetch's own state: $(printf '%s\n' "$readable" | sort -u | tr '\n' ' ')"
 fi
 # Nothing on the share but the session's own transcript directory is the session's to write.
 if ! writable="$(share_writable)"; then

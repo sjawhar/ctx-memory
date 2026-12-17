@@ -517,3 +517,102 @@ fn an_external_sources_failure_reaches_the_job_log_and_not_the_window() -> Resul
     );
     Ok(())
 }
+
+/// The mode of `path`, its permission bits.
+fn mode(path: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    Ok(std::fs::metadata(path)
+        .with_context(|| format!("reading the mode of {}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777)
+}
+
+/// The sources' state, the cursors and the lags can name what the deployment excludes, and no
+/// session reads them: a fetch writes `cursors.json` and `lag.json` for its own user alone, and
+/// closes to every other user a file under `sources/` an earlier build or a source left open, as
+/// it found it. Its own user reads them still: the next fetch moves on from the cursor the first
+/// wrote. Control: a window's files keep the mode any file the fetch's user makes has.
+#[test]
+fn the_fetch_keeps_its_state_from_other_users() -> Result<()> {
+    let root = scratch("fetch-private-state")?;
+    let tree = tree(&root, None)?;
+    let data = root.join("data");
+    let left_open = data.join("sources/echo/left-open.json");
+    std::fs::create_dir_all(data.join("sources/echo"))?;
+    std::fs::write(&left_open, "{}")?;
+    std::fs::write(data.join("lag.json"), r#"{"version":1,"sources":{}}"#)?;
+    let reference = root.join("reference");
+    std::fs::write(&reference, "")?;
+    let result = (|| -> Result<_> {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in [&left_open, &data.join("lag.json")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+        }
+        let first = fetch_echo_with(&root, &tree, &["--json"], &[])?;
+        let manifest: Value = serde_json::from_str(&published_manifest(&root)?)?;
+        let window = data.join("windows").read_dir()?.find_map(|entry| {
+            entry
+                .ok()
+                .map(|entry| entry.path())
+                .filter(|path| path.join("manifest.json").is_file())
+        });
+        let modes = [
+            mode(&left_open)?,
+            mode(&data.join("cursors.json"))?,
+            mode(&data.join("lag.json"))?,
+        ];
+        let window_mode = mode(&window.context("no window")?.join("manifest.json"))?;
+        let second = fetch_echo_with(&root, &tree, &["--json"], &[])?;
+        Ok((
+            first,
+            manifest,
+            modes,
+            window_mode,
+            second,
+            mode(&reference)?,
+        ))
+    })();
+    let second_manifests = std::fs::read_dir(data.join("windows"))
+        .map(|entries| {
+            entries
+                .filter_map(std::result::Result::ok)
+                .filter_map(|entry| {
+                    std::fs::read_to_string(entry.path().join("manifest.json")).ok()
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    remove_scratch(&root)?;
+    let (first, manifest, modes, window_mode, second, reference) = result?;
+
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(modes, [0o600; 3], "left open, cursors, lag");
+    assert_eq!(window_mode, reference, "the window's manifest");
+    // The second fetch read the cursor the first wrote, from a file only their user can read.
+    let proposed = manifest
+        .pointer("/sources/echo/streams/C0EXAMPLE01/cursor_next")
+        .and_then(Value::as_str)
+        .context("the first window proposes a cursor")?;
+    assert!(
+        second_manifests.iter().any(|text| {
+            serde_json::from_str::<Value>(text).is_ok_and(|later| {
+                later
+                    .pointer("/sources/echo/streams/C0EXAMPLE01/cursor_used")
+                    .and_then(Value::as_str)
+                    == Some(proposed)
+            })
+        }),
+        "no later window used the cursor {proposed}: {second_manifests:?}"
+    );
+    Ok(())
+}

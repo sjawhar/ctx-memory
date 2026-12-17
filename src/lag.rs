@@ -37,7 +37,7 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
 use crate::source::{SourceOutcome, StreamResult, StreamStatus};
 
 /// The end of the newest window in which each stream of each source read to its end.
@@ -178,7 +178,7 @@ pub fn load(path: &Path) -> Result<Lags> {
 /// Returns an error when the file cannot be written.
 pub fn write(path: &Path, lags: &Lags) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(lags).context("serializing stream lags")?;
-    write_replace(path, &bytes)
+    write_private(path, &bytes)
 }
 
 /// What a source's tests read of a run as the fetch reads it.

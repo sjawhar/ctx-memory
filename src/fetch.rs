@@ -79,8 +79,7 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
     let exclusion = Exclusion::configured(&context.config)?;
     seed::requested(context, data, options, &mut source_run, &exclusion)?;
     let eligibility = Eligibility::configured(&context.config)?;
-
-    let cursors = cursor::load(&data.cursors())?;
+    let cursors = load_cursors(data)?;
     // Read before the window is staged, so a file this build cannot read stops the fetch with
     // nothing staged.
     let mut backfills = backfill::load(&data.backfill())?;
@@ -177,6 +176,30 @@ pub fn fetch(context: &Context, options: &FetchOptions) -> Result<FetchOutcome> 
         errored,
         cursors,
     })
+}
+
+/// Closes to every user but the fetch's own each file of its own state that an earlier build or
+/// a source left open: the sources' state, the cursors and the lags, which can name what the
+/// deployment excludes and which no session reads. A file it cannot close it says on standard
+/// error, and fails nothing: the ingest runner starts no session whose user could read it. The
+/// fetch closes them before it reads the cursors ([`load_cursors`]), and again once the sources
+/// ran, before it publishes the window ([`Publisher::publish`]).
+fn close_own_state(data: &DataDir) {
+    for path in [data.source_states(), data.cursors(), data.lag()] {
+        for (file, error) in crate::atomic::close_to_others(&path) {
+            eprintln!(
+                "ctx fetch: could not close {} to other users: {error}",
+                file.display()
+            );
+        }
+    }
+}
+
+/// The cursors the sources are given, once the fetch's own state is closed to other users
+/// ([`close_own_state`]).
+fn load_cursors(data: &DataDir) -> Result<cursor::Cursors> {
+    close_own_state(data);
+    cursor::load(&data.cursors())
 }
 
 /// Says how long the source `id` ran, notes how each of its streams ended ([`crate::lag`]),
@@ -340,6 +363,7 @@ impl Publisher<'_> {
         let mut timing = PublishTiming::default();
         let started = Instant::now();
         check_lease(self.lease, "writing the window")?;
+        close_own_state(self.data);
         write_window(&staged, records, &manifest)?;
         timing.window = started.elapsed().as_secs_f64();
         let started = Instant::now();
@@ -803,6 +827,7 @@ fn collect_source_result(
         discovered,
         outcome,
     } = result;
+    let cursors = window_cursors(spec, cursors, exclusion)?;
     let failed = outcome.has_errors();
     let verbatim = outcome.verbatim;
     let SourceOutcome {
@@ -893,6 +918,27 @@ fn collect_source_result(
             record,
         }));
     Ok(())
+}
+
+/// The cursors the source `spec` was given, as its window's manifest holds them (`cursor_used`):
+/// a GitHub cursor written before a pattern named the issue it resumes after without that issue,
+/// as the source holds it ([`crate::source::github::cursor_in_window`]); every other as it is.
+fn window_cursors(
+    spec: &SourceConfig,
+    cursors: BTreeMap<String, String>,
+    exclusion: &Exclusion,
+) -> Result<BTreeMap<String, String>> {
+    if spec.kind != "github" {
+        return Ok(cursors);
+    }
+    let scheme = source::scheme(spec)?;
+    Ok(cursors
+        .into_iter()
+        .map(|(stream, cursor)| {
+            let held = source::github::cursor_in_window(&stream, &cursor, &scheme, exclusion);
+            (stream, held)
+        })
+        .collect())
 }
 
 /// Warns, by stream of the source `source`, of the messages it delivered again unchanged since

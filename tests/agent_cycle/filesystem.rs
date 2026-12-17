@@ -243,8 +243,9 @@ impl CycleRig {
 
     /// Runs the whole runner, through its session, with `ctx` and `omp` the stand-in programs
     /// given, after [`Self::pretend_root`]: the session's user can write only its own transcript
-    /// directory, as the deployment guarantees, and the key file goes to the scratch directory,
-    /// since the test is not root.
+    /// directory, and read none of the fetch's own state, the cursors, the lags and the sources'
+    /// state, which a real `ctx fetch` of this test's user wrote, as the deployment guarantees;
+    /// and the key file goes to the scratch directory, since the test is not root.
     pub(crate) fn run_through_the_session(
         &self,
         ctx: &str,
@@ -271,7 +272,8 @@ impl CycleRig {
             "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\n\
              if [ \"$1\" = env ]; then shift; while [ \"${1#*=}\" != \"$1\" ]; do shift; done; fi\n\
              case \"$1\" in\n\
-             /usr/bin/test) if [ \"$2\" = -w ]; then case \"$3\" in */agent-sessions/ctx-agent-test-1) exit 0 ;; *) exit 1 ;; esac; fi ;;\n\
+             /usr/bin/test) if [ \"$2\" = -w ]; then case \"$3\" in */agent-sessions/ctx-agent-test-1) exit 0 ;; *) exit 1 ;; esac; fi\n\
+             if [ \"$2\" = -r ]; then case \"$3\" in */cursors.json|*/lag.json) exit 1 ;; esac; fi ;;\n\
              find) exit 0 ;;\n\
              esac\nexec \"$@\"\n",
         )?;
@@ -746,6 +748,116 @@ fn the_cycle_refuses_a_session_user_that_can_write_the_share() -> Result<()> {
     let output = rig.run()?;
     let result = assert_refused(&rig, &output, "can write");
     rig.remove()?;
+    result
+}
+
+/// The fetch's own state, the cursors, the lags and each file of the sources' state, can name
+/// what the deployment excludes, and no session reads it: a share where the session's user can
+/// read any of it starts no session, and the refusal names each file.
+#[test]
+fn the_cycle_refuses_a_session_user_that_can_read_the_fetchs_own_state() -> Result<()> {
+    let rig = CycleRig::new("fetch-state-readable")?;
+    rig.pretend_root()?;
+    let files = [
+        rig.data.join("cursors.json"),
+        rig.data.join("lag.json"),
+        rig.data.join("sources/echo/state.json"),
+    ];
+    std::fs::create_dir_all(rig.data.join("sources/echo"))?;
+    for file in &files {
+        std::fs::write(file, "{}\n")?;
+    }
+    rig.lock_share()?;
+    rig.lock_home()?;
+    rig.lock_xdg()?;
+    let output = rig.run()?;
+    let named = files
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect::<Vec<_>>();
+    let refused =
+        assert_refused(&rig, &output, "can read the fetch's own state: ").and_then(|()| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            ensure!(
+                named
+                    .iter()
+                    .all(|file| stderr.contains(&format!("{file} "))),
+                "the refusal does not name each of {named:?}: {stderr}"
+            );
+            Ok(())
+        });
+    rig.remove()?;
+    refused?;
+    Ok(())
+}
+
+/// What `fetch_state_readable` reports, run as this test's user standing in for the session's:
+/// each file of the fetch's own state it can read, and none it cannot, nor one under a
+/// directory of `sources/` it cannot list or search. A walk that cannot be handed to that user
+/// fails the check rather than passing it. Control: the same files open report each.
+#[test]
+fn the_fetch_state_check_reports_each_file_the_session_can_read() -> Result<()> {
+    let root = scratch("fetch-state-check")?;
+    let data = root.join("data");
+    let files = [
+        data.join("cursors.json"),
+        data.join("lag.json"),
+        data.join("sources/echo/state.json"),
+        data.join("sources/github/nested/watch.json"),
+    ];
+    let check = |stand_in: &str| -> Result<std::process::Output> {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{stand_in}\n{}\nfetch_state_readable",
+                script_function("fetch_state_readable")?
+            ))
+            .env("CTX_DATA_DIR", &data)
+            .output()
+            .context("running fetch_state_readable")
+    };
+    let as_this_user = "as_agent_user() { \"$@\"; }";
+    let result = (|| -> Result<()> {
+        for file in &files {
+            std::fs::create_dir_all(file.parent().context("no parent")?)?;
+            std::fs::write(file, "{}\n")?;
+        }
+        let open = check(as_this_user)?;
+        let mut reported = String::from_utf8(open.stdout)?
+            .lines()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        reported.sort();
+        let mut every = files.to_vec();
+        every.sort();
+        ensure!(
+            open.status.success() && reported == every,
+            "the open files were not each reported: {reported:?}"
+        );
+
+        for file in &files[..2] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000))?;
+        }
+        std::fs::set_permissions(&files[2], std::fs::Permissions::from_mode(0o000))?;
+        std::fs::set_permissions(
+            data.join("sources/github"),
+            std::fs::Permissions::from_mode(0o000),
+        )?;
+        let closed = check(as_this_user)?;
+        let said = String::from_utf8_lossy(&closed.stdout);
+        ensure!(
+            closed.status.success() && said.trim().is_empty(),
+            "files closed to the session's user were reported: {said}"
+        );
+
+        let failed = check("as_agent_user() { return 3; }")?;
+        ensure!(
+            !failed.status.success(),
+            "a walk that could not be handed to the session's user passed the check"
+        );
+        Ok(())
+    })();
+    remove_scratch(&root)?;
     result
 }
 
@@ -2699,6 +2811,9 @@ struct RootCycle<'a> {
     /// What `omp` writes to its standard output, and its exit status.
     events: &'a str,
     status: i32,
+    /// The mode of the fetch's own state on the share, root's, when there is any: the cursors,
+    /// the lags and one file of the sources' state.
+    state: Option<u32>,
 }
 
 const READABLE: &str = "20261108T182845Z-0000";
@@ -2729,6 +2844,14 @@ fn run_as_root(label: &str, cycle: &RootCycle<'_>) -> Result<(std::process::Outp
     std::fs::create_dir(&later)?;
     if let Some((window, shape)) = cycle.later {
         make_window(&later.join(window), shape)?;
+    }
+    if let Some(mode) = cycle.state {
+        std::fs::create_dir_all(rig.data.join("sources/echo"))?;
+        for file in ["cursors.json", "lag.json", "sources/echo/state.json"] {
+            let path = rig.data.join(file);
+            std::fs::write(&path, "{}\n")?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        }
     }
     rig.lock_share()?;
     rig.lock_home()?;
@@ -2831,6 +2954,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
                 listed: &[UNREADABLE],
                 events: &finished,
                 status: 0,
+                state: None,
             },
         )?;
         ensure!(
@@ -2850,6 +2974,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
             listed: &[UNREADABLE],
             events: &finished,
             status: 0,
+            state: None,
         },
     )?;
     ensure!(
@@ -2866,6 +2991,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
             listed: &[READABLE],
             events: &refused,
             status: 1,
+            state: None,
         },
     )?;
     ensure!(
@@ -2887,6 +3013,7 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
             listed: &[READABLE, UNREADABLE],
             events: &written,
             status: 0,
+            state: None,
         },
     )?;
     let passed = format!(
@@ -2897,6 +3024,174 @@ fn an_unreadable_window_fails_the_cycle_as_root() -> Result<()> {
         code == Some(1) && started == (true, false) && said.lines().any(|line| line == passed),
         "the cycle whose runner moved the marker past a window ctx-agent cannot read did not \
          fail naming it ({code:?}, sessions started: {started:?}): {said}"
+    );
+    Ok(())
+}
+
+/// The fetch's own state on the share, the cursors, the lags and the sources' state, which can
+/// name what the deployment excludes: where `ctx-agent` can read it, mode 0644, the cycle fails
+/// before its session, naming each file; closed to it, mode 0600 as the fetch writes it, the
+/// session starts and the cycle finishes. The session's user is a real second user, so each check
+/// is the kernel's.
+///
+/// Runs as root only where `CI=true` or `CTX_TEST_THROWAWAY_MACHINE=1`, as
+/// [`an_unreadable_window_fails_the_cycle_as_root`] does.
+#[test]
+#[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+fn the_fetchs_own_state_open_to_ctx_agent_fails_the_cycle_as_root() -> Result<()> {
+    let _user = AgentUser::make()?;
+    let finished = reported(&[READABLE]);
+    let cycle = |state| RootCycle {
+        windows: &[(READABLE, Shape::Open)],
+        later: None,
+        listed: &[READABLE],
+        events: &finished,
+        status: 0,
+        state: Some(state),
+    };
+    let (code, said, started) = root_cycle("as-root-state-open", &cycle(0o644))?;
+    let refusal = said
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                "run-cycle: refusing to start the session: ctx-agent can read the fetch's own state: ",
+            )
+        })
+        .unwrap_or_default();
+    ensure!(
+        code == Some(1)
+            && started == (false, false)
+            && ["cursors.json ", "lag.json ", "sources/echo/state.json "]
+                .iter()
+                .all(|file| refusal.contains(file)),
+        "the cycle did not fail before its session, naming each file of the fetch's state \
+         ctx-agent can read ({code:?}, sessions started: {started:?}): {said}"
+    );
+    let (code, said, started) = root_cycle("as-root-state-closed", &cycle(0o600))?;
+    ensure!(
+        code == Some(0) && started == (true, false) && !said.contains("fetch's own state"),
+        "the cycle did not start its session over the fetch's state closed to ctx-agent \
+         ({code:?}, sessions started: {started:?}): {said}"
+    );
+    Ok(())
+}
+
+/// A `ctx fetch` as root writes the cursors and the lags for root alone, and closes to every
+/// other user a file of the sources' state left open, as it found the lags too: `ctx-agent`
+/// cannot read any of them. Root still reads them: `ctx cursor show` gives the stream's cursor,
+/// and a second fetch moves on from it. Control: `ctx-agent` reads the window the fetch
+/// published, and reads the cursors once they are opened to it, so a read it is refused is the
+/// file's mode.
+///
+/// Runs as root only where `CI=true` or `CTX_TEST_THROWAWAY_MACHINE=1`, as
+/// [`an_unreadable_window_fails_the_cycle_as_root`] does.
+#[test]
+#[ignore = "makes and removes the user ctx-agent: runs as root only with CI=true or CTX_TEST_THROWAWAY_MACHINE=1"]
+fn the_fetch_closes_its_own_state_to_ctx_agent_as_root() -> Result<()> {
+    let _user = AgentUser::make()?;
+    let root = scratch("as-root-fetch-state")?;
+    let result = fetch_state_as_root(&root);
+    remove_scratch(&root)?;
+    result
+}
+
+fn fetch_state_as_root(root: &std::path::Path) -> Result<()> {
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))?;
+    let tree = root.join("tree");
+    let data = root.join("data");
+    std::fs::create_dir_all(&tree)?;
+    std::fs::create_dir_all(data.join("sources/echo"))?;
+    std::fs::write(
+        tree.join("ctx.toml"),
+        "version = 1\nid = \"example\"\n\n[[sources]]\nid = \"echo\"\nkind = \"echo\"\nscheme = \"echo\"\nstreams = [\"C0EXAMPLE01\"]\n",
+    )?;
+    let left_open = data.join("sources/echo/left-open.json");
+    std::fs::write(&left_open, "{}\n")?;
+    std::fs::write(data.join("lag.json"), r#"{"version":1,"sources":{}}"#)?;
+    for file in [&left_open, &data.join("lag.json")] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))?;
+    }
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let path = format!(
+        "{}:{}",
+        fixtures.display(),
+        std::env::var("PATH").context("PATH is not set")?
+    );
+    let ctx = |arguments: &[&str]| -> Result<serde_json::Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_ctx"))
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", root)
+            .env("CTX_DATA_DIR", &data)
+            .env("CTX_STATE_DIR", root.join("state"))
+            .arg("--json")
+            .arg("--memory")
+            .arg(&tree)
+            .args(arguments)
+            .output()
+            .with_context(|| format!("running ctx {arguments:?}"))?;
+        ensure!(
+            output.status.success(),
+            "ctx {arguments:?} failed as root: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let agent_reads = |file: &std::path::Path| -> Result<bool> {
+        Ok(Command::new("setpriv")
+            .args([
+                "--reuid=ctx-agent",
+                "--regid=ctx-agent",
+                "--clear-groups",
+                "cat",
+            ])
+            .arg(file)
+            .output()
+            .context("running cat as ctx-agent")?
+            .status
+            .success())
+    };
+
+    let first = ctx(&["fetch"])?;
+    let window = first
+        .pointer("/data/window")
+        .and_then(serde_json::Value::as_str)
+        .context("the fetch names no window")?
+        .to_owned();
+    let proposed = first
+        .pointer("/data/sources/echo/streams/C0EXAMPLE01/cursor_next")
+        .and_then(serde_json::Value::as_str)
+        .context("the fetch proposes no cursor")?
+        .to_owned();
+    let cursors = data.join("cursors.json");
+    for file in [&cursors, &data.join("lag.json"), &left_open] {
+        ensure!(
+            !agent_reads(file)?,
+            "ctx-agent can read {} after a fetch",
+            file.display()
+        );
+    }
+    ensure!(
+        agent_reads(&data.join("windows").join(&window).join("manifest.json"))?,
+        "ctx-agent cannot read the window the fetch published, so the probe proves nothing"
+    );
+    let shown = ctx(&["cursor", "show"])?;
+    ensure!(
+        shown.to_string().contains(&proposed),
+        "ctx cursor show, as root, does not give the cursor {proposed}: {shown}"
+    );
+    let second = ctx(&["fetch"])?;
+    ensure!(
+        second
+            .pointer("/data/sources/echo/streams/C0EXAMPLE01/cursor_used")
+            .and_then(serde_json::Value::as_str)
+            == Some(proposed.as_str()),
+        "the second fetch, as root, did not move on from the cursor {proposed}: {second}"
+    );
+    std::fs::set_permissions(&cursors, std::fs::Permissions::from_mode(0o644))?;
+    ensure!(
+        agent_reads(&cursors)?,
+        "ctx-agent cannot read the cursors opened to it, so the probe proves nothing"
     );
     Ok(())
 }

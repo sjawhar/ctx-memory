@@ -9,7 +9,7 @@ use anyhow::{bail, Context as _, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::write_replace;
+use crate::atomic::write_private;
 
 use super::super::{token_cursor, window_start, TokenCursor, Warning};
 
@@ -149,7 +149,7 @@ impl State {
     pub(super) fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join(STATE_FILE);
         let bytes = serde_json::to_vec_pretty(self).context("serializing the GitHub state")?;
-        write_replace(&path, &bytes)
+        write_private(&path, &bytes)
     }
 }
 
@@ -161,9 +161,11 @@ pub(super) type FeedKey = (DateTime<Utc>, u64);
 /// A run that finishes names `feed=<window end>,head=<sha>@<window end>`, or the window end
 /// alone when the default branch has no commit. A run that stops names where the issues feed
 /// resumes and the time the stream is stored through:
-/// `feed=<time>,issue=<number>[,head=<sha>]@<stored>` when it finished issues, or
-/// `feed=<window end>[,head=<sha>][,reading=<sha>:<pages>]@<stored>` when it finished every
-/// issue but not the commits. Cursors an earlier build wrote still parse: a bare time, and
+/// `feed=<time>,issue=<number>[,past=<count>][,head=<sha>]@<stored>` when it finished issues,
+/// or `feed=<window end>[,head=<sha>][,reading=<sha>:<pages>]@<stored>` when it finished every
+/// issue but not the commits. `past` counts the issues of that second after `issue`, or from
+/// its start, that the stream passed and that a pattern names, which the cursor names no other
+/// way ([`Skip`]). Cursors an earlier build wrote still parse: a bare time, and
 /// `<resume>@<stored>`.
 ///
 /// The feed's position cannot stall. Issues are finished in the order of `(updated_at,
@@ -187,6 +189,10 @@ pub(super) struct Position {
     /// …except, among those changed in that very second, the ones numbered up to this one,
     /// which an earlier run finished.
     pub(super) after: Option<u64>,
+    /// How many issues of that second after `after`, or from its start, the stream passed that a
+    /// pattern names: the cursor names none of them, and this count tells it from the cursor it
+    /// was moved on from, so an issue the state keeps beside it ([`Skip`]) applies to it alone.
+    pub(super) past: u64,
     /// The follow-ups changed since this time are listed again, and so are the commits since
     /// it when no head is known: a comment on an issue a run did not finish can be anywhere
     /// after it.
@@ -238,6 +244,7 @@ impl Position {
             return Ok(Self {
                 resume: start,
                 after: None,
+                past: 0,
                 stored: start,
                 head: None,
                 reading: None,
@@ -247,6 +254,7 @@ impl Position {
             TokenCursor::Time(time) => Ok(Self {
                 resume: time,
                 after: None,
+                past: 0,
                 stored: time,
                 head: None,
                 reading: None,
@@ -261,6 +269,7 @@ impl Position {
                     resume: parse_time(token)
                         .with_context(|| format!("parsing source cursor {cursor}"))?,
                     after: None,
+                    past: 0,
                     stored,
                     head: None,
                     reading: None,
@@ -277,13 +286,14 @@ impl Position {
         }
     }
 
-    /// Reads `<time>[,issue=<number>][,head=<sha>][,reading=<sha>:<pages>|,comparing=<sha>:<pages>]`.
+    /// Reads `<time>[,issue=<number>][,past=<count>][,head=<sha>][,reading=<sha>:<pages>|,comparing=<sha>:<pages>]`.
     fn fields(fields: &str, stored: DateTime<Utc>) -> Result<Self> {
         let mut parts = fields.split(',');
         let resume = parse_time(parts.next().unwrap_or_default())?;
         let mut position = Self {
             resume,
             after: None,
+            past: 0,
             stored,
             head: None,
             reading: None,
@@ -293,6 +303,9 @@ impl Position {
                 Some(("issue", number)) => {
                     position.after =
                         Some(number.parse().with_context(|| format!("issue {number}"))?);
+                }
+                Some(("past", count)) => {
+                    position.past = count.parse().with_context(|| format!("past {count}"))?;
                 }
                 Some(("head", sha)) if is_sha(sha) => position.head = Some(sha.to_owned()),
                 Some(("reading", reading)) => {
@@ -309,7 +322,7 @@ impl Position {
 
     /// The cursor that names this position.
     pub(super) fn cursor(&self) -> String {
-        if self.after.is_none() && self.head.is_none() && self.reading.is_none() {
+        if self.after.is_none() && self.past == 0 && self.head.is_none() && self.reading.is_none() {
             return if self.resume == self.stored {
                 rfc3339(self.stored)
             } else {
@@ -319,6 +332,9 @@ impl Position {
         let mut fields = vec![format!("feed={}", rfc3339(self.resume))];
         if let Some(number) = self.after {
             fields.push(format!("issue={number}"));
+        }
+        if self.past > 0 {
+            fields.push(format!("past={}", self.past));
         }
         if let Some(head) = &self.head {
             fields.push(format!("head={head}"));

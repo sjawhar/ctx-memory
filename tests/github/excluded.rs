@@ -210,3 +210,60 @@ fn a_repository_a_pattern_comes_to_exclude_keeps_no_cursor_in_the_window() -> Re
     }
     Ok(())
 }
+
+/// The cursor a fetch was given reaches its window's manifest as `cursor_used`, so one written
+/// before a pattern named the issue it resumes after is written there without that issue, as the
+/// source holds it, and so is the cursor the source proposes. Control: with no pattern, the
+/// manifest holds the cursor as given.
+#[test]
+fn the_manifest_holds_no_excluded_issue_in_the_cursor_a_fetch_used() -> Result<()> {
+    let old = "feed=2026-10-26T12:00:00Z,issue=1@2026-10-01T00:00:00Z";
+    for patterned in [false, true] {
+        let (api, _) = Busy {
+            issues: vec![busy_issue(1, "2026-10-26T12:00:00Z")],
+            ..Busy::default()
+        }
+        .serve()?;
+        let root = scratch(&format!("cursor-used-{patterned}"))?;
+        std::fs::create_dir_all(root.join("data"))?;
+        std::fs::write(
+            root.join("data/cursors.json"),
+            serde_json::json!({"version": 1, "sources": {"github": {"github:example-org/busy": {
+                "cursor": old, "window": "20261026T000000Z-0000"}}}})
+            .to_string(),
+        )?;
+        let pattern = [("CTX_EXCLUDE", "github:example-org/busy#1")];
+        let environment: &[(&str, &str)] = if patterned { &pattern } else { &[] };
+        let output = fetch_with(
+            api,
+            &root,
+            "2026-10-27T00:00:00Z",
+            Some(1),
+            &[],
+            environment,
+        )?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest: Value = serde_json::from_str(&manifest_text(&root, &output)?)?;
+        let used = manifest
+            .pointer("/sources/github/streams/github:example-org~1busy/cursor_used")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if patterned {
+            let said = serde_json::to_string(&manifest)?;
+            assert!(!said.contains("issue=1"), "{said}");
+            assert_eq!(
+                used.as_deref(),
+                Some("feed=2026-10-26T12:00:00Z,past=1@2026-10-01T00:00:00Z"),
+                "{manifest}"
+            );
+        } else {
+            assert_eq!(used.as_deref(), Some(old), "{manifest}");
+        }
+    }
+    Ok(())
+}
