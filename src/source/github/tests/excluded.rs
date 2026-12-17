@@ -74,6 +74,60 @@ fn a_repository_github_names_in_mixed_case_is_excluded_by_a_lower_case_pattern()
     Ok(())
 }
 
+/// A pattern in lower case names an item of a repository GitHub names in mixed case,
+/// `Example-Org/Busy`: the cursor of a stream the budget stops right after issue 2 names no
+/// issue, since a cursor may not name one a pattern names. So the patterns the run reads its
+/// cursors by fold case as the listing's do ([`super::super::rule_exclusion`]). The fetch, not
+/// the source, drops the records such a pattern names ([`crate::fetch`]). Control: with no
+/// pattern, the cursor names issue 2.
+#[test]
+fn a_lower_case_pattern_names_an_item_of_a_repository_github_names_in_mixed_case() -> Result<()> {
+    let base = api_base();
+    let subject = repo("Example-Org", "Busy");
+    let stream = stream_id(&subject);
+    let second = "2026-10-25T10:00:00Z";
+    for patterned in [false, true] {
+        let fake = FakeGithub {
+            repos: BTreeMap::from([(1, vec![subject.clone()])]),
+            ..FakeGithub::default()
+        };
+        let feed = page(vec![issue(1, second), issue(2, second), issue(3, second)]);
+        for since in [SINCE, second] {
+            fake.page(&issues_url(&base, &subject, since), feed.clone());
+        }
+        for number in 1..=3 {
+            fake.page(
+                &issue_comments_url(&base, &subject, number),
+                page(Vec::new()),
+            );
+        }
+        let mut request = request(BTreeMap::from([(stream.clone(), CURSOR.to_owned())]))?;
+        if patterned {
+            request.exclude = vec!["github:example-org/busy#2".to_owned()];
+        }
+        // A budget of 3, one feed page and two issues' comments, stops the stream after issue 2.
+        let outcome = run(&fake, &request, &config(vec![1], 3, 2000))?;
+
+        let said = outcome
+            .warnings
+            .iter()
+            .map(|warning| warning.message.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            said.iter()
+                .any(|warning| warning.contains("request budget")),
+            "patterned {patterned}: the budget did not stop the stream: {said:?}"
+        );
+        let cursor = cursor_of(&outcome, &stream)?.unwrap_or_default();
+        assert_eq!(
+            cursor.contains("issue=2"),
+            !patterned,
+            "patterned {patterned}: {cursor}"
+        );
+    }
+    Ok(())
+}
+
 /// Whether a GraphQL request the source sent asks about a repository called `owner/name`.
 fn asked_about(fake: &FakeGithub, owner: &str, name: &str) -> bool {
     fake.graphql_log.borrow().iter().any(|request| {

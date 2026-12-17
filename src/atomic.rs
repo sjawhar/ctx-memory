@@ -240,12 +240,13 @@ fn entries(dir: &OwnedFd) -> std::io::Result<Vec<(CString, u8)>> {
     }
     let mut names = Vec::new();
     let read = loop {
-        // `readdir` answers null both at the end and on an error; only errno tells them apart.
-        unsafe { *libc::__errno_location() = 0 };
+        // `readdir` answers null both at the end and on an error; only errno tells them apart,
+        // and the `errno` crate reads and writes it on every platform this builds for.
+        errno::set_errno(errno::Errno(0));
         // `stream` is the open stream `fdopendir` gave.
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
-            let error = std::io::Error::last_os_error();
+            let error = std::io::Error::from(errno::errno());
             break if error.raw_os_error() == Some(0) {
                 Ok(())
             } else {
