@@ -19,7 +19,7 @@ characters):
 | Path | What it holds |
 | --- | --- |
 | `tree/` | the graph tree the run starts from: `ctx.toml`, `rules.md`, `schemas/`, the records |
-| `data/windows/` | the stored windows of the case's threads, each `<window>/manifest.json` and `records.jsonl` as the fetch writes them; `data/` may hold the rest of a data directory, such as `sources.json` |
+| `data/windows/` | the stored windows of the case's threads, each `<window>/manifest.json` and `records.jsonl` as the fetch writes them; `data/` may hold what else the fetch writes in a data directory, such as `sources.json`, and none of the runner's own state (`agent-sessions/`, `marker.json`, `marker-page.json`) |
 | `threads.txt` | the case's threads, one pointer a line, as `run-cycle.sh replay` reads them |
 | `expect.txt` | each expected end state, one a line: `<record path>\t<field>\t<value>[\t<claim>]` |
 | `labels.json` | where the case came from and who labelled it (`source`, `labeller`), its `unit` when it shares one with other cases, and anything else its builder records |
@@ -83,8 +83,12 @@ names Ada and states the commitment. Without `added`, a record the case's tree a
 meet the group once the run changes it, so a group that asks for a new record says `added yes`.
 `**\t!cites\t<pointer>` asks that no record cite a message that should make none. The run passes
 when the runner exited 0, a replay's worker sessions finished every thread they were given (and
-were given at least one), the engine left no work, and every line holds; so a run that does
-nothing fails every case. `evals/score.jq` is the scorer.
+were given at least one), the engine left no work, and every line holds. That work is read from
+the run's own state, so a run that does nothing fails every case: a case whose `data/` holds the
+runner's state (`agent-sessions/`, `marker.json`, `marker-page.json`) is refused, a replay counts
+only the sessions named for its own run (`CTX_EXECUTION`), and a windows run starts only once
+`ctx pending` lists a message of each of the case's threads; each refusal leaves the run with no
+verdict. `evals/score.jq` is the scorer.
 
 A blank line and a line that starts with `#` are no expectation. A line of fewer than three
 columns or more than four (a claim holds no tab), a `!` that names no field, the field `claims`

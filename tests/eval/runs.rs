@@ -192,6 +192,35 @@ fn a_replay_that_did_not_finish_its_threads_fails() -> Result<()> {
     Ok(())
 }
 
+/// A replay's work is read from this run's own sessions alone, those named for its
+/// `CTX_EXECUTION`: a result of another execution's session in the data directory, though it
+/// finished the case's thread, is no work of this run, which started none and fails.
+#[test]
+fn only_the_runs_own_sessions_count_as_its_work() -> Result<()> {
+    let rig = Rig::new("eval-foreign-result")?;
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5"],
+        &[
+            ("STUB_WRITE", "1"),
+            ("STUB_NO_RESULT", "1"),
+            ("STUB_FOREIGN_RESULT", "1"),
+        ],
+    )?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    // None of the case's 1 thread taken; 2 of 2 expectations met.
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: fail "),
+        &["none"],
+        &["1", "2", "2"],
+    )?;
+    assert_eq!(rig.run_json("out")?.get("assigned"), Some(&json!(0)));
+    Ok(())
+}
+
 /// The control: the same case with a runner that writes nothing fails, and names what it wanted.
 #[test]
 fn a_run_whose_runner_does_not_write_the_expected_change_fails() -> Result<()> {

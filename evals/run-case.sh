@@ -17,7 +17,7 @@
 #                --json` of the end state; added is a path the diff shows as created (status A); a
 #                path the end state lacks has exists false; a markdown record ctx cannot read
 #                there exits 3
-#   results.jsonl the runner's session results (kind, threads, done, status, cost, turns)
+#   results.jsonl the session results of this run (CTX_EXECUTION's): kind, threads, done, status, cost, turns
 #   run.json     {engine, exit, cycles, started, ended, base, head, left, port, threads,
 #                thread_keys, requested, gaps, assigned, undone}: left is the work the engine left
 #                with no progress, or null; threads the number of the case's pointers; thread_keys
@@ -138,6 +138,14 @@ git -C "$scratch/source" commit -qm 'Eval case tree' || fail_setup 'cannot commi
 # record delta the fetch would have written beside it.
 cp -R "$case_dir/data" "$scratch/data"
 refuse_symlinks "$scratch/data" data
+# The runner's own state is no case's input: its sessions' files under agent-sessions/ and the
+# marker and page record the windows engine moves are what this script reads as the run's work,
+# so a case whose data held one would start with work done, and a run that did nothing could pass.
+held=''
+for name in agent-sessions marker.json marker-page.json; do
+    [ ! -e "$scratch/data/$name" ] || held="$held${held:+, }data/$name"
+done
+[ -z "$held" ] || fail_setup "the case's data holds the runner's own state: $held"
 # Every ctx call but the runner's reads this copy and no server: an empty CTX_SERVER also sets
 # aside a server a user config names.
 local_ctx() {
@@ -254,6 +262,17 @@ replay)
     done
     ;;
 windows)
+    # The run starts from windows that hold the case's work: ctx pending, as the runner first
+    # reads it, lists a message of each of the case's threads. A thread it lists none of is past
+    # the marker already, so a run that did nothing would leave no window pending for it.
+    pending_answer="$(ctx pending --json --threads 2>/dev/null)" ||
+        fail_setup 'ctx pending failed, so the windows the run starts from are unknown'
+    unlisted="$(printf '%s' "$pending_answer" | jq -r --argjson keys "$thread_keys" '
+        [.data.threads[]?.thread_key | strings] as $listed
+        | [$keys[] | select(. as $key | $listed | index($key) | not)] | join(", ")')" ||
+        fail_setup 'cannot read the threads ctx pending lists'
+    [ -z "$unlisted" ] ||
+        fail_setup "ctx pending lists no message of the case's thread(s) $unlisted before the first cycle"
     while :; do
         before="$(marker_state)"
         CTX_INGEST_MODE=windows runner
@@ -322,8 +341,17 @@ while IFS= read -r path; do
     fi
 done <"$scratch/paths"
 
-set -- "$scratch"/data/agent-sessions/*.result.json
-if [ -f "$1" ]; then
+# This run's sessions' results, those named for its CTX_EXECUTION as run-cycle.sh names them:
+# the run's own name, alone or followed by `.` (a later task attempt, a thread round's or a pass's
+# session) or by `-retry`. Another session's result is no work of this run.
+set --
+for result in "$scratch"/data/agent-sessions/*.result.json; do
+    session="${result##*/}"
+    case "${session%.result.json}" in
+    "$run" | "$run".* | "$run"-retry) [ ! -f "$result" ] || set -- "$@" "$result" ;;
+    esac
+done
+if [ "$#" -gt 0 ]; then
     jq -c '{session, kind, threads, done, status, cost, turns}' "$@" >"$out/results.jsonl" ||
         fail_setup 'cannot read the sessions'"'"' results'
 else

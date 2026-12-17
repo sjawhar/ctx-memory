@@ -130,14 +130,21 @@ if [ "${STUB_BREAK_RECORD:-0}" = 1 ]; then
     git -C "$work/tree" push -q origin HEAD:main
     rm -rf "$work"
 fi
-# The session results: STUB_RESULTS, a JSON array of them, one result file each. Else a replay's
-# worker reports the threads it was given and finished, as runner/lib/sessions.sh's session result
-# does: all of them, none when STUB_SKIP_THREADS is 1, and no result at all when STUB_NO_RESULT is
-# 1, as a runner that started no session.
+# The session results: STUB_RESULTS, a JSON array of them, one result file each, named as this
+# run's sessions are (`<CTX_EXECUTION>.<name>`). Else a replay's worker reports the threads it was
+# given and finished, as runner/lib/sessions.sh's session result does: all of them, none when
+# STUB_SKIP_THREADS is 1, and no result at all when STUB_NO_RESULT is 1, as a runner that started
+# no session. STUB_FOREIGN_RESULT=1 adds the result of another execution's session, one that
+# finished the case's thread, as a data directory another run shares would hold.
+if [ "${STUB_FOREIGN_RESULT:-0}" = 1 ]; then
+    mkdir -p "$CTX_DATA_DIR/agent-sessions"
+    printf '%s\n' '{"session":"eval-other-1","kind":"worker","threads":["echo:C0EXAMPLE01/100"],"done":[{"thread":"echo:C0EXAMPLE01/100","dispositions":[]}],"status":0,"cost":0.01,"turns":1}' \
+        >"$CTX_DATA_DIR/agent-sessions/eval-other-1.result.json"
+fi
 if [ -n "${STUB_RESULTS:-}" ]; then
     mkdir -p "$CTX_DATA_DIR/agent-sessions"
     printf '%s' "$STUB_RESULTS" | jq -c '.[]' |
-        awk -v dir="$CTX_DATA_DIR/agent-sessions" '{file = dir "/stub-" NR ".result.json"; print > file; close(file)}'
+        awk -v dir="$CTX_DATA_DIR/agent-sessions" -v run="$CTX_EXECUTION" '{file = dir "/" run ".stub-" NR ".result.json"; print > file; close(file)}'
 elif [ "${1:-}" = replay ] && [ "${STUB_NO_RESULT:-0}" != 1 ]; then
     mkdir -p "$CTX_DATA_DIR/agent-sessions"
     # The worker finishes the thread keys the server names for its pointers, as a real session

@@ -221,6 +221,69 @@ fn a_case_tree_holding_git_has_no_verdict_and_touches_no_repository() -> Result<
     Ok(())
 }
 
+/// A case's data is its windows and what the fetch writes beside them, never the runner's own
+/// state: the harness reads a run's work from `agent-sessions/` and the markers, so a case that
+/// held them would start with work done. A stale session result that finished the case's thread,
+/// a marker and a page record each leave the run with no verdict, though the runner here starts
+/// no session and moves no marker.
+#[test]
+fn a_case_whose_data_holds_runner_output_has_no_verdict() -> Result<()> {
+    for (label, held, body) in [
+        (
+            "eval-data-sessions",
+            "agent-sessions/cycle-old.result.json",
+            r#"{"session":"cycle-old","kind":"worker","threads":["echo:C0EXAMPLE01/100"],"done":[{"thread":"echo:C0EXAMPLE01/100","dispositions":[]}],"status":0,"cost":0.01,"turns":1}"#,
+        ),
+        (
+            "eval-data-marker",
+            "marker.json",
+            r#"{"version":1,"window":"20261125T030000Z-0000","advanced_at":"2026-01-01T00:00:00Z","by":"old"}"#,
+        ),
+        (
+            "eval-data-page",
+            "marker-page.json",
+            r#"{"version":1,"window":"w","worked":1,"last":{"ts":"2026-01-01T00:00:00Z","pointer":"echo:C0EXAMPLE01/100"},"recorded_at":"2026-01-01T00:00:00Z","by":"old"}"#,
+        ),
+    ] {
+        let rig = Rig::new(label)?;
+        let file = rig.cases.join(CASE).join("data").join(held);
+        fs::create_dir_all(file.parent().context("a parent")?)?;
+        fs::write(&file, format!("{body}\n"))?;
+        let output = rig.run(
+            "out",
+            "1",
+            &["--max-cost", "5"],
+            &[("STUB_WRITE", "1"), ("STUB_NO_RESULT", "1")],
+        )?;
+        let printed = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{label}: {printed}");
+        let named = format!("data/{}", held.split('/').next().unwrap_or(held));
+        no_verdict_twice(&printed, &[&named], &[]).context(label)?;
+        assert_eq!(rig.calls(), "", "{label}: no runner started: {printed}");
+    }
+    Ok(())
+}
+
+/// Under the windows engine the run starts only once `ctx pending` lists a message of each of the
+/// case's threads: a pending answer that lists none of them, as one whose marker is already past
+/// them would, leaves the run with no verdict before the runner starts, where a run that then did
+/// nothing would be read as having nothing left to do.
+#[test]
+fn a_windows_run_whose_pending_lists_none_of_the_cases_threads_has_no_verdict() -> Result<()> {
+    let rig = Rig::new("eval-pending-threads")?;
+    let output = rig.run(
+        "out",
+        "1",
+        &["--max-cost", "5", "--engine", "windows"],
+        &[("STUB_WRITE", "1"), ("STUB_PENDING_NO_THREADS", "1")],
+    )?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    no_verdict_twice(&printed, &["pending", "echo:C0EXAMPLE01/100"], &[])?;
+    assert_eq!(rig.calls(), "", "no runner started: {printed}");
+    Ok(())
+}
+
 /// The image's ctx must be the one the eval reads results by: an older server refuses the
 /// engine's correct write for a link the case already held, so the run would be no reading of the
 /// engine. A ctx on PATH that answers `--version` with an older one stands in for such an image,
@@ -394,13 +457,16 @@ fn an_invalid_review_array_has_no_verdict() -> Result<()> {
     Ok(())
 }
 
+/// A `ctx pending` that answers a cycle with no window array leaves the run with no verdict. The
+/// stand-in answers so only the windows the runner reads; the run's first read, of the threads
+/// the case starts with (`--threads`), goes to the real ctx.
 #[test]
 fn a_pending_answer_without_a_window_array_has_no_verdict() -> Result<()> {
     let rig = Rig::new("eval-pending-shape")?;
     support::write_executable(
         &rig.bin.join("ctx"),
         &format!(
-            "#!/bin/sh\ncase \" $* \" in\n*' pending '*) echo '{{\"data\":{{}}}}'; exit 0 ;;\nesac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in\n*' --threads '*) ;;\n*' pending '*) echo '{{\"data\":{{}}}}'; exit 0 ;;\nesac\nexec '{}' \"$@\"\n",
             env!("CARGO_BIN_EXE_ctx")
         ),
     )?;
