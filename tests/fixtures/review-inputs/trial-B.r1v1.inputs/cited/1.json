@@ -1,1 +1,0 @@
-{"version":1,"command":"resolve","data":{"results":[{"input":"echo:C0EXAMPLE00/1001","pointer":"echo:C0EXAMPLE00/1001","text":"[2026-11-05T00:00:00+00:00] ada [reply in thread echo:C0EXAMPLE00/1000]\necho:C0EXAMPLE00/1001\nBundles not done yet; the packager still fails.","records":[{"pointer":"echo:C0EXAMPLE00/1001","ts":"2026-11-05T00:00:00.000000000Z"}],"error":null}]}}
