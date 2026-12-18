@@ -48,6 +48,7 @@ const FUNCTIONS: &[&str] = &[
     "drainable_reviews",
     "last_model_message",
     "last_answer_line",
+    "result_lines",
     "load_thread_state",
     "save_thread_state",
     "prune_thread_state",

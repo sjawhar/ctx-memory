@@ -524,6 +524,41 @@ last_answer_line() {
 		sed -e 's/^[[:space:]*_`]*//' -e 's/[[:space:]*_`]*$//' -e '/^$/d' | tail -n 1
 }
 
+# Each line of every message the model sent in the session whose captured stdout is in $1 that
+# starts with `$2 `, in order, as one line of compact JSON each: {"text": <the line after that
+# prefix>, "saved": [<record path>…], "final": <true or false>}. A line is read as
+# last_answer_line reads the last one: the message's text joined, cut into lines, each with
+# Markdown emphasis and backticks taken off both ends, and blank lines passed over. "saved" lists,
+# sorted, each path that a record tool's call the server took (a tool_execution_end of
+# ctx_record_put or ctx_record_rm that is not an error) names in its change evidence
+# (runner/ctx-record.ts's details.changes, from ctx's answer) before the message that holds the
+# line ended: omp writes those events from the tool's result, so the model cannot write one, and a
+# call its time limit aborted is an error with no change evidence. "final" is true only for the
+# last line of the last message, and only when $3 is "final", which the caller gives when
+# judge_session found that message a final answer. A line that is not JSON is passed over.
+result_lines() {
+	jq -Rnc --arg prefix "$2 " --arg final "${3-}" '
+		def stripped: sub("^[[:space:]*_`]+"; "") | sub("[[:space:]*_`]+$"; "");
+		reduce (inputs | fromjson? | objects) as $event ({saved: {}, messages: []};
+			if $event.type == "tool_execution_end" and ($event.toolName | IN("ctx_record_put", "ctx_record_rm"))
+				and $event.isError == false then
+				reduce ($event.result | objects | .details | objects | .changes | arrays | .[] | objects | .path | strings)
+					as $path (.; .saved[$path] = true)
+			elif $event.type == "message_end" and ($event.message | type) == "object"
+				and $event.message.role == "assistant" then
+				([$event.message.content | arrays | .[] | objects | select(.type == "text") | .text | strings] | join("")
+					| split("\n") | map(stripped | select(length > 0))) as $lines
+				| [$lines | to_entries[] | select(.value | startswith($prefix))] as $found
+				| .messages += [{count: ($lines | length), found: $found,
+					saved: (if ($found | length) > 0 then .saved | keys else [] end)}]
+			else . end)
+		| .messages | (length - 1) as $last
+		| to_entries[] | .key as $index | .value as $message
+		| $message.found[]
+		| {text: (.value | ltrimstr($prefix)), saved: $message.saved,
+			final: ($final == "final" and $index == $last and .key == $message.count - 1)}' "$1"
+}
+
 # How session $1 ended, as one line of JSON on standard output, {"status": <n>, "stop": <word>,
 # "stop_reason": <text>}, with one line on standard error that says why when it did not finish
 # its work. "status" is the exit status the session counts as: omp's ($1.status, wait_sessions'),

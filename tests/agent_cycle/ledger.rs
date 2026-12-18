@@ -6,9 +6,11 @@
 //! marker move with how many ledger lines were written by then; those that use a `CycleRig` run
 //! the whole runner on `filesystem.rs`'s rig.
 //!
-//! The cases where a read was refused are in `refusals`.
+//! The cases where a read was refused are in `refusals`, and those of a session its time limit
+//! stopped in `time_limit`.
 
 mod refusals;
+mod time_limit;
 
 use anyhow::{ensure, Context as _, Result};
 use serde_json::{json, Value};

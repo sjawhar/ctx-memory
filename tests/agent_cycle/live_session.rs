@@ -431,6 +431,42 @@ fn serve_catalog(stream: &mut TcpStream) -> Result<()> {
     Ok(())
 }
 
+/// Pushes the content blocks of a tool step that asks for `tool` with `input`: its `text`, when
+/// it has one, as a block of its own before the tool call, as a model does that writes a line and
+/// goes on, then the call. Answers the index of the call's block.
+fn push_tool_blocks(
+    events: &mut Vec<Value>,
+    step: usize,
+    (tool, input): (&Value, &Value),
+    text: Option<&Value>,
+) -> usize {
+    let mut index = 0;
+    if let Some(text) = text {
+        events.extend([
+            json!({
+                "type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}
+            }),
+            json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": text}
+            }),
+            json!({"type": "content_block_stop", "index": 0}),
+        ]);
+        index = 1;
+    }
+    events.extend([
+        json!({
+            "type": "content_block_start", "index": index,
+            "content_block": {"type": "tool_use", "id": format!("toolu_{step}"), "name": tool, "input": {}}
+        }),
+        json!({
+            "type": "content_block_delta", "index": index,
+            "delta": {"type": "input_json_delta", "partial_json": input.to_string()}
+        }),
+    ]);
+    index
+}
+
 fn serve_one(
     stream: TcpStream,
     steps: &[Value],
@@ -488,6 +524,8 @@ fn serve_one(
             "usage": {"input_tokens": answer.get("input_tokens").cloned().unwrap_or(json!(1)), "output_tokens": 1}
         }
     })];
+    // The index of the turn's last content block, which a tool step with text moves to 1.
+    let mut last_block = 0;
     let stop_reason = if let Some(kind) = answer.get("stream_error") {
         events.push(json!({
             "type": "error",
@@ -495,14 +533,7 @@ fn serve_one(
         }));
         None
     } else if let (Some(tool), Some(input)) = (answer.get("tool"), answer.get("input")) {
-        events.push(json!({
-            "type": "content_block_start", "index": 0,
-            "content_block": {"type": "tool_use", "id": format!("toolu_{step}"), "name": tool, "input": {}}
-        }));
-        events.push(json!({
-            "type": "content_block_delta", "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": input.to_string()}
-        }));
+        last_block = push_tool_blocks(&mut events, step, (tool, input), answer.get("text"));
         Some("tool_use")
     } else {
         events.push(json!({
@@ -515,7 +546,7 @@ fn serve_one(
         Some("end_turn")
     };
     if let Some(stop_reason) = stop_reason {
-        events.push(json!({"type": "content_block_stop", "index": 0}));
+        events.push(json!({"type": "content_block_stop", "index": last_block}));
         events.push(json!({
             "type": "message_delta",
             "delta": {"stop_reason": stop_reason, "stop_sequence": null},
@@ -1184,6 +1215,104 @@ fn a_removals_puts_reach_the_record_change_reducer() -> Result<()> {
             {"path": "projects/put.md", "changed": true},
             {"path": "projects/unchanged.md", "changed": false}
         ])
+    );
+    Ok(())
+}
+
+/// What the runner reads of a windows-mode session's `window-result` lines (`result_lines`), from
+/// the pinned omp's own events, each line with the paths an accepted write named before it.
+fn read_result_lines(events: &str) -> Result<Vec<Value>> {
+    use std::io::Write;
+    let function = crate::fixtures::script_function("result_lines")?;
+    let mut child = Command::new("sh")
+        .args(["-eu", "-c"])
+        .arg(format!(
+            "{function}\nresult_lines /dev/stdin window-result final"
+        ))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("result-line reader input")?
+        .write_all(events.as_bytes())?;
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "result-line reader exited {}",
+        out.status
+    );
+    String::from_utf8(out.stdout)?
+        .lines()
+        .map(|line| serde_json::from_str(line).context("decoding a result line"))
+        .collect()
+}
+
+/// The pinned omp's own events carry what the runner needs to keep a window from a session its
+/// time limit stops. A model turn that writes a `window-result` line and goes on with a tool call
+/// is one message whose line the runner reads; the writes the server took before that message
+/// (runner/ctx-record.ts's change evidence) are the records the line may count, and neither a
+/// write the tool refused nor the write that the same turn asks for is among them. The final
+/// answer's lines are read too, its last one as the final one. No model is called.
+#[test]
+#[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
+fn a_live_sessions_result_lines_carry_the_writes_that_returned_before_them() -> Result<()> {
+    let omp = pinned_omp()?;
+    let root = scratch("live-result-lines")?;
+    let calls = root.join("ctx-calls");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&calls)?;
+    std::fs::create_dir_all(&bin)?;
+    write_executable(&bin.join("ctx"), &record_cli_fixture(&calls))?;
+    let early = json!({"windows": [{"window": "w1", "dispositions": [
+        {"record": "decisions/probe.md", "pointers": ["p1"]}
+    ]}]})
+    .to_string();
+    let last = json!({"windows": [{"window": "w2", "dispositions": [
+        {"record": "decisions/left.md", "pointers": ["p2"]}
+    ]}]})
+    .to_string();
+    let model = FakeModel::start(vec![
+        json!({"tool": "ctx_record_put", "input": {"records": [
+            {"path": "decisions/probe.md", "content": "Probe.\n", "expect_sha256": "absent"}
+        ]}}),
+        json!({"tool": "ctx_record_put", "input": {"records": [
+            {"path": "--help", "content": "REFUSE this one", "expect_sha256": "absent"}
+        ]}}),
+        json!({
+            "text": format!("The first window's writes landed.\n\nwindow-result {early}"),
+            "tool": "ctx_record_put", "input": {"records": [
+                {"path": "decisions/left.md", "content": "Left, see [[decisions/right]].\n", "expect_sha256": "absent"},
+                {"path": "decisions/right.md", "content": "Right, see [[decisions/left]].\n", "expect_sha256": "absent"}
+            ]}
+        }),
+        json!({"text": format!("Handled both windows.\n\nwindow-result {early}\nwindow-result {last}")}),
+    ])?;
+    let path = std::env::var("PATH").unwrap_or_default();
+    let outcome = run_session(
+        &omp,
+        &root,
+        &model,
+        "Run the scripted probe.",
+        &[("PATH", &format!("{}:{path}", bin.display()))],
+        &[],
+    );
+    remove_scratch(&root)?;
+    let end = outcome?;
+
+    let all = [
+        "decisions/left.md",
+        "decisions/probe.md",
+        "decisions/right.md",
+    ];
+    assert_eq!(
+        read_result_lines(&end.stdout)?,
+        [
+            json!({"text": early, "saved": ["decisions/probe.md"], "final": false}),
+            json!({"text": early, "saved": all, "final": false}),
+            json!({"text": last, "saved": all, "final": true}),
+        ]
     );
     Ok(())
 }

@@ -46,10 +46,18 @@ may use an empty `evidence` array.
 
 Writing nothing is often right, but say so in the disposition: a reason is the only text it
 takes, never a sentence of your own and never anything a message said. A thread worker uses
-the `thread-result` line of the Thread procedure. Only a windows-mode session ends with
-`window-result` and a space, then compact JSON, alone on that line:
+the `thread-result` line of the Thread procedure. Only a windows-mode session writes
+`window-result` lines: `window-result` and a space, then compact JSON, alone on its line:
 
     window-result {"windows":[{"window":"<window id>","dispositions":[{"record":"decisions/renewal.md","pointers":["<pointer>"]},{"reason":"nothing-new","pointers":["<pointer>","<pointer>"]}]}]}
+
+Write a window's line in your next message as soon as its records are written, every
+`ctx_record_put` and `ctx_record_rm` call for them having returned, and end your last message
+with one line that names every window you finished, those already reported included. The
+runner reads every such line, and keeps them even when the session's time limit stops it; but
+from a line before that last one it counts a record only when a write of that record returned
+before the line. A message your prompt names as already having a disposition needs none: leave
+it out.
 
 A message you leave out keeps its window waiting: the runner moves the marker past no window,
 nor any after it, while one of its listed messages has no disposition, and the next cycle

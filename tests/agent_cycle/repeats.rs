@@ -1,8 +1,10 @@
-//! A window that holds a message twice, through the whole runner with the real `ctx`, in both of
-//! its modes: two copies of the newest message the eligibility rule keeps, which a fetch before
-//! 0.4.4 wrote and listed twice in the window's delta, and two versions of a bot's comment whose
-//! newer one names the person. The runner asks a disposition for each kept message once, writes
-//! one ledger line for each, and moves the marker past the window.
+//! A message worked more than once, through the whole runner with the real `ctx`. A window that
+//! holds a message twice, in both of its modes: two copies of the newest message the eligibility
+//! rule keeps, which a fetch before 0.4.4 wrote and listed twice in the window's delta, and two
+//! versions of a bot's comment whose newer one names the person. The runner asks a disposition for
+//! each kept message once, writes one ledger line for each, and moves the marker past the window.
+//! And a window a session its time limit stopped had begun: the next cycle is told which of its
+//! messages already have a disposition, and no message is handed out again once it has one.
 
 use std::process::Command;
 
@@ -135,5 +137,123 @@ fn the_whole_runner_asks_once_for_a_message_the_window_holds_twice() -> Result<(
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    Ok(())
+}
+
+/// A stand-in session of the windows mode that its time limit stops: it reads `ctx pending`,
+/// gives each listed message of the first window but the last the reason `nothing-new` in a line
+/// of its own, and is still asking for a tool when the limit passes, so it gives no final answer.
+const STOPPED_SESSION: &str = r#"#!/bin/sh
+answer="$(ctx pending --json)"
+result="$(printf '%s' "$answer" | jq -c '{windows: [.data.windows[0] | {window, dispositions: [{reason: "nothing-new", pointers: .listed_pointers[:-1]}]}]}')"
+text="$(printf 'That window is nearly done.\n\nwindow-result %s' "$result")"
+jq -nc --arg text "$text" '{type: "message_end", message: {role: "assistant", stopReason: "toolUse", content: [{type: "text", text: $text}, {type: "toolCall", id: "toolu_1", name: "ctx_pending", arguments: {}}]}}'
+jq -nc '{type: "message_end", message: {role: "assistant", stopReason: "toolUse", content: [{type: "toolCall", id: "toolu_2", name: "ctx_pending", arguments: {}}]}}'
+"#;
+
+/// A stand-in session of the windows mode that does what its prompt says of the messages that
+/// already have a disposition: it keeps its prompt, omp's last argument, at `prompt`, and gives
+/// each listed message its prompt does not name, quoted, the reason `nothing-new`.
+fn following_session(prompt: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+for prompt; do :; done
+printf '%s' "$prompt" > '{prompt}'
+answer="$(ctx pending --json)"
+result="$(printf '%s' "$answer" | jq -c --arg prompt "$prompt" '{{windows: [.data.windows[] | {{window, dispositions: [{{reason: "nothing-new", pointers: [.listed_pointers[] | select(. as $p | $prompt | contains("\"" + $p + "\"") | not)]}}]}}]}}')"
+text="$(printf 'Handled the windows.\n\nwindow-result %s' "$result")"
+jq -nc --arg text "$text" '{{type: "message_end", message: {{role: "assistant", stopReason: "stop", content: [{{type: "text", text: $text}}]}}}}'
+"#,
+        prompt = prompt.display()
+    )
+}
+
+/// The whole runner across a time limit. A session the limit stops after it gave all but the
+/// last of the window's kept messages a disposition, in a line of its own, keeps those, and the
+/// window waits. The next cycle's prompt names those messages, its session gives only the last
+/// one a disposition, and the runner passes the window. The cycle after that is handed nothing,
+/// so no message is worked again.
+#[test]
+fn the_whole_runner_keeps_what_a_stopped_session_finished_and_hands_on_only_the_rest() -> Result<()>
+{
+    let rig = CycleRig::new("repeats-time-limit")?;
+    rig.pretend_root()?;
+    let kept = ruled_tree(&rig)?;
+    let ctx = std::fs::read_to_string(rig.root.join("real-ctx"))?;
+    let prompt_file = rig.root.join("prompt");
+    let stopped = rig.run_through_the_session(&ctx, STOPPED_SESSION)?;
+    let after_stop = share_ledger_lines(&rig, RULED_WINDOW);
+    let next = rig.run_through_the_session(&ctx, &following_session(&prompt_file))?;
+    let prompt = std::fs::read_to_string(&prompt_file).unwrap_or_default();
+    let after_next = share_ledger_lines(&rig, RULED_WINDOW);
+    let shown = Command::new("sh")
+        .arg(rig.root.join("real-ctx"))
+        .args(["--json", "marker", "show"])
+        .env("CTX_DATA_DIR", &rig.data)
+        .output()?;
+    let idle = rig.run_through_the_session(&ctx, STOPPED_SESSION)?;
+    rig.remove()?;
+
+    let (last, first) = kept
+        .split_last()
+        .context("the ruled window keeps no message")?;
+    ensure!(
+        !first.is_empty(),
+        "the ruled window keeps one message alone"
+    );
+    let pointers = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| {
+                line.get("pointer")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+    let stopped_out = String::from_utf8_lossy(&stopped.stdout);
+    ensure!(
+        !stopped.status.success()
+            && pointers(&after_stop) == first
+            && stopped_out.contains(&format!(
+                "run-cycle: kept {} disposition(s) in 1 window(s) from a session the time limit stopped",
+                first.len()
+            )),
+        "the session its time limit stopped did not keep the messages it gave a disposition \
+         ({}, ledger {after_stop:?}): {stopped_out}{}",
+        stopped.status,
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let quoted = |pointer: &str| format!("\"{pointer}\"");
+    ensure!(
+        first
+            .iter()
+            .all(|pointer| prompt.contains(&quoted(pointer)))
+            && !prompt.contains(&quoted(last)),
+        "the next prompt does not name exactly the messages that already have a line: {prompt}"
+    );
+    let mut disposed = pointers(&after_next);
+    disposed.sort();
+    let mut expected = kept.clone();
+    expected.sort();
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    ensure!(
+        next.status.success()
+            && disposed == expected
+            && shown.pointer("/data/marker/window") == Some(&json!(RULED_WINDOW)),
+        "the next cycle did not give the last message its line alone and pass the window ({}, \
+         ledger {disposed:?}, marker {shown}): {}",
+        next.status,
+        String::from_utf8_lossy(&next.stderr)
+    );
+    ensure!(
+        idle.status.success()
+            && String::from_utf8_lossy(&idle.stdout)
+                .contains("run-cycle: no pending windows; nothing to ingest"),
+        "the cycle after the window passed was handed something again ({}): {}",
+        idle.status,
+        String::from_utf8_lossy(&idle.stderr)
+    );
     Ok(())
 }
