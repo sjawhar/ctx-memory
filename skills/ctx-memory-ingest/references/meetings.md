@@ -28,12 +28,12 @@ the meeting was held.
 - Where a transcript and generated notes disagree, the transcript's people's words win.
   Apply later source evidence in source-time order, retaining earlier values as superseded.
 - Mint or update a commitment for each action-list row naming an identifiable person: one
-  record-rules.md's meeting-name rule resolves. A row whose names resolve to no one is
-  omitted with outcome `unassigned`, its `reason` naming each unresolved name. A generated
-  note's named action row is an explicit exception to the bot-text own-undertaking test: it
-  can name that person as owner while the generated source stays tier 3. For "Ada Lovelace to
-  send the draft", Ada Lovelace is the owner, not its recipient. Read record-rules.md for
-  required dates.
+  whom the **A name from a meeting** bullet of record-rules.md resolves. A row whose names
+  resolve to no one is omitted with outcome `unassigned`, its `reason` naming each unresolved
+  name and any candidates. A generated note's named action row is an explicit exception to
+  the bot-text own-undertaking test: it can name that person as owner while the generated
+  source stays tier 3. For "Ada Lovelace to send the draft", Ada Lovelace is the owner, not
+  its recipient. Read record-rules.md for required dates.
 - Such a named action is that person's commitment, never a step of the meeting's thread
   under `skill://ctx-memory-ingest/references/not-a-record.md`.
 - Keep omitted action rows in the meeting record's `action_dispositions` list. Each entry

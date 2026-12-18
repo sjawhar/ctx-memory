@@ -41,13 +41,17 @@ Before writing or judging a metric, follow
   a commitment's is the person who does it; a decision's is the person who decides. An item
   two or more people own names each of them, joined by `and` or commas
   (`Ada Lovelace and Alan Turing`), so that `ctx_open` finds it under each name.
-- A name a meeting transcript or summary speaks or transcribes: write a full name as the tree
-  already writes that person, or as the source gives it when the tree knows no such person. A
-  first name, a nickname or a misspelling names a person only when `ctx_dossier` with
-  `named: true` lists a person record whose `name` or one of whose `aliases` it is; write that
-  record's `name`. Otherwise, and when that lookup is refused, it names no one: it goes in
-  neither `owner` nor `waiting_on`, and `owner_note`, or for an action row its
-  `action_dispositions` entry (meetings.md), says the name is unresolved. Never guess.
+- **A name from a meeting.** Look up each name a meeting transcript or summary speaks or
+  transcribes with `ctx_dossier` and `named: true` before you write it. When exactly one
+  person record has it as its `name` or one of its `aliases`, write that record's `name`; when
+  two or more do, the name is unresolved, and the note names each of them. When none does, or
+  the lookup is refused: write a full name as the tree already writes that person, or as the
+  source gives it; write a first name as the full name of the one attendee on the meeting's
+  calendar attendee list with that first name, when exactly one has it; any other name, a
+  nickname or a misspelling among them, is unresolved. An unresolved name goes in neither
+  `owner` nor `waiting_on`, and `owner_note`, or for an action row its `action_dispositions`
+  entry (meetings.md), says so. An update keeps an existing owner this lookup cannot establish
+  again. Never guess.
 - Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
   account or a message that says an agent wrote it identifies such text. It names a person
   as owner only when that person's own message undertakes or decides, with two exceptions:
@@ -96,9 +100,9 @@ Before writing or judging a metric, follow
   (`"absent"` for a new path): `ctx_record_put` replaces the file, so text left out is lost,
   and the server refuses the write as `stale_record` when the record changed since that read.
   An update checks the record's existing `owner`, `decided_by` and `waiting_on` by the rules
-  above,
-  and corrects them when the sources it cites do not establish them or a newer cited source
-  settles the item. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
+  above, and corrects them when the sources it cites do not establish them or a newer cited
+  source settles the item, but keeps an owner that **A name from a meeting** only fails to
+  establish again. It keeps every `tracked_by` entry people wrote; the cycle only adds one,
   as `skill://ctx-memory-ingest/references/context.md` allows.
 - Give decisions/questions `revisit_by` and commitments `due`, including after closure.
   Use a date the source states; resolve relative dates against the source message's time
