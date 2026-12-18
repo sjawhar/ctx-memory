@@ -6,6 +6,9 @@ use serde_json::json;
 
 use super::fixtures::{remove_scratch, repo, scratch};
 
+/// The trial's reader of what a session read, `runner/lib/reads.jq`: its own suite.
+mod reads_program;
+
 fn report(dir: &Path) -> Result<Output> {
     Ok(Command::new("sh")
         .arg(repo().join("runner/thread-report.sh"))
