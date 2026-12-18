@@ -79,6 +79,11 @@ Before writing or judging a metric, follow
     that person (as `owner`, `raised_by` or `waiting_on` elsewhere), or as the link to their
     person record: a Slack display name or handle is mapped to it, and a mention that cannot
     be mapped to a person the tree knows is written as the name the source gives.
+  - A name a meeting transcript or summary speaks or transcribes names a person only when
+    `ctx_dossier` answers with the `page` of a person record that, read with `ctx_record_show`,
+    has that name as its `name` or one of its `aliases`; write that person as above. A name
+    that resolves to no one goes in neither `owner` nor `waiting_on`: the quote keeps it, and
+    `owner_note` says that owner is unresolved. Never guess.
   - Take a person off `waiting_on` when a cited message from them answers or decides, or a
     cited source settles the item or hands it to someone else; leave the list out when the
     sources name nobody. Never set or keep a name by inference.
