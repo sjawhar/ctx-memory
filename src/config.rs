@@ -501,6 +501,12 @@ impl DataDir {
         self.root.join("marker-page.json")
     }
 
+    /// The thread ledger: one entry per thread, beside the marker ([`crate::ledger`]).
+    #[must_use]
+    pub fn thread_ledger(&self) -> PathBuf {
+        self.root.join("threads").join("ledger")
+    }
+
     /// The fetch index a fetch keeps between runs ([`crate::fetch_index`]).
     #[must_use]
     pub fn fetch_index(&self) -> PathBuf {

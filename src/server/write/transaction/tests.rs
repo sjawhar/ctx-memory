@@ -51,6 +51,7 @@ fn a_delete_that_expects_absent_is_refused_and_a_hashed_one_is_taken() -> Result
             expect_sha256: Some(ABSENT.to_owned()),
             path: "decisions/new.md".to_owned(),
         }],
+        thread: None,
     };
     let refused = match edits(&change(ABSENT)) {
         Err(ApplyError::Caller(error)) => format!("{error:#}"),

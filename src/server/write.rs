@@ -25,9 +25,9 @@ use crate::context::Context;
 use crate::marker;
 use crate::protocol::{
     ChangeRequest, Committed, DeleteFile, DeleteRequest, Finding, MarkerRequest, MarkerResponse,
-    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, CHANGE_ROUTE,
-    DELETE_ROUTE, MARKER_ROUTE, PAGED_SINCE, PAGE_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
-    VERSION_HEADER,
+    PageRequest, PageResponse, PutBatchRequest, PutRequest, RecordFile, Refused, StampedChange,
+    ThreadStamp, CHANGE_ROUTE, DELETE_ROUTE, MARKER_ROUTE, PAGED_SINCE, PAGE_ROUTE,
+    PUT_BATCH_ROUTE, PUT_ROUTE, VERSION_HEADER,
 };
 use crate::redact::credentials_in;
 
@@ -39,6 +39,7 @@ use self::transaction::{apply, ApplyError};
 
 mod noop;
 mod response;
+mod stamp;
 mod transaction;
 // The server's findings cache names the structure a write is checked against.
 pub(super) mod validation;
@@ -46,6 +47,8 @@ pub(super) mod validation;
 /// What one write did.
 enum Applied {
     Committed(Committed),
+    /// A stamped change committed, and the server wrote its thread's ledger entry.
+    Stamped(Committed, crate::ledger::Entry),
     Refused(Vec<Finding>),
     Conflict(String),
     /// Each of these records the write guards changed since its writer read it.
@@ -100,10 +103,12 @@ enum Change {
         path: String,
     },
     /// Delete records and write records, in one commit, checked against the tree they leave:
-    /// a record a page links goes together with the page's put that takes the link out.
+    /// a record a page links goes together with the page's put that takes the link out. A
+    /// stamped change writes its thread's ledger entry once it is committed.
     Together {
         deletes: Vec<DeleteFile>,
         puts: Vec<RecordFile>,
+        thread: Option<ThreadStamp>,
     },
 }
 
@@ -134,7 +139,7 @@ impl Change {
                 content: None,
                 expect: None,
             }],
-            Self::Together { deletes, puts } => deletes
+            Self::Together { deletes, puts, .. } => deletes
                 .iter()
                 .map(|delete| Named {
                     path: &delete.path,
@@ -151,6 +156,17 @@ impl Change {
             Self::Put(_) => "put",
             Self::Delete { .. } => "delete",
             Self::Together { .. } => "change",
+        }
+    }
+
+    /// The thread stamp a change carries, if any.
+    const fn stamp(&self) -> Option<&ThreadStamp> {
+        match self {
+            Self::Together {
+                thread: Some(stamp),
+                ..
+            } => Some(stamp),
+            Self::Put(_) | Self::Delete { .. } | Self::Together { .. } => None,
         }
     }
 }
@@ -251,6 +267,10 @@ pub async fn delete(
 
 /// Answers `POST /v1/records/change`: records deleted and records put in one commit, or none of
 /// them. Each delete names the hash of the record its writer read.
+///
+/// A change stamped with its thread writes the thread's ledger entry: after the commit for one
+/// that puts or deletes, and at once, under the write lease, for one with no puts. A stamp that
+/// cannot be an entry is the caller's error and writes nothing.
 pub async fn change(
     State(listener): State<Listener>,
     Extension(note): Extension<Note>,
@@ -269,9 +289,20 @@ pub async fn change(
             .map(|delete| delete.path.as_str())
             .chain(request.puts.iter().map(|record| record.path.as_str())),
     );
+    let files = request.deletes.len() + request.puts.len();
+    if let Some(stamp) = &request.thread {
+        if let Some(why) = stamp::refusal(stamp, files) {
+            return bad_request(&listener.shared, CHANGE_ROUTE, &why);
+        }
+        if files == 0 {
+            return write_outcome(&listener, caller, request.thread, request.session, deadline)
+                .await;
+        }
+    }
     let change = Change::Together {
         deletes: request.deletes,
         puts: request.puts,
+        thread: request.thread,
     };
     write(
         listener,
@@ -281,6 +312,56 @@ pub async fn change(
         request.session,
         deadline,
         &note,
+    )
+    .await
+}
+
+/// Writes the ledger entry of a stamped change with no puts, under the write lease, as a marker
+/// move is made: nothing is committed.
+async fn write_outcome(
+    listener: &Listener,
+    caller: Caller,
+    stamp: Option<ThreadStamp>,
+    session: Option<String>,
+    deadline: Option<Deadline>,
+) -> Response {
+    let shared = &listener.shared;
+    let Some(stamp) = stamp else {
+        return bad_request(shared, CHANGE_ROUTE, "the change names no record");
+    };
+    let findings = match stamp::credential_findings(&stamp, "the thread stamp") {
+        Ok(findings) => findings,
+        Err(error) => return failed(shared, CHANGE_ROUTE, &format!("{error:#}")),
+    };
+    if !findings.is_empty() {
+        log_failure(
+            CHANGE_ROUTE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refused: credential",
+        );
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(Refused { findings })).into_response();
+    }
+    let answering = Arc::clone(shared);
+    move_marker(
+        shared,
+        caller,
+        CHANGE_ROUTE,
+        session,
+        deadline,
+        move |context, _by| {
+            Ok(match stamp::write_outcome(context, &stamp)? {
+                Ok(ledger) => (
+                    StatusCode::OK,
+                    Json(StampedChange {
+                        commit: None,
+                        changes: Vec::new(),
+                        ledger,
+                    }),
+                )
+                    .into_response(),
+                Err(why) => bad_request(&answering, CHANGE_ROUTE, &why),
+            })
+        },
     )
     .await
 }
@@ -629,6 +710,15 @@ fn answer_write(
 ) -> Response {
     match applied {
         Ok(Applied::Committed(committed)) => (StatusCode::OK, Json(committed)).into_response(),
+        Ok(Applied::Stamped(committed, ledger)) => (
+            StatusCode::OK,
+            Json(StampedChange {
+                commit: Some(committed.commit),
+                changes: committed.changes,
+                ledger,
+            }),
+        )
+            .into_response(),
         Ok(Applied::Refused(findings)) => {
             let kinds: Vec<&str> = findings
                 .iter()

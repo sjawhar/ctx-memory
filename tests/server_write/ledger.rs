@@ -1,0 +1,323 @@
+//! The thread ledger: a change to `/v1/records/change` stamped with the thread that made it
+//! writes that thread's entry, with the outcome, the newest window the thread's extraction
+//! covered and, for a commit, the commit. The entry is written after the commit, a refused
+//! change writes none, and a change with no puts writes the outcome it is stamped with.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context as _, Result};
+use serde_json::{json, Value};
+use sha2::Digest as _;
+
+use crate::fixtures::good_record;
+use crate::support::{
+    binary, fetch_window, fixture_clone, git, remote_of, remove_fixture, tree_env, Server,
+};
+
+const CHANGE: &str = "/v1/records/change";
+/// The thread the echo fixture's stored messages are in.
+const THREAD: &str = "echo:C0EXAMPLE01/record";
+
+/// Where the server keeps `key`'s ledger entry: beside the marker, under the data directory.
+fn entry_path(tree: &Path, key: &str) -> Result<PathBuf> {
+    let root = tree.parent().context("a fixture tree has a parent")?;
+    Ok(root
+        .join("data")
+        .join("threads")
+        .join("ledger")
+        .join(format!("{:x}.json", sha2::Sha256::digest(key.as_bytes()))))
+}
+
+fn entry(tree: &Path, key: &str) -> Result<Option<Value>> {
+    match std::fs::read(entry_path(tree, key)?) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn stamp(outcome: &str, covered_through: Option<&str>, reason: Option<&str>) -> Value {
+    let mut stamp = json!({
+        "key": THREAD, "version": "thread-v1", "extractor": "extractor-v1", "outcome": outcome,
+    });
+    if let Some(object) = stamp.as_object_mut() {
+        if let Some(window) = covered_through {
+            object.insert("covered_through".to_owned(), json!(window));
+        }
+        if let Some(reason) = reason {
+            object.insert("reason".to_owned(), json!(reason));
+        }
+    }
+    stamp
+}
+
+/// Runs one fetch of the echo fixture with the window end `end`, its messages' text carrying
+/// `version`, and answers its window. A fetch delivers only what changed, so a new version is
+/// what puts the thread's message in this window.
+fn fetch_at(tree: &Path, end: &str, version: &str) -> Result<String> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let output = binary()
+        .arg("--json")
+        .arg("--memory")
+        .arg(tree)
+        .args(["fetch", "--window-end", end])
+        .envs(tree_env(tree)?)
+        .env("ECHO_VERSION", version)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fixtures.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()?;
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("fetch printed no JSON: {output:?}"))?;
+    value
+        .pointer("/data/window")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("fetch printed no window: {value}"))
+}
+
+/// A stamped change that commits writes its thread's entry once the commit is published: the
+/// outcome `written`, the commit `main` now holds, the window it covered and both versions; and
+/// the commit carries `Ctx-Thread` and `Ctx-Extractor` beside its session.
+#[test]
+fn a_stamped_change_writes_its_entry_after_the_commit_with_both_trailers() -> Result<()> {
+    let tree = fixture_clone("ledger-written")?;
+    let window = fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let reply = server.post_as(
+        "ada@example.com",
+        CHANGE,
+        &json!({
+            "deletes": [],
+            "puts": [{"path": "decisions/a.md", "content": good_record(), "expect_sha256": "absent"}],
+            "session": "extract-1",
+            "thread": stamp("written", Some(&window), None),
+        }),
+    )?;
+    let head = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    let message = git(&remote_of(&tree)?, &["log", "-1", "--format=%B", "main"])?;
+    let written = entry(&tree, THREAD)?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.text("commit")?, head);
+    let written = written.context("no ledger entry")?;
+    assert_eq!(reply.field("ledger")?, &written);
+    assert_eq!(written.get("thread_key"), Some(&json!(THREAD)));
+    assert_eq!(written.get("thread_version"), Some(&json!("thread-v1")));
+    assert_eq!(
+        written.get("extractor_version"),
+        Some(&json!("extractor-v1"))
+    );
+    assert_eq!(written.get("covered_through"), Some(&json!(window)));
+    assert_eq!(written.get("outcome"), Some(&json!("written")));
+    assert_eq!(written.get("commit"), Some(&json!(head)));
+    assert_eq!(written.get("reason"), Some(&Value::Null));
+    assert!(written
+        .get("at")
+        .and_then(Value::as_str)
+        .is_some_and(|at| at.ends_with('Z')));
+    assert!(
+        message.ends_with(
+            "Session: extract-1\nCtx-Thread: echo:C0EXAMPLE01/record\nCtx-Extractor: extractor-v1"
+        ),
+        "{message}"
+    );
+    Ok(())
+}
+
+/// A stamped change the server refuses, by a check or as stale, writes no entry; the change
+/// that then commits writes the thread's entry, with its own commit.
+#[test]
+fn a_refused_stamped_change_writes_no_entry() -> Result<()> {
+    let tree = fixture_clone("ledger-refused")?;
+    let window = fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let change = |path: &str, content: String, expect: String| {
+        server.post_as(
+            "ada@example.com",
+            CHANGE,
+            &json!({
+                "deletes": [],
+                "puts": [{"path": path, "content": content, "expect_sha256": expect}],
+                "session": "extract-2",
+                "thread": stamp("written", Some(&window), None),
+            }),
+        )
+    };
+    let misquoted = good_record().replace("echo C0EXAMPLE01", "words the source never said");
+    let refused = change("decisions/a.md", misquoted, "absent".to_owned())?;
+    let stale = change("decisions/same.md", good_record(), "0".repeat(64))?;
+    let after_refusals = entry(&tree, THREAD)?;
+    let landed = change("decisions/a.md", good_record(), "absent".to_owned())?;
+    let head = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    let after_landing = entry(&tree, THREAD)?;
+    drop(server);
+    remove_fixture(&tree)?;
+    assert_eq!(refused.status, 422, "{}", refused.body);
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert_eq!(after_refusals, None);
+    assert_eq!(landed.status, 200, "{}", landed.body);
+    assert_eq!(
+        after_landing.and_then(|entry| entry.get("commit").cloned()),
+        Some(json!(head))
+    );
+    Ok(())
+}
+
+/// A stamped change with no puts commits nothing and writes the outcome it is stamped with:
+/// `unchanged`, `filtered` with its reason, and `released` with its reason, whose
+/// `covered_through` is the newest window of the thread's stored messages, which the server
+/// reads itself. A `filtered` or `released` stamp without a reason is refused and writes nothing.
+#[test]
+fn a_change_with_no_puts_writes_the_outcome_it_is_stamped_with() -> Result<()> {
+    let tree = fixture_clone("ledger-outcomes")?;
+    let first = fetch_at(&tree, "2026-01-01T00:00:00Z", "v1")?;
+    let newest = fetch_at(&tree, "2026-01-02T00:00:00Z", "v2")?;
+    assert_ne!(first, newest);
+    let before = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    let server = Server::start(&tree, &[])?;
+    let send = |thread: Value| {
+        server.post_as(
+            "ada@example.com",
+            CHANGE,
+            &json!({ "deletes": [], "puts": [], "session": "extract-3", "thread": thread }),
+        )
+    };
+    let unchanged = send(stamp("unchanged", Some(&first), None))?;
+    let after_unchanged = entry(&tree, THREAD)?;
+    let no_reason = send(stamp("filtered", Some(&first), None))?;
+    let after_no_reason = entry(&tree, THREAD)?;
+    let filtered = send(stamp("filtered", Some(&first), Some("farm requests")))?;
+    let after_filtered = entry(&tree, THREAD)?;
+    let released = send(stamp("released", None, Some("held twice; passed by hand")))?;
+    let after_released = entry(&tree, THREAD)?;
+    let after = git(&remote_of(&tree)?, &["rev-parse", "main"])?;
+    drop(server);
+    remove_fixture(&tree)?;
+
+    assert_eq!(unchanged.status, 200, "{}", unchanged.body);
+    let after_unchanged = after_unchanged.context("no entry after unchanged")?;
+    assert_eq!(unchanged.field("ledger")?, &after_unchanged);
+    assert_eq!(after_unchanged.get("outcome"), Some(&json!("unchanged")));
+    assert_eq!(after_unchanged.get("commit"), Some(&Value::Null));
+    assert_eq!(after_unchanged.get("covered_through"), Some(&json!(first)));
+
+    assert_eq!(no_reason.status, 400, "{}", no_reason.body);
+    assert_eq!(after_no_reason.as_ref(), Some(&after_unchanged));
+
+    assert_eq!(filtered.status, 200, "{}", filtered.body);
+    let after_filtered = after_filtered.context("no entry after filtered")?;
+    assert_eq!(after_filtered.get("outcome"), Some(&json!("filtered")));
+    assert_eq!(after_filtered.get("reason"), Some(&json!("farm requests")));
+
+    assert_eq!(released.status, 200, "{}", released.body);
+    let after_released = after_released.context("no entry after released")?;
+    assert_eq!(after_released.get("outcome"), Some(&json!("released")));
+    assert_eq!(
+        after_released.get("reason"),
+        Some(&json!("held twice; passed by hand"))
+    );
+    assert_eq!(after_released.get("covered_through"), Some(&json!(newest)));
+    assert_eq!(after, before, "a change with no puts moved main");
+    Ok(())
+}
+
+/// A stamp that cannot be an entry is the caller's error, answered `400` before anything is
+/// written: a `written` stamp with no put, a put stamped other than `written`, and a
+/// `covered_through` that is no window.
+#[test]
+fn a_stamp_that_cannot_be_an_entry_is_refused() -> Result<()> {
+    let tree = fixture_clone("ledger-malformed")?;
+    let window = fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let put =
+        json!([{"path": "decisions/a.md", "content": good_record(), "expect_sha256": "absent"}]);
+    let cases = [
+        (json!([]), stamp("written", Some(&window), None)),
+        (put.clone(), stamp("unchanged", Some(&window), None)),
+        (put, stamp("written", Some("not a window"), None)),
+    ];
+    let mut replies = Vec::new();
+    for (puts, thread) in cases {
+        replies.push(server.post_as(
+            "ada@example.com",
+            CHANGE,
+            &json!({ "deletes": [], "puts": puts, "session": "extract-4", "thread": thread }),
+        )?);
+    }
+    let written = entry(&tree, THREAD)?;
+    drop(server);
+    remove_fixture(&tree)?;
+    for reply in &replies {
+        assert_eq!(reply.status, 400, "{}", reply.body);
+    }
+    assert_eq!(written, None);
+    Ok(())
+}
+
+/// A client of protocol 3 or 4 names its own version, and its record put and its search mean
+/// what they meant: the new server takes both. A protocol 4 client's `open --kind meeting`, ctx
+/// 0.4.21's read, still answers.
+#[test]
+fn older_clients_still_put_and_search() -> Result<()> {
+    let tree = fixture_clone("ledger-older-clients")?;
+    fetch_window(&tree)?;
+    let server = Server::start(&tree, &[])?;
+    let address = server.tailnet_address()?;
+    let mut replies = Vec::new();
+    for (version, path) in [("3", "decisions/a.md"), ("4", "decisions/same.md")] {
+        let headers = [
+            ("Tailscale-User-Login", "ada@example.com"),
+            ("X-Ctx-Protocol", version),
+        ];
+        let put = server.post(
+            address,
+            "/v1/records/put",
+            &json!({ "path": path, "content": good_record(), "session": format!("client-{version}") }),
+            &headers,
+        )?;
+        replies.push((version, "put", put));
+        let search = server.post(
+            address,
+            "/v1/command",
+            &json!({ "argv": ["--json", "search", "cadence"] }),
+            &headers,
+        )?;
+        replies.push((version, "search", search));
+    }
+    let meetings = server.post(
+        address,
+        "/v1/command",
+        &json!({ "argv": ["--json", "open", "--kind", "meeting"] }),
+        &[
+            ("Tailscale-User-Login", "ada@example.com"),
+            ("X-Ctx-Protocol", "4"),
+        ],
+    )?;
+    drop(server);
+    remove_fixture(&tree)?;
+    for (version, what, reply) in replies {
+        assert_eq!(
+            reply.status, 200,
+            "protocol {version} {what}: {}",
+            reply.body
+        );
+        if what == "search" {
+            assert_eq!(reply.field("exit_code")?, &json!(0), "{}", reply.body);
+        }
+    }
+    assert_eq!(meetings.status, 200, "{}", meetings.body);
+    assert_eq!(meetings.field("exit_code")?, &json!(0), "{}", meetings.body);
+    let printed: Value = serde_json::from_str(meetings.text("stdout")?)?;
+    assert!(
+        printed.pointer("/data/items").is_some_and(Value::is_array),
+        "{printed}"
+    );
+    Ok(())
+}

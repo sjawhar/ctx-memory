@@ -412,6 +412,7 @@ impl Client {
                 deletes,
                 puts,
                 session: Some(session.to_owned()),
+                thread: None,
             },
             resend,
         )

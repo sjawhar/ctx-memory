@@ -661,5 +661,12 @@ pub(super) fn credential_findings(change: &Change, session: &str) -> Result<Vec<
             });
         }
     }
+    if let Some(stamp) = change.stamp() {
+        let shown = match change.files().first() {
+            Some(first) => redacted(first.path)?,
+            None => "the thread stamp".to_owned(),
+        };
+        findings.extend(super::stamp::credential_findings(stamp, &shown)?);
+    }
     Ok(findings)
 }

@@ -201,7 +201,22 @@ pub(super) fn apply(
             }
         }
     }
-    outcome
+    // A stamped change's thread entry is written once its commit is published, still under the
+    // tree and the lease. If it cannot be, the commit stands: the caller is told, and the same
+    // change sent again finds its records written and writes the entry then.
+    match (outcome, change.stamp()) {
+        (Ok(Applied::Committed(committed)), Some(stamp)) => {
+            match super::stamp::write_committed(&tree, stamp, &committed) {
+                Ok(entry) => Ok(Applied::Stamped(committed, entry)),
+                Err(error) => Err(ApplyError::Server(error.context(format!(
+                    "the change was committed as {}, but its thread's ledger entry was not \
+                     written",
+                    committed.commit
+                )))),
+            }
+        }
+        (outcome, _) => outcome,
+    }
 }
 
 fn protect_ingest_notes(context: &Context, edits: &[Edit<'_>]) -> Result<(), ApplyError> {
@@ -768,12 +783,16 @@ const SENT_AGAIN: &str = "sent-again";
 
 /// The message of the commit that publishes a write. Its subject names the one record it
 /// changes, or how many records a batch puts, which the body lists; the session is the last
-/// paragraph, a trailer.
+/// paragraph, a trailer, and a stamped change's thread and extractor are trailers after it.
 fn commit_message(change: &Change, paths: &[String], session: &str) -> String {
+    let trailers = change
+        .stamp()
+        .map(super::stamp::trailers)
+        .unwrap_or_default();
     match paths {
-        [path] => format!("{} {path}\n\nSession: {session}", change.verb()),
+        [path] => format!("{} {path}\n\nSession: {session}{trailers}", change.verb()),
         _ => format!(
-            "{} {} records\n\n{}\n\nSession: {session}",
+            "{} {} records\n\n{}\n\nSession: {session}{trailers}",
             change.verb(),
             paths.len(),
             paths.join("\n")

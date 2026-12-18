@@ -177,11 +177,28 @@ pub enum Command {
         #[arg(long)]
         threads: bool,
     },
-    /// Describe the threads named by source pointers or record paths.
+    /// Describe the threads named by source pointers or record paths, or with --unit build one
+    /// thread's unit: its eligible messages, the records that cite it, the records of other
+    /// threads the joins find, and its ledger entry.
     Thread {
+        #[arg(conflicts_with = "unit")]
         pointers: Vec<String>,
-        #[arg(long = "record", value_name = "PATH")]
+        #[arg(long = "record", value_name = "PATH", conflicts_with = "unit")]
         records: Vec<String>,
+        /// Build the unit of the thread with this key.
+        #[arg(long, value_name = "KEY")]
+        unit: Option<String>,
+        /// With --unit: a named replay, in which every message of the thread is new.
+        #[arg(long, requires = "unit", conflicts_with_all = ["pointers", "records"])]
+        replay: bool,
+        /// With --unit: the unit's cap, in estimated tokens (150000 when omitted).
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "unit",
+            conflicts_with_all = ["pointers", "records"]
+        )]
+        max_tokens: Option<usize>,
     },
     /// List or count what the eligibility rule keeps and drops in stored windows.
     Eligible(EligibleArgs),
@@ -720,6 +737,9 @@ struct RulesPayload<'a> {
     /// The tree's own record schemas, so a writer sees which fields its record type requires
     /// before it writes, rather than after the server refuses the write.
     schemas: Vec<records_schema::SchemaFile>,
+    /// The tree's `extract.toml`, parsed: the settings only the thread ingest reads. `null`
+    /// when the tree has none.
+    extract: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -1023,7 +1043,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         } => run_delta(run, window.as_deref(), *write, *threads),
         Command::Cursor { command } => run_cursor(run, command),
         Command::Pending { limit, threads } => run_pending(run, *limit, *threads),
-        Command::Thread { pointers, records } => run_thread(run, pointers, records),
+        Command::Thread { .. } => run_thread(run, command),
         Command::Eligible(arguments) => run_eligible(run, arguments),
         Command::Context {
             window,
@@ -1586,6 +1606,7 @@ fn run_rules(run: &mut Run<'_, '_>) -> Result<Outcome> {
             }
         }),
         schemas: records_schema::files(&run.context.tree)?,
+        extract: crate::extract_toml::as_json(&run.context.tree.root)?,
     };
     // The rules page and each schema are the tree's own text, printed without the control
     // characters that would drive a terminal.
@@ -1834,12 +1855,50 @@ fn run_open(run: &mut Run<'_, '_>, filter: &OpenFilter<'_>, threads: bool) -> Re
     Ok(Outcome::Pass)
 }
 
-fn run_thread(run: &mut Run<'_, '_>, pointers: &[String], records: &[String]) -> Result<Outcome> {
+fn run_thread(run: &mut Run<'_, '_>, command: &Command) -> Result<Outcome> {
+    let Command::Thread {
+        pointers,
+        records,
+        unit,
+        replay,
+        max_tokens,
+    } = command
+    else {
+        anyhow::bail!("run_thread runs only `ctx thread`");
+    };
+    if let Some(key) = unit {
+        return run_unit(run, key, *replay, *max_tokens);
+    }
     let payload = ThreadPayload {
         threads: thread::inspect(run.context, pointers, records)?,
     };
     run.emit("thread", &payload, |payload, out| {
         thread::print(&payload.threads, out)
     })?;
+    Ok(Outcome::Pass)
+}
+
+fn run_unit(
+    run: &mut Run<'_, '_>,
+    key: &str,
+    replay: bool,
+    max_tokens: Option<usize>,
+) -> Result<Outcome> {
+    let options = crate::unit::Options {
+        replay,
+        max_tokens: max_tokens.unwrap_or(crate::unit::MAX_TOKENS),
+    };
+    let unit = crate::unit::build(run.context, key, options)?;
+    // A zone miss is a line of its own on standard error, which a log reads: the notes matched
+    // no event because the table does not hold their zone.
+    for miss in &unit.zone_misses {
+        writeln!(
+            run.sink.err,
+            "ctx thread: {} join 3: zone {} not in GEMINI_ZONES",
+            output::printable(&miss.message),
+            output::printable(&miss.zone)
+        )?;
+    }
+    run.emit("thread", &unit, crate::unit::print)?;
     Ok(Outcome::Pass)
 }

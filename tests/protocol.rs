@@ -4,14 +4,15 @@
 
 use anyhow::Result;
 use chrono::{TimeZone, Utc};
+use ctx_memory::ledger::{Entry, Outcome};
 use ctx_memory::marker::{Marker, Page, PageMessage};
 use ctx_memory::protocol::{
     sha256_hex, Captured, ChangeRequest, CommandRequest, Committed, DeleteFile, DeleteRequest,
     Draft, Finding, MarkerRequest, MarkerResponse, PageRequest, PageResponse, PutBatchRequest,
-    PutRequest, RecordFile, Refused, Stale, CHANGED_SINCE, CHANGE_ROUTE, COMMAND_ROUTE,
-    DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE, MARKER_ROUTE, NAMED_SINCE,
-    OPEN_KIND_SINCE, PAGED_SINCE, PAGE_ROUTE, PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE,
-    READY_ROUTE, STALE_RECORD, VERSION, VERSION_HEADER,
+    PutRequest, RecordFile, Refused, Stale, StampedChange, ThreadStamp, CHANGED_SINCE,
+    CHANGE_ROUTE, COMMAND_ROUTE, DEADLINE_HEADER, DELETE_ROUTE, GUARDED_SINCE, HEALTH_ROUTE,
+    LEDGER_SINCE, MARKER_ROUTE, NAMED_SINCE, OPEN_KIND_SINCE, PAGED_SINCE, PAGE_ROUTE,
+    PROTOCOL_ROUTE, PUT_BATCH_ROUTE, PUT_ROUTE, READY_ROUTE, STALE_RECORD, VERSION, VERSION_HEADER,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -81,16 +82,84 @@ fn the_protocol_version_and_where_it_travels_are_pinned() {
 /// 3 adds one change, `/v1/records/change`, which a client sends only to a server of protocol 3
 /// or later, since an older one has no such route. Protocol 4 adds `ctx dossier --named` and
 /// `ctx open --kind meeting`, flags a server of protocol 3 refuses, so a client sends each only
-/// to a server of protocol 4 or later.
+/// to a server of protocol 4 or later. Protocol 5 adds the thread ledger: a change may carry the
+/// stamp of the thread that made it, and `thread --unit` reads a thread's unit. A client sends a
+/// stamp only to a server of protocol 5 or later, since an older one would write the change and
+/// no entry.
 #[test]
-fn the_protocol_is_4_since_dossier_named() {
-    assert_eq!(VERSION, 4);
+fn the_protocol_is_5_since_the_thread_ledger() {
+    assert_eq!(VERSION, 5);
     assert_eq!(GUARDED_SINCE, 2);
     assert_eq!(CHANGED_SINCE, 3);
     assert_eq!(NAMED_SINCE, 4);
     assert_eq!(OPEN_KIND_SINCE, 4);
+    assert_eq!(LEDGER_SINCE, 5);
     assert_eq!(CHANGE_ROUTE, "/v1/records/change");
     assert_eq!(DEADLINE_HEADER, "X-Ctx-Deadline-Ms");
+}
+
+fn ledger_entry() -> Result<Entry> {
+    Ok(Entry {
+        thread_key: "slack:C1/1.2".to_owned(),
+        thread_version: "tv".to_owned(),
+        extractor_version: "xv".to_owned(),
+        covered_through: "20261028T000000Z-0001".to_owned(),
+        outcome: Outcome::Written,
+        commit: Some("c0ffee".to_owned()),
+        reason: None,
+        at: Utc
+            .with_ymd_and_hms(2026, 10, 28, 1, 2, 3)
+            .single()
+            .ok_or_else(|| anyhow::anyhow!("no such time"))?,
+    })
+}
+
+/// A change stamped with its thread carries the stamp under `thread`, its keys sorted, with
+/// `covered_through` and `reason` only when given; an unstamped change keeps the bytes protocol 3
+/// sent.
+#[test]
+fn a_stamped_change_request_keeps_its_bytes() -> Result<()> {
+    let old = r#"{"deletes":[],"puts":[],"session":"s","thread":{"extractor":"xv","key":"slack:C1/1.2","outcome":"released","reason":"passed by hand","version":"tv"}}"#;
+    same_bytes(
+        &ChangeRequest {
+            deletes: Vec::new(),
+            puts: Vec::new(),
+            session: Some("s".to_owned()),
+            thread: Some(ThreadStamp {
+                covered_through: None,
+                extractor: "xv".to_owned(),
+                key: "slack:C1/1.2".to_owned(),
+                outcome: Outcome::Released,
+                reason: Some("passed by hand".to_owned()),
+                version: "tv".to_owned(),
+            }),
+        },
+        old,
+    )?;
+    let bare: ChangeRequest = serde_json::from_str(r#"{"deletes":[],"puts":[]}"#)?;
+    assert!(bare.thread.is_none());
+    Ok(())
+}
+
+/// The answer to a stamped change names the entry the server wrote, in the order the ledger file
+/// keeps it, beside the commit and its changes when it committed.
+#[test]
+fn a_stamped_change_answer_keeps_its_bytes() -> Result<()> {
+    let old = r#"{"commit":"c0ffee","ledger":{"thread_key":"slack:C1/1.2","thread_version":"tv","extractor_version":"xv","covered_through":"20261028T000000Z-0001","outcome":"written","commit":"c0ffee","reason":null,"at":"2026-10-28T01:02:03Z"}}"#;
+    same_bytes(
+        &StampedChange {
+            commit: Some("c0ffee".to_owned()),
+            changes: Vec::new(),
+            ledger: ledger_entry()?,
+        },
+        old,
+    )?;
+    let unchanged: StampedChange = serde_json::from_str(
+        r#"{"ledger":{"thread_key":"k","thread_version":"tv","extractor_version":"xv","covered_through":"20261028T000000Z-0001","outcome":"unchanged","commit":null,"reason":null,"at":"2026-10-28T01:02:03Z"}}"#,
+    )?;
+    assert_eq!(unchanged.commit, None);
+    assert_eq!(unchanged.ledger.outcome, Outcome::Unchanged);
+    Ok(())
 }
 
 /// A change keeps its bytes: each delete with its hash and path, each put as a batch's record,
@@ -116,6 +185,7 @@ fn a_change_request_keeps_its_bytes() -> Result<()> {
                 expect_sha256: Some(hash.clone()),
             }],
             session: Some("session-7".to_owned()),
+            thread: None,
         },
         &old,
     )?;
