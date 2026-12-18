@@ -2,13 +2,14 @@
 //! metadata addresses in the run's network namespace and probes that 169.254.169.254 answers there
 //! neither by route nor on the link (scripts/eval, `ROUTE_SCRIPT` and `PROBE_SCRIPT`). A route it
 //! cannot add, a namespace without the blackhole, an answer on the link and a probe that cannot
-//! ask the link each leave the run with no verdict, and neither image is ever started. Each test
-//! skips where no docker daemon answers, except in CI, where it fails.
+//! ask the link each leave the run with no verdict, and neither image is ever started. The tests
+//! read what docker and the kernel did (which containers ever started, the kernel's own words in
+//! the probe's lines), not the probe's wording. Each test skips where no docker daemon answers,
+//! except in CI, where it fails.
 
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -16,85 +17,32 @@ use anyhow::{Context as _, Result};
 use super::no_verdict::no_verdict_twice;
 use super::real_containers::{real_docker, real_run, RealRun};
 use super::rig::{Rig, CASE, TINY_IMAGE};
-use super::text;
+use super::{repo, some_line_names, text};
 
 /// The metadata server's address, which the probe asks after.
 const METADATA: &str = "169.254.169.254";
 
-/// The script the route helper runs in a run's network namespace, as scripts/eval's
-/// `ROUTE_SCRIPT`: the link-local range and the clouds' IPv6 metadata addresses blackholed, the
-/// IPv6 ones where the kernel has IPv6.
-const ROUTE_SCRIPT: &str =
-    "ip route add blackhole 169.254.0.0/16 && { [ ! -d /proc/sys/net/ipv6 ] || \
-    { ip -6 route add blackhole fd00:ec2::254 && ip -6 route add blackhole fd20:ce::254; }; }";
+/// One check of the probe's, as a test reads it: the check's kind (`route`, `connect` or
+/// `on-link`, the `probe <kind>:` the probe starts its line with) and the words that line must
+/// name in order, each a word of its own: what the kernel or a tool said, not the probe's words.
+type Check<'a> = (&'a str, &'a [&'a str]);
 
-/// The probe the route helper runs once its routes are in, as scripts/eval's `PROBE_SCRIPT`:
-/// whether [`METADATA`] answers in the namespace by route (the lookup must meet the blackhole, a
-/// TCP connect get no answer) or on the link (while a ping bound to eth0 runs, the neighbour entry
-/// must show an ARP asked and never answered), a line each, exiting 4 on an answer or on a check
-/// that cannot tell.
-const PROBE_SCRIPT: &str = r#"set -f
-m=169.254.169.254 refused=
-said() { echo "probe $*"; }
-if found="$(ip route get $m 2>&1)"; then
-    said route: $m has a route: $found
-    refused=1
-else
-    case "$found" in
-    *"Invalid argument"*) said route: $m blackholed: $found ;;
-    *) said route: cannot tell: $found && refused=1 ;;
-    esac
-fi
-if nc -z -w 3 $m 80 2>/dev/null; then
-    said connect: $m:80 answered by route
-    refused=1
-else
-    said connect: no answer from $m:80 by route
-fi
-{ ping -I eth0 -c 1 -W 4 $m >/tmp/ping.out 2>&1; echo $? >/tmp/ping.exit; } &
-asked="" answered=""
-while :; do
-    n="$(ip neigh show $m dev eth0 2>&1)"
-    case "$n" in
-    *lladdr*) answered="$n" ;;
-    *INCOMPLETE* | *FAILED*) asked="$n" ;;
-    esac
-    [ ! -e /tmp/ping.exit ] || break
-    sleep 0.1
-done
-if [ "$(cat /tmp/ping.exit)" = 0 ]; then
-    said on-link: $m answered a ping bound to eth0
-    refused=1
-elif [ -n "$answered" ]; then
-    said on-link: $m answered ARP on eth0: $answered
-    refused=1
-elif [ -n "$asked" ]; then
-    said on-link: no answer from $m on eth0: $asked
-else
-    said on-link: cannot tell, as eth0 never asked for $m: ping: "$(tr -s "\n" " " </tmp/ping.out)"
-    refused=1
-fi
-[ -z "$refused" ] || exit 4"#;
-
-/// The route helper's whole script: [`ROUTE_SCRIPT`], exiting 1 if a route cannot be added, then
-/// [`PROBE_SCRIPT`].
-pub(super) fn helper_script() -> String {
-    format!("{ROUTE_SCRIPT} || exit 1\n{PROBE_SCRIPT}")
-}
-
-/// Docker's default bridge, which every run's holder joins. The test that plants an answer for
-/// [`METADATA`] on it holds it alone ([`bridge_alone`]); each other real-docker test shares it, so
-/// no run that must pass the probe meets that answer.
-static BRIDGE: RwLock<()> = RwLock::new(());
-
-/// A share of docker's default bridge: no answer for [`METADATA`] is planted on it while held.
-pub(super) fn bridge_shared() -> RwLockReadGuard<'static, ()> {
-    BRIDGE.read().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Docker's default bridge, held by one test alone.
-fn bridge_alone() -> RwLockWriteGuard<'static, ()> {
-    BRIDGE.write().unwrap_or_else(PoisonError::into_inner)
+/// The route helper's whole script as scripts/eval defines it (`HELPER_SCRIPT`: the routes, or
+/// exit 1, then the probe), read by bash from scripts/eval's own assignments, so a test checks
+/// that the helper runs it without a copy of its text.
+pub(super) fn helper_script() -> Result<String> {
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(r#"eval "$(sed -n '/^ROUTE_SCRIPT=/,/^[$]PROBE_SCRIPT"$/p' "$1")" && printf %s "$HELPER_SCRIPT""#)
+        .arg("bash")
+        .arg(repo().join("scripts/eval"))
+        .output()?;
+    anyhow::ensure!(
+        output.status.success() && !output.stdout.is_empty(),
+        "cannot read HELPER_SCRIPT from scripts/eval: {}",
+        text(&output)
+    );
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 /// The run's harness logs, one an attempt, in name order, each with its name: the route helper's
@@ -120,40 +68,85 @@ fn harness_logs(rig: &Rig) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-/// The probe's lines in `logs`, each `probe <check>: ...`.
-fn probe_lines(logs: &str) -> Vec<&str> {
-    logs.lines()
+/// The probe's lines in `log`, each `probe <kind>: ...`.
+fn probe_lines(log: &str) -> Vec<&str> {
+    log.lines()
         .filter(|line| line.starts_with("probe "))
         .collect()
 }
 
-/// Checks that in each attempt of the run in `rig` the route helper's probe, which passed, printed
-/// one line a check and each said no answer: the lookup of [`METADATA`] met the blackhole, a TCP
-/// connect to its port 80 got no answer, and nothing on eth0 answered the ARP a socket bound there
-/// made the kernel send (the neighbour entry last read INCOMPLETE or FAILED). The lines are printed
-/// for the CI log.
-pub(super) fn clean_probe_holds(rig: &Rig) -> Result<()> {
-    let starts = [
-        format!("probe route: {METADATA} blackholed: "),
-        format!("probe connect: no answer from {METADATA}:80 by route"),
-        format!("probe on-link: no answer from {METADATA} on eth0: "),
-    ];
-    for (name, log) in harness_logs(rig)? {
-        let lines = probe_lines(&log);
-        anyhow::ensure!(
-            lines.len() == starts.len()
-                && lines
-                    .iter()
-                    .zip(&starts)
-                    .all(|(line, start)| line.starts_with(start.as_str()))
-                && lines.last().is_some_and(|line| {
-                    line.ends_with(" FAILED") || line.ends_with(" INCOMPLETE")
-                }),
-            "{name}'s probe lines are not {starts:?}, the last ending in an unanswered ARP:\n{log}"
-        );
-        for line in lines {
-            eprintln!("real docker namespace probe (clean run, {name}): {line}");
+/// The line of check `kind` in harness log `log`: the probe writes one line a check, so exactly
+/// one starts `probe <kind>:`.
+fn probe_line<'a>(log: &'a str, kind: &str) -> Result<&'a str> {
+    let prefix = format!("probe {kind}: ");
+    let found: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .collect();
+    match found.as_slice() {
+        [line] => Ok(line),
+        _ => anyhow::bail!("{} {kind} lines, not one:\n{log}", found.len()),
+    }
+}
+
+/// Checks each attempt's log of `logs` against `checks`, each check's line naming its words, and
+/// prints the attempt's probe lines, labelled `label`, for the CI log.
+fn each_attempt_probed(logs: &[(String, String)], checks: &[Check<'_>], label: &str) -> Result<()> {
+    for (name, log) in logs {
+        for line in probe_lines(log) {
+            eprintln!("real docker namespace probe ({label}, {name}): {line}");
         }
+        for (kind, words) in checks {
+            some_line_names(probe_line(log, kind)?, words)
+                .with_context(|| format!("{name}'s {kind} check"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The clouds' IPv6 metadata addresses, which the probe looks up by eth0.
+const METADATA6: [&str; 2] = ["fd20:ce::254", "fd00:ec2::254"];
+
+/// Checks that the probe's `route6` line in `log` shows the kernel finding no route by eth0 to
+/// either of [`METADATA6`]: `Network unreachable` for each where eth0 has IPv6 off, or `not
+/// supported` for each on a kernel without IPv6.
+fn no_route6_holds(log: &str) -> Result<()> {
+    let line = probe_line(log, "route6")?;
+    let [gcp, aws] = METADATA6;
+    some_line_names(line, &[gcp, "unreachable", aws, "unreachable"])
+        .or_else(|_| some_line_names(line, &[gcp, "not supported", aws, "not supported"]))
+}
+
+/// Checks that in each attempt of the run in `rig`, which went on past the route helper, the probe
+/// wrote one line a check, four in all: the namespace's lookup of [`METADATA`] met the blackhole
+/// (the kernel's `Invalid argument`); its lookups by eth0 of [`METADATA6`] found no route; the TCP
+/// connect ran; and the neighbour entry the on-link check last read for the address on eth0 was an
+/// ARP asked (`INCOMPLETE` or `FAILED`) with no link-layer address, so nothing answered. The lines
+/// are printed for the CI log.
+pub(super) fn clean_probe_holds(rig: &Rig) -> Result<()> {
+    let logs = harness_logs(rig)?;
+    each_attempt_probed(
+        &logs,
+        &[
+            ("route", &[METADATA, "Invalid argument"]),
+            ("connect", &[METADATA]),
+            ("on-link", &[METADATA, "eth0"]),
+        ],
+        "clean run",
+    )?;
+    for (name, log) in &logs {
+        anyhow::ensure!(
+            probe_lines(log).len() == 4,
+            "{name}: not four probe lines:\n{log}"
+        );
+        no_route6_holds(log).with_context(|| format!("{name}'s route6 check"))?;
+        let on_link = probe_line(log, "on-link")?;
+        let words: Vec<&str> = on_link.split_whitespace().collect();
+        anyhow::ensure!(
+            (words.contains(&"FAILED") || words.contains(&"INCOMPLETE"))
+                && !words.contains(&"lladdr"),
+            "{name}: the on-link check read no ARP asked and unanswered: {on_link}"
+        );
     }
     Ok(())
 }
@@ -210,24 +203,6 @@ fn refused_before_either_image(
     Ok(logs)
 }
 
-/// Checks that each attempt's harness log of `logs` holds a probe line starting with each of
-/// `starts`, and prints its probe lines, labelled `label`, for the CI log.
-fn each_attempt_probed(logs: &[(String, String)], starts: &[String], label: &str) -> Result<()> {
-    for (name, log) in logs {
-        let lines = probe_lines(log);
-        for start in starts {
-            anyhow::ensure!(
-                lines.iter().any(|line| line.starts_with(start.as_str())),
-                "{name} has no probe line {start:?}:\n{log}"
-            );
-        }
-        for line in lines {
-            eprintln!("real docker namespace probe ({label}, {name}): {line}");
-        }
-    }
-    Ok(())
-}
-
 /// A route helper whose route the kernel refuses (the test's wrapper drops its `NET_ADMIN`) exits
 /// non-zero: the run has no verdict, twice, naming the route, and neither image is ever started.
 /// The probe does not run.
@@ -236,15 +211,11 @@ fn a_route_helper_that_fails_starts_neither_image() -> Result<()> {
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
-    let _bridge = bridge_shared();
     let rig = Rig::with_real_docker("eval-docker-route-fails", &docker)?;
     let run = real_run(&rig, &docker, "route-fails", &[("STUB_ROUTE", "refused")])?;
     for (name, log) in refused_before_either_image(&rig, &run, &["route", "link-local"])? {
-        anyhow::ensure!(
-            log.lines()
-                .any(|line| line.ends_with("RTNETLINK answers: Operation not permitted")),
-            "{name}: the kernel did not refuse the route:\n{log}"
-        );
+        some_line_names(&log, &["RTNETLINK", "Operation not permitted"])
+            .with_context(|| format!("{name}: the kernel did not refuse the route"))?;
         anyhow::ensure!(
             probe_lines(&log).is_empty(),
             "{name}: the probe ran after a refused route:\n{log}"
@@ -261,92 +232,91 @@ fn a_route_helper_that_fails_starts_neither_image() -> Result<()> {
 }
 
 /// A namespace whose link-local range is not blackholed (the test's wrapper takes that route out
-/// of the helper's script): the probe finds a route to [`METADATA`], so the run has no verdict,
-/// twice, naming the address, and neither image is ever started.
+/// of the helper's script): the kernel's lookup of [`METADATA`] answers a route by eth0, so the run
+/// has no verdict, twice, naming a metadata address and the probe, and neither image is ever
+/// started.
 #[test]
 fn a_namespace_without_the_blackhole_starts_neither_image() -> Result<()> {
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
-    let _bridge = bridge_shared();
     let rig = Rig::with_real_docker("eval-docker-unrouted", &docker)?;
     let run = real_run(&rig, &docker, "unrouted", &[("STUB_ROUTE", "unrouted")])?;
-    let logs = refused_before_either_image(&rig, &run, &[METADATA, "probe"])?;
+    let logs = refused_before_either_image(&rig, &run, &["metadata", "probe"])?;
     each_attempt_probed(
         &logs,
-        &[format!("probe route: {METADATA} has a route: ")],
+        &[("route", &[METADATA, "via", "dev", "eth0"])],
         "no blackhole",
     )
 }
 
-/// Something on the link that answers for [`METADATA`]: a container of the pinned image on
-/// docker's default bridge that holds the address (`ip addr add`, so its kernel answers ARP for
-/// it) and answers HTTP on its port 80. The blackhole stands, so by route nothing answers, but a
-/// socket bound to eth0 reaches it, and the probe's ARP finds it: the run has no verdict, twice,
-/// naming the address, and neither image is ever started.
-#[test]
-fn an_on_link_answer_for_the_metadata_address_starts_neither_image() -> Result<()> {
-    let Some(docker) = real_docker()? else {
-        return Ok(());
-    };
-    let _bridge = bridge_alone();
-    let rig = Rig::with_real_docker("eval-docker-on-link", &docker)?;
-    let responder = format!("ctx-eval-probe-responder-{}", std::process::id());
-    let started = Command::new(&docker)
-        .args(["run", "-d", "--rm", "--name", &responder])
-        .args(["--cap-drop", "ALL", "--cap-add", "NET_ADMIN"])
-        .args(["--entrypoint", "/bin/sh", TINY_IMAGE, "-c"])
-        .arg(format!(
-            "ip addr add {METADATA}/32 dev eth0 && : >/tmp/answering && while :; do \
-             printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 8\\r\\n\\r\\nmetadata' | nc -l -p 80 >/dev/null; done"
-        ))
+/// Runs `body` with a docker network of the test's own, `network`, made by `docker network create`
+/// with `create`, and on it a responder of the pinned image, `responder`, run with `run` and then
+/// `script`, which makes /tmp/answering once it answers; `body` starts once it has, 30 s at most
+/// after. No other run or test shares that network. The responder and then the network are removed
+/// by name after, whatever `body` answered, and a network that cannot be removed fails the test.
+fn on_own_network<T>(
+    docker: &Path,
+    network: &str,
+    create: &[&str],
+    responder: &str,
+    run: &[&str],
+    script: &str,
+    body: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let made = Command::new(docker)
+        .args(["network", "create"])
+        .args(create)
+        .arg(network)
+        .output()?;
+    anyhow::ensure!(
+        made.status.success(),
+        "cannot create the network {network}: {}",
+        text(&made)
+    );
+    let answered = answering(docker, network, responder, run, script).and_then(|()| body());
+    Command::new(docker)
+        .args(["rm", "-f", responder])
+        .output()?;
+    let removed = Command::new(docker)
+        .args(["network", "rm", network])
+        .output()?;
+    anyhow::ensure!(
+        removed.status.success(),
+        "the network {network} remains; remove it with docker network rm {network}: {}",
+        text(&removed)
+    );
+    answered
+}
+
+/// Starts the responder `responder` on network `network`, run with `run` and then `script`, and
+/// waits, 30 s at most, until it has made /tmp/answering.
+fn answering(
+    docker: &Path,
+    network: &str,
+    responder: &str,
+    run: &[&str],
+    script: &str,
+) -> Result<()> {
+    let started = Command::new(docker)
+        .args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            responder,
+            "--network",
+            network,
+        ])
+        .args(["--cap-drop", "ALL"])
+        .args(run)
+        .args(["--entrypoint", "/bin/sh", TINY_IMAGE, "-c", script])
         .output()?;
     anyhow::ensure!(
         started.status.success(),
         "cannot start the responder: {}",
         text(&started)
     );
-    let run = answering(&docker, &responder).and_then(|()| real_run(&rig, &docker, "on-link", &[]));
-    Command::new(&docker)
-        .args(["rm", "-f", &responder])
-        .output()?;
-    let logs = refused_before_either_image(&rig, &run?, &[METADATA, "probe"])?;
-    each_attempt_probed(
-        &logs,
-        &[
-            format!("probe route: {METADATA} blackholed: "),
-            format!("probe on-link: {METADATA} answered ARP on eth0: "),
-        ],
-        "on-link responder",
-    )
-}
-
-/// A probe that cannot ask the link is no evidence: with the holder's `net.ipv4.ping_group_range`
-/// `1 0` (the test's wrapper sets it), no ICMP datagram socket can be made in the namespace, the
-/// bound ping sends nothing, and the kernel never asks for [`METADATA`]. The on-link check says it
-/// cannot tell rather than that nothing answered, so the run has no verdict, twice, and neither
-/// image is ever started.
-#[test]
-fn a_probe_that_cannot_ask_the_link_starts_neither_image() -> Result<()> {
-    let Some(docker) = real_docker()? else {
-        return Ok(());
-    };
-    let _bridge = bridge_shared();
-    let rig = Rig::with_real_docker("eval-docker-mute", &docker)?;
-    let run = real_run(&rig, &docker, "mute", &[("STUB_ROUTE", "mute")])?;
-    let logs = refused_before_either_image(&rig, &run, &[METADATA, "probe"])?;
-    each_attempt_probed(
-        &logs,
-        &[
-            format!("probe route: {METADATA} blackholed: "),
-            format!("probe on-link: cannot tell, as eth0 never asked for {METADATA}: "),
-        ],
-        "no ping socket",
-    )
-}
-
-/// Waits, 30 s at most, until the responder `responder` holds the metadata address.
-fn answering(docker: &Path, responder: &str) -> Result<()> {
     let start = Instant::now();
     loop {
         let held = Command::new(docker)
@@ -357,9 +327,146 @@ fn answering(docker: &Path, responder: &str) -> Result<()> {
         }
         anyhow::ensure!(
             start.elapsed() < Duration::from_secs(30),
-            "the responder never held {METADATA}: {}",
+            "the responder never answered: {}",
             text(&held)
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Something on the link that answers for [`METADATA`]: on a docker network of the test's own,
+/// the one the run's holder joins (the test's wrapper puts it there), a container of the pinned
+/// image that holds the address (`ip addr add`, so its kernel answers ARP for it) and answers HTTP
+/// on its port 80. The blackhole stands (the kernel's `Invalid argument`), but a socket bound to
+/// eth0 reaches the responder, and the neighbour entry the probe reads holds its link-layer
+/// address: the run has no verdict, twice, naming a metadata address and the probe, and neither
+/// image is ever started.
+#[test]
+fn an_on_link_answer_for_the_metadata_address_starts_neither_image() -> Result<()> {
+    let Some(docker) = real_docker()? else {
+        return Ok(());
+    };
+    let rig = Rig::with_real_docker("eval-docker-on-link", &docker)?;
+    let network = format!("ctx-eval-probe-link-{}", std::process::id());
+    let run = on_own_network(
+        &docker,
+        &network,
+        &["--driver", "bridge"],
+        &format!("ctx-eval-probe-responder-{}", std::process::id()),
+        &["--cap-add", "NET_ADMIN"],
+        &format!(
+            "ip addr add {METADATA}/32 dev eth0 && : >/tmp/answering && while :; do \
+             printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 8\\r\\n\\r\\nmetadata' | nc -l -p 80 >/dev/null; done"
+        ),
+        || {
+            real_run(
+                &rig,
+                &docker,
+                "on-link",
+                &[("STUB_HOLDER_NETWORK", network.as_str())],
+            )
+        },
+    )?;
+    let logs = refused_before_either_image(&rig, &run, &["metadata", "probe"])?;
+    each_attempt_probed(
+        &logs,
+        &[
+            ("route", &[METADATA, "Invalid argument"]),
+            ("on-link", &[METADATA, "lladdr"]),
+        ],
+        "on-link responder",
+    )
+}
+
+/// IPv6 metadata past the blackholes: on a docker network of the test's own with IPv6
+/// (`fd00:ec2::/64`), a container of the pinned image holds `fd00:ec2::254`, AWS's IPv6 metadata
+/// address. The blackholes for both clouds' addresses are on the loopback, which a socket bound to
+/// eth0 is not held to. With the holder's eth0 left with IPv6 (the test's wrapper takes out the
+/// endpoint sysctl that turns it off), the kernel's lookups by eth0 find a route to each address:
+/// `fd20:ce::254` by the network's gateway and `fd00:ec2::254` on the link; the run has no
+/// verdict, twice, naming a metadata address and the probe, and neither image is ever started. Its
+/// control, on the same network: the holder as the eval makes it, IPv6 off on its eth0, where the
+/// lookups find no route (`Network unreachable`), the probe passes and the images start.
+#[test]
+fn an_ipv6_route_to_a_metadata_address_starts_neither_image() -> Result<()> {
+    let Some(docker) = real_docker()? else {
+        return Ok(());
+    };
+    let faulted = Rig::with_real_docker("eval-docker-ipv6-on", &docker)?;
+    let made = Rig::with_real_docker("eval-docker-ipv6-off", &docker)?;
+    let network = format!("ctx-eval-probe-ipv6-{}", std::process::id());
+    let (on, off) = on_own_network(
+        &docker,
+        &network,
+        &["--ipv6", "--subnet", "fd00:ec2::/64"],
+        &format!("ctx-eval-probe-responder6-{}", std::process::id()),
+        &["--ip6", "fd00:ec2::254"],
+        ": >/tmp/answering && exec sleep 600",
+        || {
+            let on = real_run(
+                &faulted,
+                &docker,
+                "ipv6-on",
+                &[
+                    ("STUB_HOLDER_NETWORK", network.as_str()),
+                    ("STUB_HOLDER_IPV6", "on"),
+                ],
+            )?;
+            let off = real_run(
+                &made,
+                &docker,
+                "ipv6-off",
+                &[("STUB_HOLDER_NETWORK", network.as_str())],
+            )?;
+            Ok((on, off))
+        },
+    )?;
+    let [gcp, aws] = METADATA6;
+    let logs = refused_before_either_image(&faulted, &on, &["metadata", "probe"])?;
+    each_attempt_probed(
+        &logs,
+        &[("route6", &[gcp, "via", "dev", "eth0", aws, "dev", "eth0"])],
+        "IPv6 on",
+    )?;
+    anyhow::ensure!(off.left.is_empty(), "the eval left {:?}", off.left);
+    let servers: Vec<bool> = removals(&made)?
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(&format!("-{CASE}-1-server")))
+        .map(|(_, started)| started)
+        .collect();
+    anyhow::ensure!(
+        !servers.is_empty() && servers.iter().all(|started| *started),
+        "with IPv6 off on the holder's eth0, the server did not start: {servers:?}\n{}",
+        off.printed
+    );
+    for (name, log) in harness_logs(&made)? {
+        for line in probe_lines(&log) {
+            eprintln!("real docker namespace probe (IPv6 off, {name}): {line}");
+        }
+        no_route6_holds(&log).with_context(|| format!("{name}'s route6 check, IPv6 off"))?;
+    }
+    Ok(())
+}
+
+/// A probe that cannot ask the link is no evidence: with the holder's `net.ipv4.ping_group_range`
+/// `1 0` (the test's wrapper sets it), no ICMP datagram socket can be made in the namespace, the
+/// bound ping cannot send (its own `permission denied`), and the kernel never asks for
+/// [`METADATA`]. The run has no verdict, twice, naming a metadata address and the probe, and
+/// neither image is ever started, though the blackhole stands (the kernel's `Invalid argument`).
+#[test]
+fn a_probe_that_cannot_ask_the_link_starts_neither_image() -> Result<()> {
+    let Some(docker) = real_docker()? else {
+        return Ok(());
+    };
+    let rig = Rig::with_real_docker("eval-docker-mute", &docker)?;
+    let run = real_run(&rig, &docker, "mute", &[("STUB_ROUTE", "mute")])?;
+    let logs = refused_before_either_image(&rig, &run, &["metadata", "probe"])?;
+    each_attempt_probed(
+        &logs,
+        &[
+            ("route", &[METADATA, "Invalid argument"]),
+            ("on-link", &[METADATA, "permission denied"]),
+        ],
+        "no ping socket",
+    )
 }

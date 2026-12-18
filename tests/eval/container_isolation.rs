@@ -219,23 +219,36 @@ fn the_out_directories_are_the_users_alone() -> Result<()> {
 /// the volume are removed.
 #[test]
 fn a_route_that_cannot_be_added_leaves_the_run_with_no_verdict() -> Result<()> {
-    helper_refusal_holds("1", "route-refused", &["route", "link-local"])
+    helper_refusal_holds("1", "route-refused", &["route", "link-local"], &[])
 }
 
-/// The route helper then probes 169.254.169.254 in the namespace: a probe that finds it answering
-/// (the helper's exit 4) leaves the run with no verdict, twice, naming the address, before the
-/// server starts, and every container and the volume are removed.
+/// The route helper then probes the metadata addresses in the namespace: a probe that finds one
+/// answering (the helper's exit 4) leaves the run with no verdict, twice, naming a metadata address
+/// and the probe, before the server starts, and every container and the volume are removed.
 #[test]
 fn a_probe_that_finds_the_metadata_address_answering_leaves_the_run_with_no_verdict() -> Result<()>
 {
-    helper_refusal_holds("probe", "probe-refused", &["169.254.169.254", "probe"])
+    helper_refusal_holds("probe", "probe-refused", &["metadata", "probe"], &[])
+}
+
+/// A route helper that ends any other way, killed (exit 137) say, after its routes were in, is
+/// named as a helper that failed with its exit, not as one whose route could not be added; the run
+/// has no verdict, twice, before the server starts, and every container and the volume are removed.
+#[test]
+fn a_route_helper_that_is_killed_is_named_with_its_exit() -> Result<()> {
+    helper_refusal_holds(
+        "killed",
+        "helper-killed",
+        &["route helper", "failed"],
+        &["137"],
+    )
 }
 
 /// Runs the case with the stand-in's route helper failing as `STUB_DOCKER_ROUTE_FAIL=<fail>` says,
 /// and checks that the stand-in logged `<logged> <route helper>`, that the run had no verdict,
-/// twice, each line naming `names`, that the server never started, and that every container and
-/// the volume were removed.
-fn helper_refusal_holds(fail: &str, logged: &str, names: &[&str]) -> Result<()> {
+/// twice, each line naming `names` and then printing `figures`, that the server never started, and
+/// that every container and the volume were removed.
+fn helper_refusal_holds(fail: &str, logged: &str, names: &[&str], figures: &[&str]) -> Result<()> {
     let rig = Rig::with_docker(&format!("eval-docker-helper-{fail}"))?;
     let output = rig.run_image(
         "out",
@@ -248,7 +261,7 @@ fn helper_refusal_holds(fail: &str, logged: &str, names: &[&str]) -> Result<()> 
     rig.remove_containers()?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    no_verdict_twice(&printed, names, &[])?;
+    no_verdict_twice(&printed, names, figures)?;
     let (server, runner, volume) = pair_of(&rig, 1)?;
     let (holder, route) = trusted_of(&rig, 1)?;
     line_at(&log, &format!("{logged} {route}"))?;

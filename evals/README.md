@@ -246,33 +246,48 @@ eval sets up first.
 
 That namespace is held by a container of the eval's own, the **holder**, which runs `sleep` for 6
 hours at most (the eval removes it as the run ends) and does nothing else: no capability, variable
-or mount. Before either image runs, a short-lived **route helper**, also the eval's, with
-`NET_ADMIN` alone and no variable or mount, adds blackhole routes there: `169.254.0.0/16`, the
-link-local range, where the cloud metadata server answers, and, on a kernel with IPv6, the clouds'
-IPv6 metadata addresses `fd00:ec2::254` and `fd20:ce::254`. A route it cannot add leaves the run
-with no verdict. The helper then probes the namespace for the metadata server's address,
-`169.254.169.254`, and writes one line a check to the run's harness log, `probe <check>: …`:
+or mount. Its endpoint on docker's default bridge turns IPv6 off on its `eth0` (the endpoint sysctl
+`net.ipv6.conf.IFNAME.disable_ipv6=1`), and it filters reverse paths strictly
+(`net.ipv4.conf.all.rp_filter=1`), so no packet from an address the blackholes below cover gets
+in. Before either image runs, a short-lived **route helper**, also the eval's, with `NET_ADMIN`
+alone and no variable or mount, adds blackhole routes there: `169.254.0.0/16`, the link-local
+range, where the cloud metadata server answers, and, on a kernel with IPv6, the clouds' IPv6
+metadata addresses `fd00:ec2::254` and `fd20:ce::254`. A route it cannot add leaves the run with no
+verdict. The IPv6 blackholes are on the loopback, which a socket bound to `eth0` is not held to;
+that is why the holder's `eth0` has IPv6 off. The helper then probes the namespace for the metadata
+addresses and writes one line a check to the run's harness log, `probe <check>: …`:
 
-- **route**: the namespace's own lookup of the address must meet the blackhole (the kernel's
+- **route**: the namespace's own lookup of `169.254.169.254` must meet the blackhole (the kernel's
   `Invalid argument`);
-- **connect**: a TCP connect to its port 80 must get no answer;
+- **route6**: its lookups by `eth0` of `fd20:ce::254` and `fd00:ec2::254` must find no route (the
+  kernel's `Network unreachable`, or IPv6 not supported at all);
+- **connect**: a TCP connect to `169.254.169.254` port 80 must get no answer;
 - **on-link**: a socket bound to `eth0` is not held to the routes, so where the lookup fails the
   kernel asks the link who has the address (ARP); nothing on the link can answer such a socket
   without answering that first, and neither image can add a neighbour entry. A ping bound to
   `eth0` makes the kernel ask (busybox's ping needs no capability for it: it falls back to the
-  ICMP datagram socket docker's `ping_group_range` allows), and the namespace's neighbour entry
-  must then be `FAILED`. A link-layer address there is an answer; no entry at all means the kernel
-  never asked, which shows nothing.
+  ICMP datagram socket docker's `ping_group_range` allows), and the namespace's neighbour entry,
+  read every 0.1 s while the ping runs, must show the kernel asking (`INCOMPLETE` or `FAILED`)
+  and never a link-layer address, which would be an answer. Neither, ever, means the kernel never
+  asked, which shows nothing.
 
 An answer, or a check that cannot tell, leaves the run with no verdict, and neither image under
-test is started. The server and the runner then join the holder's namespace (`docker create
---network container:<holder>`); neither has `NET_ADMIN`, so neither can take a route away.
-Otherwise the namespace is on docker's default bridge, whose outbound traffic is not limited, and
-no container of the run publishes a port, so nothing outside reaches the server. The holder, the
-route helper and the give-back helper below run one fixed image pinned by digest,
+test is started; so does a route helper that ends any other way, killed say, named with its exit.
+The server and the runner then join the holder's namespace (`docker create --network
+container:<holder>`); neither has `NET_ADMIN`, so neither can take a route away. Otherwise the
+namespace is on docker's default bridge, whose outbound traffic is not limited, and no container
+of the run publishes a port, so nothing outside reaches the server. The holder, the route helper
+and the give-back helper below run one fixed image pinned by digest,
 `alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc` (the one the
 eval's real-docker tests run), never the image under test nor the server image: an eval may be run
 to judge either, an unreviewed build among them.
+
+What the blackholes and the probe do not cover: they cover the link-local range and the two IPv6
+metadata addresses, not any other address a host serves its guests at. On GitHub's hosted runners,
+which are Azure machines, Azure's host endpoint `168.63.129.16` is neither blackholed nor probed;
+whether a run can reach it there has not been checked. The probe also runs once, before the
+images start: something that begins to answer on the bridge afterwards is not seen, though an
+image would still need a socket bound to `eth0` to reach it.
 
 The model gateway's name is resolved as the eval's host resolves it, and written with localhost
 into a hosts file of the eval's own, which both containers mount read-only at `/etc/hosts`. They
@@ -419,7 +434,10 @@ waiting, and removes them once the create ends, or ends the create and names its
 volume, with the commands that remove them, when it does not end; so it names each container or
 volume it cannot remove. A removal, at a stop or at a run's end, is waited for until docker answers,
 300 s at most (at a load average of 2,300 one took longer than 30 s); only one docker has not
-removed by then is named. It waits for each run before the eval exits. What a finished local run
+removed by then is named. The removals run side by side: a run's end removes the runner, the
+server and the route helper at once, then the holder and the data volume together, so a daemon
+that never answers holds the run for two of those waits, not five. It waits for each run before
+the eval exits. What a finished local run
 or judging left behind in its session ends before the run is concluded, so its cost holds every
 turn: the eval ends every process of that session, in the background while the cost watch goes on,
 reading the session again until a reading finds none, since a process can fork while it is read.

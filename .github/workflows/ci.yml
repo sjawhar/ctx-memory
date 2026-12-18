@@ -103,6 +103,7 @@ jobs:
           namespace_probe::a_namespace_without_the_blackhole_starts_neither_image
           namespace_probe::an_on_link_answer_for_the_metadata_address_starts_neither_image
           namespace_probe::a_probe_that_cannot_ask_the_link_starts_neither_image
+          namespace_probe::an_ipv6_route_to_a_metadata_address_starts_neither_image
       - name: fetch report under jaq
         run: |
           set -o pipefail

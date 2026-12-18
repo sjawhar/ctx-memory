@@ -195,24 +195,27 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
 
 /// Checks the create arguments of run 1's four containers, as
 /// [`an_image_run_pairs_a_server_container_with_a_runner_container_without_git`] runs it on `port`,
-/// each argument a space apart (no scratch path holds a space) but the route helper's script, the
-/// routes and then the probe.
+/// each argument a space apart (no scratch path holds a space) but the route helper's script, which
+/// is scripts/eval's own `HELPER_SCRIPT` ([`helper_script`]).
 fn create_args_hold(rig: &Rig, port: u16) -> Result<()> {
     let (server, runner, volume) = pair_of(rig, 1)?;
     let (holder, route) = trusted_of(rig, 1)?;
     let files = eval_files_of(rig, &runner)?;
     let want = |args: String| -> Vec<String> { args.split(' ').map(str::to_owned).collect() };
+    // The holder's eth0 has IPv6 off (an endpoint sysctl) and strict reverse-path filtering.
     assert_eq!(
         rig.create_args(&holder)?,
         want(format!(
-            "--name {holder} --user 0 --cap-drop ALL --entrypoint sleep {TINY_IMAGE} 21600"
+            "--name {holder} --user 0 --network \
+             name=bridge,driver-opt=com.docker.network.endpoint.sysctls=net.ipv6.conf.IFNAME.disable_ipv6=1 \
+             --sysctl net.ipv4.conf.all.rp_filter=1 --cap-drop ALL --entrypoint sleep {TINY_IMAGE} 21600"
         ))
     );
     let mut route_args = want(format!(
         "--name {route} --user 0 --network container:{holder} --cap-drop ALL --cap-add NET_ADMIN \
          --entrypoint /bin/sh {TINY_IMAGE} -c"
     ));
-    route_args.push(helper_script());
+    route_args.push(helper_script()?);
     assert_eq!(rig.create_args(&route)?, route_args);
     let shared = format!(
         "--network container:{holder} --mount type=bind,\"source={files}/inputs/{CASE}\",target=/case,readonly \

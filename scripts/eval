@@ -383,15 +383,15 @@ case "$engine" in replay | windows) ;; *) die "--engine must be replay or window
 # namespace's own loopback, and no host port bears on it. The bridge does not limit the pair's
 # outbound traffic, but for the link-local range 169.254.0.0/16 and the clouds' IPv6 metadata
 # addresses, which are blackholed in that namespace before either image runs (ROUTE_SCRIPT), and
-# 169.254.169.254 is then probed there, by route and on the link (PROBE_SCRIPT). A run resolves no
-# name its hosts file does not hold: its resolv.conf names a nameserver in the blackholed range.
-# The one address the run needs outside is the model gateway's. Its name is resolved here, as the
-# host resolves it (a tailnet name among them, which the bridge's DNS cannot resolve), and written,
-# with localhost, into the hosts file, which both containers mount read-only at /etc/hosts, as they
-# do resolv.conf at /etc/resolv.conf: a container that joins another's network shares both files
-# with it, which the server image could otherwise rewrite to send the runner's model calls, and its
-# key, to itself. An IP literal needs no line. A loopback address is the host's own, which a
-# container on the bridge cannot reach, so it is refused.
+# then probed there, by route and on the link (PROBE_SCRIPT). A run resolves no name its hosts file
+# does not hold: its resolv.conf names a nameserver in the blackholed range. The one address the
+# run needs outside is the model gateway's. Its name is resolved here, as the host resolves it (a
+# tailnet name among them, which the bridge's DNS cannot resolve), and written, with localhost,
+# into the hosts file, which both containers mount read-only at /etc/hosts, as they do resolv.conf
+# at /etc/resolv.conf: a container that joins another's network shares both files with it, which
+# the server image could otherwise rewrite to send the runner's model calls, and its key, to
+# itself. An IP literal needs no line. A loopback address is the host's own, which a container on
+# the bridge cannot reach, so it is refused.
 gateway_line=''
 if [ -n "$image" ]; then
     gateway="${CTX_MODEL_BASE_URL#*://}"
@@ -800,9 +800,14 @@ cleanup_runs() {
     for pid in "${!removing[@]}"; do
         wait "$pid" || warn "eval: container ${removing[$pid]} may remain; remove it with docker rm -f ${removing[$pid]}"
     done
+    local -A volume_of=()
     for volume in "${volumes[@]}"; do
-        timeout -k 1 "$REMOVE_SECONDS" docker volume rm -f "$volume" >/dev/null 2>&1 ||
-            warn "eval: volume $volume may remain; remove it with docker volume rm $volume"
+        timeout -k 1 "$REMOVE_SECONDS" docker volume rm -f "$volume" >/dev/null 2>&1 &
+        volume_of[$!]="$volume"
+    done
+    for pid in "${!volume_of[@]}"; do
+        wait "$pid" ||
+            warn "eval: volume ${volume_of[$pid]} may remain; remove it with docker volume rm ${volume_of[$pid]}"
     done
     for pid in "${!run_of[@]}"; do
         waited=0
@@ -853,26 +858,30 @@ TRUSTED_IMAGE=alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768
 # route for the link-local range, 169.254.0.0/16, where the cloud metadata server answers (GCP's
 # and AWS's at 169.254.169.254) and the cloud's DNS server is on some hosts, and one for each
 # cloud's IPv6 metadata address (AWS's fd00:ec2::254, GCP's fd20:ce::254). Each must be added: a
-# route that cannot be added leaves the run with no verdict. The IPv6 routes are added on a docker
-# whose bridge has no IPv6 too (the loopback has it), so they hold if that changes; a kernel with no
-# IPv6 at all (/proc/sys/net/ipv6 absent) carries none, and gets none.
+# route that cannot be added leaves the run with no verdict. The routes stop a socket that is not
+# bound to an interface; one bound to eth0 is not held to the IPv6 ones, which are on the loopback,
+# so the holder's eth0 has IPv6 off (HOLDER_NETWORK) and the probe looks each IPv6 address up by
+# eth0. A kernel with no IPv6 at all (/proc/sys/net/ipv6 absent) carries no IPv6 route, and gets
+# none.
 ROUTE_SCRIPT='ip route add blackhole 169.254.0.0/16 && { [ ! -d /proc/sys/net/ipv6 ] || { ip -6 route add blackhole fd00:ec2::254 && ip -6 route add blackhole fd20:ce::254; }; }'
-# The probe the route helper runs once its routes are in, still before either image: whether
-# 169.254.169.254, the metadata server's address, answers in the run's namespace, one line a check
-# (`probe <check>: ...`), which the run's harness log keeps. By route: the namespace's own lookup
-# of the address must meet the blackhole, which the kernel refuses with EINVAL ("Invalid
-# argument"), and a TCP connect to its port 80 must get no answer. On-link: a socket bound to eth0
-# (SO_BINDTODEVICE, which the images under test may set with no capability) is not held to the
-# routes: where the lookup fails, the kernel takes the address to be on the link and asks the link
-# who has it (ARP). Nothing on the link can answer such a socket without first answering that ARP,
-# as the namespace starts with no neighbour entry and neither image has NET_ADMIN to add one. A
-# ping bound to eth0 makes the kernel ask: busybox's ping falls back to an ICMP datagram socket,
-# which docker's ping_group_range allows, so the ping needs no capability. The namespace's
-# neighbour entry for the address is read every 0.1 s while the ping runs, as the kernel's
-# neighbour collector may drop a FAILED entry soon after the ping ends: INCOMPLETE or FAILED is
-# the kernel asking; a link-layer address is an answer; neither, ever, means it never asked, which
-# shows nothing. Anything but a blackholed lookup, no TCP answer and an ARP asked but never
-# answered exits 4, so the run has no verdict and neither image starts.
+# The probe the route helper runs once its routes are in, still before either image: whether the
+# metadata addresses answer in the run's namespace, one line a check (`probe <check>: ...`), which
+# the run's harness log keeps. By route: the namespace's own lookup of 169.254.169.254 must meet
+# the blackhole, which the kernel refuses with EINVAL ("Invalid argument"), its lookups by eth0 of
+# the two IPv6 addresses must find no route (ENETUNREACH, "Network unreachable", where eth0 has IPv6
+# off, or IPv6 not supported at all), and a TCP connect to 169.254.169.254's port 80 must get no
+# answer. On-link: a socket bound to eth0 (SO_BINDTODEVICE, which the images under test may set
+# with no capability) is not held to the routes: where the lookup fails, the kernel takes the
+# address to be on the link and asks the link who has it (ARP). Nothing on the link can answer such
+# a socket without first answering that ARP, as the namespace starts with no neighbour entry and
+# neither image has NET_ADMIN to add one. A ping bound to eth0 makes the kernel ask: busybox's ping
+# falls back to an ICMP datagram socket, which docker's ping_group_range allows, so the ping needs
+# no capability. The namespace's neighbour entry for the address is read every 0.1 s while the ping
+# runs, as the kernel's neighbour collector may drop a FAILED entry soon after the ping ends:
+# INCOMPLETE or FAILED is the kernel asking; a link-layer address is an answer; neither, ever,
+# means it never asked, which shows nothing. Anything but a blackholed lookup, no IPv6 route by
+# eth0, no TCP answer and an ARP asked but never answered exits 4, so the run has no verdict and
+# neither image starts.
 # shellcheck disable=SC2016 # the route helper's shell expands the probe
 PROBE_SCRIPT='set -f
 m=169.254.169.254 refused=
@@ -886,6 +895,19 @@ else
     *) said route: cannot tell: $found && refused=1 ;;
     esac
 fi
+found6=""
+for a in fd20:ce::254 fd00:ec2::254; do
+    if found="$(ip -6 route get $a oif eth0 2>&1)"; then
+        found6="$found6 $a has a route by eth0: $found;"
+        refused=1
+    else
+        case "$found" in
+        *"Network unreachable"* | *"not supported"*) found6="$found6 $a no route by eth0: $found;" ;;
+        *) found6="$found6 $a cannot tell: $found;" && refused=1 ;;
+        esac
+    fi
+done
+said route6:$found6
 if nc -z -w 3 $m 80 2>/dev/null; then
     said connect: $m:80 answered by route
     refused=1
@@ -925,6 +947,14 @@ NAMESERVER=169.254.0.53
 # runs take minutes). The eval removes it as the run ends; this bounds one an eval killed with
 # SIGKILL leaves.
 HOLDER_SECONDS=21600
+# A run's holder's network: docker's default bridge, with IPv6 turned off on the holder's eth0 by an
+# endpoint sysctl. The blackholes for the IPv6 metadata addresses are on the loopback, which a
+# socket bound to eth0 is not held to; on a bridge that carries IPv6, such a socket would reach
+# them by eth0 (the probe looks each up by eth0). The holder also filters reverse paths strictly
+# (net.ipv4.conf.all.rp_filter=1, HOLDER_SYSCTL), so no packet from the blackholed range gets in,
+# whatever answers on the link and whenever it does.
+HOLDER_NETWORK=name=bridge,driver-opt=com.docker.network.endpoint.sysctls=net.ipv6.conf.IFNAME.disable_ipv6=1
+HOLDER_SYSCTL=net.ipv4.conf.all.rp_filter=1
 # Gives back to the user who runs the eval what an --image run's runner wrote as root into the run
 # directories it mounts (<out>/runs/: run.log, runner.json, results.jsonl and what else the image
 # under test writes there), so that user can read, move and remove it: chown -R, links themselves
@@ -1030,13 +1060,14 @@ harness_log() {
 # creates them finds them once the create ends, by the id each create answered, kept in the eval's
 # own temporary directory (container_ref). The create makes the run's data volume, then four
 # containers: the holder, of TRUSTED_IMAGE, which holds the run's network namespace on docker's
-# bridge and does nothing else (no capability, variable or mount); the route helper, of
+# bridge, with IPv6 off on its eth0 and strict reverse-path filtering (HOLDER_NETWORK,
+# HOLDER_SYSCTL), and does nothing else (no capability, variable or mount); the route helper, of
 # TRUSTED_IMAGE, which blackholes the metadata addresses in that namespace and then probes that
-# 169.254.169.254 answers there neither by route nor on the link (HELPER_SCRIPT, with NET_ADMIN
-# alone); then the server and the runner, both in that namespace, so the routes are in place and
-# probed before either image runs, and neither has NET_ADMIN to undo them. A step that fails leaves
-# the run with no verdict, and what it made is removed. The runner writes to the run directory. The
-# server writes its log and its reads of the end state to /out in its own filesystem, which nothing
+# they answer there neither by route nor on the link (HELPER_SCRIPT, with NET_ADMIN alone); then
+# the server and the runner, both in that namespace, so the routes are in place and probed before
+# either image runs, and neither has NET_ADMIN to undo them. A step that fails leaves the run with
+# no verdict, and what it made is removed. The runner writes to the run directory. The server
+# writes its log and its reads of the end state to /out in its own filesystem, which nothing
 # mounts, and the eval copies them out (docker cp) to <out>/servers/<case>/<run> once the server
 # has ended, so nothing the runner does reaches the end state the run is scored by but its
 # requests to the server.
@@ -1052,7 +1083,8 @@ start_run() {
         mkdir -p "$out/servers/$id/$n"
         rm -rf -- "$refs"
         mkdir -p -- "$refs"
-        holder_args=(--name "$holder" --user 0 --cap-drop ALL --entrypoint sleep "$TRUSTED_IMAGE" "$HOLDER_SECONDS")
+        holder_args=(--name "$holder" --user 0 --network "$HOLDER_NETWORK" --sysctl "$HOLDER_SYSCTL"
+            --cap-drop ALL --entrypoint sleep "$TRUSTED_IMAGE" "$HOLDER_SECONDS")
         route_args=(--name "$route" --user 0 --network "container:$holder" --cap-drop ALL --cap-add NET_ADMIN
             --entrypoint /bin/sh "$TRUSTED_IMAGE" -c "$HELPER_SCRIPT")
         shared=(--network "container:$holder"
@@ -1124,23 +1156,23 @@ finish_create() {
 
 # One --image run of case $1, run number $2, into run directory $3, on port $4, its containers
 # made. The holder starts, and the route helper blackholes the metadata addresses in its network
-# namespace and probes that 169.254.169.254 answers there neither by route nor on the link, its
-# lines in the run's harness log; the holder failing, a route that cannot be added (the helper's
-# exit 1) or an answer or a probe that cannot tell (its exit 4) leaves the run with no verdict,
-# before any image under test runs. The server container starts in that namespace, and once its
-# server answers (/out/.server-ready in its own filesystem, read through docker exec) it is given
-# the paths expect.txt names (/out/.wanted, by docker cp), and the runner container starts in the
-# same namespace. Once the runner has ended, /out/.runner-done tells the server half to read the
-# end state; the server half waits for it with no time limit, since a runner may run for hours, so
-# a mark that cannot be made after three tries ends the server instead (docker kill), and the run
-# has no verdict. A server half that has already ended (its ctx serve crashed) is not told: its
-# exit is kept, the run has no verdict, and its /out is copied out as for any ending, so its
-# server.log says why. Once the server has ended, what it wrote to /out is copied out of the
-# stopped container (docker cp) to <out>/servers/<case>/<run>; every container, by id, and the
-# data volume are then removed, by a trap on any ending of this process; and the facts the scorer
-# reads are assembled here from the runner's run directory and the server's copy. It exits as the
-# first half that failed did, or as the assembly does: 3 is a run that could not be set up, as is
-# one whose copy failed.
+# namespace and probes that they answer there neither by route nor on the link, its lines in the
+# run's harness log; the holder failing, a route that cannot be added (the helper's exit 1), an
+# answer or a probe that cannot tell (its exit 4), or a helper that ends any other way (killed,
+# say) leaves the run with no verdict, before any image under test runs. The server container
+# starts in that namespace, and once its server answers (/out/.server-ready in its own filesystem,
+# read through docker exec) it is given the paths expect.txt names (/out/.wanted, by docker cp),
+# and the runner container starts in the same namespace. Once the runner has ended,
+# /out/.runner-done tells the server half to read the end state; the server half waits for it with
+# no time limit, since a runner may run for hours, so a mark that cannot be made after three tries
+# ends the server instead (docker kill), and the run has no verdict. A server half that has already
+# ended (its ctx serve crashed) is not told: its exit is kept, the run has no verdict, and its /out
+# is copied out as for any ending, so its server.log says why. Once the server has ended, what it
+# wrote to /out is copied out of the stopped container (docker cp) to <out>/servers/<case>/<run>;
+# every container, by id, and the data volume are then removed (remove_pair_now), by a trap on any
+# ending of this process; and the facts the scorer reads are assembled here from the runner's run
+# directory and the server's copy. It exits as the first half that failed did, or as the assembly
+# does: 3 is a run that could not be set up, as is one whose copy failed.
 run_pair() {
     local id="$1" n="$2" dir="$3" port="$4" server_pid server_status=0 runner_status=0 ready='' told=''
     local server_dir="$out/servers/$1/$2" server runner holder route try odd helper_status=0
@@ -1154,13 +1186,21 @@ run_pair() {
         return 3
     fi
     docker start -a "$route" 3>&- || helper_status=$?
-    if [ "$helper_status" -eq 4 ]; then
-        echo "eval-run: 169.254.169.254 answered in the run's network namespace, or the probe could not tell (its lines above); neither image under test was started" >&2
-        return 3
-    elif [ "$helper_status" -ne 0 ]; then
+    case "$helper_status" in
+    0) ;;
+    1)
         echo "eval-run: the route helper could not blackhole the link-local range and the metadata addresses" >&2
         return 3
-    fi
+        ;;
+    4)
+        echo "eval-run: a metadata address answered in the run's network namespace, or the probe could not tell (its lines above); neither image under test was started" >&2
+        return 3
+        ;;
+    *)
+        echo "eval-run: the route helper failed (exit $helper_status); neither image under test was started" >&2
+        return 3
+        ;;
+    esac
     docker start -a "$server" 3>&- &
     server_pid=$!
     while running "$server_pid"; do
@@ -1229,25 +1269,37 @@ run_pair() {
     "$evals/run-case.sh" --role assemble --case "$cases_dir/$id" --out "$dir" --server-out "$server_dir" \
         --engine "$engine" --run "eval-$id-$n" --port "$port" 3>&-
 }
-# Removes run $1 (`<case> <run>`)'s containers, by id, and then its data volume, once: the second
-# call, from run_pair's trap, does nothing.
+# Removes run $1 (`<case> <run>`)'s containers, by id, and its data volume, once: the second call,
+# from run_pair's trap, does nothing.
 end_pair() {
     [ -z "${pair_ended:-}" ] || return 0
     pair_ended=1
     remove_pair_now "$1"
 }
-# Removes run $1 (`<case> <run>`)'s containers, by id, and then its data volume, and names on
-# standard error 3 each it cannot remove.
+# Removes run $1 (`<case> <run>`)'s containers, by id, and its data volume, and names on standard
+# error 3 each it cannot remove. The containers in the holder's network namespace (the runner, the
+# server and the route helper) are removed at once, then the holder and the volume together, so a
+# daemon that never answers holds the run's end for two of REMOVE_SECONDS, not five.
 remove_pair_now() {
-    local volume role name
+    local volume role pid
+    local -A removing=()
     read -r _ _ volume _ _ <<<"$(pair_names "$1")"
-    for role in "${pair_roles[@]}"; do
-        name="$(role_name "$1" "$role")"
-        timeout -k 1 "$REMOVE_SECONDS" docker rm -f "$(container_ref "$1" "$role")" >/dev/null 2>&1 3>&- ||
-            warn "eval: container $name may remain; remove it with docker rm -f $name" 2>&3
+    for role in runner server route; do
+        timeout -k 1 "$REMOVE_SECONDS" docker rm -f "$(container_ref "$1" "$role")" >/dev/null 2>&1 3>&- &
+        removing[$!]="$(role_name "$1" "$role")"
     done
-    timeout -k 1 "$REMOVE_SECONDS" docker volume rm -f "$volume" >/dev/null 2>&1 3>&- ||
-        warn "eval: volume $volume may remain; remove it with docker volume rm $volume" 2>&3
+    for pid in "${!removing[@]}"; do
+        wait "$pid" || warn "eval: container ${removing[$pid]} may remain; remove it with docker rm -f ${removing[$pid]}" 2>&3
+    done
+    removing=()
+    timeout -k 1 "$REMOVE_SECONDS" docker rm -f "$(container_ref "$1" holder)" >/dev/null 2>&1 3>&- &
+    removing[$!]="$(role_name "$1" holder)"
+    timeout -k 1 "$REMOVE_SECONDS" docker volume rm -f "$volume" >/dev/null 2>&1 3>&- &
+    pid=$!
+    wait "$pid" || warn "eval: volume $volume may remain; remove it with docker volume rm $volume" 2>&3
+    for pid in "${!removing[@]}"; do
+        wait "$pid" || warn "eval: container ${removing[$pid]} may remain; remove it with docker rm -f ${removing[$pid]}" 2>&3
+    done
 }
 
 # The queue: every run of every case, in order.

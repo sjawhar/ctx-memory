@@ -12,7 +12,7 @@ create() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
         --rm | --init) shift ;;
-        --name | --user | --network | --add-host | -e | --env-file | -v | --mount | --entrypoint | --cap-drop | --cap-add)
+        --name | --user | --network | --add-host | -e | --env-file | -v | --mount | --entrypoint | --cap-drop | --cap-add | --sysctl)
             [ "$#" -ge 2 ] || { echo "docker: $1 needs a value" >&2; return 125; }
             case "$1" in
             --name) name="$2" ;;
@@ -211,20 +211,24 @@ start() {
     # probes the metadata address there, which the stand-in's containers, run here, do not have: a
     # container whose command adds a blackhole route is logged, not run (it would change this
     # machine's routes), and fails where STUB_DOCKER_ROUTE_FAIL says so: `1`, as one whose route
-    # the kernel refused would (exit 2), or `probe`, as one whose probe found the address answering
-    # (exit 4).
+    # the kernel refused would (the helper's exit 1); `probe`, as one whose probe found the address
+    # answering (exit 4); or `killed`, as one killed before its probe ended (exit 137).
     mapfile -d '' -t argv <"$c/command"
     if [[ ${argv[*]} == *"ip route add blackhole"* ]]; then
         case "${STUB_DOCKER_ROUTE_FAIL:-0}" in
         1)
             log "route-refused $name"
             echo "RTNETLINK answers: Operation not permitted" >&2
-            return 2
+            return 1
             ;;
         probe)
             log "probe-refused $name"
             echo "probe on-link: 169.254.169.254 answered ARP on eth0"
             return 4
+            ;;
+        killed)
+            log "helper-killed $name"
+            return 137
             ;;
         esac
         log "route $name"

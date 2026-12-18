@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use super::namespace_probe::{bridge_shared, clean_probe_holds, helper_script};
+use super::namespace_probe::{clean_probe_holds, helper_script};
 use super::rig::{Rig, CASE, TINY_IMAGE};
 use super::{free_ports, real_command, repo, text};
 
@@ -323,11 +323,18 @@ fn inspect_a_real_run(rig: &Rig, docker: &Path, label: &str) -> Result<Inspected
 
 /// The `HostConfig` fields of container `info` that differ from `baseline`'s, a plain `docker
 /// create` of the same image on the same daemon, but for those the eval sets: its network, mounts,
-/// capabilities and init. Each is named with both values. This reads every field docker reports,
-/// the host namespaces (UTS, user, cgroup, PID, IPC), security options, groups, masked paths and
-/// devices among them, whatever the daemon's defaults, such as cgroup v1's.
+/// capabilities, init and sysctls ([`sysctls_hold`]). Each is named with both values. This reads
+/// every field docker reports, the host namespaces (UTS, user, cgroup, PID, IPC), security options,
+/// groups, masked paths and devices among them, whatever the daemon's defaults, such as cgroup v1's.
 fn host_config_drift(info: &Value, baseline: &Value) -> Vec<String> {
-    const SET_BY_THE_EVAL: [&str; 5] = ["NetworkMode", "Mounts", "CapAdd", "CapDrop", "Init"];
+    const SET_BY_THE_EVAL: [&str; 6] = [
+        "NetworkMode",
+        "Mounts",
+        "CapAdd",
+        "CapDrop",
+        "Init",
+        "Sysctls",
+    ];
     let empty = serde_json::Map::new();
     let fields = |entry: &Value| {
         entry
@@ -400,7 +407,6 @@ fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
-    let _bridge = bridge_shared();
     let rig = Rig::with_real_docker("eval-docker-owner", &docker)?;
     let RealRun { printed, left } =
         real_run(&rig, &docker, "owner", &[("STUB_ROOT_WRITES", TINY_IMAGE)])?;
@@ -446,7 +452,9 @@ fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
 /// options, groups and masked paths among them, as a plain `docker create` of the same image on the
 /// same daemon has it.
 /// - The holder runs the pinned [`TINY_IMAGE`], by its digest, on docker's bridge, with every
-///   capability dropped and none added, passed no variable, and mounts nothing.
+///   capability dropped and none added, passed no variable, and mounts nothing; its endpoint turns
+///   IPv6 off on its eth0, and it filters reverse paths strictly (`net.ipv4.conf.all.rp_filter=1`).
+///   No other container sets a sysctl.
 /// - The route helper runs the pinned image in the holder's namespace, with every capability
 ///   dropped but `NET_ADMIN`, passed no variable, and mounts nothing.
 /// - The server runs in the holder's namespace with `NET_RAW` dropped, passed no variable, and
@@ -465,7 +473,6 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
-    let _bridge = bridge_shared();
     let rig = Rig::with_real_docker("eval-docker-inspect", &docker)?;
     let Inspected {
         holder: (holder, holder_info),
@@ -486,6 +493,7 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
         ("give-back helper", &helper, &helper_info),
     ];
     drift_and_images_hold(&docker, &all)?;
+    sysctls_hold(&all)?;
     let script = repo().join("evals/run-case.sh").display().to_string();
     let runs = rig.root.join("out/runs");
     let run_out = runs.join(CASE).join("1").display().to_string();
@@ -583,6 +591,35 @@ fn drift_and_images_hold(docker: &Path, all: &[(&str, &String, &Value)]) -> Resu
     Ok(())
 }
 
+/// Checks each of `all`'s sysctls, `(role, name, docker inspect entry)`, as docker made them: the
+/// holder filters reverse paths strictly (`net.ipv4.conf.all.rp_filter=1`), and its endpoint on
+/// docker's bridge carries the sysctl that turns IPv6 off on its eth0; no other container sets one.
+fn sysctls_hold(all: &[(&str, &String, &Value)]) -> Result<()> {
+    for (role, name, info) in all {
+        let sysctls = info
+            .pointer("/HostConfig/Sysctls")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let holds = if *role == "holder" {
+            sysctls == json!({"net.ipv4.conf.all.rp_filter": "1"})
+        } else {
+            sysctls.is_null() || sysctls.as_object().is_some_and(serde_json::Map::is_empty)
+        };
+        anyhow::ensure!(holds, "the {role} {name}'s sysctls: {sysctls}");
+        if *role == "holder" {
+            let endpoint = info
+                .pointer("/NetworkSettings/Networks/bridge/DriverOpts/com.docker.network.endpoint.sysctls")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            anyhow::ensure!(
+                endpoint.eq_ignore_ascii_case("net.ipv6.conf.IFNAME.disable_ipv6=1"),
+                "the holder {name}'s endpoint sysctls: {endpoint:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Checks that the server, `server`'s `docker inspect` entry, mounts nothing the runner,
 /// `runner`'s, lacks, as docker made them.
 fn server_mounts_are_the_runners(server: &Value, runner: &Value) -> Result<()> {
@@ -630,7 +667,6 @@ fn the_runner_reaches_the_gateway_and_not_the_metadata_server() -> Result<()> {
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
-    let _bridge = bridge_shared();
     let rig = Rig::with_real_docker("eval-docker-probe", &docker)?;
     let gateway = format!("ctx-eval-probe-gateway-{}", std::process::id());
     let started = Command::new(&docker)
@@ -721,14 +757,14 @@ fn the_runner_reaches_the_gateway_and_not_the_metadata_server() -> Result<()> {
 
 /// Checks the commands the eval's own two containers of a run run, as docker made them: the
 /// holder, `holder`'s `docker inspect` entry, sleeps 6 hours at most, and the route helper,
-/// `route`'s, runs the route script and then the probe.
+/// `route`'s, runs scripts/eval's own `HELPER_SCRIPT` ([`helper_script`]).
 fn trusted_commands_hold(holder: &Value, route: &Value) -> Result<()> {
     for (role, info, want) in [
         ("holder", holder, json!([["sleep"], ["21600"]])),
         (
             "route helper",
             route,
-            json!([["/bin/sh"], ["-c", helper_script()]]),
+            json!([["/bin/sh"], ["-c", helper_script()?]]),
         ),
     ] {
         let found = json!([
@@ -769,6 +805,7 @@ fn inspect_summary(info: &Value) -> String {
         "Privileged": at("/HostConfig/Privileged"),
         "CapAdd": at("/HostConfig/CapAdd"),
         "CapDrop": at("/HostConfig/CapDrop"),
+        "Sysctls": at("/HostConfig/Sysctls"),
         "Devices": at("/HostConfig/Devices"),
         "PidMode": at("/HostConfig/PidMode"),
         "IpcMode": at("/HostConfig/IpcMode"),

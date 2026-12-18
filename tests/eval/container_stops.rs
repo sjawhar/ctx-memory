@@ -418,6 +418,53 @@ fn a_stop_removes_every_container_at_once() -> Result<()> {
     Ok(())
 }
 
+/// A run's end removes its containers and data volume at once, in two steps, so a daemon that never
+/// answers holds the run for two removal bounds, not five: first the runner, the server and the
+/// route helper, the containers in the holder's network namespace, each `docker rm -f` started
+/// before any of them ends; then, once all three are gone, the holder and the volume together, the
+/// volume removed while the holder's removal still runs. Each container's removal takes 5 s here.
+#[test]
+fn a_runs_end_removes_its_containers_and_volume_at_once() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-parallel-end")?;
+    let output = rig.run_image(
+        "out",
+        "1",
+        1,
+        &["--max-cost", "5", "--env", "STUB_WRITE=1"],
+        &[("STUB_DOCKER_RM_DELAY", "5")],
+    )?;
+    let log = rig.docker_log();
+    rig.remove_containers()?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    let (server, runner, volume) = pair_of(&rig, 1)?;
+    let (holder, route) = trusted_of(&rig, 1)?;
+    let ends = [&runner, &server, &route]
+        .iter()
+        .map(|name| line_at(&log, &format!("rm {name} removed")))
+        .collect::<Result<Vec<_>>>()?;
+    let (first, last) = (
+        ends.iter().min().copied().unwrap_or_default(),
+        ends.iter().max().copied().unwrap_or_default(),
+    );
+    for name in [&runner, &server, &route] {
+        assert!(
+            line_at(&log, &format!("rm-start {name}"))? < first,
+            "{name}'s removal started after another ended:\n{log}"
+        );
+    }
+    assert!(
+        last < line_at(&log, &format!("rm-start {holder}"))?,
+        "the holder's removal started before the containers in its namespace were gone:\n{log}"
+    );
+    assert!(
+        line_at(&log, &format!("volume-rm {volume} removed"))?
+            < line_at(&log, &format!("rm {holder} removed"))?,
+        "the volume's removal waited for the holder's:\n{log}"
+    );
+    Ok(())
+}
+
 /// A server half that ends on its own while the runner runs (its `ctx serve` crashed) cannot be
 /// told that the runner has ended, and need not be: the eval sees it has ended, keeps its exit, and
 /// copies its /out out as for any other ending, so its server.log, which says why, is kept. The run

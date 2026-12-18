@@ -19,7 +19,11 @@
 # `refused` drops the route helper's NET_ADMIN, so the kernel refuses its first route; `unrouted`
 # takes the blackhole of 169.254.0.0/16 out of the route helper's script, so its probe runs in a
 # namespace that has none; `mute` creates the holder with net.ipv4.ping_group_range `1 0`, so no
-# ICMP datagram socket can be made in its namespace and the probe's ping sends nothing.
+# ICMP datagram socket can be made in its namespace and the probe's ping sends nothing. With
+# STUB_HOLDER_NETWORK naming a docker network, the holder is created on it, not on docker's default
+# bridge (its `--network name=bridge,…` names that network instead, or one is added), so what a
+# test plants on that network's link meets this run's namespace alone. With STUB_HOLDER_IPV6=on,
+# the holder's endpoint keeps IPv6 on its eth0: the endpoint sysctl that turns it off is taken out.
 #
 # Before each rm, each container it names is noted in @STATE@/removed, `<name> <started>`, from
 # `docker inspect`: its name and the time docker last started it, 0001-01-01T00:00:00Z for one
@@ -74,6 +78,21 @@ case "${STUB_ROUTE:-} $name" in
 'unrouted '*-route) args[-1]="${args[-1]/ip route add blackhole 169.254.0.0\/16/:}" ;;
 'mute '*-net) args=(create --sysctl 'net.ipv4.ping_group_range=1 0' "${args[@]:1}") ;;
 esac
+if [ -n "${STUB_HOLDER_NETWORK:-}" ] && [[ $name == *-net ]]; then
+    networked=''
+    for i in "${!args[@]}"; do
+        if [ "${args[$i]}" = --network ]; then
+            args[i + 1]="${args[$((i + 1))]/#name=bridge/name=$STUB_HOLDER_NETWORK}"
+            networked=1
+        fi
+    done
+    [ -n "$networked" ] || args=(create --network "$STUB_HOLDER_NETWORK" "${args[@]:1}")
+fi
+if [ "${STUB_HOLDER_IPV6:-}" = on ] && [[ $name == *-net ]]; then
+    for i in "${!args[@]}"; do
+        args[i]="${args[$i]/,driver-opt=com.docker.network.endpoint.sysctls=net.ipv6.conf.IFNAME.disable_ipv6=1/}"
+    done
+fi
 if [ "${1:-}" = rm ]; then
     for arg in "${@:2}"; do
         [[ $arg == -* ]] ||
