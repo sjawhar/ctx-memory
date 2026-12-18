@@ -585,6 +585,173 @@ fn no_container_or_volume_outlives_a_failed_run_or_a_refused_copy() -> Result<()
     Ok(())
 }
 
+/// The server half waits for the runner-done mark with no time limit, so a mark the eval cannot
+/// make (`docker exec` fails) must not leave it waiting: the eval tries 3 times, then kills the
+/// server, and the run has no verdict, twice, and leaves no container or volume. An eval that
+/// waited would never end; it is given 120 s.
+#[test]
+fn a_runner_done_mark_that_cannot_be_made_ends_the_run_with_no_verdict() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-done-refused")?;
+    let eval = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+        .args(["--max-cost", "5", "--env", "STUB_WRITE=1"])
+        .env("STUB_DOCKER_EXEC_FAIL", "touch")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let (ended, output) = wait_or_end(&rig, eval, 120)?;
+    let (left, volumes, log) = (rig.containers()?, rig.volumes()?, rig.docker_log());
+    rig.remove_containers()?;
+    let survivors = rig.survivors()?;
+    super::rig::kill_all(&survivors);
+    let printed = text(&output);
+    assert!(
+        ended,
+        "the eval did not end within 120 s:\n{printed}\n{log}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    // No verdict, twice, after the 3 tries.
+    no_verdict_twice(&printed, &[], &["3"])?;
+    let (server, runner, volume) = pair_of(&rig, 1)?;
+    let refused = log
+        .lines()
+        .filter(|line| line.starts_with(&format!("exec-refused {server} touch ")))
+        .count();
+    assert_eq!(refused, 6, "3 tries in each attempt:\n{log}");
+    let killed = log
+        .lines()
+        .filter(|line| *line == format!("kill {server}"))
+        .count();
+    assert_eq!(killed, 2, "the server killed in each attempt:\n{log}");
+    assert!(
+        left.is_empty() && volumes.is_empty(),
+        "left {left:?} {volumes:?}\n{log}"
+    );
+    for name in [&server, &runner] {
+        line_at(&log, &format!("rm {name} removed"))?;
+    }
+    line_at(&log, &format!("volume-rm {volume} removed"))?;
+    assert!(survivors.is_empty(), "{survivors:#?}");
+    Ok(())
+}
+
+/// A run of [`IMAGE`] beside [`SERVER_IMAGE`] whose server leaves `plant` in its /out, as a hostile
+/// server image could (`STUB_DOCKER_CP_PLANT`), with a canary in the eval's own environment; given
+/// 120 s, since a FIFO read would wait forever. The answer is whether it ended, and its output.
+fn run_with_planted(rig: &Rig, plant: &str) -> Result<(bool, std::process::Output)> {
+    let eval = rig
+        .command("out", "1", "1", free_ports(1)?)
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+        .args(["--max-cost", "5", "--env", "STUB_WRITE=1"])
+        .env("STUB_DOCKER_CP_PLANT", plant)
+        .env("OPERATOR_SECRET", "canary-operator-42")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let (ended, output) = wait_or_end(rig, eval, 120)?;
+    rig.remove_containers()?;
+    super::rig::kill_all(&rig.survivors()?);
+    Ok((ended, output))
+}
+
+/// Waits up to `seconds` for `eval` to end, and answers whether it did and its output. One that does
+/// not end is ended with `KILL`, and so is what it left, which holds its output open and would hold
+/// the read of it forever.
+fn wait_or_end(
+    rig: &Rig,
+    mut eval: std::process::Child,
+    seconds: u64,
+) -> Result<(bool, std::process::Output)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    while eval.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let ended = eval.try_wait()?.is_some();
+    if !ended {
+        eval.kill()?;
+        super::rig::kill_all(&rig.survivors()?);
+    }
+    Ok((ended, eval.wait_with_output()?))
+}
+
+/// The regular files under `dir` that hold `needle`, links not followed.
+fn files_holding(dir: &std::path::Path, needle: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(path) = todo.pop() {
+        let kind = fs::symlink_metadata(&path)?.file_type();
+        if kind.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                todo.push(entry?.path());
+            }
+        } else if kind.is_file() && String::from_utf8_lossy(&fs::read(&path)?).contains(needle) {
+            found.push(path.display().to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// Checks a run whose server left `plant` in /out, something that is neither a file nor a
+/// directory: no verdict, twice, naming `named`, and the canary in the eval's environment in no file
+/// of the out directory.
+fn planted_has_no_verdict(plant: &str, named: &str) -> Result<()> {
+    let label = format!("eval-docker-plant-{plant}");
+    let rig = Rig::with_docker(&label)?;
+    let (ended, output) = run_with_planted(&rig, plant)?;
+    let printed = text(&output);
+    assert!(ended, "the eval did not end within 120 s:\n{printed}");
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    no_verdict_twice(&printed, &[named], &[])?;
+    let leaked = files_holding(&rig.root.join("out"), "canary-operator-42")?;
+    assert!(leaked.is_empty(), "the eval's environment in {leaked:?}");
+    Ok(())
+}
+
+/// The server's /out is copied out of its container as docker cp keeps it, links among it: a
+/// server.log that is a link to /proc/self/environ would have the assembly copy the eval's whole
+/// environment into the run directory. Anything that is neither a file nor a directory leaves the
+/// run with no verdict, naming it, and the eval's environment reaches no file.
+#[test]
+fn a_link_the_server_leaves_in_out_leaves_the_run_with_no_verdict() -> Result<()> {
+    planted_has_no_verdict("link", "server.log")
+}
+
+/// A FIFO the server leaves in /out, at end/base, which the assembly reads: a read of it would wait
+/// forever. It leaves the run with no verdict, naming it, and the eval ends.
+#[test]
+fn a_fifo_the_server_leaves_in_out_leaves_the_run_with_no_verdict() -> Result<()> {
+    planted_has_no_verdict("fifo", "end/base")
+}
+
+/// A file with set-id bits the server leaves in /out, which docker cp copies with them: any user who
+/// can reach the out directory could run it as the user who ran the eval. It is copied without
+/// them, and the run is scored.
+#[test]
+fn a_set_id_file_the_server_leaves_in_out_loses_its_set_id_bits() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = Rig::with_docker("eval-docker-plant-setuid")?;
+    let (ended, output) = run_with_planted(&rig, "setuid")?;
+    let printed = text(&output);
+    assert!(ended, "the eval did not end within 120 s:\n{printed}");
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: pass "),
+        &[],
+        &["2", "2"],
+    )?;
+    let extra = rig.root.join("out/servers").join(CASE).join("1/extra");
+    let mode = fs::symlink_metadata(&extra)?.permissions().mode();
+    assert_eq!(
+        mode & 0o6000,
+        0,
+        "{} keeps set-id bits: {mode:o}",
+        extra.display()
+    );
+    Ok(())
+}
+
 /// A case directory and an out directory whose paths hold a `:` and a `,` are mounted whole:
 /// docker splits a `-v` value at each `:`, so the eval gives each bind mount as `--mount`, its
 /// source quoted as the CSV field docker reads. The run is scored as any other.

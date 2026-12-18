@@ -141,10 +141,16 @@ impl Rig {
     /// Puts on the rig's PATH a `getent` that resolves [`GATEWAY`] to [`GATEWAY_ADDRESS`], as the
     /// host resolves a name its containers' DNS cannot, and runs the real one for every other call.
     fn resolve_gateway(&self) -> Result<()> {
+        self.resolve_gateway_to(GATEWAY_ADDRESS)
+    }
+
+    /// Puts on the rig's PATH a `getent` that resolves [`GATEWAY`] to `address`, and runs the real
+    /// one for every other call.
+    pub(super) fn resolve_gateway_to(&self, address: &str) -> Result<()> {
         support::write_executable(
             &self.bin.join("getent"),
             &format!(
-                "#!/bin/sh\n[ \"$1 $2\" = 'ahostsv4 {GATEWAY}' ] || exec '{}' \"$@\"\nprintf '%s STREAM {GATEWAY}\\n%s DGRAM\\n' {GATEWAY_ADDRESS} {GATEWAY_ADDRESS}\n",
+                "#!/bin/sh\n[ \"$1 $2\" = 'ahostsv4 {GATEWAY}' ] || exec '{}' \"$@\"\nprintf '%s STREAM {GATEWAY}\\n%s DGRAM\\n' {address} {address}\n",
                 real_command("getent")?.display()
             ),
         )

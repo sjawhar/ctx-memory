@@ -135,8 +135,21 @@ host_word() {
 # name. A container in another's network namespace starts only while that one runs. A container of
 # an image whose file says `no git` gets a PATH with no git. The container stays, stopped, until
 # rm -f. It keeps, as <name>-saw-summary.txt, the summary.txt beside its first mount's source as it
-# was when it started, so a test can tell what the eval had written by then.
+# was when it started, so a test can tell what the eval had written by then. `start <name>`, with no
+# -a, starts it in the background and returns once it runs, naming it, as docker does.
 start() {
+    if [ "$#" -eq 1 ]; then
+        local waited=0
+        start -a "$1" </dev/null >/dev/null 2>&1 &
+        while [ ! -s "$state/containers/$1/pid" ] && [ "$waited" -lt 300 ]; do
+            running_or_ended "$!" || return 1
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        [ -s "$state/containers/$1/pid" ] || return 1
+        printf '%s\n' "$1"
+        return 0
+    fi
     [ "${1:-}" = -a ] && [ "$#" -eq 2 ] || { echo "docker: start takes -a and a container" >&2; return 125; }
     local name="$2" c="$state/containers/$2" pid status=0 i network path="$PATH" git
     local -a argv env stubs
@@ -172,19 +185,39 @@ start() {
     return "$status"
 }
 
+# Whether process $1 still runs.
+running_or_ended() { kill -0 "$1" 2>/dev/null; }
+
 # exec $1 <command>: the command, each word put at its host path, run here while container $1 runs.
+# STUB_DOCKER_EXEC_FAIL names a command whose exec fails, as one the daemon cannot run would.
 exec_in() {
     local name="${1:-}" c="$state/containers/${1:-}" i
     local -a argv=("${@:2}")
     [ -s "$c/pid" ] || { echo "Error response from daemon: container $name is not running" >&2; return 1; }
+    if [ -n "${STUB_DOCKER_EXEC_FAIL:-}" ] && [ "${argv[0]:-}" = "$STUB_DOCKER_EXEC_FAIL" ]; then
+        log "exec-refused $name ${argv[*]}"
+        echo "Error response from daemon: cannot exec in $name" >&2
+        return 1
+    fi
     for i in "${!argv[@]}"; do argv[i]="$(host_word "$c" "${argv[$i]}")"; done
     "${argv[@]}"
 }
 
-# cp <container>:<path> <dest>: the path, put at its host path, copied to dest, running or not.
-# STUB_DOCKER_CP_FAIL makes it fail, as a copy out of a container the daemon lost would.
+# kill $1: ends the container's process, as docker kill does; its start -a then returns.
+kill_container() {
+    local c="$state/containers/${1:-}"
+    [ -s "$c/pid" ] || { echo "Error response from daemon: container ${1:-} is not running" >&2; return 1; }
+    log "kill $1"
+    kill_session "$(cat "$c/pid")"
+}
+
+# cp <container>:<path> <dest>: the path, put at its host path, copied to dest, running or not, with
+# its links, FIFOs and modes, set-id bits among them, as docker cp keeps them. STUB_DOCKER_CP_FAIL
+# makes it fail, as a copy out of a container the daemon lost would. STUB_DOCKER_CP_PLANT puts in
+# the copied /out, first, what a hostile server image could leave there: `link`, server.log as a
+# link to /proc/self/environ; `fifo`, end/base as a FIFO; `setuid`, a file `extra` with mode 4755.
 copy_out() {
-    local name="${1%%:*}" c
+    local name="${1%%:*}" c source
     c="$state/containers/$name"
     [ -d "$c" ] && [ "$#" -eq 2 ] || { echo "Error response from daemon: No such container: $name" >&2; return 1; }
     if [ "${STUB_DOCKER_CP_FAIL:-0}" = 1 ]; then
@@ -192,8 +225,14 @@ copy_out() {
         echo "Error response from daemon: cannot copy out of $name" >&2
         return 1
     fi
+    source="$(host_word "$c" "${1#*:}")"
+    case "${STUB_DOCKER_CP_PLANT:-}" in
+    link) rm -f "${source%/.}/server.log" && ln -s /proc/self/environ "${source%/.}/server.log" ;;
+    fifo) rm -f "${source%/.}/end/base" && mkfifo "${source%/.}/end/base" ;;
+    setuid) printf 'x\n' >"${source%/.}/extra" && chmod 4755 "${source%/.}/extra" ;;
+    esac
     log "cp $1"
-    cp -R -- "$(host_word "$c" "${1#*:}")" "$2"
+    cp -a -- "$source" "$2"
 }
 
 remove() {
@@ -261,6 +300,7 @@ create) shift; create "$@" ;;
 start) shift; start "$@" ;;
 exec) shift; exec_in "$@" ;;
 cp) shift; copy_out "$@" ;;
+kill) shift; kill_container "$@" ;;
 rm)
     [ "${2:-}" = -f ] && [ "$#" -eq 3 ] || exit 125
     remove "$3"
