@@ -23,6 +23,8 @@ mod judge;
 mod judge_output;
 #[path = "eval/judge_process.rs"]
 mod judge_process;
+#[path = "eval/namespace_probe.rs"]
+mod namespace_probe;
 #[path = "eval/no_verdict.rs"]
 mod no_verdict;
 #[path = "eval/real_containers.rs"]

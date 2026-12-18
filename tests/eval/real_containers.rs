@@ -1,7 +1,8 @@
 //! The container path on a real docker (`scripts/eval run --image --server-image`), read from
 //! `docker inspect` of what it made: each container's privileges, namespaces, mounts and
-//! variables, and the give-back of what the containers wrote as root. Each test skips where no
-//! docker daemon answers, except in CI, where it fails.
+//! variables, and the give-back of what the containers wrote as root. The probe of the run's
+//! network namespace is in `namespace_probe.rs`. Each test skips where no docker daemon answers,
+//! except in CI, where it fails.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
+use super::namespace_probe::{bridge_shared, clean_probe_holds, helper_script};
 use super::rig::{Rig, CASE, TINY_IMAGE};
 use super::{free_ports, real_command, repo, text};
 
@@ -166,7 +168,7 @@ fn mount_list(found: &Value) -> Vec<(String, String, String, bool)> {
 /// The real docker on PATH, when its daemon answers. Where none answers, a real-docker test skips,
 /// saying so, except in CI (`CI` set, as GitHub sets it), where it fails: a test that skipped
 /// there would pass without having looked.
-fn real_docker() -> Result<Option<PathBuf>> {
+pub(super) fn real_docker() -> Result<Option<PathBuf>> {
     let docker = real_command("docker").ok();
     let answers = docker.as_ref().is_some_and(|docker| {
         Command::new(docker)
@@ -197,15 +199,20 @@ fn under_test(label: &str) -> String {
 
 /// What [`real_run`] answers: the eval's output, and each container and volume the eval made that
 /// still existed once it had ended, before the test removed it.
-struct RealRun {
-    printed: String,
-    left: Vec<String>,
+pub(super) struct RealRun {
+    pub(super) printed: String,
+    pub(super) left: Vec<String>,
 }
 
 /// One run of [`TINY_IMAGE`], tagged [`under_test`] `label`, beside itself through the real
 /// `docker`, with a credential path in the eval's environment and `env` besides: once it ends, what
 /// docker made that still exists is noted, then removed, and the tag, before the answer.
-fn real_run(rig: &Rig, docker: &Path, label: &str, env: &[(&str, &str)]) -> Result<RealRun> {
+pub(super) fn real_run(
+    rig: &Rig,
+    docker: &Path,
+    label: &str,
+    env: &[(&str, &str)],
+) -> Result<RealRun> {
     let tag = under_test(label);
     let present = Command::new(docker)
         .args(["image", "inspect", TINY_IMAGE])
@@ -393,6 +400,7 @@ fn what_the_containers_write_as_root_is_given_back_to_the_user() -> Result<()> {
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
+    let _bridge = bridge_shared();
     let rig = Rig::with_real_docker("eval-docker-owner", &docker)?;
     let RealRun { printed, left } =
         real_run(&rig, &docker, "owner", &[("STUB_ROOT_WRITES", TINY_IMAGE)])?;
@@ -457,6 +465,7 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
+    let _bridge = bridge_shared();
     let rig = Rig::with_real_docker("eval-docker-inspect", &docker)?;
     let Inspected {
         holder: (holder, holder_info),
@@ -613,12 +622,15 @@ fn image_env_of(docker: &Path) -> Result<Vec<Value>> {
 /// nameserver in the blackholed range, so a name its hosts file does not hold resolves to nothing;
 /// and the server can change neither the hosts file nor the resolv.conf the two share. Each
 /// container keeps every flag the eval gave it and runs a probe in place of evals/run-case.sh. The
-/// gateway is a container of the pinned image on docker's bridge, answering `ok`.
+/// gateway is a container of the pinned image on docker's bridge, answering `ok`. Before either
+/// image ran, the route helper's probe found 169.254.169.254 answering neither by route nor on the
+/// link ([`clean_probe_holds`]).
 #[test]
 fn the_runner_reaches_the_gateway_and_not_the_metadata_server() -> Result<()> {
     let Some(docker) = real_docker()? else {
         return Ok(());
     };
+    let _bridge = bridge_shared();
     let rig = Rig::with_real_docker("eval-docker-probe", &docker)?;
     let gateway = format!("ctx-eval-probe-gateway-{}", std::process::id());
     let started = Command::new(&docker)
@@ -703,19 +715,20 @@ fn the_runner_reaches_the_gateway_and_not_the_metadata_server() -> Result<()> {
     );
     eprintln!("real docker probe runner: {}", runner.replace('\n', "; "));
     eprintln!("real docker probe server: {}", server.replace('\n', "; "));
+    clean_probe_holds(&rig)?;
     Ok(())
 }
 
 /// Checks the commands the eval's own two containers of a run run, as docker made them: the
 /// holder, `holder`'s `docker inspect` entry, sleeps 6 hours at most, and the route helper,
-/// `route`'s, runs the route script.
+/// `route`'s, runs the route script and then the probe.
 fn trusted_commands_hold(holder: &Value, route: &Value) -> Result<()> {
     for (role, info, want) in [
         ("holder", holder, json!([["sleep"], ["21600"]])),
         (
             "route helper",
             route,
-            json!([["/bin/sh"], ["-c", super::containers::ROUTE_SCRIPT]]),
+            json!([["/bin/sh"], ["-c", helper_script()]]),
         ),
     ] {
         let found = json!([

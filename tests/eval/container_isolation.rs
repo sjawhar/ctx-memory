@@ -2,8 +2,8 @@
 //! and reach of the eval's, and what the eval reads of theirs, through the stand-in docker: the
 //! case without its answer key, in a copy only the user can read, the settings in the runner's
 //! create alone, the harness log and the out directories out of the runner's reach, the route the
-//! holder's namespace must have, the thread keys the server names, and the runner's files read only
-//! as files.
+//! holder's namespace must have and the probe of it, the thread keys the server names, and the
+//! runner's files read only as files.
 
 use std::fs;
 
@@ -219,25 +219,45 @@ fn the_out_directories_are_the_users_alone() -> Result<()> {
 /// the volume are removed.
 #[test]
 fn a_route_that_cannot_be_added_leaves_the_run_with_no_verdict() -> Result<()> {
-    let rig = Rig::with_docker("eval-docker-route-refused")?;
+    helper_refusal_holds("1", "route-refused", &["route", "link-local"])
+}
+
+/// The route helper then probes 169.254.169.254 in the namespace: a probe that finds it answering
+/// (the helper's exit 4) leaves the run with no verdict, twice, naming the address, before the
+/// server starts, and every container and the volume are removed.
+#[test]
+fn a_probe_that_finds_the_metadata_address_answering_leaves_the_run_with_no_verdict() -> Result<()>
+{
+    helper_refusal_holds("probe", "probe-refused", &["169.254.169.254", "probe"])
+}
+
+/// Runs the case with the stand-in's route helper failing as `STUB_DOCKER_ROUTE_FAIL=<fail>` says,
+/// and checks that the stand-in logged `<logged> <route helper>`, that the run had no verdict,
+/// twice, each line naming `names`, that the server never started, and that every container and
+/// the volume were removed.
+fn helper_refusal_holds(fail: &str, logged: &str, names: &[&str]) -> Result<()> {
+    let rig = Rig::with_docker(&format!("eval-docker-helper-{fail}"))?;
     let output = rig.run_image(
         "out",
         "1",
         1,
         &["--max-cost", "5", "--env", "STUB_WRITE=1"],
-        &[("STUB_DOCKER_ROUTE_FAIL", "1")],
+        &[("STUB_DOCKER_ROUTE_FAIL", fail)],
     )?;
     let (left, volumes, log) = (rig.containers()?, rig.volumes()?, rig.docker_log());
     rig.remove_containers()?;
     let printed = text(&output);
     assert_eq!(output.status.code(), Some(1), "{printed}");
-    no_verdict_twice(&printed, &["route", "link-local"], &[])?;
+    no_verdict_twice(&printed, names, &[])?;
     let (server, runner, volume) = pair_of(&rig, 1)?;
     let (holder, route) = trusted_of(&rig, 1)?;
-    assert!(
-        !log.lines().any(|line| line == format!("start {server}")),
-        "the server started:\n{log}"
-    );
+    line_at(&log, &format!("{logged} {route}"))?;
+    for name in [&server, &runner] {
+        assert!(
+            !log.lines().any(|line| line == format!("start {name}")),
+            "{name} started:\n{log}"
+        );
+    }
     assert!(
         left.is_empty() && volumes.is_empty(),
         "left {left:?} {volumes:?}\n{log}"

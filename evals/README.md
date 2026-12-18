@@ -250,7 +250,22 @@ or mount. Before either image runs, a short-lived **route helper**, also the eva
 `NET_ADMIN` alone and no variable or mount, adds blackhole routes there: `169.254.0.0/16`, the
 link-local range, where the cloud metadata server answers, and, on a kernel with IPv6, the clouds'
 IPv6 metadata addresses `fd00:ec2::254` and `fd20:ce::254`. A route it cannot add leaves the run
-with no verdict. The server and the runner then join the holder's namespace (`docker create
+with no verdict. The helper then probes the namespace for the metadata server's address,
+`169.254.169.254`, and writes one line a check to the run's harness log, `probe <check>: …`:
+
+- **route**: the namespace's own lookup of the address must meet the blackhole (the kernel's
+  `Invalid argument`);
+- **connect**: a TCP connect to its port 80 must get no answer;
+- **on-link**: a socket bound to `eth0` is not held to the routes, so where the lookup fails the
+  kernel asks the link who has the address (ARP); nothing on the link can answer such a socket
+  without answering that first, and neither image can add a neighbour entry. A ping bound to
+  `eth0` makes the kernel ask (busybox's ping needs no capability for it: it falls back to the
+  ICMP datagram socket docker's `ping_group_range` allows), and the namespace's neighbour entry
+  must then be `FAILED`. A link-layer address there is an answer; no entry at all means the kernel
+  never asked, which shows nothing.
+
+An answer, or a check that cannot tell, leaves the run with no verdict, and neither image under
+test is started. The server and the runner then join the holder's namespace (`docker create
 --network container:<holder>`); neither has `NET_ADMIN`, so neither can take a route away.
 Otherwise the namespace is on docker's default bridge, whose outbound traffic is not limited, and
 no container of the run publishes a port, so nothing outside reaches the server. The holder, the

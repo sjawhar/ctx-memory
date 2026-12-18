@@ -8,15 +8,10 @@ use std::fs;
 
 use anyhow::{Context as _, Result};
 
+use super::namespace_probe::helper_script;
 use super::no_verdict::no_verdict_twice;
 use super::rig::{Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE, SERVER_IMAGE, TINY_IMAGE};
 use super::{eval, free_ports, printed_line_holds, refusal_holds, repo, run_line_holds, text};
-
-/// The script the route helper runs in a run's network namespace: the link-local range and the
-/// clouds' IPv6 metadata addresses blackholed, the IPv6 ones where the kernel has IPv6.
-pub(super) const ROUTE_SCRIPT: &str =
-    "ip route add blackhole 169.254.0.0/16 && { [ ! -d /proc/sys/net/ipv6 ] || \
-    { ip -6 route add blackhole fd00:ec2::254 && ip -6 route add blackhole fd20:ce::254; }; }";
 
 /// Whether `printed` names a container or a volume as one that may remain.
 pub(super) fn names_a_remainder(printed: &str) -> bool {
@@ -96,9 +91,10 @@ pub(super) fn line_at(log: &str, line: &str) -> Result<usize> {
 /// The container path: `--image` runs each run in containers of images it leaves as they are,
 /// building nothing. A holder of the pinned trusted image holds the run's network namespace on
 /// docker's bridge, with no capability, variable or mount, for 6 hours at most; a route helper of
-/// the same image blackholes the metadata addresses in it, with `NET_ADMIN` alone; then the server
-/// image's container commits a copy of the case's tree, serves it and reads the end state, and the
-/// image under test's, whose PATH finds no git, runs the runner, both in that namespace. Both mount
+/// the same image blackholes the metadata addresses in it and probes that 169.254.169.254 answers
+/// there neither by route nor on the link, with `NET_ADMIN` alone; then the server image's
+/// container commits a copy of the case's tree, serves it and reads the end state, and the image
+/// under test's, whose PATH finds no git, runs the runner, both in that namespace. Both mount
 /// the case's inputs, without its answer key, read-only, the run's data volume, and the eval's
 /// hosts file and resolv.conf read-only at /etc/hosts and /etc/resolv.conf, which hold the
 /// gateway's address and a nameserver nothing answers; the runner writes to the run's directory;
@@ -176,8 +172,8 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
             "{name}"
         );
     }
-    // The runner's container found no git, and the server's found one; the route was set up
-    // before the server started.
+    // The runner's container found no git, and the server's found one; the route helper, whose
+    // script create_args_hold checks, ran before the server started.
     let log = rig.docker_log();
     line_at(&log, &format!("start {runner} git none"))?;
     let server_git = log
@@ -186,8 +182,7 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
         .with_context(|| format!("the server container never started:\n{log}"))?;
     assert_ne!(server_git, "none", "{log}");
     assert!(
-        line_at(&log, &format!("route {route} {ROUTE_SCRIPT}"))?
-            < line_at(&log, &format!("start {server}"))?,
+        line_at(&log, &format!("route {route}"))? < line_at(&log, &format!("start {server}"))?,
         "{log}"
     );
     assert!(!log.lines().any(|line| line.starts_with("build")), "{log}");
@@ -200,7 +195,8 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
 
 /// Checks the create arguments of run 1's four containers, as
 /// [`an_image_run_pairs_a_server_container_with_a_runner_container_without_git`] runs it on `port`,
-/// each argument a space apart (no scratch path holds a space) but the route helper's script.
+/// each argument a space apart (no scratch path holds a space) but the route helper's script, the
+/// routes and then the probe.
 fn create_args_hold(rig: &Rig, port: u16) -> Result<()> {
     let (server, runner, volume) = pair_of(rig, 1)?;
     let (holder, route) = trusted_of(rig, 1)?;
@@ -216,7 +212,7 @@ fn create_args_hold(rig: &Rig, port: u16) -> Result<()> {
         "--name {route} --user 0 --network container:{holder} --cap-drop ALL --cap-add NET_ADMIN \
          --entrypoint /bin/sh {TINY_IMAGE} -c"
     ));
-    route_args.push(ROUTE_SCRIPT.to_owned());
+    route_args.push(helper_script());
     assert_eq!(rig.create_args(&route)?, route_args);
     let shared = format!(
         "--network container:{holder} --mount type=bind,\"source={files}/inputs/{CASE}\",target=/case,readonly \

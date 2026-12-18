@@ -14,6 +14,16 @@
 # its resolv.conf, tries the metadata server's address, the model gateway (CTX_MODEL_BASE_URL), a
 # lookup of a name its hosts file does not hold and the deletion of the blackhole route, and lists
 # its IPv6 blackhole routes, each in /out/runner-probe.txt.
+#
+# With STUB_ROUTE set, a create of the run's network is changed before the real docker gets it:
+# `refused` drops the route helper's NET_ADMIN, so the kernel refuses its first route; `unrouted`
+# takes the blackhole of 169.254.0.0/16 out of the route helper's script, so its probe runs in a
+# namespace that has none; `mute` creates the holder with net.ipv4.ping_group_range `1 0`, so no
+# ICMP datagram socket can be made in its namespace and the probe's ping sends nothing.
+#
+# Before each rm, each container it names is noted in @STATE@/removed, `<name> <started>`, from
+# `docker inspect`: its name and the time docker last started it, 0001-01-01T00:00:00Z for one
+# never started, so a test reads which containers ever ran.
 state='@STATE@'
 server_probe='mkdir -p /out
 {
@@ -34,12 +44,14 @@ runner_probe='{
     ip -6 route show | sed -n "s/^blackhole \([^ ]*\) .*/ipv6-blackhole \1/p"
 } >/out/runner-probe.txt 2>&1'
 args=("$@")
-if [ "${1:-}" = create ] && [ -n "${STUB_PROBE:-}" ]; then
-    name='' previous=''
+name='' previous=''
+if [ "${1:-}" = create ]; then
     for arg in "$@"; do
         [ "$previous" != --name ] || name="$arg"
         previous="$arg"
     done
+fi
+if [ -n "$name" ] && [ -n "${STUB_PROBE:-}" ]; then
     for i in "${!args[@]}"; do
         if [ "${args[$i]}" = /eval/run-case.sh ]; then
             case "$name" in
@@ -48,6 +60,24 @@ if [ "${1:-}" = create ] && [ -n "${STUB_PROBE:-}" ]; then
             esac
             break
         fi
+    done
+fi
+case "${STUB_ROUTE:-} $name" in
+'refused '*-route)
+    for i in "${!args[@]}"; do
+        if [ "${args[$i]}" = --cap-add ] && [ "${args[$((i + 1))]}" = NET_ADMIN ]; then
+            args=("${args[@]:0:i}" "${args[@]:i+2}")
+            break
+        fi
+    done
+    ;;
+'unrouted '*-route) args[-1]="${args[-1]/ip route add blackhole 169.254.0.0\/16/:}" ;;
+'mute '*-net) args=(create --sysctl 'net.ipv4.ping_group_range=1 0' "${args[@]:1}") ;;
+esac
+if [ "${1:-}" = rm ]; then
+    for arg in "${@:2}"; do
+        [[ $arg == -* ]] ||
+            '@DOCKER@' inspect --format '{{.Name}} {{.State.StartedAt}}' "$arg" >>"$state/removed" 2>/dev/null || :
     done
 fi
 '@DOCKER@' "${args[@]}" || exit

@@ -165,7 +165,10 @@ fn judge_regression_parallel_processes_share_one_cached_call() -> Result<()> {
     let base = format!("http://{address}");
     let item = json!({"text": "A record", "claim": CLAIM});
     let first = judge_process(&root, &base, &item)?.spawn()?;
-    let arrived = received.recv_timeout(Duration::from_secs(10));
+    // The first judge's call arrives once its process has started, which took more than 10 s at a
+    // load average of 2,000: it called the model after the wait had ended. The wait ends as soon as
+    // the call arrives, so a long one costs nothing.
+    let arrived = received.recv_timeout(Duration::from_secs(120));
     if arrived.is_err() {
         release.store(true, Ordering::SeqCst);
         let output = first.wait_with_output()?;

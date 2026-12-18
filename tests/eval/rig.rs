@@ -272,11 +272,12 @@ impl Rig {
         self.docker_names("volumes")
     }
 
-    /// The arguments the stand-in docker's create of container `name` was given, one an element.
+    /// The arguments the stand-in docker's create of container `name` was given, one an element:
+    /// it keeps each followed by a NUL, so an argument of more than one line stays one.
     pub(super) fn create_args(&self, name: &str) -> Result<Vec<String>> {
         Ok(
             fs::read_to_string(self.root.join("docker/created").join(name))?
-                .lines()
+                .split_terminator('\0')
                 .map(str::to_owned)
                 .collect(),
         )
