@@ -41,6 +41,13 @@ Before writing or judging a metric, follow
   a commitment's is the person who does it; a decision's is the person who decides. An item
   two or more people own names each of them, joined by `and` or commas
   (`Ada Lovelace and Alan Turing`), so that `ctx_open` finds it under each name.
+- A name a meeting transcript or summary speaks or transcribes: write a full name as the tree
+  already writes that person, or as the source gives it when the tree knows no such person. A
+  first name, a nickname or a misspelling names a person only when `ctx_dossier` with
+  `named: true` lists a person record whose `name` or one of whose `aliases` it is; write that
+  record's `name`. Otherwise, and when that lookup is refused, it names no one: it goes in
+  neither `owner` nor `waiting_on`, and `owner_note`, or for an action row its
+  `action_dispositions` entry (meetings.md), says the name is unresolved. Never guess.
 - Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
   account or a message that says an agent wrote it identifies such text. It names a person
   as owner only when that person's own message undertakes or decides, with two exceptions:
@@ -79,11 +86,6 @@ Before writing or judging a metric, follow
     that person (as `owner`, `raised_by` or `waiting_on` elsewhere), or as the link to their
     person record: a Slack display name or handle is mapped to it, and a mention that cannot
     be mapped to a person the tree knows is written as the name the source gives.
-  - A name a meeting transcript or summary speaks or transcribes names a person only when
-    `ctx_dossier` answers with the `page` of a person record that, read with `ctx_record_show`,
-    has that name as its `name` or one of its `aliases`; write that person as above. A name
-    that resolves to no one goes in neither `owner` nor `waiting_on`: the quote keeps it, and
-    `owner_note` says that owner is unresolved. Never guess.
   - Take a person off `waiting_on` when a cited message from them answers or decides, or a
     cited source settles the item or hands it to someone else; leave the list out when the
     sources name nobody. Never set or keep a name by inference.
