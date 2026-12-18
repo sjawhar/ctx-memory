@@ -254,8 +254,17 @@ alone and no variable or mount, adds blackhole routes there: `169.254.0.0/16`, t
 range, where the cloud metadata server answers, and, on a kernel with IPv6, the clouds' IPv6
 metadata addresses `fd00:ec2::254` and `fd20:ce::254`. A route it cannot add leaves the run with no
 verdict. The IPv6 blackholes are on the loopback, which a socket bound to `eth0` is not held to;
-that is why the holder's `eth0` has IPv6 off. The helper then probes the namespace for the metadata
-addresses and writes one line a check to the run's harness log, `probe <check>: …`:
+that is why the holder's `eth0` has IPv6 off. The endpoint sysctl needs Docker Engine 27.0.1 or
+later, the first release that sets per-interface sysctls from `driver-opt`
+([moby/moby#47686](https://github.com/moby/moby/pull/47686)). An older daemon takes the option and
+ignores it: on Docker 26.1.4, a container on a bridge network with IPv6 kept IPv6 on its `eth0`
+with the option given. On docker's default bridge, which has no IPv6 unless the daemon is set to
+give it some, `eth0` has IPv6 off with or without the option; on a bridge with IPv6, the probe's
+route6 check below finds the route by `eth0` and every run has no verdict. The eval's own
+real-docker test of that check also needs 27.0.1, which gives a network made with `--ipv6` alone
+an IPv6 subnet ([moby/moby#47853](https://github.com/moby/moby/pull/47853)); 26.1.4 refuses to
+create one. The helper then probes the namespace for the metadata addresses and writes one line a
+check to the run's harness log, `probe <check>: …`:
 
 - **route**: the namespace's own lookup of `169.254.169.254` must meet the blackhole (the kernel's
   `Invalid argument`);

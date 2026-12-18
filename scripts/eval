@@ -952,7 +952,9 @@ HOLDER_SECONDS=21600
 # socket bound to eth0 is not held to; on a bridge that carries IPv6, such a socket would reach
 # them by eth0 (the probe looks each up by eth0). The holder also filters reverse paths strictly
 # (net.ipv4.conf.all.rp_filter=1, HOLDER_SYSCTL), so no packet from the blackholed range gets in,
-# whatever answers on the link and whenever it does.
+# whatever answers on the link and whenever it does. The endpoint sysctl needs Docker Engine 27.0.1
+# or later; an older daemon ignores it, and on a bridge with IPv6 the probe's route6 check then
+# refuses every run (evals/README.md).
 HOLDER_NETWORK=name=bridge,driver-opt=com.docker.network.endpoint.sysctls=net.ipv6.conf.IFNAME.disable_ipv6=1
 HOLDER_SYSCTL=net.ipv4.conf.all.rp_filter=1
 # Gives back to the user who runs the eval what an --image run's runner wrote as root into the run

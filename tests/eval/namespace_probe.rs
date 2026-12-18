@@ -378,15 +378,16 @@ fn an_on_link_answer_for_the_metadata_address_starts_neither_image() -> Result<(
     )
 }
 
-/// IPv6 metadata past the blackholes: on a docker network of the test's own with IPv6
-/// (`fd00:ec2::/64`), a container of the pinned image holds `fd00:ec2::254`, AWS's IPv6 metadata
-/// address. The blackholes for both clouds' addresses are on the loopback, which a socket bound to
-/// eth0 is not held to. With the holder's eth0 left with IPv6 (the test's wrapper takes out the
-/// endpoint sysctl that turns it off), the kernel's lookups by eth0 find a route to each address:
-/// `fd20:ce::254` by the network's gateway and `fd00:ec2::254` on the link; the run has no
-/// verdict, twice, naming a metadata address and the probe, and neither image is ever started. Its
-/// control, on the same network: the holder as the eval makes it, IPv6 off on its eth0, where the
-/// lookups find no route (`Network unreachable`), the probe passes and the images start.
+/// IPv6 metadata past the blackholes: on a docker network of the test's own with IPv6, whose subnet
+/// docker allocates (a fixed one would collide with another test process's on the same daemon), a
+/// container of the pinned image adds `fd00:ec2::254`, AWS's IPv6 metadata address, to its eth0.
+/// The blackholes for both clouds' addresses are on the loopback, which a socket bound to eth0 is
+/// not held to. With the holder's eth0 left with IPv6 (the test's wrapper takes out the endpoint
+/// sysctl that turns it off), the kernel's lookups by eth0 find a route to each address, by the
+/// network's gateway, as an AWS host's would to its metadata service; the run has no verdict,
+/// twice, naming a metadata address and the probe, and neither image is ever started. Its control,
+/// on the same network: the holder as the eval makes it, IPv6 off on its eth0, where the lookups
+/// find no route (`Network unreachable`), the probe passes and the images start.
 #[test]
 fn an_ipv6_route_to_a_metadata_address_starts_neither_image() -> Result<()> {
     let Some(docker) = real_docker()? else {
@@ -398,10 +399,10 @@ fn an_ipv6_route_to_a_metadata_address_starts_neither_image() -> Result<()> {
     let (on, off) = on_own_network(
         &docker,
         &network,
-        &["--ipv6", "--subnet", "fd00:ec2::/64"],
+        &["--ipv6"],
         &format!("ctx-eval-probe-responder6-{}", std::process::id()),
-        &["--ip6", "fd00:ec2::254"],
-        ": >/tmp/answering && exec sleep 600",
+        &["--cap-add", "NET_ADMIN"],
+        "ip -6 addr add fd00:ec2::254/128 dev eth0 && : >/tmp/answering && exec sleep 600",
         || {
             let on = real_run(
                 &faulted,
