@@ -909,8 +909,10 @@ if [ -n "$image" ]; then
     # server image could otherwise rewrite either to send the runner's model calls, and its key, to
     # itself. The hosts file holds localhost and the gateway's line (above). resolv.conf names one
     # nameserver, in the link-local range the route helper blackholes, so a run resolves no name the
-    # hosts file does not hold: a lookup fails at once, and asks no server. It is never empty, as a
-    # resolver with no nameserver asks 127.0.0.1, the loopback the two containers share.
+    # hosts file does not hold, and no query leaves the namespace. A lookup of such a name fails
+    # at once under glibc, but musl (Alpine's) waits out its resolver timeout first: about 5 s a
+    # lookup here, each time. resolv.conf is never empty, as a resolver with no nameserver asks
+    # 127.0.0.1, the loopback the two containers share.
     { printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n'
         [ -z "$gateway_line" ] || printf '%s\n' "$gateway_line"; } >"$eval_files/hosts"
     printf 'nameserver %s\n' "$NAMESERVER" >"$eval_files/resolv.conf"
