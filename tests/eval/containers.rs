@@ -12,6 +12,12 @@ use super::no_verdict::no_verdict_twice;
 use super::rig::{Rig, CASE, GATEWAY, GATEWAY_ADDRESS, IMAGE, SERVER_IMAGE, TINY_IMAGE};
 use super::{eval, free_ports, printed_line_holds, refusal_holds, repo, run_line_holds, text};
 
+/// The script the route helper runs in a run's network namespace: the link-local range and the
+/// clouds' IPv6 metadata addresses blackholed, the IPv6 ones where the kernel has IPv6.
+pub(super) const ROUTE_SCRIPT: &str =
+    "ip route add blackhole 169.254.0.0/16 && { [ ! -d /proc/sys/net/ipv6 ] || \
+    { ip -6 route add blackhole fd00:ec2::254 && ip -6 route add blackhole fd20:ce::254; }; }";
+
 /// Whether `printed` names a container or a volume as one that may remain.
 pub(super) fn names_a_remainder(printed: &str) -> bool {
     printed.lines().any(|line| {
@@ -89,13 +95,14 @@ pub(super) fn line_at(log: &str, line: &str) -> Result<usize> {
 
 /// The container path: `--image` runs each run in containers of images it leaves as they are,
 /// building nothing. A holder of the pinned trusted image holds the run's network namespace on
-/// docker's bridge, with no capability, variable or mount; a route helper of the same image
-/// blackholes the link-local range in it, with `NET_ADMIN` alone; then the server image's container
-/// commits a copy of the case's tree, serves it and reads the end state, and the image under test's,
-/// whose PATH finds no git, runs the runner, both in that namespace. Both mount the case's inputs,
-/// without its answer key, read-only, the run's data volume, and the eval's hosts file read-only at
-/// /etc/hosts, which holds the gateway's address; the runner writes to the run's directory; the
-/// settings reach the runner from an env file, so no value is on docker's command line, and the
+/// docker's bridge, with no capability, variable or mount, for 6 hours at most; a route helper of
+/// the same image blackholes the metadata addresses in it, with `NET_ADMIN` alone; then the server
+/// image's container commits a copy of the case's tree, serves it and reads the end state, and the
+/// image under test's, whose PATH finds no git, runs the runner, both in that namespace. Both mount
+/// the case's inputs, without its answer key, read-only, the run's data volume, and the eval's
+/// hosts file and resolv.conf read-only at /etc/hosts and /etc/resolv.conf, which hold the
+/// gateway's address and a nameserver nothing answers; the runner writes to the run's directory;
+/// the settings reach the runner from an env file, so no value is on docker's command line, and the
 /// server is given none. The run is scored, and every container and the volume are removed.
 #[test]
 fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -> Result<()> {
@@ -153,7 +160,8 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
         fs::read_to_string(rig.root.join("settings.log"))?,
         format!("CTX_MODEL=provider/model-x CTX_MODEL_BASE_URL=http://{GATEWAY}:9 ANTHROPIC_API_KEY=test-key CTX_CYCLE_MAX_WINDOWS=7\n")
     );
-    // Both mount the eval's hosts file, which names the gateway at the host's address for it.
+    // Both mount the eval's hosts file, which names the gateway at the host's address for it, and
+    // its resolv.conf, whose one nameserver is in the blackholed range.
     for name in [&server, &runner] {
         let hosts = fs::read_to_string(rig.root.join(format!("docker/{name}-hosts")))?;
         assert!(
@@ -161,6 +169,11 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
                 .lines()
                 .any(|line| line == format!("{GATEWAY_ADDRESS} {GATEWAY}")),
             "{name}: {hosts}"
+        );
+        assert_eq!(
+            fs::read_to_string(rig.root.join(format!("docker/{name}-resolv")))?,
+            "nameserver 169.254.0.53\n",
+            "{name}"
         );
     }
     // The runner's container found no git, and the server's found one; the route was set up
@@ -173,10 +186,8 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
         .with_context(|| format!("the server container never started:\n{log}"))?;
     assert_ne!(server_git, "none", "{log}");
     assert!(
-        line_at(
-            &log,
-            &format!("route {route} route add blackhole 169.254.0.0/16")
-        )? < line_at(&log, &format!("start {server}"))?,
+        line_at(&log, &format!("route {route} {ROUTE_SCRIPT}"))?
+            < line_at(&log, &format!("start {server}"))?,
         "{log}"
     );
     assert!(!log.lines().any(|line| line.starts_with("build")), "{log}");
@@ -189,7 +200,7 @@ fn an_image_run_pairs_a_server_container_with_a_runner_container_without_git() -
 
 /// Checks the create arguments of run 1's four containers, as
 /// [`an_image_run_pairs_a_server_container_with_a_runner_container_without_git`] runs it on `port`,
-/// each argument a space apart: no scratch path holds a space.
+/// each argument a space apart (no scratch path holds a space) but the route helper's script.
 fn create_args_hold(rig: &Rig, port: u16) -> Result<()> {
     let (server, runner, volume) = pair_of(rig, 1)?;
     let (holder, route) = trusted_of(rig, 1)?;
@@ -198,21 +209,21 @@ fn create_args_hold(rig: &Rig, port: u16) -> Result<()> {
     assert_eq!(
         rig.create_args(&holder)?,
         want(format!(
-            "--name {holder} --user 0 --cap-drop ALL --entrypoint sleep {TINY_IMAGE} 2147483647"
+            "--name {holder} --user 0 --cap-drop ALL --entrypoint sleep {TINY_IMAGE} 21600"
         ))
     );
-    assert_eq!(
-        rig.create_args(&route)?,
-        want(format!(
-            "--name {route} --user 0 --network container:{holder} --cap-drop ALL --cap-add NET_ADMIN \
-             --entrypoint ip {TINY_IMAGE} route add blackhole 169.254.0.0/16"
-        ))
-    );
+    let mut route_args = want(format!(
+        "--name {route} --user 0 --network container:{holder} --cap-drop ALL --cap-add NET_ADMIN \
+         --entrypoint /bin/sh {TINY_IMAGE} -c"
+    ));
+    route_args.push(ROUTE_SCRIPT.to_owned());
+    assert_eq!(rig.create_args(&route)?, route_args);
     let shared = format!(
         "--network container:{holder} --mount type=bind,\"source={files}/inputs/{CASE}\",target=/case,readonly \
          --mount type=volume,source={volume},target=/data \
          --mount type=bind,\"source={}\",target=/eval/run-case.sh,readonly \
-         --mount type=bind,\"source={files}/hosts\",target=/etc/hosts,readonly",
+         --mount type=bind,\"source={files}/hosts\",target=/etc/hosts,readonly \
+         --mount type=bind,\"source={files}/resolv.conf\",target=/etc/resolv.conf,readonly",
         repo().join("evals/run-case.sh").display()
     );
     let tail = format!(
@@ -496,6 +507,8 @@ fn neither_container_gets_more_than_its_run_needs() -> Result<()> {
     let files = eval_files_of(&rig, &runner)?;
     let case = format!("type=bind,\"source={files}/inputs/{CASE}\",target=/case,readonly");
     let hosts = format!("type=bind,\"source={files}/hosts\",target=/etc/hosts,readonly");
+    let resolv =
+        format!("type=bind,\"source={files}/resolv.conf\",target=/etc/resolv.conf,readonly");
     let data = format!("type=volume,source={volume},target=/data");
     let script = format!(
         "type=bind,\"source={}\",target=/eval/run-case.sh,readonly",
@@ -509,14 +522,20 @@ fn neither_container_gets_more_than_its_run_needs() -> Result<()> {
     assert!(server_env.is_empty(), "the server is passed {server_env:?}");
     assert_eq!(
         server_mounts,
-        [case.clone(), data.clone(), script.clone(), hosts.clone()]
+        [
+            case.clone(),
+            data.clone(),
+            script.clone(),
+            hosts.clone(),
+            resolv.clone()
+        ]
     );
     let (runner_env, runner_mounts, runner_other) = created_with(&rig, &runner)?;
     assert_eq!(runner_env, ["CTX_MODEL_BASE_URL", "ANTHROPIC_API_KEY"]);
     let [rest @ .., models] = runner_mounts.as_slice() else {
         anyhow::bail!("the runner mounts nothing");
     };
-    assert_eq!(rest, [case, data, script, hosts, run_out]);
+    assert_eq!(rest, [case, data, script, hosts, resolv, run_out]);
     let home = rig.root.join("home").display().to_string();
     assert!(
         models.starts_with("type=bind,\"source=/")

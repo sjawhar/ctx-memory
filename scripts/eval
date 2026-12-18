@@ -338,7 +338,10 @@ while [ "$#" -gt 0 ]; do
     --select) select_file="$2" ;;
     --k) k="$2" ;;
     --engine) engine="$2" ;;
-    --model) model="$2" ;;
+    --model)
+        [[ $2 != *$'\n'* ]] || die "--model takes a value on one line: $(printf '%q' "$2")"
+        model="$2"
+        ;;
     --jobs) jobs="$2" ;;
     --port-base) port_base="$2" ;;
     --judge) judge="$2" ;;
@@ -378,13 +381,14 @@ case "$engine" in replay | windows) ;; *) die "--engine must be replay or window
 # namespace of a trusted holder container (start_run), which the server and runner containers join,
 # so no process on the host or in another container can reach the server, which listens on that
 # namespace's own loopback, and no host port bears on it. The bridge does not limit the pair's
-# outbound traffic, but for the link-local range 169.254.0.0/16, the cloud metadata server's, which
-# is blackholed in that namespace before either image runs (the cloud's DNS server is there too, so
-# a run resolves no name the hosts file below does not hold). The one address the run needs outside
-# is the model gateway's. Its name is resolved here, as the host resolves it (a tailnet name among
-# them, which the bridge's DNS cannot resolve), and written, with localhost, into a hosts file of
-# the eval's own that both containers mount read-only at /etc/hosts: a container that joins
-# another's network shares that one's hosts file, which the server image could otherwise rewrite to
+# outbound traffic, but for the link-local range 169.254.0.0/16 and the clouds' IPv6 metadata
+# addresses, which are blackholed in that namespace before either image runs (ROUTE_SCRIPT). A run
+# resolves no name its hosts file does not hold: its resolv.conf names a nameserver in the
+# blackholed range. The one address the run needs outside is the model gateway's. Its name is
+# resolved here, as the host resolves it (a tailnet name among them, which the bridge's DNS cannot
+# resolve), and written, with localhost, into the hosts file, which both containers mount
+# read-only at /etc/hosts, as they do resolv.conf at /etc/resolv.conf: a container that joins
+# another's network shares both files with it, which the server image could otherwise rewrite to
 # send the runner's model calls, and its key, to itself. An IP literal needs no line. A loopback
 # address is the host's own, which a container on the bridge cannot reach, so it is refused.
 gateway_line=''
@@ -837,6 +841,20 @@ cleanup_runs() {
 # run to judge either, an unreviewed build among them, and these containers set the run's network
 # up and write the files the verdicts and the summary come from.
 TRUSTED_IMAGE=alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+# The route helper's script, run in a run's network namespace before either image: a blackhole
+# route for the link-local range, 169.254.0.0/16, where the cloud metadata server answers (GCP's
+# and AWS's at 169.254.169.254) and the cloud's DNS server is on some hosts, and one for each
+# cloud's IPv6 metadata address (AWS's fd00:ec2::254, GCP's fd20:ce::254). Each must be added: a
+# route that cannot be added leaves the run with no verdict. The IPv6 routes are added on a docker
+# whose bridge has no IPv6 too (the loopback has it), so they hold if that changes; a kernel with no
+# IPv6 at all (/proc/sys/net/ipv6 absent) carries none, and gets none.
+ROUTE_SCRIPT='ip route add blackhole 169.254.0.0/16 && { [ ! -d /proc/sys/net/ipv6 ] || { ip -6 route add blackhole fd00:ec2::254 && ip -6 route add blackhole fd20:ce::254; }; }'
+# The one nameserver a run's resolv.conf names, in the blackholed range, which nothing answers.
+NAMESERVER=169.254.0.53
+# How long a run's holder lives, in seconds: 6 hours, far longer than a run takes (a public case's
+# runs take minutes). The eval removes it as the run ends; this bounds one an eval killed with
+# SIGKILL leaves.
+HOLDER_SECONDS=21600
 # Gives back to the user who runs the eval what an --image run's runner wrote as root into the run
 # directories it mounts (<out>/runs/: run.log, runner.json, results.jsonl and what else the image
 # under test writes there), so that user can read, move and remove it: chown -R, links themselves
@@ -886,10 +904,16 @@ if [ -n "$image" ]; then
     eval_files="$(mktemp -d)"
     printf '%s\n' 'providers:' '  anthropic:' '    baseUrl: "@CTX_MODEL_BASE_URL@"' \
         '    apiKey: "!cat /run/ctx-agent/model-key"' >"$eval_files/models.yml"
-    # The hosts file both containers of every run mount read-only at /etc/hosts: localhost and the
-    # gateway's line (above), and nothing a container can change.
+    # The hosts file and resolv.conf both containers of every run mount read-only at /etc/hosts and
+    # /etc/resolv.conf, which a container that joins another's network shares with it, so the
+    # server image could otherwise rewrite either to send the runner's model calls, and its key, to
+    # itself. The hosts file holds localhost and the gateway's line (above). resolv.conf names one
+    # nameserver, in the link-local range the route helper blackholes, so a run resolves no name the
+    # hosts file does not hold: a lookup fails at once, and asks no server. It is never empty, as a
+    # resolver with no nameserver asks 127.0.0.1, the loopback the two containers share.
     { printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n'
         [ -z "$gateway_line" ] || printf '%s\n' "$gateway_line"; } >"$eval_files/hosts"
+    printf 'nameserver %s\n' "$NAMESERVER" >"$eval_files/resolv.conf"
     # The --env settings and --model reach the runner's create alone, from a file docker reads
     # (--env-file): no value is on a command line another user of the machine can read, and none is
     # in the environment of this eval's own commands, the docker client's among them.
@@ -906,8 +930,8 @@ if [ -n "$image" ]; then
             die "cannot copy case $id's inputs"
         { cut -f1 "$cases_dir/$id/expect.txt" | grep -v '^#' | grep -v '[*]' | sort -u || :; } >"$eval_files/wanted/$id"
     done
-    chmod 0755 "$eval_files"
-    chmod 0644 "$eval_files/models.yml" "$eval_files/hosts"
+    # The eval's directory keeps mktemp's 0700, as a private case's inputs are copied into it.
+    chmod 0644 "$eval_files/models.yml" "$eval_files/hosts" "$eval_files/resolv.conf"
     chmod 0600 "$eval_files/runner.env"
 else
     say "eval: installed runner $(command -v run-cycle.sh || echo '(none on PATH)'), $(ctx --version 2>/dev/null || echo 'no ctx')"
@@ -935,13 +959,14 @@ harness_log() {
 # own temporary directory (container_ref). The create makes the run's data volume, then four
 # containers: the holder, of TRUSTED_IMAGE, which holds the run's network namespace on docker's
 # bridge and does nothing else (no capability, variable or mount); the route helper, of
-# TRUSTED_IMAGE, which blackholes the link-local range in that namespace (NET_ADMIN alone); then the
-# server and the runner, both in that namespace, so the route is in place before either image runs,
-# and neither has NET_ADMIN to undo it. A step that fails leaves the run with no verdict, and what
-# it made is removed. The runner writes to the run directory. The server writes its log and its
-# reads of the end state to /out in its own filesystem, which nothing mounts, and the eval copies
-# them out (docker cp) to <out>/servers/<case>/<run> once the server has ended, so nothing the
-# runner does reaches the end state the run is scored by but its requests to the server.
+# TRUSTED_IMAGE, which blackholes the metadata addresses in that namespace (ROUTE_SCRIPT, with
+# NET_ADMIN alone); then the server and the runner, both in that namespace, so the routes are in
+# place before either image runs, and neither has NET_ADMIN to undo them. A step that fails leaves
+# the run with no verdict, and what it made is removed. The runner writes to the run directory. The
+# server writes its log and its reads of the end state to /out in its own filesystem, which nothing
+# mounts, and the eval copies them out (docker cp) to <out>/servers/<case>/<run> once the server
+# has ended, so nothing the runner does reaches the end state the run is scored by but its
+# requests to the server.
 start_run() {
     local id="$1" n="$2" port="$3" dir="$4" slot="$5" name="eval-$1-$2" log
     local -a settings=("${envs[@]}") shared holder_args route_args server_args runner_args env_args
@@ -954,14 +979,15 @@ start_run() {
         mkdir -p "$out/servers/$id/$n"
         rm -rf -- "$refs"
         mkdir -p -- "$refs"
-        holder_args=(--name "$holder" --user 0 --cap-drop ALL --entrypoint sleep "$TRUSTED_IMAGE" 2147483647)
+        holder_args=(--name "$holder" --user 0 --cap-drop ALL --entrypoint sleep "$TRUSTED_IMAGE" "$HOLDER_SECONDS")
         route_args=(--name "$route" --user 0 --network "container:$holder" --cap-drop ALL --cap-add NET_ADMIN
-            --entrypoint ip "$TRUSTED_IMAGE" route add blackhole 169.254.0.0/16)
+            --entrypoint /bin/sh "$TRUSTED_IMAGE" -c "$ROUTE_SCRIPT")
         shared=(--network "container:$holder"
             --mount "$(bind_mount "$eval_files/inputs/$id" /case readonly)"
             --mount "type=volume,source=$volume,target=/data"
             --mount "$(bind_mount "$evals/run-case.sh" /eval/run-case.sh readonly)"
-            --mount "$(bind_mount "$eval_files/hosts" /etc/hosts readonly)")
+            --mount "$(bind_mount "$eval_files/hosts" /etc/hosts readonly)"
+            --mount "$(bind_mount "$eval_files/resolv.conf" /etc/resolv.conf readonly)")
         # The server and the runner take docker's defaults, no privilege, added capability, device
         # or host namespace, with NET_RAW dropped (no raw sockets). The server is passed no variable
         # and mounts nothing the runner lacks. The runner is passed the model route's two variables
@@ -1024,7 +1050,7 @@ finish_create() {
 }
 
 # One --image run of case $1, run number $2, into run directory $3, on port $4, its containers
-# made. The holder starts, and the route helper blackholes the link-local range in its network
+# made. The holder starts, and the route helper blackholes the metadata addresses in its network
 # namespace; either failing leaves the run with no verdict, before any image under test runs. The
 # server container starts in that namespace, and once its server answers (/out/.server-ready in
 # its own filesystem, read through docker exec) it is given the paths expect.txt names
@@ -1050,7 +1076,7 @@ run_pair() {
         return 3
     fi
     if ! docker start -a "$route" 3>&-; then
-        echo "eval-run: the route helper could not blackhole the link-local range" >&2
+        echo "eval-run: the route helper could not blackhole the link-local range and the metadata addresses" >&2
         return 3
     fi
     docker start -a "$server" 3>&- &

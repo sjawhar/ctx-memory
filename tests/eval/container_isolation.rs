@@ -1,8 +1,9 @@
 //! What the containers of an `--image` run (`scripts/eval run --image --server-image`) can read
 //! and reach of the eval's, and what the eval reads of theirs, through the stand-in docker: the
-//! case without its answer key, the settings in the runner's create alone, the harness log and the
-//! out directories out of the runner's reach, the route the holder's namespace must have, the
-//! thread keys the server names, and the runner's files read only as files.
+//! case without its answer key, in a copy only the user can read, the settings in the runner's
+//! create alone, the harness log and the out directories out of the runner's reach, the route the
+//! holder's namespace must have, the thread keys the server names, and the runner's files read only
+//! as files.
 
 use std::fs;
 
@@ -93,11 +94,11 @@ fn a_runner_cannot_have_the_eval_print_its_environment() -> Result<()> {
     Ok(())
 }
 
-/// The --env settings reach the runner's create alone, from the env file docker reads: not the
-/// environment of the eval's own commands, the docker client among them. A `BASH_ENV` that the
-/// eval's bash or the stand-in docker (a bash script) would source writes a line naming where it
-/// ran; none is written outside a container. A setting that spans lines is refused before
-/// anything runs.
+/// The --env settings and --model reach the runner's create alone, from the env file docker reads:
+/// not the environment of the eval's own commands, the docker client among them. A `BASH_ENV` that
+/// the eval's bash or the stand-in docker (a bash script) would source writes a line naming where
+/// it ran; none is written outside a container. A setting or a model that spans lines, which would
+/// add a line of its own to the env file, is refused before anything runs.
 #[test]
 fn env_settings_reach_only_the_runner() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-env-scope")?;
@@ -142,6 +143,47 @@ fn env_settings_reach_only_the_runner() -> Result<()> {
         .output()?;
     // The refused setting is printed quoted on the one line, so its `1` is the line's one figure.
     refusal_holds(&refused, 2, "eval: ", &["--env"], &["1"])?;
+    let refused = rig
+        .command("out-model-newline", "1", "1", free_ports(1)?)
+        .args(["--image", IMAGE, "--server-image", SERVER_IMAGE])
+        .args([
+            "--max-cost",
+            "5",
+            "--model",
+            "provider/model\nSTUB_PLANTED=1",
+        ])
+        .output()?;
+    refusal_holds(&refused, 2, "eval: ", &["--model"], &["1"])?;
+    Ok(())
+}
+
+/// The eval's own directory, into which a case's inputs are copied for the containers to mount,
+/// keeps mktemp's 0700: a private case's threads and windows are no other user's to read. The
+/// containers read their mounts from it all the same, and the run is scored.
+#[test]
+fn the_case_copy_is_the_users_alone() -> Result<()> {
+    let rig = Rig::with_docker("eval-docker-copy-mode")?;
+    let output = rig.run_image(
+        "out",
+        "1",
+        1,
+        &["--max-cost", "5", "--env", "STUB_WRITE=1"],
+        &[],
+    )?;
+    rig.remove_containers()?;
+    let printed = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{printed}");
+    run_line_holds(
+        &printed,
+        &format!("eval: case {CASE} run 1: pass "),
+        &[],
+        &["2", "2"],
+    )?;
+    let (server, runner, _) = pair_of(&rig, 1)?;
+    for name in [&server, &runner] {
+        let mode = fs::read_to_string(rig.root.join(format!("docker/{name}-files-mode")))?;
+        assert_eq!(mode.trim(), "700", "{name}: the eval's own directory");
+    }
     Ok(())
 }
 

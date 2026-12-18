@@ -487,6 +487,7 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
         ("volume", volume.as_str(), "/data", false),
         ("bind", script.as_str(), "/eval/run-case.sh", true),
         ("bind", "/hosts/", "/etc/hosts", true),
+        ("bind", "/resolv.conf/", "/etc/resolv.conf", true),
     ];
     server_mounts_are_the_runners(&server_info, &runner_info)?;
     defaults_hold(&holder_info, "bridge", &[], &[], &image_env, &[], &["ALL"])
@@ -508,6 +509,7 @@ fn each_container_runs_with_dockers_defaults_and_no_raw_sockets() -> Result<()> 
         &["ALL"],
     )
     .with_context(|| format!("the route helper {route}"))?;
+    trusted_commands_hold(&holder_info, &route_info)?;
     let net_raw = ["NET_RAW"];
     defaults_hold(
         &server_info,
@@ -605,11 +607,13 @@ fn image_env_of(docker: &Path) -> Result<Vec<Value>> {
 
 /// From inside the run's network namespace, as a real docker made it: the runner reaches the model
 /// gateway, at the address the eval's hosts file gives its name, and not the cloud metadata
-/// server, whose link-local range the route helper blackholed before either image ran; the runner,
-/// with docker's capabilities but `NET_RAW`, cannot delete that route; and the server cannot change
-/// the hosts file the two share. Each container keeps every flag the eval gave it and runs a probe
-/// in place of evals/run-case.sh. The gateway is a container of the pinned image on docker's
-/// bridge, answering `ok`.
+/// server, whose link-local range the route helper blackholed before either image ran, with the
+/// clouds' IPv6 metadata addresses on a kernel that has IPv6; the runner, with docker's
+/// capabilities but `NET_RAW`, cannot delete that route; its resolv.conf is the eval's, naming a
+/// nameserver in the blackholed range, so a name its hosts file does not hold resolves to nothing;
+/// and the server can change neither the hosts file nor the resolv.conf the two share. Each
+/// container keeps every flag the eval gave it and runs a probe in place of evals/run-case.sh. The
+/// gateway is a container of the pinned image on docker's bridge, answering `ok`.
 #[test]
 fn the_runner_reaches_the_gateway_and_not_the_metadata_server() -> Result<()> {
     let Some(docker) = real_docker()? else {
@@ -665,6 +669,10 @@ fn the_runner_reaches_the_gateway_and_not_the_metadata_server() -> Result<()> {
             .map(str::to_owned)
     };
     anyhow::ensure!(
+        line(&runner, "resolv ").as_deref() == Some("resolv nameserver 169.254.0.53 "),
+        "the runner's resolv.conf: {runner}"
+    );
+    anyhow::ensure!(
         line(&runner, "metadata-").as_deref() == Some("metadata-blocked"),
         "the metadata server: {runner}"
     );
@@ -672,22 +680,57 @@ fn the_runner_reaches_the_gateway_and_not_the_metadata_server() -> Result<()> {
         line(&runner, "gateway-").as_deref() == Some("gateway-answered ok"),
         "the gateway: {runner}"
     );
+    anyhow::ensure!(
+        line(&runner, "dns-").as_deref() == Some("dns-failed"),
+        "a name the hosts file does not hold: {runner}"
+    );
     let deleted = line(&runner, "route-del-exit ").unwrap_or_default();
     anyhow::ensure!(
         !deleted.is_empty() && deleted != "route-del-exit 0",
         "the runner deleted the route: {runner}"
     );
+    if line(&runner, "ipv6-kernel").is_some() {
+        for address in ["fd00:ec2::254", "fd20:ce::254"] {
+            anyhow::ensure!(
+                line(&runner, &format!("ipv6-blackhole {address}")).is_some(),
+                "no IPv6 blackhole route for {address}: {runner}"
+            );
+        }
+    }
     anyhow::ensure!(
-        server.trim() == "hosts-write-refused",
-        "the server's write to /etc/hosts: {server}"
+        server.lines().collect::<Vec<_>>() == ["hosts-write-refused", "resolv-write-refused"],
+        "the server's writes to /etc/hosts and /etc/resolv.conf: {server}"
     );
     eprintln!("real docker probe runner: {}", runner.replace('\n', "; "));
-    eprintln!("real docker probe server: {}", server.trim());
+    eprintln!("real docker probe server: {}", server.replace('\n', "; "));
     Ok(())
 }
 
-/// What a `docker inspect` entry says of a container's image, user, privileges, namespaces,
-/// mounts and variables, on one line.
+/// Checks the commands the eval's own two containers of a run run, as docker made them: the
+/// holder, `holder`'s `docker inspect` entry, sleeps 6 hours at most, and the route helper,
+/// `route`'s, runs the route script.
+fn trusted_commands_hold(holder: &Value, route: &Value) -> Result<()> {
+    for (role, info, want) in [
+        ("holder", holder, json!([["sleep"], ["21600"]])),
+        (
+            "route helper",
+            route,
+            json!([["/bin/sh"], ["-c", super::containers::ROUTE_SCRIPT]]),
+        ),
+    ] {
+        let found = json!([
+            info.pointer("/Config/Entrypoint")
+                .cloned()
+                .unwrap_or_default(),
+            info.pointer("/Config/Cmd").cloned().unwrap_or_default()
+        ]);
+        anyhow::ensure!(found == want, "the {role} runs {found}, not {want}");
+    }
+    Ok(())
+}
+
+/// What a `docker inspect` entry says of a container's image, command, user, privileges,
+/// namespaces, mounts and variables, on one line.
 fn inspect_summary(info: &Value) -> String {
     let at = |pointer: &str| info.pointer(pointer).cloned().unwrap_or(Value::Null);
     let targets: Vec<String> = mount_list(&at("/HostConfig/Mounts"))
@@ -707,6 +750,8 @@ fn inspect_summary(info: &Value) -> String {
         .unwrap_or_default();
     json!({
         "Image": at("/Config/Image"),
+        "Entrypoint": at("/Config/Entrypoint"),
+        "Cmd": at("/Config/Cmd"),
         "User": at("/Config/User"),
         "Privileged": at("/HostConfig/Privileged"),
         "CapAdd": at("/HostConfig/CapAdd"),

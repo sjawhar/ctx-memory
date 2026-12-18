@@ -244,42 +244,48 @@ eval sets up first.
   server only on loopback, so the two containers share a network namespace rather than talk
   across a network.
 
-That namespace is held by a container of the eval's own, the **holder**, which runs `sleep` and
-does nothing else: no capability, variable or mount. Before either image runs, a short-lived
-**route helper**, also the eval's, with `NET_ADMIN` alone and no variable or mount, adds
-`blackhole 169.254.0.0/16` there: the link-local range, where the cloud metadata server answers
-(and the cloud's DNS server on some hosts, so a run resolves no name the hosts file below does not
-hold). The server and the runner then join the holder's namespace (`docker create --network
-container:<holder>`); neither has `NET_ADMIN`, so neither can take the route away. Otherwise the
-namespace is on docker's default bridge, whose outbound traffic is not limited, and no container
-of the run publishes a port, so nothing outside reaches the server. The holder, the route helper
-and the give-back helper below run one fixed image pinned by digest,
+That namespace is held by a container of the eval's own, the **holder**, which runs `sleep` for 6
+hours at most (the eval removes it as the run ends) and does nothing else: no capability, variable
+or mount. Before either image runs, a short-lived **route helper**, also the eval's, with
+`NET_ADMIN` alone and no variable or mount, adds blackhole routes there: `169.254.0.0/16`, the
+link-local range, where the cloud metadata server answers, and, on a kernel with IPv6, the clouds'
+IPv6 metadata addresses `fd00:ec2::254` and `fd20:ce::254`. A route it cannot add leaves the run
+with no verdict. The server and the runner then join the holder's namespace (`docker create
+--network container:<holder>`); neither has `NET_ADMIN`, so neither can take a route away.
+Otherwise the namespace is on docker's default bridge, whose outbound traffic is not limited, and
+no container of the run publishes a port, so nothing outside reaches the server. The holder, the
+route helper and the give-back helper below run one fixed image pinned by digest,
 `alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc` (the one the
 eval's real-docker tests run), never the image under test nor the server image: an eval may be run
 to judge either, an unreviewed build among them.
 
 The model gateway's name is resolved as the eval's host resolves it, and written with localhost
-into a hosts file of the eval's own, which both containers mount read-only at `/etc/hosts`: two
-containers in one network namespace share one hosts file, which the server could otherwise
-rewrite to send the runner's model calls, and its key, to itself. Both mount the case's inputs
-read-only: a copy of its `tree/`, `data/` and `threads.txt`, without its answer key, `expect.txt`
-and `labels.json`, since the runner's sessions are a model that could read them. The server half
-is given the paths `expect.txt` names, in its own filesystem (`docker cp`), once it is ready. The
-two also share a docker volume holding the data directory. The runner writes to the run's
-directory. The server writes its log, its reads of the end state and the case's threads as its
-ctx names them to `/out` in its own container's filesystem, which nothing mounts; once the server
-has ended, the eval copies that out of the stopped container (`docker cp`) to
-`<out>/servers/<case>/<k>/`, where anything that is neither a file nor a directory (a link, a FIFO)
-leaves the run with no verdict, and set-id bits are cleared. Every container is removed by the id
-its create answered, on any ending of the run. `evals/run-case.sh` comes into both, and a provider
-file into the runner's for an image that names none, by read-only mounts. Neither gets more of
-the eval's environment or machine than its run needs: the runner's container is passed
-`CTX_MODEL_BASE_URL` and `ANTHROPIC_API_KEY` by name, and `CTX_MODEL` and each `--env` setting
-(one line each) from an env file docker reads, which reaches no command of the eval's own; the
-server's is passed nothing. Neither takes a docker socket, a home directory, a docker config or a
-credential directory; the server mounts nothing the runner lacks. Both run with docker's defaults,
-no privilege, added capability, device or host PID, IPC, UTS, user or cgroup namespace, and with
-`NET_RAW` dropped (`--cap-drop NET_RAW`), so neither opens a raw socket.
+into a hosts file of the eval's own, which both containers mount read-only at `/etc/hosts`. They
+mount a `resolv.conf` of the eval's own read-only at `/etc/resolv.conf` too, whose one nameserver,
+`169.254.0.53`, is in the blackholed range, so a run resolves no name the hosts file does not hold.
+Two containers in one network namespace share both files, which the server could otherwise rewrite
+to send the runner's model calls, and its key, to itself (a `resolv.conf` naming a nameserver of
+its own on the shared loopback, say). The `resolv.conf` is never empty: a resolver with no
+nameserver asks the loopback. Both mount the case's inputs read-only: a copy of its `tree/`,
+`data/` and `threads.txt`, in the eval's own directory, which only the user can read (0700),
+without its answer key, `expect.txt` and `labels.json`, since the runner's sessions are a model
+that could read them. The server half is given the paths `expect.txt` names, in its own filesystem
+(`docker cp`), once it is ready. The two also share a docker volume holding the data directory.
+The runner writes to the run's directory. The server writes its log, its reads of the end state
+and the case's threads as its ctx names them to `/out` in its own container's filesystem, which
+nothing mounts; once the server has ended, the eval copies that out of the stopped container
+(`docker cp`) to `<out>/servers/<case>/<k>/`, where anything that is neither a file nor a directory
+(a link, a FIFO) leaves the run with no verdict, and set-id bits are cleared. Every container is
+removed by the id its create answered, on any ending of the run. `evals/run-case.sh` comes into
+both, and a provider file into the runner's for an image that names none, by read-only mounts.
+Neither gets more of the eval's environment or machine than its run needs: the runner's container
+is passed `CTX_MODEL_BASE_URL` and `ANTHROPIC_API_KEY` by name, and `CTX_MODEL` (`--model`) and
+each `--env` setting (each refused unless it is one line) from an env file docker reads, which
+reaches no command of the eval's own; the server's is passed nothing. Neither takes a docker
+socket, a home directory, a docker config or a credential directory; the server mounts nothing the
+runner lacks. Both run with docker's defaults, no privilege, added capability, device or host PID,
+IPC, UTS, user or cgroup namespace, and with `NET_RAW` dropped (`--cap-drop NET_RAW`), so neither
+opens a raw socket.
 
 Each runs as root: the runner must, as `run-cycle.sh` hands its session to `ctx-agent` and refuses
 to start as anyone else, and the server half writes the data volume, which is root's. So what the

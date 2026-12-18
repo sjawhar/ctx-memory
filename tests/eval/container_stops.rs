@@ -369,7 +369,8 @@ fn the_cost_watch_goes_on_while_a_create_is_held() -> Result<()> {
 }
 
 /// A stop starts every container's removal at once, so no run spends while another is removed:
-/// each `docker rm -f` starts before any of them ends, though each takes 2 s.
+/// each `docker rm -f` starts before any of them ends, though each takes 10 s (at 2 s, starting
+/// two runs' eight removals outlasted the first on a machine at a load average of 1,700).
 #[test]
 fn a_stop_removes_every_container_at_once() -> Result<()> {
     let rig = Rig::with_docker("eval-docker-parallel-stop")?;
@@ -385,7 +386,7 @@ fn a_stop_removes_every_container_at_once() -> Result<()> {
             "--env",
             "STUB_SLEEP=600",
         ],
-        &[("STUB_DOCKER_RM_DELAY", "2")],
+        &[("STUB_DOCKER_RM_DELAY", "10")],
     )?;
     let log = rig.docker_log();
     rig.remove_containers()?;

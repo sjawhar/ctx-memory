@@ -85,12 +85,18 @@ print(fields["target"] + "\t" + source)' "$2" "$state")" || { echo "docker: inva
         fi
     done >"$c/env"
     for item in "${mounts[@]}"; do printf '%s\n' "$item"; done >"$c/mounts"
-    # The hosts file a container mounts at /etc/hosts, kept as it is now (the eval removes its own
-    # once it ends), as <name>-hosts, and the listing of what it mounts at /case, as <name>-case:
-    # the stand-in's containers, run here, read the host's hosts file and see every path.
+    # The hosts file and resolv.conf a container mounts at /etc/hosts and /etc/resolv.conf, kept
+    # as they are now (the eval removes its own once it ends), as <name>-hosts and <name>-resolv,
+    # with the mode of the directory that holds the hosts file, as <name>-files-mode; and the
+    # listing of what it mounts at /case, as <name>-case: the stand-in's containers, run here, read
+    # the host's files and see every path.
     for item in "${mounts[@]}"; do
         case "${item%%$'\t'*}" in
-        /etc/hosts) cp -- "${item#*$'\t'}" "$state/$name-hosts" ;;
+        /etc/hosts)
+            cp -- "${item#*$'\t'}" "$state/$name-hosts"
+            stat -c '%a' -- "$(dirname -- "${item#*$'\t'}")" >"$state/$name-files-mode"
+            ;;
+        /etc/resolv.conf) cp -- "${item#*$'\t'}" "$state/$name-resolv" ;;
         /case) (cd -- "${item#*$'\t'}" && find . -mindepth 1 -printf '%P\n' | sort) >"$state/$name-case" ;;
         esac
     done
@@ -202,16 +208,17 @@ start() {
         return 1
     fi
     # The trusted route helper (scripts/eval, start_run) changes the network namespace's routes,
-    # which the stand-in's containers, run here, do not have: it is logged, not run, and fails
-    # where STUB_DOCKER_ROUTE_FAIL says so, as one the kernel refused would.
+    # which the stand-in's containers, run here, do not have: a container whose command adds a
+    # blackhole route is logged, with its script, not run (it would change this machine's routes),
+    # and fails where STUB_DOCKER_ROUTE_FAIL says so, as one the kernel refused would.
     mapfile -d '' -t argv <"$c/command"
-    if [ "${argv[0]:-}" = ip ]; then
+    if [[ ${argv[*]} == *"ip route add blackhole"* ]]; then
         if [ "${STUB_DOCKER_ROUTE_FAIL:-0}" = 1 ]; then
-            log "route-refused $name ${argv[*]:1}"
+            log "route-refused $name ${argv[-1]}"
             echo "RTNETLINK answers: Operation not permitted" >&2
             return 2
         fi
-        log "route $name ${argv[*]:1}"
+        log "route $name ${argv[-1]}"
         return 0
     fi
     mapfile -d '' -t env <"$c/env"
