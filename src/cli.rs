@@ -171,11 +171,10 @@ pub enum Command {
         thread: Option<String>,
         #[arg(long)]
         record: Option<String>,
-        /// Send at most this many subjects (at most 30): what is left of a cycle's budget.
+        /// Send at most this many subjects (at most 30).
         #[arg(long, value_name = "N")]
         max_subjects: Option<usize>,
-        /// Let the context source run at most this many seconds (at most 60): what is left of
-        /// a cycle's time.
+        /// Let the context source run at most this many seconds (at most 60).
         #[arg(long, value_name = "SECONDS")]
         seconds: Option<u64>,
     },

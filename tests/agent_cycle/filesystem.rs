@@ -2262,16 +2262,22 @@ fn run_prepare_context(
     agent_test: &str,
     lock_sessions: bool,
 ) -> Result<(std::process::Output, String, Option<String>)> {
-    run_prepare_context_for(label, &["w1"], ctx_script, agent_test, lock_sessions)
+    run_prepare_context_for(label, &["w1"], ctx_script, agent_test, lock_sessions, false)
 }
 
-/// [`run_prepare_context`] for a pending answer naming `windows`.
+/// [`run_prepare_context`] for a pending answer naming `windows`. With `retry`, the same shell
+/// prepares the context again for a retry's file, as the runner does before a fresh session, and
+/// the file answered is the retry's. `date +%s` answers what `clock` beside the `ctx` stand-in
+/// holds, 1000 until the stand-in moves it, and each `timeout` writes its first two arguments to
+/// the run's standard error as `test: timeout <a> <b>` (through descriptor 3, past the runner's
+/// `2>/dev/null`) before it runs the real one.
 fn run_prepare_context_for(
     label: &str,
     windows: &[&str],
     ctx_script: &str,
     agent_test: &str,
     lock_sessions: bool,
+    retry: bool,
 ) -> Result<(std::process::Output, String, Option<String>)> {
     let root = scratch(label)?;
     let bin = root.join("bin");
@@ -2280,6 +2286,7 @@ fn run_prepare_context_for(
     std::fs::create_dir_all(&sessions)?;
     write_executable(&bin.join("ctx"), ctx_script)?;
     write_executable(&bin.join("chown"), "#!/bin/sh\nexit 0\n")?;
+    std::fs::write(bin.join("clock"), "1000\n")?;
     if lock_sessions {
         std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555))?;
     }
@@ -2288,16 +2295,26 @@ fn run_prepare_context_for(
         "data": { "windows": windows.iter().map(|w| serde_json::json!({ "window": w })).collect::<Vec<_>>() },
     })
     .to_string();
+    let again = if retry {
+        "context_file=\"$CTX_DATA_DIR/agent-sessions/$execution-retry.context.json\"\n\
+         prepare_context \"$pending\"\n"
+    } else {
+        ""
+    };
     let path = std::env::var("PATH").context("PATH is not set")?;
     let script = format!(
-        "set -eu\nCTX_DATA_DIR='{}'\nexecution=ctx-agent-test-1\nAGENT_USER=ctx-agent\n\
-         CONTEXT_BYTES=49152\ncontext_seconds_left=60\ncontext_subjects_left=30\n\
+        "set -eu\nexec 3>&2\nCTX_DATA_DIR='{}'\nexecution=ctx-agent-test-1\nAGENT_USER=ctx-agent\n\
+         CONTEXT_BYTES=49152\nCONTEXT_SECONDS=60\nCONTEXT_SUBJECTS=30\n\
          context_file=\"$CTX_DATA_DIR/agent-sessions/$execution.context.json\"\n\
-         as_agent_user() {{ {agent_test}; }}\n{}\n{}\n{}\n\
+         date() {{ if [ \"$*\" = +%s ]; then cat '{}'; else command date \"$@\"; fi; }}\n\
+         timeout() {{ echo \"test: timeout $1 $2\" >&3; command timeout \"$@\"; }}\n\
+         as_agent_user() {{ {agent_test}; }}\n{}\n{}\n{}\n{}\n\
          pending='{pending}'\n\
-         prepare_context \"$pending\"\nprintf '%s' \"$context_prompt\"\n",
+         prepare_context \"$pending\"\n{again}printf '%s' \"$context_prompt\"\n",
         root.join("data").display(),
+        bin.join("clock").display(),
         script_function("refuse")?,
+        script_function("bound_context")?,
         script_function("write_context")?,
         script_function("prepare_context")?,
     );
@@ -2307,7 +2324,12 @@ fn run_prepare_context_for(
         .env("PATH", format!("{}:{path}", bin.display()))
         .output()
         .context("running prepare_context")?;
-    let written = std::fs::read_to_string(sessions.join("ctx-agent-test-1.context.json")).ok();
+    let file = if retry {
+        "ctx-agent-test-1-retry.context.json"
+    } else {
+        "ctx-agent-test-1.context.json"
+    };
+    let written = std::fs::read_to_string(sessions.join(file)).ok();
     let prompt = String::from_utf8_lossy(&output.stdout).into_owned();
     remove_scratch(&root)?;
     Ok((output, prompt, written))
@@ -2405,39 +2427,386 @@ fn the_runner_goes_on_when_context_fails() -> Result<()> {
     Ok(())
 }
 
-/// The cycle's subjects are one budget across its windows: once a read has used them all, the
-/// windows after it are not read and say why, and the cycle goes on. The file is one line of
-/// compact JSON.
-#[test]
-fn the_runner_spends_one_subject_budget_across_windows() -> Result<()> {
-    let thirty: Vec<String> = (0..30).map(|n| format!("\"K-{n}\"")).collect();
-    let stub = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls\"\nprintf '%s\\n' '{{\"ok\":true,\"data\":{{\"window\":\"w\",\"subjects\":[{}],\"items\":[]}}}}'\n",
-        thirty.join(",")
-    );
-    let (output, _, written) =
-        run_prepare_context_for("context-budget", &["w1", "w2"], &stub, "return 1", false)?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+/// A `ctx` stand-in that answers each window's context read as `ctx context` does for a window
+/// naming as many subjects as `named` gives it (the arms of a `case` on `$window`, which may also
+/// move `$clock` on, as a read that takes that long, or answer otherwise and exit): at most
+/// `--max-subjects` of them, with one item, and its own arguments as `asked`, so the file shows
+/// what each read was asked.
+fn context_stand_in(named: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+window="$3" max="$5" asked="$*" clock="$(dirname "$0")/clock"
+case "$window" in {named} esac
+[ "$named" -le "$max" ] || named="$max"
+jq -nc --arg window "$window" --arg asked "$asked" --argjson n "$named" \
+	'{{ok: true, data: {{window: $window, asked: $asked, subjects: [range($n) | "K-\(. + 1)"], items: [{{ref: "K-1", title: "t", status: "done", links: []}}]}}}}'
+"#
+    )
+}
+
+/// The arm of [`context_stand_in`] for a window naming `named` subjects whose read takes 61
+/// seconds, past its 60.
+fn slow_read(named: usize) -> String {
+    format!("named={named}; echo $(($(cat \"$clock\") + 61)) >\"$clock\"")
+}
+
+/// One window's entry in a context file.
+#[derive(Debug)]
+struct ContextWindow {
+    window: String,
+    subjects: usize,
+    items: usize,
+    unavailable: Option<String>,
+    /// The arguments its read was given, as [`context_stand_in`] answers them.
+    asked: String,
+}
+
+/// Each window of the context file, in order, once it is checked to be one line of compact JSON.
+fn context_windows(written: Option<String>) -> Result<Vec<ContextWindow>> {
     let written = written.context("no context file was written")?;
     ensure!(
         written.trim_end().lines().count() == 1,
         "the context file is not one line of compact JSON: {written}"
     );
     let written: serde_json::Value = serde_json::from_str(&written)?;
-    ensure!(
-        written
-            .pointer("/windows/1/unavailable")
+    let text = |entry: &serde_json::Value, key: &str| {
+        entry
+            .get(key)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|reason| reason.contains("budget")),
-        "the second window was not marked as past the cycle's budget: {written}"
+            .map(str::to_owned)
+    };
+    written
+        .get("windows")
+        .and_then(serde_json::Value::as_array)
+        .with_context(|| format!("the file holds no windows: {written}"))?
+        .iter()
+        .map(|entry| {
+            Ok(ContextWindow {
+                window: text(entry, "window")
+                    .with_context(|| format!("an entry names no window: {entry}"))?,
+                subjects: entry
+                    .get("subjects")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len),
+                items: entry
+                    .get("items")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len),
+                unavailable: text(entry, "unavailable"),
+                asked: text(entry, "asked").unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Each window's id, subject count and whether it has context, for comparing a file at once.
+fn context_counts(windows: &[ContextWindow]) -> Vec<(&str, usize, bool)> {
+    windows
+        .iter()
+        .map(|w| (w.window.as_str(), w.subjects, w.unavailable.is_none()))
+        .collect()
+}
+
+/// The read of a window given its whole budget, as the stand-in reports its arguments.
+const WHOLE_BUDGET: &str = "--max-subjects 30 --seconds 60";
+
+/// The lines of `stderr` that say a window's budget for context is spent.
+fn spent_lines(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|line| line.contains("budget for context is spent"))
+        .collect()
+}
+
+/// The line that says a window's budget for context is spent, after what its read used.
+const SPENT: &str = "; the window's budget for context is spent (30 subjects, 60 s), so any subject past it goes without context";
+
+/// The window's budget is its own, as in the production cycle where the first of three windows
+/// used all 30 subjects: every window that needs context is read with the whole budget, under
+/// the 65 seconds the runner allows it, and gets its context, and the runner names each window
+/// and what its read used.
+#[test]
+fn the_runner_reads_every_windows_context_with_a_budget_of_its_own() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-each-window",
+        &["w1", "w2", "w3"],
+        &context_stand_in("*) named=30 ;;"),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let windows = context_windows(written)?;
+    ensure!(
+        context_counts(&windows) == [("w1", 30, true), ("w2", 30, true), ("w3", 30, true)],
+        "the windows did not each get their context: {windows:?}; stderr: {stderr}"
     );
     ensure!(
-        String::from_utf8_lossy(&output.stderr).contains("budget for context is spent"),
-        "the runner did not say the budget was spent"
+        windows.iter().all(|w| w.asked.ends_with(WHOLE_BUDGET)),
+        "a window was not read with the whole budget: {windows:?}"
+    );
+    ensure!(
+        stderr.matches("test: timeout --foreground 65\n").count() == 3,
+        "each read did not run under the runner's 65 seconds: {stderr}"
+    );
+    for window in ["w1", "w2", "w3"] {
+        let line =
+            format!("run-cycle: context of window {window}: 30 subject(s), 1 item(s), 0 s{SPENT}");
+        ensure!(
+            stderr.lines().any(|said| said == line),
+            "the runner did not say what window {window} used: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A window's subjects are its own budget: a window that names more than that is read up to the
+/// budget, the runner says that window's budget is spent, and the next window is still read with
+/// a budget of its own.
+#[test]
+fn a_window_past_its_subject_budget_stops_there_and_the_next_gets_its_own() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-budget",
+        &["w1", "w2"],
+        &context_stand_in("w1) named=45 ;; *) named=12 ;;"),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let windows = context_windows(written)?;
+    ensure!(
+        context_counts(&windows) == [("w1", 30, true), ("w2", 12, true)],
+        "the windows did not each get their own budget: {windows:?}; stderr: {stderr}"
+    );
+    ensure!(
+        windows
+            .get(1)
+            .is_some_and(|w| w.asked.ends_with(WHOLE_BUDGET)),
+        "the second window was not read with a budget of its own: {windows:?}"
+    );
+    ensure!(
+        spent_lines(&stderr)
+            == [format!(
+                "run-cycle: context of window w1: 30 subject(s), 1 item(s), 0 s{SPENT}"
+            )],
+        "the runner did not say that the first window's budget, and only its, was spent: {stderr}"
+    );
+    ensure!(
+        stderr
+            .lines()
+            .any(|line| line == "run-cycle: context of window w2: 12 subject(s), 1 item(s), 0 s"),
+        "the runner did not say what the second window used: {stderr}"
+    );
+    Ok(())
+}
+
+/// A window's time is its own budget too: a read that runs past its 60 seconds spends that
+/// window's budget, and the next window is read with the whole time again.
+#[test]
+fn a_window_past_its_time_budget_leaves_the_next_its_own() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-time-budget",
+        &["w1", "w2"],
+        &context_stand_in(&format!("w1) {} ;; *) named=3 ;;", slow_read(3))),
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let windows = context_windows(written)?;
+    ensure!(
+        context_counts(&windows) == [("w1", 3, true), ("w2", 3, true)],
+        "a window after one that ran its whole time did not get its context: {windows:?}; stderr: {stderr}"
+    );
+    ensure!(
+        windows
+            .get(1)
+            .is_some_and(|w| w.asked.ends_with(WHOLE_BUDGET)),
+        "the second window was not read with the whole time: {windows:?}"
+    );
+    ensure!(
+        spent_lines(&stderr)
+            == [format!(
+                "run-cycle: context of window w1: 3 subject(s), 1 item(s), 61 s{SPENT}"
+            )],
+        "the runner did not say that the first window's time, and only its, was spent: {stderr}"
+    );
+    ensure!(
+        stderr
+            .lines()
+            .any(|line| line == "run-cycle: context of window w2: 3 subject(s), 1 item(s), 0 s"),
+        "the runner did not say what the second window used: {stderr}"
+    );
+    Ok(())
+}
+
+/// A read that fails, or answers without a subject and an item list, leaves only its own window
+/// `unavailable`: the windows around it keep their context, and the one after it is read with
+/// its whole budget.
+#[test]
+fn a_window_whose_read_fails_leaves_the_next_its_whole_budget() -> Result<()> {
+    for (label, failing) in [
+        ("context-middle-fails", "exit 7"),
+        (
+            "context-middle-malformed",
+            "printf '%s\\n' '{\"ok\":true,\"data\":{\"window\":\"w2\",\"subjects\":\"K-1\",\"items\":[]}}'; exit 0",
+        ),
+    ] {
+        let (output, _, written) = run_prepare_context_for(
+            label,
+            &["w1", "w2", "w3"],
+            &context_stand_in(&format!("w2) {failing} ;; *) named=5 ;;")),
+            "return 1",
+            false,
+            false,
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{label}: {stderr}");
+        let windows = context_windows(written)?;
+        ensure!(
+            context_counts(&windows) == [("w1", 5, true), ("w2", 0, false), ("w3", 5, true)],
+            "{label}: the windows around a failed read did not keep their context: {windows:?}; \
+             stderr: {stderr}"
+        );
+        ensure!(
+            windows.get(1).and_then(|w| w.unavailable.as_deref())
+                == Some("the runner could not read this window's context")
+                && windows.get(2).is_some_and(|w| w.asked.ends_with(WHOLE_BUDGET)),
+            "{label}: the failed window or the one after it was not handled as its own: {windows:?}"
+        );
+        ensure!(
+            stderr.lines().any(|line| line
+                == "run-cycle: the context of window w2 could not be read; the cycle goes on without it")
+                && spent_lines(&stderr).is_empty(),
+            "{label}: the runner did not say the second window's read failed, or said a budget \
+             was spent: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A read that `ctx` answers, but whose context source gave nothing (it failed, or ran out of
+/// time), keeps the answer's `unavailable` in the file, and the window's line says so, so the job
+/// log tells a source that failed from one that found nothing. The reason is the source's own
+/// text, which no redaction has read, so the line does not copy it: a credential in it, or a
+/// backslash that would break the line, stays out of the job log.
+#[test]
+fn a_windows_line_says_when_its_context_source_gave_nothing() -> Result<()> {
+    let subjects: Vec<String> = (1..=30).map(|n| format!("K-{n}")).collect();
+    let token = format!("ghp_{}", "A".repeat(36));
+    for reason in [
+        "the context source exited with status 3".to_owned(),
+        format!("the tracker refused {token}"),
+        "service\\ncontinued\\c".to_owned(),
+    ] {
+        let answer = serde_json::json!({
+            "ok": true,
+            "data": { "window": "w1", "subjects": subjects, "items": [], "unavailable": reason },
+        });
+        let (output, _, written) = run_prepare_context_for(
+            "context-source-failed",
+            &["w1"],
+            &format!("#!/bin/sh\nprintf '%s\\n' '{answer}'\n"),
+            "return 1",
+            false,
+            false,
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(output.status.success(), "{stderr}");
+        let windows = context_windows(written)?;
+        ensure!(
+            windows.first().and_then(|w| w.unavailable.as_deref()) == Some(reason.as_str()),
+            "the answer's unavailable was not kept: {windows:?}"
+        );
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|line| !line.starts_with("test: "))
+            .collect();
+        ensure!(
+            said == [format!(
+                "run-cycle: context of window w1: 30 subject(s), 0 item(s), 0 s; unavailable{SPENT}"
+            )] && !stderr.contains("ghp_"),
+            "the window's line does not say, in one whole line and without the source's text, \
+             that its context source gave nothing ({reason:?}): {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A retry's session gets a context file of its own, prepared in the same run, and each window
+/// in it is read with a budget of its own again, whatever the first preparation used.
+#[test]
+fn a_retrys_context_reads_each_window_with_a_budget_of_its_own() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-retry",
+        &["w1", "w2"],
+        &context_stand_in("w1) named=45 ;; *) named=12 ;;"),
+        "return 1",
+        false,
+        true,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let windows = context_windows(written)?;
+    ensure!(
+        context_counts(&windows) == [("w1", 30, true), ("w2", 12, true)]
+            && windows.iter().all(|w| w.asked.ends_with(WHOLE_BUDGET)),
+        "the retry's windows were not each read with a budget of their own: {windows:?}; \
+         stderr: {stderr}"
+    );
+    ensure!(
+        spent_lines(&stderr).len() == 2,
+        "each preparation did not say only the first window's budget was spent: {stderr}"
+    );
+    Ok(())
+}
+
+/// With each window's own budget, several windows can bring items, and together they can pass
+/// the file's 49,152 bytes when each alone fits. The window whose items take the most bytes then
+/// loses them first, one window at a time, as a thread worker's and a maintenance chunk's file
+/// do, so the other windows keep theirs, and one line names the file and what it lost.
+#[test]
+fn a_context_file_past_its_bound_drops_the_largest_windows_items_first() -> Result<()> {
+    let stand_in = r#"#!/bin/sh
+window="$3"
+case "$window" in w1) n=30 ;; *) n=10 ;; esac
+jq -nc --arg window "$window" --argjson n "$n" \
+	'{ok: true, data: {window: $window, subjects: [range($n) | "K-\(.)"], items: [range($n) | {ref: "K-\(.)", title: ("x" * 1000), status: "done", links: []}]}}'
+"#;
+    let (output, _, written) = run_prepare_context_for(
+        "context-bound",
+        &["w1", "w2", "w3"],
+        stand_in,
+        "return 1",
+        false,
+        false,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let bytes = written.as_deref().map_or(0, |file| file.trim_end().len());
+    ensure!(
+        bytes < 49_152,
+        "the context file holds {bytes} bytes, past its bound"
+    );
+    let windows = context_windows(written)?;
+    let items: Vec<(&str, usize)> = windows
+        .iter()
+        .map(|w| (w.window.as_str(), w.items))
+        .collect();
+    ensure!(
+        items == [("w1", 0), ("w2", 10), ("w3", 10)]
+            && windows.first().and_then(|w| w.unavailable.as_deref())
+                == Some("context items exceeded the file limit"),
+        "the largest window did not lose its items alone: {windows:?}; stderr: {stderr}"
+    );
+    ensure!(
+        stderr.lines().any(|line| line
+            == "run-cycle: ctx-agent-test-1 context over its bound: items left out of 1 of 3 entries"),
+        "the runner did not say which file lost what: {stderr}"
     );
     Ok(())
 }

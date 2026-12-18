@@ -117,10 +117,10 @@ pub(crate) struct Around<'a> {
     /// The first session is stopped by the termination trap: its transcript directory is marked
     /// terminated and the run records the signal, as `terminate_sessions` leaves them.
     pub(crate) terminated: bool,
-    /// The job's clock, in seconds: `(started, timeout, now)`. The job started at `started` with
-    /// `CTX_JOB_TIMEOUT_SECONDS` set to `timeout`, and `date +%s` answers `now`. None: no job
-    /// timeout is set.
-    pub(crate) job_clock: Option<(u64, u64, u64)>,
+    /// The job's clock, in seconds: `(started, timeout, now, later)`. The job started at `started`
+    /// with `CTX_JOB_TIMEOUT_SECONDS` set to `timeout`, and `date +%s` answers `now` until a
+    /// session has run and `later` after. None: no job timeout is set.
+    pub(crate) job_clock: Option<(u64, u64, u64, u64)>,
 }
 
 /// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
@@ -325,6 +325,7 @@ fn run_after_launch(
         r#"set -eu
 . '{runner_lib}/sessions.sh'
 . '{runner_lib}/ledger.sh'
+. '{runner_lib}/context.sh'
 . '{runner_lib}/threads.sh'
 . '{runner_lib}/cross.sh'
 {refuse}
@@ -360,8 +361,8 @@ nonce=0123456789abcdef0123456789abcdef
 prompt='The prompt the script sets before its mode selection.'
 context_prompt=
 CONTEXT_BYTES=49152
-context_seconds_left=60
-context_subjects_left=30
+CONTEXT_SECONDS=60
+CONTEXT_SUBJECTS=30
 pending="$(cat "$VERDICT_DIR/pending-0")"
 as_agent_user() {{ case "$*" in *"test -w "*context.json | *"test -w "*dispositions) return 1 ;; esac; }}
 chown() {{ :; }}
@@ -383,8 +384,8 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),
         job = match around.job_clock {
-            Some((started, timeout, now)) => format!(
-                "job_started_at={started}\nCTX_JOB_TIMEOUT_SECONDS={timeout}\ndate() {{ if [ \"$*\" = +%s ]; then echo {now}; else command date \"$@\"; fi; }}"
+            Some((started, timeout, now, later)) => format!(
+                "job_started_at={started}\nCTX_JOB_TIMEOUT_SECONDS={timeout}\ndate() {{ if [ \"$*\" = +%s ]; then if [ -s \"$VERDICT_DIR/sessions\" ]; then echo {later}; else echo {now}; fi; else command date \"$@\"; fi; }}"
             ),
             None => "job_started_at=$(date +%s)".to_owned(),
         },
@@ -1003,10 +1004,11 @@ fn each_windows_session_is_given_its_stop_threshold() -> Result<()> {
 /// (`CTX_JOB_TIMEOUT_SECONDS`), it is given the whole minutes left of the job, less 180 seconds
 /// (`JOB_RESERVE_SECONDS`) for the job's start and the runner's work after the session, when they
 /// are fewer than a session's 50: its `minutes_left` and stop threshold then tell it the truth. A
-/// job that started at second 1000 with a 3,600-second timeout has 20 whole minutes and the reserve
-/// left at second 3220; one second later, the reserve takes a minute, and it has 19; at second
-/// 4570 it has none, starts no fresh session and says so. Its control: with no job timeout set,
-/// the fresh session gets the 50 minutes it always had.
+/// job that started at second 1000 with a 3,600-second timeout, whose first session started at
+/// second 1100, has 20 whole minutes and the reserve left at second 3220; one second later, the
+/// reserve takes a minute, and it has 19; at second 4570 it has none, starts no fresh session and
+/// says so. Its control: with no job timeout set, the fresh session gets the 50 minutes it always
+/// had.
 #[test]
 fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
     let refused = refused();
@@ -1021,17 +1023,17 @@ fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
             events: &finished,
         },
     ];
-    for (now, left) in [(3220, "20"), (3221, "19")] {
+    for (later, left) in [(3220, "20"), (3221, "19")] {
         let short = verdict(
             &attempts,
             &Around {
-                job_clock: Some((1000, 3600, now)),
+                job_clock: Some((1000, 3600, 1100, later)),
                 ..Around::default()
             },
         )?;
         ensure!(
             short.limits == ["50", left],
-            "at second {now} the fresh session was not given the {left} minutes left of the job \
+            "at second {later} the fresh session was not given the {left} minutes left of the job \
              less its reserve: {:?} {}",
             short.limits,
             short.stderr
@@ -1040,7 +1042,7 @@ fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
     let none_left = verdict(
         &attempts,
         &Around {
-            job_clock: Some((1000, 3600, 4570)),
+            job_clock: Some((1000, 3600, 1100, 4570)),
             ..Around::default()
         },
     )?;
@@ -1058,6 +1060,70 @@ fn a_fresh_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
         unbounded.limits == ["50", "50"],
         "control: with no job timeout, the fresh session was not given 50 minutes: {:?}",
         unbounded.limits
+    );
+    Ok(())
+}
+
+/// The first session runs inside the job too, after the runner's work before it, its context
+/// reads included: each window it takes may read for 65 seconds, and production takes 8. So with
+/// the job's timeout set, the first session gets the whole minutes left of the job less the
+/// reserve when they are fewer than 50, and the job is not stopped after the session's writes and
+/// before the runner moves the marker. A job that started at second 1000 with a 3,600-second
+/// timeout, whose start took 96 seconds and whose 8 context reads took 65 each (second 1616), has
+/// 46 whole minutes and the reserve left; at second 4400 it has none, starts no session, says so
+/// and fails. Its control: a job whose work before the session was quick gives it its 50.
+#[test]
+fn the_first_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
+    let finished = finished_cycle("Handled 8 windows.");
+    let attempts = [Attempt {
+        status: 0,
+        events: &finished,
+    }];
+    let late = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 1616, 1616)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        late.limits == ["46"],
+        "a first session that started at second 1616 was not given the 46 minutes left of the \
+         job less its reserve: {:?} {}",
+        late.limits,
+        late.stderr
+    );
+    let none_left = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 4400, 4400)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        none_left.limits.is_empty()
+            && !none_left.status.success()
+            && none_left.stderr.contains(
+                "run-cycle: no whole minute is left in the job's timeout; starting no session"
+            ),
+        "a job with no minute left started its first session, or did not fail and say so: \
+         {:?} {:?} {}",
+        none_left.limits,
+        none_left.status,
+        none_left.stderr
+    );
+    let quick = verdict(
+        &attempts,
+        &Around {
+            job_clock: Some((1000, 3600, 1100, 1100)),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        quick.limits == ["50"],
+        "control: a first session with the job's time to spare was not given 50 minutes: {:?} {}",
+        quick.limits,
+        quick.stderr
     );
     Ok(())
 }
