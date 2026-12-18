@@ -87,7 +87,8 @@ Each read tool's refusal says what to do next. These are its words:
   report that the search was cut."
 - `ctx_open`: "Ask again with an owner or waiting_on filter, or with overdue: true, and say in
   your report that the list was cut."
-- `ctx_dossier`: "Name the entity more narrowly."
+- `ctx_dossier`: "Name the entity more narrowly, or ask with named: true for only the records
+  with that name."
 - `ctx_pending`: "Ask again with limit 1. If that is refused too, the window's next message is
   too long to list even alone: write nothing, name this in your report, and end without the
   result line." The window waits, and the operator's `release` of that message's thread

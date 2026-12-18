@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::delta::Staleness;
 use crate::output::printable;
 use crate::schema::{today_utc, OPEN_KINDS, OPEN_STATES};
-use crate::tree::{wikilinks, Doc, Resolution, Tree};
+use crate::tree::{same_name, same_word, wikilinks, Doc, Resolution, Tree};
 
 #[derive(Debug, Clone)]
 pub struct LinkedFilter {
@@ -299,10 +299,11 @@ fn any_person_matches(
     Ok(false)
 }
 
-/// Whether `person`, as a record names someone, is one of `names`: the whole name in any
-/// case, one of the names it joins with `and` or commas ([`joins_name`]), or, when `person`
-/// links a record, that record's stem, link target, `name` or one of its `aliases`. The name
-/// `linked` stands for a record a `--linked` filter matched.
+/// Whether `person`, as a record names someone, is one of `names`: the whole name, or one of
+/// the names it joins with `and` or commas ([`joins_name`]), compared by [`same_name`]; or,
+/// when `person` links a record, that record's stem or link target, compared the same way, or
+/// a name [`Doc::is_named`] accepts. The name `linked` stands for a record a `--linked`
+/// filter matched.
 fn person_matches(
     tree: &Tree,
     document: &Doc,
@@ -337,7 +338,8 @@ fn person_matches(
 
 /// Whether `field` names `name` as one of the people it joins with commas or the word `and`,
 /// in any case, as `Ada Lovelace, Grace Hopper and Alan Turing` names three: each joined name
-/// is compared whole, word for word in any case, so `Ada` names no one there.
+/// is compared whole, word for word by [`same_word`], so `Ada` names no one there. A single
+/// name that holds `and` or a comma is read as the names they join.
 fn joins_name(field: &str, name: &str) -> bool {
     if name.split_whitespace().next().is_none() {
         return false;
@@ -363,27 +365,6 @@ fn joins_name(field: &str, name: &str) -> bool {
     })
 }
 
-/// Whether `a` and `b` are one name: the same words in the same order, each in any case,
-/// however they are spaced.
-fn same_name(a: &str, b: &str) -> bool {
-    let mut a_words = a.split_whitespace();
-    let mut b_words = b.split_whitespace();
-    loop {
-        match (a_words.next(), b_words.next()) {
-            (None, None) => return true,
-            (Some(a_word), Some(b_word)) if same_word(a_word, b_word) => {}
-            _ => return false,
-        }
-    }
-}
-
-/// Whether `a` and `b` are one word in any case, letters outside ASCII included.
-fn same_word(a: &str, b: &str) -> bool {
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .eq(b.chars().flat_map(char::to_lowercase))
-}
-
 fn person_name_matches(
     tree: &Tree,
     document: &Doc,
@@ -395,18 +376,9 @@ fn person_name_matches(
         .docs
         .get(person_position)
         .ok_or_else(|| anyhow!("person link points outside the tree"))?;
-    Ok(person.stem().eq_ignore_ascii_case(name)
-        || target.eq_ignore_ascii_case(name)
-        || person
-            .front
-            .name
-            .as_deref()
-            .is_some_and(|full| same_name(full, name))
-        || person
-            .front
-            .aliases
-            .iter()
-            .any(|alias| same_name(alias, name))
+    Ok(same_name(&person.stem(), name)
+        || same_name(target, name)
+        || person.is_named(name)
         || matches!(tree.resolve(document, name), Resolution::Found(position) if position == person_position))
 }
 

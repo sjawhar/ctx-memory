@@ -31,7 +31,9 @@ use crate::marker;
 ///   with a [`Stale`] body.
 /// - 3: [`CHANGE_ROUTE`] deletes records and puts records in one commit ([`ChangeRequest`]), so
 ///   a record a page links goes together with the page's put that takes the link out.
-pub const VERSION: u32 = 3;
+/// - 4: `ctx dossier --named` lists only the records whose `name` or one of whose `aliases` is
+///   the entity, through [`COMMAND_ROUTE`]; a server of protocol 3 refuses the flag.
+pub const VERSION: u32 = 4;
 
 /// The header in which a request names its deadline: the milliseconds its client will still
 /// wait for the answer, its request timeout, which the server counts from when the request

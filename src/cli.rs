@@ -107,7 +107,13 @@ pub enum Command {
         limit: usize,
     },
     /// Find documents that mention an entity.
-    Dossier { entity: String },
+    Dossier {
+        entity: String,
+        /// List only the records whose `name` or one of whose `aliases` is the entity, each
+        /// with its path, type, name and aliases, and none of the records that mention it.
+        #[arg(long)]
+        named: bool,
+    },
     /// List open decisions, commitments, and questions.
     Open {
         #[arg(
@@ -116,9 +122,11 @@ pub enum Command {
             value_parser = parse_linked
         )]
         linked: Vec<LinkedFilter>,
-        /// Keep the items one of these people owns: each is a whole name, in any case, that is
-        /// the owner, one of the people the owner joins with `and` or commas, or the name or an
-        /// alias of a person record the owner links.
+        /// Keep the items one of these people owns: each is a whole name that is the owner, one
+        /// of the names the owner joins with `and` or commas, or the name or an alias of a person
+        /// record the owner links. One name that holds `and` or a comma is read as the names they
+        /// join, so inside a shared owner it cannot be matched whole. Names compare word by word,
+        /// each character lowercased, with no Unicode case folding or normalization beyond that.
         #[arg(long, value_name = "NAME", value_delimiter = ',')]
         owner: Vec<String>,
         /// Keep the items that wait on one of these people, matched as `--owner` matches.
@@ -977,7 +985,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
             run.emit("search", &found, search::print)?;
             Ok(Outcome::Pass)
         }
-        Command::Dossier { entity } => run_dossier(run, entity),
+        Command::Dossier { entity, named } => run_dossier(run, entity, *named),
         Command::Open {
             linked,
             owner,
@@ -1604,9 +1612,14 @@ fn run_record_show(run: &mut Run<'_, '_>, path: &str) -> Result<Outcome> {
     Ok(Outcome::Pass)
 }
 
-fn run_dossier(run: &mut Run<'_, '_>, entity: &str) -> Result<Outcome> {
-    let payload = search::dossier(&run.context.tree, entity, &run.context.config)?;
-    run.emit("dossier", &payload, search::print_dossier)?;
+fn run_dossier(run: &mut Run<'_, '_>, entity: &str, named: bool) -> Result<Outcome> {
+    if named {
+        let payload = search::named(&run.context.tree, entity)?;
+        run.emit("dossier", &payload, search::print_named)?;
+    } else {
+        let payload = search::dossier(&run.context.tree, entity, &run.context.config)?;
+        run.emit("dossier", &payload, search::print_dossier)?;
+    }
     Ok(Outcome::Pass)
 }
 

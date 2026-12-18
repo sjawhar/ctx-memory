@@ -169,7 +169,7 @@ fn waiting_on_filter_matches_a_listed_person_by_whole_name() -> Result<()> {
 }
 
 /// A `waiting_on` entry that links a person record matches that record's stem or link target,
-/// as an owner link does, as well as its `name`.
+/// as an owner link does.
 #[test]
 fn waiting_on_filter_follows_person_links() -> Result<()> {
     let root = waiting_tree()?;
@@ -701,6 +701,29 @@ fn owner_filter_matches_a_linked_persons_name_or_alias() -> Result<()> {
     assert_eq!(paths(&spaced?)?, ["questions/engine.md"]);
     assert_eq!(paths(&other?)?, ["questions/engine.md"]);
     assert_eq!(paths(&part?)?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A linked owner's stem and link target compare as a name does: in any case by lowercase,
+/// letters outside ASCII included.
+#[test]
+fn owner_filter_matches_a_linked_target_in_any_case_beyond_ascii() -> Result<()> {
+    let root = test_root("linked-target-case")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "people/émilie.md",
+        "---\nname: Émilie du Châtelet\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "questions/lens.md",
+        "---\ntype: question\nstatus: open\nowner: \"[[people/émilie]]\"\n---\nWhich lens?\n",
+    )?;
+    let target = ctx(&root, &["--owner", "PEOPLE/ÉMILIE"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(paths(&target?)?, ["questions/lens.md"]);
     Ok(())
 }
 

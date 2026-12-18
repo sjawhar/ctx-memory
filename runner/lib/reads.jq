@@ -30,7 +30,7 @@ def known_flag:
   IN("--", "--json", "--memory", "--content-net", "--replay", "--thread", "--newest", "--record",
      "--limit", "--verbatim", "--linked", "--overdue", "--owner", "--threads", "--waiting-on",
      "--max-subjects", "--seconds", "--pointers", "--path", "--query", "--entity", "--part",
-     "--sha256");
+     "--sha256", "--named");
 # 64 hex digits, all digits or all letters too, are a sha256: kept only right after `--sha256` on
 # a call that returned a part of the answer it names, and withheld anywhere else, where they may
 # be a secret a message held.
