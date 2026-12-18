@@ -9,16 +9,22 @@ mod support;
 mod calibration;
 #[path = "eval/cases.rs"]
 mod cases;
+#[path = "eval/container_stops.rs"]
+mod container_stops;
 #[path = "eval/containers.rs"]
 mod containers;
 #[path = "eval/cost_stop.rs"]
 mod cost_stop;
 #[path = "eval/judge.rs"]
 mod judge;
+#[path = "eval/judge_output.rs"]
+mod judge_output;
 #[path = "eval/judge_process.rs"]
 mod judge_process;
 #[path = "eval/no_verdict.rs"]
 mod no_verdict;
+#[path = "eval/real_containers.rs"]
+mod real_containers;
 #[path = "eval/rig.rs"]
 mod rig;
 #[path = "eval/runs.rs"]

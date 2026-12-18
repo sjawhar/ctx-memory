@@ -13,7 +13,7 @@ use super::{printed_line_holds, real_command, refusal_holds, run_line_holds, sup
 
 /// Checks that run 1 of case [`CASE`] had no verdict twice: the line of the attempt tried once more
 /// and the error after the second, each naming `names` with the exit status 3 and then `figures`.
-fn no_verdict_twice(printed: &str, names: &[&str], figures: &[&str]) -> Result<()> {
+pub(super) fn no_verdict_twice(printed: &str, names: &[&str], figures: &[&str]) -> Result<()> {
     let mut all = vec!["3"];
     all.extend(figures);
     printed_line_holds(

@@ -89,14 +89,14 @@ jobs:
             retry git fetch --no-tags --depth=1 origin +refs/tags/v0.4.5:refs/tags/v0.4.5
           )
       - run: cargo test --locked
-      # The real-docker tests of tests/eval/containers.rs ran above, their output captured. This
+      # The real-docker tests of tests/eval/real_containers.rs ran above, their output captured. This
       # runs them again with it shown, so the job log holds what docker made of each container. In
       # CI (CI is set) a test that finds no docker daemon fails, so neither can pass by skipping.
       - name: eval containers on the real docker
         run: >-
           cargo test --locked --test eval -- --exact --nocapture
-          containers::each_container_runs_with_dockers_defaults_and_no_raw_sockets
-          containers::what_the_containers_write_as_root_is_given_back_to_the_user
+          real_containers::each_container_runs_with_dockers_defaults_and_no_raw_sockets
+          real_containers::what_the_containers_write_as_root_is_given_back_to_the_user
       - name: fetch report under jaq
         run: |
           set -o pipefail
