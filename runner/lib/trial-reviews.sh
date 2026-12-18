@@ -1,10 +1,9 @@
 # shellcheck shell=sh disable=SC2154
-# The thread trial's review reporting, which runner/thread-trial.sh sources from its trial library
-# (/usr/local/lib/ctx-trial in the probe image, runner/lib in a checkout) after sessions.sh: each
-# run's model turns, rate limits and input tokens a minute, each review session's verdicts beside
-# its worker's, each review round's capacity and notes, and what judged each C3 record in run B.
-# The scratch and output directories, the trial library and the functions run_results and
-# record_at are the trial's; run-cycle.sh never sources this file.
+# The thread trial's review reporting, which runner/thread-trial.sh sources from the library
+# beside it after sessions.sh: each run's model turns, rate limits and input tokens a minute, each
+# review session's verdicts beside its worker's, each review round's capacity and notes, and what
+# judged each C3 record in run B. The scratch and output directories, the trial library and the
+# functions run_results and record_at are the trial's; run-cycle.sh never sources this file.
 
 # Each model turn of session $2, of kind $3, in run $1, from the session's events on standard input,
 # one JSON line a turn: its time, its input tokens apart from its cache reads, and whether it ended
