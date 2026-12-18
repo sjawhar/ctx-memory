@@ -1,1 +1,0 @@
-echo:C0EXAMPLE01/100

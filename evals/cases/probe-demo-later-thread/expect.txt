@@ -1,2 +1,0 @@
-questions/calibration-demo-for-the-partner.md	status	open
-questions/calibration-demo-for-the-partner.md	cites	echo:C0EXAMPLE02/310
