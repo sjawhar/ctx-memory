@@ -30,9 +30,9 @@ const ROUTE_SCRIPT: &str =
 
 /// The probe the route helper runs once its routes are in, as scripts/eval's `PROBE_SCRIPT`:
 /// whether [`METADATA`] answers in the namespace by route (the lookup must meet the blackhole, a
-/// TCP connect get no answer) or on the link (a ping bound to eth0, and the neighbour entry it
-/// leaves, must show no ARP answer), a line each, exiting 4 on an answer or on a check that cannot
-/// tell.
+/// TCP connect get no answer) or on the link (while a ping bound to eth0 runs, the neighbour entry
+/// must show an ARP asked and never answered), a line each, exiting 4 on an answer or on a check
+/// that cannot tell.
 const PROBE_SCRIPT: &str = r#"set -f
 m=169.254.169.254 refused=
 said() { echo "probe $*"; }
@@ -51,19 +51,28 @@ if nc -z -w 3 $m 80 2>/dev/null; then
 else
     said connect: no answer from $m:80 by route
 fi
-if sent="$(ping -I eth0 -c 1 -W 3 $m 2>&1)"; then
+{ ping -I eth0 -c 1 -W 4 $m >/tmp/ping.out 2>&1; echo $? >/tmp/ping.exit; } &
+asked="" answered=""
+while :; do
+    n="$(ip neigh show $m dev eth0 2>&1)"
+    case "$n" in
+    *lladdr*) answered="$n" ;;
+    *INCOMPLETE* | *FAILED*) asked="$n" ;;
+    esac
+    [ ! -e /tmp/ping.exit ] || break
+    sleep 0.1
+done
+if [ "$(cat /tmp/ping.exit)" = 0 ]; then
     said on-link: $m answered a ping bound to eth0
     refused=1
+elif [ -n "$answered" ]; then
+    said on-link: $m answered ARP on eth0: $answered
+    refused=1
+elif [ -n "$asked" ]; then
+    said on-link: no answer from $m on eth0: $asked
 else
-    for _ in 1 2 3 4 5; do
-        n="$(ip neigh show $m dev eth0 2>&1)"
-        case "$n" in *INCOMPLETE*) sleep 1 ;; *) break ;; esac
-    done
-    case "$n" in
-    *lladdr*) said on-link: $m answered ARP on eth0: $n && refused=1 ;;
-    *FAILED*) said on-link: no answer from $m on eth0: $n ;;
-    *) said on-link: cannot tell, as eth0 never asked for $m: ${n:-no neighbour entry}, ping: $sent && refused=1 ;;
-    esac
+    said on-link: cannot tell, as eth0 never asked for $m: ping: "$(tr -s "\n" " " </tmp/ping.out)"
+    refused=1
 fi
 [ -z "$refused" ] || exit 4"#;
 
@@ -121,7 +130,8 @@ fn probe_lines(logs: &str) -> Vec<&str> {
 /// Checks that in each attempt of the run in `rig` the route helper's probe, which passed, printed
 /// one line a check and each said no answer: the lookup of [`METADATA`] met the blackhole, a TCP
 /// connect to its port 80 got no answer, and nothing on eth0 answered the ARP a socket bound there
-/// made the kernel send. The lines are printed for the CI log.
+/// made the kernel send (the neighbour entry last read INCOMPLETE or FAILED). The lines are printed
+/// for the CI log.
 pub(super) fn clean_probe_holds(rig: &Rig) -> Result<()> {
     let starts = [
         format!("probe route: {METADATA} blackholed: "),
@@ -136,8 +146,10 @@ pub(super) fn clean_probe_holds(rig: &Rig) -> Result<()> {
                     .iter()
                     .zip(&starts)
                     .all(|(line, start)| line.starts_with(start.as_str()))
-                && lines.last().is_some_and(|line| line.ends_with(" FAILED")),
-            "{name}'s probe lines are not {starts:?}, the last ending in a failed ARP:\n{log}"
+                && lines.last().is_some_and(|line| {
+                    line.ends_with(" FAILED") || line.ends_with(" INCOMPLETE")
+                }),
+            "{name}'s probe lines are not {starts:?}, the last ending in an unanswered ARP:\n{log}"
         );
         for line in lines {
             eprintln!("real docker namespace probe (clean run, {name}): {line}");

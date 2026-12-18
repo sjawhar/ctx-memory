@@ -251,6 +251,11 @@ start() {
     # The container ends with its process.
     kill_session "$pid"
     rm -f -- "$c/pid" "$c/starting"
+    # STUB_CTX_SERVE_DIE: once a server container has ended, <file>.ended is made, which the
+    # runner stand-in waits on.
+    if [ -n "${STUB_CTX_SERVE_DIE:-}" ] && [[ $name == *-server ]]; then
+        : >"$STUB_CTX_SERVE_DIE.ended"
+    fi
     # STUB_DOCKER_RUNNER_LINK: once a runner container ends, results.jsonl in its /out is a link to
     # the path this names, as an image under test could leave it: it runs every tool run-case.sh
     # runs in the runner's container.
@@ -336,7 +341,12 @@ remove() {
     fi
     while [ -f "$c/starting" ] && [ ! -s "$c/pid" ] && [ "$waited" -lt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
     [ ! -s "$c/pid" ] || kill_session "$(cat "$c/pid")"
-    rm -rf -- "$c"
+    # The container's files are set aside in one rename, not removed a file at a time: a runner's
+    # PATH of links holds thousands, and at a load average near 2,000 removing them one by one took
+    # longer than the eval's 300 s wait for docker rm -f. The test's scratch directory, which holds
+    # the stand-in's state, goes with them once the test ends.
+    mkdir -p "$state/trash"
+    mv -- "$c" "$(mktemp -u "$state/trash/$name.XXXXXX")"
     log "rm $name removed"
 }
 

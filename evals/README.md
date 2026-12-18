@@ -417,7 +417,9 @@ created beside the cost watch, so a create the daemon holds does not hold it bac
 to 30 s for such a create, since the daemon makes the containers even when its client stops
 waiting, and removes them once the create ends, or ends the create and names its containers and
 volume, with the commands that remove them, when it does not end; so it names each container or
-volume it cannot remove. It waits for each run before the eval exits. What a finished local run
+volume it cannot remove. A removal, at a stop or at a run's end, is waited for until docker answers,
+300 s at most (at a load average of 2,300 one took longer than 30 s); only one docker has not
+removed by then is named. It waits for each run before the eval exits. What a finished local run
 or judging left behind in its session ends before the run is concluded, so its cost holds every
 turn: the eval ends every process of that session, in the background while the cost watch goes on,
 reading the session again until a reading finds none, since a process can fork while it is read.

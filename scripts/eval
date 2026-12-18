@@ -731,13 +731,19 @@ container_ref() {
         role_name "$1" "$2"
     fi
 }
+# How long a removal of a container or a volume (docker rm -f, docker volume rm -f) may take, in
+# seconds, before the eval names what may remain: each wait ends as soon as docker answers, and
+# this bounds only a daemon that never does. At a load average of 2,300 a docker rm -f of a run's
+# holder took longer than 30 s, the bound this replaces, and the eval named it as a container that
+# may remain though docker removed it.
+REMOVE_SECONDS=300
 # Starts the removal of run $1's containers, by id, each in the background, and names each in the
 # caller's `removing`; its data volume goes in the caller's `volumes`, removed once they are gone.
 remove_pair() {
     local volume role
     read -r _ _ volume _ _ <<<"$(pair_names "$1")"
     for role in "${pair_roles[@]}"; do
-        timeout -k 1 30 docker rm -f "$(container_ref "$1" "$role")" >/dev/null 2>&1 &
+        timeout -k 1 "$REMOVE_SECONDS" docker rm -f "$(container_ref "$1" "$role")" >/dev/null 2>&1 &
         removing[$!]="$(role_name "$1" "$role")"
     done
     volumes+=("$volume")
@@ -795,7 +801,7 @@ cleanup_runs() {
         wait "$pid" || warn "eval: container ${removing[$pid]} may remain; remove it with docker rm -f ${removing[$pid]}"
     done
     for volume in "${volumes[@]}"; do
-        timeout -k 1 30 docker volume rm -f "$volume" >/dev/null 2>&1 ||
+        timeout -k 1 "$REMOVE_SECONDS" docker volume rm -f "$volume" >/dev/null 2>&1 ||
             warn "eval: volume $volume may remain; remove it with docker volume rm $volume"
     done
     for pid in "${!run_of[@]}"; do
@@ -861,10 +867,12 @@ ROUTE_SCRIPT='ip route add blackhole 169.254.0.0/16 && { [ ! -d /proc/sys/net/ip
 # who has it (ARP). Nothing on the link can answer such a socket without first answering that ARP,
 # as the namespace starts with no neighbour entry and neither image has NET_ADMIN to add one. A
 # ping bound to eth0 makes the kernel ask: busybox's ping falls back to an ICMP datagram socket,
-# which docker's ping_group_range allows, so the ping needs no capability. The neighbour entry
-# then says what came back: FAILED is no answer; a link-layer address is an answer; no entry means
-# the kernel never asked, which shows nothing. Anything but a blackholed lookup, no TCP answer and
-# a FAILED entry exits 4, so the run has no verdict and neither image starts.
+# which docker's ping_group_range allows, so the ping needs no capability. The namespace's
+# neighbour entry for the address is read every 0.1 s while the ping runs, as the kernel's
+# neighbour collector may drop a FAILED entry soon after the ping ends: INCOMPLETE or FAILED is
+# the kernel asking; a link-layer address is an answer; neither, ever, means it never asked, which
+# shows nothing. Anything but a blackholed lookup, no TCP answer and an ARP asked but never
+# answered exits 4, so the run has no verdict and neither image starts.
 # shellcheck disable=SC2016 # the route helper's shell expands the probe
 PROBE_SCRIPT='set -f
 m=169.254.169.254 refused=
@@ -884,19 +892,28 @@ if nc -z -w 3 $m 80 2>/dev/null; then
 else
     said connect: no answer from $m:80 by route
 fi
-if sent="$(ping -I eth0 -c 1 -W 3 $m 2>&1)"; then
+{ ping -I eth0 -c 1 -W 4 $m >/tmp/ping.out 2>&1; echo $? >/tmp/ping.exit; } &
+asked="" answered=""
+while :; do
+    n="$(ip neigh show $m dev eth0 2>&1)"
+    case "$n" in
+    *lladdr*) answered="$n" ;;
+    *INCOMPLETE* | *FAILED*) asked="$n" ;;
+    esac
+    [ ! -e /tmp/ping.exit ] || break
+    sleep 0.1
+done
+if [ "$(cat /tmp/ping.exit)" = 0 ]; then
     said on-link: $m answered a ping bound to eth0
     refused=1
+elif [ -n "$answered" ]; then
+    said on-link: $m answered ARP on eth0: $answered
+    refused=1
+elif [ -n "$asked" ]; then
+    said on-link: no answer from $m on eth0: $asked
 else
-    for _ in 1 2 3 4 5; do
-        n="$(ip neigh show $m dev eth0 2>&1)"
-        case "$n" in *INCOMPLETE*) sleep 1 ;; *) break ;; esac
-    done
-    case "$n" in
-    *lladdr*) said on-link: $m answered ARP on eth0: $n && refused=1 ;;
-    *FAILED*) said on-link: no answer from $m on eth0: $n ;;
-    *) said on-link: cannot tell, as eth0 never asked for $m: ${n:-no neighbour entry}, ping: $sent && refused=1 ;;
-    esac
+    said on-link: cannot tell, as eth0 never asked for $m: ping: "$(tr -s "\n" " " </tmp/ping.out)"
+    refused=1
 fi
 [ -z "$refused" ] || exit 4'
 # The route helper's whole script: the routes, exiting 1 if one cannot be added, then the probe.
@@ -931,7 +948,7 @@ give_back() {
         return 1
     fi
     timeout -k 1 300 docker start -a "$helper" >/dev/null 2>&1 || status=$?
-    timeout -k 1 30 docker rm -f "$helper" >/dev/null 2>&1 ||
+    timeout -k 1 "$REMOVE_SECONDS" docker rm -f "$helper" >/dev/null 2>&1 ||
         warn "eval: container $name may remain; remove it with docker rm -f $name"
     return "$status"
 }
@@ -1226,10 +1243,10 @@ remove_pair_now() {
     read -r _ _ volume _ _ <<<"$(pair_names "$1")"
     for role in "${pair_roles[@]}"; do
         name="$(role_name "$1" "$role")"
-        timeout -k 1 30 docker rm -f "$(container_ref "$1" "$role")" >/dev/null 2>&1 3>&- ||
+        timeout -k 1 "$REMOVE_SECONDS" docker rm -f "$(container_ref "$1" "$role")" >/dev/null 2>&1 3>&- ||
             warn "eval: container $name may remain; remove it with docker rm -f $name" 2>&3
     done
-    timeout -k 1 30 docker volume rm -f "$volume" >/dev/null 2>&1 3>&- ||
+    timeout -k 1 "$REMOVE_SECONDS" docker volume rm -f "$volume" >/dev/null 2>&1 3>&- ||
         warn "eval: volume $volume may remain; remove it with docker volume rm $volume" 2>&3
 }
 
