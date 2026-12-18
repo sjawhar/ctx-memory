@@ -2741,7 +2741,7 @@ fn a_windows_line_says_when_its_context_source_gave_nothing() -> Result<()> {
 }
 
 /// A retry's session gets a context file of its own, prepared in the same run, and each window
-/// in it is read with a budget of its own again, whatever the first preparation used.
+/// in it is read with its own subjects again, whatever the first preparation used.
 #[test]
 fn a_retrys_context_reads_each_window_with_a_budget_of_its_own() -> Result<()> {
     let (output, _, written) = run_prepare_context_for(
@@ -2764,6 +2764,47 @@ fn a_retrys_context_reads_each_window_with_a_budget_of_its_own() -> Result<()> {
     ensure!(
         spent_lines(&stderr).len() == 2,
         "each preparation did not say only the first window's budget was spent: {stderr}"
+    );
+    Ok(())
+}
+
+/// The cycle's time is the first preparation's and the retry's together: the retry's reads get
+/// only what the first left. Five windows whose reads take 61 seconds each use 305 of the 520
+/// seconds the first time; the retry's first three reads get 60 seconds each, the fourth the 32
+/// left, and the fifth none.
+#[test]
+fn a_retrys_context_reads_get_only_the_time_the_first_left() -> Result<()> {
+    let (output, _, written) = run_prepare_context_for(
+        "context-retry-time",
+        &["w1", "w2", "w3", "w4", "w5"],
+        &context_stand_in(&format!("*) {} ;;", slow_read(3))),
+        "return 1",
+        false,
+        true,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let retry = context_windows(written)?;
+    ensure!(
+        context_counts(&retry)
+            == [
+                ("w1", 3, true),
+                ("w2", 3, true),
+                ("w3", 3, true),
+                ("w4", 3, true),
+                ("w5", 0, false)
+            ]
+            && retry
+                .iter()
+                .take(3)
+                .all(|w| w.asked.ends_with(WHOLE_BUDGET))
+            && retry
+                .get(3)
+                .is_some_and(|w| w.asked.ends_with("--max-subjects 30 --seconds 32"))
+            && retry.get(4).and_then(|w| w.unavailable.as_deref())
+                == Some("the cycle's time for context was spent"),
+        "the retry's reads were not held to what the first preparation left of the cycle's \
+         time: {retry:?}; stderr: {stderr}"
     );
     Ok(())
 }

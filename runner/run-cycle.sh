@@ -99,7 +99,9 @@
 #                        refusal or a model error, so each gets the whole minutes left of that
 #                        timeout when they are fewer than a session's limit. The first starts
 #                        with at least MIN_SESSION_MINUTES or not at all, a fresh one with at
-#                        least a whole minute. Unset, each gets a session's limit
+#                        least a whole minute, and its context reads end a minute before the
+#                        reserve. Unset, each gets a session's limit, the first less the time
+#                        the context reads took past one read's CONTEXT_SECONDS + 5
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
@@ -1199,6 +1201,13 @@ fresh_session_refused() {
 }
 read_marker_before
 first_minutes="$(session_minutes)"
+# With no job timeout to read, the first session gives up the time the context reads took past
+# one read's CONTEXT_SECONDS + 5, all a cycle's reads could take before each window had a budget of
+# its own, so a source that hangs ends the job no later than it could then.
+if [ -z "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
+	context_over=$((CONTEXT_CYCLE_SECONDS - context_seconds_left - CONTEXT_SECONDS - 5))
+	[ "$context_over" -le 0 ] || first_minutes=$(((first_minutes * 60 - context_over) / 60))
+fi
 if [ "$first_minutes" -lt "$MIN_SESSION_MINUTES" ]; then
 	echo "run-cycle: fewer than $MIN_SESSION_MINUTES minutes are left in the job's timeout; starting no session" >&2
 	exit 1
@@ -1296,6 +1305,12 @@ if [ -n "$retry_reason" ]; then
 		retry_ready=
 	fi
 	if [ -n "$retry_ready" ] && ! fresh_session_refused; then
+		# With the job's timeout set, the fresh session's reads also end a minute before the
+		# job's reserve, so a source that hangs cannot run them past the job's end.
+		if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
+			job_seconds_left=$((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - 60 - $(date +%s)))
+			[ "$context_seconds_left" -le "$job_seconds_left" ] || context_seconds_left="$job_seconds_left"
+		fi
 		prepare_context "$pending"
 		cycle_prompt
 		read_marker_before

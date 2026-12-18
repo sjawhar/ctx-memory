@@ -123,6 +123,9 @@ pub(crate) struct Around<'a> {
     /// with `CTX_JOB_TIMEOUT_SECONDS` set to `timeout`, and `date +%s` answers `now` until a
     /// session has run and `later` after. None: no job timeout is set.
     pub(crate) job_clock: Option<(u64, u64, u64, u64)>,
+    /// What the context reads before the first session left of the cycle's 520 seconds for
+    /// context (`context_seconds_left`). None: all of it, as reads that took no time leave.
+    pub(crate) context_left: Option<i64>,
 }
 
 /// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
@@ -362,7 +365,7 @@ nonce=0123456789abcdef0123456789abcdef
 {job}
 prompt='The prompt the script sets before its mode selection.'
 context_prompt=
-CONTEXT_BYTES=49152 CONTEXT_SECONDS=60 CONTEXT_SUBJECTS=30 CONTEXT_CYCLE_SECONDS=520 context_seconds_left=520
+CONTEXT_BYTES=49152 CONTEXT_SECONDS=60 CONTEXT_SUBJECTS=30 CONTEXT_CYCLE_SECONDS=520 context_seconds_left={left}
 pending="$(cat "$VERDICT_DIR/pending-0")"
 as_agent_user() {{ case "$*" in *"test -w "*context.json | *"test -w "*dispositions) return 1 ;; esac; }}
 chown() {{ :; }}
@@ -390,6 +393,7 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
             None => "job_started_at=$(date +%s)".to_owned(),
         },
         session_stand_in = SESSION_STAND_IN,
+        left = around.context_left.unwrap_or(520),
         runner_lib = runner_lib().display(),
     );
     let output = Command::new("sh")
@@ -469,7 +473,7 @@ fn ctx_stand_in() -> String {
 	[ "$1" != --json ] || shift
 	case "$1 $2" in
 	"context "*)
-		printf '%s\n' "$2" >>"$VERDICT_DIR/context-reads"
+		printf '%s %s\n' "$2" "$6" >>"$VERDICT_DIR/context-reads"
 		printf '{{"version":1,"command":"context","data":{{"window":"%s","subjects":[],"items":[]}}}}\n' "$2"
 		return 0
 		;;
@@ -1139,6 +1143,38 @@ fn the_first_session_gets_only_the_minutes_left_of_the_job() -> Result<()> {
     Ok(())
 }
 
+/// With no job timeout to read, the first session gives up the time the context reads took past
+/// 65 seconds, what a cycle's reads could take before each window had its own budget, so a source
+/// that hangs ends the job no later than it could then. Eight reads that each ran their 65
+/// seconds (all 520 of the cycle's) leave 50 minutes less 455 seconds: 42 whole minutes, and so do
+/// reads that ran 5 seconds past the budget. Its control: reads that took 65 seconds or less leave
+/// the session its 50.
+#[test]
+fn the_first_session_without_a_job_timeout_gives_up_the_context_reads_time() -> Result<()> {
+    let finished = finished_cycle("Handled 8 windows.");
+    let attempts = [Attempt {
+        status: 0,
+        events: &finished,
+    }];
+    for (left, minutes) in [(0, "42"), (-5, "42"), (455, "50"), (520, "50")] {
+        let outcome = verdict(
+            &attempts,
+            &Around {
+                context_left: Some(left),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            outcome.limits == [minutes],
+            "with no job timeout and {left} seconds of the cycle's context time left, the first \
+             session was not given {minutes} minutes: {:?} {}",
+            outcome.limits,
+            outcome.stderr
+        );
+    }
+    Ok(())
+}
+
 /// A fresh session that will not start reads no context for it: a job with no whole minute left,
 /// or a run told to stop while it read what is pending, starts no fresh session and spends none
 /// of the job's time on that session's context reads, which could otherwise run past the job's
@@ -1193,12 +1229,51 @@ fn a_fresh_session_that_cannot_start_reads_no_context() -> Result<()> {
         },
     )?;
     ensure!(
-        started.limits == ["50", "20"] && started.context_reads == [FIRST_PENDING],
+        started.limits == ["50", "20"] && started.context_reads == [format!("{FIRST_PENDING} 60")],
         "control: a fresh session that starts did not read its window's context: {:?} {:?} {}",
         started.limits,
         started.context_reads,
         started.stderr
     );
+    Ok(())
+}
+
+/// With the job's timeout set, a fresh session's context reads also end a minute before the job's
+/// reserve, so a source that was quick for the first session's reads and hangs for the fresh
+/// one's cannot run them past the job's end. A job that started at second 1000 with a 3,600-second
+/// timeout has, at second 4330, one whole minute for a fresh session and 30 seconds for its reads:
+/// the read is given 30 seconds, not 60. Its control: at second 3220 the read gets its 60.
+#[test]
+fn a_fresh_sessions_context_reads_end_before_the_jobs_reserve() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 2 windows.");
+    let attempts = [
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ];
+    for (later, minutes, read) in [(4330, "1", "30"), (3220, "20", "60")] {
+        let outcome = verdict(
+            &attempts,
+            &Around {
+                job_clock: Some((1000, 3600, 1100, later)),
+                ..Around::default()
+            },
+        )?;
+        ensure!(
+            outcome.limits == ["50", minutes]
+                && outcome.context_reads == [format!("{FIRST_PENDING} {read}")],
+            "at second {later} the fresh session's read was not given {read} seconds: {:?} {:?} {}",
+            outcome.limits,
+            outcome.context_reads,
+            outcome.stderr
+        );
+    }
     Ok(())
 }
 
