@@ -1899,6 +1899,52 @@ fn remote_open_filters_by_waiting_on_and_overdue() -> Result<()> {
     Ok(())
 }
 
+/// The server runs `ctx open --kind meeting` for a remote caller, a read of protocol 4: it lists
+/// the server's meetings still `scheduled`, and none a source showed held, and the caller reads
+/// what a local run prints.
+#[test]
+fn remote_open_kind_meeting_lists_the_server_s_scheduled_meetings() -> Result<()> {
+    let tree = fixture_tree("remote-open-meeting")?;
+    std::fs::create_dir_all(tree.join("meetings"))?;
+    for status in ["scheduled", "held"] {
+        std::fs::write(
+            tree.join(format!("meetings/{status}.md")),
+            format!(
+                "---\ntype: meeting\nstatus: {status}\ntitle: Weekly sync\ndate: 2000-01-01\n\
+                 source: gcal:team@example.com/EVENT-WEEKLY_20000101T170000Z\ntier: 3\n---\n\
+                 The invite named Ada Lovelace.\n"
+            ),
+        )?;
+    }
+    let arguments = ["--json", "open", "--kind", "meeting"];
+    let local = ctx_local(&tree, &arguments)?;
+    let keys = support::fake_http::FakeHttp::start()?;
+    let server = ingress_server(&tree, &keys)?;
+    let metadata = metadata_identity("ctx-agent@example-project.iam.gserviceaccount.com")?;
+    let environment = cloud_env(&server, &metadata)?;
+    let elsewhere = support::scratch("remote-open-meeting-cwd")?;
+    let remote = support::ctx_remote(&elsewhere, &borrowed(&environment), &arguments, None);
+    drop(server);
+    support::remove_scratch(&elsewhere)?;
+    remove_fixture(&tree)?;
+    let remote = remote?;
+
+    assert_eq!(remote.exit_code, 0, "{}{}", remote.stdout, remote.stderr);
+    let envelope: Value = serde_json::from_str(remote.stdout.trim())
+        .with_context(|| format!("decoding {}", remote.stdout))?;
+    let listed: Vec<&str> = envelope
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .with_context(|| format!("no items: {}", remote.stdout))?
+        .iter()
+        .filter_map(|item| item.get("path").and_then(Value::as_str))
+        .collect();
+    assert_eq!(listed, ["meetings/scheduled.md"]);
+    assert_eq!(local.exit_code, 0, "{}", local.stderr);
+    assert_eq!(remote.stdout, local.stdout);
+    Ok(())
+}
+
 /// A tree with one source and one open question last reviewed on 2026-10-24, and `count`
 /// completed windows on its share, each flagging a reply to that question. Returns the
 /// `delta.json` of every window, oldest first.

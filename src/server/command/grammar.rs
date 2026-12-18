@@ -735,12 +735,60 @@ fn the_rendering_names_what_the_server_runs_and_refuses() {
         "pair search --json --verbatim: search --json --verbatim x -> runs",
         "pair delta --threads --write: no argv parses",
         "values search --limit: \"0\" \"1\" \"1000000\"",
+        "probe open --kind: open --kind meeting -> runs",
+        "values open --kind: \"meeting\"",
     ] {
         assert!(
             rendered.lines().any(|rendered| rendered == line),
             "the rendering has no line {line:?}:\n{rendered}"
         );
     }
+}
+
+/// A server of protocol 3 refuses `open --kind`: the grammar it speaks, which
+/// `tests/protocol/grammar-v3.txt` keeps, gives `open` no such argument, so its clap answers the
+/// argv with a usage error, exit 2, and runs nothing. A server of this protocol runs it. The v3
+/// file's own `open` lines are the control that the file was read and holds the command.
+#[test]
+fn a_protocol_3_server_refuses_open_kind_and_this_one_runs_it() -> Result<()> {
+    let path = grammar_file(3);
+    let v3 =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let open: Vec<&str> = v3
+        .lines()
+        .skip_while(|line| *line != "command open")
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .collect();
+    assert!(
+        open.contains(&"  arg --overdue: flag"),
+        "{} names no `open` argument: {open:?}",
+        path.display()
+    );
+    assert!(
+        open.iter().all(|line| !line.starts_with("  arg --kind")),
+        "{open:?}"
+    );
+    assert!(
+        v3.lines()
+            .any(|line| line == "probe open --overdue: open --overdue -> runs"),
+        "{} has no `open` probe",
+        path.display()
+    );
+    assert!(
+        v3.lines()
+            .all(|line| !line.starts_with("probe open --kind")),
+        "{v3}"
+    );
+
+    let rendered = remote_grammar();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line == "probe open --kind: open --kind meeting -> runs"),
+        "this server does not run open --kind meeting:\n{rendered}"
+    );
+    Ok(())
 }
 
 /// The snapshot holds with `CTX_MEMORY` set empty, which clap reads as a `--memory` the server

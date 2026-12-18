@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result};
-use chrono::{Days, NaiveDate};
+use chrono::{Days, NaiveDate, Utc};
 use ctx_memory::{
     config::TreeConfig,
     open::{open_items_with_filters, OpenFilter},
@@ -813,5 +813,164 @@ fn piped_open_output_carries_none_of_the_tree_s_controls() -> Result<()> {
         .filter(|character| character.is_control() && !matches!(character, '\t' | '\n'))
         .collect();
     assert_eq!(controls, Vec::<char>::new(), "{stdout:?}");
+    Ok(())
+}
+
+/// Yesterday's date in UTC, the clock `ctx open` reads.
+fn yesterday() -> Result<NaiveDate> {
+    Utc::now()
+        .date_naive()
+        .checked_sub_days(Days::new(1))
+        .context("yesterday is a date")
+}
+
+/// The calendar pointer of the meeting `meetings_tree` writes as `status`: the series
+/// `EVENT-WEEKLY` and its instance on `date`.
+fn meeting_source(date: NaiveDate) -> String {
+    format!(
+        "gcal:team@example.com/EVENT-WEEKLY_{}T170000Z",
+        date.format("%Y%m%d")
+    )
+}
+
+/// A tree holding one meeting dated `date` in each status the ingest writes, `open` among them,
+/// each at `meetings/<status>.md`, and one open question.
+fn meetings_tree(date: NaiveDate) -> Result<PathBuf> {
+    let root = test_root("meetings")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    for status in ["scheduled", "open", "held", "cancelled", "unconfirmed"] {
+        write(
+            &root,
+            &format!("meetings/{status}.md"),
+            &format!(
+                "---\ntype: meeting\nstatus: {status}\ntitle: Weekly sync\ndate: {date}\n\
+                 source: {}\ntier: 3\n---\nThe invite named Ada Lovelace.\n",
+                meeting_source(date)
+            ),
+        )?;
+    }
+    write(
+        &root,
+        "questions/venue.md",
+        "---\ntype: question\nstatus: open\nowner: Grace Hopper\n---\nWhich venue?\n",
+    )?;
+    Ok(root)
+}
+
+/// `--kind meeting` lists a meeting whose date passed while it is still `scheduled`, with what
+/// a pass that settles it reads: its path, the hash a guarded write of it names, its status,
+/// its date and the calendar pointer of its series' instance.
+#[test]
+fn kind_meeting_lists_a_passed_meeting_still_scheduled() -> Result<()> {
+    use sha2::Digest as _;
+    let date = yesterday()?;
+    let root = meetings_tree(date)?;
+    let outcome = (|| -> Result<_> {
+        let response = ctx(&root, &["--kind", "meeting"])?;
+        let bytes = std::fs::read(root.join("meetings/scheduled.md"))?;
+        Ok((response, format!("{:x}", sha2::Sha256::digest(bytes))))
+    })();
+    remove_test_root(&root)?;
+    let (response, sha256) = outcome?;
+
+    let scheduled = response
+        .pointer("/data/items")
+        .and_then(Value::as_array)
+        .context("open items are missing")?
+        .iter()
+        .find(|item| item.get("path").and_then(Value::as_str) == Some("meetings/scheduled.md"))
+        .with_context(|| format!("the scheduled meeting is not listed: {response}"))?;
+    for (field, expected) in [
+        ("kind", serde_json::json!("meeting")),
+        ("status", serde_json::json!("scheduled")),
+        ("date", serde_json::json!(date.to_string())),
+        ("source", serde_json::json!(meeting_source(date))),
+        ("sha256", serde_json::json!(sha256)),
+    ] {
+        assert_eq!(
+            scheduled.get(field),
+            Some(&expected),
+            "{field}: {scheduled}"
+        );
+    }
+    Ok(())
+}
+
+/// `--kind meeting` lists the meetings still `open` or `scheduled` and nothing else: no meeting
+/// a source showed `held` or `cancelled`, none already `unconfirmed`, and no open question.
+#[test]
+fn kind_meeting_lists_no_held_cancelled_or_unconfirmed_meeting() -> Result<()> {
+    let root = meetings_tree(yesterday()?)?;
+    let response = ctx(&root, &["--kind", "meeting"]);
+    remove_test_root(&root)?;
+
+    let mut listed = paths(&response?)?;
+    listed.sort();
+    assert_eq!(listed, ["meetings/open.md", "meetings/scheduled.md"]);
+    Ok(())
+}
+
+/// Without `--kind`, `ctx open` lists what it always listed: the open question, and no meeting,
+/// whatever its status, with no `date` or `source` field added to its items.
+#[test]
+fn open_without_a_kind_lists_no_meeting() -> Result<()> {
+    let root = meetings_tree(yesterday()?)?;
+    let response = ctx(&root, &[]);
+    remove_test_root(&root)?;
+    let response = response?;
+
+    assert_eq!(paths(&response)?, ["questions/venue.md"]);
+    let item = response
+        .pointer("/data/items/0")
+        .and_then(Value::as_object)
+        .with_context(|| format!("no item: {response}"))?;
+    assert!(!item.contains_key("date"), "{response}");
+    assert!(!item.contains_key("source"), "{response}");
+    Ok(())
+}
+
+/// `--kind` takes `meeting` alone: any other kind is a usage error that names the one it takes.
+#[test]
+fn kind_refuses_any_kind_but_meeting() -> Result<()> {
+    let root = meetings_tree(yesterday()?)?;
+    let tree = root.to_str().context("test tree path is not valid UTF-8")?;
+    let output = binary()
+        .args(["--memory", tree, "open", "--kind", "decision"])
+        .output()
+        .context("running ctx open");
+    remove_test_root(&root)?;
+    let output = output?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("[possible values: meeting]"), "{stderr}");
+    Ok(())
+}
+
+/// The text listing of a meeting names its date where an item names its deadline, and the
+/// calendar pointer it came from.
+#[test]
+fn kind_meeting_text_names_each_meeting_s_date_and_source() -> Result<()> {
+    let date = yesterday()?;
+    let root = meetings_tree(date)?;
+    let tree = root.to_str().context("test tree path is not valid UTF-8")?;
+    let output = binary()
+        .args(["--memory", tree, "open", "--kind", "meeting"])
+        .output()
+        .context("running ctx open");
+    remove_test_root(&root)?;
+    let output = output?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let when = format!("[meeting] {}", date.format("%a %Y-%m-%d"));
+    assert_eq!(stdout.matches(&when).count(), 2, "{stdout}");
+    let source = format!("     source {}", meeting_source(date));
+    assert_eq!(stdout.matches(&source).count(), 2, "{stdout}");
+    assert!(!stdout.contains("no date"), "{stdout}");
     Ok(())
 }

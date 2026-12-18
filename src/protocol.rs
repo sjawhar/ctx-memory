@@ -32,7 +32,9 @@ use crate::marker;
 /// - 3: [`CHANGE_ROUTE`] deletes records and puts records in one commit ([`ChangeRequest`]), so
 ///   a record a page links goes together with the page's put that takes the link out.
 /// - 4: `ctx dossier --named` lists only the records whose `name` or one of whose `aliases` is
-///   the entity, through [`COMMAND_ROUTE`]; a client sends it only from [`NAMED_SINCE`].
+///   the entity, and `ctx open --kind meeting` lists the meetings still `open` or `scheduled`,
+///   both through [`COMMAND_ROUTE`]; a client sends them only from [`NAMED_SINCE`] and
+///   [`OPEN_KIND_SINCE`].
 pub const VERSION: u32 = 4;
 
 /// The header in which a request names its deadline: the milliseconds its client will still

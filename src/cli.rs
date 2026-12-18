@@ -28,7 +28,7 @@ use crate::lease::{self, Lease};
 use crate::marker::{self, Marker};
 use crate::open::{
     self, apply_staleness, open_items_with_filters, parse_linked, LinkedFilter, OpenFilter,
-    OpenItemView,
+    OpenItemView, OpenKind,
 };
 use crate::output::{self, Outcome, Sink};
 use crate::plugin::{run_external, PluginEnv};
@@ -114,8 +114,14 @@ pub enum Command {
         #[arg(long)]
         named: bool,
     },
-    /// List open decisions, commitments, and questions.
+    /// List open decisions, commitments, and questions, or with --kind meeting the meetings
+    /// still open or scheduled.
     Open {
+        /// List this kind of record in place of the open items: `meeting` lists the meetings
+        /// whose status is `open` or `scheduled`, whatever their date, each with its `date` and
+        /// its `source`. The other filters apply to them as to any item.
+        #[arg(long, value_enum)]
+        kind: Option<OpenKind>,
         #[arg(
             long,
             value_name = "FIELD=VALUE[,VALUE…]",
@@ -987,6 +993,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         }
         Command::Dossier { entity, named } => run_dossier(run, entity, *named),
         Command::Open {
+            kind,
             linked,
             owner,
             waiting_on,
@@ -995,6 +1002,7 @@ fn dispatch(command: &Command, run: &mut Run<'_, '_>) -> Result<Outcome> {
         } => run_open(
             run,
             &OpenFilter {
+                kind: *kind,
                 linked,
                 owners: owner,
                 waiting_on,

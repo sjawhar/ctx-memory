@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::delta::Staleness;
 use crate::output::printable;
-use crate::schema::{today_utc, OPEN_KINDS, OPEN_STATES};
+use crate::schema::{today_utc, OPEN_KINDS, OPEN_MEETING_STATES, OPEN_STATES};
 use crate::tree::{same_name, same_word, wikilinks, Doc, Resolution, Tree};
 
 #[derive(Debug, Clone)]
@@ -47,9 +47,18 @@ pub fn parse_linked(input: &str) -> std::result::Result<LinkedFilter, String> {
     })
 }
 
+/// The kind of record `ctx open --kind` lists in place of the open items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OpenKind {
+    /// The meetings whose status is `open` or `scheduled`, whatever their date.
+    Meeting,
+}
+
 /// What `ctx open` narrows its list to. The default keeps every open item.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OpenFilter<'a> {
+    /// The kind of record listed in place of the open items; none lists the open items.
+    pub kind: Option<OpenKind>,
     /// Each filter must match a record the item links to.
     pub linked: &'a [LinkedFilter],
     /// The item's owner must be one of these people, or name one of them among the people it
@@ -79,6 +88,19 @@ pub struct OpenItemView {
     pub unreviewed: Option<Vec<Staleness>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<Vec<String>>,
+    /// A meeting's own fields, in a listing of meetings alone.
+    #[serde(flatten)]
+    pub meeting: Option<MeetingView>,
+}
+
+/// What `ctx open --kind meeting` names of each meeting beside what every item carries, for a
+/// pass that marks a meeting whose date passed: its `date`, and the `source` it came from, such
+/// as a calendar event's pointer, which for an instance of a series names the series and the
+/// instance. Each is `null` in JSON when the record has none.
+#[derive(Debug, Serialize)]
+pub struct MeetingView {
+    pub date: Option<NaiveDate>,
+    pub source: Option<String>,
 }
 
 /// Returns the currently open items using today's UTC date.
@@ -93,8 +115,8 @@ pub fn open_items_at(tree: &Tree, today: NaiveDate) -> Vec<OpenItemView> {
     let mut items: Vec<OpenItemView> = tree
         .docs
         .iter()
-        .filter(|document| is_open(document))
-        .map(|document| open_item(document, today))
+        .filter(|document| is_listed(document, None))
+        .map(|document| open_item(document, None, today))
         .collect();
     sort_items(&mut items);
     items
@@ -122,7 +144,11 @@ pub fn open_items_with_filters(
 
     let mut frontmatter = HashMap::new();
     let mut items = Vec::new();
-    for document in tree.docs.iter().filter(|document| is_open(document)) {
+    for document in tree
+        .docs
+        .iter()
+        .filter(|document| is_listed(document, filter.kind))
+    {
         if filter.overdue && days_overdue(document, today).is_none() {
             continue;
         }
@@ -169,7 +195,7 @@ pub fn open_items_with_filters(
         {
             continue;
         }
-        items.push(open_item(document, today));
+        items.push(open_item(document, filter.kind, today));
     }
     sort_items(&mut items);
     Ok(items)
@@ -182,20 +208,26 @@ pub fn apply_staleness(items: &mut [OpenItemView], stale: &BTreeMap<String, Vec<
     }
 }
 
-fn is_open(document: &Doc) -> bool {
+/// Whether `kind` lists `document`: with no kind, an open decision, commitment or question; with
+/// [`OpenKind::Meeting`], a meeting whose status is `open` or `scheduled`.
+fn is_listed(document: &Doc, kind: Option<OpenKind>) -> bool {
+    let (kinds, states): (&[&str], &[&str]) = match kind {
+        None => (&OPEN_KINDS, &OPEN_STATES),
+        Some(OpenKind::Meeting) => (&["meeting"], &OPEN_MEETING_STATES),
+    };
     document
         .front
         .kind
         .as_deref()
-        .is_some_and(|kind| OPEN_KINDS.contains(&kind))
+        .is_some_and(|declared| kinds.contains(&declared))
         && document
             .front
             .status
             .as_deref()
-            .is_some_and(|status| OPEN_STATES.contains(&status))
+            .is_some_and(|status| states.contains(&status))
 }
 
-fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {
+fn open_item(document: &Doc, kind: Option<OpenKind>, today: NaiveDate) -> OpenItemView {
     OpenItemView {
         path: document.rel.to_string_lossy().into_owned(),
         sha256: crate::protocol::sha256_hex(document.raw.as_bytes()),
@@ -210,6 +242,10 @@ fn open_item(document: &Doc, today: NaiveDate) -> OpenItemView {
         title: document.label(),
         unreviewed: None,
         threads: None,
+        meeting: kind.map(|OpenKind::Meeting| MeetingView {
+            date: document.front.date,
+            source: document.front.extra_str("source").map(str::to_owned),
+        }),
     }
 }
 
@@ -383,7 +419,7 @@ fn person_name_matches(
 }
 
 /// Prints open items the way a person reads them: kind, when, owner, title, path, who the item
-/// waits on and what tracks it.
+/// waits on and what tracks it. A meeting's when is its date, and its source follows its path.
 ///
 /// # Errors
 ///
@@ -394,18 +430,24 @@ pub fn print(items: &[OpenItemView], out: &mut dyn Write) -> std::io::Result<()>
     }
     let today = today_utc();
     for item in items {
-        let when = item.days_overdue.map_or_else(
-            || {
-                item.deadline.map_or_else(
-                    || match item.opened.map(|opened| (today - opened).num_days()) {
-                        Some(age) => format!("no date (opened {age}d ago)"),
-                        None => "no date".to_owned(),
-                    },
-                    |deadline| deadline.format("%a %Y-%m-%d").to_string(),
-                )
-            },
-            |days| format!("overdue {days}d"),
-        );
+        let when = match &item.meeting {
+            Some(meeting) => meeting.date.map_or_else(
+                || "no date".to_owned(),
+                |date| date.format("%a %Y-%m-%d").to_string(),
+            ),
+            None => item.days_overdue.map_or_else(
+                || {
+                    item.deadline.map_or_else(
+                        || match item.opened.map(|opened| (today - opened).num_days()) {
+                            Some(age) => format!("no date (opened {age}d ago)"),
+                            None => "no date".to_owned(),
+                        },
+                        |deadline| deadline.format("%a %Y-%m-%d").to_string(),
+                    )
+                },
+                |days| format!("overdue {days}d"),
+            ),
+        };
         // Titles, owners, paths and pointers are the tree's text, and so the sources' text:
         // each is printed without its control characters.
         writeln!(
@@ -417,6 +459,13 @@ pub fn print(items: &[OpenItemView], out: &mut dyn Write) -> std::io::Result<()>
         )?;
         writeln!(out, "     {}", printable(&item.title))?;
         writeln!(out, "     {}", printable(&item.path).dimmed())?;
+        if let Some(source) = item
+            .meeting
+            .as_ref()
+            .and_then(|meeting| meeting.source.as_deref())
+        {
+            writeln!(out, "     source {}", printable(source))?;
+        }
         for (label, values) in [
             ("waiting on", &item.waiting_on),
             ("tracked by", &item.tracked_by),
