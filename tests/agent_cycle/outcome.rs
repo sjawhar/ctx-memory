@@ -126,6 +126,9 @@ pub(crate) struct Around<'a> {
     /// What the context reads before the first session left of the cycle's 520 seconds for
     /// context (`context_seconds_left`). None: all of it, as reads that took no time leave.
     pub(crate) context_left: Option<i64>,
+    /// Each `ctx context` read the runner runs takes this many seconds of a clock that starts at
+    /// second 1000, the job's start, when no job timeout is set. None: reads take no time.
+    pub(crate) read_seconds: Option<u64>,
 }
 
 /// The line of `run-cycle.sh` its mode selection starts with: what the script runs once its checks
@@ -259,6 +262,9 @@ fn stage(dir: &Path, attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<()
     if around.terminated {
         std::fs::write(dir.join("terminated-1"), "")?;
     }
+    if let Some(seconds) = around.read_seconds {
+        std::fs::write(dir.join("read-seconds"), seconds.to_string())?;
+    }
     std::fs::write(dir.join("records"), around.records.join("\n") + "\n")?;
     let ledger = dir.join("data/dispositions");
     std::fs::create_dir_all(&ledger)?;
@@ -386,12 +392,7 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         refuse_unreadable_windows = script_function("refuse_unreadable_windows")?,
         check_passed_windows = script_function("check_passed_windows")?,
         ctx = ctx_stand_in(),
-        job = match around.job_clock {
-            Some((started, timeout, now, later)) => format!(
-                "job_started_at={started}\nCTX_JOB_TIMEOUT_SECONDS={timeout}\ndate() {{ if [ \"$*\" = +%s ]; then if [ -s \"$VERDICT_DIR/sessions\" ]; then echo {later}; else echo {now}; fi; else command date \"$@\"; fi; }}"
-            ),
-            None => "job_started_at=$(date +%s)".to_owned(),
-        },
+        job = job_clock(around),
         session_stand_in = SESSION_STAND_IN,
         left = around.context_left.unwrap_or(520),
         runner_lib = runner_lib().display(),
@@ -424,6 +425,19 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         stops: lines_in(&dir.join("stops")),
         context_reads: lines_in(&dir.join("context-reads")),
     })
+}
+
+/// The lines that set the job's start and, where `around` sets one, the clock `date +%s` reads:
+/// `job_clock`'s, or one that starts at second 1000 and moves on as each context read takes its
+/// `read_seconds` (kept in `waited`).
+fn job_clock(around: &Around<'_>) -> String {
+    match (around.job_clock, around.read_seconds) {
+        (Some((started, timeout, now, later)), _) => format!(
+            "job_started_at={started}\nCTX_JOB_TIMEOUT_SECONDS={timeout}\ndate() {{ if [ \"$*\" = +%s ]; then if [ -s \"$VERDICT_DIR/sessions\" ]; then echo {later}; else echo {now}; fi; else command date \"$@\"; fi; }}"
+        ),
+        (None, Some(_)) => "job_started_at=1000\ndate() { if [ \"$*\" = +%s ]; then echo $((1000 + $(cat \"$VERDICT_DIR/waited\" 2>/dev/null || echo 0))); else command date \"$@\"; fi; }".to_owned(),
+        (None, None) => "job_started_at=$(date +%s)".to_owned(),
+    }
 }
 
 /// The lines of the file at `path`, none when there is no file.
@@ -474,6 +488,8 @@ fn ctx_stand_in() -> String {
 	case "$1 $2" in
 	"context "*)
 		printf '%s %s\n' "$2" "$6" >>"$VERDICT_DIR/context-reads"
+		[ ! -f "$VERDICT_DIR/read-seconds" ] ||
+			echo $(($(cat "$VERDICT_DIR/waited" 2>/dev/null || echo 0) + $(cat "$VERDICT_DIR/read-seconds"))) >"$VERDICT_DIR/waited"
 		printf '{{"version":1,"command":"context","data":{{"window":"%s","subjects":[],"items":[]}}}}\n' "$2"
 		return 0
 		;;
@@ -1172,6 +1188,50 @@ fn the_first_session_without_a_job_timeout_gives_up_the_context_reads_time() -> 
             outcome.stderr
         );
     }
+    Ok(())
+}
+
+/// The fresh session gives up the context reads' time past 65 seconds too, both sessions' reads
+/// together, when no job timeout is set. The first session's reads took 8 of the cycle's 520
+/// seconds, so it gets its 50 minutes; it is refused, and the fresh session's eight reads take 64
+/// seconds each, the other 512, so the fresh session gets 50 minutes less 455 seconds: 42.
+#[test]
+fn a_fresh_session_without_a_job_timeout_gives_up_both_sessions_reads_time() -> Result<()> {
+    let refused = refused();
+    let finished = finished_cycle("Handled 8 windows.");
+    let attempts = [
+        Attempt {
+            status: 1,
+            events: &refused,
+        },
+        Attempt {
+            status: 0,
+            events: &finished,
+        },
+    ];
+    let windows: Vec<String> = (2..10)
+        .map(|h| format!("20261101T0{h}0000Z-0001"))
+        .collect();
+    let listed: Vec<(&str, usize)> = windows.iter().map(|w| (w.as_str(), 1)).collect();
+    let first = pending_answer(&[(FIRST_PENDING, 1)]);
+    let retry = pending_answer(&listed);
+    let outcome = verdict(
+        &attempts,
+        &Around {
+            pending: &[&first, &retry],
+            context_left: Some(512),
+            read_seconds: Some(64),
+            ..Around::default()
+        },
+    )?;
+    ensure!(
+        outcome.limits == ["50", "42"] && outcome.context_reads.len() == 8,
+        "with no job timeout, a fresh session after 512 seconds of reads was not given 42 \
+         minutes: {:?} {:?} {}",
+        outcome.limits,
+        outcome.context_reads,
+        outcome.stderr
+    );
     Ok(())
 }
 

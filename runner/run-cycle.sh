@@ -100,8 +100,8 @@
 #                        timeout when they are fewer than a session's limit. The first starts
 #                        with at least MIN_SESSION_MINUTES or not at all, a fresh one with at
 #                        least a whole minute, and its context reads end a minute before the
-#                        reserve. Unset, each gets a session's limit, the first less the time
-#                        the context reads took past one read's CONTEXT_SECONDS + 5
+#                        reserve. Unset, each gets a session's limit less the time the cycle's
+#                        context reads took past one read's CONTEXT_SECONDS + 5
 #   ANTHROPIC_API_KEY    the key the session's model calls carry, as a secret environment
 #                        variable of the job; this script moves it to a file and unsets it
 #   CTX_EXECUTION        a name unique to this execution, which names the session directory and,
@@ -1175,12 +1175,18 @@ fi
 # the session is told of its time is true and the job is not stopped after the session's writes and
 # before the runner moves the marker. The first session gets fewer when the runner's work before
 # it, its context reads among it, took long, and a fresh session after a refusal or a model error
-# gets what the first left.
+# gets what the first left. With no timeout to read, a session gives up the time the cycle's
+# context reads, both sessions' together, took past one read's CONTEXT_SECONDS + 5, all a cycle's
+# reads could take before each window had a budget of its own, so a source that hangs ends the job
+# no later than it could then.
 session_minutes() {
 	minutes="$SESSION_MINUTES"
 	if [ -n "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
 		job_minutes_left=$(((job_started_at + CTX_JOB_TIMEOUT_SECONDS - JOB_RESERVE_SECONDS - $(date +%s)) / 60))
 		[ "$job_minutes_left" -ge "$minutes" ] || minutes="$job_minutes_left"
+	else
+		context_over=$((CONTEXT_CYCLE_SECONDS - context_seconds_left - CONTEXT_SECONDS - 5))
+		[ "$context_over" -le 0 ] || minutes=$(((minutes * 60 - context_over) / 60))
 	fi
 	echo "$minutes"
 }
@@ -1201,13 +1207,6 @@ fresh_session_refused() {
 }
 read_marker_before
 first_minutes="$(session_minutes)"
-# With no job timeout to read, the first session gives up the time the context reads took past
-# one read's CONTEXT_SECONDS + 5, all a cycle's reads could take before each window had a budget of
-# its own, so a source that hangs ends the job no later than it could then.
-if [ -z "${CTX_JOB_TIMEOUT_SECONDS-}" ]; then
-	context_over=$((CONTEXT_CYCLE_SECONDS - context_seconds_left - CONTEXT_SECONDS - 5))
-	[ "$context_over" -le 0 ] || first_minutes=$(((first_minutes * 60 - context_over) / 60))
-fi
 if [ "$first_minutes" -lt "$MIN_SESSION_MINUTES" ]; then
 	echo "run-cycle: fewer than $MIN_SESSION_MINUTES minutes are left in the job's timeout; starting no session" >&2
 	exit 1
