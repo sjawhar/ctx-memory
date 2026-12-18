@@ -40,11 +40,10 @@
 #                message_end line, carrying the turn's cost, for each model turn
 #   server.log   the ctx server's output
 #   results.jsonl the session results of this run (CTX_EXECUTION's): kind, threads, done, status, cost, turns
-#   runner.json  {exit, cycles, started, ended, left, threads, thread_keys, requested, assigned,
-#                undone}: the runner half's facts, of which run.json carries on exit, cycles,
-#                started, ended and left
-#   threads.json {threads, thread_keys, requested}: the server half's names of the case's threads,
-#                read by its own ctx before the runner starts, which run.json carries on
+#   runner.json  {exit, cycles, started, ended, left}: the runner half's own account of its work,
+#                which run.json carries on
+#   threads.json the server half's `ctx thread --json` answer for the case's pointers, from its own
+#                ctx before the runner starts: run.json's thread_keys and requested come from it
 #   end/         the server half's reads of the end state: base and head, diff.z (`git diff
 #                --name-status -z` from the case tree's commit to the end state), paths.tsv (each
 #                path read, `<n>\t<exists>\t<path>`) and show-<n>.json (`ctx record show --json`
@@ -333,16 +332,12 @@ runner_half() {
     threads="$scratch/threads.txt"
     grep -v '^[[:space:]]*$' "$case_dir/threads.txt" | grep -v '^#' >"$threads" || :
     chmod 0644 "$threads"
-    # The thread keys the server names for the case's pointers, as run-cycle.sh's replay reads
-    # them (runner/lib/threads.sh, read_replay_threads), whatever the engine: the summary joins by
-    # them the cases that read one thread, though they list different messages of it
-    # (evals/units.jq). ctx names a key for every pointer it answers for, so a `ctx thread` that
-    # fails or names none, under either engine, is no verdict: the case's units could not be known.
-    # A pointer whose thread the case's windows do not hold is keyed as itself, with no stored
-    # message, which is a case built wrong: it would be joined by that pointer alone, and its end
-    # state scored though the engine saw nothing, so it is no verdict either. The keys are the
-    # threads a replay must finish; the windows engine finishes no thread of its own, so it only
-    # records them.
+    # The thread keys the runner's ctx names for the case's pointers, checked before any cycle: a
+    # `ctx thread` that fails or names none, or a pointer whose thread the case's windows do not
+    # hold (keyed as itself, with no stored message, which is a case built wrong), is no verdict, so
+    # the engine spends nothing on a run that could not be scored. The windows engine's first
+    # `ctx pending` must list each of these keys. The keys run.json carries, and the threads a
+    # replay must finish, are the server half's, read in the assembly.
     set -- thread --json
     while IFS= read -r pointer; do set -- "$@" "$pointer"; done <"$threads"
     thread_answer="$(ctx "$@" 2>/dev/null)" ||
@@ -355,8 +350,6 @@ runner_half() {
     thread_keys="$(printf '%s' "$thread_answer" |
         jq -ce '[.data.threads[]?.thread_key | strings] | unique | select(length > 0)' 2>/dev/null)" ||
         fail_setup 'ctx thread names no thread for the case'"'"'s pointers'
-    requested='[]'
-    [ "$engine" != replay ] || requested="$thread_keys"
     left=''
     case "$engine" in
     replay)
@@ -425,25 +418,10 @@ runner_half() {
     else
         : >"$out/results.jsonl"
     fi
-    # The threads the replay's worker sessions finished, as the thread trial counted them (a
-    # cross-thread or review session is no thread's), against the threads the case requested: a
-    # replay that took none of them, or left one undone, assigned or not, did not do the work its
-    # end state is scored for. A worker result without its threads and done lists, which every
-    # session result holds (runner/lib/sessions.sh, write_session_result), cannot be read, rather
-    # than count as no threads.
-    threads_given="$(grep -cv '^[[:space:]]*$' "$threads" || :)"
-    work="$(jq -sc --argjson requested "$requested" '
-        map(select(.kind != "cross" and .kind != "review")) as $workers
-        | ([$workers[].threads[]] | unique) as $assigned
-        | ([$workers[].done[].thread] | unique) as $done
-        | {assigned: ($assigned | length), undone: ($requested - $done)}' "$out/results.jsonl")" ||
-        fail_setup 'cannot read the sessions'"'"' results'
     jq -nc --argjson exit "$status" --argjson cycles "$cycles" --argjson started "$started" \
-        --argjson ended "$ended" --arg left "$left" --argjson work "$work" --argjson given "$threads_given" \
-        --argjson requested "$requested" --argjson thread_keys "$thread_keys" \
+        --argjson ended "$ended" --arg left "$left" \
         '{exit: $exit, cycles: $cycles, started: $started, ended: $ended,
-          left: (if $left == "" then null else $left end), threads: $given, thread_keys: $thread_keys,
-          requested: $requested, assigned: $work.assigned, undone: $work.undone}' \
+          left: (if $left == "" then null else $left end)}' \
         >"$out/runner.json"
 }
 # Each runner call gets a task attempt of its own (CLOUD_RUN_TASK_ATTEMPT), so its sessions are
@@ -564,9 +542,12 @@ assemble() {
     requested='[]'
     [ "$engine" != replay ] || requested="$thread_keys"
     threads_given="$(grep -v '^#' "$case_dir/threads.txt" | grep -cv '^[[:space:]]*$' || :)"
-    # The threads the replay's workers were given and those requested that none finished, from the
-    # session results (a cross-thread or review session is no thread's), against the server's
-    # requested threads: a worker result without its threads and done lists cannot be read.
+    # The threads the replay's workers were given and those requested that none finished, as the
+    # thread trial counted them, from the session results (a cross-thread or review session is no
+    # thread's), against the server's requested threads: a replay that took none of them, or left
+    # one undone, did not do the work its end state is scored for. A worker result without its
+    # threads and done lists, which every session result holds (runner/lib/sessions.sh,
+    # write_session_result), cannot be read, rather than count as no threads.
     work="$(jq -sc --argjson requested "$requested" '
         map(select(.kind != "cross" and .kind != "review")) as $workers
         | ([$workers[].threads[]] | unique) as $assigned

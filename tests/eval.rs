@@ -9,6 +9,8 @@ mod support;
 mod calibration;
 #[path = "eval/cases.rs"]
 mod cases;
+#[path = "eval/container_isolation.rs"]
+mod container_isolation;
 #[path = "eval/container_stops.rs"]
 mod container_stops;
 #[path = "eval/containers.rs"]
