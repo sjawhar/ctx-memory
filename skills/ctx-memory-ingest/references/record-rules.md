@@ -38,7 +38,9 @@ Before writing or judging a metric, follow
   `skill://ctx-memory-ingest/references/meetings.md`.
 - Every open record names `owner`, or `owner: unassigned` with a non-empty `owner_note`
   explaining why no one owns it: nobody is named, or nobody undertook it. A question's owner answers;
-  a commitment's is the person who does it; a decision's is the person who decides.
+  a commitment's is the person who does it; a decision's is the person who decides. An item
+  two or more people own names each of them, joined by `and` or commas
+  (`Ada Lovelace and Alan Turing`), so that `ctx_open` finds it under each name.
 - Text written by an agent or bot is tier 3, even verbatim: a `[bot]` login, an agent
   account or a message that says an agent wrote it identifies such text. It names a person
   as owner only when that person's own message undertakes or decides, with two exceptions:

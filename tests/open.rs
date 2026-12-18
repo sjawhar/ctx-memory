@@ -134,8 +134,9 @@ fn waiting_tree() -> Result<PathBuf> {
 }
 
 /// `--waiting-on` keeps the open items that list one of the names, compared as `--owner`
-/// compares an owner: the whole name, in any case. A record that waits on nobody, a closed
-/// one, a part of a name and a person no record lists match nothing.
+/// compares an owner: the whole name, in any case, also as the `name` of a person record an
+/// entry links. A record that waits on nobody, a closed one, a part of a name and a person no
+/// record lists match nothing.
 #[test]
 fn waiting_on_filter_matches_a_listed_person_by_whole_name() -> Result<()> {
     let root = waiting_tree()?;
@@ -146,14 +147,21 @@ fn waiting_on_filter_matches_a_listed_person_by_whole_name() -> Result<()> {
     let unknown = ctx(&root, &["--waiting-on", "Alan Turing"]);
     remove_test_root(&root)?;
 
-    assert_eq!(paths(&ada?)?, ["questions/budget.md"]);
+    assert_eq!(
+        paths(&ada?)?,
+        ["questions/budget.md", "questions/linked.md"]
+    );
     assert_eq!(
         paths(&grace?)?,
         ["questions/budget.md", "questions/venue.md"]
     );
     assert_eq!(
         paths(&either?)?,
-        ["questions/budget.md", "questions/venue.md"]
+        [
+            "questions/budget.md",
+            "questions/venue.md",
+            "questions/linked.md"
+        ]
     );
     assert_eq!(paths(&part?)?, Vec::<String>::new());
     assert_eq!(paths(&unknown?)?, Vec::<String>::new());
@@ -161,7 +169,7 @@ fn waiting_on_filter_matches_a_listed_person_by_whole_name() -> Result<()> {
 }
 
 /// A `waiting_on` entry that links a person record matches that record's stem or link target,
-/// as an owner link does.
+/// as an owner link does, as well as its `name`.
 #[test]
 fn waiting_on_filter_follows_person_links() -> Result<()> {
     let root = waiting_tree()?;
@@ -528,6 +536,198 @@ fn owner_linked_matches_the_filtered_target() -> Result<()> {
             .and_then(|items| items.first())
             .and_then(|item| item.get("unreviewed")),
         Some(&Value::Null)
+    );
+    Ok(())
+}
+
+/// A tree of open questions whose owners are one person, several people joined by `and` or
+/// commas, a near-name of a listed person, or one name that holds the word `and`.
+fn shared_owner_tree() -> Result<PathBuf> {
+    let root = test_root("shared-owner")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    for (path, revisit_by, owner, waiting_on) in [
+        (
+            "questions/shared.md",
+            "2999-01-01",
+            "Ada Lovelace and Alan Turing",
+            "[]",
+        ),
+        (
+            "questions/near.md",
+            "2999-01-02",
+            "Adaline Lovelace and Grace Hopper",
+            "[]",
+        ),
+        ("questions/solo.md", "2999-01-03", "Grace Hopper", "[]"),
+        (
+            "questions/listed.md",
+            "2999-01-04",
+            "Katherine Johnson, Grace Hopper, and Alan Turing",
+            "[]",
+        ),
+        (
+            "questions/team.md",
+            "2999-01-05",
+            "Research and Development",
+            "[]",
+        ),
+        (
+            "questions/waiting.md",
+            "2999-01-06",
+            "unassigned",
+            "[Dorothy Vaughan AND Mary Jackson]",
+        ),
+        (
+            "questions/andrew.md",
+            "2999-01-07",
+            "Andrew Wiles and Dorothy Vaughan",
+            "[]",
+        ),
+    ] {
+        write(
+            &root,
+            path,
+            &format!(
+                "---\ntype: question\nstatus: open\nrevisit_by: {revisit_by}\nowner: {owner}\n\
+                 waiting_on: {waiting_on}\n---\nWho answers?\n"
+            ),
+        )?;
+    }
+    Ok(root)
+}
+
+/// An owner field that joins several people with `and` or commas lists its record for each of
+/// them, by whole name in any case, and a one-person owner is matched as before.
+#[test]
+fn owner_filter_lists_a_shared_record_for_each_owner() -> Result<()> {
+    let root = shared_owner_tree()?;
+    let ada = ctx(&root, &["--owner", "ada lovelace"]);
+    let alan = ctx(&root, &["--owner", "Alan Turing"]);
+    let katherine = ctx(&root, &["--owner", "KATHERINE JOHNSON"]);
+    let andrew = ctx(&root, &["--owner", "Andrew Wiles"]);
+    let grace = ctx(&root, &["--owner", "Grace Hopper"]);
+    let mary = ctx(&root, &["--waiting-on", "mary jackson"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(paths(&ada?)?, ["questions/shared.md"]);
+    assert_eq!(
+        paths(&alan?)?,
+        ["questions/shared.md", "questions/listed.md"]
+    );
+    assert_eq!(paths(&katherine?)?, ["questions/listed.md"]);
+    assert_eq!(paths(&andrew?)?, ["questions/andrew.md"]);
+    assert_eq!(
+        paths(&grace?)?,
+        [
+            "questions/near.md",
+            "questions/solo.md",
+            "questions/listed.md"
+        ]
+    );
+    assert_eq!(paths(&mary?)?, ["questions/waiting.md"]);
+    Ok(())
+}
+
+/// A shared owner is split into whole names only: a near-name, a part of a name, words that
+/// span a join, or the joining word itself matches no record.
+#[test]
+fn owner_filter_matches_no_near_name_or_part_of_a_shared_owner() -> Result<()> {
+    let root = shared_owner_tree()?;
+    let mut responses = Vec::new();
+    for name in [
+        "Ada",
+        "Adaline",
+        "Lovelace",
+        "Ada Love",
+        "Alan",
+        "Katherine",
+        "Hopper and Alan",
+        "rew Wiles",
+        "and",
+    ] {
+        responses.push((name, ctx(&root, &["--owner", name])));
+    }
+    remove_test_root(&root)?;
+
+    for (name, response) in responses {
+        assert_eq!(paths(&response?)?, Vec::<String>::new(), "--owner {name}");
+    }
+    Ok(())
+}
+
+/// The whole owner field still matches, also when the one name it holds has `and` in it.
+/// Such a name also reads as the names `and` joins, so `Research` finds it too.
+#[test]
+fn owner_filter_matches_the_whole_owner_field() -> Result<()> {
+    let root = shared_owner_tree()?;
+    let team = ctx(&root, &["--owner", "research and development"]);
+    let pair = ctx(&root, &["--owner", "Ada Lovelace and Alan Turing"]);
+    let part = ctx(&root, &["--owner", "Research"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(paths(&team?)?, ["questions/team.md"]);
+    assert_eq!(paths(&pair?)?, ["questions/shared.md"]);
+    assert_eq!(paths(&part?)?, ["questions/team.md"]);
+    Ok(())
+}
+
+/// An owner that links a person record, alone or beside other names, matches that person's
+/// `name` and each of their `aliases`, compared whole and word for word, however the words are
+/// spaced; a part of either matches nothing.
+#[test]
+fn owner_filter_matches_a_linked_persons_name_or_alias() -> Result<()> {
+    let root = test_root("linked-name")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "people/ada.md",
+        "---\nname: Ada Lovelace\naliases: [Augusta Ada King]\n---\n# Profile\n",
+    )?;
+    write(
+        &root,
+        "questions/engine.md",
+        "---\ntype: question\nstatus: open\nowner: \"[[people/ada]] and Alan Turing\"\n---\n\
+         Which engine?\n",
+    )?;
+    let name = ctx(&root, &["--owner", "ada lovelace"]);
+    let alias = ctx(&root, &["--owner", "Augusta Ada King"]);
+    let spaced = ctx(&root, &["--owner", "Ada  Lovelace"]);
+    let other = ctx(&root, &["--owner", "Alan Turing"]);
+    let part = ctx(&root, &["--owner", "Augusta"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(paths(&name?)?, ["questions/engine.md"]);
+    assert_eq!(paths(&alias?)?, ["questions/engine.md"]);
+    assert_eq!(paths(&spaced?)?, ["questions/engine.md"]);
+    assert_eq!(paths(&other?)?, ["questions/engine.md"]);
+    assert_eq!(paths(&part?)?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A name matches in any case, letters outside ASCII included, in the whole owner field and
+/// in each name it joins.
+#[test]
+fn owner_filter_matches_a_name_in_any_case_beyond_ascii() -> Result<()> {
+    let root = test_root("unicode-case")?;
+    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "questions/solo.md",
+        "---\ntype: question\nstatus: open\nrevisit_by: 2999-01-01\nowner: Émilie du Châtelet\n\
+         ---\nWhich lens?\n",
+    )?;
+    write(
+        &root,
+        "questions/shared.md",
+        "---\ntype: question\nstatus: open\nrevisit_by: 2999-01-02\n\
+         owner: Alan Turing and Émilie du Châtelet\n---\nWhich mirror?\n",
+    )?;
+    let upper = ctx(&root, &["--owner", "ÉMILIE DU CHÂTELET"]);
+    remove_test_root(&root)?;
+
+    assert_eq!(
+        paths(&upper?)?,
+        ["questions/solo.md", "questions/shared.md"]
     );
     Ok(())
 }

@@ -116,6 +116,9 @@ pub enum Command {
             value_parser = parse_linked
         )]
         linked: Vec<LinkedFilter>,
+        /// Keep the items one of these people owns: each is a whole name, in any case, that is
+        /// the owner, one of the people the owner joins with `and` or commas, or the name or an
+        /// alias of a person record the owner links.
         #[arg(long, value_name = "NAME", value_delimiter = ',')]
         owner: Vec<String>,
         /// Keep the items that wait on one of these people, matched as `--owner` matches.
