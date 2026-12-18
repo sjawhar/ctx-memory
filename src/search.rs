@@ -200,27 +200,28 @@ fn matching_entities(tree: &Tree, entity: &str, entity_lower: &str, exact: bool)
         .collect()
 }
 
+/// Whether `document` is the entity: exactly, its path, file name, title, `name` or an alias
+/// by [`same_name`]; or else its path, file name, title or `name` holds the entity lowercased.
 fn entity_matches(document: &Doc, entity: &str, entity_lower: &str, exact: bool) -> bool {
-    let matches = |value: &str| {
-        if exact {
-            same_name(value, entity)
-        } else {
-            value.to_lowercase().contains(entity_lower)
-        }
-    };
-
-    matches(&document.stem())
-        || document
-            .rel
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(matches)
-        || document.front.title.as_deref().is_some_and(matches)
-        || if exact {
-            document.is_named(entity)
-        } else {
-            document.front.name.as_deref().is_some_and(matches)
-        }
+    if exact {
+        document.is_path_named(entity)
+            || document
+                .front
+                .title
+                .as_deref()
+                .is_some_and(|title| same_name(title, entity))
+            || document.is_named(entity)
+    } else {
+        let holds = |value: &str| value.to_lowercase().contains(entity_lower);
+        holds(&document.stem())
+            || document
+                .rel
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(holds)
+            || document.front.title.as_deref().is_some_and(holds)
+            || document.front.name.as_deref().is_some_and(holds)
+    }
 }
 
 /// Returns each record whose `name` or one of whose `aliases` is `entity`, by

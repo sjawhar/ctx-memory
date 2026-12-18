@@ -376,7 +376,7 @@ fn person_name_matches(
         .docs
         .get(person_position)
         .ok_or_else(|| anyhow!("person link points outside the tree"))?;
-    Ok(same_name(&person.stem(), name)
+    Ok(person.is_path_named(name)
         || same_name(target, name)
         || person.is_named(name)
         || matches!(tree.resolve(document, name), Resolution::Found(position) if position == person_position))

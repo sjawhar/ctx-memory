@@ -704,12 +704,19 @@ fn owner_filter_matches_a_linked_persons_name_or_alias() -> Result<()> {
     Ok(())
 }
 
-/// A linked owner's stem and link target compare as a name does: in any case by lowercase,
-/// letters outside ASCII included.
+/// A linked owner's path, file name and link target each compare as a name does: in any case by
+/// lowercase, letters outside ASCII included. Each query below matches one record through one
+/// of the three alone: `PEOPLE/ÉMILIE` reaches `[[émilie]]` by its path, `ÉMILIE` reaches
+/// `[[people/émilie]]` by its file name, and `TEAMS/ZOË` reaches a folder note's link by its
+/// target, which is neither its path nor its file name.
 #[test]
-fn owner_filter_matches_a_linked_target_in_any_case_beyond_ascii() -> Result<()> {
+fn owner_filter_matches_a_linked_path_file_name_and_target_in_any_case() -> Result<()> {
     let root = test_root("linked-target-case")?;
-    write(&root, "ctx.toml", "version = 1\n")?;
+    write(
+        &root,
+        "ctx.toml",
+        "version = 1\nfolder_notes = [\"index.md\"]\n",
+    )?;
     write(
         &root,
         "people/émilie.md",
@@ -717,13 +724,34 @@ fn owner_filter_matches_a_linked_target_in_any_case_beyond_ascii() -> Result<()>
     )?;
     write(
         &root,
-        "questions/lens.md",
-        "---\ntype: question\nstatus: open\nowner: \"[[people/émilie]]\"\n---\nWhich lens?\n",
+        "teams/zoë/index.md",
+        "---\nname: Lens Team\n---\n# Team\n",
     )?;
-    let target = ctx(&root, &["--owner", "PEOPLE/ÉMILIE"]);
+    for (path, revisit_by, owner) in [
+        ("questions/lens.md", "2999-01-01", "[[émilie]]"),
+        ("questions/mirror.md", "2999-01-02", "[[people/émilie]]"),
+        ("questions/notes.md", "2999-01-03", "[[teams/zoë]]"),
+    ] {
+        write(
+            &root,
+            path,
+            &format!(
+                "---\ntype: question\nstatus: open\nrevisit_by: {revisit_by}\nowner: \"{owner}\"\n\
+                 ---\nWhich lens?\n"
+            ),
+        )?;
+    }
+    let file_name = ctx(&root, &["--owner", "ÉMILIE"]);
+    let path = ctx(&root, &["--owner", "PEOPLE/ÉMILIE"]);
+    let target = ctx(&root, &["--owner", "TEAMS/ZOË"]);
     remove_test_root(&root)?;
 
-    assert_eq!(paths(&target?)?, ["questions/lens.md"]);
+    assert_eq!(
+        paths(&file_name?)?,
+        ["questions/lens.md", "questions/mirror.md"]
+    );
+    assert_eq!(paths(&path?)?, ["questions/lens.md", "questions/mirror.md"]);
+    assert_eq!(paths(&target?)?, ["questions/notes.md"]);
     Ok(())
 }
 

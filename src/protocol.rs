@@ -32,7 +32,7 @@ use crate::marker;
 /// - 3: [`CHANGE_ROUTE`] deletes records and puts records in one commit ([`ChangeRequest`]), so
 ///   a record a page links goes together with the page's put that takes the link out.
 /// - 4: `ctx dossier --named` lists only the records whose `name` or one of whose `aliases` is
-///   the entity, through [`COMMAND_ROUTE`]; a server of protocol 3 refuses the flag.
+///   the entity, through [`COMMAND_ROUTE`]; a client sends it only from [`NAMED_SINCE`].
 pub const VERSION: u32 = 4;
 
 /// The header in which a request names its deadline: the milliseconds its client will still
@@ -62,6 +62,11 @@ pub const GUARDED_SINCE: u32 = 2;
 /// The oldest server protocol that takes [`CHANGE_ROUTE`]. An older server has no such route,
 /// so a client sends a change only to a server of this protocol or later.
 pub const CHANGED_SINCE: u32 = 3;
+
+/// The oldest server protocol that takes `ctx dossier --named`. An older server refuses the flag
+/// as an argument it does not know, which reads as if the client lacked it, so a client sends
+/// `dossier --named` only to a server of this protocol or later.
+pub const NAMED_SINCE: u32 = 4;
 
 /// The `expect_sha256` of a writer that found no record at the path: the put creates it, and is
 /// stale if a record is there.

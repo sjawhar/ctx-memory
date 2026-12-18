@@ -1896,7 +1896,7 @@ fn envelope(command: &str, marker: &str, bytes: usize) -> Result<String> {
 /// `thread` are the sizes of the largest record in production and the largest thread of a trial;
 /// `huge` is over the read tools' 262,144-byte limit.
 type LongAnswer = (&'static str, &'static str, &'static [&'static str], usize);
-const LONG_ANSWERS: [LongAnswer; 8] = [
+const LONG_ANSWERS: [LongAnswer; 9] = [
     ("rules", "rules", &["--json", "rules"], 60_000),
     (
         "big",
@@ -1935,6 +1935,12 @@ const LONG_ANSWERS: [LongAnswer; 8] = [
         "dossier",
         "dossier",
         &["--json", "dossier", "--", "Ada"],
+        60_000,
+    ),
+    (
+        "named",
+        "dossier",
+        &["--json", "dossier", "--named", "--", "Ada"],
         60_000,
     ),
     (
@@ -2242,6 +2248,7 @@ fn a_live_session_reads_long_answers_whole_through_the_ctx_read_tools() -> Resul
         json!({"tool": "ctx_pending", "input": {"limit": 5}}),
         json!({"tool": "ctx_search", "input": {"query": "calibration", "limit": 0}}),
         json!({"tool": "ctx_dossier", "input": {"entity": "Ada"}}),
+        json!({"tool": "ctx_dossier", "input": {"entity": "Ada", "named": true}}),
         json!({"tool": "ctx_record_show", "input": {"path": "decisions/huge.md"}}),
         json!({"tool": "read", "input": {"path": context.display().to_string()}}),
         json!({"text": "done"}),
@@ -2264,7 +2271,7 @@ fn a_live_session_reads_long_answers_whole_through_the_ctx_read_tools() -> Resul
 fn the_long_answers_arrived_whole(model: &FakeModel, run: &LongRun, written: &str) -> Result<()> {
     let results = model.tool_result_texts()?;
     for (step, name) in [
-        "rules", "big", "thread", "open", "pending", "search", "dossier",
+        "rules", "big", "thread", "open", "pending", "search", "dossier", "named",
     ]
     .into_iter()
     .enumerate()
@@ -2283,7 +2290,7 @@ fn the_long_answers_arrived_whole(model: &FakeModel, run: &LongRun, written: &st
             "the {name} answer holds a cut notice"
         );
     }
-    let (error, text) = step_result(&results, 7)?;
+    let (error, text) = step_result(&results, 8)?;
     ensure!(
         error
             && text.starts_with(
@@ -2293,7 +2300,7 @@ fn the_long_answers_arrived_whole(model: &FakeModel, run: &LongRun, written: &st
         "the answer over the limit was not refused, with its size and none of it: {:?}",
         text.chars().take(300).collect::<String>()
     );
-    let (error, text) = step_result(&results, 8)?;
+    let (error, text) = step_result(&results, 9)?;
     ensure!(
         !error && text.trim_end_matches('\n') == written.trim_end_matches('\n'),
         "a read of the runner's 98,000-byte context file did not arrive whole: {} bytes, holding \
@@ -2364,6 +2371,7 @@ fn the_read_tools_passed_their_argv_and_logged_one_line_each(run: &LongRun) -> R
             ok("ctx_open", "open"),
             ok("ctx_pending", "pending"),
             ok("ctx_search", "search"),
+            ok("ctx_dossier", "dossier"),
             ok("ctx_dossier", "dossier"),
             shown(
                 "decisions/huge.md",

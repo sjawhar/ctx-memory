@@ -2391,6 +2391,32 @@ fn a_protocol_2_server_is_sent_no_change() -> Result<()> {
     Ok(())
 }
 
+/// `ctx dossier --named` is protocol 4's: a server of protocol 3 refuses the flag as an argument
+/// it does not know, which reads as if the local `ctx` lacked it. The client asks the server's
+/// protocol first and sends nothing to an older one: it exits 1 and says the server is too old
+/// for `dossier --named`.
+#[test]
+fn a_protocol_3_server_is_sent_no_dossier_named() -> Result<()> {
+    let server = FakeHttp::start()?;
+    server.json_with_headers("/v1/protocol", 200, &[("X-Ctx-Protocol", "3")], "{}")?;
+    let client = run_client(
+        &["dossier", "--named", "Ada"],
+        None,
+        &[("CTX_SERVER", &server.url(""))],
+    )?;
+
+    assert_eq!(client.exit_code, 1, "{}{}", client.stdout, client.stderr);
+    assert!(
+        format!("{}{}", client.stdout, client.stderr)
+            .contains("server too old for dossier --named"),
+        "{}{}",
+        client.stdout,
+        client.stderr
+    );
+    assert_eq!(server.hits("/v1/command")?, 0);
+    Ok(())
+}
+
 /// `ctx record rm <path> --expect-sha256 <h> --put <page> <file> <hash>` sends one change to a
 /// server of protocol 3: the delete with its hash and each put with its text, read from its
 /// file, and the hash of the text it replaces, and prints the commit with each path.

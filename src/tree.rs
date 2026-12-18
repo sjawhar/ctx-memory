@@ -379,6 +379,18 @@ impl Doc {
             .map_or_else(|| self.rel.to_string_lossy().into_owned(), str::to_owned)
     }
 
+    /// Whether `name` is this record's path without `.md` ([`Self::stem`]) or its file name
+    /// without `.md`, compared by [`same_name`].
+    #[must_use]
+    pub fn is_path_named(&self, name: &str) -> bool {
+        same_name(&self.stem(), name)
+            || self
+                .rel
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| same_name(stem, name))
+    }
+
     /// Whether `name` is this record's `name` or one of its `aliases`, compared by
     /// [`same_name`].
     #[must_use]

@@ -225,6 +225,49 @@ fn dossier_exact_match_ignores_case_beyond_ascii_and_spacing() -> Result<()> {
     Ok(())
 }
 
+/// The exact pass compares a record's path, file name and title by the same rule, each in
+/// another case beyond ASCII here. Each query matches its page through one of them alone; the
+/// substring pass would find two records for each and name no page.
+#[test]
+fn dossier_exact_match_compares_path_file_name_and_title_by_the_name_rule() -> Result<()> {
+    let root = test_root("exact-path-title")?;
+    write_config(&root, "")?;
+    write(
+        &root,
+        "people/émilie.md",
+        "---\ntype: person\nname: Gabrielle Example\n---\n# Profile\n",
+    )?;
+    write(&root, "people/émilie-archive.md", "# Archive\n")?;
+    write(
+        &root,
+        "decisions/lens.md",
+        "---\ntitle: Château lens choice\n---\n# Decision\n",
+    )?;
+    write(
+        &root,
+        "decisions/lens-revisited.md",
+        "---\ntitle: Château lens choice revisited\n---\n# Decision\n",
+    )?;
+
+    let file_name = ctx(&root, &["dossier", "ÉMILIE"]);
+    let path = ctx(&root, &["dossier", "PEOPLE/ÉMILIE"]);
+    let title = ctx(&root, &["dossier", "CHÂTEAU LENS CHOICE"]);
+    remove_test_root(&root)?;
+
+    for (response, page) in [
+        (file_name?, "people/émilie.md"),
+        (path?, "people/émilie.md"),
+        (title?, "decisions/lens.md"),
+    ] {
+        assert_eq!(
+            response.pointer("/data/page/path"),
+            Some(&json!(page)),
+            "{response}"
+        );
+    }
+    Ok(())
+}
+
 /// `dossier --named` lists only the records whose `name` or one of whose `aliases` is the
 /// entity, compared as the exact pass compares them, with each one's path, type, name and
 /// aliases, and none of the records that only mention it.
