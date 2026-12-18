@@ -545,11 +545,8 @@ EOF
 }
 
 record_changes() {
-	jq -Rnc '
-		[inputs|fromjson?|objects
-			| select(.type=="tool_execution_end" and (.toolName=="ctx_record_put" or .toolName=="ctx_record_rm") and .isError==false)
-			| .result.details.changes[]?
-			| select((.path|type)=="string" and (.changed|type)=="boolean")]
+	jq -Rnc "$(accepted_changes_def)"'
+		[inputs | fromjson? | objects | accepted_changes]
 		| group_by(.path) | map({path:.[0].path,changed:any(.[];.changed)})' "$1"
 }
 

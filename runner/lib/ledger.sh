@@ -2,11 +2,11 @@
 # The ingest runner's disposition ledger and marker, which run-cycle.sh sources from the directory
 # lib beside it after its checks, for both of its modes: the marker read before a session and
 # checked after it, a cycle's window-result lines, the ledger lines the runner writes and the
-# completeness it reads back, the messages a cycle's prompt names as already disposed, and the
-# moves that take the marker past the windows the ledger covers. Its jq programs include
-# runner_lib's contract.jq for the disposition vocabulary. The settings and state it reads beyond
-# its own (runner_lib, ledger_dir, pending, session_dir) are the entrypoint's, set before it calls
-# these functions, which a check of this file alone cannot see; so it leaves SC2154 out.
+# completeness it reads back, and the moves that take the marker past the windows the ledger
+# covers. Its jq programs include runner_lib's contract.jq for the disposition vocabulary. The
+# settings and state it reads beyond its own (runner_lib, ledger_dir, pending, session_dir, nonce)
+# are the entrypoint's, set before it calls these functions, which a check of this file alone
+# cannot see; so it leaves SC2154 out.
 
 # No session moves the marker or records a page: after a cycle's session the runner moves the
 # marker itself, only past what the disposition ledger covers (pass_listed_windows), and a
@@ -65,29 +65,60 @@ check_session_marker() {
 # in it. A line holds pointers, a record path, a fixed word and names, never anything a message
 # said.
 
+# Each `window-result <compact JSON>` line of every model message in the capture $1 of a session
+# that stopped as $2 says (judge_session's "stop"), in order, as one line of compact JSON each:
+# {"text": <the line after `window-result `>, "saved": [<record path>…], "final": <true or
+# false>}. A message's lines are read as last_answer_line reads them (answer_lines_def), but only
+# those outside every closed source-text wrapper with nonce $3 (contract.jq's unwrapped_lines):
+# a line inside one is text the session quoted from a message, never its own report. "saved"
+# lists, sorted, each path a write the server took (accepted_changes_def) named after the previous
+# message that held such a line and before this message ended, so a line counts only the writes
+# made since the session's last report, not a record it wrote for an earlier window. "final" is
+# true only for the last line of the last message of a session that finished, when that line is
+# the message's last.
+window_result_lines() {
+	jq -Rnc -L "$runner_lib" --arg stop "$2" --arg nonce "$3" 'include "contract";'"$(answer_lines_def)""$(accepted_changes_def)"'
+		reduce (inputs | fromjson? | objects) as $event ({saved: {}, messages: []};
+			if $event.type == "tool_execution_end" then
+				.saved += ([$event | accepted_changes | {key: .path, value: true}] | from_entries)
+			elif $event.type == "message_end" and ($event.message | type) == "object"
+				and $event.message.role == "assistant" then
+				($event.message | answer_lines(split("\n")[]) | last) as $last_line
+				| ($event.message | answer_lines(unwrapped_lines($nonce))) as $lines
+				| [$lines | to_entries[] | select(.value | startswith("window-result "))] as $found
+				| .messages += [{last: (($lines | length) - 1), closing: (($lines | last) == $last_line),
+					found: $found, saved: (if ($found | length) > 0 then .saved | keys else [] end)}]
+				| if ($found | length) > 0 then .saved = {} else . end
+			else . end)
+		| .messages | (length - 1) as $last
+		| to_entries[] | .key as $index | .value as $message
+		| $message.found[]
+		| {text: (.value | ltrimstr("window-result ")), saved: $message.saved,
+			final: ($stop == "finished" and $index == $last and $message.closing and .key == $message.last)}' "$1"
+}
+
 # The dispositions the session whose capture is $1.events.json reported for pending answer $2, as
 # one line of compact JSON, {"windows":[{"window":<id>,"dispositions":[{"record":<path> or
-# "reason":<word>,"pointers":[<pointer>…],"line":<n>}]}]}, read from every line of its model's
-# messages that is `window-result <compact JSON>` in that shape (result_lines), in order. A
-# session writes one as soon as a window's writes land, and its final answer ends with one; $3
-# is "final" when judge_session found the session finished, so that its last message is a final
-# answer. What is kept: the windows the pending answer lists, the pointers of each disposition
-# that it lists for its window (`listed_pointers`), and a disposition that names either one of
-# contract.jq's worker_reasons or a path of a record path's shape (contract.jq's record_path), in
-# a window of a window id's shape (window_id). The last line of a final answer counts such a path
-# as it always has, and drop_missing_records checks it; any other line counts it only when a
-# write of that record that the server took returned before the line (result_lines' "saved"): a
-# record an earlier session wrote exists whatever this session did, so drop_missing_records alone
-# cannot tell that this session's write landed before the time limit stopped it. The entries
-# that name one window, from all the lines, are read as that window's one list of dispositions,
-# in order, and a pointer may be named in more than one of them; first_dispositions keeps only
-# its first, once drop_missing_records has left out what names no record, and "line", the place
-# of the line a disposition came from, lets it tell a line that repeats an earlier one. A line
-# that is not one JSON value gives nothing, and no line answers {"windows":[]}.
+# "reason":<word>,"pointers":[<pointer>…],"line":<n>}]}]}, from its window-result lines
+# (window_result_lines, with stop word $3 and nonce $4), in order. A session writes one as soon as
+# a window's writes land, and its final answer ends with one. What is kept: the windows the
+# pending answer lists, the pointers of each disposition that it lists for its window
+# (`listed_pointers`), and a disposition that names either one of contract.jq's worker_reasons or
+# a path of a record path's shape (contract.jq's record_path), in a window of a window id's shape
+# (window_id). The last line of a final answer counts such a path as it always has, and
+# drop_missing_records checks it; any other line counts it only when a write of that record that
+# the server took returned since the session's previous line ("saved"): a record an earlier
+# session wrote, or this session wrote for another window, exists whatever this window's write
+# did, so drop_missing_records alone cannot tell that the write landed before the time limit. The
+# entries that name one window, from all the lines, are read as that window's one list of
+# dispositions, in order, and a pointer may be named in more than one of them; first_dispositions
+# keeps only its first, once drop_missing_records has left out what names no record, and "line",
+# the place of the line a disposition came from, lets it tell a line that repeats an earlier one.
+# A line that is not one JSON value gives nothing, and no line answers {"windows":[]}.
 window_result() {
 	{
 		printf '%s\n' "$2"
-		result_lines "$1.events.json" window-result "${3-}"
+		window_result_lines "$1.events.json" "$3" "$4"
 	} | jq -cs -L "$runner_lib" '
 		include "contract";
 		.[0] as $pending
@@ -224,50 +255,19 @@ undisposed() {
 		| [$wanted[] | select($held[.] | not)] | if $output=="pointers" then . else length end' "$ledger_file"
 }
 
-# Each validated window of pending answer $1, with its listed and undisposed message counts.
+# Each validated window of pending answer $1, as one line of compact JSON, {window, listed,
+# missing}: its listed pointers, and those of them with no complete ledger line (undisposed), all
+# of them when the ledger cannot be read.
 window_gaps() {
 	printf '%s' "$1" | jq -c '.data.windows[]? | objects
 		| {window: (.window | strings), pointers: (.listed_pointers | arrays)}' |
 		while IFS= read -r entry; do
 			window="$(printf '%s' "$entry" | jq -r '.window')"
 			pointers="$(printf '%s' "$entry" | jq -c '.pointers')"
-			listed="$(printf '%s' "$pointers" | jq 'length')"
-			missing="$(undisposed "$window" "$pointers")" || missing="$listed"
-			printf '%s' "$entry" | jq -c --argjson listed "$listed" --argjson missing "$missing" \
-				'{window, listed: $listed, missing: $missing}'
+			missing="$(undisposed "$window" "$pointers" pointers)" || missing="$pointers"
+			printf '%s' "$entry" | jq -c --argjson missing "$missing" \
+				'{window, listed: .pointers, missing: $missing}'
 		done
-}
-
-# The most bytes held_pointers' answer may take. It goes into a cycle's prompt, which reaches omp
-# as one argument, and Linux holds one argument to 128 KiB (MAX_ARG_STRLEN): a prompt past that
-# would start no session at all, in this cycle or the next.
-HELD_PROMPT_BYTES=32768
-
-# The listed messages of pending answer $1 that already have a complete ledger line, from any
-# session, as one line of compact JSON, {"<window>":[<pointer>…]}, with only the windows that
-# have such a message, in the answer's order, oldest first: a cycle's prompt names them, so that
-# its session gives them none and works only the others. The answer takes at most
-# HELD_PROMPT_BYTES: a window whose list would take it past them is left out, and one line on
-# standard error says how many were named, `run-cycle: the prompt names the messages that
-# already have a disposition in <k> of <n> window(s); the rest are over its <bytes>-byte bound`.
-held_pointers() {
-	held_windows="$(printf '%s' "$1" | jq -c '.data.windows[]? | objects
-		| {window: (.window | strings), pointers: (.listed_pointers | arrays)}' |
-		while IFS= read -r entry; do
-			window="$(printf '%s' "$entry" | jq -r '.window')"
-			pointers="$(printf '%s' "$entry" | jq -c '.pointers')"
-			missing="$(undisposed "$window" "$pointers" pointers)" || continue
-			printf '%s\n' "$pointers" "$missing" | jq -cs --arg window "$window" '
-				.[1] as $missing | [.[0][] | select(IN($missing[]) | not)]
-				| select(length > 0) | {window: $window, pointers: .}'
-		done | jq -cs --argjson bound "$HELD_PROMPT_BYTES" '
-			reduce .[] as $entry ({named: {}, over: 0};
-				(.named + {($entry.window): $entry.pointers}) as $more
-				| if ($more | tojson | utf8bytelength) <= $bound then .named = $more else .over += 1 end)')" ||
-		held_windows='{"named":{},"over":0}'
-	printf '%s' "$held_windows" | jq -r --argjson bound "$HELD_PROMPT_BYTES" 'select(.over > 0)
-		| "run-cycle: the prompt names the messages that already have a disposition in \(.named | length) of \((.named | length) + .over) window(s); the rest are over its \($bound)-byte bound"' >&2
-	printf '%s' "$held_windows" | jq -c '.named'
 }
 
 # The windows of pending answer $1 the marker may pass, as a JSON list of ids: each whose listed
@@ -334,8 +334,8 @@ EOF
 # `run-cycle: window <id>: <n> of its <m> listed messages have no disposition; the marker waits
 # before it`. The marker passes no such window, nor any after it.
 waiting_windows() {
-	window_gaps "$1" | jq -r 'select((.missing | numbers) > 0)
-		| "run-cycle: window \(.window): \(.missing) of its \(.listed) listed messages have no disposition; the marker waits before it"'
+	window_gaps "$1" | jq -r 'select((.missing | length) > 0)
+		| "run-cycle: window \(.window): \(.missing | length) of its \(.listed | length) listed messages have no disposition; the marker waits before it"'
 }
 
 # One backlog line on stderr for pending answer $1; a missing clock or unreadable end is unknown.
@@ -372,24 +372,22 @@ report_backlog() {
 # have left the marker where it was. The runner then writes the ledger lines of what the session
 # reported in its window-result lines (window_result), under that session's name, when it
 # finished or its time limit stopped it, and of nothing when it ended any other way: a refusal or
-# a model error leaves its windows to the fresh session, and a termination to the next cycle. For
-# a session the time limit stopped, it says in one line on standard output how many messages it
-# gave a disposition and in how many windows, `run-cycle: kept <m> disposition(s) in <n>
-# window(s) from a session the time limit stopped`, 0 among them. It then moves the marker past
-# each window the ledger now covers, checks the windows it passed as the session's user, and
-# keeps in windows_waiting one line for each window it could not pass.
+# a model error leaves its windows to the fresh session, and a termination to the next cycle. It
+# logs each of the session's messages whose source-text wrappers do not balance. For a session
+# its time limit stopped, it says in one line on standard output how many messages it gave a
+# disposition and in how many windows, `run-cycle: kept <m> disposition(s) in <n> window(s) from
+# a session stopped at its limit`, 0 among them. It then moves the marker past each window the
+# ledger now covers, checks the windows it passed as the session's user, and keeps in
+# windows_waiting one line for each window it could not pass.
 windows_waiting=
 pass_listed_windows() {
 	check_session_marker "$1"
 	[ -z "$marker_moved" ] || return 0
 	result='{"windows":[]}'
-	case "${2-}" in
+	case "$2" in
 	finished | time-limit)
-		result_final=
-		if [ "$2" = finished ]; then
-			result_final=final
-		fi
-		result="$(window_result "$session_dir" "$pending" "$result_final")" || result='{"windows":[]}'
+		result="$(window_result "$session_dir" "$pending" "$2" "$nonce")" || result='{"windows":[]}'
+		report_unbalanced_wrappers "$session_dir"
 		result="$(drop_missing_records "$result")" || result='{"windows":[]}'
 		result="$(first_dispositions "$result")" || result='{"windows":[]}'
 		;;
@@ -397,9 +395,9 @@ pass_listed_windows() {
 	if ! write_dispositions windows "${session_dir##*/}" "$result"; then
 		echo "run-cycle: could not write the disposition ledger under $ledger_dir" >&2
 		[ "$status" -ne 0 ] || status=1
-	elif [ "${2-}" = time-limit ]; then
+	elif [ "$2" = time-limit ]; then
 		printf '%s' "$result" | jq -r '[.windows[] | select(any(.dispositions[]; .pointers | length > 0))] as $kept
-			| "run-cycle: kept \([$kept[].dispositions[].pointers[]] | length) disposition(s) in \($kept | length) window(s) from a session the time limit stopped"'
+			| "run-cycle: kept \([$kept[].dispositions[].pointers[]] | length) disposition(s) in \($kept | length) window(s) from a session stopped at its limit"'
 	fi
 	moves="$(marker_action "$pending" "$(passable_windows "$pending")")" || moves=
 	move_marker "$moves" || {

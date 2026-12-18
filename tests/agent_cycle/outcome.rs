@@ -64,10 +64,8 @@ impl Verdict {
     }
 }
 
-/// What the line a session stopped by its time limit says: `judge_session`'s own words, which
-/// the line that counts what the runner kept from such a session (`ledger/time_limit.rs`) does
-/// not hold.
-pub(crate) const TIME_LIMIT: &str = "time limit before it finished";
+/// What the line a session stopped by its time limit says.
+pub(crate) const TIME_LIMIT: &str = "time limit";
 
 /// Runs what `run-cycle.sh` runs after an ingest cycle's sessions, where the sessions it starts
 /// end as `attempts` say, in order, and the marker never moves. A maintenance pass runs its own
@@ -82,6 +80,10 @@ pub(crate) const MARKER_BEFORE: &str = "20261101T000000Z-0000";
 /// The one window the runner's own `ctx pending` read lists when a test names none, with one new
 /// message.
 pub(crate) const FIRST_PENDING: &str = "20261101T010000Z-0001";
+
+/// The cycle's wrapper nonce in this harness, which the prompt tells a session to wrap the window
+/// text it repeats with.
+pub(crate) const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
 /// What a test sets up around the runner's sessions. The default: the marker holds
 /// [`MARKER_BEFORE`] throughout, every `ctx pending` read lists [`FIRST_PENDING`], and nothing is
@@ -158,11 +160,12 @@ pub(crate) fn verdict(attempts: &[Attempt<'_>], around: &Around<'_>) -> Result<V
     let minutes = setting("SESSION_MINUTES")?;
     let stop = setting("SESSION_STOP_MINUTES")?;
     let reserve = setting("JOB_RESERVE_SECONDS")?;
+    let held = setting("HELD_PROMPT_BYTES")?;
 
     let dir = scratch("verdict")?;
     let outcome = run_after_launch(
         &dir,
-        (minutes, stop, reserve),
+        (minutes, stop, reserve, held),
         &after_launch,
         attempts,
         around,
@@ -320,11 +323,11 @@ const SESSION_STAND_IN: &str = r#"run_session() {
 }"#;
 
 /// Runs `after_launch`, run-cycle.sh's post-session code, with its `SESSION_MINUTES`,
-/// `SESSION_STOP_MINUTES` and `JOB_RESERVE_SECONDS` (`minutes`, `stop`, `reserve`), after staging
-/// what `attempts` and `around` set up.
+/// `SESSION_STOP_MINUTES`, `JOB_RESERVE_SECONDS` and `HELD_PROMPT_BYTES` (`minutes`, `stop`,
+/// `reserve`, `held`), after staging what `attempts` and `around` set up.
 fn run_after_launch(
     dir: &Path,
-    (minutes, stop, reserve): (&str, &str, &str),
+    (minutes, stop, reserve, held): (&str, &str, &str, &str),
     after_launch: &str,
     attempts: &[Attempt<'_>],
     around: &Around<'_>,
@@ -351,6 +354,7 @@ fn run_after_launch(
 {prepare_context}
 {shell_rule}
 {cycle_prompt}
+{held_pointers}
 {read_marker_window}
 {completed_windows}
 {unreadable_windows}
@@ -359,9 +363,7 @@ fn run_after_launch(
 {check_passed_windows}
 cycle_checked_through={MARKER_BEFORE}
 passed_unreadable=
-SESSION_MINUTES={minutes}
-SESSION_STOP_MINUTES={stop}
-JOB_RESERVE_SECONDS={reserve}
+SESSION_MINUTES={minutes} SESSION_STOP_MINUTES={stop} JOB_RESERVE_SECONDS={reserve} HELD_PROMPT_BYTES={held}
 AGENT_USER=ctx-agent
 pass=
 windows=1
@@ -373,7 +375,7 @@ run_name="$execution"
 CTX_SESSION="$run_name"
 session_dir="$CTX_DATA_DIR/agent-sessions/$run_name"
 mkdir -p "$session_dir"
-nonce=0123456789abcdef0123456789abcdef
+nonce={NONCE}
 {job}
 prompt='The prompt the script sets before its mode selection.'
 context_prompt=
@@ -391,6 +393,7 @@ timeout() {{ [ "$1" != --foreground ] || shift; shift; "$@"; }}
         prepare_context = script_function("prepare_context")?,
         shell_rule = script_function("shell_rule")?,
         cycle_prompt = script_function("cycle_prompt")?,
+        held_pointers = script_function("held_pointers")?,
         read_marker_window = script_function("read_marker_window")?,
         completed_windows = script_function("completed_windows")?,
         unreadable_windows = script_function("unreadable_windows")?,

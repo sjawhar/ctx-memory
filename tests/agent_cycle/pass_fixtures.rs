@@ -23,6 +23,7 @@ const FUNCTIONS: &[&str] = &[
     "judge_session",
     "session_refused",
     "last_model_message",
+    "answer_lines_def",
     "last_answer_line",
     "error_class_def",
     "model_error_fields",

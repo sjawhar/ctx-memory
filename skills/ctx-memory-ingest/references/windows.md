@@ -81,12 +81,15 @@
     one. Write a window's line as soon as its records are written, every `ctx_record_put` and
     `ctx_record_rm` call for them having returned, in your next message, alone on its line, and
     go on to the next window: if the time limit stops the session later, the runner still keeps
-    that window. It counts a record such a line names only when a write of that record
-    returned before the line, so never write the line in the message that makes the write.
-    End your last message with one `window-result` line, alone and last, that names every
-    window you finished. You never move the marker: once the session has ended, the runner
-    moves the marker past each window, or records the page, whose listed messages all have a
-    disposition. Work a window with a `page` as large-windows.md says.
+    that window. A record counts from a line that is not your last only if you wrote it after
+    your previous `window-result` line, so never write the line in the message that makes the
+    write, and write a record again for the window that names it: writing back the text it holds
+    now, with its `data.sha256`, changes nothing and counts. Otherwise name that record only on
+    your last line. Write each line outside every source-text wrapper. End your last message
+    with one `window-result` line, alone and last, that names every window you finished. You
+    never move the marker: once the session has ended, the runner moves the marker past each
+    window, or records the page, whose listed messages all have a disposition. Work a window
+    with a `page` as large-windows.md says.
 
 
 ## When a cycle fails
@@ -94,5 +97,7 @@
 The next cycle resumes after the marker: a window this one was partway through is read again,
 and its records are updated, not minted twice. Its prompt names the messages of that window
 that already have a disposition, from a `window-result` line this cycle wrote before it stopped,
-and those need none again. Report a disposition only for a message whose records you have
-written, or that needs none, never to get past a failure.
+and those need none again. A record an earlier cycle wrote that already holds a message counts
+from a line that is not your last only once you write it again after your previous
+`window-result` line, as step 10 says. Report a disposition only for a message whose records
+you have written, or that needs none, never to get past a failure.

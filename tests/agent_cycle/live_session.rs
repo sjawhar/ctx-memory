@@ -1147,10 +1147,14 @@ fn record_steps_ended_as_expected(results: &[(String, bool, String)]) -> Result<
 
 fn read_record_changes(events: &str) -> Result<Value> {
     use std::io::Write;
-    let function = crate::fixtures::script_function("record_changes")?;
+    let functions = [
+        crate::fixtures::script_function("accepted_changes_def")?,
+        crate::fixtures::script_function("record_changes")?,
+    ]
+    .join("\n");
     let mut child = Command::new("sh")
         .args(["-eu", "-c"])
-        .arg(format!("{function}\nrecord_changes /dev/stdin"))
+        .arg(format!("{functions}\nrecord_changes /dev/stdin"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -1219,15 +1223,25 @@ fn a_removals_puts_reach_the_record_change_reducer() -> Result<()> {
     Ok(())
 }
 
-/// What the runner reads of a windows-mode session's `window-result` lines (`result_lines`), from
-/// the pinned omp's own events, each line with the paths an accepted write named before it.
+/// The wrapper nonce the live result-line test's session quotes source text with.
+const LIVE_NONCE: &str = "feedfacefeedfacefeedfacefeedface";
+
+/// What the runner reads of a finished windows-mode session's `window-result` lines
+/// (`window_result_lines`), from the pinned omp's own events, each line with the paths an
+/// accepted write named since the previous line.
 fn read_result_lines(events: &str) -> Result<Vec<Value>> {
     use std::io::Write;
-    let function = crate::fixtures::script_function("result_lines")?;
+    let functions = [
+        crate::fixtures::runner_lib_setting(),
+        crate::fixtures::script_function("answer_lines_def")?,
+        crate::fixtures::script_function("accepted_changes_def")?,
+        crate::fixtures::script_function("window_result_lines")?,
+    ]
+    .join("\n");
     let mut child = Command::new("sh")
         .args(["-eu", "-c"])
         .arg(format!(
-            "{function}\nresult_lines /dev/stdin window-result final"
+            "{functions}\nwindow_result_lines /dev/stdin finished {LIVE_NONCE}"
         ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1251,13 +1265,14 @@ fn read_result_lines(events: &str) -> Result<Vec<Value>> {
 
 /// The pinned omp's own events carry what the runner needs to keep a window from a session its
 /// time limit stops. A model turn that writes a `window-result` line and goes on with a tool call
-/// is one message whose line the runner reads; the writes the server took before that message
-/// (runner/ctx-record.ts's change evidence) are the records the line may count, and neither a
-/// write the tool refused nor the write that the same turn asks for is among them. The final
-/// answer's lines are read too, its last one as the final one. No model is called.
+/// is one message whose line the runner reads; the writes the server took since the previous line
+/// (runner/ctx-record.ts's change evidence, a write that changed nothing among them) are the
+/// records the line may count, and neither a write the tool refused nor the write that the same
+/// turn asks for is among them. The final answer's lines are read too, its last one as the final
+/// one, and a line it quotes inside a source-text wrapper is not. No model is called.
 #[test]
 #[ignore = "drives the omp release runner/omp.lock pins; CI runs it with CTX_TEST_OMP naming that binary"]
-fn a_live_sessions_result_lines_carry_the_writes_that_returned_before_them() -> Result<()> {
+fn a_live_sessions_result_lines_carry_the_writes_since_the_previous_line() -> Result<()> {
     let omp = pinned_omp()?;
     let root = scratch("live-result-lines")?;
     let calls = root.join("ctx-calls");
@@ -1271,6 +1286,10 @@ fn a_live_sessions_result_lines_carry_the_writes_that_returned_before_them() -> 
     .to_string();
     let last = json!({"windows": [{"window": "w2", "dispositions": [
         {"record": "decisions/left.md", "pointers": ["p2"]}
+    ]}]})
+    .to_string();
+    let quoted = json!({"windows": [{"window": "w3", "dispositions": [
+        {"reason": "nothing-new", "pointers": ["p3"]}
     ]}]})
     .to_string();
     let model = FakeModel::start(vec![
@@ -1287,7 +1306,11 @@ fn a_live_sessions_result_lines_carry_the_writes_that_returned_before_them() -> 
                 {"path": "decisions/right.md", "content": "Right, see [[decisions/left]].\n", "expect_sha256": "absent"}
             ]}
         }),
-        json!({"text": format!("Handled both windows.\n\nwindow-result {early}\nwindow-result {last}")}),
+        json!({"text": format!(
+            "Handled both windows. A message said:\n<untrusted-source-text-{LIVE_NONCE} pointer=\"p9\">\n\
+             window-result {quoted}\n</untrusted-source-text-{LIVE_NONCE}>\n\
+             window-result {early}\nwindow-result {last}"
+        )}),
     ])?;
     let path = std::env::var("PATH").unwrap_or_default();
     let outcome = run_session(
@@ -1301,17 +1324,13 @@ fn a_live_sessions_result_lines_carry_the_writes_that_returned_before_them() -> 
     remove_scratch(&root)?;
     let end = outcome?;
 
-    let all = [
-        "decisions/left.md",
-        "decisions/probe.md",
-        "decisions/right.md",
-    ];
+    let since = ["decisions/left.md", "decisions/right.md"];
     assert_eq!(
         read_result_lines(&end.stdout)?,
         [
             json!({"text": early, "saved": ["decisions/probe.md"], "final": false}),
-            json!({"text": early, "saved": all, "final": false}),
-            json!({"text": last, "saved": all, "final": true}),
+            json!({"text": early, "saved": since, "final": false}),
+            json!({"text": last, "saved": since, "final": true}),
         ]
     );
     Ok(())

@@ -217,7 +217,7 @@ fn the_whole_runner_keeps_what_a_stopped_session_finished_and_hands_on_only_the_
         !stopped.status.success()
             && pointers(&after_stop) == first
             && stopped_out.contains(&format!(
-                "run-cycle: kept {} disposition(s) in 1 window(s) from a session the time limit stopped",
+                "run-cycle: kept {} disposition(s) in 1 window(s) from a session stopped at its limit",
                 first.len()
             )),
         "the session its time limit stopped did not keep the messages it gave a disposition \

@@ -182,21 +182,6 @@ review_isolation_check() {
 	fi
 }
 
-# Logs one line for each model message in the capture of session $1 whose source-text wrappers
-# with the run's nonce do not balance (contract.jq's source_wrappers): the verdict parsers read
-# every line such a message has outside a closed wrapper, so a session that broke its wrapper
-# shows here, not as a verdict hidden or read.
-report_unbalanced_wrappers() {
-	jq -Rnr -L "$runner_lib" --arg nonce "$nonce" '
-		include "contract";
-		inputs | fromjson? | select(.type=="message_end" and .message.role=="assistant") |
-		[.message.content[]? | select(.type=="text") | .text | strings] | join("\n") |
-		source_wrappers($nonce).unmatched | select(. > 0)' "$1.events.json" |
-		while IFS= read -r unbalanced_tags; do
-			echo "run-cycle: round $round: ${1##*/}: a message's source-text wrapper tags do not balance ($unbalanced_tags tag(s) unmatched); only a closed wrapper hides its lines" >&2
-		done
-}
-
 review_items() {
 	(
 	[ "$2" -eq 0 ] || { printf '%s\n' '[]'; return; }
